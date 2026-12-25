@@ -590,7 +590,8 @@ impl UserData for LuaCtx {
             let Some(agent) = this.agent() else {
                 return Ok(this.cap_err_pair("model"));
             };
-            let report = ModelReport::Resolved(Model::clone(&agent.model).resolve(agent.opts));
+            let report =
+                ModelReport::Resolved(Box::new(Model::clone(&agent.model).resolve(agent.opts)));
             Ok((Some(to_lua(lua, &report)?), None))
         });
         methods.add_method("mode", |lua, this, ()| {

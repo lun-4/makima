@@ -139,11 +139,8 @@ impl Segment {
     /// itself has to use `drawn_height`, or it disagrees with the layout by
     /// however much the width moved.
     pub fn height(&self, width: u16) -> u32 {
-        self.images
-            .iter()
-            .fold(self.text_height(width), |height, image| {
-                height.saturating_add(image.height().into())
-            })
+        let images: u32 = self.images.iter().map(|i| u32::from(i.height())).sum();
+        self.text_height(width) + images
     }
 
     pub fn set_images(
@@ -211,7 +208,14 @@ impl Segment {
 
     /// A cursor parked on the source line that covers display row `start_row`.
     pub fn rows_from(&self, start_row: u32, width: u16) -> RowWalk<'_> {
-        RowWalk::new(&self.lines, start_row, self.text_width(width))
+        let mut walk = RowWalk {
+            lines: &self.lines,
+            measure: wrap::Measure::new(self.text_width(width)),
+            next_line: 0,
+            row: 0,
+        };
+        walk.seek(start_row);
+        walk
     }
 
     /// Maps a source line to a 1-based row in the tool's live buffer, or 0
@@ -337,19 +341,6 @@ pub struct RowWalk<'a> {
 }
 
 impl<'a> RowWalk<'a> {
-    /// A cursor parked on the line of {lines} that covers display row
-    /// {start_row}.
-    pub fn new(lines: &'a [Line<'static>], start_row: u32, width: u16) -> Self {
-        let mut walk = Self {
-            lines,
-            measure: wrap::Measure::new(width),
-            next_line: 0,
-            row: 0,
-        };
-        walk.seek(start_row);
-        walk
-    }
-
     /// The source line the cursor sits on, or `None` past the last row.
     pub fn line(&self) -> Option<usize> {
         (self.next_line < self.lines.len()).then_some(self.next_line)
@@ -366,7 +357,7 @@ impl<'a> RowWalk<'a> {
         let (start, top) = (self.next_line, self.row);
         while let Some(line) = self.lines.get(self.next_line) {
             self.next_line += 1;
-            self.row = self.row.saturating_add(self.measure.rows(line));
+            self.row += self.measure.rows(line);
             if self.row - top >= max_rows {
                 break;
             }
@@ -374,17 +365,10 @@ impl<'a> RowWalk<'a> {
         (self.next_line > start).then(|| (&self.lines[start..self.next_line], top..self.row))
     }
 
-    /// The lines that cover the display rows {rows}, which start on the line
-    /// the cursor sits on, and how many rows of the first line lie above them.
-    pub fn next_chunk_covering(&mut self, rows: Range<u32>) -> Option<(&'a [Line<'static>], u32)> {
-        let (lines, drawn) = self.next_chunk(rows.end - self.row)?;
-        Some((lines, rows.start - drawn.start))
-    }
-
     /// Backs up to the start of the line covering `target`, or off the end.
     fn seek(&mut self, target: u32) {
         while let Some(line) = self.lines.get(self.next_line) {
-            let end = self.row.saturating_add(self.measure.rows(line));
+            let end = self.row + self.measure.rows(line);
             if end > target {
                 break;
             }

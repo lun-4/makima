@@ -1,10 +1,10 @@
 use crate::SubmitWhen;
-use makima_domain::ModelId;
+use makima_domain::{ModelId, ThinkingLevels};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use makima_domain::id::MakimaId;
-use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
+use makima_providers::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use makima_providers::model::ThinkingSupport;
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::{
@@ -93,10 +93,21 @@ fn admitted_prompt_dependencies_remain_pinned() {
         assert_eq!(prompt.cwd, std::path::PathBuf::from("before"));
         assert_eq!(prompt.instructions.text, "before");
         resolved_tx
-            .send(Err("pinned dependency failure".into()))
+            .send(crate::agent::ResolvedPromptInputs {
+                slots: Arc::default(),
+                slots_error: Some("pinned dependency failure".into()),
+            })
             .unwrap();
-        assert!(
-            matches!(prompt.resolved.as_ref().unwrap().recv().unwrap(), Err(error) if error == "pinned dependency failure")
+        assert_eq!(
+            prompt
+                .resolved
+                .as_ref()
+                .unwrap()
+                .recv()
+                .unwrap()
+                .slots_error
+                .as_deref(),
+            Some("pinned dependency failure")
         );
         actor
             .inner
@@ -1155,7 +1166,6 @@ fn empty_snapshot() -> crate::agent::TurnAdmissionSnapshot {
         mode_def: None,
         prompt_inputs: None,
         bindings: Arc::default(),
-        mcp_startup_notice: None,
     }
 }
 
@@ -1578,7 +1588,6 @@ fn cancelled_preparation_does_not_block_successors() {
                 mode_def: None,
                 prompt_inputs: None,
                 bindings: Arc::default(),
-                mcp_startup_notice: None,
             }
         }));
         let (actor, task) = spawn(backend);
@@ -1668,9 +1677,14 @@ impl ProviderBackend for EchoBackend {
 
     fn auth_status(
         &self,
-        _config: Value,
-    ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-        None
+        _config: Option<Value>,
+    ) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        Box::pin(async {
+            Ok(AuthStatus {
+                state: AuthState::Configured,
+                detail: None,
+            })
+        })
     }
 
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
@@ -1678,17 +1692,21 @@ impl ProviderBackend for EchoBackend {
     }
 }
 
-/// A registry whose provider lists only {DISCOVERED_MODEL_ID}, with a
-/// window no model built from a bare id has.
-fn discovery_registry() -> ProviderRegistry {
+/// {DISCOVERED_MODEL_ID}, with a window no model built from a bare id has.
+fn discovered_window() -> ModelInfo {
+    ModelInfo {
+        context_window: Some(DISCOVERED_WINDOW),
+        ..ModelInfo::id_only(DISCOVERED_MODEL_ID.into())
+    }
+}
+
+/// A registry whose provider lists only {model}.
+fn discovery_registry(model: ModelInfo) -> ProviderRegistry {
     ProviderRegistry::new(
         vec![RegisteredProvider {
             id: DISCOVERY_PROVIDER.into(),
             display_name: DISCOVERY_PROVIDER.into(),
-            models: vec![ModelInfo {
-                context_window: Some(DISCOVERED_WINDOW),
-                ..ModelInfo::id_only(DISCOVERED_MODEL_ID.into())
-            }],
+            models: vec![model],
             backend: Arc::new(EchoBackend),
             auth: AuthSpec::default(),
             docs: None,
@@ -1710,7 +1728,7 @@ fn cold_model(model_id: &str) -> Model {
 #[test]
 fn refresh_queued_behind_a_patch_refreshes_the_patched_model() {
     smol::block_on(async {
-        let providers = discovery_registry();
+        let providers = discovery_registry(discovered_window());
         let (actor, task) = spawn(ScriptedBackend::new());
         let config = EffectiveAgentConfig::new(policy(false), AgentMode::Build);
         let provider = Arc::clone(&config.provider);
@@ -1748,7 +1766,10 @@ fn rediscovered_refreshes_only_changed_models(model_id: &str, expected: Option<u
     settings.model = cold_model(model_id);
     let config = EffectiveAgentConfig::new(settings, AgentMode::Build);
 
-    let change = smol::block_on(ConfigChange::rediscovered(&config, &discovery_registry()));
+    let change = smol::block_on(ConfigChange::rediscovered(
+        &config,
+        &discovery_registry(discovered_window()),
+    ));
 
     let window = change.map(|change| {
         let ConfigChange::Refresh {
@@ -1767,6 +1788,35 @@ fn rediscovered_refreshes_only_changed_models(model_id: &str, expected: Option<u
         replacement.model.context_window
     });
     assert_eq!(window, expected);
+}
+
+/// The prepared instance stays across a refresh, so what its requests need
+/// has to arrive with the model.
+#[test_case(|model| model.thinking_levels = None ; "thinking_levels")]
+#[test_case(|model| model.provider_data = None ; "provider_data")]
+fn rediscovered_refreshes_what_requests_carry(forget: fn(&mut Model)) {
+    let info = ModelInfo {
+        thinking_levels: Some(ThinkingLevels::default()),
+        provider_data: Some(Value::from(DISCOVERED_WINDOW)),
+        ..ModelInfo::id_only(DISCOVERED_MODEL_ID.into())
+    };
+    let providers = discovery_registry(info.clone());
+    let discovered = Model::from_info(DISCOVERY_PROVIDER, &info, &ModelTiers::default());
+    let mut settings = policy(false);
+    settings.model = discovered.clone();
+    forget(&mut settings.model);
+    let config = EffectiveAgentConfig::new(settings, AgentMode::Build);
+
+    let Some(ConfigChange::Refresh { replacement, .. }) =
+        smol::block_on(ConfigChange::rediscovered(&config, &providers))
+    else {
+        panic!("the forgotten field must be refreshed");
+    };
+    assert_eq!(
+        replacement.model.thinking_levels,
+        discovered.thinking_levels
+    );
+    assert_eq!(replacement.model.provider_data, discovered.provider_data);
 }
 
 /// A session coordinator whose root's explicit choices save the defaults

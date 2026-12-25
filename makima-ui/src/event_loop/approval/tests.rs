@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use makima_agent::actor::{
     ActorEvent, ActorStatus, AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch,
@@ -70,6 +71,9 @@ const PROVIDER_FAILURE: &str = "approval provider preparation failed";
 const GRAPH_SHUTDOWN_MSG: &str = "Implementation cannot start: agent graph is shutting down.";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const WAIT: Duration = Duration::from_secs(30);
+/// Longer than any test. The loop holds an approval back while a heartbeat is
+/// in flight, so a test that wants one starts it itself.
+const NO_HEARTBEAT: Duration = Duration::from_secs(60 * 60);
 const CHILD_COMMAND: &str = "/approval-child";
 const CHILD_PROMPT: &str = "gated managed child";
 const RESET_COMMAND: &str = "/approval-reset";
@@ -126,7 +130,7 @@ fn stage_with_picker(event_loop: &mut EventLoop<'_>, index: usize) {
         fast: true,
     });
     app.model_picker = ModelPicker::new(
-        Arc::clone(&app.available_models),
+        Arc::new(ArcSwapOption::empty()),
         Arc::new(offline_ids(&["anthropic", "openai"])),
         seeded(
             &[(
@@ -1234,6 +1238,7 @@ fn setup_with_registry(
     event_loop: &mut EventLoop<'_>,
     registry: Arc<ToolRegistry>,
 ) -> (usize, PathBuf, flume::Receiver<RecordedRequest>, PluginHost) {
+    event_loop.last_heartbeat = Instant::now() + NO_HEARTBEAT;
     let host = PluginHost::with_command_registry(
         BUNDLE,
         registry,
@@ -2319,7 +2324,7 @@ fn typed_draft_append_preserves_committed_selection(fresh: bool) {
         app.input_box.set_input(DRAFT.into());
         checkpoint(event_loop, index);
         assert_eq!(
-            event_loop.sessions[index].app.state.projection.draft(),
+            event_loop.sessions[index].app.state.projection.draft(None),
             Some(DRAFT)
         );
         assert_eq!(event_loop.sessions[index].id(), id);

@@ -213,9 +213,9 @@ M.def = {
   },
   list_models = M.list_models,
   fetch_usage = M.fetch_usage,
-  encode = function(body, request)
-    body.reasoning_effort =
-      thinking.effort(request.thinking, thinking.dialects.standard, thinking.max_budget(request.model))
+  thinking = thinking.dialects.standard,
+  encode = function(body, request, model)
+    body.reasoning_effort = compat.effort(M.def, request, model)
   end,
 }
 

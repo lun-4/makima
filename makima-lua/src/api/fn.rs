@@ -608,7 +608,7 @@ impl JobStore {
         }
     }
 
-    fn kill_all(&mut self) {
+    pub(crate) fn kill_all(&mut self) {
         for job in self.jobs.values_mut() {
             kill_job(job);
         }
@@ -1180,7 +1180,7 @@ fn winrestview(
     view: RestoredView,
 ) -> LuaResult<Pair<bool>> {
     let topline = view.topline.unwrap_or(DEFAULT_TOPLINE);
-    let scroll_top = topline.saturating_sub(1).clamp(0, u32::MAX.into()) as u32;
+    let scroll_top = topline.saturating_sub(1).clamp(0, i64::from(u32::MAX)) as u32;
     try_pair!(ui_send(tx.as_ref(), UiAction::WinRestView { scroll_top }));
     Ok((Some(true), None))
 }
@@ -1740,7 +1740,7 @@ mod tests {
     }
 
     #[test_case::test_case("{ topline = 12 }", 11 ; "explicit_topline")]
-    #[test_case::test_case("{ topline = 70001 }", 70_000 ; "past_u16")]
+    #[test_case::test_case("{ topline = 70001 }", 70_000 ; "topline_over_u16")]
     #[test_case::test_case("{}", 0 ; "missing_topline_defaults_to_first_line")]
     #[test_case::test_case("{ topline = -5 }", 0 ; "below_range_clamps_to_first_line")]
     fn winrestview_forwards_zero_based_scroll_top(arg: &str, expected: u32) {

@@ -1694,6 +1694,7 @@ local function list_picker_probe(events, items, opts)
   }
   local clock = { secs = LIST_PICKER_NOW, nanosecs = 0 }
   local snapshots, timeouts = {}, {}
+  local seen = { config = {} }
   local step = 0
   local function advance_clock(ms)
     clock.nanosecs = clock.nanosecs + ms * LIST_PICKER_NANOS_PER_MS
@@ -1712,19 +1713,26 @@ local function list_picker_probe(events, items, opts)
       end,
     }
   end
-  makima.ui.open_win = function()
+  makima.ui.open_win = function(_, win_opts)
+    seen.opened = win_opts
     return {
       width = 80,
       height = 20,
-      set_config = function() end,
-      set_cursor = function() end,
+      set_config = function(_, config)
+        for key, value in pairs(config) do
+          seen.config[key] = value
+        end
+      end,
+      set_cursor = function(_, row)
+        seen.cursor = row
+      end,
       close = function() end,
-      recv = function(_, timeout)
+      recv = function(win, timeout)
         timeouts[#timeouts + 1] = timeout or "blocking"
         step = step + 1
         local event = events[step]
         if type(event) == "function" then
-          return event(snapshots[#snapshots])
+          return event(snapshots[#snapshots], win)
         end
         if type(event) == "table" and event.advance_ms then
           advance_clock(event.advance_ms)
@@ -1736,8 +1744,47 @@ local function list_picker_probe(events, items, opts)
   local ok, result = pcall(ListPicker.open, items, opts)
   makima.ui.buf, makima.ui.open_win, makima.time.now = originals.buf, originals.open_win, originals.now
   assert(ok, tostring(result))
-  return result, snapshots, timeouts
+  return result, snapshots, timeouts, seen
 end
+
+local function list_picker_rows(count)
+  local items = {}
+  for i = 1, count do
+    items[i] = { label = "row " .. i, section = i <= 2 and "First" or "Second" }
+  end
+  return items
+end
+
+case("list_picker_opens_with_room_for_every_row", function()
+  local _, snapshots, _, seen = list_picker_probe({}, list_picker_rows(5))
+  eq(seen.opened.content_rows, #snapshots[1])
+end)
+
+case("list_picker_pins_every_row_of_a_wrapped_filter", function()
+  local events = { { type = "paste", text = "one\ntwo\nthree" } }
+  local _, snapshots, _, seen = list_picker_probe(events, list_picker_rows(5))
+  eq(seen.config.reserved_bottom, 3)
+  assert(span_text(snapshots[#snapshots][#snapshots[#snapshots]]):find("three", 1, true))
+end)
+
+case("list_picker_lays_out_its_rows_for_a_new_width", function()
+  local function resize(_, win)
+    win.width = 30
+    return { type = "resize" }
+  end
+  local _, snapshots = list_picker_probe({ resize }, list_picker_rows(5))
+  eq(makima.ui.display_width(span_text(snapshots[1][2])), 80)
+  eq(makima.ui.display_width(span_text(snapshots[#snapshots][2])), 30)
+end)
+
+case("list_picker_pages_by_the_height_of_its_window", function()
+  local items = {}
+  for i = 1, 50 do
+    items[i] = "row " .. i
+  end
+  local _, _, _, seen = list_picker_probe({ { type = "key", key = "pagedown" } }, items)
+  eq(seen.cursor, 19)
+end)
 
 case("list_picker_live_age_preserves_filter_and_confirmation", function()
   local items = {
@@ -1776,6 +1823,120 @@ case("list_picker_age_stays_separated_from_full_label", function()
   local lines = ListPicker._render_lines(items, 1, 16, "", reference)
   assert(span_text(lines[1]):find("… 9s", 1, true), "a budget-filling label keeps a gap before the age")
   assert(makima.ui.display_width(span_text(lines[1])) <= 16)
+end)
+
+case("list_picker_row_of_unknown_age_is_laid_out_like_the_others", function()
+  local ListPicker = require("makima.list_picker")
+  local long = string.rep("é", 100)
+  local lines = ListPicker._render_lines({
+    { label = long, detail = "+3 lines", age = false },
+    { label = long, age = false },
+  }, 1, 40, "", makima.time.at(LIST_PICKER_NOW))
+  assert(span_text(lines[1]):find("é… %+3 lines  $"), "a cut label leaves room for the detail")
+  assert(span_text(lines[2]):find("é…%s+$"), "a cut label is marked")
+  for _, line in ipairs(lines) do
+    eq(makima.ui.display_width(span_text(line)), 40)
+  end
+end)
+
+local CTRL_D = { type = "key", key = "ctrl+d" }
+local ENTER = { type = "key", key = "enter" }
+
+case("list_picker_next_keys_move_like_down", function()
+  local next_key = { type = "key", key = "ctrl+r" }
+  local opts = { next_keys = { "ctrl+r" } }
+  eq(list_picker_probe({ next_key, ENTER }, { "a", "b" }, opts).index, 2)
+  eq(list_picker_probe({ next_key, next_key, ENTER }, { "a", "b" }, opts).index, 1, "wraps like down")
+end)
+
+case("list_picker_filters_on_filter_text_instead_of_the_label", function()
+  local items = {
+    { label = "first", filter_text = "first line\nNEEDLE" },
+    { label = "needle" },
+    { label = "needle", filter_text = "other" },
+    { label = "first", filter_text = "first needle", section = "Group" },
+  }
+  local ListPicker = require("makima.list_picker")
+  local _, indices = ListPicker._filter_items(items, "needle")
+  eq(table.concat(indices, ","), "1,2,4")
+  _, indices = ListPicker._filter_items(items, "group needle")
+  eq(table.concat(indices, ","), "4", "the section is searched as well")
+end)
+
+case("list_picker_on_delete_drops_the_row_and_keeps_the_filter", function()
+  local items = { "other", "match a", "match b", "match c" }
+  local deleted = {}
+  local result, snapshots = list_picker_probe(
+    { { type = "paste", text = "match" }, { type = "key", key = "down" }, CTRL_D, CTRL_D, ENTER },
+    items,
+    {
+      on_delete = function(index)
+        deleted[#deleted + 1] = items[index]
+        return true
+      end,
+    }
+  )
+  eq(table.concat(deleted, ","), "match b")
+  eq(result.type, "choice")
+  eq(items[result.index], "match c", "the cursor stays where the deleted row was")
+  local last = {}
+  for i, line in ipairs(snapshots[#snapshots]) do
+    last[i] = span_text(line):match("^%s*(.-)%s*$")
+  end
+  eq(table.concat(last, "|"), "match a|match c|❯ match")
+end)
+
+-- Presses {gaps} ms apart, each measured from the press before it.
+local function delete_presses(gaps)
+  local presses = {}
+  for i, gap in ipairs(gaps) do
+    presses[i] = { type = "key", key = "ctrl+d", advance_ms = gap }
+  end
+  return presses
+end
+
+local function rows_left_after(gaps)
+  local items = { "a", "b", "c", "d" }
+  list_picker_probe(delete_presses(gaps), items, {
+    on_delete = function()
+      return true
+    end,
+  })
+  return table.concat(items, ",")
+end
+
+case("list_picker_held_delete_key_deletes_one_row", function()
+  eq(rows_left_after({ 0, 500, 30, 30, 30, 30, 30 }), "b,c,d", "held from the first press")
+  eq(rows_left_after({ 0, 200, 500, 30, 30, 30, 30 }), "b,c,d", "held from the press that deletes")
+  eq(rows_left_after({ 0, 500, 30, 30, 1000 }), "b,c,d", "the next row is not armed when the key is let go")
+end)
+
+case("list_picker_second_delete_is_as_quick_as_the_first", function()
+  eq(rows_left_after({ 0, 150, 150, 150 }), "c,d")
+  eq(rows_left_after({ 0, 500, 30, 30, 1000, 150 }), "c,d", "also after the key was held")
+end)
+
+case("list_picker_on_delete_can_refuse", function()
+  local items = { "kept" }
+  local result = list_picker_probe({ CTRL_D, CTRL_D, ENTER }, items, {
+    on_delete = function()
+      return false
+    end,
+  })
+  eq(result.type, "choice")
+  eq(#items, 1)
+end)
+
+case("list_picker_closes_once_every_item_is_deleted", function()
+  local function still_open()
+    error("the picker waits for a key with no item left")
+  end
+  local result = list_picker_probe({ CTRL_D, CTRL_D, still_open }, { "only" }, {
+    on_delete = function()
+      return true
+    end,
+  })
+  eq(result.type, "close")
 end)
 
 case("list_picker_static_items_keep_blocking_recv", function()

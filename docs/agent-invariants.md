@@ -68,12 +68,12 @@ These invariants cover the actor, manager and agent frontends as they are curren
 ## Managed concurrency and descendant waits
 
 43. `max_concurrent_agent_turns` limits executing managed turns across one graph. It does not count live agents or merely queued turns.
-44. Per-agent serialization stays in the actor. The manager limiter must not become a second scheduler.
+44. Per-agent serialization stays in the actor. The manager limiter orders only turns that wait for a permit, by agent depth and then by arrival, and must not become a second scheduler.
 45. Managed permit acquisition happens after actor active cancellation is installed and before backend execution. Cancellation while waiting for capacity must settle without entering the backend.
 46. While unsuspended, every opaque backend poll holds physical permit ownership for the entire poll. Capacity must not be released from underneath cleanup or a concurrent suspension race.
 47. A blocking parent wait may yield capacity only after validating active authority, descendant relationship, child actor identity, and ticket ownership.
 48. Multiple descendant waits from one parent share a reference-counted suspension. The first releases capacity; only the last retirement requires reacquisition.
-49. Suspension guard drop is synchronous and non-blocking. The managed execution poll gate is the only authority that reacquires the semaphore.
+49. Suspension guard drop is synchronous and non-blocking. The managed execution poll gate is the only authority that reacquires the permit.
 50. A completed child waiter must not resume Lua/model/tool continuation until the parent lease reports ownership restored.
 51. Dropping or timing out a wait ends its watcher, never the child.
 52. A wait without a current managed invocation uses an ordinary exact-ticket wait and yields no parent permit.
@@ -111,8 +111,9 @@ These invariants cover the actor, manager and agent frontends as they are curren
 75. Session saves write v3; v2 import has no downgrade path. The first v3 release writes an empty header feature set. Unknown versions, unsupported feature names, and complete unsupported record schemas fail closed.
 76. History epochs are opaque ordered identities within one namespace. Import remints distinct saved epochs while preserving order, equality, and all retained references. Independent imported namespaces must never be merged by equal raw epoch numbers.
 
-77. One `SessionWriter` per open saved session appends records in sequence order and acknowledges durability after fsync. Write failures retain pending records for retry. A torn final line is discarded before appending again. Compaction and forks cannot rewrite complete message records.
+77. One `SessionWriter` per open saved session appends records in sequence order and acknowledges durability after fsync. A new session reaches the store with its first content, never empty. Write failures retain pending records for retry. A torn final line is discarded before appending again. Compaction and forks cannot rewrite complete message records.
 78. Rewind requires the selected agent to be idle. It holds that agent's idle guard and appends a fork with a stable target and a stored note. The fork changes only that agent's conversation and pending input. Other agents are unaffected. Non-conversation state retains its latest revision, and child-report delivery dispositions do not roll back.
+    - A [resend](agent-system.md#resend) requires an idle agent too. Its turn drops only what follows the last request, and saves that only together with what takes its place. It never drops accepted input, never reruns a finished tool round, and never adds a message to the request it repeats.
 
 ## Frontend boundary
 

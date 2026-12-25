@@ -171,6 +171,9 @@ pub struct MessagesPanel {
     /// The (agent, labels version, message count) the labels were last
     /// applied for.
     label_sync: Option<(AgentId, u64, usize)>,
+    /// The row of the latest cancel notice, for the input that the cancelled
+    /// run reports only afterwards.
+    cancel_notice: Option<usize>,
 }
 
 impl MessagesPanel {
@@ -198,7 +201,7 @@ impl MessagesPanel {
                 ms,
             ),
             started_at: Instant::now(),
-            scroll_top: 0,
+            scroll_top: u32::MAX,
             auto_scroll: true,
             viewport_height: 24,
             viewport_width: crossterm::terminal::size()
@@ -244,6 +247,7 @@ impl MessagesPanel {
             rebake_requested: HashMap::new(),
             prompt_progress: None,
             label_sync: None,
+            cancel_notice: None,
         }
     }
 
@@ -262,6 +266,21 @@ impl MessagesPanel {
         self.messages.push(msg);
     }
 
+    pub fn push_cancel_notice(&mut self, text: String) {
+        self.cancel_notice = Some(self.messages.len());
+        self.push(DisplayMessage::new(DisplayRole::Error, text));
+    }
+
+    /// Does nothing once the chat was reloaded: its rows then come from the
+    /// history, which has the message.
+    pub fn insert_above_cancel_notice(&mut self, msg: DisplayMessage) {
+        if let Some(row) = &mut self.cancel_notice {
+            self.messages.insert(*row, msg);
+            *row += 1;
+            self.cache.clear();
+        }
+    }
+
     pub fn annotate_last_user_message(&mut self, annotation: String) {
         if let Some(message) = self
             .messages
@@ -277,7 +296,7 @@ impl MessagesPanel {
     /// Puts {agent}'s labels on its assistant and thinking messages and on
     /// the streaming reply, asking {labels} for any it has not cached.
     pub(crate) fn sync_labels(&mut self, agent: AgentId, labels: &mut MessageLabels) -> Dirty {
-        let state = (agent, labels.version(), self.messages.len());
+        let state = (agent, labels.version(agent), self.messages.len());
         if self.label_sync == Some(state) {
             return Dirty::NO;
         }
@@ -323,6 +342,10 @@ impl MessagesPanel {
         dirty
     }
 
+    pub fn messages(&self) -> &[DisplayMessage] {
+        &self.messages
+    }
+
     pub fn load_messages(&mut self, mut msgs: Vec<DisplayMessage>) {
         for msg in &mut msgs {
             if matches!(msg.role, DisplayRole::Thinking) {
@@ -341,6 +364,7 @@ impl MessagesPanel {
         self.highlight_row = None;
         self.thinking_collapsed = self.default_thinking_collapsed;
         self.label_sync = None;
+        self.cancel_notice = None;
         for msg in &mut self.messages {
             watch_running(msg, &mut self.live_bufs, &mut self.backgrounded_tools);
         }
@@ -590,10 +614,15 @@ impl MessagesPanel {
     }
 
     pub fn stream_reset(&mut self) {
+        self.drop_stream();
+        self.cancel_in_progress();
+    }
+
+    /// Drops the reply that streams, and leaves the calls as they are.
+    pub fn drop_stream(&mut self) {
         self.streaming_thinking.clear();
         self.streaming_text.clear();
         self.thinking_collapsed = self.default_thinking_collapsed;
-        self.cancel_in_progress();
     }
 
     /// Fails the calls of a turn that ended without waiting for them.
@@ -864,13 +893,6 @@ impl MessagesPanel {
 
     pub fn set_accent(&mut self, color: ratatui::style::Color) {
         self.accent.set(color);
-    }
-
-    /// The document row drawn at screen row {row}. A restored offset can lie
-    /// past the end until the next `view`.
-    fn doc_row(&self, row: u16, area: Rect) -> u32 {
-        self.scroll_top
-            .saturating_add(row.saturating_sub(area.y).into())
     }
 
     /// The segment drawn at screen row {row}, and the document row it starts on.
@@ -1537,7 +1559,7 @@ impl MessagesPanel {
             );
         }
 
-        self.scrollbar_hit = if total_lines > area.height.into() {
+        self.scrollbar_hit = if total_lines > u32::from(area.height) {
             render_vertical_scrollbar(frame, area, total_lines, self.scroll_top)
         } else {
             None
@@ -1546,7 +1568,18 @@ impl MessagesPanel {
 
     fn max_scroll(&self) -> u32 {
         self.last_total_lines
-            .saturating_sub(self.viewport_height.into())
+            .saturating_sub(u32::from(self.viewport_height))
+    }
+
+    /// `scroll_top` can sit past the end until the next `view` resolves it
+    /// against the current line count.
+    fn clamped_scroll_top(&self) -> u32 {
+        self.scroll_top.min(self.max_scroll())
+    }
+
+    /// The document row drawn at screen row {row}.
+    fn doc_row(&self, row: u16, area: Rect) -> u32 {
+        self.clamped_scroll_top() + u32::from(row.saturating_sub(area.y))
     }
 
     pub fn scroll_top(&self) -> u32 {
@@ -1565,12 +1598,10 @@ impl MessagesPanel {
         self.last_total_lines
     }
 
-    /// Backs `makima.fn.winsaveview`. The clamp matters: a pinned or restored
-    /// `scroll_top` can sit past the end until the next `view` resolves it
-    /// against the current line count.
+    /// Backs `makima.fn.winsaveview`.
     pub fn win_view(&self) -> WinView {
         WinView {
-            scroll_top: self.scroll_top.min(self.max_scroll()),
+            scroll_top: self.clamped_scroll_top(),
             line_count: self.last_total_lines,
             height: self.viewport_height,
             auto_scroll: self.auto_scroll,
@@ -2163,7 +2194,7 @@ impl MessagesPanel {
     fn resolve_scroll(&mut self, width: u16, streaming_sum: u32, has_selection: bool) -> u32 {
         let total_lines = self.cache.total_height(width) + streaming_sum;
         self.last_total_lines = total_lines;
-        let max_scroll = total_lines.saturating_sub(self.viewport_height.into());
+        let max_scroll = self.max_scroll();
         self.scroll_top = self.scroll_top.min(max_scroll);
         if !has_selection {
             if self.scroll_top >= max_scroll {

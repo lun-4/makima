@@ -7,6 +7,7 @@ use arc_swap::ArcSwap;
 use makima_agent::{AgentRef, SharedBuf};
 use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArgument};
 use makima_domain::id::MakimaId;
+use makima_storage::store::HistoryEntry;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
 use strum::{EnumString, VariantNames};
@@ -14,6 +15,7 @@ use strum::{EnumString, VariantNames};
 use crate::api::top::NoticeLevel;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
+use crate::api::util::window::WindowKind;
 
 pub(crate) use crate::ui_sink::NO_UI_ERR;
 
@@ -133,6 +135,7 @@ pub(crate) struct CommandEntry {
     pub description: Arc<str>,
     pub arguments: CommandArguments,
     pub tui_only: bool,
+    pub wakes_agent: bool,
     pub argument_completions: Vec<Option<ArgumentCompletion>>,
 }
 
@@ -216,6 +219,14 @@ impl Border {
             "single" => Self::Single,
             "double" => Self::Double,
             _ => Self::Rounded,
+        }
+    }
+
+    /// Cells both sides take together.
+    pub fn thickness(self) -> u16 {
+        match self {
+            Self::None => 0,
+            Self::Single | Self::Double | Self::Rounded => 2,
         }
     }
 }
@@ -310,6 +321,11 @@ impl TitlePos {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloatConfig {
+    /// Lets [`WindowSize`](crate::WindowSize) decide the size and centers the
+    /// window. Open time only, so no patch field.
+    pub kind: Option<WindowKind>,
+    /// Rows a window with a `kind` makes room for when its buffer has fewer.
+    pub content_rows: usize,
     pub width: Dimension,
     pub height: Dimension,
     pub row: Option<i16>,
@@ -335,6 +351,8 @@ pub struct FloatConfig {
 impl Default for FloatConfig {
     fn default() -> Self {
         Self {
+            kind: None,
+            content_rows: 0,
             width: Dimension::Percent(60),
             height: Dimension::Percent(70),
             row: None,
@@ -364,10 +382,19 @@ macro_rules! apply_opt {
 }
 
 impl FloatConfig {
+    /// The height a window with a `kind` needs for a buffer of {lines}, border
+    /// included.
+    pub fn content_height(&self, lines: usize) -> u16 {
+        u16::try_from(self.content_rows.max(lines))
+            .unwrap_or(u16::MAX)
+            .saturating_add(self.border.thickness())
+    }
+
     pub fn apply_patch(&mut self, patch: FloatConfigPatch) {
         apply_opt!(
             self,
             patch,
+            content_rows,
             width,
             height,
             row,
@@ -391,6 +418,7 @@ impl FloatConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FloatConfigPatch {
+    pub content_rows: Option<usize>,
     pub width: Option<Dimension>,
     pub height: Option<Dimension>,
     pub row: Option<Option<i16>>,
@@ -411,10 +439,21 @@ pub struct FloatConfigPatch {
 }
 
 pub enum WinEvent {
-    Key { key: String },
-    Resize { width: u16, height: u16 },
-    Paste { text: String },
-    Click { row: u16, col: u16 },
+    Key {
+        key: String,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+    },
+    Paste {
+        text: String,
+    },
+    /// `row` is a line of the buffer, `col` a column on the screen.
+    Click {
+        row: u32,
+        col: u16,
+    },
     Close,
 }
 
@@ -540,6 +579,8 @@ pub enum BuiltinAction {
     ThinkingMenu,
     PermissionMenu,
     ResumeAutoScroll,
+    HistoryPrev,
+    HistoryNext,
 }
 
 pub enum UiAction {
@@ -592,6 +633,22 @@ pub enum UiAction {
     WinRestView {
         scroll_top: u32,
     },
+    /// Switches the focused session to this agent's chat.
+    FocusAgent(makima_agent::AgentId),
+    /// Answers with the stored prompts, oldest first.
+    ListInputHistory {
+        reply_tx: flume::Sender<Result<Arc<Vec<HistoryEntry>>, String>>,
+    },
+    /// Without a target, the input of the focused session gets the prompt.
+    RecallInputHistory {
+        target: Option<AgentRef>,
+        id: u64,
+        reply_tx: flume::Sender<Result<(), String>>,
+    },
+    RemoveInputHistory {
+        id: u64,
+        reply_tx: flume::Sender<Result<bool, String>>,
+    },
     /// `anchor` is the handle of the bar item a menu opens next to.
     Builtin {
         action: BuiltinAction,
@@ -641,6 +698,22 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    #[test_case(Border::Rounded, 0, 5 => 7 ; "buffer_and_border")]
+    #[test_case(Border::None, 0, 5 => 5 ; "without_a_border")]
+    #[test_case(Border::Rounded, 9, 5 => 11 ; "asks_for_more_than_the_buffer")]
+    fn a_window_needs_its_rows_and_its_border(
+        border: Border,
+        content_rows: usize,
+        lines: usize,
+    ) -> u16 {
+        let config = FloatConfig {
+            border,
+            content_rows,
+            ..FloatConfig::default()
+        };
+        config.content_height(lines)
+    }
+
     #[test_case("plan_submit", BuiltinAction::PlanSubmit ; "plan_submit")]
     #[test_case("show_all_thinking", BuiltinAction::ShowAllThinking ; "show_all_thinking")]
     #[test_case("collapse_all_thinking", BuiltinAction::CollapseAllThinking ; "collapse_all_thinking")]
@@ -648,6 +721,8 @@ mod tests {
     #[test_case("thinking_menu", BuiltinAction::ThinkingMenu ; "thinking_menu")]
     #[test_case("permission_menu", BuiltinAction::PermissionMenu ; "permission_menu")]
     #[test_case("resume_auto_scroll", BuiltinAction::ResumeAutoScroll ; "resume_auto_scroll")]
+    #[test_case("history_prev", BuiltinAction::HistoryPrev ; "history_prev")]
+    #[test_case("history_next", BuiltinAction::HistoryNext ; "history_next")]
     fn builtin_action_parses_from_lua_name(name: &str, expected: BuiltinAction) {
         assert_eq!(name.parse::<BuiltinAction>(), Ok(expected));
     }

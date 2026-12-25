@@ -2241,13 +2241,10 @@ fn exec_bash_real(
     };
     smol::block_on(session.set_option(YOLO_OPTION_ID, yolo)).unwrap();
     host.event_handle()
-        .install_orchestration_services(Arc::new(AgentOrchestration::bind_root(
-            Arc::default(),
-            TrustedTarget {
-                target: root.clone(),
-                template,
-            },
-        )));
+        .install_orchestration_services(Arc::new(AgentOrchestration::bind_root(TrustedTarget {
+            target: root.clone(),
+            template,
+        })));
     host.wait_for_worker_barrier_for_test();
     let ticket = root
         .actor()

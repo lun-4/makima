@@ -33,6 +33,14 @@ local function dense(questions, answers)
   return out
 end
 
+local function answered(questions, answers, feedback, opts)
+  return {
+    llm_output = QuestionHelpers.format_answers(questions, answers, feedback),
+    state = { answers = answers, feedback = feedback },
+    body = QuestionHelpers.render_card(questions, answers, opts, feedback),
+  }
+end
+
 makima.api.register_tool({
   name = "question",
   resumable = true,
@@ -101,12 +109,7 @@ makima.api.register_tool({
           body = QuestionHelpers.render_card(questions, nil, opts),
         }
       end
-      local answers = payload.answers or {}
-      return {
-        llm_output = QuestionHelpers.format_answers(questions, answers),
-        state = { answers = answers },
-        body = QuestionHelpers.render_card(questions, answers, opts),
-      }
+      return answered(questions, payload.answers or {}, payload.feedback, opts)
     end
     if mode == "headless" then
       return {
@@ -122,12 +125,7 @@ makima.api.register_tool({
         body = QuestionHelpers.render_card(questions, nil, opts),
       }
     end
-    local answers = dense(questions, result.answers)
-    return {
-      llm_output = QuestionHelpers.format_answers(questions, answers),
-      state = { answers = answers },
-      body = QuestionHelpers.render_card(questions, answers, opts),
-    }
+    return answered(questions, dense(questions, result.answers), result.feedback, opts)
   end,
   -- No state means a session older than the card: its output is the markdown
   -- list the tool used to return.
@@ -137,6 +135,6 @@ makima.api.register_tool({
     if not state then
       return ToolView.restore_markdown(output, is_error, opts)
     end
-    return QuestionHelpers.render_card(normalize(input.questions), state.answers, opts)
+    return QuestionHelpers.render_card(normalize(input.questions), state.answers, opts, state.feedback)
   end,
 })

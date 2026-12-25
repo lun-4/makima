@@ -10,7 +10,9 @@ use makima_agent::DoneReason;
 use makima_agent::calls::{CallRef, saved_end};
 use makima_agent::tools::ToolRegistry;
 use makima_agent::types::{ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent};
-use makima_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
+use makima_providers::{
+    ContentBlock as MsgBlock, ImageMediaType, ImageSource, Message, Role as MsgRole,
+};
 use makima_storage::calls::{SavedCall, SavedCalls};
 use serde_json::Value;
 
@@ -86,6 +88,32 @@ pub fn text_delta(text: &str) -> SessionUpdate {
     SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
         text.to_string(),
     ))))
+}
+
+/// A message the client has not shown yet, as a replay sends it.
+pub fn user_message(text: String, images: Vec<ImageSource>) -> Vec<SessionUpdate> {
+    user_updates(&Message::user_with_images(text, images)).collect()
+}
+
+fn user_updates(msg: &Message) -> impl Iterator<Item = SessionUpdate> {
+    let text = msg
+        .user_text()
+        .map(|text| ContentBlock::Text(TextContent::new(text.to_string())));
+    let images = msg.content.iter().filter_map(|block| match block {
+        MsgBlock::Image { source } => Some(ContentBlock::Image(ImageContent::new(
+            source.data.to_string(),
+            mime_type(&source.media_type),
+        ))),
+        _ => None,
+    });
+    text.into_iter()
+        .chain(images)
+        .map(|content| SessionUpdate::UserMessageChunk(ContentChunk::new(content)))
+}
+
+/// A failed turn as a message of its own, apart from the reply after it.
+pub fn turn_failure(message: &str) -> SessionUpdate {
+    text_delta(&format!("The turn failed: {message}\n\n"))
 }
 
 pub fn thinking_delta(text: &str) -> SessionUpdate {
@@ -443,25 +471,9 @@ struct Replay<'a> {
 }
 
 impl<'a> Replay<'a> {
-    fn user(&mut self, msg: &'a Message) {
-        if msg.is_observation() {
-            return;
-        }
-        if let Some(text) = msg.user_text() {
-            self.updates
-                .push(SessionUpdate::UserMessageChunk(ContentChunk::new(
-                    ContentBlock::Text(TextContent::new(text.to_string())),
-                )));
-        }
-        for block in &msg.content {
-            if let MsgBlock::Image { source } = block {
-                let image =
-                    ImageContent::new(source.data.to_string(), mime_type(&source.media_type));
-                self.updates
-                    .push(SessionUpdate::UserMessageChunk(ContentChunk::new(
-                        ContentBlock::Image(image),
-                    )));
-            }
+    fn user(&mut self, msg: &Message) {
+        if !msg.is_observation() {
+            self.updates.extend(user_updates(msg));
         }
     }
 
@@ -681,7 +693,6 @@ mod tests {
 
     use makima_agent::calls::INTERRUPTED_TEXT;
     use makima_domain::ModelId;
-    use makima_providers::ImageSource;
     use makima_storage::calls::{CallEnd, CallOp, CallStart};
     use serde_json::json;
     use test_case::test_case;

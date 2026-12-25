@@ -195,7 +195,6 @@ fn model_footer_enter_does_not_answer_active_permission_confirmation() {
         answer.key(),
         makima_config::ToolKey::native(PERM_TOOL),
         vec![PERM_SCOPE.into()],
-        false,
     );
     app.active_input = Some(InputKind::Permission);
     assert!(app.update(Msg::Key(key(KeyCode::Char('a')))).is_empty());
@@ -334,17 +333,17 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
 }
 
 #[test]
-fn draft_and_committed_mode_count_as_content() {
+fn draft_and_committed_mode_are_not_blank() {
     let mut app = test_app();
-    assert!(!app.has_content());
+    assert!(app.is_blank());
     app.update(Msg::Key(key(KeyCode::Char('x'))));
     app.persist_input();
     app.refresh_session_projection();
-    assert!(app.has_content());
+    assert!(!app.is_blank());
     app.update(Msg::Key(key(KeyCode::Backspace)));
     app.persist_input();
     app.refresh_session_projection();
-    assert!(!app.has_content());
+    assert!(app.is_blank());
 
     set_root_mode(&mut app, Mode::from_id("plan"));
     let root = app
@@ -357,7 +356,7 @@ fn draft_and_committed_mode_count_as_content() {
         session.replace_agent_revisions(snapshot.agent_revisions.to_vec());
     });
     assert!(app.state.plan.path().is_some());
-    assert!(app.has_content());
+    assert!(!app.is_blank());
 }
 
 #[test]

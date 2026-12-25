@@ -4,6 +4,7 @@
 //! returns with a response. [`ContextGauge`] carries one session's running
 //! total, so a measurement is never re-derived from an estimate.
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::image::{ImageLimits, expected_images, longest_side};
@@ -84,7 +85,7 @@ pub fn estimate_overhead_tokens(system: &str, tools: &Value) -> u32 {
 
 /// Serialized length without building the string, since this runs over the
 /// whole transcript and the tool catalog before every request.
-fn json_len(value: &Value) -> usize {
+pub fn json_len<T: Serialize>(value: &T) -> usize {
     struct Counter(usize);
     impl std::io::Write for Counter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

@@ -1,3 +1,5 @@
+use std::mem;
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -10,9 +12,9 @@ use ratatui_image::{
 };
 
 use super::mark::{GUTTER, Mark};
-use super::segment::RowWalk;
 use crate::components::scrollbar::saturating_u16;
 use crate::terminal_image::InlineImage;
+use crate::wrap;
 
 pub(super) struct RenderCursor {
     skip: u32,
@@ -54,6 +56,21 @@ impl RenderCursor {
         self.y >= self.bottom
     }
 
+    /// The rows to leave out at the top of an item of `height` rows, or `None`
+    /// when the whole item is scrolled past.
+    fn skip_into(&mut self, height: u32) -> Option<u32> {
+        if self.skip >= height {
+            self.skip -= height;
+            return None;
+        }
+        Some(mem::take(&mut self.skip))
+    }
+
+    /// How many of an item's `rows` fit below what is already drawn.
+    fn visible_rows(&self, rows: u32) -> u16 {
+        saturating_u16(rows).min(self.bottom.saturating_sub(self.y))
+    }
+
     /// `visible` is false while an overlay covers the transcript. The encoded
     /// protocol is kept either way: releasing it here would re-decode and
     /// re-transmit every image each time a permission prompt opens and closes.
@@ -76,10 +93,6 @@ impl RenderCursor {
             image.prepare(picker, viewport.width);
         }
         let height = image.height();
-        if self.skip >= u32::from(height) {
-            self.skip -= u32::from(height);
-            return;
-        }
         let Some(protocol) = image.protocol(viewport.width) else {
             let fallback = image.fallback().map(Line::from);
             let decor = Decor {
@@ -89,8 +102,10 @@ impl RenderCursor {
             self.render(fallback.as_slice(), height.into(), decor, frame);
             return;
         };
-        let skip = self.skip as u16;
-        let visible_rows = (height - skip).min(self.bottom.saturating_sub(self.y));
+        let Some(skip) = self.skip_into(height.into()) else {
+            return;
+        };
+        let visible_rows = self.visible_rows(u32::from(height) - skip);
         let area = Rect::new(viewport.x, self.y, viewport.width, visible_rows);
         if let SlicedProtocol::Sliced(rows) = protocol {
             // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
@@ -99,7 +114,7 @@ impl RenderCursor {
             // into the segments below. Placing each row ourselves cannot overdraw.
             for (offset, row) in rows
                 .iter()
-                .skip(skip.into())
+                .skip(skip as usize)
                 .take(visible_rows as usize)
                 .enumerate()
             {
@@ -112,22 +127,17 @@ impl RenderCursor {
             let position = SignedPosition::from((0, -(skip as i16)));
             frame.render_widget(SlicedImage::new(protocol, position), area);
         }
-        self.skip = 0;
         self.y += visible_rows;
     }
 
-    /// Draws the rows of `lines` that are on screen. ratatui scrolls by `u16`,
-    /// so drawing starts at the source line on top of the screen, and what is
-    /// left to scroll lies within that line.
     pub fn render(&mut self, lines: &[Line<'static>], h: u32, decor: Decor, frame: &mut Frame) {
-        if self.skip >= h {
-            self.skip -= h;
+        let Some(skip) = self.skip_into(h) else {
             return;
-        }
+        };
         if self.past_bottom() {
             return;
         }
-        let visible_h = (h - self.skip).min(u32::from(self.bottom - self.y)) as u16;
+        let visible_h = self.visible_rows(h - skip);
         let viewport = indented(self.viewport, decor.indent);
         let seg_area = Rect::new(viewport.x, self.y, viewport.width, visible_h);
         let gutter = Rect {
@@ -140,25 +150,22 @@ impl RenderCursor {
             width: GUTTER + decor.indent,
             ..seg_area
         };
-        let mut walk = RowWalk::new(lines, self.skip, viewport.width);
-        let first_line = walk.line().unwrap_or(lines.len());
-        let (mut lines, clipped) = walk
-            .next_chunk_covering(self.skip..self.skip + u32::from(visible_h))
-            .map_or((Vec::new(), 0), |(lines, clipped)| {
-                (lines.to_vec(), saturating_u16(clipped as usize))
-            });
+        let (visible, scroll) = wrap::window(lines, viewport.width, skip, visible_h);
+        let mut lines = visible.to_vec();
         let mut base = decor.style.unwrap_or_default();
         if decor.highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
         frame.buffer_mut().set_style(left_of_text, base);
         if let Some(mark) = decor.mark {
-            if first_line == 0
+            // Every line takes a row, so with all of `skip` left to scroll the
+            // window starts at the first line.
+            if u32::from(scroll) == skip
                 && let Some(line) = lines.first_mut()
             {
                 mark.paint_label(line);
             }
-            if self.skip == 0 {
+            if skip == 0 {
                 frame.render_widget(mark.gutter(), gutter);
             }
         }
@@ -166,10 +173,9 @@ impl RenderCursor {
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
                 .style(base)
-                .scroll((clipped, 0)),
+                .scroll((scroll, 0)),
             seg_area,
         );
-        self.skip = 0;
         self.y += visible_h;
     }
 }
@@ -233,7 +239,7 @@ mod tests {
             })?
             .buffer
             .clone();
-        let mut cursor = RenderCursor::new(TOP_SKIP.into(), VIEWPORT);
+        let mut cursor = RenderCursor::new(u32::from(TOP_SKIP), VIEWPORT);
         terminal.draw(|frame| {
             let before = frame.buffer_mut().clone();
             cursor.render_image(&mut image, Some(&picker), true, 0, frame);

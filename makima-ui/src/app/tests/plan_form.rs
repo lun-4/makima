@@ -1,10 +1,12 @@
 use super::*;
 use crate::BUNDLE;
+use crate::app::session::DRAFT_SAVE_PAUSE;
 use makima_lua::InputPrefix;
 use test_case::test_case;
 
 /// Long enough that a second Esc always lands in the double-Esc window.
 const LONG_FLASH_MS: u64 = 3_600_000;
+const EDITED_STORED_PROMPT: &str = "a prompt from an earlier run!";
 
 #[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
 #[test_case(Mode::Build, false ; "build_mode_tooldone_no_form")]
@@ -741,7 +743,6 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
             app.permission_prompt.open(
                 makima_config::ToolKey::native("bash"),
                 vec!["execute".into()],
-                false,
             );
             app.active_input = Some(InputKind::Permission);
         }
@@ -1386,7 +1387,6 @@ fn subagent_history_finishes_workflow_chat() {
         1,
     ));
     assert!(app.chats[1].is_finished());
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
 #[test]
@@ -1440,7 +1440,6 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
         identity: Some(work_identity(1)),
     })));
     assert!(app.chats[1].is_finished());
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
 #[test]
@@ -1479,7 +1478,7 @@ fn outer_task_done_does_not_duplicate_stamped_child_completion() {
     }))));
 
     assert_eq!(app.chats[1].message_count(), count_after_outcome);
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
+    assert_eq!(app.chats[1].last_message_text(), "answer");
 }
 
 #[test]
@@ -1673,7 +1672,6 @@ fn ctrl_c_denies_permission_prompt() {
     app.permission_prompt.open(
         makima_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        false,
     );
     app.active_input = Some(InputKind::Permission);
     assert!(app.permission_prompt.is_open());
@@ -1820,11 +1818,8 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
     open_split_window(&mut app, makima_lua::Split::Below);
     open_split_window(&mut app, makima_lua::Split::Left);
     open_split_window(&mut app, makima_lua::Split::Above);
-    app.permission_prompt.open(
-        makima_config::ToolKey::native("bash"),
-        vec!["ls".into()],
-        false,
-    );
+    app.permission_prompt
+        .open(makima_config::ToolKey::native("bash"), vec!["ls".into()]);
     app.active_input = Some(InputKind::Permission);
 
     let (_msg, _bottom, _status, _input, splits) = app.layout_geometry(TEST_AREA);
@@ -1856,13 +1851,102 @@ fn main_child_input_interaction_parity(child: bool) {
 }
 
 #[test]
-fn shared_draft_survives_focus_switch() {
+fn each_chat_gets_its_own_input_back() {
     let mut app = app_with_subagent();
-    app.update(Msg::Paste("shared draft".into()));
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.update(Msg::Key(key(KeyCode::Left)));
+    with_image(&mut app);
+    let cursor = app.input_box.buffer.cursor_byte_offset();
+
     app.run_builtin(BuiltinAction::NextChat);
-    assert_eq!(app.input_box.buffer.value(), "shared draft");
+    assert!(app.input_box.is_empty());
+    app.update(Msg::Paste(UNSENT_DRAFT.into()));
+
     app.run_builtin(BuiltinAction::PrevChat);
-    assert_eq!(app.input_box.buffer.value(), "shared draft");
+    assert_eq!(app.input_box.buffer.value(), TYPED_DRAFT);
+    assert_eq!(app.input_box.buffer.cursor_byte_offset(), cursor);
+    assert_eq!(app.input_box.take_pending_images().len(), 1);
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert_eq!(app.input_box.buffer.value(), "");
+
+    app.run_builtin(BuiltinAction::NextChat);
+    assert_eq!(app.input_box.buffer.value(), UNSENT_DRAFT);
+}
+
+#[test]
+fn a_recall_over_a_draft_comes_back_with_its_chat() {
+    let mut app = app_with_subagent();
+    app.input_box.record_and_discard(STORED_PROMPT.into());
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.update(Msg::Key(key(KeyCode::Left)));
+    with_image(&mut app);
+    let cursor = app.input_box.buffer.cursor_byte_offset();
+    app.update(Msg::Key(key(KeyCode::Up)));
+
+    app.run_builtin(BuiltinAction::NextChat);
+    assert!(app.input_box.is_empty());
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert!(app.input_box.is_empty(), "the draft of another chat");
+    app.update(Msg::Paste(UNSENT_DRAFT.into()));
+    app.run_builtin(BuiltinAction::PrevChat);
+
+    assert_eq!(app.input_box.buffer.value(), STORED_PROMPT);
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert_eq!(app.input_box.buffer.value(), TYPED_DRAFT);
+    assert_eq!(app.input_box.buffer.cursor_byte_offset(), cursor);
+    assert_eq!(app.input_box.take_pending_images().len(), 1);
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert_eq!(app.input_box.buffer.value(), "");
+}
+
+/// Its agent took a while to wake, and the user went on in another chat.
+#[test]
+fn a_recall_sent_from_a_parked_chat_brings_its_draft_back() {
+    let mut app = app_with_subagent();
+    app.input_box.record_and_discard(STORED_PROMPT.into());
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.update(Msg::Key(key(KeyCode::Up)));
+    app.run_builtin(BuiltinAction::NextChat);
+    app.update(Msg::Paste(UNSENT_DRAFT.into()));
+
+    let sent = Submission {
+        text: STORED_PROMPT.into(),
+        images: Vec::new(),
+    };
+    app.accept_submission_in(None, &sent);
+
+    assert_eq!(app.input_box.buffer.value(), UNSENT_DRAFT);
+    app.run_builtin(BuiltinAction::PrevChat);
+    assert_eq!(app.input_box.buffer.value(), TYPED_DRAFT);
+}
+
+#[test]
+fn switching_chats_closes_the_command_palette() {
+    let mut app = app_with_subagent();
+    type_slash(&mut app);
+    assert!(app.command_palette.is_active());
+    app.run_builtin(BuiltinAction::NextChat);
+    assert!(!app.command_palette.is_active());
+}
+
+#[test]
+fn submitting_clears_the_draft_of_its_own_chat() {
+    let mut app = streaming_app();
+    let (child, child_input) = spawn_input_child(&mut app, TASK_ID, SUBAGENT_NAME);
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    focus_chat(&mut app, 1, &child);
+    app.update(Msg::Paste(UNSENT_DRAFT.into()));
+    app.persist_input();
+    app.refresh_session_projection();
+    let typed = app.session_projection();
+    assert_eq!(typed.draft(Some(child.id())), Some(UNSENT_DRAFT));
+
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(received_input(&child_input).message, UNSENT_DRAFT);
+    app.refresh_session_projection();
+    let sent = app.session_projection();
+    assert_eq!(sent.draft(Some(child.id())), None);
+    assert_eq!(sent.draft(None), Some(TYPED_DRAFT));
 }
 
 #[test_case(false; "idle_root")]
@@ -1875,7 +1959,7 @@ fn focused_agent_status_independent_of_root(root_busy: bool) {
         Status::Idle
     };
     assert!(app.focused_streaming());
-    app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
+    app.chats[1].finish();
     assert!(!app.focused_streaming());
 }
 
@@ -1883,11 +1967,13 @@ fn focused_agent_status_independent_of_root(root_busy: bool) {
 #[test_case(100, 35; "large")]
 fn focused_agent_render_layout_matrix(width: u16, height: u16) {
     let mut app = app_with_subagent();
-    app.input_box.set_input("shared\nmultiline".into());
     let area = Rect::new(0, 0, width, height);
-    let main = app.layout_geometry(area);
-    app.active_chat = 1;
-    let child = app.layout_geometry(area);
+    let [main, child] = [0, 1].map(|chat| {
+        app.active_chat = chat;
+        app.sync_focused_queue();
+        app.input_box.set_input("shared\nmultiline".into());
+        app.layout_geometry(area)
+    });
     assert_eq!(
         (main.0, main.1, main.2, main.3),
         (child.0, child.1, child.2, child.3)
@@ -1934,7 +2020,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                         };
                         app.active_chat = usize::from(child);
                         if !selected_busy {
-                            app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
+                            app.chats[1].finish();
                         }
                         app.sync_focused_queue();
                         if child && selected_busy {
@@ -1963,7 +2049,9 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             }
                             RenderSurface::Permission => {
                                 let mut demand = bash_perm_demand();
-                                demand.perm.as_mut().unwrap().is_subagent = child;
+                                let asker = app.chats[app.active_chat].agent_id.unwrap();
+                                demand.perm.as_mut().unwrap().ask =
+                                    AnswerRouter::default().register(asker).key();
                                 assert!(!app.begin_input_demand(demand));
                                 assert!(app.permission_active());
                             }
@@ -1995,22 +2083,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             .into_iter()
                             .skip(start as usize)
                             .take(geometry.2.y.saturating_sub(start) as usize)
-                            .map(|row| {
-                                let row = if row.contains("[subtask] ") {
-                                    let mut normalized = row.replace("[subtask] ", "");
-                                    if let Some(border) = normalized.rfind('│') {
-                                        normalized.insert_str(border, "          ");
-                                    }
-                                    normalized
-                                } else { row };
-                                row.replace(
-                                    "DESPAWNED · sends to this subagent · TAB mode · ESC cancel",
-                                    &"─".repeat("DESPAWNED · sends to this subagent · TAB mode · ESC cancel".chars().count()),
-                                )
-                                .replace("sends to this subagent · TAB mode · ESC cancel", &"─".repeat("sends to this subagent · TAB mode · ESC cancel".chars().count()))
-                                .trim_end()
-                                .to_owned()
-                            })
+                            .map(|row| row.trim_end().to_owned())
                             .collect();
                         assert!(!panel.is_empty());
                         panels.push(panel);
@@ -2047,7 +2120,7 @@ fn subagent_view_does_not_leak_root_state(root_busy: bool, child_busy: bool) {
     app.run_model = Some(ModelId::new(TEST_MODEL_PROVIDER, "old-root-model"));
     app.chats[1].model_id = Some(ModelId::new(TEST_MODEL_PROVIDER, CHILD_MODEL));
     if !child_busy {
-        app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
+        app.chats[1].finish();
     }
     assert_eq!(agent_view(&app, 0).model.switch_queued, root_busy);
     app.active_chat = 1;
@@ -2258,7 +2331,7 @@ fn load_session_requests_replacement_without_leaking_live_history() {
         Some(STORED_SESSION_TEXT)
     );
 
-    assert_eq!(app.session_projection().draft(), Some(UNSENT_DRAFT));
+    assert_eq!(app.session_projection().draft(None), Some(UNSENT_DRAFT));
     assert_eq!(
         app.session_projection().root_history().unwrap().messages[0].user_text(),
         Some(LIVE_AGENT_TEXT)
@@ -2291,6 +2364,79 @@ fn draft_mutations_reach_disk(delete: bool) {
 }
 
 #[test]
+fn draft_is_saved_once_typing_pauses() {
+    const TICK: Duration = Duration::from_millis(1);
+    let mut app = test_app();
+    let start = Instant::now();
+    let edited = start + DRAFT_SAVE_PAUSE - TICK;
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.persist_typing(start);
+    app.update(Msg::Paste(UNSENT_DRAFT.into()));
+    app.persist_typing(edited);
+    app.persist_typing(edited + DRAFT_SAVE_PAUSE - TICK);
+    assert!(!app.refresh_session_projection(), "saved while typing");
+
+    app.persist_typing(edited + DRAFT_SAVE_PAUSE);
+    assert!(app.refresh_session_projection());
+    let typed = format!("{TYPED_DRAFT}{UNSENT_DRAFT}");
+    assert_eq!(app.session_projection().draft(None), Some(typed.as_str()));
+}
+
+/// A crash loses at most what one second of typing adds, and a second of
+/// typing adds at most two records to the log.
+#[test]
+fn typing_without_a_pause_is_saved_about_once_a_second() {
+    const KEYS_PER_SECOND: u32 = 20;
+    const SECONDS: u32 = 10;
+    let mut app = test_app();
+    let start = Instant::now();
+    let (mut saves, mut unsaved_keys) = (0, 0);
+    for typed in 1..=KEYS_PER_SECOND * SECONDS {
+        app.update(Msg::Key(key(KeyCode::Char('x'))));
+        app.persist_typing(start + Duration::from_secs(1) / KEYS_PER_SECOND * typed);
+        saves += u32::from(app.refresh_session_projection());
+        let saved = app.session_projection().draft(None).map_or(0, str::len);
+        unsaved_keys = unsaved_keys.max(typed - saved as u32);
+    }
+    assert!(unsaved_keys <= KEYS_PER_SECOND, "{unsaved_keys} keys");
+    assert!((SECONDS..=2 * SECONDS).contains(&saves), "{saves} saves");
+}
+
+/// The chat left behind is not the one the next pause in typing is about.
+#[test]
+fn switching_chats_saves_the_draft_at_once() {
+    let mut app = app_with_subagent();
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.run_builtin(BuiltinAction::NextChat);
+    app.refresh_session_projection();
+    assert_eq!(app.session_projection().draft(None), Some(TYPED_DRAFT));
+}
+
+#[test]
+fn drafts_of_every_chat_survive_a_reopen() {
+    let mut app = test_app();
+    let root = bind_test_session_root(&mut app);
+    register_restored_child(&mut app, AgentId::generate(), root, TASK_ID, SUBAGENT_NAME);
+    app.restore_display();
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.run_builtin(BuiltinAction::NextChat);
+    app.update(Msg::Paste(UNSENT_DRAFT.into()));
+    app.persist_input();
+    assert!(app.refresh_session_projection());
+    app.run_builtin(BuiltinAction::PrevChat);
+    app.persist_input();
+    assert!(!app.refresh_session_projection(), "a switch wrote a draft");
+
+    let saved = app.session_fixture();
+    let mut app = test_app();
+    app.set_session_fixture(&saved);
+    app.restore_display();
+    assert_eq!(app.input_box.buffer.value(), TYPED_DRAFT);
+    app.run_builtin(BuiltinAction::NextChat);
+    assert_eq!(app.input_box.buffer.value(), UNSENT_DRAFT);
+}
+
+#[test]
 fn saved_draft_follows_ctrl_c_and_its_undo() {
     let mut app = test_app();
     for (msg, expected) in [
@@ -2301,8 +2447,31 @@ fn saved_draft_follows_ctrl_c_and_its_undo() {
         app.update(msg);
         app.persist_input();
         app.refresh_session_projection();
-        assert_eq!(app.session_projection().draft(), expected);
+        assert_eq!(app.session_projection().draft(None), expected);
     }
+}
+
+#[test_case(None, TYPED_DRAFT; "untouched")]
+#[test_case(Some('!'), EDITED_STORED_PROMPT; "edited")]
+fn recalled_prompt_is_the_draft_only_once_edited(edit: Option<char>, draft: &str) {
+    let mut app = app_with_subagent();
+    app.input_box.record_and_discard(STORED_PROMPT.into());
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), STORED_PROMPT);
+    if let Some(edit) = edit {
+        app.update(Msg::Key(key(KeyCode::Char(edit))));
+    }
+    app.persist_input();
+    app.refresh_session_projection();
+    assert_eq!(app.session_projection().draft(None), Some(draft));
+
+    let shown = app.input_box.buffer.value();
+    app.run_builtin(BuiltinAction::NextChat);
+    app.persist_input();
+    assert!(!app.refresh_session_projection(), "a switch wrote a draft");
+    app.run_builtin(BuiltinAction::PrevChat);
+    assert_eq!(app.input_box.buffer.value(), shown);
 }
 
 #[test]

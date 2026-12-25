@@ -279,6 +279,7 @@ mod tests {
             context_size: 12_000,
             context_window: 200_000,
             measured_tip: None,
+            request_end: None,
             num_turns: 4,
             reason,
         })

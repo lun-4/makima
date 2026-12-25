@@ -1,6 +1,10 @@
 use super::*;
 use test_case::test_case;
 
+const FIRST: &str = "first";
+const JOINED: &str = "joined";
+const NEXT: &str = "next";
+
 #[test]
 fn typing_and_submit() {
     let mut app = test_app();
@@ -358,14 +362,19 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
     if cancel {
         app.handle_cancel();
     }
-    let after_cancel = app.main_chat().message_count();
-    let cancel_text = app.main_chat().last_message_text().to_owned();
     for message in buffered {
         app.update(message);
     }
     if cancel {
-        assert_eq!(app.main_chat().message_count(), after_cancel);
-        assert_eq!(app.main_chat().last_message_text(), cancel_text);
+        assert_eq!(
+            shown_from(&mut app, before),
+            [
+                "input a",
+                "earlier deferred input",
+                "input b",
+                CANCELLED_TEXT
+            ]
+        );
         assert_eq!(app.status, Status::Idle);
         assert_eq!(app.run_id, SECOND_RUN + 1);
     } else {
@@ -374,6 +383,51 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
         assert_eq!(app.main_chat().last_message_text(), "response b");
         assert_eq!(app.status, Status::Idle);
     }
+}
+
+fn shown_from(app: &mut App, start: usize) -> Vec<String> {
+    let chat = app.main_chat();
+    (start..chat.message_count())
+        .map(|index| chat.message_at(index).unwrap().text.clone())
+        .collect()
+}
+
+/// The cancelled run reports a message that had joined it only after the
+/// cancel, when the next prompt may be on screen already.
+#[test_case(false, &[FIRST, JOINED, CANCELLED_TEXT, NEXT]; "above_the_notice")]
+#[test_case(true, &[]; "not_twice_after_a_reload")]
+fn a_message_that_joined_a_cancelled_run_is_shown(reloaded: bool, expected: &[&str]) {
+    const RUN_ID: u64 = 7;
+    let mut app = test_app();
+    app.queue.set_run_id(RUN_ID);
+    let consumed = |text: &str, already_displayed| {
+        agent_msg_with_run_id(
+            AgentEvent::QueueItemConsumed {
+                text: text.into(),
+                images: Vec::new(),
+                mcp_startup_notice: None,
+                already_displayed,
+            },
+            RUN_ID,
+        )
+    };
+    app.run_id = RUN_ID;
+    let before = app.main_chat().message_count();
+    app.main_chat().show_user_message(FIRST, Vec::new());
+    app.handle_cancel();
+    app.main_chat().show_user_message(NEXT, Vec::new());
+    if reloaded {
+        app.main_chat().load_messages(Vec::new());
+    }
+
+    app.update(consumed(FIRST, true));
+    app.update(consumed(JOINED, false));
+
+    assert_eq!(
+        shown_from(&mut app, if reloaded { 0 } else { before }),
+        expected
+    );
+    assert_eq!(app.status, Status::Idle);
 }
 
 #[test_case(false; "complete")]

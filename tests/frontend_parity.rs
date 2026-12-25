@@ -5,12 +5,14 @@
 //! `makima.setup`, and the saved `/thinking` preference ahead of it), a model
 //! switch between turns through each frontend's own mechanism, a mode set by
 //! a Lua command, and a Lua command whose UI round-trip answers "no UI" at
-//! once. SDK and ACP must also finish a turn whose input ended right after
-//! the prompt, wait for the subagents a command left running and the turns
-//! their results start, keep reading the answer a Lua command's turn waits
-//! on, and fold a message sent mid-turn into the running turn; a resumed SDK
-//! session comes back in the mode it was saved in, and one resumed with
-//! continuation opted out settles its interrupted turns once, without a request.
+//! once. All of them, and `makima models`, must list the same models, none of
+//! a provider that is logged out. SDK and ACP must also finish a turn whose
+//! input ended right after the prompt, wait for the subagents a command left
+//! running and the turns their results start, keep reading the answer a Lua
+//! command's turn waits on, and fold a message sent mid-turn into the running
+//! turn; a resumed SDK session comes back in the mode it was saved in, and one
+//! resumed with continuation opted out settles its interrupted turns once,
+//! without a request.
 //! Each frontend, and the subcommands that load plugins, log what the plugins
 //! log while they load. The commands a print run starts do not inherit the
 //! package env that `cargo run` gives makima.
@@ -41,6 +43,7 @@ use std::time::Duration;
 
 use makima_agent::mcp::unknown_tools_warning;
 use makima_agent::permissions::PERMISSION_DENIED_PREFIX;
+use makima_agent::session::options::MODEL_OPTION_ID;
 use makima_agent::tools::{BASH_TOOL_NAME, BATCH_TOOL_NAME, EDIT_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
 use makima_config::PROJECT_DIR;
@@ -74,6 +77,14 @@ const PLAN_COMMAND: &str = "/parity_plan";
 const UI_COMMAND: &str = "/parity_ui";
 const THINKING_COMMAND: &str = "/thinking high";
 const BAD_THINKING_COMMAND: &str = "/thinking bogus";
+const LIST_COMMAND: &str = "/parity_list";
+/// Every other provider is logged out in the isolated home, so these are all
+/// the models any frontend lists.
+const LISTED: [&str; 2] = ["mock/thinker", "mock/other"];
+const LOGGED_OUT_FRAGMENT_COMMAND: &str = "/model claude-opus";
+const NO_MODEL_MATCHES: &str = "no model matches";
+const NO_MODELS: &str = "no models to list: log in to a provider with `makima auth login`";
+const CLAUDE_FAILURE: &str = "initialize: Claude Code exited with code 1";
 const PARITY_THINKING_COMMAND: &str = "/parity_thinking";
 const PLUGIN_THINKING_COMMAND: &str = "/parity_plugin_thinking";
 const UI_ANSWER: &str = "ui answered: ";
@@ -130,6 +141,7 @@ const TURN_COMPLETED: &str = "completed";
 const ACP_END_TURN: &str = "end_turn";
 const NO_TURN_END: &str = "the root TurnEnd autocmd did not emit a notification";
 const PROMPT_ID: u64 = 3;
+const LIST_RETRY_MS: u64 = 20;
 const NO_INIT: &str = "the SDK never emitted its init event";
 const RESUME_TOOL: &str = "parity_resume_command";
 const RESUME_COMMAND: &str = "/parity_resumed";
@@ -656,6 +668,159 @@ fn bad_thinking_level_fails_the_command(frontend: Frontend) {
     drop(stdin);
     assert!(wait_exit(child).success(), "{}", stderr.join().unwrap());
     assert_eq!(read_prefs(&state_dir(home.path())).default_thinking, None);
+}
+
+/// Runs {command} as {frontend}'s only prompt. Returns the request bodies it
+/// led to, or the failure the frontend reported.
+fn run_command(frontend: Frontend, command: &str) -> Result<Vec<Value>, String> {
+    let (base_url, bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let args = match frontend {
+        Frontend::Print => print_args(command),
+        _ => frontend_args(frontend),
+    };
+    let mut child = spawn_makima(home.path(), &work, args);
+    let stderr = drain(child.stderr.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let failure = match frontend {
+        Frontend::Print => None,
+        Frontend::Sdk => {
+            let output = json_lines(child.stdout.take().unwrap());
+            send(&mut stdin, sdk_user(command));
+            let result = expect(&output, |message| message["type"] == "result");
+            (result["is_error"] == true).then(|| result.to_string())
+        }
+        Frontend::Acp => {
+            let (output, session) = acp_session(&mut child, &mut stdin, &work);
+            send(
+                &mut stdin,
+                json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": "session/prompt",
+                       "params": {"sessionId": session,
+                                  "prompt": [{"type": "text", "text": command}]}}),
+            );
+            let response = expect(&output, |message| message["id"] == PROMPT_ID);
+            response.get("error").map(Value::to_string)
+        }
+    };
+    drop(stdin);
+    let status = wait_exit(child);
+    let log = stderr.join().unwrap();
+    match failure {
+        Some(failure) => Err(failure),
+        None if !status.success() => Err(log),
+        None => Ok(bodies.try_iter().collect()),
+    }
+}
+
+#[test_case(Frontend::Print ; "print")]
+#[test_case(Frontend::Sdk ; "sdk")]
+#[test_case(Frontend::Acp ; "acp")]
+fn logged_out_providers_are_listed_nowhere(frontend: Frontend) {
+    let bodies = run_command(frontend, LIST_COMMAND).unwrap();
+    let [body] = bodies.as_slice() else {
+        panic!("expected one request: {bodies:?}")
+    };
+    assert_eq!(last_user_text(body).lines().collect::<Vec<_>>(), LISTED);
+}
+
+#[test]
+fn models_subcommand_lists_what_the_frontends_list() {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), DEAD_PROXY, BLANK);
+    let output = makima_command(home.path(), home.path(), vec![MODELS_COMMAND.to_owned()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), LISTED, "{stderr}");
+}
+
+#[test]
+fn models_command_without_a_login_says_how_to_get_one() {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), DEAD_PROXY, BLANK);
+    let config = home.path().join(".config").join(APP_DIR);
+    std::fs::write(config.join("providers.toml"), "").unwrap();
+    let args = vec![MODELS_COMMAND.to_owned()];
+    let output = makima_command(home.path(), home.path(), args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(stderr.contains(NO_MODELS), "{stderr}");
+}
+
+/// Claude Agent asks the configured executable whether it is logged in, and
+/// `false` exits without an answer.
+#[test]
+fn models_command_and_log_say_why_a_check_failed() {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), DEAD_PROXY, BLANK);
+    let providers = home.path().join(".config").join(APP_DIR);
+    let mut providers = OpenOptions::new()
+        .append(true)
+        .open(providers.join("providers.toml"))
+        .unwrap();
+    write!(providers, "\n[claude-agent]\ncommand = \"false\"\n").unwrap();
+
+    let args = vec![MODELS_COMMAND.to_owned()];
+    let output = makima_command(home.path(), home.path(), args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let warning = format!("warning: Claude Agent: {CLAUDE_FAILURE}");
+    assert!(stderr.contains(&warning), "{stderr}");
+    let log = home.path().join(LOGS_DIR).join(APP_DIR).join(LOG_FILE);
+    let log = std::fs::read_to_string(log).unwrap_or_default();
+    assert!(log.contains(CLAUDE_FAILURE), "{log}");
+}
+
+/// The bundled providers describe many models matching the fragment, all
+/// logged out. An ambiguous match would fail too, so the text matters.
+#[test_case(Frontend::Print ; "print")]
+#[test_case(Frontend::Sdk ; "sdk")]
+#[test_case(Frontend::Acp ; "acp")]
+fn model_fragment_ignores_logged_out_providers(frontend: Frontend) {
+    let failure = run_command(frontend, LOGGED_OUT_FRAGMENT_COMMAND).unwrap_err();
+    assert!(failure.contains(NO_MODEL_MATCHES), "{failure}");
+}
+
+/// The mock provider's own check may land after the answer on a loaded
+/// machine, but no other provider's models may ever be in it.
+#[test]
+fn first_session_answer_omits_logged_out_providers() {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), DEAD_PROXY, BLANK);
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut child = spawn_makima(home.path(), &work, frontend_args(Frontend::Acp));
+    let _stderr = drain(child.stderr.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let (_output, opened) = acp_open(&mut child, &mut stdin, &work);
+    drop(stdin);
+    wait_exit(child);
+    let options = opened["configOptions"].as_array().unwrap();
+    let model = options
+        .iter()
+        .find(|option| option["id"] == MODEL_OPTION_ID)
+        .unwrap();
+    assert_eq!(model["currentValue"], LISTED[0]);
+    let offered: Vec<_> = model["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["value"].as_str().unwrap())
+        .collect();
+    assert!(offered.contains(&LISTED[0]), "{offered:?}");
+    assert!(
+        offered.iter().all(|value| LISTED.contains(value)),
+        "{offered:?}"
+    );
 }
 
 fn state_dir(home: &Path) -> StateDir {
@@ -1923,6 +2088,13 @@ fn acp_prompt(child: &mut Child, stdin: &mut ChildStdin, cwd: &Path) -> (Receive
 /// `initialize` and `session/new`. Returns the server's output and the new
 /// session id.
 fn acp_session(child: &mut Child, stdin: &mut ChildStdin, cwd: &Path) -> (Receiver<Value>, Value) {
+    let (responses, opened) = acp_open(child, stdin, cwd);
+    (responses, opened["sessionId"].clone())
+}
+
+/// `initialize` and `session/new`. Returns the server's output and the
+/// `session/new` result.
+fn acp_open(child: &mut Child, stdin: &mut ChildStdin, cwd: &Path) -> (Receiver<Value>, Value) {
     let responses = json_lines(child.stdout.take().unwrap());
     send(
         stdin,
@@ -1934,8 +2106,8 @@ fn acp_session(child: &mut Child, stdin: &mut ChildStdin, cwd: &Path) -> (Receiv
         json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
                "params": {"cwd": cwd, "mcpServers": []}}),
     );
-    let session = expect(&responses, |message| message["id"] == 2)["result"]["sessionId"].clone();
-    (responses, session)
+    let opened = expect(&responses, |message| message["id"] == 2)["result"].take();
+    (responses, opened)
 }
 
 fn send(stdin: &mut ChildStdin, message: Value) {
@@ -2002,7 +2174,8 @@ fn write_config(home: &Path, base_url: &str, setup: Setup) {
     }
 }
 
-/// The Lua commands the scenarios run: switch the model between two turns,
+/// The Lua commands the scenarios run: prompt with the listed models, once
+/// the mock provider's auth check landed; switch the model between two turns,
 /// set plan mode (then prompt with any argument), set thinking from a plugin, prompt for a tool that
 /// asks permission (on the root, or on a child), and prompt with what a UI
 /// round-trip answered.
@@ -2019,6 +2192,20 @@ makima.api.register_command({{
     prompt(ctx, "{FIRST}")
     assert(assert(ctx:agent()):set_model(ctx, "{PROVIDER}/{OTHER_MODEL}"))
     prompt(ctx, "{SECOND}")
+  end,
+}})
+makima.api.register_command({{
+  name = "{LIST_COMMAND}", tui_only = false,
+  handler = function(_, ctx)
+    local specs
+    repeat
+      if specs then makima.async.sleep({LIST_RETRY_MS}) end
+      specs = {{}}
+      for _, model in ipairs(assert(assert(ctx:agent()):available_models(ctx))) do
+        specs[#specs + 1] = model.provider .. "/" .. model.id
+      end
+    until #specs >= {listed}
+    prompt(ctx, table.concat(specs, "\n"))
   end,
 }})
 makima.api.register_command({{
@@ -2090,7 +2277,8 @@ makima.api.register_command({{
     prompt(ctx, "{UI_ANSWER}" .. tostring(err))
   end,
 }})
-"#
+"#,
+        listed = LISTED.len(),
     )
 }
 

@@ -4,9 +4,11 @@ use super::*;
 use crate::BUNDLE;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
 use crate::components::tool_display::CHIP_SEPARATOR;
+use crate::markdown::PAINTED;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
+use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::message_labels::ConfigSeq;
 use makima_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry};
 use makima_agent::{
@@ -325,7 +327,7 @@ fn agent_link_target_follows_wrapping_and_scroll(linked: bool) {
     const POST_TEXT: &str = "reviewer started checking the pending changes";
     const WIDTH: u16 = 16;
     const HEIGHT: u16 = 2;
-    const SCROLL_ROW: u16 = 1;
+    const SCROLL_ROW: u32 = 1;
     let mut panel = panel_with_tools(&[]);
     let mut post = DisplayMessage::new(
         DisplayRole::Post(makima_agent::PostLevel::Info),
@@ -334,9 +336,9 @@ fn agent_link_target_follows_wrapping_and_scroll(linked: bool) {
     post.agent_link = linked.then_some(agent_id);
     panel.push(post);
     render(&mut panel, WIDTH, HEIGHT);
-    panel.set_scroll_top(SCROLL_ROW.into());
+    panel.set_scroll_top(SCROLL_ROW);
     let terminal = render(&mut panel, WIDTH, HEIGHT);
-    assert_eq!(panel.scroll_top(), u32::from(SCROLL_ROW));
+    assert_eq!(panel.scroll_top(), SCROLL_ROW);
     let area = Rect::new(0, 0, WIDTH, HEIGHT);
     let expected = linked.then_some(agent_id);
     for row in 0..HEIGHT {
@@ -1081,6 +1083,87 @@ fn win_view_clamps_a_restored_offset_past_the_end() {
     assert!(view.auto_scroll);
 }
 
+const LONG_CHAT_END: &str = "the last message";
+
+fn panel_over_u16_rows(width: u16, height: u16) -> MessagesPanel {
+    let rows = "row\n".repeat(usize::from(u16::MAX) / 2);
+    let mut panel = panel_with_tools(&[]);
+    for _ in 0..3 {
+        panel.push(DisplayMessage::new(DisplayRole::User, rows.clone()));
+    }
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        LONG_CHAT_END.into(),
+    ));
+    render(&mut panel, width, height);
+    assert!(panel.content_len() > u32::from(u16::MAX));
+    panel
+}
+
+#[test]
+fn a_chat_over_u16_rows_follows_its_end() {
+    let mut panel = panel_over_u16_rows(80, 10);
+    assert!(buffer_text(&render(&mut panel, 80, 10)).contains(LONG_CHAT_END));
+
+    panel.scroll(20);
+    assert!(!buffer_text(&render(&mut panel, 80, 10)).contains(LONG_CHAT_END));
+    assert!(!panel.auto_scroll());
+
+    panel.scroll(-20);
+    assert!(buffer_text(&render(&mut panel, 80, 10)).contains(LONG_CHAT_END));
+    assert!(panel.auto_scroll());
+}
+
+#[test_case(DisplayRole::User ; "settled")]
+#[test_case(DisplayRole::Assistant ; "streaming")]
+fn one_message_over_u16_rows_follows_its_end(role: DisplayRole) {
+    let text = "row\n\n".repeat(usize::from(u16::MAX) / 2 + 10) + LONG_CHAT_END;
+    let mut panel = panel_with_tools(&[]);
+    if role == DisplayRole::Assistant {
+        panel.streaming_text.set_buffer(&text);
+    } else {
+        panel.push(DisplayMessage::new(role, text));
+    }
+    let screen = buffer_text(&render(&mut panel, 80, 10));
+    assert!(panel.content_len() > u32::from(u16::MAX));
+    assert!(screen.contains(LONG_CHAT_END), "{screen}");
+}
+
+#[test]
+fn a_resize_keeps_the_position_past_u16_rows() {
+    let mut panel = panel_over_u16_rows(80, 10);
+    panel.scroll(20);
+    render(&mut panel, 80, 10);
+    let top = panel.scroll_top();
+    assert!(top > u32::from(u16::MAX));
+
+    render(&mut panel, 40, 10);
+    assert_eq!(panel.scroll_top(), top);
+}
+
+#[test]
+fn rows_past_u16_can_be_clicked_and_copied() {
+    let mut panel = panel_over_u16_rows(80, 10);
+    let area = Rect::new(0, 0, 80, 10);
+    let screen = buffer_text(&render(&mut panel, 80, 10));
+    let row = screen
+        .lines()
+        .position(|line| line.contains(LONG_CHAT_END))
+        .unwrap() as u16;
+
+    let message = panel.message_at_row(row, area).unwrap();
+    assert_eq!(message.text, LONG_CHAT_END);
+
+    let scroll = panel.win_view().scroll_top;
+    let mut sel = Selection::start(row, 0, area, SelectionZone::Messages, scroll);
+    sel.update(row, area.right(), scroll);
+    assert!(
+        panel
+            .extract_selection_text(&sel, area)
+            .contains(LONG_CHAT_END)
+    );
+}
+
 #[test]
 fn scroll_clamps_to_max_scroll() {
     let mut panel = MessagesPanel::new(
@@ -1220,7 +1303,7 @@ fn extract_off_screen_rows_via_temp_buffer() {
     let total: u32 = panel.segment_heights().iter().sum();
     assert!(total > 5, "content must exceed viewport");
     let sel_area = Rect::new(0, 0, 80, total as u16);
-    let sel = make_sel(sel_area, (1, 0), ((total - 1), 79));
+    let sel = make_sel(sel_area, (1, 0), (total - 1, 79));
 
     let extracted = panel.extract_selection_text(&sel, sel_area);
     assert!(!extracted.contains("line 0"), "first line excluded");
@@ -1254,8 +1337,8 @@ fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: 
     let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 80, 24);
     let text_col = assistant_text_col();
-    let down = make_sel(area, (0, text_col), ((total - 1), 79));
-    let up = make_sel(area, ((total - 1), 79), (0, text_col));
+    let down = make_sel(area, (0, text_col), (total - 1, 79));
+    let up = make_sel(area, (total - 1, 79), (0, text_col));
     let text_down = panel.extract_selection_text(&down, area);
     let text_up = panel.extract_selection_text(&up, area);
     assert!(text_down.contains(expect_start));
@@ -1277,7 +1360,7 @@ fn extract_wrapped_no_soft_breaks(template: &str, anchor: (u32, u16)) {
     render(&mut panel, 40, 30);
     let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 40, 30);
-    let sel = make_sel(area, anchor, ((total - 1), 39));
+    let sel = make_sel(area, anchor, (total - 1, 39));
     let text = panel.extract_selection_text(&sel, area);
     assert!(
         text.contains(&long),
@@ -1351,7 +1434,7 @@ fn user_annotation_renders_below_message() {
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
     rebuild(&mut panel);
 
-    panel.annotate_last_user_message("2 MCP servers are not ready; no MCP tools exposed".into());
+    panel.annotate_last_user_message(MCP_SERVERS_NOT_READY.into());
     rebuild(&mut panel);
 
     let lines = panel.cache.segments()[0]
@@ -1360,7 +1443,7 @@ fn user_annotation_renders_below_message() {
         .map(|line| line.to_string())
         .collect::<Vec<_>>();
     assert!(lines[0].contains("hello"));
-    assert!(lines[1].contains("2 MCP servers are not ready"));
+    assert!(lines[1].contains(MCP_SERVERS_NOT_READY));
 }
 
 #[test]
@@ -1576,7 +1659,7 @@ fn extract_selection_copies_visible_content_only() {
     let panel = panel_with_long_tool(200);
     let area = Rect::new(0, 0, 80, 24);
     let total: u32 = panel.segment_heights().iter().sum();
-    let sel = make_sel(area, (0, 0), ((total - 1), 79));
+    let sel = make_sel(area, (0, 0), (total - 1, 79));
     let text = panel.extract_selection_text(&sel, area);
     assert!(
         !text.contains("line 50"),
@@ -3234,6 +3317,80 @@ fn line_text(panel: &MessagesPanel, row: u32) -> String {
     panel.extract_selection_text(&make_sel(area, (row, 0), (row, 79)), area)
 }
 
+/// The labels of all chats arrive when a session opens. A chat that was never
+/// shown has no segments yet and takes its labels when it is drawn.
+#[test_case(-1; "expanded")]
+#[test_case(2; "collapsed_with_a_tail")]
+fn labels_render_nothing_in_a_chat_that_was_never_shown(thinking_lines: i64) {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            thinking_lines,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    );
+    panel.load_messages(vec![DisplayMessage {
+        label: Some(RELABELLED.into()),
+        ..labelled(DisplayRole::Thinking, LONG_THINKING, None)
+    }]);
+    let mut labels = MessageLabels::new(EventHandle::disconnected_for_test());
+    let painted = PAINTED.get();
+    assert_eq!(
+        panel.sync_labels(AgentId::generate(), &mut labels),
+        Dirty::YES
+    );
+    assert_eq!(PAINTED.get(), painted);
+
+    let shown = buffer_text(&render(&mut panel, 80, 24));
+    assert!(PAINTED.get() > painted);
+    assert!(shown.contains(&*thinking_style().prefix), "{shown}");
+}
+
+/// A frame walks a chat again only when its own agent saved something, so a
+/// save does not cost more in a session with many chats. After a resume or a
+/// reload it walks every chat, also when the new journal is at the revision
+/// of the last one.
+#[test]
+fn save_moves_the_labels_of_its_own_agent() {
+    use makima_agent::journal::{JournalCommit, SessionJournal};
+    use makima_agent::{AgentId, HistorySnapshot};
+    use makima_domain::id::MakimaId;
+    use makima_providers::Message;
+
+    let [journal, reopened] = [(); 2].map(|_| SessionJournal::default());
+    let [saving, idle] = [(); 2].map(|_| AgentId::generate());
+    let mut history = HistorySnapshot::new(vec![Message::user(LABELLED_TEXT.into())]);
+    let save = |journal: &SessionJournal, history: &HistorySnapshot| {
+        journal
+            .commit(JournalCommit {
+                histories: [(saving, history.clone())].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        journal.projection()
+    };
+    let mut labels = MessageLabels::new(EventHandle::disconnected_for_test());
+    save(&reopened, &history);
+    labels.observe(&save(&journal, &history));
+    let versions = [saving, idle].map(|agent| labels.version(agent));
+
+    Arc::make_mut(&mut history.messages).push(Message::user(UNLABELLED_TEXT.into()));
+    Arc::make_mut(&mut history.ids).push(MakimaId::generate());
+    let last = save(&journal, &history);
+    labels.observe(&last);
+    assert_ne!(labels.version(saving), versions[0]);
+    assert_eq!(labels.version(idle), versions[1]);
+
+    let versions = [saving, idle].map(|agent| labels.version(agent));
+    let projection = save(&reopened, &history);
+    assert_eq!(projection.revision, last.revision);
+    labels.observe(&projection);
+    for (agent, version) in [saving, idle].into_iter().zip(versions) {
+        assert_ne!(labels.version(agent), version);
+    }
+}
+
 /// Labels a policy returns replace the defaults once the host replies, a
 /// message of no turn keeps the default, and selection columns follow the
 /// label's display width. A new registration drops the cached answer, and a
@@ -3465,19 +3622,6 @@ fn top_row(terminal: &ratatui::Terminal<TestBackend>) -> String {
     row_from(terminal, GUTTER, 0).trim_end().to_owned()
 }
 
-#[test]
-fn bottom_past_u16_rows_is_reachable() {
-    let mut panel = tall_panel();
-    assert!(panel.scroll_top() > u16::MAX.into());
-    assert_eq!(
-        panel.scroll_top() + u32::from(TALL_VIEW.height),
-        panel.content_len()
-    );
-    let shown = buffer_text(&render(&mut panel, TALL_VIEW.width, TALL_VIEW.height));
-    assert!(shown.contains(&format!("row {}", TALL_ROWS - 1)), "{shown}");
-    assert!(shown.contains("click to expand"), "{shown}");
-}
-
 /// The first message takes one row and a spacer when wide.
 #[test]
 fn middle_of_a_segment_past_u16_rows_draws_and_copies() {
@@ -3498,15 +3642,6 @@ fn middle_of_a_segment_past_u16_rows_draws_and_copies() {
         panel.extract_selection_text(&sel, TALL_VIEW),
         format!("row {TALL_ROW}\nrow {}", TALL_ROW + 1)
     );
-}
-
-#[test]
-fn click_past_u16_rows_reaches_its_tool() {
-    let mut panel = tall_panel();
-    let before = panel.content_len();
-    assert!(panel.toggle_expansion_at(TALL_VIEW.bottom() - 1, TALL_VIEW));
-    render(&mut panel, TALL_VIEW.width, TALL_VIEW.height);
-    assert!(panel.content_len() > before, "the output opened");
 }
 
 #[test]

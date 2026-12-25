@@ -64,12 +64,15 @@ local function setup()
   load_plugin()
 end
 
-local function turn_start(agent_id)
-  on_turn_start({ agent = {
-    id = function()
-      return agent_id
-    end,
-  } })
+local function turn_start(agent_id, turn_id)
+  on_turn_start({
+    agent = {
+      id = function()
+        return agent_id
+      end,
+    },
+    data = { turn_id = turn_id },
+  })
 end
 
 case("replaces_plain_notices_per_session", function()
@@ -135,6 +138,19 @@ case("run_error_closes_only_on_own_agent_turn", function()
   eq(toasts[1].closed, false)
   eq(toasts[2].closed, true)
   turn_start(AGENT)
+  eq(toasts[1].closed, true)
+end)
+
+case("run_error_outlives_the_late_start_of_its_own_turn", function()
+  setup()
+  local function failed(turn_id)
+    handler("failed", "error", { key = RUN_ERROR_KEY, session_id = SESSION, agent_id = AGENT, turn_id = turn_id })
+  end
+  failed("t1")
+  failed("t2")
+  turn_start(AGENT, "t2")
+  eq(toasts[1].closed, false)
+  turn_start(AGENT, "t3")
   eq(toasts[1].closed, true)
 end)
 

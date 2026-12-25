@@ -10,10 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 
-use super::clock::Clock;
+use super::clock::{Clock, epoch_ms};
 use super::{
-    AppendAck, CwdKey, FolderDecision, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
-    Setting, Store, StoreError, TrustedFolder,
+    AppendAck, CwdKey, FolderDecision, HistoryEntry, LeaseToken, ListFilter, LockBeat, NewSession,
+    RecordIn, Setting, Store, StoreError, TrustedFolder,
 };
 use crate::paths::normalize_path;
 use crate::plugin_session::PLUGIN_STATE_DIR;
@@ -37,6 +37,7 @@ const SETTING_VALUE: &str = r#"{"value":true}"#;
 const OTHER_VALUE: &str = r#"{"value":false}"#;
 const RECENT_MAX: usize = 4;
 const HISTORY_CAP: usize = 3;
+const HISTORY_GAP: Duration = Duration::from_millis(1);
 const INIT_LUA: &str = "init.lua";
 const MCP_TOML: &str = "mcp.toml";
 const ENV_FILE: &str = ".env";
@@ -92,6 +93,7 @@ macro_rules! store_contract_tests {
             records_page_by_bytes,
             lease_claim_blocks_second_owner,
             stale_lease_is_stolen,
+            takeover_before_publish_starts_clean,
             append_after_steal_is_lease_lost,
             heartbeat_states,
             claim_with_previous_keeps_token,
@@ -109,7 +111,10 @@ macro_rules! store_contract_tests {
             settings_round_trip,
             settings_write_only_while_expected_holds,
             recent_models_trimmed,
+            recent_models_include_those_of_sessions,
             input_history_trimmed,
+            input_history_keeps_the_time_of_each_entry,
+            input_history_removed_entry_stays_gone,
             trusted_folders_round_trip,
             plugin_state_fenced_by_lease,
         );
@@ -181,6 +186,7 @@ fn published_as(store: &dyn Store, cwd: &str, log_version: u32) -> (String, Leas
         .publish_session(
             &lease,
             new_session(&id, cwd, log_version),
+            0,
             vec![header(&id, log_version)],
         )
         .unwrap();
@@ -317,10 +323,10 @@ pub fn publish_is_idempotent(make: &MakeStore) {
     let head = new_session(&id, CWD, LOG_FORMAT_VERSION);
 
     let first = store
-        .publish_session(&lease, head.clone(), records.clone())
+        .publish_session(&lease, head.clone(), 0, records.clone())
         .unwrap();
     let again = store
-        .publish_session(&lease, head.clone(), records.clone())
+        .publish_session(&lease, head.clone(), 0, records.clone())
         .unwrap();
 
     assert_eq!(again, first);
@@ -328,6 +334,7 @@ pub fn publish_is_idempotent(make: &MakeStore) {
     assert!(is_conflict(store.publish_session(
         &lease,
         head,
+        0,
         vec![header(&id, LEGACY_VERSION)]
     )));
 }
@@ -361,13 +368,17 @@ pub fn publish_includes_staged_records(make: &MakeStore) {
         vec![msg(0, "x")]
     )));
 
-    let ack = store
-        .publish_session(
+    let publish = |staged| {
+        store.publish_session(
             &lease,
             new_session(&id, CWD, LOG_FORMAT_VERSION),
+            staged,
             vec![msg(1, "last")],
         )
-        .unwrap();
+    };
+    assert!(is_conflict(publish(3)), "a staged record is missing");
+    let ack = publish(2).unwrap();
+    assert_eq!(publish(2).unwrap(), ack, "a retry is a no-op");
 
     let expected = [
         header(&id, LOG_FORMAT_VERSION),
@@ -430,6 +441,41 @@ pub fn stale_lease_is_stolen(make: &MakeStore) {
     assert_ne!(second.token, first.token);
     assert!(store.open_elsewhere(&id, Some(&first)).unwrap());
     assert!(!store.open_elsewhere(&id, Some(&second)).unwrap());
+}
+
+/// An owner that died before it published leaves staged records and plugin
+/// state behind. Neither reaches whoever takes the session over.
+pub fn takeover_before_publish_starts_clean(make: &MakeStore) {
+    let clock = ManualClock::default();
+    let h = make(clock.clock());
+    let store = &*h.store;
+    let id = MakimaId::generate().to_string();
+    let first = claim(store, &id);
+    store
+        .publish_stage(
+            &first,
+            &id,
+            0,
+            vec![header(&id, LOG_FORMAT_VERSION), msg(0, "abandoned")],
+        )
+        .unwrap();
+    store
+        .plugin_state_put(&first, PLUGIN, PLUGIN_KEY, PLUGIN_VALUE)
+        .unwrap();
+    clock.advance(PAST_STALE);
+
+    let second = claim(store, &id);
+
+    assert_eq!(
+        store.plugin_state_get(&second, PLUGIN, PLUGIN_KEY).unwrap(),
+        None
+    );
+    let records = vec![header(&id, LOG_FORMAT_VERSION), msg(0, "new")];
+    let head = new_session(&id, CWD, LOG_FORMAT_VERSION);
+    store
+        .publish_session(&second, head, 0, records.clone())
+        .unwrap();
+    assert_eq!(payloads(store, &id), texts(&records));
 }
 
 pub fn append_after_steal_is_lease_lost(make: &MakeStore) {
@@ -990,6 +1036,29 @@ pub fn recent_models_trimmed(make: &MakeStore) {
     assert_eq!(store.recent_models(1).unwrap(), ["c"]);
 }
 
+/// The text of the newest `limit` input history entries, oldest first.
+pub fn history_texts(store: &dyn Store, limit: usize) -> Vec<String> {
+    let entries = store.input_history(limit).unwrap();
+    entries.into_iter().map(|entry| entry.text).collect()
+}
+
+pub fn recent_models_include_those_of_sessions(make: &MakeStore) {
+    let h = make(ManualClock::default().clock());
+    let store = &*h.store;
+    let of_sessions = new_session("", CWD, LOG_FORMAT_VERSION).model;
+    published(store);
+    published(store);
+
+    assert_eq!(
+        store.push_recent_model("a", RECENT_MAX).unwrap(),
+        ["a", &of_sessions]
+    );
+    assert_eq!(
+        store.push_recent_model(&of_sessions, RECENT_MAX).unwrap(),
+        [&*of_sessions, "a"]
+    );
+}
+
 pub fn input_history_trimmed(make: &MakeStore) {
     let h = make(ManualClock::default().clock());
     let store = &*h.store;
@@ -997,13 +1066,51 @@ pub fn input_history_trimmed(make: &MakeStore) {
         store.push_input_history(entry, HISTORY_CAP).unwrap();
     }
 
-    assert_eq!(
-        store.input_history(HISTORY_CAP + 1).unwrap(),
-        ["3", "4", "5"]
-    );
-    assert_eq!(store.input_history(2).unwrap(), ["4", "5"]);
+    assert_eq!(history_texts(store, HISTORY_CAP + 1), ["3", "4", "5"]);
+    assert_eq!(history_texts(store, 2), ["4", "5"]);
     store.push_input_history("4", HISTORY_CAP).unwrap();
-    assert_eq!(store.input_history(HISTORY_CAP).unwrap(), ["4", "5", "4"]);
+    assert_eq!(history_texts(store, HISTORY_CAP), ["4", "5", "4"]);
+}
+
+pub fn input_history_keeps_the_time_of_each_entry(make: &MakeStore) {
+    let clock = ManualClock::default();
+    let h = make(clock.clock());
+    let store = &*h.store;
+    let mut pushed = Vec::new();
+    for text in ["a", "b"] {
+        clock.advance(HISTORY_GAP);
+        pushed.push(HistoryEntry {
+            id: store.push_input_history(text, HISTORY_CAP).unwrap(),
+            text: text.to_owned(),
+            sent_at_ms: Some(epoch_ms(clock.clock()())),
+        });
+    }
+
+    clock.advance(HISTORY_GAP);
+    let repeated = store.push_input_history("b", HISTORY_CAP).unwrap();
+
+    assert_eq!(repeated, pushed[1].id);
+    assert!(pushed[0].id < pushed[1].id);
+    assert_eq!(store.input_history(HISTORY_CAP).unwrap(), pushed);
+}
+
+pub fn input_history_removed_entry_stays_gone(make: &MakeStore) {
+    let clock = ManualClock::default();
+    let h = make(clock.clock());
+    let store = &*h.store;
+    store.push_input_history("kept", HISTORY_CAP).unwrap();
+    clock.advance(HISTORY_GAP);
+    let removed = store.push_input_history("removed", HISTORY_CAP).unwrap();
+
+    assert!(store.remove_input_history(removed).unwrap());
+    assert!(!store.remove_input_history(removed).unwrap());
+    assert_eq!(history_texts(store, HISTORY_CAP), ["kept"]);
+
+    clock.advance(HISTORY_GAP);
+    let next = store.push_input_history("next", HISTORY_CAP).unwrap();
+    assert_ne!(next, removed);
+    assert!(!store.remove_input_history(removed).unwrap());
+    assert_eq!(history_texts(store, HISTORY_CAP), ["kept", "next"]);
 }
 
 fn normalized(path: &str) -> String {

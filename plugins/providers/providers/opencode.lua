@@ -36,6 +36,7 @@ M.GO = { id = "opencode-go", display_name = "Opencode Go", usage = true, notes =
 
 -- Stands in for the catalog entry until the catalog is downloaded.
 local FALLBACK_ENTRY = { env = { "OPENCODE_API_KEY" } }
+local FREE_MODELS_DETAIL = "free models"
 local USAGE_PATH = "/usage"
 local LANES = {
   { "rolling", usage.hours(5) },
@@ -75,8 +76,8 @@ local function access(ctx, config, member, entry)
   end
 end
 
-local function describe(id, row)
-  local model = catalog.descriptor(id, row)
+local function describe(id, row, entry)
+  local model = catalog.descriptor(id, row, entry)
   model.free = catalog.is_free(row)
   return model
 end
@@ -134,7 +135,11 @@ function M.provider(cache, member)
     docs = { env = FALLBACK_ENTRY.env, notes = member.notes },
     auth = compat.api_key_auth({ display_name = member.display_name }),
     auth_status = function(ctx, config)
-      return catalog.auth_status(ctx, config, entry() or FALLBACK_ENTRY)
+      local status = catalog.auth_status(ctx, config, entry() or FALLBACK_ENTRY)
+      if status.state == "missing" and M.free_models(config, member) then
+        return { state = "configured", detail = FREE_MODELS_DETAIL }
+      end
+      return status
     end,
   }
 
@@ -148,7 +153,7 @@ function M.provider(cache, member)
     if not own or not keys then
       return {}
     end
-    return catalog.descriptors(cache:models(id) or {}, function(row)
+    return catalog.descriptors(own, cache:models(id) or {}, function(row)
       local free = catalog.is_free(row)
       return (not free or M.free_models(config, member)) and (keyed or free)
     end, describe)
@@ -216,7 +221,7 @@ function M.provider(cache, member)
       end
     end
     local row = cache:model(id, own_id)
-    return instance, row and describe(info.id, row) or nil
+    return instance, row and describe(info.id, row, entry()) or nil
   end
 
   return spec

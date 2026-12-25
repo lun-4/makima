@@ -125,6 +125,15 @@ t.case("anthropic_route_keeps_bare_host_and_vendor_id", function()
   t.eq(makima.json.decode(req.body).model, "anthropic/" .. ROUTED_MODEL)
 end)
 
+t.case("anthropic_route_refuses_long_context_as_anthropic_does", function()
+  t.with_env({ APERTURE_HOST = HOST }, function()
+    local instance, err = spec.prepare(t.provider_ctx({}), { id = "anthropic/" .. ROUTED_MODEL .. "-1m" }, {})
+    t.eq(instance, nil)
+    t.eq(err.kind, http.CONFIG_KIND)
+    t.has(err.message, ROUTED_MODEL .. " has no 1M context window")
+  end)
+end)
+
 t.case("google_route_uses_v1beta_and_bare_id", function()
   local req = sent("gemini/gemini-pro-latest", gemini_sse(), overrides("gemini", { base = "google" }))
   t.eq(req.url, HOST .. "/v1beta/models/gemini-pro-latest:streamGenerateContent?alt=sse")
@@ -168,6 +177,17 @@ t.case("routed_models_take_the_routed_tables", function()
   t.eq(model.supports_vision, true)
   t.eq(model.supports_thinking, true)
   t.eq(described("ollama/qwen3").supports_thinking, false)
+end)
+
+t.case("claude_has_the_window_and_the_images_of_the_anthropic_provider", function()
+  for id, expected in pairs({
+    ["anthropic/claude-opus-5"] = { 1000000, 600, 110000000 },
+    ["anthropic/claude-opus-5-1m"] = { 1000000, 600, 110000000 },
+    ["anthropic/claude-haiku-4-5"] = { 200000, 100, 110000000 },
+  }) do
+    local model = described(id)
+    t.same({ model.context_window, model.max_images, model.max_request_image_bytes }, expected, id)
+  end
 end)
 
 t.case("overrides_win_over_routed_tables", function()
@@ -242,6 +262,29 @@ t.case("discovery_prefixes_upstreams_and_prices_per_million", function()
   t.eq(models[2].id, "ikora/gemma4")
   t.eq(models[2].pricing, nil)
   t.eq(models[3].id, "raw-model")
+end)
+
+t.case("listed_models_carry_the_levels_prepare_reports", function()
+  local data = {}
+  for i, case in ipairs({
+    { "claude-opus-4-8", "anthropic" },
+    { "glm-5.2", "zai" },
+    { "glm-5.2", "renamed" },
+    { "model", "unknown" },
+  }) do
+    data[i] = { id = case[1], metadata = { provider = { id = case[2] } } }
+  end
+  local ctx = t.provider_ctx({ t.response({ assert(makima.json.encode({ data = data })) }) })
+  local config = overrides("renamed", { base = "zai" })
+  t.with_env({ APERTURE_HOST = HOST }, function()
+    local models = assert(spec.discover(ctx, config))
+    t.eq(#models, #data)
+    for _, listed in ipairs(models) do
+      local _, prepared = spec.prepare(ctx, { id = listed.id }, config)
+      t.same(listed.thinking_levels, prepared.thinking_levels, listed.id)
+      t.eq(listed.thinking_levels ~= nil, listed.id ~= "unknown/model", listed.id)
+    end
+  end)
 end)
 
 t.case("discovery_without_host_lists_nothing", function()

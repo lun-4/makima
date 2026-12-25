@@ -11,7 +11,6 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
 const TITLE: &str = " Themes ";
-const MAX_VISIBLE: u16 = 15;
 
 pub enum ThemePickerAction {
     Consumed,
@@ -27,9 +26,7 @@ pub struct ThemePicker {
 impl ThemePicker {
     pub fn new(provider: Arc<dyn ThemesProvider>) -> Self {
         Self {
-            picker: ListPicker::new()
-                .with_picker(PickerId::Theme)
-                .with_max_visible(MAX_VISIBLE),
+            picker: ListPicker::new().with_picker(PickerId::Theme),
             provider,
             original_theme_name: None,
         }
@@ -120,15 +117,15 @@ impl ThemePicker {
         }
     }
 
-    pub fn scroll_line(&self) -> Option<u16> {
+    pub fn scroll_line(&self) -> Option<u32> {
         self.is_open().then(|| self.picker.scroll_line())
     }
 
-    pub fn content_len(&self) -> Option<u16> {
+    pub fn content_len(&self) -> Option<u32> {
         self.is_open().then(|| self.picker.content_len()).flatten()
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         self.picker.scroll_to_line(line);
     }
 }

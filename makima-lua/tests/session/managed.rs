@@ -1077,6 +1077,7 @@ fn input() -> AgentInput {
         images: Vec::new(),
         preamble: Vec::new(),
         prompt: None,
+        resend: None,
     }
 }
 

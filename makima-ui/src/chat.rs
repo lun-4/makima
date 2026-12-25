@@ -41,7 +41,6 @@ use crate::repaint::{Cadence, Dirty};
 use crate::theme::ThemesProvider;
 use std::time::SystemTime;
 
-pub(crate) const DONE_TEXT: &str = "Done!";
 pub(crate) const ERROR_TEXT: &str = "Error";
 pub(crate) const CANCELLED_TEXT: &str = "Cancelled";
 /// One notice per streak: a wedged model can spend twenty nudges, and twenty
@@ -314,7 +313,8 @@ impl Chat {
                     ));
                 }
             }
-            AgentEvent::SubagentHistory { .. }
+            AgentEvent::HistoryRewound { .. }
+            | AgentEvent::SubagentHistory { .. }
             | AgentEvent::SubagentClosed
             | AgentEvent::ToolMoved { .. }
             | AgentEvent::PermissionWithdrawn { .. }
@@ -549,6 +549,10 @@ impl Chat {
         self.messages_panel.stream_reset();
     }
 
+    pub fn drop_stream(&mut self) {
+        self.messages_panel.drop_stream();
+    }
+
     pub fn flush(&mut self) {
         self.messages_panel.flush();
     }
@@ -663,19 +667,22 @@ impl Chat {
         self.finished = false;
     }
 
+    pub fn finish(&mut self) {
+        self.finished = true;
+        self.messages_panel.flush();
+    }
+
     pub fn mark_finished(&mut self, role: DisplayRole, text: &str) {
         if self.finished {
             return;
         }
-        self.finished = true;
-        self.messages_panel.flush();
+        self.finish();
         self.messages_panel
             .push(DisplayMessage::new(role, text.into()));
     }
 
     pub fn mark_failed(&mut self, text: &str) {
-        self.finished = true;
-        self.messages_panel.flush();
+        self.finish();
         self.messages_panel
             .push(DisplayMessage::new(DisplayRole::Error, text.into()));
     }
@@ -698,6 +705,10 @@ impl Chat {
 
     pub fn set_tool_turn_usage(&mut self, tool_id: &str, usage: String) {
         self.messages_panel.set_tool_turn_usage(tool_id, usage);
+    }
+
+    pub fn messages(&self) -> &[DisplayMessage] {
+        self.messages_panel.messages()
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
@@ -736,6 +747,20 @@ impl Chat {
         message.annotation = notice;
         self.messages_panel.push(message);
         self.enable_auto_scroll();
+    }
+
+    pub fn show_cancel_notice(&mut self, text: &str) {
+        self.messages_panel.push_cancel_notice(text.into());
+    }
+
+    /// Shows input that a cancelled run had taken above its cancel notice.
+    pub fn show_cancelled_input(&mut self, text: String, images: Vec<ImageSource>) {
+        self.messages_panel
+            .insert_above_cancel_notice(DisplayMessage::with_images(
+                DisplayRole::User,
+                text,
+                images,
+            ));
     }
 
     pub fn shell_tool_start(&mut self, event: ToolStartEvent) {

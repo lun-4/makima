@@ -303,13 +303,28 @@ t.case("login_shows_instructions_and_status_follows_settings", function()
   t.eq(shown, vertex.LOGIN_INSTRUCTIONS)
   t.with_env({ HOME = "/nonexistent" }, function()
     t.same(spec.auth_status(t.provider_ctx({}), {}), { state = "missing", detail = vertex.PROJECT_ERROR })
-    t.same(spec.auth_status(t.provider_ctx({}), { project = PROJECT }), {
-      state = "env",
-      detail = "via metadata server, project proj",
-    })
   end)
   t.with_env({ GOOGLE_APPLICATION_CREDENTIALS = adc_file(ADC) }, function()
     t.same(spec.auth_status(t.provider_ctx({}), {}), { state = "env", detail = "via ADC, project quota" })
+  end)
+end)
+
+t.case("a_project_counts_only_when_the_metadata_server_answers", function()
+  local config = { project = PROJECT }
+  t.with_env({ HOME = "/nonexistent" }, function()
+    local ctx = t.provider_ctx({ token("a") })
+    t.same(spec.auth_status(ctx, config), { state = "env", detail = "via metadata server, project proj" })
+    for _, field in ipairs({ "connect_timeout", "low_speed_timeout", "idle_timeout" }) do
+      t.eq(ctx.requests[1][field], vertex.METADATA_CHECK_SECS)
+    end
+
+    t.same(spec.auth_status(t.provider_ctx({}), config), {
+      state = "missing",
+      detail = vertex.METADATA_UNAVAILABLE .. "nil",
+    })
+    -- A resolver that sends unknown names to a web page is no metadata server.
+    local page = t.provider_ctx({ t.response({ "{}" }) })
+    t.same(spec.auth_status(page, config), { state = "missing", detail = vertex.INVALID_TOKEN })
   end)
 end)
 

@@ -8,6 +8,7 @@ mod checkpointer;
 mod connection;
 mod journal;
 mod migrations;
+mod spending;
 mod state;
 
 use std::fs;
@@ -28,15 +29,16 @@ use self::connection::{Role, incremental_vacuum_step};
 use self::journal::{
     ChunkLimits, DELETING, IMPORTING, LIVE, REWRITING, RewriteExpectation, RewriteStep,
 };
+pub use self::spending::read_spending;
 pub(crate) use self::state::StateTx;
 use crate::lock::Lock;
 use crate::offload_cleanup::Root;
 use crate::plugin_session::PLUGIN_STATE_DIR;
 use crate::sessions::{ARCHIVE_DIR, OFFLOAD_DIR, SESSIONS_DIR, SessionSummary};
-use crate::store::clock::{Clock, epoch_ms, from_epoch_ms, is_fresh, system_clock};
+use crate::store::clock::{Clock, epoch_ms, from_epoch_ms, is_within, system_clock};
 use crate::store::{
-    AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
-    RecordPage, Setting, Store, StoreError, StoreStatus, TrustedFolder,
+    AppendAck, CwdKey, HistoryEntry, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession,
+    RecordIn, RecordPage, Setting, Store, StoreError, StoreStatus, TrustedFolder,
 };
 
 /// Held by an import for its whole run; the open-time sweep only runs while
@@ -47,6 +49,10 @@ pub const LOCAL_HOLDER: &str = "local";
 const DELETE_CHUNK_ROWS: usize = 5000;
 /// A delete refreshes its row every chunk; one this quiet was interrupted.
 const ABANDONED_AFTER: Duration = Duration::from_secs(60);
+/// A lease this quiet has no owner left to come back. Staleness only lets
+/// another owner take a lease over: a stalled owner (a suspended laptop, a
+/// slow disk) still writes under it, so cleanup waits far longer.
+const ORPHANED_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const REWRITE_CHUNK: ChunkLimits = ChunkLimits {
     bytes: WRITE_CHUNK_BYTES,
     rows: DELETE_CHUNK_ROWS,
@@ -97,8 +103,8 @@ fn beat(
     Ok(beat)
 }
 
-/// Per-session rows that outlive their session unless a fresh lease still
-/// writes them.
+/// Per-session rows that outlive their session unless a lease that is not
+/// orphaned still writes them.
 #[derive(Clone, Copy)]
 enum SessionRows {
     PluginState,
@@ -125,25 +131,31 @@ impl SessionRows {
     }
 }
 
-/// Deletes the `rows` whose session is gone (or not in the phase that keeps
-/// them) and has no fresh lease.
-fn drop_unleased(tx: &Transaction, rows: SessionRows, now: SystemTime) -> Result<(), StoreError> {
-    let table = rows.table();
+fn is_orphaned(heartbeat_at_ms: u64, now: SystemTime) -> bool {
+    !is_within(from_epoch_ms(heartbeat_at_ms), now, ORPHANED_AFTER)
+}
+
+/// The sessions whose `rows` nobody is left to use: they are gone (or not in
+/// the phase that keeps the rows) and have no lease, or an orphaned one.
+fn unleased(
+    tx: &Transaction,
+    rows: SessionRows,
+    now: SystemTime,
+) -> Result<Vec<String>, StoreError> {
     let mut statement = tx.prepare(&format!(
-        "SELECT DISTINCT t.session_id, l.heartbeat_at_ms FROM {table} t
+        "SELECT DISTINCT t.session_id, l.heartbeat_at_ms FROM {} t
          LEFT JOIN session_leases l ON l.session_id = t.session_id
-         WHERE t.session_id NOT IN (SELECT id FROM sessions WHERE ?1 IS NULL OR phase = ?1)"
+         WHERE t.session_id NOT IN (SELECT id FROM sessions WHERE ?1 IS NULL OR phase = ?1)",
+        rows.table()
     ))?;
     let candidates: Vec<(String, Option<u64>)> = statement
         .query_map([rows.kept_in()], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut delete = tx.prepare(&format!("DELETE FROM {table} WHERE session_id = ?1"))?;
-    for (session_id, beat) in candidates {
-        if beat.is_none_or(|at| !is_fresh(from_epoch_ms(at), now)) {
-            delete.execute([&session_id])?;
-        }
-    }
-    Ok(())
+    Ok(candidates
+        .into_iter()
+        .filter(|(_, beat)| beat.is_none_or(|at| is_orphaned(at, now)))
+        .map(|(session_id, _)| session_id)
+        .collect())
 }
 
 /// Runs after every chunk transaction of an import or a delete commits.
@@ -436,26 +448,28 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Leases of sessions that were claimed but never published, once stale:
-    /// a fresh one may still belong to a session about to publish.
-    fn drop_orphan_leases(&self) -> Result<(), StoreError> {
-        let stale = self.snapshot(|tx| {
-            let now = self.now();
-            let mut statement = tx.prepare(
-                "SELECT heartbeat_at_ms FROM session_leases
-                 WHERE session_id NOT IN (SELECT id FROM sessions)",
-            )?;
-            let beats: Vec<u64> = statement
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            Ok(beats
-                .into_iter()
-                .any(|at| !is_fresh(from_epoch_ms(at), now)))
-        })?;
-        if stale {
-            self.write(|tx| drop_unleased(tx, SessionRows::Leases, self.now()))?;
+    /// Drops the [`unleased`] `rows`, taking the write lock only when there
+    /// are any. A failure is logged and left for the next call.
+    fn drop_unleased(&self, rows: SessionRows) {
+        let table = rows.table();
+        let dropped = self
+            .snapshot(|tx| unleased(tx, rows, self.now()))
+            .and_then(|found| {
+                if found.is_empty() {
+                    return Ok(());
+                }
+                self.write(|tx| {
+                    let mut delete =
+                        tx.prepare(&format!("DELETE FROM {table} WHERE session_id = ?1"))?;
+                    for session_id in unleased(tx, rows, self.now())? {
+                        delete.execute([&session_id])?;
+                    }
+                    Ok(())
+                })
+            });
+        if let Err(error) = dropped {
+            warn!(%error, table, "dropping rows of sessions without an owner failed");
         }
-        Ok(())
     }
 
     /// A session caught mid-rewrite (its writer failed or timed out between
@@ -495,11 +509,11 @@ impl SqliteStore {
     /// Finishes deletes and rewrites that stopped, drops imports that never
     /// finished,
     /// plus plugin state of sessions that were claimed but never published
-    /// and staged rewrites no fresh lease is still writing.
+    /// and staged rewrites, once no lease or only an orphaned one is left.
     /// Runs only while no import holds the import lock, since an import's rows
     /// are in those phases while it works. Each drop reads the clock inside
-    /// its own transaction: the work before it can outlast `STALE_AFTER`, and
-    /// a beat stamped meanwhile would look stale against an earlier `now`.
+    /// its own transaction, so a beat stamped during the work before it is
+    /// never judged against an earlier `now`.
     /// Cleanup that fails is logged and left for the next open, so one row
     /// that keeps failing never keeps the store from opening.
     fn sweep(&self) {
@@ -515,11 +529,12 @@ impl SqliteStore {
                 warn!(%error, session_id, phase, "sweeping an unfinished session failed");
             }
         }
-        if let Err(error) = self.drop_leftovers() {
-            warn!(%error, "dropping orphaned plugin state and staged rewrites failed");
-        }
-        if let Err(error) = self.drop_orphan_leases() {
-            warn!(%error, "dropping stale leases of unpublished sessions failed");
+        for rows in [
+            SessionRows::PluginState,
+            SessionRows::LegacyRewrites,
+            SessionRows::Leases,
+        ] {
+            self.drop_unleased(rows);
         }
         if !unfinished.is_empty() {
             self.vacuum();
@@ -558,25 +573,6 @@ impl SqliteStore {
         }
         Ok(())
     }
-
-    fn drop_leftovers(&self) -> Result<(), StoreError> {
-        let leftovers: bool = self.snapshot(|tx| {
-            Ok(tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM plugin_state WHERE session_id NOT IN (SELECT id FROM sessions))
-                     OR EXISTS (SELECT 1 FROM legacy_rewrites)",
-                [],
-                |row| row.get(0),
-            )?)
-        })?;
-        if leftovers {
-            self.write(|tx| {
-                let now = self.now();
-                drop_unleased(tx, SessionRows::PluginState, now)?;
-                drop_unleased(tx, SessionRows::LegacyRewrites, now)
-            })?;
-        }
-        Ok(())
-    }
 }
 
 impl Drop for SqliteStore {
@@ -595,10 +591,11 @@ impl Store for SqliteStore {
         &self,
         lease: &LeaseToken,
         head: NewSession,
+        staged: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
         let now = self.now();
-        self.write(|tx| journal::publish(tx, lease, &head, &records, now))
+        self.write(|tx| journal::publish(tx, lease, &head, staged, &records, now))
     }
 
     fn append(
@@ -677,9 +674,7 @@ impl Store for SqliteStore {
 
     fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {
         self.finish_stale_rewrites()?;
-        if let Err(error) = self.drop_orphan_leases() {
-            warn!(%error, "dropping stale leases of unpublished sessions failed");
-        }
+        self.drop_unleased(SessionRows::Leases);
         journal::list(&self.read()?, filter, self.now())
     }
 
@@ -763,13 +758,17 @@ impl Store for SqliteStore {
         state::recent_models(&self.read()?, limit)
     }
 
-    fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
+    fn push_input_history(&self, entry: &str, cap: usize) -> Result<u64, StoreError> {
         let now = self.now();
         self.write(|tx| state::push_input_history(tx, entry, cap, now))
     }
 
-    fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+    fn input_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StoreError> {
         state::input_history(&self.read()?, limit)
+    }
+
+    fn remove_input_history(&self, id: u64) -> Result<bool, StoreError> {
+        self.write(|tx| state::remove_input_history(tx, id))
     }
 
     fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError> {

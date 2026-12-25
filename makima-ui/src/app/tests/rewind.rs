@@ -1,4 +1,10 @@
 use super::*;
+use crate::app::shell::ShellEvent;
+use crate::components::ToolStatus;
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
+use test_case::test_case;
+
+const OLD_ANSWER: &str = "old answer";
 
 #[test]
 fn double_esc_cancels_flushes_and_fails_tools() {
@@ -71,6 +77,19 @@ fn rewind_entries_list_the_newest_prompt_first_and_planning_last() {
             (3, PLANNING_LABEL.to_owned(), true),
         ]
     );
+}
+
+#[test]
+fn a_prompt_of_only_images_is_not_the_planning_session() {
+    let image = ImageSource::new(ImageMediaType::Png, "AAAA".into());
+    let target = RewindTarget {
+        id: RewindTargetId::Message(MakimaId::generate()),
+        prompt: Some(Message::user_with_images(String::new(), vec![image])),
+        cut_off: false,
+    };
+    let entries = rewind_entries(&[target]);
+    assert_eq!(entries[0].label, IMAGE_PLACEHOLDER);
+    assert!(!entries[0].planning);
 }
 
 #[test]
@@ -147,6 +166,224 @@ fn committed_rewind_rebuilds_only_root_context_and_restores_input() {
     assert_eq!(app.chats[0].message_at(0).unwrap().text, FIRST);
     assert_eq!(app.chats[0].message_at(1).unwrap().role, DisplayRole::Done);
     assert_eq!(app.chats[0].last_message_text(), NOTE);
+}
+
+/// A resend redraws the chat of its agent from the history it kept, streams
+/// the new answer below, and leaves the other chats alone. Whichever chat is
+/// in {front}, both keep their drafts.
+#[test_case(None, 0 ; "root")]
+#[test_case(None, 1 ; "root_behind_the_child")]
+#[test_case(Some(TASK_ID), 1 ; "child")]
+#[test_case(Some(TASK_ID), 0 ; "child_behind_the_root")]
+fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>, front: usize) {
+    const PROMPT: &str = "prompt whose request goes out again";
+    const NEW_ANSWER: &str = "new answer";
+    const DRAFTS: [&str; 2] = ["draft for the root", "draft for the child"];
+    let mut app = app_with_subagent();
+    for chat in [1 - front, front] {
+        app.active_chat = chat;
+        app.update(Msg::Paste(DRAFTS[chat].into()));
+    }
+    for chat in &mut app.chats {
+        chat.flush();
+        chat.push_user_message(PROMPT);
+        chat.push_user_message(OLD_ANSWER);
+    }
+    let message = |event| match child {
+        Some(id) => subagent_msg(event, id, None),
+        None => agent_msg(event),
+    };
+    app.update(message(AgentEvent::HistoryRewound {
+        history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
+        context_size: 0,
+    }));
+    app.update(message(AgentEvent::TextDelta {
+        text: NEW_ANSWER.into(),
+    }));
+    let redrawn = usize::from(child.is_some());
+    app.chats[redrawn].flush();
+    assert_eq!(app.chats[redrawn].message_count(), 2);
+    assert_eq!(app.chats[redrawn].message_at(0).unwrap().text, PROMPT);
+    assert_eq!(app.chats[redrawn].last_message_text(), NEW_ANSWER);
+    assert_eq!(app.chats[1 - redrawn].last_message_text(), OLD_ANSWER);
+    for chat in [front, 1 - front] {
+        app.active_chat = chat;
+        app.sync_loaded_chat();
+        assert_eq!(app.input_box.buffer.value(), DRAFTS[chat]);
+    }
+}
+
+/// When the request a resend repeats fails, the chat shows the old answer
+/// again and not the part of a new one that arrived, as the saved session.
+#[test]
+fn a_failed_resend_shows_the_old_answer_again() {
+    const PROMPT: &str = "prompt whose request goes out again";
+    const PARTIAL: &str = "part of a new answer";
+    const REQUEST_TOKENS: u32 = 10;
+    const ANSWERED_TOKENS: u32 = 20;
+    let mut app = streaming_app();
+    let prompt = Message::user(PROMPT.into());
+    let answer = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: OLD_ANSWER.into(),
+        }],
+        ..Default::default()
+    };
+    app.update(agent_msg(AgentEvent::HistoryRewound {
+        history: HistorySnapshot::new(vec![prompt.clone()]),
+        context_size: REQUEST_TOKENS,
+    }));
+    assert_eq!(app.chats[0].context_size, REQUEST_TOKENS);
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: PARTIAL.into(),
+    }));
+    app.update(agent_msg(AgentEvent::HistoryRewound {
+        history: HistorySnapshot::new(vec![prompt, answer]),
+        context_size: ANSWERED_TOKENS,
+    }));
+    app.main_chat().flush();
+    assert_eq!(app.chats[0].message_count(), 2);
+    assert_eq!(app.chats[0].last_message_text(), OLD_ANSWER);
+    assert_eq!(app.chats[0].context_size, ANSWERED_TOKENS);
+}
+
+/// The history has only the calls of the model. Those inside them come from the
+/// saved calls, each with its own status, also when the old answer comes back.
+#[test]
+fn a_resend_redraws_the_calls_inside_a_call() {
+    const OUTER: &str = "outer";
+    const INNER: [(&str, bool); 2] = [("passed", false), ("failed", true)];
+    let mut session = AppSession::new(model_id("p/model"), "/tmp/test");
+    let mut ended = |id: &str, parent: Option<&str>, is_error| {
+        let start = CallStart {
+            parent: parent.map(str::to_owned),
+            tool: id.to_owned(),
+            ..CallStart::default()
+        };
+        session.apply_call(id, CallOp::Opened(start));
+        let end = CallEnd {
+            is_error,
+            ..CallEnd::of(ToolOutput::Plain(id.into()))
+        };
+        session.apply_call(id, CallOp::Ended(end));
+    };
+    ended(OUTER, None, false);
+    for (id, is_error) in INNER {
+        ended(id, Some(OUTER), is_error);
+    }
+    let mut app = streaming_app();
+    app.set_session_fixture(&session);
+
+    let round = [
+        Message::user("prompt".into()),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(OUTER, OUTER, serde_json::json!({}))],
+            ..Default::default()
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: OUTER.into(),
+                content: OUTER.into(),
+                is_error: false,
+            }],
+            ..Default::default()
+        },
+    ];
+    let answer = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: OLD_ANSWER.into(),
+        }],
+        ..Default::default()
+    };
+    for history in [round.to_vec(), [&round[..], &[answer]].concat()] {
+        app.update(agent_msg(AgentEvent::HistoryRewound {
+            history: HistorySnapshot::new(history),
+            context_size: 0,
+        }));
+        let row = app.chats[0].message_at(1).unwrap();
+        assert_eq!(row.role.tool_status(), Some(ToolStatus::Success));
+        let inner: Vec<_> = row
+            .calls
+            .iter()
+            .map(|call| {
+                let failed = call.role.tool_status() == Some(ToolStatus::Error);
+                (call.role.tool_id().unwrap(), failed)
+            })
+            .collect();
+        assert_eq!(inner, INNER);
+    }
+    assert_eq!(app.chats[0].last_message_text(), OLD_ANSWER);
+}
+
+/// Only the chat has the rows of a `!` command, so a redraw keeps them, and
+/// the output of one that still runs arrives in its row.
+#[test]
+fn a_resend_keeps_the_rows_of_a_running_shell_command() {
+    const PROMPT: &str = "prompt whose request goes out again";
+    const COMMAND: &str = "! make";
+    const OUTPUT: &str = "built";
+    let mut app = streaming_app();
+    let agent = AgentId::generate();
+    app.chats[0].agent_id = Some(agent);
+    app.main_chat().push_user_message(PROMPT);
+    app.main_chat().push_user_message(COMMAND);
+    let id = app.shell.reserve_for(agent);
+    app.handle_shell_event(ShellEvent::Start {
+        id: id.clone(),
+        command: "make".into(),
+    });
+    app.update(agent_msg(AgentEvent::HistoryRewound {
+        history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
+        context_size: 0,
+    }));
+    assert_eq!(app.chats[0].in_progress_count(), 1);
+    app.handle_shell_event(ShellEvent::Done {
+        id,
+        output: OUTPUT.into(),
+        is_error: false,
+    });
+    assert_eq!(app.chats[0].message_count(), 3);
+    assert_eq!(app.chats[0].message_at(1).unwrap().text, COMMAND);
+    assert!(app.chats[0].last_message_text().contains(OUTPUT));
+    assert_eq!(app.chats[0].in_progress_count(), 0);
+}
+
+/// Esc can overtake the redraw a resend asks for. The cut is saved, so the
+/// chat still shows it, above the line that says the turn was cancelled. A
+/// message that had joined the resend is saved too, and goes between them.
+#[test]
+fn a_cancel_does_not_hide_the_cut_of_a_resend() {
+    const PROMPT: &str = "prompt whose request goes out again";
+    const JOINED: &str = "message that joined the resend";
+    let mut app = streaming_app();
+    app.main_chat().push_user_message(PROMPT);
+    app.main_chat().push_user_message(OLD_ANSWER);
+    let resend = app.run_id;
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert_eq!(app.status, Status::Idle);
+    for event in [
+        AgentEvent::HistoryRewound {
+            history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
+            context_size: 0,
+        },
+        AgentEvent::QueueItemConsumed {
+            text: JOINED.into(),
+            images: Vec::new(),
+            mcp_startup_notice: None,
+            already_displayed: false,
+        },
+    ] {
+        app.update(agent_msg_with_run_id(event, resend));
+    }
+    let shown: Vec<_> = (0..app.chats[0].message_count())
+        .map(|index| app.chats[0].message_at(index).unwrap().text.clone())
+        .collect();
+    assert_eq!(shown, [PROMPT, JOINED, CANCELLED_TEXT]);
 }
 
 #[test]

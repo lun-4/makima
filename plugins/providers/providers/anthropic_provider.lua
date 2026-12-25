@@ -15,8 +15,8 @@ local M = {}
 local MESSAGES_PATH = "/v1/messages"
 local MODELS_PATH = "/v1/models?limit=1000"
 local USAGE_PATH = "/api/oauth/usage"
+local BETA_HEADER = "anthropic-beta"
 local OAUTH_BETA = "oauth-2025-04-20"
-local JSON_TYPE = "application/json"
 local AUTHORIZATION = "authorization"
 local LONG_CONTEXT_SUFFIX = "-1m"
 -- https://platform.claude.com/docs/en/build-with-claude/vision gives a size in
@@ -27,19 +27,9 @@ local BEDROCK_MAX_IMAGE_BYTES = 3750000
 -- whole request (AWS itself 25). The rest is for the text: a million tokens of
 -- it take about 4 MB.
 local BEDROCK_MAX_REQUEST_IMAGE_BYTES = 15000000
-local MAX_IMAGES = 100
-local LONG_CONTEXT_MAX_IMAGES = 600
--- The rows that https://platform.claude.com/docs/en/models/overview gives a 1M
--- window. A model with 200k refuses more than 100 images, `-1m` or not.
-local LONG_CONTEXT_MODELS = {
-  "claude-fable-5",
-  "claude-opus-5",
-  "claude-opus-4-8",
-  "claude-opus-4-7",
-  "claude-opus-4-6",
-  "claude-sonnet-5",
-  "claude-sonnet-4-6",
-}
+local NO_LONG_CONTEXT = '%s has no 1M context window, use it without "-1m"'
+-- For a release without a row.
+local FAMILY_TIERS = { haiku = "weak", sonnet = "medium", opus = "strong", fable = "strong", mythos = "strong" }
 local FIVE_HOURS = 5
 local MONEY_EXPONENT = 2
 local USD = "USD"
@@ -52,21 +42,26 @@ local SONNET = pricing(3.00, 15.00, 3.75, 0.30)
 local OPUS = pricing(5.00, 25.00, 6.25, 0.50)
 local FAST_OPUS = pricing(5.00, 25.00, 6.25, 0.50, { input = 10.00, output = 50.00 })
 
-local function has_long_context(id)
-  for _, prefix in ipairs(LONG_CONTEXT_MODELS) do
-    if id:sub(1, #prefix) == prefix then
-      return true
-    end
+-- The config error for a `-1m` {id} whose model has a 200k window, or nil.
+local function refuse(id)
+  local bare, long = codec.strip_long_context(id)
+  if long and codec.context_window(id) < codec.LONG_CONTEXT_WINDOW then
+    return http.config_error(NO_LONG_CONTEXT:format(bare))
   end
-  return false
 end
 
 local NOTES = [[
-Add `-1m` to any Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window.
+Claude models from 4.6 on have a 1M token context window, and Makima uses all of it. You no longer need the `-1m` suffix: `claude-opus-4-8-1m` still works and means `claude-opus-4-8`. Models before 4.6 have a 200K window and refuse the suffix.
+
+`claude-opus-5-6` and the Fable and Mythos models need an organization that lets Anthropic keep prompts and replies for 30 days, or one that may use the model with zero data retention. Without either, Anthropic answers with an error and you have to pick another model. `claude-sonnet-5-6` has no such rule.
+
+Anthropic's API has no fast mode for `claude-opus-5-6`. To use `/fast`, pick `claude-opus-5-5`.
+
+An `anthropic-beta` header that you set under `headers` is sent together with the beta names Makima needs.
 
 #### Amazon Bedrock
 
-If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features.
+If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features except fast mode. A Bedrock id such as `us.anthropic.claude-opus-4-8` works as a model too.
 
 You need `AWS_REGION` and one of these for auth:
 
@@ -78,30 +73,47 @@ You need `AWS_REGION` and one of these for auth:
 | Container credentials | `AWS_CONTAINER_CREDENTIALS_FULL_URI` |
 | Gateway proxy | `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` + `ANTHROPIC_BEDROCK_BASE_URL` (skips signing, for a proxy that handles auth) |
 
-`ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. These names match Claude Code, so a Bedrock setup from there works here as is.]]
+`ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.]]
+
+-- The id in the model table that names the same release as {id}, or a text that
+-- no row starts. A newer release has a price of its own and may have no fast
+-- mode, so it never takes the row of an older one.
+local function row_id(id)
+  local release = codec.release(id)
+  for _, row in ipairs(release and M.def.models or {}) do
+    for _, known in ipairs({ row.id, table.unpack(row.aliases or {}) }) do
+      if codec.release(known) == release then
+        return known
+      end
+    end
+  end
+  return release
+end
 
 -- The first row of a tier is its default.
+-- https://platform.claude.com/docs/en/build-with-claude/fast-mode
 M.def = {
   id = "anthropic",
   display_name = "Anthropic",
   env = "ANTHROPIC_API_KEY",
   base_url = "https://api.anthropic.com",
   login_url = "https://console.anthropic.com/settings/keys",
-  model = "claude-sonnet-4-6",
+  model = "claude-sonnet-5-6",
   notes = NOTES,
   defaults = {
-    context_window = codec.CONTEXT_WINDOW,
     max_output_tokens = codec.MAX_OUTPUT_TOKENS,
     supports_thinking = true,
     supports_vision = true,
     -- For models since 4.7. An older one reads no more than its row says.
     max_image_edge = 2576,
     max_image_bytes = MAX_IMAGE_BYTES,
-    max_images = MAX_IMAGES,
     supports_tool_examples = true,
     supports_fast = false,
   },
   models = {
+    -- A prompt over 100,000 tokens costs five times as much. A price here cannot
+    -- depend on the prompt, so makima shows too little for those.
+    { id = "claude-haiku-5-5", tier = "weak", pricing = pricing(0.10, 0.50, 0.125, 0.01) },
     {
       id = "claude-haiku-4-5",
       tier = "weak",
@@ -109,38 +121,67 @@ M.def = {
       max_image_edge = 1568,
       pricing = pricing(1.00, 5.00, 1.25, 0.10),
     },
-    -- Introductory rates until 2026-09-01, then 3.00 / 15.00 / 3.75 / 0.30.
+    {
+      id = "claude-sonnet-5-6",
+      aliases = { "claude-sonnet-5-5" },
+      tier = "medium",
+      pricing = pricing(2.00, 10.00, 2.50, 0.10),
+    },
     { id = "claude-sonnet-5", tier = "medium", pricing = pricing(2.00, 10.00, 2.50, 0.20) },
-    { id = "claude-sonnet-4-6", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
+    { id = "claude-sonnet-4-6", tier = "medium", max_image_edge = 1568, pricing = SONNET },
     { id = "claude-sonnet-4-5", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
     { id = "claude-sonnet-4", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
+    -- Fast mode on Google Cloud only.
+    { id = "claude-opus-5-6", tier = "strong", pricing = pricing(4.00, 20.00, 5.00, 0.20) },
     { id = "claude-opus-5", tier = "strong", supports_fast = true, pricing = FAST_OPUS },
-    { id = "claude-opus-4-8", tier = "strong", supports_fast = true, pricing = FAST_OPUS },
+    {
+      id = "claude-opus-5-5",
+      tier = "strong",
+      supports_fast = true,
+      pricing = pricing(4.00, 20.00, 5.00, 0.20, { input = 8.00, output = 40.00 }),
+    },
+    -- Fast mode withdrawn on 2026-11-30.
+    { id = "claude-opus-4-8", tier = "strong", pricing = OPUS },
     -- Fast mode withdrawn on 2026-07-24.
     { id = "claude-opus-4-7", tier = "strong", pricing = OPUS },
     -- Fast mode withdrawn on 2026-06-29.
     { id = "claude-opus-4-6", tier = "strong", max_image_edge = 1568, pricing = OPUS },
     { id = "claude-opus-4-5", tier = "strong", max_output_tokens = 64000, max_image_edge = 1568, pricing = OPUS },
-    { id = "claude-fable-5", tier = "strong", pricing = pricing(10.00, 50.00, 12.50, 1.00) },
+    {
+      id = "claude-fable-5",
+      aliases = { "claude-mythos-5" },
+      tier = "strong",
+      pricing = pricing(10.00, 50.00, 12.50, 1.00),
+    },
+    {
+      id = "claude-fable-5-1",
+      aliases = { "claude-mythos-5-1" },
+      tier = "strong",
+      pricing = pricing(10.00, 50.00, 12.50, 0.25),
+    },
+    {
+      id = "claude-fable-5-2",
+      aliases = { "claude-mythos-5-2" },
+      tier = "strong",
+      supports_fast = true,
+      pricing = pricing(8.00, 40.00, 10.00, 0.20, { input = 16.00, output = 80.00 }),
+    },
     {
       id = "claude-opus-4-0",
-      aliases = { "claude-opus-4-1" },
+      aliases = { "claude-opus-4-1", "claude-opus-4-20250514" },
       tier = "strong",
       max_output_tokens = 32000,
       max_image_edge = 1568,
       pricing = pricing(15.00, 75.00, 18.75, 1.50),
     },
   },
-  -- A `-1m` id is its base row with the long context window, which makes room
-  -- for more images on the models known to have it.
+  thinking = codec.dialect,
+  row_id = row_id,
   adjust = function(model)
-    if select(2, codec.strip_long_context(model.id)) then
-      model.context_window = codec.LONG_CONTEXT_WINDOW
-      if has_long_context(model.id) then
-        model.max_images = LONG_CONTEXT_MAX_IMAGES
-      end
-    end
+    model.tier = model.tier or FAMILY_TIERS[select(2, codec.release(model.id))]
+    model.context_window, model.max_images, model.max_request_image_bytes = codec.limits(model)
     if bedrock.enabled() then
+      model.supports_fast = false
       model.max_image_bytes = BEDROCK_MAX_IMAGE_BYTES
       model.max_request_image_bytes = BEDROCK_MAX_REQUEST_IMAGE_BYTES
     end
@@ -188,8 +229,18 @@ local function client(ctx, config)
   return api
 end
 
--- Every listed model, plus a `-1m` row for those whose input window reaches
--- the long context. {api} has `base` and `get_json(ctx, url, extra)`.
+-- {rows} with the `-1m` id that a user may still name a model with a 1M window
+-- by.
+local function with_unlisted_ids(rows)
+  for _, row in ipairs(rows) do
+    local long = codec.limits(row) >= codec.LONG_CONTEXT_WINDOW
+    row.unlisted_ids = long and { row.id .. LONG_CONTEXT_SUFFIX } or nil
+  end
+  return rows
+end
+
+-- Every listed model with the context window the API reports for it. {api} has
+-- `base` and `get_json(ctx, url, extra)`.
 function M.list_models(ctx, api)
   local rows, after = {}, nil
   repeat
@@ -201,10 +252,8 @@ function M.list_models(ctx, api)
     page = type(page) == "table" and page or {}
     for _, model in ipairs(type(page.data) == "table" and page.data or {}) do
       if type(model) == "table" and type(model.id) == "string" then
-        if type(model.max_input_tokens) == "number" and model.max_input_tokens >= codec.LONG_CONTEXT_WINDOW then
-          rows[#rows + 1] = { id = model.id .. LONG_CONTEXT_SUFFIX }
-        end
-        rows[#rows + 1] = { id = model.id }
+        local reported = compat.limit(model.max_input_tokens)
+        rows[#rows + 1] = { id = model.id, context_window = reported ~= 0 and reported or nil }
       end
     end
     after = type(page.last_id) == "string" and page.last_id or nil
@@ -212,7 +261,7 @@ function M.list_models(ctx, api)
   table.sort(rows, function(a, b)
     return a.id < b.id
   end)
-  return rows
+  return with_unlisted_ids(rows)
 end
 
 -- Overage reads above 100, so unlike `usage.percent` there is no upper bound.
@@ -320,11 +369,34 @@ function M.fetch_usage(ctx, api)
   if not authorized(api.headers()) then
     return nil
   end
-  local body, err = api.get_json(ctx, api.base .. USAGE_PATH, { ["anthropic-beta"] = OAUTH_BETA })
+  local body, err = api.get_json(ctx, api.base .. USAGE_PATH, { [BETA_HEADER] = OAUTH_BETA })
   if err then
     return nil, err
   end
   return M.parse_usage(body)
+end
+
+-- Adds the names in {betas} to the `anthropic-beta` header that {headers} may
+-- have from the user's configuration, each name once.
+local function join_betas(headers, betas)
+  local names = {}
+  local function add(value)
+    for part in value:gmatch("[^,]+") do
+      local name = util.trim(part)
+      if name ~= "" and not table.find(names, name) then
+        names[#names + 1] = name
+      end
+    end
+  end
+  for name, value in pairs(headers) do
+    if name:lower() == BETA_HEADER then
+      add(value)
+    end
+  end
+  add(betas or "")
+  if #names > 0 then
+    http.set_header(headers, BETA_HEADER, table.concat(names, ","))
+  end
 end
 
 -- Streams {request} to the Messages API at {api} (`base` origin and
@@ -332,21 +404,15 @@ end
 function M.stream(api, model, ctx, request, emit)
   -- A stale fast flag must never bill an ineligible model at the fast rate.
   request.fast = request.fast and model.supports_fast == true
-  local response, err = http.send(ctx, {
-    url = api.base .. MESSAGES_PATH,
-    method = "POST",
-    headers = api.headers(codec.headers({
-      ["Content-Type"] = JSON_TYPE,
-      ["anthropic-beta"] = codec.beta_header(request),
-    })),
-    body = assert(makima.json.encode(codec.build_request(request))),
-  })
-  if not response then
-    return nil, err
+  -- A gateway may refuse a beta it does not know.
+  local binding = api.base == M.def.base_url and codec.binds_thinking(request.model.id)
+  local headers = api.headers(codec.headers())
+  join_betas(headers, codec.beta_header(request, binding))
+  local body = codec.build_request(request)
+  if binding then
+    codec.drop_stale_thinking(body)
   end
-  local result, stream_err = codec.stream(response, emit)
-  response:close()
-  return result, stream_err
+  return codec.post(ctx, api.base .. MESSAGES_PATH, headers, body, emit)
 end
 
 -- The Messages API over a gateway or custom {client}, which wants the bare
@@ -364,6 +430,7 @@ end
 -- How a gateway or custom section reaches this provider (see `routes.lua`).
 M.ROUTE = {
   def = M.def,
+  refuse = refuse,
   stream = function(client, model, ctx, request, emit)
     return M.stream(messages_api(client), model, ctx, request, emit)
   end,
@@ -403,6 +470,15 @@ end
 function M.provider()
   local spec = compat.provider(M.def)
   local key_status = spec.auth_status
+  local listed = {}
+
+  local function list(rows)
+    for _, row in ipairs(rows) do
+      listed[row.id] = true
+    end
+    return with_unlisted_ids(rows)
+  end
+  list(spec.models)
 
   function spec.auth_status(ctx, config)
     if bedrock.enabled() then
@@ -414,17 +490,32 @@ function M.provider()
   function spec.discover(ctx, config)
     local api = not bedrock.enabled() and client(ctx, config)
     if not api then
-      return compat.descriptors(M.def)
+      return list(compat.descriptors(M.def))
     end
     local rows, err = M.list_models(ctx, api)
     if not rows then
       return nil, err
     end
-    return compat.merge(M.def, rows)
+    return list(compat.merge(M.def, rows))
   end
 
+  -- The descriptor keeps the id the user chose, with the limits and the price of
+  -- the model that Bedrock is told to call instead. For an id that was not
+  -- listed, the host copies the fields of the listed one it starts with, which
+  -- may be an older release, so only the id counts then.
   function spec.prepare(ctx, info, config)
-    local model = compat.describe(M.def, info)
+    local named = info.id
+    if bedrock.enabled() then
+      named = select(2, bedrock.called(info.id))
+    end
+    local known = named == info.id and listed[(codec.strip_long_context(named))]
+    local called = known and info or { id = named }
+    local refused = refuse(called.id)
+    if refused then
+      return nil, refused
+    end
+    local model = compat.describe(M.def, called)
+    model.id = info.id
     local instance, err
     if bedrock.enabled() then
       instance, err = bedrock.instance(ctx)

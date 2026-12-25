@@ -1,8 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
+use makima_agent::shell::shell_message_start;
 use makima_agent::{AgentId, CancelTrigger, ToolDoneEvent, ToolInput, ToolStartEvent};
 
 use super::App;
+use crate::components::{DisplayMessage, DisplayRole};
+
+const SHELL_ID_PREFIX: &str = "shell-";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShellPrefix {
@@ -63,7 +67,7 @@ pub(crate) struct ShellState {
 impl ShellState {
     pub(crate) fn reserve_for(&mut self, target: AgentId) -> String {
         self.id_counter += 1;
-        let id = format!("shell-{}", self.id_counter);
+        let id = format!("{SHELL_ID_PREFIX}{}", self.id_counter);
         self.active_ids.insert(id.clone());
         self.targets.insert(id.clone(), target);
         id
@@ -95,6 +99,109 @@ impl ShellState {
                 trigger.cancel();
             }
         }
+    }
+}
+
+/// Adds the `!` rows among {shown} to the {reloaded} ones. The history does not
+/// have them, only the message a `!` command leaves for the next prompt, and
+/// a row takes the place of that. The other rows keep their place behind the
+/// rows that are still there and any answer that came back, unless the prompt
+/// they came before is gone.
+pub(super) fn keep_shell_rows(
+    shown: &[DisplayMessage],
+    reloaded: Vec<DisplayMessage>,
+) -> Vec<DisplayMessage> {
+    if !shown.iter().any(is_shell_row) {
+        return reloaded;
+    }
+    let mut next = 0;
+    let places: Vec<Option<usize>> = shown
+        .iter()
+        .map(|row| {
+            let found = next
+                + reloaded[next..]
+                    .iter()
+                    .position(|other| is_same_row(row, other))?;
+            next = found + 1;
+            Some(found)
+        })
+        .collect();
+    let is_shell = |index: usize| places[index].is_none() && is_shell_row(&shown[index]);
+    let mut prompt_stays = vec![true; shown.len() + 1];
+    for (index, row) in shown.iter().enumerate().rev() {
+        prompt_stays[index] = if row.role == DisplayRole::User && !is_shell(index) {
+            places[index].is_some()
+        } else {
+            prompt_stays[index + 1]
+        };
+    }
+
+    let mut returned: Vec<bool> = reloaded
+        .iter()
+        .map(|row| row.role != DisplayRole::User)
+        .collect();
+    for place in places.iter().flatten() {
+        returned[*place] = false;
+    }
+    let mut reloaded: Vec<Option<DisplayMessage>> = reloaded.into_iter().map(Some).collect();
+    let mut kept: Vec<(usize, &DisplayMessage)> = Vec::new();
+    let mut place = 0;
+    let mut replaces_message = false;
+    for (index, row) in shown.iter().enumerate() {
+        if !is_shell(index) {
+            place = places[index].map_or(place, |found| found + 1);
+            continue;
+        }
+        if let Some(prefix) = shell_prompt(row) {
+            let start = shell_message_start(&prefix.command);
+            let message = reloaded[place..].iter().position(|row| {
+                row.as_ref().is_some_and(|row| {
+                    row.role == DisplayRole::User && row.text.starts_with(&start)
+                })
+            });
+            replaces_message = prefix.visible && message.is_some();
+            if let Some(message) = message.filter(|_| replaces_message) {
+                place += message;
+                reloaded[place] = None;
+            }
+        }
+        if replaces_message {
+            kept.push((place, row));
+        } else if prompt_stays[index] {
+            let after = returned[place..].iter().take_while(|row| **row).count();
+            kept.push((place + after, row));
+        }
+    }
+    kept.sort_by_key(|(place, _)| *place);
+
+    let mut kept = kept.into_iter().peekable();
+    let mut rows = Vec::new();
+    for (index, row) in reloaded.into_iter().chain([None]).enumerate() {
+        while let Some((_, shell)) = kept.next_if(|(place, _)| *place == index) {
+            rows.push(shell.clone());
+        }
+        rows.extend(row);
+    }
+    rows
+}
+
+fn shell_prompt(row: &DisplayMessage) -> Option<ShellPrefix> {
+    (row.role == DisplayRole::User)
+        .then(|| parse_shell_prefix(&row.text))
+        .flatten()
+}
+
+fn is_shell_row(row: &DisplayMessage) -> bool {
+    match &row.role {
+        DisplayRole::Tool(tool) => tool.id.starts_with(SHELL_ID_PREFIX),
+        _ => shell_prompt(row).is_some(),
+    }
+}
+
+fn is_same_row(row: &DisplayMessage, other: &DisplayMessage) -> bool {
+    match (&row.role, &other.role) {
+        (DisplayRole::Tool(tool), DisplayRole::Tool(other)) => tool.id == other.id,
+        (role, other_role) => role == other_role && row.text.trim() == other.text.trim(),
     }
 }
 
@@ -154,8 +261,60 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{ShellPrefix, parse_shell_prefix};
+    use std::sync::Arc;
+
+    use super::{SHELL_ID_PREFIX, ShellPrefix, keep_shell_rows, parse_shell_prefix};
+    use crate::components::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
+    use makima_agent::shell::shell_message_start;
     use test_case::test_case;
+
+    const FIRST: &str = "first prompt";
+    const ANSWER: &str = "=answer";
+    const SECOND: &str = "second prompt";
+    const LS: &str = "! ls";
+    const RAN_LS: &str = "#shell-1";
+    const LS_MESSAGE: &str = "I ran: $ ls\n\nOutput:\nREADME.md";
+    const HIDDEN: &str = "!! pwd";
+    const RAN_HIDDEN: &str = "#shell-2";
+
+    /// `=` starts an answer, `#` the id of a tool call, and anything else is
+    /// what the user typed.
+    fn rows(texts: &[&str]) -> Vec<DisplayMessage> {
+        texts
+            .iter()
+            .map(|text| {
+                let role = match text.as_bytes()[0] {
+                    b'=' => DisplayRole::Assistant,
+                    b'#' => DisplayRole::Tool(Box::new(ToolRole {
+                        id: text[1..].into(),
+                        status: ToolStatus::Success,
+                        name: Arc::from("bash"),
+                    })),
+                    _ => DisplayRole::User,
+                };
+                DisplayMessage::new(role, (*text).into())
+            })
+            .collect()
+    }
+
+    #[test_case(&[FIRST, ANSWER], &[FIRST], &[FIRST] ; "no_shell_row")]
+    #[test_case(&[FIRST, ANSWER, LS, RAN_LS], &[FIRST], &[FIRST, LS, RAN_LS] ; "after_a_dropped_answer")]
+    #[test_case(&[FIRST, ANSWER, LS, RAN_LS], &[FIRST, ANSWER], &[FIRST, ANSWER, LS, RAN_LS] ; "after_a_kept_answer")]
+    #[test_case(&[FIRST, LS, RAN_LS, ANSWER], &[FIRST, ANSWER], &[FIRST, LS, RAN_LS, ANSWER] ; "during_an_answer")]
+    #[test_case(&[FIRST, LS, RAN_LS], &[FIRST, ANSWER], &[FIRST, ANSWER, LS, RAN_LS] ; "after_an_answer_that_came_back")]
+    #[test_case(&[LS, RAN_LS, FIRST, ANSWER], &[LS_MESSAGE, FIRST], &[LS, RAN_LS, FIRST] ; "replaces_its_message")]
+    #[test_case(&[LS, RAN_LS, HIDDEN, RAN_HIDDEN, FIRST], &[LS_MESSAGE, FIRST], &[LS, RAN_LS, HIDDEN, RAN_HIDDEN, FIRST] ; "several_before_a_prompt")]
+    #[test_case(&[FIRST, ANSWER, LS, RAN_LS, HIDDEN, RAN_HIDDEN, SECOND], &[FIRST, ANSWER], &[FIRST, ANSWER] ; "gone_with_its_prompt")]
+    #[test_case(&[FIRST, ANSWER, LS, RAN_LS, SECOND], &[FIRST, ANSWER, LS_MESSAGE], &[FIRST, ANSWER, LS, RAN_LS] ; "its_message_outlives_the_prompt")]
+    #[test_case(&[LS_MESSAGE, FIRST, LS, RAN_LS], &[LS_MESSAGE, FIRST], &[LS_MESSAGE, FIRST, LS, RAN_LS] ; "same_command_from_before_a_restart")]
+    #[test_case(&[LS, ANSWER], &[LS, ANSWER], &[LS, ANSWER] ; "prompt_of_another_client")]
+    fn shell_rows_keep_their_place(shown: &[&str], reloaded: &[&str], expected: &[&str]) {
+        assert!(LS_MESSAGE.starts_with(&shell_message_start("ls")));
+        assert!(RAN_LS[1..].starts_with(SHELL_ID_PREFIX));
+        let merged = keep_shell_rows(&rows(shown), rows(reloaded));
+        let texts: Vec<_> = merged.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(texts, expected);
+    }
 
     #[test_case("! ls",                     Some(ShellPrefix { prefix_len: 2, command: "ls".into(), visible: true })           ; "simple_visible")]
     #[test_case("!! ls",                    Some(ShellPrefix { prefix_len: 3, command: "ls".into(), visible: false })          ; "simple_anonymous")]

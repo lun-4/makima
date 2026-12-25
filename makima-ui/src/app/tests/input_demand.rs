@@ -5,6 +5,14 @@ use makima_agent::CallRef;
 use makima_lua::BarScope;
 use test_case::test_case;
 
+const PROMPT_WIDTH: u16 = 80;
+/// The columns a prompt [`PROMPT_WIDTH`] wide leaves an agent's name beside its
+/// borders, indent and label.
+const NAME_ROOM: usize = PROMPT_WIDTH as usize - 2 - 2 - MODEL_NAMED.len();
+/// Names the main agent, whose name is makima's own.
+const MAIN_NAMED: &str = "agent ";
+/// Names any other agent, whose name the model wrote.
+const MODEL_NAMED: &str = "agent named by the model: ";
 const BOTTOM_BAR_HANDLE: u32 = 1;
 const BOTTOM_BAR_TEXT: &str = "BOTTOMBAR";
 const STALE_RUN: u64 = 99;
@@ -80,13 +88,120 @@ fn permission_immediate_when_idle() {
     );
 }
 
+/// An open prompt of the agent in chat {asker} called {name}, seen from the
+/// chat {viewed}, as {width} by {height} cells show it.
+fn asked_by(asker: usize, name: &str, viewed: usize, (width, height): (u16, u16)) -> Vec<String> {
+    let mut app = app_with_subagent();
+    app.active_chat = viewed;
+    app.chats[asker].name = name.into();
+    let agent = app.chats[asker].agent_id.unwrap();
+    let mut demand = bash_perm_demand();
+    demand.perm.as_mut().unwrap().ask = AnswerRouter::default().register(agent).key();
+    assert!(!app.begin_input_demand(demand));
+    rendered_rows(&mut app, width, height)
+}
+
+fn asker_row(rows: &[String]) -> Option<&str> {
+    rows.iter()
+        .map(|row| row.trim_matches(['│', ' ']))
+        .find(|row| row.starts_with(MAIN_NAMED))
+}
+
+/// A prompt names its agent only when another chat is on screen, and says
+/// which names are the model's.
+#[test_case(0, 1, Some(MODEL_NAMED) ; "subagent_seen_from_main")]
+#[test_case(1, 0, Some(MAIN_NAMED) ; "main_seen_from_subagent")]
+#[test_case(0, 0, None ; "main_in_its_own_chat")]
+#[test_case(1, 1, None ; "subagent_in_its_own_chat")]
+fn permission_names_an_asker_from_another_chat(viewed: usize, asker: usize, label: Option<&str>) {
+    const NAME: &str = "Main";
+    let rows = asked_by(asker, NAME, viewed, (100, 40));
+    let expected = label.map(|label| format!("{label}{NAME}"));
+    assert_eq!(asker_row(&rows), expected.as_deref());
+}
+
+/// The model writes an agent's name, so whatever it is, only the agent's row
+/// changes.
+#[test_case(&"word ".repeat(1_000) ; "long")]
+#[test_case(&"line\n".repeat(1_000) ; "many_lines")]
+#[test_case(&format!("a{}", "\u{ff9e}".repeat(70)).repeat(30) ; "sound_marks")]
+#[test_case(&"\u{644}\u{627}".repeat(500) ; "ligatures")]
+#[test_case(&"\u{2800}".repeat(500) ; "blanks")]
+#[test_case("\u{202e}\u{2066}\u{1b}[2J\u{1b}[H\u{7}" ; "control_and_direction")]
+#[test_case("" ; "empty")]
+fn agent_name_never_hides_what_a_permission_asks(name: &str) {
+    for size in [(100, 40), (PROMPT_WIDTH, 24), (40, 24), (20, 24), (12, 24)] {
+        let plain = asked_by(1, "x", 0, size);
+        let named = asked_by(1, name, 0, size);
+        let changed: Vec<_> = plain.iter().zip(&named).filter(|(a, b)| a != b).collect();
+        assert!(changed.len() <= 1, "{size:?}: {changed:#?}");
+    }
+}
+
+/// What a name cannot do to its row: start it, lay out rows of its own or
+/// leave it empty.
+#[test_case("check handlers", "check handlers" ; "plain")]
+#[test_case("a\u{2800}\u{2800}tool \u{2800}read\n  scope x", "a tool read scope x" ; "fake_rows")]
+#[test_case("\u{202e}daer\u{1b}[31m", "daer[31m" ; "control_and_direction")]
+#[test_case(" \u{2800}\u{3164}\u{115f}\u{200b}\u{1d159}", "(blank)" ; "nothing_visible")]
+fn agent_name_stays_plain_text(name: &str, shown: &str) {
+    let rows = asked_by(1, name, 0, (100, 24));
+    assert_eq!(
+        asker_row(&rows),
+        Some(format!("{MODEL_NAMED}{shown}").as_str())
+    );
+}
+
+/// The name takes its whole row and is cut only when it needs more.
+#[test_case(NAME_ROOM, NAME_ROOM ; "fits_exactly")]
+#[test_case(NAME_ROOM + 1, NAME_ROOM - 1 ; "one_column_too_long")]
+fn agent_name_is_cut_only_when_the_row_is_full(length: usize, shown: usize) {
+    let rows = asked_by(1, &"n".repeat(length), 0, (PROMPT_WIDTH, 24));
+    let cut = if shown < length { "…" } else { "" };
+    let expected = format!("{MODEL_NAMED}{}{cut}", "n".repeat(shown));
+    assert_eq!(asker_row(&rows), Some(expected.as_str()));
+}
+
+/// A prompt without a row of its own leaves the rest of the screen alone.
+#[test]
+fn tiny_terminal_draws_no_mark_outside_the_prompt() {
+    for (width, height) in [(80, 1), (80, 2), (80, 3), (80, 4), (80, 5), (3, 24), (1, 1)] {
+        let mut app = test_app();
+        assert!(!app.begin_input_demand(bash_perm_demand()));
+        let rows = rendered_rows(&mut app, width, height);
+        let outside = rows
+            .iter()
+            .filter(|row| row.contains("more rows") && !row.contains('│'));
+        assert_eq!(outside.count(), 0, "{width}x{height}: {rows:#?}");
+    }
+}
+
+#[test]
+fn wheel_scrolls_a_request_that_does_not_fit() {
+    const TAIL: &str = "tail-of-the-command";
+    let mut app = test_app();
+    let mut demand = bash_perm_demand();
+    demand.perm.as_mut().unwrap().scopes = vec![format!("{}{TAIL}", "word ".repeat(1_000))];
+    assert!(!app.begin_input_demand(demand));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(!rows.concat().contains(TAIL), "{rows:#?}");
+
+    app.update(Msg::Scroll {
+        column: 40,
+        row: 12,
+        delta: -1_000,
+    });
+
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(rows.concat().contains(TAIL), "{rows:#?}");
+}
+
 #[test]
 fn permission_drawn_on_top_of_model_picker() {
     let mut app = app_with_tall_model_picker();
     app.permission_prompt.open(
         makima_config::ToolKey::native(PERM_TOOL),
         vec![PERM_SCOPE.into()],
-        false,
     );
     app.active_input = Some(InputKind::Permission);
     assert!(app.permission_active());

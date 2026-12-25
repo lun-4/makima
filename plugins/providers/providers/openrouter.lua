@@ -74,10 +74,16 @@ function M.dialect(reasoning)
   if not reasoning then
     return base
   end
+  local off
+  if reasoning.mandatory then
+    off = false
+  elseif reasoning.default_enabled then
+    off = OFF
+  end
   return {
     supported = #reasoning.efforts > 0 and reasoning.efforts or base.supported,
     adaptive = base.adaptive,
-    off = (reasoning.default_enabled and not reasoning.mandatory) and OFF or nil,
+    off = off,
   }
 end
 
@@ -97,11 +103,13 @@ M.def = {
     supports_vision = false,
   },
   parse_model = M.parse_model,
+  thinking = function(model)
+    return M.dialect(model.provider_data)
+  end,
   encode = function(body, request, model)
     body.cache_control = { type = "ephemeral" }
     if model.supports_thinking then
-      local effort =
-        thinking.effort(request.thinking, M.dialect(model.provider_data), thinking.max_budget(request.model))
+      local effort = compat.effort(M.def, request, model)
       body.reasoning = effort and { effort = effort } or nil
     end
     body.session_id = request.session_id

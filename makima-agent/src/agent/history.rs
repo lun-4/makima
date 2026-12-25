@@ -11,10 +11,10 @@ use makima_domain::conversation::ConversationState;
 use makima_domain::id::MakimaId;
 use makima_providers::{
     ContentBlock, ConversationLink, ConversationRelation, EMPTY_RESPONSE_MARKER, Message,
-    MessageKind, Role, TokenUsage,
+    MessageKind, Role, TokenUsage, json_len,
 };
 use makima_storage::session_state::{HistoryTip, StateChange, StoredDeliveryOp};
-use makima_storage::sessions::{RetainedMessage, next_epoch};
+use makima_storage::sessions::{RetainedMessage, SessionRecord, next_epoch};
 use serde_json::Value;
 use tracing::warn;
 
@@ -56,6 +56,16 @@ pub struct History {
     compact_settlements: CompactSettlements,
     /// Used without a journal, which otherwise hands out the ids.
     own_call_ids: Arc<CallIds>,
+    replaced: Option<Replaced>,
+}
+
+/// What [`History::rewind_to`] cut off. Until a message takes its place,
+/// only this value knows of the cut: the journal and the mirror still hold
+/// the whole history, so neither a crash nor [`History::restore_replaced`]
+/// has anything to undo there.
+struct Replaced {
+    snapshot: HistorySnapshot,
+    changes: Vec<JournalChange>,
 }
 
 impl History {
@@ -73,6 +83,7 @@ impl History {
             conversation,
             compact_settlements: CompactSettlements::default(),
             own_call_ids: Arc::default(),
+            replaced: None,
         }
     }
 
@@ -91,6 +102,7 @@ impl History {
             conversation,
             compact_settlements: CompactSettlements::default(),
             own_call_ids: Arc::default(),
+            replaced: None,
         }
     }
 
@@ -301,7 +313,9 @@ impl History {
         self.push_with_changes(msg, take_history_changes());
     }
 
-    pub(crate) fn push_with_changes(&mut self, msg: Message, mut changes: Vec<JournalChange>) {
+    pub(crate) fn push_with_changes(&mut self, msg: Message, changes: Vec<JournalChange>) {
+        let replaces = self.holds_replaced();
+        let mut changes = self.settle_replaced(changes);
         let explicit_user = Self::is_user_input_message(&msg)
             && self
                 .explicit_user_input
@@ -370,7 +384,7 @@ impl History {
             }
             self.snapshot = history;
         } else {
-            self.edit(|msgs| msgs.push(msg));
+            self.edit_with_changes(|msgs| msgs.push(msg), replaces, changes);
         }
     }
 
@@ -487,6 +501,7 @@ impl History {
     }
 
     pub(crate) fn synchronize_prepared_mirror(&mut self) {
+        self.replaced = None;
         let Some(mirror) = &self.mirror else {
             return;
         };
@@ -599,6 +614,76 @@ impl History {
         }
     }
 
+    /// Drops what follows {end}, and carries on from there in a new
+    /// conversation. Returns the outgoing id when a request under it was
+    /// delivered. The next message is saved together with the cut; until
+    /// then [`Self::restore_replaced`] takes the cut back.
+    pub fn rewind_to(&mut self, end: MakimaId) -> Option<Arc<str>> {
+        let len = self.snapshot.ids.iter().rposition(|id| *id == end)? + 1;
+        if len == self.len() {
+            return None;
+        }
+        self.replaced = Some(Replaced {
+            snapshot: self.snapshot.clone(),
+            changes: Vec::new(),
+        });
+        self.truncate(len);
+        self.continue_conversation(false)
+    }
+
+    /// Whether what [`Self::rewind_to`] cut off can still be restored.
+    pub fn holds_replaced(&self) -> bool {
+        self.replaced.is_some()
+    }
+
+    /// The bytes of text in the record that will save the cut. The images are
+    /// left out, as the writer shrinks them until they fit.
+    pub(crate) fn replacement_text_bytes(&self) -> usize {
+        let Some((agent, _)) = self
+            .journal
+            .as_ref()
+            .filter(|(_, journal)| self.holds_replaced() && journal.is_persistent())
+        else {
+            return 0;
+        };
+        let images: usize = self
+            .as_slice()
+            .iter()
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                ContentBlock::Image { source } => source.data.len(),
+                _ => 0,
+            })
+            .sum();
+        let record = SessionRecord::<&Message, (), ()>::Compaction {
+            agent: *agent,
+            messages: self.as_slice().iter().collect(),
+            ids: self.snapshot.ids.to_vec(),
+            covered: self.snapshot.covered,
+            retained: self.snapshot.retained.to_vec(),
+        };
+        json_len(&record).saturating_sub(images)
+    }
+
+    /// Takes back a cut that no message followed. The conversation the cut
+    /// left has ended, so the history goes on in a new one. Returns the id
+    /// of the one in between when a request under it was delivered.
+    pub fn restore_replaced(&mut self) -> Option<Arc<str>> {
+        self.snapshot = self.replaced.take()?.snapshot;
+        self.restart_conversation()
+    }
+
+    /// The changes to save with a message that follows a cut.
+    fn settle_replaced(&mut self, changes: Vec<JournalChange>) -> Vec<JournalChange> {
+        match self.replaced.take() {
+            Some(mut replaced) => {
+                replaced.changes.extend(changes);
+                replaced.changes
+            }
+            None => changes,
+        }
+    }
+
     pub fn truncate(&mut self, len: usize) {
         self.rewrite(|msgs| msgs.truncate(len));
     }
@@ -609,10 +694,21 @@ impl History {
 
     /// An append: whatever a consumer already holds of the list stays good.
     fn edit(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
+        let replaces = self.holds_replaced();
+        let changes = self.settle_replaced(Vec::new());
+        self.edit_with_changes(f, replaces, changes);
+    }
+
+    fn edit_with_changes(
+        &mut self,
+        f: impl FnOnce(&mut Vec<Message>),
+        replaces: bool,
+        changes: Vec<JournalChange>,
+    ) {
         f(Arc::make_mut(&mut self.snapshot.messages));
         Arc::make_mut(&mut self.snapshot.ids)
             .resize_with(self.snapshot.messages.len(), MakimaId::generate);
-        self.publish();
+        self.publish_logged(replaces, changes);
     }
 
     /// Any other change, so a consumer has to start the list over.
@@ -645,16 +741,16 @@ impl History {
     /// here used to make the snapshot as long as the real results that came
     /// next, so the log never saw them. Callers that need an API-valid list
     /// close the dangling calls on their own copy.
-    fn publish(&self) {
-        self.publish_logged(false);
+    fn publish(&mut self) {
+        self.publish_logged(false, Vec::new());
     }
 
-    fn publish_replacement(&self) {
-        self.publish_logged(true);
+    fn publish_replacement(&mut self) {
+        self.publish_logged(true, Vec::new());
     }
 
-    fn publish_logged(&self, replace: bool) {
-        if let Err(error) = self.publish_with_epoch(replace, Vec::new())
+    fn publish_logged(&mut self, replace: bool, changes: Vec<JournalChange>) {
+        if let Err(error) = self.publish_with_epoch(replace, changes)
             && let Some((agent, _)) = &self.journal
         {
             warn!(%error, agent_id = %agent, "history snapshot could not be journaled");
@@ -662,10 +758,14 @@ impl History {
     }
 
     fn publish_with_epoch(
-        &self,
+        &mut self,
         replace: bool,
         changes: Vec<JournalChange>,
     ) -> Result<(), JournalError> {
+        if let Some(replaced) = &mut self.replaced {
+            replaced.changes.extend(changes);
+            return Ok(());
+        }
         if let Some((agent, journal)) = &self.journal {
             journal.commit_with_apply(
                 |_| JournalCommit {

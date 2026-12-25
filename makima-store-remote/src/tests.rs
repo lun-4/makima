@@ -25,6 +25,7 @@ use serde_json::Value;
 use smol::channel::{self, Sender};
 use smol::net::{TcpListener, TcpStream};
 use tempfile::TempDir;
+use test_case::test_case;
 
 use crate::client::{ConnectError, Endpoint, RemoteStore};
 use crate::protocol::{
@@ -32,7 +33,7 @@ use crate::protocol::{
     PROTOCOL_MISMATCH, PROTOCOL_VERSION, Request, RpcError, RpcRequest, RpcResponse, STORE_PATH,
     UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome, generate_token, mismatch_message, ws_config,
 };
-use crate::server::{Limits, Server};
+use crate::server::{Limits, NOT_READING, Server};
 
 const LOOPBACK: &str = "127.0.0.1:0";
 const PID: u32 = 11;
@@ -40,6 +41,8 @@ const THIEF_PID: u32 = 12;
 const SESSION: &str = "CNK1hV6GWoysH3KQMm5wu";
 const CWD: &str = "/work/project";
 const OTHER_VERSION: &str = "0.0.1-other";
+/// The version of a build with #468, whose messages differ from ours.
+const OTHER_CHANGE_PROTOCOL: u32 = 2;
 const WRONG_TOKEN: &str = "not-the-token";
 /// Bounds every wait on a notification; reaching it fails the test.
 const TEST_WAIT: Duration = Duration::from_secs(30);
@@ -54,6 +57,8 @@ const SMALL_REPLY_BYTES: usize = 4096;
 const ONE_RECORD_PAGE_BYTES: usize = 1;
 const BIG_RECORD_BYTES: usize = 4 << 20;
 const UNREAD_REQUESTS: u64 = 32;
+/// A page from the start ends after the header when the next record is big.
+const HEADER_ORD: u64 = 0;
 /// Records of `BIG_RECORD_BYTES` in one append: more than loopback socket
 /// buffers hold, under `MAX_MESSAGE_BYTES`.
 const STALLING_RECORDS: usize = 8;
@@ -223,7 +228,9 @@ fn publish(store: &dyn Store) -> LeaseToken {
         "header",
         format!(r#"{{"t":"header","v":4,"id":"{SESSION}","cwd":"{CWD}"}}"#),
     );
-    store.publish_session(&lease, head, vec![header]).unwrap();
+    store
+        .publish_session(&lease, head, 0, vec![header])
+        .unwrap();
     lease
 }
 
@@ -250,11 +257,11 @@ fn rejects_bad_token() {
     running.stop();
 }
 
-#[test]
-fn rejects_protocol_mismatch_with_both_versions() {
+#[test_case(PROTOCOL_VERSION + 1 ; "newer")]
+#[test_case(OTHER_CHANGE_PROTOCOL ; "of_another_change")]
+fn rejects_protocol_mismatch_with_both_versions(other_protocol: u32) {
     let harness = Harness::new();
     let running = harness.start();
-    let other_protocol = PROTOCOL_VERSION + 1;
     let hello = Request::Hello {
         token: harness.token.clone(),
         protocol_version: other_protocol,
@@ -781,7 +788,9 @@ fn retry_after_a_rewrite_failed_midway_sees_it_finished() {
         log_version: LEGACY_LOG_VERSION,
         created_at: 1,
     };
-    client.publish_session(&lease, head, vec![msg(0)]).unwrap();
+    client
+        .publish_session(&lease, head, 0, vec![msg(0)])
+        .unwrap();
     let upgraded = vec![msg(0), msg(1)];
     client
         .rewrite_legacy_stage(&lease, SESSION, 0, upgraded.clone())
@@ -890,7 +899,13 @@ fn image_saved_on_the_host_can_be_read_remotely() {
         vec![ImageSource::new(small.media_type, data.into())],
     ));
     let store = Arc::clone(&harness.store) as Arc<dyn Store>;
-    smol::block_on(SessionWriter::with_store(store, &session).settle()).unwrap();
+    // A new session reaches the store with its first record.
+    let writer = SessionWriter::with_store(store, &session);
+    smol::block_on(writer.append(vec![Record::Draft {
+        agent: None,
+        text: None,
+    }]))
+    .unwrap();
 
     let client = harness.client();
     let records = client.load_all(&session.id.to_string()).unwrap();
@@ -963,7 +978,9 @@ fn refusal_clears_when_the_hello_is_accepted_but_reclaim_fails() {
         log_version: LEGACY_LOG_VERSION,
         created_at: 1,
     };
-    client.publish_session(&lease, head, vec![msg(0)]).unwrap();
+    client
+        .publish_session(&lease, head, 0, vec![msg(0)])
+        .unwrap();
     client
         .rewrite_legacy_stage(&lease, SESSION, 0, vec![msg(0), msg(1)])
         .unwrap();
@@ -1226,10 +1243,14 @@ fn records_page_is_capped_by_the_server() {
     running.stop();
 }
 
+/// Each reply is a page with the big record alone, and calls run one at a time,
+/// so only replies stuck in the socket can fill the queue. A client that misses
+/// pings is dropped as well, so the reason counts.
 #[test]
 fn client_that_does_not_read_is_dropped() {
     let harness = Harness::with_limits(Limits {
         outbound_queue: 1,
+        max_calls: 1,
         ..Limits::default()
     });
     let running = harness.start();
@@ -1256,7 +1277,7 @@ fn client_that_does_not_read_is_dropped() {
                 id,
                 Request::Records {
                     session_id: SESSION.to_owned(),
-                    after_ord: None,
+                    after_ord: Some(HEADER_ORD),
                     limit_bytes: usize::MAX,
                 },
             );
@@ -1267,7 +1288,7 @@ fn client_that_does_not_read_is_dropped() {
         ws
     });
 
-    assert!(closed.wait_timeout(TEST_WAIT).is_some());
+    assert_eq!(closed.wait_timeout(TEST_WAIT), Some(NOT_READING));
     running.stop();
 }
 

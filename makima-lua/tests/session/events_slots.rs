@@ -2049,6 +2049,7 @@ fn turn_start_payload_carries_the_message_that_started_it() {
                 images: Vec::new(),
                 preamble: Vec::new(),
                 prompt: None,
+                resend: None,
             },
             None,
             PROMPT.into(),

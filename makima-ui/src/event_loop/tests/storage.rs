@@ -127,7 +127,7 @@ fn storage_status_transition_marks_dirty() {
 /// the tab on its session with no other session stored.
 #[test]
 fn new_session_during_an_outage_says_why_and_leaves_the_tab() {
-    with_event_loop(|event_loop| {
+    with_saved_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
         let fault = Arc::new(FaultStore::new(storage.store().unwrap()));
         store::install(&storage, fault.clone());

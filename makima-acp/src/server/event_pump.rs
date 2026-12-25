@@ -238,7 +238,9 @@ pub(super) fn start_event_pump(
                     continue;
                 }
                 AgentEvent::TurnOutcome(outcome) => {
+                    let mut answered = false;
                     finish_primary_run(&pending, run_id, Some(outcome.turn_id()), |request_id| {
+                        answered = true;
                         match &outcome {
                             TurnOutcome::Completed { reason, .. } => {
                                 let resp = PromptResponse::new(translate::map_done_reason(*reason));
@@ -267,6 +269,24 @@ pub(super) fn start_event_pump(
                             }
                         }
                     });
+                    // A turn that goes on after a restart has no request that
+                    // could carry its failure.
+                    match outcome {
+                        TurnOutcome::Failed { failure, .. } if !answered => {
+                            translate::turn_failure(&failure.user_message)
+                        }
+                        _ => continue,
+                    }
+                }
+                AgentEvent::QueueItemConsumed {
+                    text,
+                    images,
+                    already_displayed: false,
+                    ..
+                } => {
+                    for update in translate::user_message(text, images) {
+                        session_update(&out_tx, &sid, update);
+                    }
                     continue;
                 }
                 AgentEvent::ControlComplete { .. } => {

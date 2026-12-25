@@ -7,18 +7,20 @@ use crate::app::shell::parse_shell_prefix;
 use crate::highlight;
 use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
-use crate::text_buffer::{ClearedInput, EditKind, EditResult, is_newline_key};
+use crate::text_buffer::{EditKind, EditResult, Recall, Replaced, is_newline_key};
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_commands::{SlashClass, classify_input};
-use makima_storage::input_history::InputHistory;
+use makima_storage::input_history::{InputHistory, Prompt};
 use makima_storage::ordered_saves::OrderedSaves;
+use makima_storage::store::HistoryEntry;
 use std::cell::{RefCell, RefMut};
 use std::collections::HashSet;
 use std::mem;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use makima_providers::ImageSource;
 
@@ -30,13 +32,13 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::apply_scroll_delta;
 use super::keybindings::key;
-use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
+use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use crate::selection::LineBreaks;
 
 const CHEVRON: &str = super::CHEVRON;
 const NEWLINE_PAD: &str = "  ";
 /// Input history saves of every tab, in submission order.
-static HISTORY_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
+pub(crate) static HISTORY_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
 const PREFIX_WIDTH: u16 = 2;
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
     "research how something works",
@@ -89,6 +91,43 @@ impl Submission {
     }
 }
 
+/// The draft, unless it is `saved` already. An untouched recall is still in the
+/// history, so the draft is what it covers.
+fn unsaved_draft(buffer: &TextBuffer, recalled: Option<&Recall>, saved: &str) -> Option<String> {
+    let draft = recalled
+        .filter(|recall| recall.is_untouched_in(buffer))
+        .map_or(buffer, |recall| &recall.draft);
+    (!draft.holds(saved)).then(|| draft.value())
+}
+
+/// An image on its way from the clipboard or a file.
+pub(crate) type ImagePaste = flume::Receiver<Result<ImageSource, String>>;
+
+/// The input of a chat while another chat is in front.
+pub(crate) struct ParkedInput {
+    buffer: TextBuffer,
+    images: Vec<ImageSource>,
+    recalled: Option<Recall>,
+    pub(crate) image_pastes: Vec<ImagePaste>,
+}
+
+impl ParkedInput {
+    pub(crate) fn new(draft: String) -> Self {
+        let mut buffer = TextBuffer::new(draft);
+        buffer.move_to_end();
+        Self {
+            buffer,
+            images: Vec::new(),
+            recalled: None,
+            image_pastes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn unsaved_draft(&self, saved: &str) -> Option<String> {
+        unsaved_draft(&self.buffer, self.recalled.as_ref(), saved)
+    }
+}
+
 pub struct InputBox {
     pub(crate) buffer: TextBuffer,
     /// How the buffer's lines break into rows at the last width drawn. Every
@@ -100,14 +139,15 @@ pub struct InputBox {
     history: InputHistory,
     /// The stored history while it loads off the UI thread.
     stored_history: Option<flume::Receiver<InputHistory>>,
-    history_index: Option<usize>,
-    draft: String,
-    scroll_y: u16,
+    /// The prompt the history last put in the input. It stays the place to go
+    /// on from when it is edited or deleted.
+    recalled: Option<Recall>,
+    scroll_y: u32,
     follow_cursor: bool,
     placeholder_hint: &'static str,
     pending_images: Vec<ImageSource>,
     max_input_lines: u16,
-    last_total_lines: u16,
+    last_total_lines: u32,
     last_content_height: u16,
     scrollbar_hit: Option<ScrollbarHit>,
     last_width: u16,
@@ -181,13 +221,26 @@ impl InputBox {
     }
 
     fn undo(&mut self) -> InputAction {
-        let Some(cleared) = self.buffer.undo() else {
-            return InputAction::None;
-        };
-        if let Some(cleared) = cleared {
-            self.pending_images.splice(0..0, cleared.images);
-            self.history_index = cleared.history_index;
-            self.draft = cleared.draft;
+        match self.buffer.undo() {
+            Some(None) => {}
+            Some(Some(Replaced::Cleared { images, recalled })) => {
+                self.pending_images.splice(0..0, images);
+                self.recalled = recalled;
+            }
+            Some(Some(Replaced::Prompt(prompt))) => {
+                if let Some(recall) = &mut self.recalled {
+                    recall.prompt = prompt;
+                }
+            }
+            Some(Some(Replaced::Cover {
+                prompt,
+                buffer,
+                own_images,
+            })) => self.cover_draft(prompt, buffer, own_images),
+            // An edited prompt without a step left has lost its older ones. The
+            // draft would take the typed words with it, so only down leaves it.
+            None if self.untouched_recall().is_none() => return InputAction::None,
+            None => _ = self.uncover_draft(),
         }
         InputAction::PaletteSync(self.buffer.value())
     }
@@ -242,8 +295,7 @@ impl InputBox {
             at_ref_labels: Vec::new(),
             history,
             stored_history: None,
-            history_index: None,
-            draft: String::new(),
+            recalled: None,
             scroll_y: 0,
             follow_cursor: true,
             placeholder_hint: random_placeholder_hint(),
@@ -289,11 +341,7 @@ impl InputBox {
     }
 
     pub fn line_breaks(&self, content_width: u16) -> LineBreaks {
-        LineBreaks::from_heights(
-            self.layout(content_width)
-                .heights()
-                .map(|h| saturating_u16(h as usize)),
-        )
+        LineBreaks::from_heights(self.layout(content_width).heights())
     }
 
     pub fn height(&self, width: u16) -> u16 {
@@ -330,7 +378,7 @@ impl InputBox {
         });
     }
 
-    fn current_submission(&self) -> Option<Submission> {
+    pub(crate) fn current_submission(&self) -> Option<Submission> {
         let text = self.buffer.value().trim().to_string();
         if text.is_empty() && self.pending_images.is_empty() {
             return None;
@@ -343,7 +391,14 @@ impl InputBox {
 
     pub(crate) fn accept_submission(&mut self, sub: &Submission) {
         if self.current_submission().as_ref() == Some(sub) {
-            self.record_and_discard(sub.text.clone());
+            let recalled = self.untouched_recall().is_some();
+            self.record(sub.text.clone());
+            if recalled {
+                self.pending_images.clear();
+                self.uncover_draft();
+            } else {
+                self.discard();
+            }
         } else if !sub.is_empty() {
             // It was cleared or changed while it waited for its agent to wake.
             self.buffer.forget_undo();
@@ -351,19 +406,74 @@ impl InputBox {
     }
 
     pub(crate) fn record_and_discard(&mut self, entry: String) {
-        if let Some(save) = self.history.push(entry) {
-            HISTORY_SAVES.queue(move || save.save());
-        }
+        self.record(entry);
         self.discard();
     }
 
+    fn record(&mut self, entry: String) {
+        if let Some(save) = self.history.push(entry) {
+            HISTORY_SAVES.queue(move || save.save());
+        }
+    }
+
+    /// The prompt on screen as the history gave it, until it is edited.
+    fn untouched_recall(&self) -> Option<&Recall> {
+        self.recalled
+            .as_ref()
+            .filter(|recall| recall.is_untouched_in(&self.buffer))
+    }
+
     pub(crate) fn holds_recalled_command(&self) -> bool {
-        self.history_index
-            .and_then(|index| self.history.get(index))
-            .is_some_and(|entry| {
-                matches!(classify_input(entry), SlashClass::Command(_))
-                    && entry == self.buffer.value()
-            })
+        self.untouched_recall().is_some_and(|recall| {
+            matches!(classify_input(recall.prompt.text()), SlashClass::Command(_))
+        })
+    }
+
+    pub(crate) fn unsaved_draft(&self, saved: &str) -> Option<String> {
+        unsaved_draft(&self.buffer, self.recalled.as_ref(), saved)
+    }
+
+    /// Takes the draft for the input of another session: the text that
+    /// [`Self::unsaved_draft`] saves, which stays here too, and the images.
+    pub(crate) fn take_draft(&mut self) -> Submission {
+        if self.untouched_recall().is_some() {
+            self.uncover_draft();
+        }
+        Submission {
+            text: self.buffer.value(),
+            images: self.take_pending_images(),
+        }
+    }
+
+    /// Puts `draft` in place of what was typed or recalled. Images stay.
+    pub(crate) fn set_draft(&mut self, draft: String) {
+        self.uncover_draft();
+        self.set_input(draft);
+        self.buffer.move_to_end();
+    }
+
+    /// Trades places with the input of another chat.
+    pub(crate) fn swap(&mut self, parked: &mut ParkedInput) {
+        mem::swap(&mut self.buffer, &mut parked.buffer);
+        mem::swap(&mut self.pending_images, &mut parked.images);
+        mem::swap(&mut self.recalled, &mut parked.recalled);
+        self.preferred_column = None;
+        self.follow_cursor = true;
+    }
+
+    /// Runs `change` on the input of a chat that is not in front. The input in
+    /// front keeps its place on screen.
+    pub(crate) fn with_parked<T>(
+        &mut self,
+        parked: &mut ParkedInput,
+        change: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let place = (self.scroll_y, self.follow_cursor);
+        self.swap(parked);
+        let result = change(self);
+        self.swap(parked);
+        (self.scroll_y, self.follow_cursor) = place;
+        result
     }
 
     #[cfg(test)]
@@ -379,17 +489,16 @@ impl InputBox {
 
     /// Clears the input as one undo step, unlike [`Self::discard`].
     pub fn clear(&mut self) {
-        self.buffer.clear_undoable(ClearedInput {
+        let cleared = Replaced::Cleared {
             images: mem::take(&mut self.pending_images),
-            history_index: self.history_index.take(),
-            draft: mem::take(&mut self.draft),
-        });
+            recalled: self.recalled.take(),
+        };
+        self.buffer.replace_undoable("", cleared);
     }
 
     pub fn discard(&mut self) {
         self.pending_images.clear();
-        self.history_index = None;
-        self.draft.clear();
+        self.recalled = None;
         self.buffer.clear();
         self.scroll_y = 0;
     }
@@ -417,40 +526,101 @@ impl InputBox {
     }
 
     pub fn history_up(&mut self) {
-        if self.history.is_empty() {
-            return;
+        let shown = self.recalled.as_ref().map(|recall| &*recall.prompt);
+        if let Some(older) = self.history.older(shown) {
+            self.show_entry(older);
+            self.buffer.move_to_end();
         }
-        let new_index = match self.history_index {
-            None => {
-                self.draft = self.buffer.value();
-                self.history.len() - 1
-            }
-            Some(0) => return,
-            Some(i) => i - 1,
-        };
-        self.history_index = Some(new_index);
-        let entry = self.history.get(new_index).unwrap().to_string();
-        self.set_input(entry);
-        self.buffer.move_to_end();
     }
 
     pub fn history_down(&mut self) {
-        let Some(i) = self.history_index else {
+        let Some(recall) = &self.recalled else {
             return;
         };
-        if i + 1 < self.history.len() {
-            self.history_index = Some(i + 1);
-            let entry = self.history.get(i + 1).unwrap().to_string();
-            self.set_input(entry);
-        } else {
-            self.history_index = None;
-            let draft = mem::take(&mut self.draft);
-            self.set_input(draft);
+        if let Some(newer) = self.history.newer(&recall.prompt) {
+            self.show_entry(newer);
+        } else if let Some(cover) = self.uncover_draft() {
+            let draft = self.buffer.value();
+            self.buffer.replace_undoable(&draft, cover);
         }
     }
 
-    fn visual_cursor_y(&self, width: u16) -> u16 {
-        saturating_u16(self.layout(width).cursor_row(&self.buffer) as usize)
+    /// The first recall puts the draft aside, each further one is an undo step
+    /// of the text that covers it. Images with no text belong to no draft: they
+    /// go with the prompt recalled for them.
+    fn show_entry(&mut self, prompt: Arc<Prompt>) {
+        self.follow_cursor = true;
+        self.preferred_column = None;
+        if let Some(recall) = &mut self.recalled {
+            let left = mem::replace(&mut recall.prompt, Arc::clone(&prompt));
+            self.buffer
+                .replace_undoable(prompt.text(), Replaced::Prompt(left));
+        } else {
+            let cover = TextBuffer::new(prompt.text().to_owned());
+            let own_images = if self.buffer.value().trim().is_empty() {
+                0
+            } else {
+                self.pending_images.len()
+            };
+            self.cover_draft(prompt, cover, own_images);
+        }
+    }
+
+    /// Puts the typed draft aside with its undo steps and the first
+    /// `own_images` of the images. The others stay with the prompt.
+    fn cover_draft(&mut self, prompt: Arc<Prompt>, cover: TextBuffer, own_images: usize) {
+        let own_images = own_images.min(self.pending_images.len());
+        let images = self.pending_images.drain(..own_images).collect();
+        let draft = mem::replace(&mut self.buffer, cover);
+        self.recalled = Some(Recall {
+            prompt,
+            draft,
+            images,
+        });
+    }
+
+    /// Brings the typed draft back, and returns what covered it. Images attached
+    /// since the recall stay.
+    fn uncover_draft(&mut self) -> Option<Replaced> {
+        let recall = self.recalled.take()?;
+        let own_images = recall.images.len();
+        self.follow_cursor = true;
+        self.preferred_column = None;
+        self.pending_images.splice(0..0, recall.images);
+        let buffer = mem::replace(&mut self.buffer, recall.draft);
+        self.buffer.deselect();
+        Some(Replaced::Cover {
+            prompt: recall.prompt,
+            buffer,
+            own_images,
+        })
+    }
+
+    /// Whether the stored history has yet to load. Replacing entries before
+    /// then would store them again, as if just submitted.
+    pub(crate) fn history_loading(&self) -> bool {
+        self.stored_history.is_some()
+    }
+
+    /// Goes to the entry with `id` as the up arrow would. `stored` is a reading
+    /// of the store, so the entry and its neighbours can be from another tab.
+    pub(crate) fn recall(&mut self, id: u64, stored: &[HistoryEntry]) -> bool {
+        self.history.refresh(stored);
+        let Some(prompt) = self.history.by_id(id) else {
+            return false;
+        };
+        self.show_entry(prompt);
+        self.buffer.move_to_end();
+        true
+    }
+
+    /// Drops a deleted entry, but leaves its text in every input that shows it.
+    pub(crate) fn forget(&mut self, id: u64) {
+        self.history.remove(id);
+    }
+
+    fn visual_cursor_y(&self, width: u16) -> u32 {
+        self.layout(width).cursor_row(&self.buffer)
     }
 
     /// A row up or down, or `false` when there is none. Shift keeps the anchor
@@ -540,6 +710,7 @@ impl InputBox {
 
         if self.follow_cursor {
             let visual_cursor_y = self.visual_cursor_y(area.width);
+            let content_height = u32::from(content_height);
             if visual_cursor_y < self.scroll_y {
                 self.scroll_y = visual_cursor_y;
             } else if visual_cursor_y >= self.scroll_y.saturating_add(content_height) {
@@ -550,17 +721,14 @@ impl InputBox {
         }
 
         let text_rows = self.layout(area.width).total_rows();
-        let mut total_vl = saturating_u16(text_rows as usize);
-        if !self.pending_images.is_empty() {
-            total_vl = total_vl.saturating_add(1);
-        }
-        self.last_total_lines = total_vl;
+        let total_rows = text_rows + u32::from(!self.pending_images.is_empty());
+        self.last_total_lines = total_rows;
         self.last_content_height = content_height.max(1);
         let max_scroll = self.max_scroll();
         self.scroll_y = self.scroll_y.min(max_scroll);
         let rows = self
             .layout(area.width)
-            .rows_from(&self.buffer, u32::from(self.scroll_y))
+            .rows_from(&self.buffer, self.scroll_y)
             .take(usize::from(content_height))
             .collect::<Vec<Row>>();
 
@@ -622,8 +790,8 @@ impl InputBox {
         };
 
         if !self.pending_images.is_empty()
-            && text_rows >= u32::from(self.scroll_y)
-            && text_rows < u32::from(self.scroll_y) + u32::from(content_height)
+            && text_rows >= self.scroll_y
+            && text_rows < self.scroll_y + u32::from(content_height)
         {
             let n = self.pending_images.len();
             let label = match n {
@@ -651,22 +819,22 @@ impl InputBox {
 
         self.scrollbar_hit = if max_scroll > 0 {
             let inner = area.inner(ratatui::layout::Margin::new(0, 1));
-            render_vertical_scrollbar(frame, inner, total_vl, self.scroll_y)
+            render_vertical_scrollbar(frame, inner, total_rows, self.scroll_y)
         } else {
             None
         };
     }
 
-    fn max_scroll(&self) -> u16 {
+    fn max_scroll(&self) -> u32 {
         self.last_total_lines
-            .saturating_sub(self.last_content_height)
+            .saturating_sub(u32::from(self.last_content_height))
     }
 
-    pub fn scroll_y(&self) -> u16 {
+    pub fn scroll_y(&self) -> u32 {
         self.scroll_y
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         self.scroll_y = line.min(self.max_scroll());
         self.follow_cursor = false;
     }
@@ -675,7 +843,7 @@ impl InputBox {
         self.scrollbar_hit
     }
 
-    pub fn content_len(&self) -> u16 {
+    pub fn content_len(&self) -> u32 {
         self.last_total_lines
     }
 
@@ -726,13 +894,9 @@ impl InputBox {
     fn adopt_history(&mut self, loaded: InputHistory) {
         self.stored_history = None;
         let early = mem::replace(&mut self.history, loaded);
-        for entry in (0..early.len()).filter_map(|index| early.get(index)) {
-            if let Some(save) = self.history.push(entry.to_owned()) {
-                HISTORY_SAVES.queue(move || save.save());
-            }
+        if let Some(save) = self.history.append(early) {
+            HISTORY_SAVES.queue(move || save.save());
         }
-        let shift = self.history.len().saturating_sub(early.len());
-        self.history_index = self.history_index.map(|index| index + shift);
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -764,7 +928,7 @@ impl InputBox {
         let content_y = row.checked_sub(area.y)?;
         let content_x = col.checked_sub(area.x)?;
 
-        let visual_line = u32::from(content_y) + u32::from(self.scroll_y);
+        let visual_line = u32::from(content_y) + self.scroll_y;
         let layout = self.layout_at(area.width, focused);
         if visual_line >= layout.total_rows() {
             return None;
@@ -1131,6 +1295,7 @@ fn overlay_cursor(spans: Vec<Span<'static>>, cursor_char_pos: usize) -> Vec<Span
 mod tests {
     use super::*;
     use crate::components::scrollbar::SCROLLBAR_THUMB;
+    use makima_providers::ImageMediaType;
     use ratatui::layout::Rect;
     use ratatui::style::Color;
     use std::time::Duration;
@@ -1160,9 +1325,30 @@ mod tests {
         assert_eq!(reloaded.get(0), Some(EARLY));
     }
 
+    #[test]
+    fn a_prompt_recalled_before_the_history_loaded_keeps_its_place() {
+        const EARLY: &str = "early";
+        const STORED: &str = "stored";
+        let (stored_tx, stored) = flume::bounded(1);
+        let mut input = InputBox::new(InputHistory::default(), 5);
+        input.load_history(stored);
+        input.record_and_discard(EARLY.into());
+        input.history_up();
+        let mut loaded = InputHistory::default();
+        let _ = loaded.push(STORED.into());
+        stored_tx.send(loaded).unwrap();
+        input.wait_for_history();
+
+        assert_eq!(input.buffer.value(), EARLY);
+        input.history_up();
+        assert_eq!(input.buffer.value(), STORED);
+        input.history_down();
+        assert_eq!(input.buffer.value(), EARLY);
+    }
+
     #[test_case(false; "text_only")]
     #[test_case(true; "with_image")]
-    fn large_input_saturates_rendered_ranges(with_image: bool) {
+    fn large_input_keeps_its_full_range(with_image: bool) {
         let count = usize::from(u16::MAX) + 2;
         let mut input = InputBox::new(InputHistory::default(), 20);
         input.set_input("\n".repeat(count));
@@ -1171,9 +1357,10 @@ mod tests {
             input.attach_image(test_image());
         }
         render_input(&mut input, 20, 6);
-        assert_eq!(input.content_len(), u16::MAX);
+        let rows = count as u32 + 1 + u32::from(with_image);
+        assert_eq!(input.content_len(), rows);
         assert!(input.scrollbar_hit().is_some());
-        assert_eq!(input.scroll_y(), u16::MAX - 4);
+        assert_eq!(input.scroll_y(), count as u32 + 1 - 4);
         assert_eq!(input.buffer.lines().len(), count + 1);
     }
 
@@ -1247,7 +1434,7 @@ abcdef"
             (input.buffer.y(), input.buffer.x()),
             (expected.y(), expected.x())
         );
-        assert_eq!(input.history_index, None);
+        assert!(input.recalled.is_none());
     }
 
     #[test_case(KeyModifiers::CONTROL; "ctrl")]
@@ -1336,14 +1523,14 @@ abcdef"
     #[test]
     fn undoing_a_clear_keeps_images_attached_after_it() {
         let mut input = InputBox::new(InputHistory::default(), 20);
-        input.attach_image(test_image());
+        input.attach_image(image("cleared"));
         input.clear();
         assert!(input.is_empty(), "an image without text is cleared too");
-        input.attach_image(test_image());
+        input.attach_image(image("since"));
 
         input.handle_key(key::UNDO.to_key_event());
 
-        assert_eq!(input.take_pending_images().len(), 2);
+        assert_eq!(input.pending_images, [image("cleared"), image("since")]);
     }
 
     /// A prompt waits here while its agent wakes up, and is sent even when
@@ -1363,8 +1550,6 @@ abcdef"
 
     #[test_case(|i| { i.submit(); } ; "sent")]
     #[test_case(InputBox::discard ; "discarded")]
-    #[test_case(InputBox::history_up ; "recalled")]
-    #[test_case(|i| { i.history_up(); i.history_down(); } ; "draft_restored")]
     #[test_case(|i| i.set_input("other".into()) ; "replaced")]
     fn undo_never_reaches_past_a_replaced_input(replace: fn(&mut InputBox)) {
         let mut input = InputBox::new(InputHistory::default(), 20);
@@ -1378,6 +1563,47 @@ abcdef"
 
         assert!(matches!(action, InputAction::None));
         assert_eq!(input.buffer.value(), replaced);
+    }
+
+    /// The recalled prompt goes alone, and what was typed before it returns
+    /// as it was. An image without text was meant for the recalled prompt.
+    #[test_case("typed", 0, 1; "typed_draft")]
+    #[test_case("", 1, 0; "only_an_image")]
+    fn sending_a_recall_brings_the_typed_draft_back(typed: &str, sent: usize, kept: usize) {
+        const PROMPT: &str = "earlier prompt";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, PROMPT);
+        input.handle_paste(typed);
+        input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        let cursor = input.buffer.cursor_byte_offset();
+        input.attach_image(test_image());
+        input.history_up();
+
+        let sub = input.submit().unwrap();
+
+        assert_eq!(sub.text, PROMPT);
+        assert_eq!(sub.images.len(), sent);
+        assert_eq!(input.buffer.value(), typed);
+        assert_eq!(input.buffer.cursor_byte_offset(), cursor);
+        assert_eq!(input.take_pending_images().len(), kept);
+        input.handle_key(key::UNDO.to_key_event());
+        assert!(input.is_empty());
+        input.history_up();
+        assert_eq!(input.buffer.value(), PROMPT);
+    }
+
+    /// A rewind can return the very prompt that was just recalled.
+    #[test]
+    fn returned_prompt_is_not_taken_for_a_recall() {
+        const PROMPT: &str = "prompt";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, PROMPT);
+        input.history_up();
+        assert_eq!(input.unsaved_draft(""), None);
+
+        input.set_draft(PROMPT.into());
+
+        assert_eq!(input.unsaved_draft("").as_deref(), Some(PROMPT));
     }
 
     /// Up on the first row has nothing to move over, so Shift+Up must not fall
@@ -1682,6 +1908,379 @@ abcdef"
         assert_eq!(input.buffer.value(), "");
     }
 
+    /// Entries with the ids 1, 2 and so on.
+    fn stored(texts: &[&str]) -> Vec<HistoryEntry> {
+        (1..)
+            .zip(texts)
+            .map(|(id, text)| HistoryEntry {
+                id,
+                text: (*text).into(),
+                sent_at_ms: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recall_goes_to_an_entry_as_the_up_arrow_would() {
+        const DRAFT: &str = "draft";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        type_text(&mut input, DRAFT);
+        input.attach_image(test_image());
+        let stored = stored(&["a", "b", "c\nc"]);
+
+        assert!(input.recall(2, &stored));
+        assert_eq!(input.buffer.value(), "b");
+        assert!(input.recall(3, &stored), "also from one entry to another");
+        assert_eq!(input.buffer.value(), "c\nc");
+        assert!(input.is_at_last_line());
+        assert!(!input.recall(4, &stored));
+        assert_eq!(input.buffer.value(), "c\nc");
+
+        input.history_up();
+        assert_eq!(input.buffer.value(), "b");
+        input.history_down();
+        input.history_down();
+        assert_eq!(input.buffer.value(), DRAFT);
+        assert_eq!(input.take_pending_images().len(), 1);
+    }
+
+    #[test_case(1, "b", "d" ; "older")]
+    #[test_case(3, "b", "d" ; "shown")]
+    #[test_case(4, "b", "draft" ; "newer")]
+    fn forget_keeps_the_place_in_the_history(id: u64, older: &str, newer: &str) {
+        for (step, expected) in [
+            (InputBox::history_up as fn(&mut InputBox), older),
+            (InputBox::history_down, newer),
+        ] {
+            let mut input = InputBox::new(InputHistory::default(), 20);
+            type_text(&mut input, "draft");
+            assert!(input.recall(3, &stored(&["a", "b", "c", "d"])));
+
+            input.forget(id);
+
+            assert_eq!(input.buffer.value(), "c");
+            step(&mut input);
+            assert_eq!(input.buffer.value(), expected);
+        }
+    }
+
+    #[test_case(&[3], "b" ; "newest_entry")]
+    #[test_case(&[1, 2, 3], "c" ; "every_entry")]
+    fn undo_can_return_to_a_deleted_entry(deleted: &[u64], older: &str) {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        assert!(input.recall(3, &stored(&["a", "b", "c"])));
+        input.clear();
+        for id in deleted {
+            input.forget(*id);
+        }
+
+        input.handle_key(key::UNDO.to_key_event());
+
+        assert_eq!(input.buffer.value(), "c");
+        input.history_up();
+        assert_eq!(input.buffer.value(), older);
+    }
+
+    fn undo(input: &mut InputBox) -> String {
+        input.handle_key(key::UNDO.to_key_event());
+        input.buffer.value()
+    }
+
+    #[test]
+    fn undo_takes_back_one_recall_at_a_time() {
+        const DRAFT: &str = "draft";
+        const EDITED: &str = "b, edited";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste(DRAFT);
+        assert!(input.recall(2, &stored(&["a", "b", "c"])));
+        input.handle_paste(", edited");
+        input.history_up();
+        for _ in 0..3 {
+            input.history_down();
+        }
+        assert_eq!(input.buffer.value(), DRAFT);
+
+        for expected in ["c", "b", "a", EDITED] {
+            assert_eq!(undo(&mut input), expected);
+        }
+        input.history_down();
+        assert_eq!(input.buffer.value(), "c", "the place comes back too");
+        for expected in [EDITED, "b", DRAFT, ""] {
+            assert_eq!(undo(&mut input), expected);
+        }
+        input.history_up();
+        input.history_down();
+        assert_eq!(input.buffer.value(), "", "and so does the draft");
+    }
+
+    #[test]
+    fn undoing_a_recall_leaves_the_images_alone() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, "older");
+        input.attach_image(test_image());
+        input.history_up();
+        input.attach_image(test_image());
+
+        assert_eq!(undo(&mut input), "");
+
+        assert_eq!(input.pending_images.len(), 2);
+        input.clear();
+        input.history_up();
+        assert_eq!(undo(&mut input), "");
+        assert!(input.pending_images.is_empty(), "the clear took them");
+        undo(&mut input);
+        assert_eq!(input.pending_images.len(), 2);
+    }
+
+    const SENT: [&str; 3] = ["a", "b", "c"];
+
+    fn image(name: &str) -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, name.into())
+    }
+
+    /// An input with a draft of two undo steps, an image and the cursor inside
+    /// the text.
+    fn drafted() -> InputBox {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste("typed");
+        input.handle_paste(" draft");
+        input.handle_key(KeyEvent::from(KeyCode::Left));
+        input.attach_image(image("draft"));
+        input
+    }
+
+    /// Checks for the draft of [`drafted`] as it was, but for {images}.
+    fn assert_drafted(input: &mut InputBox, images: &[ImageSource]) {
+        assert_eq!(input.buffer.value(), "typed draft");
+        assert_eq!(input.buffer.cursor_byte_offset(), "typed draf".len());
+        assert_eq!(input.pending_images, images);
+        assert_eq!(undo(input), "typed");
+        assert_eq!(undo(input), "");
+        assert!(matches!(
+            input.handle_key(key::UNDO.to_key_event()),
+            InputAction::None
+        ));
+    }
+
+    #[test]
+    fn images_attached_to_a_recall_join_those_of_the_draft() {
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        assert!(input.pending_images.is_empty());
+        input.attach_image(image("since"));
+        input.history_up();
+
+        assert_eq!(undo(&mut input), "c");
+        assert_eq!(input.pending_images, [image("since")]);
+        undo(&mut input);
+
+        assert_drafted(&mut input, &[image("draft"), image("since")]);
+    }
+
+    #[test_case(|_| () ; "undone")]
+    #[test_case(|i| { i.history_down(); undo(i); } ; "down_and_undone")]
+    #[test_case(|i| { i.clear(); undo(i); } ; "cleared_and_undone")]
+    #[test_case(|i| i.forget(3) ; "deleted")]
+    #[test_case(|i| i.buffer.forget_undo() ; "undo_steps_forgotten")]
+    #[test_case(|i| for _ in 0..100 { i.history_up(); i.history_down(); } ; "more_recalls_than_undo_steps")]
+    #[test_case(|i| i.with_parked(&mut ParkedInput::new(String::new()), |_| ()) ; "parked")]
+    fn undo_goes_back_to_the_draft_after(step: fn(&mut InputBox)) {
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        input.attach_image(image("since"));
+
+        step(&mut input);
+        while input.recalled.is_some() {
+            let action = input.handle_key(key::UNDO.to_key_event());
+            assert!(matches!(action, InputAction::PaletteSync(_)));
+        }
+
+        assert_drafted(&mut input, &[image("draft"), image("since")]);
+    }
+
+    #[test]
+    fn down_to_the_draft_brings_its_images_and_can_be_undone() {
+        const EDITED: &str = "c, edited";
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        input.handle_paste(", edited");
+        input.attach_image(image("since"));
+
+        input.history_down();
+
+        assert_eq!(input.buffer.value(), "typed draft");
+        let images = [image("draft"), image("since")];
+        assert_eq!(input.pending_images, images);
+        assert_eq!(undo(&mut input), EDITED);
+        assert_eq!(undo(&mut input), "c");
+        undo(&mut input);
+        assert_drafted(&mut input, &images);
+    }
+
+    #[test]
+    fn an_image_attached_to_a_prompt_stays_with_it_through_down_and_undo() {
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        input.attach_image(image("for the prompt"));
+
+        input.history_down();
+        assert_eq!(undo(&mut input), "c");
+
+        assert_eq!(input.pending_images, [image("for the prompt")]);
+        input.handle_paste("!");
+        let sent = input.submit().unwrap();
+        assert_eq!(sent.text, "c!");
+        assert_eq!(sent.images, [image("for the prompt")]);
+    }
+
+    #[test]
+    fn undo_stops_at_an_edited_recall_whose_older_steps_are_gone() {
+        const EDITS: usize = 100;
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        for n in 0..EDITS {
+            input.handle_paste(&format!(" word{n}"));
+        }
+        while let InputAction::PaletteSync(_) = input.handle_key(key::UNDO.to_key_event()) {}
+
+        let left = input.buffer.value();
+        assert!(left.starts_with("c word0"), "{left:?}");
+        input.history_down();
+        assert_eq!(input.buffer.value(), "typed draft");
+        assert_eq!(undo(&mut input), left);
+    }
+
+    /// A rewind brings back a prompt sent earlier. It replaces the text of the
+    /// draft, and no image belongs to that text.
+    #[test_case(|i, draft| i.set_draft(draft) ; "in_front")]
+    #[test_case(|i, draft| {
+        let mut parked = ParkedInput::new(String::new());
+        i.swap(&mut parked);
+        i.with_parked(&mut parked, |i| i.set_draft(draft));
+        i.swap(&mut parked);
+    } ; "in_another_chat")]
+    fn a_rewind_keeps_the_images_of_a_covered_draft(rewind: fn(&mut InputBox, String)) {
+        const REWOUND: &str = "rewound";
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        input.attach_image(image("since"));
+
+        rewind(&mut input, REWOUND.into());
+
+        assert_eq!(input.buffer.value(), REWOUND);
+        assert_eq!(input.pending_images, [image("draft"), image("since")]);
+        assert_eq!(undo(&mut input), REWOUND);
+    }
+
+    #[test]
+    fn a_draft_comes_back_without_its_selection() {
+        let mut input = drafted();
+        input.handle_key(shift(KeyCode::Home));
+        assert!(input.buffer.has_selection());
+        assert!(input.recall(3, &stored(&SENT)));
+
+        undo(&mut input);
+
+        assert!(!input.buffer.has_selection());
+    }
+
+    fn switch_chats_and_back(input: &mut InputBox) {
+        let mut other = ParkedInput::new("other".into());
+        input.swap(&mut other);
+        input.swap(&mut other);
+    }
+
+    #[test_case(switch_chats_and_back ; "chat_switch")]
+    #[test_case(|i| { i.history_up(); i.scroll_to_line(0); i.submit(); } ; "sent_recall")]
+    fn the_cursor_is_on_screen_after(change: fn(&mut InputBox)) {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, "sent");
+        input.handle_paste(&"line\n".repeat(30));
+        let _ = render_input(&mut input, 40, 6);
+        let bottom = input.scroll_y();
+        input.scroll_to_line(0);
+
+        change(&mut input);
+
+        let _ = render_input(&mut input, 40, 6);
+        assert_eq!((input.scroll_y(), bottom > 0), (bottom, true));
+    }
+
+    #[test]
+    fn a_chat_switch_forgets_the_column_the_arrows_kept() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste("abcdef\nx\nabcdef");
+        input.last_width = 40;
+        input.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(input.buffer.x(), 1);
+
+        switch_chats_and_back(&mut input);
+        input.handle_key(KeyEvent::from(KeyCode::Up));
+
+        assert_eq!((input.buffer.y(), input.buffer.x()), (0, 1));
+    }
+
+    #[test_case(false ; "listed")]
+    #[test_case(true ; "deleted")]
+    fn a_picked_prompt_is_sent_from_over_the_draft(deleted: bool) {
+        let mut input = drafted();
+        assert!(input.recall(2, &stored(&SENT)));
+        input.attach_image(image("since"));
+        if deleted {
+            input.forget(2);
+        }
+        assert_eq!(input.unsaved_draft("").as_deref(), Some("typed draft"));
+
+        let sub = input.submit().unwrap();
+
+        assert_eq!(sub.text, "b");
+        assert_eq!(sub.images, [image("since")]);
+        assert_drafted(&mut input, &[image("draft")]);
+    }
+
+    #[test]
+    fn an_edited_recall_is_sent_in_place_of_the_draft() {
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        input.handle_paste("!");
+        assert_eq!(input.unsaved_draft("").as_deref(), Some("c!"));
+
+        assert_eq!(input.submit().unwrap().text, "c!");
+
+        assert!(input.is_empty());
+        assert_eq!(undo(&mut input), "");
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn a_change_to_a_parked_input_leaves_the_one_in_front_in_place() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste(&"line\n".repeat(30));
+        let _ = render_input(&mut input, 40, 6);
+        input.scroll_to_line(3);
+        let mut parked = ParkedInput::new("sent".into());
+
+        input.with_parked(&mut parked, InputBox::discard);
+
+        assert_eq!(parked.unsaved_draft("sent").as_deref(), Some(""));
+        let _ = render_input(&mut input, 40, 6);
+        assert_eq!(input.scroll_y(), 3);
+    }
+
+    /// The second listing has a prompt more and lacks the oldest one.
+    #[test]
+    fn undo_of_a_recall_finds_the_place_in_a_newer_listing() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        let listed = stored(&["a", "b", "c", "d"]);
+        assert!(input.recall(2, &listed[..3]));
+        assert!(input.recall(4, &listed[1..]));
+
+        assert_eq!(undo(&mut input), "b");
+
+        input.history_down();
+        assert_eq!(input.buffer.value(), "c");
+    }
+
     #[test]
     fn cursor_adds_extra_wrap_row_at_boundary() {
         let width: u16 = 12;
@@ -1785,13 +2384,28 @@ abcdef"
         let terminal = render_input(&mut input, 40, 6);
         assert_eq!(input.scroll_y(), 0);
         assert!(rendered_row(&terminal, 1).contains("line 00"));
-        input.scroll_to_line(u16::MAX);
+        input.scroll_to_line(u32::MAX);
         let _ = render_input(&mut input, 40, 10);
         assert_eq!(input.scroll_y(), input.max_scroll());
         input.scroll_to_line(0);
         input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         let _ = render_input(&mut input, 40, 6);
         assert!(input.scroll_y() > 0);
+    }
+
+    #[test]
+    fn recall_shows_the_cursor_in_a_scrolled_input() {
+        let text = "line\n".repeat(30);
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.set_input(text.clone());
+        let _ = render_input(&mut input, 40, 6);
+        input.scroll_to_line(0);
+
+        assert!(input.recall(1, &stored(&[&text])));
+
+        let _ = render_input(&mut input, 40, 6);
+        assert!(input.scroll_y() > 0);
+        assert_eq!(input.scroll_y(), input.max_scroll());
     }
 
     #[test_case(false; "text")]
@@ -1808,7 +2422,7 @@ abcdef"
             assert!(rendered_row(&terminal, row as u16 + 1).contains(text));
         }
         if with_image {
-            input.scroll_to_line(u16::MAX);
+            input.scroll_to_line(u32::MAX);
             let terminal = render_input(&mut input, 30, 5);
             for (row, text) in ["four", "five", "1 image"].iter().enumerate() {
                 assert!(rendered_row(&terminal, row as u16 + 1).contains(text));
@@ -2157,7 +2771,7 @@ abcdef"
     const WRAPPED_MIDDLE: &str = "top\nabcdefghijklmnopqrst\n界nd";
     const WRAPPED_WIDTH: u16 = 10;
     /// The row of `ijklmnop`, the middle of the wrapped line.
-    const WRAPPED_SCROLL: u16 = 2;
+    const WRAPPED_SCROLL: u32 = 2;
 
     /// Renders {WRAPPED_MIDDLE} once so the scroll range is known, then scrolls
     /// into the middle of the wrapped line.

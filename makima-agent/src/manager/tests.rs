@@ -2057,7 +2057,7 @@ fn cancel_cut_prevents_late_managed_registration_before_trigger(
         },
     ));
     smol::block_on(actor.runtime_barrier()).unwrap();
-    assert!(manager.0.limiter.try_acquire().is_some());
+    assert!(smol::block_on(poll_once(manager.0.limiter.acquire(0))).is_some());
     drop(actor.inner.state.lock().unwrap());
     drop(manager.lock_graph());
     cut_release_tx.send(()).unwrap();
@@ -2939,7 +2939,7 @@ impl Future for SuspendDuringPollFuture {
             let (cancel, _) = crate::ReasonedCancelToken::new();
             self.context.lease.inner.suspend(u64::MAX, cancel).unwrap();
             let limiter = Arc::clone(&self.context.lease.inner.limiter);
-            let mut acquire = Box::pin(limiter.acquire_arc());
+            let mut acquire = Box::pin(limiter.acquire(0));
             self.checked
                 .send(acquire.as_mut().poll(context).is_pending())
                 .unwrap();
@@ -3095,6 +3095,7 @@ fn input() -> AgentInput {
         images: Vec::new(),
         preamble: Vec::new(),
         prompt: None,
+        resend: None,
     }
 }
 
@@ -3825,7 +3826,7 @@ fn backend_poll_holds_physical_permit_while_suspension_races() {
             plain_child(&manager, &current, TestBackend::boxed()).await,
             Err(ManagerError::InactiveTurn { .. })
         ));
-        let permit = manager.0.limiter.acquire_arc().await;
+        let permit = manager.0.limiter.acquire(0).await;
         drop(permit);
         let report = manager.shutdown(HANG_GUARD).await;
         assert!(report.timed_out.is_empty());
@@ -4115,7 +4116,7 @@ fn cancellation_wakes_pending_managed_execution_and_runs_cleanup() {
             assert!(state.closing);
             assert!(state.permit.is_none());
         }
-        let permit = manager.0.limiter.acquire_arc().await;
+        let permit = manager.0.limiter.acquire(0).await;
         drop(permit);
         root.actor().unwrap().shutdown();
         let report = manager.shutdown(HANG_GUARD).await;
@@ -4163,7 +4164,7 @@ fn dropping_pending_managed_execution_closes_lease_and_releases_permit() {
                 .active_turns
                 .contains_key(&(root.id(), turn_id))
         );
-        let permit = manager.0.limiter.acquire_arc().await;
+        let permit = manager.0.limiter.acquire(0).await;
         drop(permit);
         let report = manager.shutdown(HANG_GUARD).await;
         assert!(report.timed_out.is_empty());
@@ -6599,6 +6600,55 @@ fn moved_call_retires_only_its_suspension(stop: bool) {
     });
 }
 
+/// The root starts the work of the others, so it must not queue behind it.
+#[test]
+fn a_freed_permit_goes_to_the_root_before_waiting_children() {
+    smol::block_on(async {
+        let limits = AgentLimits {
+            max_concurrent_agent_turns: 1,
+            ..AgentLimits::default()
+        };
+        let manager = AgentManagerHandle::new(limits).unwrap();
+        let (started_tx, started) = flume::unbounded();
+        let gated = || {
+            let gate = Gate::new();
+            let backend = TestBackend::reporting(started_tx.clone(), Some(Arc::clone(&gate)));
+            (gate, backend)
+        };
+        let next = async || started.recv_async().await.unwrap();
+        let waiting = |count| {
+            let limiter = &manager.0.limiter;
+            yield_until(move || limiter.waiting() == count)
+        };
+
+        let (root_gate, backend) = gated();
+        let root = configured_root(&manager, config(SPAWN_MODEL, false), Vec::new(), backend).await;
+        queue(&root.actor().unwrap(), "root");
+        let current = next().await;
+        let (first_gate, backend) = gated();
+        let first = plain_child(&manager, &current, backend).await.unwrap();
+        queue(&first.actor().unwrap(), "first");
+        waiting(1).await;
+        let (second_gate, backend) = gated();
+        let second = plain_child(&manager, &current, backend).await.unwrap();
+        queue(&second.actor().unwrap(), "second");
+        waiting(2).await;
+
+        root_gate.release(1);
+        assert_eq!(next().await.agent_id(), first.id());
+        queue(&root.actor().unwrap(), "root again");
+        waiting(2).await;
+        first_gate.release(1);
+        assert_eq!(next().await.agent_id(), root.id());
+        root_gate.release(1);
+        assert_eq!(next().await.agent_id(), second.id());
+
+        second_gate.release(1);
+        let report = manager.shutdown(HANG_GUARD).await;
+        assert!(report.timed_out.is_empty());
+    });
+}
+
 #[test]
 fn parent_waiting_for_child_yields_permit() {
     smol::block_on(async {
@@ -6797,7 +6847,7 @@ fn parent_cancellation_while_suspended_retires_wait_and_releases_permit() {
             assert_eq!(state.suspensions, 0);
             assert!(state.watcher_cancels.is_empty());
         }
-        let permit = manager.0.limiter.acquire_arc().await;
+        let permit = manager.0.limiter.acquire(0).await;
         drop(permit);
         child.close_subtree().unwrap();
         let report = manager.shutdown(HANG_GUARD).await;

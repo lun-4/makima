@@ -214,6 +214,7 @@ pub(crate) enum Request {
     },
     ClickRegion {
         id: u32,
+        span: Option<String>,
     },
     /// The frontend dismissed toast {id}, or its timer ran out.
     ToastEvent {

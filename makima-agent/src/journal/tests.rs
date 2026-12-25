@@ -14,6 +14,7 @@ use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::calls::{CallEnd, CallOp, CallStart};
+use makima_storage::plans::PLAN_STATE_KEY;
 use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, ParentLink, StateChange, StoredAgentConfig, StoredDelivery,
     StoredDeliveryOp, StoredModeSnapshot, StoredOptions, StoredPayload, StoredTurnOrigin,
@@ -21,6 +22,7 @@ use makima_storage::session_state::{
 use makima_storage::sessions::{DEFAULT_TITLE, Session, context_entries};
 use makima_storage::test_util::test_record;
 use serde_json::json;
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -33,6 +35,10 @@ use std::time::Duration;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 const CHILD_POST: &str = "child update";
+const SHORT_SESSION: usize = 100;
+const LONG_SESSION: usize = 5_000;
+/// The most events one node of the list holds, so the most an append copies.
+const EVENTS_PER_NODE: usize = 64;
 
 #[test_case(false; "retained_draft")]
 #[test_case(true; "cleared_draft")]
@@ -54,10 +60,10 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
         let journal = SessionJournal::from_session(&stored).unwrap();
         journal.bind_writer(writer).unwrap();
         let before = journal.projection();
-        journal.set_draft(Some(FIRST.into()));
+        journal.set_draft(None, Some(FIRST.into()));
         let typed = journal.projection();
-        assert!(before.draft().is_none());
-        journal.set_draft(Some(FIRST.into()));
+        assert!(before.draft(None).is_none());
+        journal.set_draft(None, Some(FIRST.into()));
         assert!(Arc::ptr_eq(&typed, &journal.projection()));
         let mut history = before.root_history().unwrap().clone();
         history.messages = Arc::new(vec![Message::user(SECOND.into())]);
@@ -123,10 +129,11 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             },
         );
         if clear_draft {
-            journal.set_draft(None);
+            journal.set_draft(None, None);
         }
         let live = journal.projection();
-        assert_eq!(live.draft(), if clear_draft { None } else { Some(FIRST) });
+        let draft = if clear_draft { None } else { Some(FIRST) };
+        assert_eq!(live.draft(None), draft);
         journal.flush().await.unwrap();
         let loaded = StoredSession::load(stored.id, &storage).unwrap();
         let replayed = SessionJournal::from_session(&loaded).unwrap().projection();
@@ -157,10 +164,189 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             live.root_history().unwrap().messages,
             replayed.root_history().unwrap().messages
         );
-        assert_eq!(live.draft(), replayed.draft());
+        assert_eq!(live.draft(None), replayed.draft(None));
         assert_eq!(live.usage(), replayed.usage());
         assert_eq!(live.posts, replayed.posts);
         assert_eq!(format!("{:?}", live.calls), format!("{:?}", replayed.calls));
+    });
+}
+
+/// What a session can hold.
+#[derive(Clone, Copy)]
+enum Holding {
+    Nothing,
+    Draft,
+    QueuedPrompt,
+    PlanSlot,
+    ClearedPluginState,
+    PluginState,
+    CommandOutput,
+    Post,
+    ChildAgent,
+    Message,
+}
+
+#[test_case(Holding::Nothing, false; "nothing")]
+#[test_case(Holding::Draft, false; "draft")]
+#[test_case(Holding::QueuedPrompt, true; "queued_prompt")]
+#[test_case(Holding::PlanSlot, false; "plan_slot")]
+#[test_case(Holding::ClearedPluginState, false; "cleared_plugin_state")]
+#[test_case(Holding::PluginState, true; "plugin_state")]
+#[test_case(Holding::CommandOutput, true; "command_output")]
+#[test_case(Holding::Post, true; "post")]
+#[test_case(Holding::ChildAgent, true; "child_agent")]
+#[test_case(Holding::Message, true; "message")]
+fn content_is_what_cannot_be_entered_again(holding: Holding, expected: bool) {
+    let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
+    let root = AgentId::generate();
+    session.bind_root_id(root).unwrap();
+    let journal = SessionJournal::from_session(&session).unwrap();
+    let mut commit = JournalCommit::default();
+    let state = |change| JournalChange {
+        agent: Some(root),
+        generation: 0,
+        change,
+    };
+    let plugin = |key: &str, value| {
+        state(StateChange::Plugin {
+            key: key.into(),
+            version: 1,
+            value,
+        })
+    };
+    match holding {
+        Holding::Nothing => {}
+        Holding::Draft => journal.set_draft(None, Some(FIRST.into())),
+        Holding::QueuedPrompt => commit.changes.push(admitted(root)),
+        Holding::PlanSlot => commit.changes.push(plugin(PLAN_STATE_KEY, Some(json!({})))),
+        Holding::ClearedPluginState => {
+            commit.changes.push(plugin(SLOT, Some(json!(FIRST))));
+            journal.commit(mem::take(&mut commit)).unwrap();
+            commit.changes.push(plugin(SLOT, None));
+        }
+        Holding::PluginState => commit.changes.push(plugin(SLOT, Some(json!(FIRST)))),
+        Holding::CommandOutput => commit.changes.push(state(StateChange::Preamble {
+            id: MakimaId::generate(),
+            message: FIRST.into(),
+        })),
+        Holding::Post => journal.record_post(
+            root,
+            Post {
+                text: FIRST.into(),
+                level: Default::default(),
+                agent: None,
+            },
+        ),
+        Holding::ChildAgent => commit
+            .agents
+            .push(test_record(AgentId::generate(), Some(root))),
+        Holding::Message => {
+            let history = HistorySnapshot::new(vec![Message::user(FIRST.into())]);
+            commit.histories.insert(root, history);
+        }
+    }
+    journal.commit(commit).unwrap();
+    assert_eq!(journal.projection().has_content(), expected);
+}
+
+/// A spawned child goes straight to the writer, past the journal's own queue.
+#[test]
+fn held_records_are_saved_before_a_child_agent() {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
+        let root = AgentId::generate();
+        let child = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let journal = SessionJournal::from_session(&session).unwrap();
+        journal.hold(Vec::new());
+        journal.bind_writer(writer.clone()).unwrap();
+        journal.set_draft(None, Some(FIRST.into()));
+        assert_eq!(writer.status().unsaved_records, 0);
+        let (revision, saved) = journal
+            .begin_agent_revision(JournalCommit {
+                agents: vec![test_record(child, Some(root))],
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        journal
+            .finish_agent_revision(revision, saved.await)
+            .unwrap();
+        let kinds: Vec<_> = stored_records(&*storage.store().unwrap(), &session, 0)
+            .iter()
+            .map(|record| record["t"].clone())
+            .collect();
+        assert!(
+            kinds.ends_with(&[json!("draft"), json!("agent")]),
+            "{kinds:?}"
+        );
+        writer.close().await.unwrap();
+    });
+}
+
+/// `/reload` and an ACP load open an unsaved session again from this copy. An
+/// agent that is not in the journal is no content, but its chat has a draft.
+#[test_case(false; "typed_since_the_session_opened")]
+#[test_case(true; "from_before_it_opened")]
+fn unsaved_session_keeps_the_draft_of_every_chat(reopened: bool) {
+    let model = ModelId::new("test", "test");
+    let child = AgentId::generate();
+    let mut journal = SessionJournal::from_session(&StoredSession::new(model, "/test")).unwrap();
+    journal.set_draft(None, Some(FIRST.into()));
+    journal.set_draft(Some(child), Some(SECOND.into()));
+    let copy = |journal: &SessionJournal| journal.projection().unsaved_session().unwrap().unwrap();
+    if reopened {
+        journal = SessionJournal::from_session(&copy(&journal)).unwrap();
+    }
+
+    let reopened = SessionJournal::from_session(&copy(&journal)).unwrap();
+
+    let projection = reopened.projection();
+    assert_eq!(projection.draft(None), Some(FIRST));
+    assert_eq!(projection.draft(Some(child)), Some(SECOND));
+}
+
+/// Drafts wait in the journal until it has a writer, the last one of each
+/// chat standing in for those typed before it.
+#[test]
+fn drafts_waiting_for_the_writer_are_kept_per_chat() {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
+        let root = AgentId::generate();
+        let child = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let journal = SessionJournal::from_session(&session).unwrap();
+        journal
+            .commit(JournalCommit {
+                agents: vec![test_record(child, Some(root))],
+                ..Default::default()
+            })
+            .unwrap();
+        for (agent, draft) in [(None, FIRST), (Some(child), SECOND)] {
+            for typed in 1..=draft.len() {
+                journal.set_draft(agent, Some(draft[..typed].into()));
+            }
+        }
+        journal.bind_writer(writer.clone()).unwrap();
+        journal.flush().await.unwrap();
+
+        let records = stored_records(&*storage.store().unwrap(), &session, 0);
+        let drafts = records.iter().filter(|record| record["t"] == "draft");
+        let agents: Vec<_> = drafts.map(|record| record["agent"].clone()).collect();
+        assert_eq!(agents, [json!(root), json!(child)]);
+        let saved = StoredSession::load(session.id, &storage).unwrap();
+        let replayed = SessionJournal::from_session(&saved).unwrap().projection();
+        for projection in [journal.projection(), replayed] {
+            assert_eq!(projection.draft(None), Some(FIRST));
+            assert_eq!(projection.draft(Some(child)), Some(SECOND));
+        }
+        writer.close().await.unwrap();
     });
 }
 
@@ -457,6 +643,46 @@ fn ready_emissions_preserve_history_events_and_stable_ids() {
     assert!(
         matches!(compaction, super::SessionRecord::Compaction { ids, covered, .. } if ids == &[summary_id] && *covered == Some(first_id))
     );
+}
+
+/// A frontend always holds the previous projection, so a save has to leave the
+/// events it shares alone: copying even a pointer per event would make every
+/// save as slow as the session is long.
+#[test_case(SHORT_SESSION; "short_session")]
+#[test_case(LONG_SESSION; "long_session")]
+fn save_under_a_held_projection_shares_the_old_events(messages: usize) {
+    let journal = SessionJournal::default();
+    let agent = AgentId::generate();
+    let mut history = HistorySnapshot::new(vec![Message::user(FIRST.into()); messages]);
+    let save = |history: &HistorySnapshot| {
+        journal
+            .commit(JournalCommit {
+                histories: [(agent, history.clone())].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        journal.projection()
+    };
+    let held = save(&history);
+    let saved = held.context_events().len();
+    Arc::make_mut(&mut history.messages).push(Message::user(SECOND.into()));
+    Arc::make_mut(&mut history.ids).push(MakimaId::generate());
+    let current = save(&history);
+
+    assert_eq!(held.context_events().len(), saved);
+    assert_eq!(current.context_events().len(), saved + 1);
+    assert!(
+        held.context_events()
+            .iter()
+            .zip(current.context_events())
+            .all(|(old, new)| Arc::ptr_eq(old, new))
+    );
+    let copied = held
+        .context_events()
+        .iter()
+        .filter(|event| Arc::strong_count(event) > 1)
+        .count();
+    assert!(copied <= EVENTS_PER_NODE, "{copied} pointers copied");
 }
 
 #[test]

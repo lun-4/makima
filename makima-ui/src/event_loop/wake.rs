@@ -18,7 +18,7 @@ use makima_providers::provider::BoxFuture;
 use makima_providers::{Model, ModelId, PreparedProvider};
 use makima_storage::defaults::SavedDefaults;
 use makima_storage::sessions::SessionError;
-use makima_storage::store::StoreStatus;
+use makima_storage::store::{HistoryEntry, StoreStatus};
 
 use crate::AppSession;
 use crate::agent::ProviderChanged;
@@ -134,6 +134,17 @@ pub(super) enum InternalEvent {
         id: MakimaId,
         reply: flume::Sender<UiReply>,
         result: Result<(Box<AppSession>, bool), StoreFailure>,
+    },
+    /// The store answered `makima.input_history.list`.
+    PromptsListed {
+        listed: Result<Arc<Vec<HistoryEntry>>, String>,
+        reply_tx: flume::Sender<Result<Arc<Vec<HistoryEntry>>, String>>,
+    },
+    /// The store answered `makima.input_history.remove`.
+    PromptRemoved {
+        id: u64,
+        removed: Result<bool, String>,
+        reply_tx: flume::Sender<Result<bool, String>>,
     },
     /// A store failure from work off the loop the user must see.
     StorageFlash(String),

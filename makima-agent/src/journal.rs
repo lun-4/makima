@@ -20,6 +20,7 @@ use makima_domain::{ModelId, StoredTokenUsage};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::calls::{CallOp, CallStart, SavedCalls};
 use makima_storage::now_epoch;
+use makima_storage::plans::PLAN_STATE_KEY;
 use makima_storage::session_state::StoredOptions;
 use makima_storage::session_state::{
     ParentLink, SessionStateReducer, SessionStateView, StateChange, StateFoldError,
@@ -28,7 +29,7 @@ use makima_storage::session_state::{
     StoredTurnOutcome, StoredTurnResult, StoredTurnStatus,
 };
 use makima_storage::sessions::{
-    DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule,
+    ContextEvents, DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule,
     append_context_events,
 };
 use thiserror::Error;
@@ -247,10 +248,10 @@ pub struct SessionJournalSnapshot {
     parent: Option<ParentLink>,
     root: Option<AgentId>,
     rootless_history: Option<HistorySnapshot>,
-    context_events: Arc<Vec<serde_json::Value>>,
+    context_events: ContextEvents,
     seed_meta: Arc<SessionMeta>,
-    draft: Option<Arc<str>>,
-    draft_changed: bool,
+    drafts: OrdMap<Option<AgentId>, Arc<str>>,
+    drafts_changed: bool,
     usage: Arc<SessionUsage>,
     reducer: Option<ReducerCache>,
     prepared_installed: Option<Arc<AtomicBool>>,
@@ -290,7 +291,7 @@ impl SessionJournalSnapshot {
             .or(self.rootless_history.as_ref())
     }
 
-    pub fn context_events(&self) -> &[serde_json::Value] {
+    pub fn context_events(&self) -> &ContextEvents {
         &self.context_events
     }
 
@@ -298,17 +299,67 @@ impl SessionJournalSnapshot {
         &self.seed_meta
     }
 
-    pub fn draft(&self) -> Option<&str> {
-        self.draft.as_deref()
+    /// The unsent prompt in the chat of `agent`. `None` is the main chat.
+    pub fn draft(&self, agent: Option<AgentId>) -> Option<&str> {
+        self.drafts.get(&agent).map(Arc::as_ref)
     }
 
-    fn update_draft(&mut self, draft: Option<&str>) {
-        self.draft = draft.map(Arc::from);
-        self.draft_changed = true;
+    fn update_draft(&mut self, agent: Option<AgentId>, draft: Option<&str>) {
+        match draft {
+            Some(draft) => self.drafts.insert(agent, Arc::from(draft)),
+            None => self.drafts.remove(&agent),
+        };
+        self.drafts_changed = true;
+    }
+
+    /// How posts name the chat of `agent`, and the key of its draft: the main
+    /// chat goes without an id.
+    fn chat_id(&self, agent: AgentId) -> Option<AgentId> {
+        self.latest_agent(agent)
+            .and_then(|record| record.parent.map(|_| agent))
     }
 
     pub fn usage(&self) -> &SessionUsage {
         &self.usage
+    }
+
+    /// Whether the session holds something its user could not simply enter
+    /// again, which is what makes it worth saving. A draft, the mode and other
+    /// settings do not count. A prompt that was sent does, also while it waits
+    /// for its turn, and so does the note of a rewind, as the log still holds
+    /// the messages it cut off. State that does not fold counts too, as it
+    /// could be anything.
+    pub fn has_content(&self) -> bool {
+        self.parent.is_some()
+            || !self.posts.is_empty()
+            || self
+                .histories
+                .values()
+                .chain(self.rootless_history.as_ref())
+                .any(|history| !history.ids.is_empty())
+            || self.fold().map_or(true, |view| {
+                view.agents.values().any(|agent| agent.parent.is_some())
+                    || view.scopes.values().any(|scope| {
+                        !scope.admitted.is_empty()
+                            || !scope.preambles.is_empty()
+                            || scope.plugins.iter().any(|(key, stored)| {
+                                key != PLAN_STATE_KEY && stored.value.is_some()
+                            })
+                    })
+            })
+    }
+
+    /// The session as one to open again, unless it has content. One without
+    /// need not be in the store to load from there.
+    pub fn unsaved_session(&self) -> Result<Option<StoredSession>, JournalError> {
+        let Some(model) = self.model().filter(|_| !self.has_content()) else {
+            return Ok(None);
+        };
+        let mut session = StoredSession::new(model.clone(), self.cwd());
+        session.id = self.id;
+        session.meta = self.seed_meta().clone();
+        self.apply_to(&mut session)?;
+        Ok(Some(session))
     }
 
     fn seed_session_fields(&mut self, session: &StoredSession) {
@@ -320,10 +371,15 @@ impl SessionJournalSnapshot {
         self.parent = session.parent().cloned();
         self.root = session.root_agent_id();
         self.rootless_history = self.root.is_none().then(|| session.history_snapshot());
-        self.context_events = Arc::new(session.context_events().to_vec());
+        self.context_events = session.context_events().clone();
         self.seed_meta = Arc::new(session.meta.clone());
-        self.draft = session.meta.input_draft.as_deref().map(Arc::from);
-        self.draft_changed = false;
+        let main = session.meta.input_draft.iter().map(|draft| (None, draft));
+        let children = session.meta.child_drafts.iter();
+        self.drafts = main
+            .chain(children.map(|(agent, draft)| (Some(*agent), draft)))
+            .map(|(agent, draft)| (agent, Arc::from(draft.as_str())))
+            .collect();
+        self.drafts_changed = false;
         self.usage = Arc::new(SessionUsage::from_session(session));
         self.calls = session.calls().clone();
         self.posts = Arc::new(session.posts().to_vec());
@@ -351,7 +407,7 @@ impl SessionJournalSnapshot {
         self.model = Some(config.model.clone());
     }
 
-    fn reduced(&self) -> Result<SessionStateReducer, StateFoldError> {
+    pub(crate) fn reduced(&self) -> Result<SessionStateReducer, StateFoldError> {
         if let Some(cache) = &self.reducer
             && self.state.same_root(&cache.state)
             && self.agent_revisions.same_root(&cache.agents)
@@ -436,10 +492,10 @@ impl SessionJournalSnapshot {
             parent: None,
             root: None,
             rootless_history: None,
-            context_events: Arc::default(),
+            context_events: ContextEvents::new(),
             seed_meta: Arc::default(),
-            draft: None,
-            draft_changed: false,
+            drafts: OrdMap::new(),
+            drafts_changed: false,
             usage: Arc::default(),
             reducer: None,
             prepared_installed: None,
@@ -524,8 +580,13 @@ impl SessionJournalSnapshot {
         if let Some(title) = &self.title {
             session.set_title(title.to_string());
         }
-        if self.draft_changed {
-            session.meta.input_draft = self.draft().map(str::to_owned);
+        if self.drafts_changed {
+            session.meta.input_draft = self.draft(None).map(str::to_owned);
+            session.meta.child_drafts = self
+                .drafts
+                .iter()
+                .filter_map(|(agent, draft)| Some(((*agent)?, draft.to_string())))
+                .collect();
         }
     }
 }
@@ -597,6 +658,9 @@ pub(crate) struct JournalState {
     unwritten: Vec<JournalSessionRecord>,
     emitted_histories: BTreeMap<AgentId, EmittedHistory>,
     captured_unwritten: usize,
+    /// The store does not have this session, and gets it, with everything in
+    /// `unwritten`, once it has content.
+    held: bool,
 }
 
 /// An owned publication lane, acquired before reading runtime state that the
@@ -624,7 +688,7 @@ pub struct JournalPrepared {
     pending: Option<JournalPending>,
     commit: JournalCommit,
     candidate: SessionJournalSnapshot,
-    fork: Option<(AgentId, serde_json::Value)>,
+    fork: Option<(AgentId, Arc<serde_json::Value>)>,
     _boundary: RwLockWriteGuardArc<()>,
     _publication: RwLockWriteGuardArc<()>,
 }
@@ -637,7 +701,7 @@ impl JournalPrepared {
     pub(crate) fn install_fork(
         mut self,
         agent: AgentId,
-        event: serde_json::Value,
+        event: Arc<serde_json::Value>,
     ) -> Result<u64, JournalError> {
         self.fork = Some((agent, event));
         self.install()
@@ -778,9 +842,10 @@ impl JournalPrepared {
         if let Some((agent, event)) = &self.fork {
             let history = &self.commit.histories[agent];
             let snapshot = Arc::make_mut(&mut state.ready);
-            Arc::make_mut(&mut snapshot.context_events).push(event.clone());
+            snapshot.context_events.push_back(Arc::clone(event));
             if let Some(draft) = event["input_draft"].as_str() {
-                snapshot.update_draft(Some(draft).filter(|draft| !draft.is_empty()));
+                let chat = snapshot.chat_id(*agent);
+                snapshot.update_draft(chat, Some(draft).filter(|draft| !draft.is_empty()));
             }
             state.staged[index].histories.remove(agent);
             state.emitted_histories.insert(
@@ -886,6 +951,7 @@ impl Default for SessionJournal {
                 unwritten: Vec::new(),
                 emitted_histories: BTreeMap::new(),
                 captured_unwritten: 0,
+                held: false,
             }),
             writer_error: Mutex::default(),
             call_ids: CallIds::default(),
@@ -1108,6 +1174,16 @@ impl SessionJournal {
         take(&mut state.unwritten)
     }
 
+    /// Keeps {records}, taken by [`Self::take_unwritten`], and all later ones
+    /// back until the session has content, as it is not worth saving before.
+    pub(crate) fn hold(&self, mut records: Vec<JournalSessionRecord>) {
+        let mut state = self.lock();
+        state.captured_unwritten += records.len();
+        records.append(&mut state.unwritten);
+        state.unwritten = records;
+        state.held = true;
+    }
+
     pub fn bind_writer(&self, writer: SessionWriter) -> Result<(), JournalError> {
         let mut state = self.lock();
         if state.session_id.is_some_and(|id| id != writer.session_id()) {
@@ -1194,8 +1270,8 @@ impl SessionJournal {
             .collect()
     }
 
-    pub fn context_events(&self) -> Vec<serde_json::Value> {
-        self.projection().context_events().to_vec()
+    pub fn context_events(&self) -> ContextEvents {
+        self.projection().context_events().clone()
     }
 
     pub(crate) fn writer(&self) -> Option<SessionWriter> {
@@ -1222,17 +1298,27 @@ impl SessionJournal {
         }
     }
 
-    pub fn set_draft(&self, draft: Option<String>) {
+    /// Keeps `draft` as the unsent prompt in the chat of `agent`. `None` is
+    /// the main chat, whose record names the root: a record without an agent
+    /// is how older builds wrote the one draft they had.
+    pub fn set_draft(&self, agent: Option<AgentId>, draft: Option<String>) {
         let draft = draft.filter(|text| !text.is_empty());
         let mut state = self.lock();
-        if state.ready.draft() == draft.as_deref() {
+        if state.ready.draft(agent) == draft.as_deref() {
             return;
         }
         let snapshot = Arc::make_mut(&mut state.ready);
-        snapshot.update_draft(draft.as_deref());
+        snapshot.update_draft(agent, draft.as_deref());
         snapshot.updated_at = now_epoch();
+        let agent = agent.or(snapshot.root);
         if self.persistent {
-            state.unwritten.push(SessionRecord::Draft { text: draft });
+            match state.unwritten.last_mut() {
+                // Every keystroke changes the draft of a held session.
+                Some(SessionRecord::Draft { agent: held, text }) if *held == agent => *text = draft,
+                _ => state
+                    .unwritten
+                    .push(SessionRecord::Draft { agent, text: draft }),
+            }
             Self::emit_unwritten(&mut state);
         }
     }
@@ -1329,10 +1415,7 @@ impl SessionJournal {
 
     pub fn record_post(&self, target: AgentId, post: Post) {
         let mut state = self.lock();
-        let agent = state
-            .ready
-            .latest_agent(target)
-            .and_then(|record| record.parent.map(|_| target));
+        let agent = state.ready.chat_id(target);
         let after_message = state
             .ready
             .histories
@@ -2302,6 +2385,9 @@ impl SessionJournal {
         }
         self.resolve_state_edits(&mut state, &mut commit)?;
         let candidate = Self::apply_commit(&state.snapshot, commit.clone())?;
+        // The writer gets the revision directly, so what was held goes first.
+        state.held = false;
+        Self::emit_unwritten(&mut state);
         let mut persisted = state.clone();
         Self::collect_entry(
             &mut persisted,
@@ -2871,7 +2957,9 @@ impl SessionJournal {
 
     fn emit_unwritten_by(state: &mut JournalState, due: Option<Instant>) {
         Self::capture_unwritten(state);
-        if let Some(writer) = &state.writer
+        state.held = state.held && !state.ready.has_content();
+        if !state.held
+            && let Some(writer) = &state.writer
             && !state.unwritten.is_empty()
         {
             let records = take(&mut state.unwritten);
@@ -2898,7 +2986,7 @@ impl SessionJournal {
                 ) && let Ok(event) = serde_json::to_value(record)
                 {
                     let snapshot = Arc::make_mut(&mut state.ready);
-                    append_context_events(Arc::make_mut(&mut snapshot.context_events), event);
+                    append_context_events(&mut snapshot.context_events, event);
                 }
             }
         }
@@ -2920,9 +3008,9 @@ impl SessionJournal {
     fn collect_entry(state: &mut JournalState, mut entry: StagedCommit) {
         entry.snapshot.id = state.ready.id;
         entry.snapshot.updated_at = now_epoch();
-        entry.snapshot.draft.clone_from(&state.ready.draft);
-        entry.snapshot.draft_changed = state.ready.draft_changed;
-        entry.snapshot.context_events = Arc::clone(&state.ready.context_events);
+        entry.snapshot.drafts = state.ready.drafts.clone();
+        entry.snapshot.drafts_changed = state.ready.drafts_changed;
+        entry.snapshot.context_events = state.ready.context_events.clone();
         entry.snapshot.title = state.ready.title.clone();
         entry.snapshot.cwd = Arc::clone(&state.ready.cwd);
         entry.snapshot.model = state.ready.model.clone();

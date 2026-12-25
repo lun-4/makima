@@ -280,10 +280,10 @@ fn is_table(value: &JsonValue) -> bool {
 
 /// Everything a chain needs except its position in it. Bundled because
 /// `create_async_function` wants an owned copy per call, and the alternative is
-/// cloning four captures by hand at every hop.
+/// cloning four captures by hand at every hop. It holds no `Lua`: `prev` is a
+/// closure in the VM, which would then keep the VM it lives in alive.
 #[derive(Clone)]
 struct Chain {
-    lua: Lua,
     name: Arc<str>,
     default: Function,
     layers: Arc<[SlotLayer]>,
@@ -296,6 +296,7 @@ struct Chain {
 /// an output would stay in it. The one of the layer itself stands in for a
 /// missing one, and an unreadable one stops the call, like a layer that denies.
 fn make_prev(
+    lua: &Lua,
     chain: &Chain,
     rest: usize,
     state: &PrevCell,
@@ -303,21 +304,21 @@ fn make_prev(
 ) -> LuaResult<Function> {
     let owned = chain.clone();
     let state = Arc::clone(state);
-    chain.lua.create_async_function(move |_, args: MultiValue| {
+    lua.create_async_function(move |lua, args: MultiValue| {
         let chain = owned.clone();
         let state = Arc::clone(&state);
         let given = given.clone();
         async move {
             match take_state(&state, PrevState::Running) {
                 PrevState::Armed(own) => {
-                    let (lua, host) = (chain.lua.clone(), chain.host.clone());
+                    let host = chain.host.clone();
                     let mut args = args;
                     if let Some(host) = &host {
                         if args.front().is_none_or(Value::is_nil) {
                             args = own;
                         }
                         if !host.can_pass(&lua, &args, given.as_deref()) {
-                            let refusal = refusal(&chain, &chain.layers[rest])?;
+                            let refusal = refusal(&lua, &chain, &chain.layers[rest])?;
                             set_state(&state, PrevState::Done(Ok(refusal.clone()), None));
                             return Ok(refusal);
                         }
@@ -325,7 +326,7 @@ fn make_prev(
                             host.drop_stale(&lua, given, &mut args)?;
                         }
                     }
-                    let r = invoke_chain(chain, rest, args).await;
+                    let r = invoke_chain(lua.clone(), chain, rest, args).await;
                     let left = host.zip(r.as_ref().ok());
                     let left = left.and_then(|(host, values)| host.read(&lua, values.front()));
                     set_state(&state, PrevState::Done(r.clone(), left));
@@ -348,11 +349,11 @@ fn make_prev(
 }
 
 /// What {layer} gets from a `prev` that it gave a bad value.
-fn refusal(chain: &Chain, layer: &SlotLayer) -> LuaResult<MultiValue> {
+fn refusal(lua: &Lua, chain: &Chain, layer: &SlotLayer) -> LuaResult<MultiValue> {
     let (slot, plugin) = (&chain.name, &layer.plugin);
     tracing::warn!(slot = &**slot, plugin = &**plugin, "slot layer {BAD_PREV}");
     let reason = format!("{slot}: the layer of plugin '{plugin}' {BAD_PREV}");
-    let reason = Value::String(chain.lua.create_string(reason)?);
+    let reason = Value::String(lua.create_string(reason)?);
     Ok(MultiValue::from_vec(vec![Value::Nil, reason]))
 }
 
@@ -380,6 +381,7 @@ fn refusal(chain: &Chain, layer: &SlotLayer) -> LuaResult<MultiValue> {
 /// Errors from the default propagate unwrapped: the default is the owner's
 /// own function, same as any local call.
 fn invoke_chain(
+    lua: Lua,
     chain: Chain,
     idx: usize,
     args: MultiValue,
@@ -390,11 +392,9 @@ fn invoke_chain(
         };
         let state: PrevCell = Arc::new(Mutex::new(PrevState::Armed(args.clone())));
         let host = chain.host.clone();
-        let given = host
-            .as_ref()
-            .and_then(|host| host.read(&chain.lua, args.front()));
+        let given = host.as_ref().and_then(|host| host.read(&lua, args.front()));
         let given = given.map(Arc::new);
-        let prev = make_prev(&chain, idx - 1, &state, given.clone())?;
+        let prev = make_prev(&lua, &chain, idx - 1, &state, given.clone())?;
         let mut layer_args = args;
         layer_args.push_front(Value::Function(prev));
         let result =
@@ -403,7 +403,7 @@ fn invoke_chain(
         let answer = result.filter(|values| {
             let answers = host
                 .as_ref()
-                .is_none_or(|host| host.is_answer(&chain.lua, values));
+                .is_none_or(|host| host.is_answer(&lua, values));
             if !answers && !values.iter().all(Value::is_nil) {
                 tracing::warn!(
                     slot = &*chain.name,
@@ -421,15 +421,15 @@ fn invoke_chain(
                 };
                 if let Some(host) = host {
                     for before in given.as_deref().into_iter().chain(left) {
-                        host.drop_stale(&chain.lua, before, &mut values)?;
+                        host.drop_stale(&lua, before, &mut values)?;
                     }
                 }
                 Ok(values)
             }
-            (None, PrevState::Done(values, left)) => restored(&chain.lua, values?, left.as_ref()),
+            (None, PrevState::Done(values, left)) => restored(&lua, values?, left.as_ref()),
             (None, PrevState::Armed(args)) => {
-                let args = restored(&chain.lua, args, given.as_deref())?;
-                invoke_chain(chain, idx - 1, args).await
+                let args = restored(&lua, args, given.as_deref())?;
+                invoke_chain(lua, chain, idx - 1, args).await
             }
             (None, PrevState::Running | PrevState::Expired) => Err(mlua::Error::runtime(format!(
                 "prev for slot '{}' left in inconsistent state",
@@ -456,13 +456,12 @@ async fn run_chain(
     })?;
     let depth = layers.len();
     let chain = Chain {
-        lua: lua.clone(),
         name,
         default,
         layers,
         host: host.map(Arc::new),
     };
-    invoke_chain(chain, depth, args).await
+    invoke_chain(lua.clone(), chain, depth, args).await
 }
 
 /// The slot a stage of a tool call fires: `("bash", Input)` -> `tool.bash.input`.
