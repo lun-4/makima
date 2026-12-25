@@ -19,7 +19,6 @@ use event_listener::Event;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
-use makima_agent::agent::isolated_turn::collect_answer;
 use makima_agent::calls::CallRef;
 use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 #[cfg(test)]
@@ -28,7 +27,7 @@ use makima_agent::command::{StandardCommands, StandardCompletions, session_capab
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveControlSender, InteractiveInputSender, InteractiveParams,
-    RootSubmission, WorkCancel, wait_limit_notice,
+    OPERATION_CANCELLED, RootSubmission, WorkCancel, wait_limit_notice,
 };
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::coordinator::{SessionCoordinatorHandle, SessionReadHandle};
@@ -235,7 +234,7 @@ struct Shared {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalOperation {
     Compaction,
-    Isolated,
+    Background,
 }
 
 /// How a dispatch ended, for the pump to report with whatever the command
@@ -1091,23 +1090,18 @@ impl UserDispatch {
                 end_dispatch(shared, result).await;
                 return Ok(true);
             }
-            InputDispatch::Dispatched(CommandOutcome::IsolatedTurn(turn)) => {
-                let images = command_attachments::into_images(&turn.content.attachments)?;
+            InputDispatch::Dispatched(CommandOutcome::Background(command)) => {
                 spawn_sdk_operation(
                     writer,
                     shared,
-                    LocalOperation::Isolated,
+                    LocalOperation::Background,
                     move |cancel| async move {
-                        let answer = async {
-                            pinned.validate()?;
-                            let events = pinned
-                                .target
-                                .ask_isolated(turn.content.text.to_string(), images, cancel)
-                                .map_err(|error| error.to_string())?;
-                            collect_answer(events).await
-                        }
-                        .await;
-                        (answer, None)
+                        let result = match cancel.race(command.reply).await {
+                            Ok(Ok(reply)) => Ok(reply.as_deref().unwrap_or_default().to_owned()),
+                            Ok(Err(error)) => Err(error.to_string()),
+                            Err(_) => Err(OPERATION_CANCELLED.to_owned()),
+                        };
+                        (result, None)
                     },
                 )?;
                 return Ok(true);

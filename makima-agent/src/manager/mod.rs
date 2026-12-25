@@ -80,6 +80,8 @@ use makima_storage::session_state::{
 
 const OPAQUE_BACKEND: &str = "agent backend has no stored restoration specification";
 const TOOL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounds what a plugin can run past `max_concurrent_agent_turns`.
+const MAX_TURNS_ASIDE: usize = 1;
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const UNKNOWN_AGENT: &str = "agent is unknown";
 const HISTORY_UNAVAILABLE: &str = "agent history is unavailable";
@@ -460,6 +462,8 @@ pub(crate) struct ManagerInner {
     cleanup_tasks: Mutex<Vec<RetainedTask>>,
     tool_completions: Mutex<Vec<(AgentId, RetainedTask)>>,
     limiter: Arc<TurnLimiter>,
+    /// Beside {limiter}, for temporary agents that no turn started.
+    aside_limiter: Arc<TurnLimiter>,
     watchers: Mutex<WatcherRegistry>,
     next_watcher: AtomicU64,
     shutdown: AtomicBool,
@@ -512,6 +516,7 @@ impl AgentManagerHandle {
             tool_attachments: AtomicBool::new(false),
             plugin_session: Mutex::new(None),
             limiter: Arc::new(TurnLimiter::new(limits.max_concurrent_agent_turns)),
+            aside_limiter: Arc::new(TurnLimiter::new(MAX_TURNS_ASIDE)),
             limits,
             work: WorkLedger::new(limits),
             restored_delivery_work: Mutex::new(HashMap::new()),
@@ -555,18 +560,18 @@ impl AgentManagerHandle {
 
     /// What a fork of the resident {agent_id} starts from: its history and
     /// the request its next turn would send, or its last request when that
-    /// is still exactly what it would send. A fork from the agent's running
-    /// {turn} includes that turn, as `full_history`, and assembles under it,
-    /// so it sees the turn's attachments.
+    /// is still exactly what it would send. {live} includes a running turn,
+    /// as `full_history`. A fork from the agent's own running {turn}
+    /// assembles under it, so it sees the turn's attachments.
     pub async fn fork_seed(
         &self,
         agent_id: AgentId,
+        live: bool,
         turn: Option<CurrentManagedTurn>,
     ) -> Result<ForkSeed, ActorError> {
         let actor = self
             .open_resident_actor(agent_id)?
             .ok_or_else(|| ActorError::InvalidConfig(FORK_SOURCE_NOT_RESIDENT.into()))?;
-        let live = turn.is_some();
         let current = actor.assemble_request_inputs(turn).await?;
         Ok(self
             .seed_fork(agent_id, &actor.history_view(live), current)

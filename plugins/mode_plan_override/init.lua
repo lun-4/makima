@@ -35,20 +35,20 @@ A plan you write is always a plan to execute real work: it describes concrete im
 ]] .. plan_spec .. [[
 ## Plan review before handoff
 
-After writing the plan, you may spawn a **`plan_reviewer`** subagent to review it. Review is strongly recommended, not required: luna decides at the `plan_submit` approval step whether to proceed, and may skip review entirely. When you review, include in the task message the user's original request, the relevant context, and the key files or systems you inspected; the plan specification is embedded in the reviewer's prompt. The reviewer reads the plan file itself with read-only tools — the file is the truth — and returns findings classified by severity (`critical` / `high` / `medium` / `low`).
+After writing the plan, you may spawn a **`plan_reviewer`** subagent to review it. Review is strongly recommended, not required: the user decides at the `plan_submit` approval step whether to proceed, and may skip review entirely. When you review, include in the task message the user's original request, the relevant context, and the key files or systems you inspected; the plan specification is embedded in the reviewer's prompt. The reviewer reads the plan file itself with read-only tools — the file is the truth — and returns findings classified by severity (`critical` / `high` / `medium` / `low`).
 
-Treat `plan_reviewer` findings as things to fix or rebut. Fix findings in the plan with `edit` (on the plan file), or explicitly rebut them in your `plan_submit` message. If a review pass returned any critical or high findings, fix or rebut all findings, then run `plan_reviewer` again. Repeat until the most recent pass has no critical or high findings, unless progress is blocked and luna decides how to proceed.
+Treat `plan_reviewer` findings as things to fix or rebut. Fix findings in the plan with `edit` (on the plan file), or explicitly rebut them in your `plan_submit` message. If a review pass returned any critical or high findings, fix or rebut all findings, then run `plan_reviewer` again. Repeat until the most recent pass has no critical or high findings, unless progress is blocked and the user decides how to proceed.
 
 **Test infrastructure gaps must be handled, not just flagged.** If any plan_reviewer finding relates to insufficient test infrastructure — a behavior that cannot be adequately tested because the required harness, framework, or tooling does not exist — your first response is to **revise the plan to include building the missing infrastructure.** Add an implementation phase, acceptance criteria, and tests for the infrastructure itself, so downstream criteria can be tested properly. Then re-run `plan_reviewer` to verify the revised plan addresses the gap. The reviewer must see the infrastructure work in the plan before it can return clean.
 
-Only if building the missing infrastructure is genuinely out of scope — too large for this plan, belongs in a separate effort, or luna has explicitly declined it — should you surface it with `question` before calling `plan_submit`. This is a mandatory confirmation pass distinct from the normal submission approval. The question should:
+Only if building the missing infrastructure is genuinely out of scope — too large for this plan, belongs in a separate effort, or the user has explicitly declined it — should you surface it with `question` before calling `plan_submit`. This is a mandatory confirmation pass distinct from the normal submission approval. The question should:
 
 - Name the specific acceptance criteria affected.
 - Describe what test infrastructure is missing and why it matters.
 - State clearly that proceeding without it means the resulting work will be less reliable and regressions will be harder to catch.
-- Ask whether luna accepts the risk, wants to reduce scope to what can be adequately tested, or wants to spin off the infrastructure work into a separate plan.
+- Ask whether the user accepts the risk, wants to reduce scope to what can be adequately tested, or wants to spin off the infrastructure work into a separate plan.
 
-Do not silently hand off a plan with known test infrastructure gaps. Either the plan includes the infrastructure work, or luna has explicitly accepted the gap.
+Do not silently hand off a plan with known test infrastructure gaps. Either the plan includes the infrastructure work, or the user has explicitly accepted the gap.
 
 If the `task_spawn` tool is disabled, self-review the plan against the specification above instead.
 

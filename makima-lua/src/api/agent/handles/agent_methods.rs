@@ -55,6 +55,7 @@ use crate::api::env::host_state_dir;
 use crate::api::session_option::{ensure_validation_not_in_progress, validate_option_value};
 use crate::api::util::convert::{json_to_lua, messages_from_lua};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
+use crate::api::util::image::LuaImages;
 use crate::api::util::lua_serde::{LuaJson, from_lua, from_lua_serde, into_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::api::util::selection::selection_from_lua;
@@ -126,10 +127,11 @@ enum Continuation {
     Custom(String),
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct ForkOpts {
     #[serde(default)]
     temporary: bool,
+    max_continuation_turns: Option<u32>,
     #[serde(flatten)]
     unknown: BTreeMap<String, IgnoredAny>,
 }
@@ -160,6 +162,8 @@ struct SendOptions {
     when: Option<SendWhen>,
     existing_only: Option<bool>,
     after_turn: Option<TurnId>,
+    #[serde(default)]
+    images: LuaImages,
 }
 
 #[derive(Deserialize)]
@@ -542,7 +546,8 @@ async fn agent_set_option(
 /// is cleared when the plugin that set it unloads or reloads, or when the
 /// agent closes or is reactivated. Forks do not copy it.
 /// The hook is called as `hook(call, ctx)` with `call = { tool, tool_id,
-/// input, origin }` (`origin` is `"model"`, `"nested"` or `"plugin"`, see
+/// input, origin }` (`tool` is `server__tool` for an MCP tool, and `origin` is
+/// `"model"`, `"nested"` or `"plugin"`, see
 /// [Hooks](/docs/hooks/#tool-slots)) and a tool handler ctx. It answers `nil` to run the call, `{ reject = text }` to return
 /// `text` as the tool's error, `{ input = table }` to run it with that input,
 /// or `{ abort = reason }` to reject it, reject every call of the turn that
@@ -827,8 +832,10 @@ async fn agent_replace_history(
 }
 
 /// Spawn a child, like `spawn`, that continues this agent's conversation on a
-/// copy of its history (`Agent:history` rules for {ctx}), with dangling tool
-/// calls closed on the copy only. Its requests send this agent's system
+/// copy of its history, with dangling tool calls closed on the copy only. The
+/// copy holds what `Agent:history` returns for {ctx}, and with a trusted ctx
+/// (command, keymap, autocmd) also what a running turn has added so far, which
+/// leaves out a reply still streaming. Its requests send this agent's system
 /// prompt, tools, model and options verbatim: the ones of its last request
 /// when they are still what its next turn would send and that request's
 /// messages still begin the copy, so the provider can reuse its cache;
@@ -843,7 +850,7 @@ async fn agent_replace_history(
 /// reactivation each tool is bound to its current registration and tools
 /// that no longer exist, or that the configuration now blocks, are dropped.
 /// @param ctx LuaCtx Invocation context; the fork is a child of its agent.
-/// @param opts table? `temporary` (boolean, default false) as for `makima.agent.spawn`.
+/// @param opts table? `temporary` (boolean, default false) as for `makima.agent.spawn`. `max_continuation_turns` (integer, temporary forks only) replaces the `agent.max_continuation_turns` setting: how often a reply cut at the output limit is sent back to be continued. With 0 a reply without tool calls ends the turn as it is, even when it is cut or empty.
 /// @return (Agent?, string?) The fork.
 #[lua_fn(name = "fork")]
 async fn agent_fork(
@@ -852,24 +859,28 @@ async fn agent_fork(
     ctx: UserDataRef<LuaCtx>,
     opts: Option<ForkOpts>,
 ) -> mlua::Result<Pair<LuaAgent>> {
-    let temporary = match opts {
-        Some(opts) => {
-            if let Some(key) = opts.unknown.keys().next() {
-                return Err(mlua::Error::runtime(format!(
-                    "{}: {key}",
-                    AgentApiError::UnknownForkOption
-                )));
-            }
-            opts.temporary
-        }
-        None => false,
-    };
+    let ForkOpts {
+        temporary,
+        max_continuation_turns,
+        unknown,
+    } = opts.unwrap_or_default();
+    if let Some(key) = unknown.keys().next() {
+        return Err(mlua::Error::runtime(format!(
+            "{}: {key}",
+            AgentApiError::UnknownForkOption
+        )));
+    }
+    if max_continuation_turns.is_some() && !temporary {
+        return Err(mlua::Error::runtime(AgentApiError::DurableForkContinuation));
+    }
     compaction_guard(&ctx, None)?;
     let active = try_pair!(authorize(&lua, &ctx, &this));
     try_pair!(validate_plugin_effect(&lua));
     let (_, parent) = try_pair!(context_graph(&lua, &ctx));
     try_pair!(scope(&lua, &ctx, parent));
-    let live = active.filter(|active| active.agent_id() == this.id);
+    let live = active
+        .as_ref()
+        .is_none_or(|active| active.agent_id() == this.id);
     let snapshot = compacting(&ctx, this.id).cloned();
     let owner = ctx
         .trusted(&lua)
@@ -892,10 +903,23 @@ async fn agent_fork(
                 )
                 .await
         ),
-        None => try_pair!(agent.manager.fork_seed(agent.id, live).await),
+        None => {
+            let turn = active.filter(|_| live);
+            try_pair!(agent.manager.fork_seed(agent.id, live, turn).await)
+        }
     };
     let source = agent.manager.reference(agent.id);
-    let session = try_pair!(build_fork(&lua, &context, &source, seed, temporary).await);
+    let session = try_pair!(
+        build_fork(
+            &lua,
+            &context,
+            &source,
+            seed,
+            temporary,
+            max_continuation_turns
+        )
+        .await
+    );
     let fork = try_pair!(lookup(session.agent.manager(), session.agent_id, &lua));
     retain_session(&lua, session, owner);
     Ok((Some(fork), None))
@@ -919,7 +943,7 @@ fn admit(
     lua: &Lua,
     agent: &LuaAgent,
     ctx: &LuaCtx,
-    message: String,
+    input: AgentInput,
     admission: TurnAdmissionOptions,
 ) -> Result<LuaAgentTurn, String> {
     authorize(lua, ctx, agent)?;
@@ -929,13 +953,6 @@ fn admit(
         .map_err(|error| error.to_string())?
         .effective_config()
         .ok_or(AgentApiError::AgentConfigUnavailable)?;
-    let input = AgentInput {
-        message,
-        images: Vec::new(),
-        preamble: Vec::new(),
-        prompt: None,
-        resend: None,
-    };
     let provenance = if let Ok(trusted) = ctx.trusted(lua) {
         TurnProvenance {
             origin: TurnOrigin::Plugin,
@@ -973,7 +990,7 @@ fn admit(
 
 impl SendOptions {
     /// A malformed combination is a programmer error.
-    fn admission(self) -> mlua::Result<TurnAdmissionOptions> {
+    fn admission(&self) -> mlua::Result<TurnAdmissionOptions> {
         let when = match self.when {
             Some(SendWhen::Idle) => SubmitWhen::Idle,
             Some(SendWhen::Join) => SubmitWhen::Join,
@@ -1012,8 +1029,8 @@ impl SendOptions {
 /// `mcp_unavailable`, or `tool_completion_pending` while earlier writes settle.
 /// A failed reactivation admits no turn.
 /// @param ctx LuaCtx Invocation context.
-/// @param message string User message (text only).
-/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation.
+/// @param message string User message text.
+/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
 /// @return (AgentTurn?, string?) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 #[lua_fn(name = "send")]
 async fn agent_send(
@@ -1024,14 +1041,15 @@ async fn agent_send(
     opts: SendOptions,
 ) -> mlua::Result<Pair<AnyUserData>> {
     let options = opts.admission()?;
-    start_turn(lua, this, ctx, message, options).await
+    let images = try_pair!(opts.images.into_sources());
+    start_turn(lua, this, ctx, AgentInput::new(message, images), options).await
 }
 
 async fn start_turn(
     lua: Lua,
     this: UserDataRef<LuaAgent>,
     ctx: UserDataRef<LuaCtx>,
-    message: String,
+    input: AgentInput,
     options: TurnAdmissionOptions,
 ) -> mlua::Result<Pair<AnyUserData>> {
     compaction_guard(&ctx, Some(this.id))?;
@@ -1041,7 +1059,7 @@ async fn start_turn(
     let context = (*ctx).clone();
     drop(ctx);
     try_pair!(ensure_agent_resident(&lua, &context, &agent).await);
-    let turn = try_pair!(admit(&lua, &agent, &context, message, options));
+    let turn = try_pair!(admit(&lua, &agent, &context, input, options));
     let turn = lua.create_userdata(turn)?;
     raise_cancelled_as_table(&lua, &turn)?;
     Ok((Some(turn), None))
@@ -1071,7 +1089,8 @@ async fn agent_resend(
 ) -> mlua::Result<Pair<AnyUserData>> {
     let turn = try_pair!(turn_id.parse());
     let options = SubmitWhen::Resend { turn }.into();
-    start_turn(lua, this, ctx, String::new(), options).await
+    let input = AgentInput::new(String::new(), Vec::new());
+    start_turn(lua, this, ctx, input, options).await
 }
 
 /// Queue a compaction of this agent, run by its selected strategy, and get

@@ -117,7 +117,6 @@ fn click_on_scrolled_palette_runs_command_under_pointer() {
 #[test_case(ScrollbarFixture::Input; "input")]
 #[test_case(ScrollbarFixture::Search; "search")]
 #[test_case(ScrollbarFixture::Help; "help")]
-#[test_case(ScrollbarFixture::Btw; "btw")]
 #[test_case(ScrollbarFixture::Split; "passive_split_pinned")]
 #[test_case(ScrollbarFixture::Float; "passive_float_pinned")]
 #[test_case(ScrollbarFixture::Transcript; "transcript")]
@@ -201,7 +200,6 @@ fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
 #[test_case(ScrollbarFixture::Input; "input")]
 #[test_case(ScrollbarFixture::Search; "search")]
 #[test_case(ScrollbarFixture::Help; "help")]
-#[test_case(ScrollbarFixture::Btw; "btw")]
 #[test_case(ScrollbarFixture::Split; "passive_split")]
 #[test_case(ScrollbarFixture::Float; "passive_float")]
 #[test_case(ScrollbarFixture::Transcript; "transcript")]
@@ -570,6 +568,40 @@ fn outside_click_closes_model_picker() {
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 0));
     app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 0, 0));
     assert!(!app.model_picker.is_open());
+}
+
+#[test_case(true; "window_that_asks_for_it")]
+#[test_case(false; "any_other_window")]
+fn outside_click_closes_only_a_window_that_asks_for_it(asks: bool) {
+    let mut app = test_app();
+    let (event_tx, events) = flume::unbounded();
+    let (_commands, cmd_rx) = flume::unbounded();
+    let buf = Arc::new(makima_agent::SharedBuf::new());
+    let config = makima_lua::FloatConfig {
+        close_on_click_outside: asks,
+        ..makima_lua::FloatConfig::default()
+    };
+    app.handle_open_win(buf, config, true, event_tx, cmd_rx);
+    render_app(&mut app, 100, 40);
+    let inside = app.hits.modal().unwrap().1;
+    for (column, row) in [(inside.x + 1, inside.y + 1), (0, 0)] {
+        assert!(app.float_mgr.is_focused());
+        app.update(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+        ));
+        app.update(mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            column,
+            row,
+        ));
+    }
+    assert_eq!(app.float_mgr.is_focused(), !asks);
+    let closed = events
+        .drain()
+        .any(|event| matches!(event, makima_lua::WinEvent::Close));
+    assert_eq!(closed, asks);
 }
 
 #[test]

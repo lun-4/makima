@@ -163,7 +163,8 @@ pub(crate) enum Request {
         command: Arc<str>,
         generation: u64,
         invocation: CommandInvocation,
-        completion: flume::Sender<Result<(), String>>,
+        cancel: CancelToken,
+        completion: flume::Sender<Result<Option<String>, String>>,
     },
     #[cfg(debug_assertions)]
     Test(TestHook),

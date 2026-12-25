@@ -24,8 +24,8 @@ use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
 use makima_providers::test_util::noise_image;
 use makima_providers::{
-    ContentBlock, Invocation, InvocationPurpose, ProviderEvent, RequestDelivery, Role, StopReason,
-    StreamResponse, TokenUsage, compress_image,
+    ContentBlock, Invocation, ProviderEvent, RequestDelivery, Role, StopReason, StreamResponse,
+    TokenUsage, compress_image,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{
@@ -120,22 +120,13 @@ impl Provider for GatedHeadlessProvider {
         _: &'a [Message],
         _: &'a str,
         _: &'a Value,
-        events: &'a flume::Sender<ProviderEvent>,
+        _: &'a flume::Sender<ProviderEvent>,
         _: ModelSettings,
         _: Option<&'a SessionRef>,
-        invocation: &'a Invocation,
+        _: &'a Invocation,
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
         Box::pin(async move {
-            if invocation.purpose == InvocationPurpose::Isolated {
-                events
-                    .send_async(ProviderEvent::TextDelta {
-                        text: SAVED_OUTPUT.into(),
-                    })
-                    .await
-                    .unwrap();
-                return Ok(response(SAVED_OUTPUT));
-            }
             self.entered.send_async(()).await.unwrap();
             self.release.recv_async().await.unwrap();
             match self.exit {
@@ -146,15 +137,15 @@ impl Provider for GatedHeadlessProvider {
     }
 }
 
-struct SideQuestionProbe(&'static str);
+struct ForkProbe(&'static str);
 
-impl crate::tools::Tool for SideQuestionProbe {
+impl crate::tools::Tool for ForkProbe {
     fn name(&self) -> &str {
         self.0
     }
 
     fn description(&self, _: &crate::tools::DescriptionContext) -> std::borrow::Cow<'_, str> {
-        "side question probe".into()
+        "fork probe".into()
     }
 
     fn schema(&self) -> Value {
@@ -165,21 +156,45 @@ impl crate::tools::Tool for SideQuestionProbe {
         &self,
         _: &Value,
     ) -> Result<Box<dyn crate::tools::ToolInvocation>, crate::tools::ParseError> {
-        unreachable!("a side question never executes tools")
+        unreachable!("a seed never executes tools")
     }
 }
 
+#[test_case(None ; "default")]
+#[test_case(Some("other") ; "replaced")]
+fn appended_text_is_a_section_of_its_own(replaced: Option<&str>) {
+    const APPENDED: &str = "Answer in French.";
+    let compose = |append: Option<&str>| {
+        SystemPrompt {
+            override_text: replaced.map(Into::into),
+            append_text: append.map(Into::into),
+            modes: Arc::new(ModeRegistry::builtin()),
+        }
+        .compose(
+            Path::new("/project"),
+            "makima",
+            &AgentMode::Build,
+            None,
+            &Instructions::default(),
+            &ResolvedSlots::default(),
+        )
+    };
+    assert_eq!(
+        compose(Some(APPENDED)),
+        format!("{}\n\n{APPENDED}", compose(None))
+    );
+}
+
 #[test]
-fn isolated_controls_use_recorded_context_until_explicit_reload() {
+fn fork_seed_uses_recorded_context_until_explicit_reload() {
     use crate::prompt::{PromptId, Slot, SlotEntry};
 
     const INSTRUCTIONS_FILE: &str = "AGENTS.md";
-    const ORIGINAL_INSTRUCTIONS: &str = "Keep the original isolated control instructions.";
-    const CHANGED_INSTRUCTIONS: &str = "Adopt the reloaded isolated control instructions.";
-    const ORIGINAL_SLOT: &str = "Original isolated control conventions.";
-    const CHANGED_SLOT: &str = "Reloaded isolated control conventions.";
-    const SLOT_PLUGIN: &str = "headless-isolated-context";
-    const QUESTION: &str = "Which instructions apply?";
+    const ORIGINAL_INSTRUCTIONS: &str = "Keep the original fork instructions.";
+    const CHANGED_INSTRUCTIONS: &str = "Adopt the reloaded fork instructions.";
+    const ORIGINAL_SLOT: &str = "Original fork conventions.";
+    const CHANGED_SLOT: &str = "Reloaded fork conventions.";
+    const SLOT_PLUGIN: &str = "headless-fork-context";
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let instructions = directory.path().join(INSTRUCTIONS_FILE);
@@ -234,14 +249,10 @@ fn isolated_controls_use_recorded_context_until_explicit_reload() {
             if reloaded {
                 bounded(coordinator.reload_context()).await.unwrap();
             }
-            let (_trigger, cancel) = CancelToken::new();
-            bounded(collect_answer(
-                root.ask_isolated(QUESTION.into(), Vec::new(), cancel)
-                    .unwrap(),
-            ))
-            .await
-            .unwrap();
-            let system = bounded(requests.recv_async()).await.unwrap().system;
+            let seed = bounded(root.manager().fork_seed(root.id(), true, None))
+                .await
+                .unwrap();
+            let system = &seed.inputs.system;
             let (expected_instructions, rejected_instructions, expected_slot, rejected_slot) =
                 if reloaded {
                     (
@@ -272,16 +283,15 @@ fn isolated_controls_use_recorded_context_until_explicit_reload() {
 }
 
 #[test]
-fn isolated_control_initializes_nonpersistent_context_without_coordinator() {
+fn fork_seed_initializes_nonpersistent_context_without_coordinator() {
     const INSTRUCTIONS_FILE: &str = "AGENTS.md";
-    const INSTRUCTIONS: &str = "Record standalone isolated control instructions before execution.";
-    const QUESTION: &str = "Which instructions apply in this standalone session?";
+    const INSTRUCTIONS: &str = "Record standalone fork instructions before execution.";
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         smol::fs::write(directory.path().join(INSTRUCTIONS_FILE), INSTRUCTIONS)
             .await
             .unwrap();
-        let (provider, requests) = recording();
+        let (provider, _requests) = recording();
         let mut params = interactive_params(MakimaId::generate(), Vec::new());
         params.initial_wd = directory.path().to_path_buf();
         params.project_config = ProjectConfig::for_project(directory.path());
@@ -298,23 +308,19 @@ fn isolated_control_initializes_nonpersistent_context_without_coordinator() {
         assert!(!root.manager().journal().is_persistent());
         assert!(root.manager().journal().session_id().is_none());
         assert!(root_context(&root.state_access()).unwrap().is_none());
-        let (_trigger, cancel) = CancelToken::new();
-        bounded(collect_answer(
-            root.ask_isolated(QUESTION.into(), Vec::new(), cancel)
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-        let system = bounded(requests.recv_async()).await.unwrap().system;
-        assert!(system.contains(INSTRUCTIONS));
+        let seed = bounded(root.manager().fork_seed(root.id(), true, None))
+            .await
+            .unwrap();
+        assert!(seed.inputs.system.contains(INSTRUCTIONS));
         assert!(actor.latest_ticket().is_none());
         assert!(actor.committed_history().is_empty());
         bounded(handle.task.cancel()).await;
     });
 }
 
-#[test]
-fn isolated_question_completes_during_primary_turn() {
+#[test_case(true ; "live")]
+#[test_case(false ; "committed")]
+fn fork_seed_includes_a_running_turn_only_when_live(live: bool) {
     smol::block_on(async {
         let (entered, received) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
@@ -327,14 +333,16 @@ fn isolated_question_completes_during_primary_turn() {
         let primary = handle.input_tx.admit(first_input()).await.unwrap();
         bounded(received.recv_async()).await.unwrap();
         let root = bounded(handle.root.get()).await.unwrap();
-        let actor = root.actor().unwrap();
-        let history = actor.committed_history();
-        let events = root
-            .ask_isolated(FIRST.into(), Vec::new(), CancelToken::none())
+        let seed = bounded(root.manager().fork_seed(root.id(), live, None))
+            .await
             .unwrap();
-        assert_eq!(bounded(collect_answer(events)).await.unwrap(), SAVED_OUTPUT);
-        assert!(primary.peek().is_none());
-        assert_eq!(actor.committed_history(), history);
+        let input = first_input().message;
+        assert_eq!(
+            seed.messages
+                .iter()
+                .any(|message| message.first_text_content() == Some(input.as_str())),
+            live
+        );
         release.send_async(()).await.unwrap();
         bounded(primary.wait()).await;
         bounded(handle.task.cancel()).await;
@@ -342,47 +350,24 @@ fn isolated_question_completes_during_primary_turn() {
     });
 }
 
-#[test]
-fn isolated_control_cancellation_precedes_context_initialization() {
-    smol::block_on(async {
-        let (provider, requests) = recording();
-        let (handle, coordinator) = fixture(Vec::new(), checkpoint(), provider);
-        let root = bounded(handle.root.get()).await.unwrap();
-        let actor = root.actor().unwrap();
-        let (trigger, cancel) = CancelToken::new();
-        trigger.cancel();
-        let result = bounded(collect_answer(
-            root.ask_isolated(FIRST.into(), Vec::new(), cancel).unwrap(),
-        ))
-        .await;
-        assert_eq!(result, Err(OPERATION_CANCELLED.into()));
-        assert!(requests.is_empty());
-        assert!(actor.latest_ticket().is_none());
-        assert!(root_context(&root.state_access()).unwrap().is_none());
-        bounded(handle.task.cancel()).await;
-        bounded(coordinator.close()).await.unwrap();
-    });
-}
-
-/// `/btw` sends the agent's last request header and extends its messages
+/// A fork sends the agent's last request header and extends its messages
 /// while the inputs are unchanged, and sends the current inputs, tools
 /// included, once they changed.
 #[test_case(false ; "reuses_the_agent_request")]
 #[test_case(true ; "uses_current_inputs_after_tools_changed")]
-fn side_question_follows_the_agent_request(tools_changed: bool) {
-    const FIRST_PROBE: &str = "side_probe_first";
-    const SECOND_PROBE: &str = "side_probe_second";
-    const QUESTION: &str = "side question";
+fn fork_seed_follows_the_agent_request(tools_changed: bool) {
+    const FIRST_PROBE: &str = "fork_probe_first";
+    const SECOND_PROBE: &str = "fork_probe_second";
     smol::block_on(async {
         let recorder = MockProvider::repeating(|| response(FIRST));
         let received = recorder.requests.clone();
         let provider: Arc<dyn Provider> = recorder;
         let registry = scripted_registry();
         let source = || crate::tools::ToolSource::Lua {
-            plugin: Arc::from("side-question"),
+            plugin: Arc::from("fork-probe"),
         };
         registry
-            .register(Arc::new(SideQuestionProbe(FIRST_PROBE)), source())
+            .register(Arc::new(ForkProbe(FIRST_PROBE)), source())
             .unwrap();
         let mut params = interactive_params(MakimaId::generate(), Vec::new());
         params.session_id = None;
@@ -398,27 +383,26 @@ fn side_question_follows_the_agent_request(tools_changed: bool) {
         bounded(turn.wait()).await;
         if tools_changed {
             registry
-                .register(Arc::new(SideQuestionProbe(SECOND_PROBE)), source())
+                .register(Arc::new(ForkProbe(SECOND_PROBE)), source())
                 .unwrap();
         }
         let root = bounded(handle.initialized_root()).await.unwrap();
-        let events = root
-            .ask_isolated(QUESTION.into(), Vec::new(), CancelToken::none())
+        let seed = bounded(root.manager().fork_seed(root.id(), true, None))
+            .await
             .unwrap();
-        bounded(collect_answer(events)).await.unwrap();
         let agent = bounded(received.recv_async()).await.unwrap();
-        let side = bounded(received.recv_async()).await.unwrap();
         assert!(extract_tool_names(&agent.tools).contains(&FIRST_PROBE.to_owned()));
-        assert_eq!(side.model, agent.model);
-        assert_eq!(side.options, agent.options);
-        assert!(side.messages.starts_with(&agent.messages));
-        assert_eq!(side.messages.len(), agent.messages.len() + 2);
+        assert_eq!(seed.exact, !tools_changed);
+        assert_eq!(seed.inputs.model.id.to_string(), agent.model);
+        assert_eq!(seed.inputs.model.clamp(seed.inputs.options), agent.options);
+        assert!(seed.messages.starts_with(&agent.messages));
+        assert_eq!(seed.messages.len(), agent.messages.len() + 1);
         if tools_changed {
-            assert!(extract_tool_names(&side.tools).contains(&SECOND_PROBE.to_owned()));
-            assert_ne!(side.tools, agent.tools);
+            assert!(extract_tool_names(&seed.inputs.schemas).contains(&SECOND_PROBE.to_owned()));
+            assert_ne!(seed.inputs.schemas, agent.tools);
         } else {
-            assert_eq!(side.system, agent.system);
-            assert_eq!(side.tools, agent.tools);
+            assert_eq!(seed.inputs.system, agent.system);
+            assert_eq!(seed.inputs.schemas, agent.tools);
         }
         bounded(handle.task.cancel()).await;
     });
@@ -4396,13 +4380,10 @@ impl Provider for ToolRoundProvider {
         _: &'a flume::Sender<ProviderEvent>,
         _: ModelSettings,
         _: Option<&'a SessionRef>,
-        invocation: &'a Invocation,
+        _: &'a Invocation,
         _: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
         Box::pin(async move {
-            if invocation.purpose == InvocationPurpose::Isolated {
-                return Ok(response(SAVED_OUTPUT));
-            }
             if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
                 self.sent.send_async(messages.to_vec()).await.unwrap();
                 return Ok(response(SAVED_OUTPUT));
