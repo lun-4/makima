@@ -17,7 +17,7 @@ use crate::actor::calls::RegisteredCall;
 use crate::calls::{
     Answers, CallFeed, CallSaver, CallScope, CallSpec, ModelCall, MovedBy, StartedCall,
 };
-use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME};
+use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, wire_tool_name};
 use crate::tools::hook::{
     Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, Layers, OUTPUT_IS_ERROR, OUTPUT_TEXT,
     OUTPUT_TRAILER, PreToolCall, PreToolVerdict, Verdict,
@@ -34,7 +34,7 @@ use crate::{
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
-use makima_providers::StreamResponse;
+use makima_providers::{ContentBlock, StreamResponse};
 use makima_storage::session_state::{StoredCallResult, StoredCallStatus};
 
 const BACKGROUND_RECEIPT: &str =
@@ -139,7 +139,7 @@ pub async fn run(name: &str, input: &Value, ctx: &ToolContext) -> ToolDoneEvent 
 
 /// A call that a tool or a plugin makes from {ctx}.
 pub fn nested_call(ctx: &ToolContext, name: &str, input: &Value) -> Arc<CallScope> {
-    let spec = call_spec(&ctx.registry, name, input);
+    let spec = call_spec(&ctx.registry, &resolve(ctx, name).name, input);
     CallScope::nested(ctx.call.as_ref(), spec, &ctx.event_tx, &ctx.cancel)
 }
 
@@ -183,7 +183,7 @@ async fn judge<'a>(
 /// every call the agent makes; only a call it lets through is then stopped.
 async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) -> ToolDoneEvent {
     let resolved = resolve(ctx, name);
-    let name = resolved.name;
+    let name = &*resolved.name;
     if let Some(reason) = ctx.tool_abort.get() {
         return rejected(ctx, name, reason.clone());
     }
@@ -200,7 +200,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     // The agent's hook judges every call it makes, so a budget it keeps
     // holds for calls that cannot run too; the gate still stops them.
     if unavailable {
-        return run_inner(resolved, &input, ctx).await;
+        return run_inner(&resolved, &input, ctx).await;
     }
     if let Some(reason) = denied {
         warn!(tool = %name, reason = %reason, "tool blocked by mode");
@@ -246,7 +246,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     {
         call.feed().await_hook();
     }
-    let mut done = run_inner(resolved, &input, &execution_ctx).await;
+    let mut done = run_inner(&resolved, &input, &execution_ctx).await;
     let mcp_succeeded = is_mcp && !done.is_error;
     let finalization = execution_ctx
         .pending_output_limits
@@ -388,13 +388,13 @@ struct Hook<'a> {
 }
 
 impl<'a> Hook<'a> {
-    fn of(ctx: &'a ToolContext, resolved: &Resolved<'a>) -> Option<Self> {
+    fn of(ctx: &'a ToolContext, resolved: &'a Resolved<'_>) -> Option<Self> {
         let installed = ctx.registry.hook()?;
         Some(Self {
             ctx,
-            tool: resolved.name,
+            tool: &resolved.name,
             authority: resolved.route.authority()?,
-            promised: installed.layers(resolved.name, HookStage::Output),
+            promised: installed.layers(&resolved.name, HookStage::Output),
             installed,
         })
     }
@@ -577,10 +577,12 @@ impl Route<'_> {
     }
 }
 
-/// A canonical name paired with where it goes. Only [`resolve`] builds one, so
-/// no caller can act on a name it forgot to canonicalize.
+/// The one name of a tool, whatever the call wrote, paired with where it goes.
+/// An MCP tool has the name it is offered under, `server__tool`. Hooks, modes and
+/// the turn's bindings decide by this name, so only [`resolve`] builds one, and no
+/// caller can act on a name it forgot to canonicalize.
 struct Resolved<'a> {
-    name: &'a str,
+    name: Cow<'a, str>,
     route: Route<'a>,
 }
 
@@ -590,21 +592,41 @@ struct Resolved<'a> {
 fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     // Names coming back from model JSON (batch children, `call_tool`, the
     // interpreter bridge) never passed through streaming.rs.
-    let name = canonical_tool_name(name);
-    let route = if let Some(local) = ctx.local_tools.get(name) {
-        Route::Local(local)
-    } else if let Some(entry) = ctx.registry.get(name) {
-        Route::Native(entry)
-    } else if let Some(mcp) = ctx.mcp.as_ref() {
-        match mcp.resolve(name) {
-            Some(qualified) => Route::Mcp(mcp, qualified),
-            None if name == TOOL_SEARCH_TOOL_NAME => Route::ToolSearch(mcp),
-            None => Route::Unknown,
-        }
-    } else {
-        Route::Unknown
+    let name = Cow::Borrowed(canonical_tool_name(name));
+    if let Some(route) = own_route(ctx, &name) {
+        return Resolved { name, route };
+    }
+    let Some(mcp) = ctx.mcp.as_ref() else {
+        let route = Route::Unknown;
+        return Resolved { name, route };
     };
+    let Some(qualified) = mcp.resolve(&name) else {
+        let route = if name == TOOL_SEARCH_TOOL_NAME {
+            Route::ToolSearch(mcp)
+        } else {
+            Route::Unknown
+        };
+        return Resolved { name, route };
+    };
+    let name = Cow::Owned(wire_tool_name(&qualified).into_owned());
+    // A tool that has this name hides the MCP tool under the other one too.
+    let route = own_route(ctx, &name).unwrap_or(Route::Mcp(mcp, qualified));
     Resolved { name, route }
+}
+
+fn own_route<'a>(ctx: &'a ToolContext, name: &str) -> Option<Route<'a>> {
+    match ctx.local_tools.get(name) {
+        Some(local) => Some(Route::Local(local)),
+        None => ctx.registry.get(name).map(Route::Native),
+    }
+}
+
+/// Whether {names}, as the user wrote them, have the tool with the canonical
+/// {name}. An MCP tool can be there as `server.tool` too.
+pub(super) fn lists_tool(names: &[String], name: &str) -> bool {
+    names
+        .iter()
+        .any(|listed| listed == name || wire_tool_name(listed) == name)
 }
 
 fn finished_run(input: &Value, started: Instant) -> Option<ToolRun> {
@@ -619,7 +641,7 @@ fn rejected(ctx: &ToolContext, name: &str, reason: impl Into<String>) -> ToolDon
 }
 
 fn binding_matches(resolved: &Resolved<'_>, ctx: &ToolContext) -> bool {
-    let Some(pinned) = ctx.turn_bindings.get(resolved.name) else {
+    let Some(pinned) = ctx.turn_bindings.get(&resolved.name) else {
         return false;
     };
     let same_route = match (pinned, &resolved.route) {
@@ -638,7 +660,7 @@ fn binding_matches(resolved: &Resolved<'_>, ctx: &ToolContext) -> bool {
     };
     same_route
         && ctx.turn_bindings.is_current(
-            resolved.name,
+            &resolved.name,
             &ctx.registry,
             &ctx.local_tools,
             ctx.mcp.as_ref(),
@@ -653,14 +675,14 @@ pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
     if mode
         .tools
         .as_ref()
-        .is_some_and(|names| !names.iter().any(|allowed| allowed == resolved.name))
+        .is_some_and(|names| !lists_tool(names, &resolved.name))
     {
         return false;
     }
     let available = match &resolved.route {
         Route::Native(entry) => {
             entry.tool.audience().contains(ctx.audience)
-                && ctx.tool_filter.matches(resolved.name)
+                && ctx.tool_filter.matches(&resolved.name)
                 && (entry.tool.enabled_by_default() || ctx.advertised_attachment(entry).is_some())
         }
         Route::Local(local) => local.audience.contains(ctx.audience),
@@ -672,7 +694,7 @@ pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
 }
 
 fn authorize_mode(resolved: &Resolved<'_>, ctx: &ToolContext) -> Result<(), String> {
-    if authorize_advertised(ctx, resolved.name) {
+    if authorize_advertised(ctx, &resolved.name) {
         Ok(())
     } else {
         Err(format!("{UNAVAILABLE_TOOL_PREFIX}: {}", resolved.name))
@@ -799,13 +821,15 @@ fn identifier_alias(name: &str) -> Option<String> {
 
 /// Pure router: every arm owns its own start event, permission gate and
 /// telemetry, so adding a source never means editing another one's path.
-async fn run_inner(resolved: Resolved<'_>, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
-    let name = resolved.name;
-    match resolved.route {
+async fn run_inner(resolved: &Resolved<'_>, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
+    let name = &*resolved.name;
+    match &resolved.route {
         Route::Local(local) => run_local_tool(&local.handler, name, input, ctx).await,
-        Route::Native(entry) => run_native_tool(entry, name, input, ctx).await,
+        Route::Native(entry) => run_native_tool(entry.clone(), name, input, ctx).await,
         Route::ToolSearch(mcp) => run_tool_search(mcp, input, ctx),
-        Route::Mcp(mcp, qualified) => execute_mcp_tool(ctx, mcp, qualified, input).await,
+        Route::Mcp(mcp, qualified) => {
+            execute_mcp_tool(ctx, mcp, name, Arc::clone(qualified), input).await
+        }
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
             rejected(ctx, name, format!("{UNKNOWN_TOOL_PREFIX}: {name}"))
@@ -947,7 +971,7 @@ async fn run_native_tool(
     if (!entry.tool.enabled_by_default() && ctx.advertised_attachment(&entry).is_none())
         || !binding_matches(
             &Resolved {
-                name,
+                name: Cow::Borrowed(name),
                 route: Route::Native(entry.clone()),
             },
             ctx,
@@ -1159,6 +1183,7 @@ async fn enforce_permission(
 async fn execute_mcp_tool(
     ctx: &ToolContext,
     mcp: &McpSession,
+    name: &str,
     tool: Arc<str>,
     input: &Value,
 ) -> ToolDoneEvent {
@@ -1193,7 +1218,7 @@ async fn execute_mcp_tool(
 
     // A permitted call counts as loading the tool, so its definition joins the
     // next request; a denied one must not load anything.
-    let Some(TurnToolRoute::Mcp(binding)) = ctx.resolve_turn_route(&tool) else {
+    let Some(TurnToolRoute::Mcp(binding)) = ctx.resolve_turn_route(name) else {
         return done(format!("{UNAVAILABLE_TOOL_PREFIX}: {tool}"), true);
     };
     mcp.mark_loaded(&tool, ctx.origin());
@@ -1207,15 +1232,21 @@ async fn execute_mcp_tool(
     ToolDoneEvent { run, ..done }
 }
 
-/// Flags doom-loop repeats, then runs the calls in parallel.
+/// Gives each call the one name of its tool, flags doom-loop repeats, then runs
+/// the calls in parallel.
 pub(super) async fn process_tool_calls(
-    response: StreamResponse,
+    mut response: StreamResponse,
     recent_calls: &mut RecentCalls,
     mut history: ActorHistory<'_>,
     event_tx: &EventSender,
     ctx: &ToolContext,
     cancel_reason: Option<&ReasonedCancelToken>,
 ) -> Result<(), AgentError> {
+    for block in &mut response.message.content {
+        if let ContentBlock::ToolUse { name, .. } = block {
+            *name = resolve(ctx, name).name.into_owned();
+        }
+    }
     let tool_uses: Vec<(String, String, Value)> = response
         .message
         .tool_uses()

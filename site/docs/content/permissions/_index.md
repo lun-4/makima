@@ -156,6 +156,8 @@ default = "allow"               # allow all tools on this server (global only)
 
 Tool names must match `^[a-zA-Z0-9_-]{1,64}$` (no dots, max 64 chars). Server names cannot contain dots.
 
+The model and [hooks](/docs/hooks/#tool-slots) know such a tool as `deepwiki__search`. A section with that name is for a plugin's tool. It does not cover the MCP tool, and makima warns about it at startup.
+
 ## Permission Prompts
 
 When a gated tool needs permission, Makima asks you.

@@ -938,6 +938,55 @@ makima.api.register_tool({{
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+/// A layer covers its tool whichever name it was written for and whichever name
+/// the call uses. The refusal of an input layer and the filtered text of an
+/// output layer both prove that it ran.
+#[test_case(MCP_WIRE_TOOL,      MCP_WIRE_TOOL      ; "both_as_offered")]
+#[test_case(MCP_WIRE_TOOL,      MCP_QUALIFIED_TOOL ; "called_with_a_dot")]
+#[test_case(MCP_QUALIFIED_TOOL, MCP_WIRE_TOOL      ; "layered_with_a_dot")]
+#[test_case(MCP_QUALIFIED_TOOL, MCP_QUALIFIED_TOOL ; "both_with_a_dot")]
+fn a_layer_covers_every_spelling_of_an_mcp_tool(layered: &str, called: &str) {
+    const REFUSED: &str = "not this one";
+    let bodies = [
+        (
+            HookStage::Input,
+            format!("return nil, '{REFUSED}'"),
+            REFUSED,
+        ),
+        (
+            HookStage::Output,
+            format!("value.text = ctx.tool .. '{MCP_REDACTED}'; return prev(value, ctx)"),
+            &format!("{MCP_WIRE_TOOL}{MCP_REDACTED}"),
+        ),
+    ];
+    for (stage, body, expected) in bodies {
+        let (reg, host) = host();
+        load(&host, LAYER_PLUGIN, &layer(layered, stage, &body));
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.registry = reg;
+        ctx.mcp = Some(stub_session_with_result(
+            &[(MCP_QUALIFIED_TOOL, "")],
+            MCP_SENTINEL,
+        ));
+        ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
+            &ctx.registry,
+            &ctx.local_tools,
+            ctx.mcp.as_ref(),
+        ));
+
+        for origin in [CallOrigin::Model, CallOrigin::Nested] {
+            let done = within(run_as(
+                TOOL_ID.into(),
+                called,
+                &serde_json::json!({}),
+                &ctx,
+                origin,
+            ));
+            assert_eq!(done.output.as_text(), expected);
+        }
+    }
+}
+
 #[test]
 fn unloading_the_layer_owner_restores_the_fast_path() {
     let (reg, host) = host();
