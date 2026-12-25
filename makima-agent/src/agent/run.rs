@@ -489,8 +489,9 @@ impl<'h> Agent<'h> {
         let mut keep_accepted = false;
         let loop_result = match ready {
             Ok(()) => {
-                // The message a resend repeats counts as its input.
-                let repeated = usize::from(resend.is_some());
+                // What a resend repeats and a saved answer belong to this turn,
+                // so a cancel leaves its marker after them.
+                let repeated = usize::from(resend.is_some() || self.answered);
                 self.rollback_len = self.history.len().saturating_sub(repeated);
                 self.take_input(turn_id, input).await;
                 self.run_loop().await

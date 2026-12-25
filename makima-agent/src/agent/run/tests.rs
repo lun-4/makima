@@ -4532,6 +4532,73 @@ fn a_request_after_a_saved_answer_fails_when_it_cannot_be_sent(
     });
 }
 
+/// Says when the turn begins to wait for its children, which never report.
+struct EndlessWaitInbox(flume::Sender<()>);
+
+impl TurnInbox for EndlessWaitInbox {
+    fn drain_instructions(&self) -> Vec<AgentInput> {
+        Vec::new()
+    }
+    fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
+        Vec::new()
+    }
+    fn drain_completions(&self) -> Vec<Message> {
+        Vec::new()
+    }
+    fn finish(&self) -> bool {
+        true
+    }
+    fn finish_instructions(&self) -> bool {
+        true
+    }
+    fn join_children(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            self.0.send(()).unwrap();
+            future::pending().await
+        })
+    }
+    fn instructions_submitted(&self) {}
+    fn has_unsubmitted_instructions(&self) -> bool {
+        false
+    }
+}
+
+/// The model learns of a cancel during the wait for subagents, also when the
+/// answer before it was saved by an earlier process.
+#[test_case(false ; "same_process")]
+#[test_case(true ; "after_a_restart")]
+fn a_cancel_during_the_wait_leaves_its_marker(restarted: bool) {
+    smol::block_on(async {
+        let mut history = journaled_history();
+        let turn = TurnId::generate();
+        let input = if restarted {
+            answer_before_restart(&mut history, turn, text_response(StopReason::EndTurn)).await;
+            continued_input()
+        } else {
+            default_input()
+        };
+        let (waiting, waits) = flume::bounded(1);
+        let (trigger, cancel) = CancelToken::new();
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let (agent, _events) = make_agent(provider, &mut history);
+        let mut agent = agent
+            .with_turn_inbox(Some(Arc::new(EndlessWaitInbox(waiting))))
+            .with_cancel(cancel);
+        let cancelled = async {
+            waits.recv_async().await.unwrap();
+            trigger.cancel();
+        };
+        let (outcome, ()) = future::zip(run_admitted(&mut agent, turn, input), cancelled).await;
+        drop(agent);
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        let [.., answer, marker] = history.as_slice() else {
+            panic!("expected an answer and a marker");
+        };
+        assert_eq!(*answer, text_response(StopReason::EndTurn).message);
+        assert_eq!(marker.first_text_content(), Some(CANCEL_MARKER));
+    });
+}
+
 /// A crash must not leave a reply that the turn goes on from at the end of
 /// the saved history, where it would pass for the answer. So the reply and
 /// the prompt for the next one share a record, also when they take the place
