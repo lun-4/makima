@@ -1,4 +1,5 @@
 use super::*;
+use makima_providers::Effort;
 use test_case::test_case;
 
 fn definition(id: &str, initial: &str) -> SessionOptionDefinition {
@@ -189,7 +190,13 @@ fn pending_fast_is_internal_persistent_and_survives_complete_candidates() {
         Err(SessionOptionError::UnknownId(_))
     ));
     let candidate = options
-        .prepare_actor_config(&model_id, DISABLED_VALUE, DISABLED_VALUE, ENABLED_VALUE)
+        .prepare_actor_config(
+            &model_id,
+            DISABLED_VALUE,
+            None,
+            ThinkingConfig::Off,
+            ENABLED_VALUE,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -241,7 +248,8 @@ fn actor_config_clears_pending_fast_intent(enabled: bool) {
             } else {
                 DISABLED_VALUE
             },
-            DISABLED_VALUE,
+            None,
+            ThinkingConfig::Off,
             DISABLED_VALUE,
         )
         .unwrap()
@@ -323,7 +331,8 @@ fn model_definition_and_settings_are_staged_in_one_candidate() {
         .prepare_actor_config(
             &ModelId::new("new", "model"),
             ENABLED_VALUE,
-            ENABLED_VALUE,
+            None,
+            ThinkingConfig::Adaptive,
             DISABLED_VALUE,
         )
         .unwrap()
@@ -335,11 +344,73 @@ fn model_definition_and_settings_are_staged_in_one_candidate() {
     assert_eq!(staged.options[0].current_value.as_ref(), "new/model");
     assert!(staged.options[0].definition.accepts("new/model"));
     assert_eq!(staged.options[1].current_value.as_ref(), ENABLED_VALUE);
-    assert_eq!(staged.options[2].current_value.as_ref(), ENABLED_VALUE);
+    assert_eq!(
+        staged.options[2].current_value.as_ref(),
+        ThinkingConfig::Adaptive.to_string()
+    );
     assert_eq!(
         options.reserve(&candidate).unwrap().commit(candidate),
         staged
     );
+}
+
+#[test]
+fn thinking_lists_what_the_model_has_and_what_it_holds() {
+    const MODEL: &str = "provider/model";
+    const HELD: ThinkingConfig = ThinkingConfig::Effort(Effort::Max);
+    let model_id = ModelId::parse(MODEL).unwrap();
+    let options = SessionOptions::new(
+        vec![
+            definition(MODEL_OPTION_ID, DISABLED_VALUE),
+            definition(FAST_OPTION_ID, DISABLED_VALUE),
+            definition(THINKING_OPTION_ID, DISABLED_VALUE),
+            definition(WORKFLOW_OPTION_ID, DISABLED_VALUE),
+        ],
+        &StoredOptions::default(),
+    )
+    .unwrap();
+    let commit = |levels: Option<&ThinkingLevels>| {
+        let candidate = options
+            .prepare_actor_config(&model_id, DISABLED_VALUE, levels, HELD, DISABLED_VALUE)
+            .unwrap()?;
+        let snapshot = options.reserve(&candidate).unwrap().commit(candidate);
+        let thinking = &snapshot.options[2];
+        assert_eq!(thinking.current_value.as_ref(), HELD.to_string());
+        Some(
+            thinking
+                .definition
+                .values
+                .iter()
+                .map(|value| (value.value.to_string(), value.name.to_string()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let listed = |values: &[(&str, &str)]| {
+        values
+            .iter()
+            .map(|(value, name)| ((*value).to_owned(), (*name).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let tokens = ThinkingLevels {
+        low: ThinkingConfig::Budget(6_400),
+        max: ThinkingConfig::Adaptive,
+        ..ThinkingLevels::default()
+    };
+
+    assert_eq!(
+        commit(None).unwrap(),
+        listed(&ThinkingConfig::options().map(|name| (name, name)))
+    );
+    assert_eq!(
+        commit(Some(&tokens)).unwrap(),
+        listed(&[
+            ("off", "off"),
+            ("low", "low (6400 tokens)"),
+            ("max", "max (sent as adaptive)"),
+        ]),
+        "levels alone are a change to publish"
+    );
+    assert_eq!(commit(Some(&tokens)), None);
 }
 
 #[test]

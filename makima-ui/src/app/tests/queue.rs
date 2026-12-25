@@ -148,8 +148,8 @@ fn queue_item_consumed_shows_mcp_startup_notice() {
     ));
 
     assert_eq!(
-        app.main_chat().message_at(1).unwrap().annotation.as_deref(),
-        Some("2 MCP servers are not ready; no MCP tools exposed")
+        app.main_chat().message_at(1).unwrap().annotation,
+        Some(format!("2 {MCP_SERVERS_NOT_READY}"))
     );
 }
 

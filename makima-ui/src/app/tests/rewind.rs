@@ -77,6 +77,19 @@ fn rewind_entries_list_the_newest_prompt_first_and_planning_last() {
 }
 
 #[test]
+fn a_prompt_of_only_images_is_not_the_planning_session() {
+    let image = ImageSource::new(ImageMediaType::Png, "AAAA".into());
+    let target = RewindTarget {
+        id: RewindTargetId::Message(MakimaId::generate()),
+        prompt: Some(Message::user_with_images(String::new(), vec![image])),
+        cut_off: false,
+    };
+    let entries = rewind_entries(&[target]);
+    assert_eq!(entries[0].label, IMAGE_PLACEHOLDER);
+    assert!(!entries[0].planning);
+}
+
+#[test]
 fn rewind_picker_groups_targets_warns_and_routes_selection() {
     let mut app = test_app();
     app.input_box.set_input("keep draft".into());
@@ -153,13 +166,21 @@ fn committed_rewind_rebuilds_only_root_context_and_restores_input() {
 }
 
 /// A resend redraws the chat of its agent from the history it kept, streams
-/// the new answer below, and leaves the other chats alone.
-#[test_case(None ; "root")]
-#[test_case(Some(TASK_ID) ; "child")]
-fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>) {
+/// the new answer below, and leaves the other chats alone. Whichever chat is
+/// in {front}, both keep their drafts.
+#[test_case(None, 0 ; "root")]
+#[test_case(None, 1 ; "root_behind_the_child")]
+#[test_case(Some(TASK_ID), 1 ; "child")]
+#[test_case(Some(TASK_ID), 0 ; "child_behind_the_root")]
+fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>, front: usize) {
     const PROMPT: &str = "prompt whose request goes out again";
     const NEW_ANSWER: &str = "new answer";
+    const DRAFTS: [&str; 2] = ["draft for the root", "draft for the child"];
     let mut app = app_with_subagent();
+    for chat in [1 - front, front] {
+        app.active_chat = chat;
+        app.update(Msg::Paste(DRAFTS[chat].into()));
+    }
     for chat in &mut app.chats {
         chat.flush();
         chat.push_user_message(PROMPT);
@@ -182,6 +203,11 @@ fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>) {
     assert_eq!(app.chats[redrawn].message_at(0).unwrap().text, PROMPT);
     assert_eq!(app.chats[redrawn].last_message_text(), NEW_ANSWER);
     assert_eq!(app.chats[1 - redrawn].last_message_text(), OLD_ANSWER);
+    for chat in [front, 1 - front] {
+        app.active_chat = chat;
+        app.sync_loaded_chat();
+        assert_eq!(app.input_box.buffer.value(), DRAFTS[chat]);
+    }
 }
 
 /// When the request a resend repeats fails, the chat shows the old answer
@@ -252,10 +278,12 @@ fn a_resend_keeps_the_rows_of_a_running_shell_command() {
 }
 
 /// Esc can overtake the redraw a resend asks for. The cut is saved, so the
-/// chat still shows it, above the line that says the turn was cancelled.
+/// chat still shows it, above the line that says the turn was cancelled. A
+/// message that had joined the resend is saved too, and goes between them.
 #[test]
 fn a_cancel_does_not_hide_the_cut_of_a_resend() {
     const PROMPT: &str = "prompt whose request goes out again";
+    const JOINED: &str = "message that joined the resend";
     let mut app = streaming_app();
     app.main_chat().push_user_message(PROMPT);
     app.main_chat().push_user_message(OLD_ANSWER);
@@ -263,17 +291,24 @@ fn a_cancel_does_not_hide_the_cut_of_a_resend() {
     app.update(Msg::Key(key(KeyCode::Esc)));
     app.update(Msg::Key(key(KeyCode::Esc)));
     assert_eq!(app.status, Status::Idle);
-    app.update(agent_msg_with_run_id(
+    for event in [
         AgentEvent::HistoryRewound {
             history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
             context_size: 0,
         },
-        resend,
-    ));
+        AgentEvent::QueueItemConsumed {
+            text: JOINED.into(),
+            images: Vec::new(),
+            mcp_startup_notice: None,
+            already_displayed: false,
+        },
+    ] {
+        app.update(agent_msg_with_run_id(event, resend));
+    }
     let shown: Vec<_> = (0..app.chats[0].message_count())
         .map(|index| app.chats[0].message_at(index).unwrap().text.clone())
         .collect();
-    assert_eq!(shown, [PROMPT, CANCEL_MSG]);
+    assert_eq!(shown, [PROMPT, JOINED, CANCEL_MSG]);
 }
 
 #[test]

@@ -81,7 +81,7 @@ An actor commit publishes its identity, generation, and full configuration to fr
 | Plugin options | All current values belong to Config history. Resume applies values whose current definitions declare persistence. |
 | Permission grants and explicit YOLO intent | Session-scoped `Rules` records. Invocation-only YOLO, config/project/plugin rules and cwd-derived boundary checks are rebuilt. Allow-once answers and pending prompts are discarded. |
 | Plan path, written status, approved content and staged implementation selection | The session-scoped `plan/state` slot records per-agent entries. Legacy metadata migrates into this slot. Approval that clears context creates an implementation session with a durable parent link. |
-| Title, draft and billed usage | Journal records and the shared projection. Draft attachments and pending compaction requests are not retained. |
+| Title, drafts and billed usage | Journal records and the shared projection. Every chat has its own draft: a `Draft` record names the agent. A record without an agent ID comes from a build with one draft for all chats, and replaces the draft that was written last. Draft attachments and pending compaction requests are not retained. |
 | Held input and pending `!` results | Journal state retains input holds and shell preambles per agent. See [Messages and turns](#shared-ordinary-message-submission). |
 | Provider sessions, MCP transports, running tool calls and session locks | Rebuilt or interrupted. No live resource handle is deserialized. |
 | Plugin registrations, callbacks, timers and VM tables | Rebuilt when plugins load. `makima.state` stores registered, versioned JSON values in agent or session scope. VM tables, callbacks, timers and registrations are not stored. |
@@ -109,6 +109,8 @@ Compaction and rewind leave prior records intact. The reader ignores a torn fina
 
 TUI, SDK, ACP, and print use `makima_agent::session::{open, prepare}`. `prepare` builds a private runtime with one manager and root. For saved sessions, it claims the lease, loads under that lease, and selects the model. An explicit model wins. Otherwise it uses the saved model if available and allowed, or warns and uses the startup model. Print uses an in-memory journal.
 
+A session the store does not have is not saved before `SessionJournalSnapshot::has_content` holds. Until then its lease is held but its journal keeps the records, and the writer publishes the session with the first ones it gets. `/reload` hands such a tab over as its journal snapshot. ACP remembers the ids it gave to clients (`makima_storage::client_sessions`), so `session/load` answers with an empty session for one that was never prompted, and still with an error for an id that is unknown or deleted. SDK mode has no such list: `-c` fails for a session that was never prompted, and `--session-id` starts it.
+
 `PreparedSession::publish` installs the prepared state and returns a `SessionHandle`. `SessionHandle::activate` releases recovered runners after the frontend installs its routing and presentation. The TUI uses the phases separately for tab replacement. `reuse` transfers saved session resources for same-session replacement, and `close` shuts down the runtime.
 
 Recovery rebuilds runtime providers, tools, permissions, and authority from current registrations and saved state. It continues unfinished turns with their recorded turn IDs, including child turns and parents waiting on them. It requests a cut-off streaming reply again. It reissues only in-flight tool calls marked resumable and inserts an interruption result for the rest. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted` instead. See [Restart](../site/docs/content/agent-work/_index.md#restart) for the user-visible notice and tool result.
@@ -131,9 +133,9 @@ History epochs are opaque identities with an order within one history namespace.
 
 ### Rewind
 
-`AgentRef::begin_rewind` acquires the selected agent's idle guard. Any idle agent can be rewound. The guard prevents new work from starting on that agent while the picker is open. Dropping the guard without committing makes no log change. Selecting a prompt appends a `Fork` with a stable context target and a stored note, then installs the rebuilt conversation for that agent. The picker returns the selected prompt to the draft and drops the selected agent's pending messages. The fork does not change other agents, files, non-conversation state, or child-report delivery dispositions.
+`AgentRef::begin_rewind` acquires the selected agent's idle guard. Any idle agent can be rewound. The guard prevents new work from starting on that agent while the picker is open. Dropping the guard without committing makes no log change. Selecting a prompt appends a `Fork` with a stable context target and a stored note, then installs the rebuilt conversation for that agent. The picker returns the selected prompt to the selected agent's draft and drops that agent's pending messages. The fork does not change other agents, files, non-conversation state, or child-report delivery dispositions.
 
-Context replay applies the agent's `Msg`, `Compaction`, and `Fork` records in log order. A fork selects the context prefix ending at its target, then adds its note. An earlier branch or pre-compaction context remains selectable because the log retains those events.
+Context replay applies the agent's `Msg`, `Compaction`, and `Fork` records in log order. A fork selects the context prefix ending at its target, then adds its note. An earlier branch or pre-compaction context remains selectable because the log retains those events. For the same reason the note counts as content (`SessionJournalSnapshot::has_content`), so a session rewound to its first prompt is kept and offered for resume like any other.
 
 Clear-context plan approval creates a separate implementation session with a durable `ParentLink`. The root picker can follow that link as a separate navigation action. It suspends the implementation session and opens the planning session without appending a fork to either log.
 
@@ -351,7 +353,7 @@ Dropping ordinary `AgentRef` or actor-handle clones does not cancel work.
 
 The TUI renders the shared session projection and reads in-flight history and queue state from the actors. It keeps no writable session copy or separate queue. It uses `ActorWorkIdentity` for runtime routing and `run_id` only for presentation and cancellation fences.
 
-Child routing uses durable `AgentId`. The bundled task plugin returns that id as `task_id` and an exact `turn_id` for each admitted turn. Restorable dormant children can reactivate; imported legacy children without a complete spawn specification remain display-only. Tool-use ids remain history correlation. The UI is a flat list of agents, not a graph navigator.
+Child routing uses durable `AgentId`. The bundled task plugin returns that id as `task_id` and an exact `turn_id` for each admitted turn. Restorable dormant children can reactivate; imported legacy children without a complete spawn specification remain display-only. A message wakes the agent of its chat first, and so does a command or key registered with `wakes_agent`. Once that agent is awake they run on it, also when another chat is in front by then. Tool-use ids remain history correlation. The UI is a flat list of agents, not a graph navigator.
 
 The TUI coordinates tab replacement and teardown and schedules session lease heartbeats. `ProviderSlot` projects the committed provider for discovery and usage. The replacement runtime stays inactive until the TUI installs the new tab and its routes.
 

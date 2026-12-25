@@ -223,7 +223,9 @@ fn publish(store: &dyn Store) -> LeaseToken {
         "header",
         format!(r#"{{"t":"header","v":4,"id":"{SESSION}","cwd":"{CWD}"}}"#),
     );
-    store.publish_session(&lease, head, vec![header]).unwrap();
+    store
+        .publish_session(&lease, head, 0, vec![header])
+        .unwrap();
     lease
 }
 
@@ -781,7 +783,9 @@ fn retry_after_a_rewrite_failed_midway_sees_it_finished() {
         log_version: LEGACY_LOG_VERSION,
         created_at: 1,
     };
-    client.publish_session(&lease, head, vec![msg(0)]).unwrap();
+    client
+        .publish_session(&lease, head, 0, vec![msg(0)])
+        .unwrap();
     let upgraded = vec![msg(0), msg(1)];
     client
         .rewrite_legacy_stage(&lease, SESSION, 0, upgraded.clone())
@@ -890,7 +894,13 @@ fn image_saved_on_the_host_can_be_read_remotely() {
         vec![ImageSource::new(small.media_type, data.into())],
     ));
     let store = Arc::clone(&harness.store) as Arc<dyn Store>;
-    smol::block_on(SessionWriter::with_store(store, &session).settle()).unwrap();
+    // A new session reaches the store with its first record.
+    let writer = SessionWriter::with_store(store, &session);
+    smol::block_on(writer.append(vec![Record::Draft {
+        agent: None,
+        text: None,
+    }]))
+    .unwrap();
 
     let client = harness.client();
     let records = client.load_all(&session.id.to_string()).unwrap();
@@ -963,7 +973,9 @@ fn refusal_clears_when_the_hello_is_accepted_but_reclaim_fails() {
         log_version: LEGACY_LOG_VERSION,
         created_at: 1,
     };
-    client.publish_session(&lease, head, vec![msg(0)]).unwrap();
+    client
+        .publish_session(&lease, head, 0, vec![msg(0)])
+        .unwrap();
     client
         .rewrite_legacy_stage(&lease, SESSION, 0, vec![msg(0), msg(1)])
         .unwrap();

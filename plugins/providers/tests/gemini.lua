@@ -147,6 +147,42 @@ t.case("stream_merges_parts_and_ends_thinking", function()
   })
 end)
 
+t.case("off_is_said_only_to_a_model_that_takes_it", function()
+  local adaptive = { includeThoughts = true }
+  for id, sent in pairs({
+    ["gemini-2.0-flash-lite"] = false,
+    ["gemini-2.5-flash-lite"] = { thinkingBudget = 0 },
+    ["gemini-2.5-flash"] = adaptive,
+    ["gemini-2.5-pro"] = adaptive,
+    ["gemini-3.5-flash-lite"] = adaptive,
+    ["gemini-4-hydrogen"] = adaptive,
+    ["gemini-flash-latest"] = adaptive,
+    ["gemma-4-31b-it"] = false,
+  }) do
+    local body = gemini.build_request({ model = { id = id }, messages = {}, thinking = { kind = "off" } })
+    t.same((body.generationConfig or {}).thinkingConfig or false, sent, id)
+  end
+end)
+
+t.case("gemini_3_and_later_take_a_level_instead_of_a_budget", function()
+  local function config(id, setting)
+    local body = gemini.build_request({ model = { id = id }, messages = {}, thinking = setting })
+    return body.generationConfig.thinkingConfig
+  end
+  for level, sent in pairs({ minimal = "LOW", low = "LOW", medium = "MEDIUM", high = "HIGH", max = "HIGH" }) do
+    for _, id in ipairs({ "gemini-3.1-pro-preview", "gemini-4-hydrogen", "gemini-helium", "gemini-flash-latest" }) do
+      local setting = { kind = "effort", level = level }
+      t.same(config(id, setting), { thinkingLevel = sent, includeThoughts = true }, id .. " " .. level)
+    end
+  end
+  t.same(config("gemini-4-hydrogen", { kind = "adaptive" }), { includeThoughts = true })
+  t.same(
+    config("gemini-4-hydrogen", { kind = "budget", tokens = 1024 }),
+    { thinkingLevel = "LOW", includeThoughts = true }
+  )
+  t.eq(config("gemini-2.5-pro", { kind = "budget", tokens = 2048 }).thinkingBudget, 2048)
+end)
+
 t.case("tool_results_are_always_objects_and_unknown_names_fall_back", function()
   local function response(content)
     local contents = gemini.convert_messages({

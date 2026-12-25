@@ -21,6 +21,9 @@ use crate::chat::Chat;
 use crate::components::Action;
 use makima_lua::{SessionRequest, UiAction};
 use makima_providers::PreparedProvider;
+use makima_providers::login::AuthState;
+use makima_providers::test_util::{FakeAuth, offline_models, unchecked_registry};
+use makima_providers::{ModelInfo, ModelTiers};
 
 use crate::AppSession;
 use crate::command_runtime::{CLOSED_TARGET_ERR, CommandEvent};
@@ -529,11 +532,8 @@ fn model_argument_resolves_against_the_catalog(
     argument: &str,
     expected: Result<&str, &str>,
 ) {
-    let (_, providers) = super::discovery_providers();
+    let providers = Arc::new(offline_models(catalog));
     with_event_loop_providers(providers, |event_loop| {
-        event_loop.ctx.catalog.models().store(Some(Arc::new(
-            catalog.iter().map(|model| model_id(model)).collect(),
-        )));
         event_loop.sync_orchestration();
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
@@ -555,6 +555,26 @@ fn model_argument_resolves_against_the_catalog(
     });
 }
 
+/// The hidden provider may be the one the fragment names.
+#[test]
+fn unmatched_model_argument_gives_the_failed_check() {
+    let auth = FakeAuth::new(AuthState::Configured);
+    auth.fail(CHECK_FAILURE);
+    let models = vec![ModelInfo::id_only("glm-5".into())];
+    let providers = unchecked_registry(vec![(FAILED, auth, models)], ModelTiers::default());
+    smol::block_on(providers.check_auth(|| {}));
+    with_event_loop_providers(Arc::new(providers), |event_loop| {
+        event_loop.sync_orchestration();
+        let CommandOutcome::Failed(error) = dispatch_slash(event_loop, "/model glm") else {
+            panic!("a hidden model must not match");
+        };
+        let expected = format!("command failed: no model matches: glm ({FAILED}: {CHECK_FAILURE})");
+        assert_eq!(error.to_string(), expected);
+    });
+}
+
+const FAILED: &str = "failed-provider";
+const CHECK_FAILURE: &str = "too old";
 const THINKING_MODEL: &str = "anthropic/claude-opus-4-6";
 const PLAN_HEADING: &str = "# Plan Mode";
 const PLAN_COMMAND_PLUGIN: &str = "plan_mode_command";

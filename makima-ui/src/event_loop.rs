@@ -48,7 +48,7 @@ use tracing::{info, warn};
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
 use crate::agent::{AGENT_SHUTDOWN_TIMEOUT, ProviderChanged, ProviderSlot, SystemPromptOverride};
-use crate::app::{self, App, Msg, Notice};
+use crate::app::{App, Msg, Notice};
 use crate::color_compat;
 use crate::command_runtime::{CommandEvent, CommandRuntime};
 use crate::components::arg_completion::{ModelArgSource, ThemeArgSource};
@@ -94,7 +94,7 @@ use config::{
     ConfigTarget, DefaultsSave, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
     prepare_config_change, reserve_config_change, runtime_config_mutations,
 };
-use deletion::{delete_session, discard_session};
+use deletion::delete_session;
 use input::{assign_session_focus, prepare_terminal_handoff};
 use lifecycle::{NewTab, Opening};
 use lock::{
@@ -211,7 +211,7 @@ impl ShutdownReport {
     pub fn resumable(&self) -> Option<(MakimaId, String)> {
         self.tabs
             .get(self.focused)
-            .filter(|session| app::session_has_content(session))
+            .filter(|session| session.has_content())
             .filter(|session| !self.deleted.contains(&session.id))
             .map(|session| (session.id, session.title().to_owned()))
     }
@@ -219,7 +219,7 @@ impl ShutdownReport {
 
 pub enum StartupSessions {
     Open(Box<AppSession>),
-    Reload(Vec<MakimaId>),
+    Reload(Vec<Arc<SessionJournalSnapshot>>),
 }
 
 pub struct EventLoopParams {
@@ -364,7 +364,7 @@ impl<'t> EventLoop<'t> {
             let warn_tx = warn_tx.clone();
             move |message| warn_tx.try_send(message.to_owned()).is_ok()
         });
-        let catalog = ModelCatalog::offline(Arc::clone(&providers), &model_policy);
+        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications);
         let model_capabilities = ModelCapabilityCache::provider_adjusted(Arc::clone(&providers), {
@@ -374,11 +374,16 @@ impl<'t> EventLoop<'t> {
             }
         });
         let model_completion = Arc::new(ModelArgSource::new(
-            catalog.models(),
+            catalog.clone(),
             Arc::clone(&model_capabilities),
         ));
         let theme_completion = Arc::new(ThemeArgSource::new(
             crate::theme::default_provider().clone(),
+        ));
+        let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start(
+            &cwd,
+            project_config.clone(),
+            command_registry.clone(),
         ));
         let (command_runtime, command_rx) = CommandRuntime::new(
             &commands,
@@ -387,8 +392,6 @@ impl<'t> EventLoop<'t> {
             theme_completion,
         );
         let command_runtime = Arc::new(command_runtime);
-        let (mcp_handle, mcp_config_errors) =
-            smol::block_on(mcp::start(&cwd, project_config.clone()));
         let mut ctx = SpawnCtx {
             initial_model_override: explicit_model,
             workspace_cwd: cwd.to_string_lossy().into_owned(),
@@ -444,13 +447,12 @@ impl<'t> EventLoop<'t> {
             startup_warnings,
         );
 
-        let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
+        let orchestration = Arc::new(AgentOrchestration::default());
         ctx.catalog.attach(&orchestration);
         ctx.lua_event_handle
             .install_orchestration_services(orchestration.clone());
         let model_discovery = discover_models(
             &ctx.catalog,
-            Arc::clone(&ctx.model_policy),
             model.id.provider.to_string(),
             warn_tx.clone(),
             internal_tx.clone(),
@@ -532,9 +534,10 @@ impl<'t> EventLoop<'t> {
                 Ok(d) => dirty |= d,
                 Err(e) => break Err(e),
             }
+            let now = Instant::now();
             for (index, runtime) in self.sessions.iter_mut().enumerate() {
                 if !runtime.lock_lost {
-                    runtime.app.persist_input();
+                    runtime.app.persist_typing(now);
                 }
                 let changed = runtime.app.refresh_session_projection();
                 runtime.view_dirty |= changed;
@@ -1033,7 +1036,14 @@ impl<'t> EventLoop<'t> {
             .collect()
     }
 
+    fn save_drafts(&mut self) {
+        for runtime in &mut self.sessions {
+            runtime.save_drafts();
+        }
+    }
+
     fn shutdown(mut self) -> ShutdownReport {
+        self.save_drafts();
         self.startup_prepares.clear();
         self.model_discovery = Discovery::idle();
         self.drive_provider_usage(ProviderUsageInput::Shutdown);
@@ -1066,7 +1076,6 @@ impl<'t> EventLoop<'t> {
                 handles,
                 coordinator,
                 session_lock,
-                lock_lost,
                 deleted,
                 checkpoint,
                 ..
@@ -1079,9 +1088,6 @@ impl<'t> EventLoop<'t> {
             let settled_lock = settle_lock_state(session_lock, heartbeat_timeout);
             match settled_lock {
                 LockSettlement::Held(lease) => {
-                    if !lock_lost {
-                        app.persist_input();
-                    }
                     heartbeats.push(LockHeartbeat::spawn(lease, || {}));
                 }
                 LockSettlement::TimedOut => {

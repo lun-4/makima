@@ -4,6 +4,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use event_listener::{Event, EventListener};
+use makima_domain::{ThinkingLevels, ThinkingRow};
 use makima_providers::{ModelId, ThinkingConfig};
 use makima_storage::session_state::StoredOptions;
 use serde::{Deserialize, Serialize};
@@ -173,6 +174,18 @@ struct State {
     pending_fast_model: Option<ModelId>,
 }
 
+impl State {
+    fn definition_mut(
+        &mut self,
+        id: &str,
+    ) -> Result<&mut SessionOptionDefinition, SessionOptionError> {
+        self.definitions
+            .iter_mut()
+            .find(|definition| definition.id.as_ref() == id)
+            .ok_or_else(|| SessionOptionError::UnknownId(Arc::from(id)))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionOptionsCandidate {
     base_version: u64,
@@ -295,6 +308,20 @@ impl SessionOptionDefinition {
     }
 }
 
+/// The thinking settings a frontend lists for a model that holds {held}.
+pub(super) fn thinking_values(
+    levels: Option<&ThinkingLevels>,
+    held: ThinkingConfig,
+) -> Arc<[SessionOptionValue]> {
+    ThinkingRow::choices(levels, held)
+        .into_iter()
+        .map(|(setting, label)| SessionOptionValue {
+            value: Arc::from(setting.to_string()),
+            name: Arc::from(label),
+        })
+        .collect()
+}
+
 impl SessionOptions {
     fn published(&self) {
         #[cfg(test)]
@@ -396,7 +423,8 @@ impl SessionOptions {
         &self,
         model: &ModelId,
         fast: &str,
-        thinking: &str,
+        thinking_levels: Option<&ThinkingLevels>,
+        thinking: ThinkingConfig,
         workflow: &str,
     ) -> Result<Option<SessionOptionsCandidate>, SessionOptionError> {
         let state = self.state.lock_unpoisoned();
@@ -410,11 +438,7 @@ impl SessionOptions {
         }
         let model = model.to_string();
         let model = model.as_str();
-        let definition = candidate
-            .definitions
-            .iter_mut()
-            .find(|definition| definition.id.as_ref() == MODEL_OPTION_ID)
-            .ok_or_else(|| SessionOptionError::UnknownId(Arc::from(MODEL_OPTION_ID)))?;
+        let definition = candidate.definition_mut(MODEL_OPTION_ID)?;
         if !definition.accepts(model) {
             let mut choices = definition.values.to_vec();
             choices.push(SessionOptionValue {
@@ -423,17 +447,22 @@ impl SessionOptions {
             });
             definition.values = choices.into();
         }
+        candidate.definition_mut(THINKING_OPTION_ID)?.values =
+            thinking_values(thinking_levels, thinking);
+        let thinking = thinking.to_string();
         let prepared = Self::prepare_set_values_from_state(
             &candidate,
             &[
                 (MODEL_OPTION_ID, model),
                 (FAST_OPTION_ID, fast),
-                (THINKING_OPTION_ID, thinking),
+                (THINKING_OPTION_ID, &thinking),
                 (WORKFLOW_OPTION_ID, workflow),
             ],
         )?;
         Ok(prepared.or_else(|| {
-            (candidate.pending_fast_model != state.pending_fast_model).then(|| {
+            let changed = candidate.pending_fast_model != state.pending_fast_model
+                || candidate.definitions != state.definitions;
+            changed.then(|| {
                 candidate.version += 1;
                 SessionOptionsCandidate {
                     base_version: state.version,

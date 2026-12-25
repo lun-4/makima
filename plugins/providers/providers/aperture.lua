@@ -111,7 +111,8 @@ local function split(id)
 end
 
 -- {info} with the routed provider's limits and capabilities for its model,
--- then the overrides on top. Discovery's pricing stays.
+-- then the overrides on top, and the levels that provider sends. Discovery's
+-- pricing stays.
 function M.describe(info, config)
   local upstream, model_id = split(info.id)
   local overrides = M.overrides(config, upstream, model_id)
@@ -120,7 +121,14 @@ function M.describe(info, config)
   if route then
     local native = compat.describe(route.def, { id = model_id })
     out.context_window, out.max_output_tokens = native.context_window, native.max_output_tokens
-    for _, key in ipairs({ "supports_thinking", "supports_vision", "supports_fast", "supports_tool_examples" }) do
+    for _, key in ipairs({
+      "supports_thinking",
+      "supports_vision",
+      "supports_fast",
+      "supports_tool_examples",
+      "max_images",
+      "max_request_image_bytes",
+    }) do
       if out[key] == nil then
         out[key] = native[key]
       end
@@ -135,6 +143,11 @@ function M.describe(info, config)
     if overrides[key] ~= nil then
       out[key] = overrides[key]
     end
+  end
+  if route then
+    local routed = table.clone(out)
+    routed.id = model_id
+    out.thinking_levels = compat.thinking_levels(route.def, routed)
   end
   return out, route, model_id, overrides
 end
@@ -210,7 +223,11 @@ function M.discover(ctx, api, config)
   end
   local models = {}
   for _, row in ipairs(type(body) == "table" and type(body.data) == "table" and body.data or {}) do
-    models[#models + 1] = M.parse_model(row, config)
+    local model = M.parse_model(row, config)
+    if model then
+      model.thinking_levels = M.describe(model, config).thinking_levels
+      models[#models + 1] = model
+    end
   end
   return models
 end
@@ -222,6 +239,10 @@ function M.instance(info, config, api_for)
   local model, route, model_id, overrides = M.describe(info, config)
   if overrides.base and not M.ROUTES[overrides.base] then
     makima.log.warn(string.format("aperture: base %q is not a provider it routes to, ignoring", overrides.base))
+  end
+  local refused = route and route.refuse and route.refuse(model_id)
+  if refused then
+    return nil, refused
   end
   local api, err = api_for(M.prefix(route, overrides))
   if not api then

@@ -3,6 +3,7 @@ use crate::SubmitWhen;
 use crate::TurnAdmissionOptions;
 use crate::actor::{ActorCheckpoint, CompactionStatus};
 use crate::actor::{ActorEvent, ConfigChange, ConfigPatch};
+use crate::agent::CANCEL_MARKER;
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
 use crate::agent::compaction::{CompactionError, SETTLEMENT_UNSAVED_ERROR};
 use crate::agent::test_support::{Captured, MockProvider};
@@ -51,6 +52,8 @@ const ADMITTED_INSTRUCTIONS: &str = "admitted instructions";
 const ADMITTED_IDENTITY: &str = "admitted identity";
 const MCP_TOOL: &str = "stub.tool";
 const MCP_WIRE_TOOL: &str = "stub__tool";
+const FIRST_MESSAGE: &str = "hello";
+const JOINED_MESSAGE: &str = "and this";
 const OUTPUT_LINES: usize = 12;
 const CHANGED_CWD: &str = "/tmp/changed";
 const PRESENTATION: u64 = 1;
@@ -69,6 +72,7 @@ static TEST_CWD: LazyLock<String> =
     LazyLock::new(|| std::env::temp_dir().to_string_lossy().into_owned());
 const ORIGINAL_RECOVERY_INPUT: &str = "interrupted input";
 const MISSING_PROMPT: &str = "srv.missing";
+const MISSING_PROMPT_COMMAND: &str = "/srv:missing";
 const TERMINAL_CHECKPOINT_GATE: &str = "terminal checkpoint entered";
 const TERMINAL_RUNNER_DRAIN: &str = "setup-failure runner drained";
 const TERMINAL_TICKET_PUBLICATION: &str = "terminal ticket published";
@@ -418,8 +422,16 @@ fn side_question_follows_the_agent_request(tools_changed: bool) {
     });
 }
 
+/// What each message shows the user, or tells the model when it shows nothing.
+fn shown_texts(messages: &[Message]) -> Vec<&str> {
+    messages
+        .iter()
+        .filter_map(|message| message.user_text().or_else(|| message.first_text_content()))
+        .collect()
+}
+
 fn first_input() -> AgentInput {
-    AgentInput::new("hello".into(), Vec::new())
+    AgentInput::new(FIRST_MESSAGE.into(), Vec::new())
 }
 
 /// Spawns a headless session on {provider} and admits its first turn.
@@ -737,10 +749,13 @@ fn a_setup_failure_reaches_the_user(has_policy: bool, tui: bool) {
     });
 }
 
-#[test_case(TurnCancellationReason::User; "user")]
-#[test_case(TurnCancellationReason::Closed; "closed")]
-#[test_case(TurnCancellationReason::Shutdown; "shutdown")]
-fn cancelled_prompt_setup_releases_backend(reason: TurnCancellationReason) {
+/// A suspended turn runs again from the input in the journal, so its history
+/// must not hold that input too.
+#[test_case(TurnCancellationReason::User, false; "user")]
+#[test_case(TurnCancellationReason::Closed, false; "closed")]
+#[test_case(TurnCancellationReason::Shutdown, false; "shutdown")]
+#[test_case(TurnCancellationReason::Shutdown, true; "suspended")]
+fn cancelled_prompt_setup_releases_backend(expected: TurnCancellationReason, suspended: bool) {
     smol::block_on(async {
         let profile = FrontendProfile::tui(ToolOutputLines::default(), CancelToken::none());
         let (mut backend, config, events, requests) = tui_backend(profile, Default::default());
@@ -754,13 +769,6 @@ fn cancelled_prompt_setup_releases_backend(reason: TurnCancellationReason) {
         context.cancel = cancel;
         context.cancel_reason = cancel_reason;
         context.admission = Some(snapshot);
-        let expected = TurnOutcome::cancelled(
-            context.agent_id,
-            context.turn_id.unwrap(),
-            Default::default(),
-            0,
-            reason,
-        );
         let mut history = History::new(Vec::new());
         {
             let mut run = backend.run_turn(
@@ -774,12 +782,22 @@ fn cancelled_prompt_setup_releases_backend(reason: TurnCancellationReason) {
                 events.try_recv().unwrap().event,
                 AgentEvent::ModelSwitched { .. }
             ));
-            reason_trigger.cancel(reason);
+            if suspended {
+                reason_trigger.suspend();
+            } else {
+                reason_trigger.cancel(expected);
+            }
             trigger.cancel();
             assert!(
-                matches!(bounded(&mut run).await, BackendResult::EnteredRun(outcome) if outcome == expected)
+                matches!(bounded(&mut run).await, BackendResult::EnteredRun(TurnOutcome::Cancelled { reason, .. }) if reason == expected)
             );
         }
+        let kept: &[&str] = if suspended {
+            &[]
+        } else {
+            &[FIRST_MESSAGE, CANCEL_MARKER]
+        };
+        assert_eq!(shown_texts(history.as_slice()), kept);
         assert!(events.is_empty());
         assert!(pending_prompt.is_disconnected());
         assert!(requests.is_empty());
@@ -800,6 +818,37 @@ fn cancelled_prompt_setup_releases_backend(reason: TurnCancellationReason) {
     });
 }
 
+#[test]
+fn a_cancelled_wait_adds_nothing_for_a_turn_without_a_message() {
+    smol::block_on(async {
+        let (mcp, _publish, _commands) = gated_session(&[]);
+        let options = HeadlessBackendOptions {
+            mcp: Some(mcp),
+            ..Default::default()
+        };
+        let (mut backend, config, _events, _requests) =
+            tui_backend(FrontendProfile::default(), options);
+        let input = AgentInput::new(String::new(), Vec::new());
+        let mut context = turn_context(&backend, Some(config.clone()));
+        context.admission = Some(backend.setup.snapshot(&input, Some(&config)));
+        let (trigger, cancel) = CancelToken::new();
+        context.cancel = cancel;
+        let mut history = History::new(vec![Message::user(FIRST_MESSAGE.into())]);
+        {
+            let mut run = backend.run_turn(
+                ActorHistory::new(&mut history),
+                context,
+                input,
+                WorkKind::Turn,
+            );
+            assert!(future::poll_once(&mut run).await.is_none());
+            trigger.cancel();
+            bounded(run).await;
+        }
+        assert_eq!(shown_texts(history.as_slice()), [FIRST_MESSAGE]);
+    });
+}
+
 #[test_case(false; "cancelled_initialization")]
 #[test_case(true; "cancelled_admission")]
 fn submission_setup_respects_admission_cancellation(cancelled: bool) {
@@ -812,10 +861,14 @@ fn submission_setup_respects_admission_cancellation(cancelled: bool) {
             ..Default::default()
         };
         let (mut backend, config, events, requests) = tui_backend(profile, options);
-        let mut context = turn_context(&backend, Some(config));
+        let mut context = turn_context(&backend, Some(config.clone()));
+        context.admission = Some(backend.setup.snapshot(&first_input(), Some(&config)));
         let (trigger, cancel) = CancelToken::new();
+        let (reason_trigger, cancel_reason) = ReasonedCancelToken::new();
         context.cancel = cancel;
+        context.cancel_reason = cancel_reason;
         if cancelled {
+            reason_trigger.cancel(TurnCancellationReason::User);
             trigger.cancel();
         }
         let mut history = History::new(Vec::new());
@@ -849,6 +902,14 @@ fn submission_setup_respects_admission_cancellation(cancelled: bool) {
         }
         assert!(events.is_empty());
         assert!(requests.is_empty());
+        // Initialization is only cancelled when the session closes, and then
+        // the journal keeps the input for the restart.
+        let kept: &[&str] = if cancelled {
+            &[FIRST_MESSAGE, CANCEL_MARKER]
+        } else {
+            &[]
+        };
+        assert_eq!(shown_texts(history.as_slice()), kept);
     });
 }
 
@@ -931,7 +992,7 @@ fn admitted_prompt_inputs_survive_cwd_change() {
     });
 }
 
-#[test_case(false; "owned_shutdown")]
+#[test_case(false; "owned_waits_and_shuts_mcp_down")]
 #[test_case(true; "shared_waits_and_leaves_mcp_running")]
 fn session_mcp_lifecycle(shared: bool) {
     smol::block_on(async {
@@ -950,26 +1011,33 @@ fn session_mcp_lifecycle(shared: bool) {
             None,
         );
         let ticket = bounded(handle.input_tx.admit(first_input())).await.unwrap();
-        if shared {
-            loop {
-                if matches!(
-                    bounded(handle.event_rx.recv_async()).await.unwrap().event,
-                    AgentEvent::ModelSwitched { .. }
-                ) {
-                    break;
-                }
-            }
-            assert!(requests.is_empty());
-        }
-        if shared {
-            publish();
-        }
+        while !matches!(
+            bounded(handle.event_rx.recv_async()).await.unwrap().event,
+            AgentEvent::ModelSwitched { .. }
+        ) {}
+        assert!(requests.is_empty());
+        publish();
         assert!(matches!(
             bounded(ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
-        let tools = extract_tool_names(&requests.try_recv().unwrap().tools);
-        assert_eq!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), shared);
+        let request = requests.try_recv().unwrap();
+        let tools = extract_tool_names(&request.tools);
+        assert!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), "{tools:?}");
+        assert_eq!(
+            request.messages.last().unwrap().user_text(),
+            Some(FIRST_MESSAGE)
+        );
+        let notice = handle
+            .event_rx
+            .drain()
+            .find_map(|envelope| match envelope.event {
+                AgentEvent::QueueItemConsumed {
+                    mcp_startup_notice, ..
+                } => Some(mcp_startup_notice),
+                _ => None,
+            });
+        assert_eq!(notice, Some(None));
         let InteractiveHandle { input_tx, task, .. } = handle;
         drop(input_tx);
         if !shared {
@@ -980,6 +1048,165 @@ fn session_mcp_lifecycle(shared: bool) {
         }
         bounded(task).await;
         assert!(commands.is_empty());
+    });
+}
+
+#[test_case(false; "cancelled_turn")]
+#[test_case(true; "closed_session")]
+fn owned_session_stops_waiting_for_mcp(close: bool) {
+    smol::block_on(async {
+        let (mcp, publish, commands) = gated_session(&[(MCP_TOOL, MCP_TOOL)]);
+        let (provider, requests) = recording();
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.mcp_handle = Some(McpHandle::clone(&mcp));
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let ticket = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        while !matches!(
+            bounded(handle.event_rx.recv_async()).await.unwrap().event,
+            AgentEvent::ModelSwitched { .. }
+        ) {}
+        if !close {
+            let joined = bounded(
+                handle
+                    .input_tx
+                    .admit(AgentInput::new(JOINED_MESSAGE.into(), Vec::new())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(joined.turn_id(), ticket.turn_id());
+            handle
+                .cancellation
+                .cancel(CancelScope::Turn(ticket.clone()))
+                .unwrap();
+            assert!(matches!(
+                bounded(ticket.wait()).await,
+                TurnOutcome::Cancelled {
+                    reason: TurnCancellationReason::User,
+                    ..
+                }
+            ));
+            assert!(requests.is_empty());
+            publish();
+            let next = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            assert!(matches!(
+                bounded(next.wait()).await,
+                TurnOutcome::Completed { .. }
+            ));
+            let request = requests.try_recv().unwrap();
+            assert_eq!(
+                shown_texts(&request.messages),
+                [FIRST_MESSAGE, JOINED_MESSAGE, CANCEL_MARKER, FIRST_MESSAGE]
+            );
+            assert!(requests.is_empty());
+        }
+        let InteractiveHandle { input_tx, task, .. } = handle;
+        drop(input_tx);
+        let McpCommand::Shutdown { ack } = bounded(commands.recv_async()).await.unwrap() else {
+            panic!("expected MCP shutdown");
+        };
+        assert!(requests.is_empty());
+        ack.send(()).unwrap();
+        bounded(task).await;
+    });
+}
+
+/// A cancelled wait leaves the prompt, and the one that joined it, without a
+/// request. A resend sends that request, waits for the servers like any other
+/// turn, and can be cancelled in its own wait too.
+#[test]
+fn a_prompt_cancelled_while_mcp_servers_connect_can_be_sent_again() {
+    smol::block_on(async {
+        let (mcp, publish, _commands) = gated_session(&[(MCP_TOOL, MCP_TOOL)]);
+        let (provider, requests) = recording();
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.mcp_handle = Some(McpHandle::clone(&mcp));
+        params.profile = FrontendProfile::tui(ToolOutputLines::default(), CancelToken::none());
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let actor = resident_root(&handle).await;
+        let waiting = || async {
+            while !matches!(
+                bounded(handle.event_rx.recv_async()).await.unwrap().event,
+                AgentEvent::ModelSwitched { .. }
+            ) {}
+        };
+        let cancelled = |ticket: TurnTicket| {
+            let handle = &handle;
+            async move {
+                handle
+                    .cancellation
+                    .cancel(CancelScope::Turn(ticket.clone()))
+                    .unwrap();
+                bounded(ticket.wait()).await;
+                ticket.turn_id()
+            }
+        };
+
+        let first = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        waiting().await;
+        let joined = AgentInput::new(JOINED_MESSAGE.into(), Vec::new());
+        bounded(handle.input_tx.admit(joined)).await.unwrap();
+        let first = cancelled(first).await;
+        assert_eq!(actor.resendable_turn(), Some(first));
+
+        let resent = resend_request(&actor, first).unwrap();
+        waiting().await;
+        let resent = cancelled(resent).await;
+        assert_eq!(actor.resendable_turn(), Some(resent));
+        assert!(requests.is_empty());
+
+        let resent = resend_request(&actor, resent).unwrap();
+        waiting().await;
+        publish();
+        assert!(matches!(
+            bounded(resent.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        let request = requests.try_recv().unwrap();
+        assert_eq!(
+            shown_texts(&request.messages),
+            [FIRST_MESSAGE, JOINED_MESSAGE]
+        );
+        let tools = extract_tool_names(&request.tools);
+        assert!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), "{tools:?}");
+        assert!(requests.is_empty());
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+#[test]
+fn idle_assembly_waits_for_mcp() {
+    smol::block_on(async {
+        let (mcp, publish, _commands) = gated_session(&[(MCP_TOOL, MCP_TOOL)]);
+        let options = HeadlessBackendOptions {
+            mcp: Some(mcp),
+            ..Default::default()
+        };
+        let (backend, config, _events, _requests) =
+            tui_backend(FrontendProfile::default(), options);
+        let admission = backend.setup.snapshot(&first_input(), Some(&config));
+        let mut assembly = backend.request_assembler().unwrap()(RequestAssembly {
+            agent_id: backend.params.agent_id,
+            policy: Arc::new(config),
+            admission,
+            managed_turn: None,
+            manager: None,
+        });
+        assert!(future::poll_once(&mut assembly).await.is_none());
+        publish();
+        let tools = extract_tool_names(&bounded(assembly).await.unwrap().schemas);
+        assert!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), "{tools:?}");
     });
 }
 
@@ -2251,7 +2478,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
         if setup_failure {
             assert!(
                 matches!(&sealed.outcome, TurnOutcome::Failed { failure, .. }
-                if failure.diagnostic.contains(MISSING_PROMPT))
+                if failure.diagnostic.contains(MISSING_PROMPT_COMMAND))
             );
             assert!(requests.is_empty());
         } else {

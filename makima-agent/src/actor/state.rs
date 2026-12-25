@@ -328,7 +328,6 @@ impl ActorState {
             // message of its own to show.
             already_displayed: presentation.already_displayed
                 || (input.message.trim().is_empty() && input.images.is_empty()),
-            mcp_startup_notice: presentation.mcp_startup_notice,
         }
     }
 

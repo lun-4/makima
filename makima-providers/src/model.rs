@@ -6,10 +6,12 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::AddAssign;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use makima_domain::{
-    Effort, ModelId, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig,
+    Effort, ModelId, ModelPolicy, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig,
+    ThinkingLevels, TokenTotals,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -17,7 +19,7 @@ use serde_json::Value;
 
 use crate::image::ImageLimits;
 use crate::model_tiers::ModelTiers;
-use crate::pricing::PricingSchedule;
+use crate::pricing::{FLAT_RATE, PricingSchedule};
 use crate::types::ThinkingConfigExt;
 
 const PER_MILLION: f64 = 1_000_000.0;
@@ -49,11 +51,25 @@ pub struct ModelPricing {
     pub fast: Option<FastPricing>,
 }
 
+/// What the tokens of a model cost over its vendor's API. {id} also stands for
+/// every longer id it starts, as a descriptor's does.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiPrice {
+    pub id: String,
+    pub pricing: ModelPricing,
+}
+
 /// What is known about one model, from a curated descriptor or discovery.
 /// Absent fields stay unknown.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
+    /// Other ids the provider takes for this model. Lists leave them out, but a
+    /// user may still name one, and a policy may allow one instead of `id`. A
+    /// policy that excludes `id` excludes them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlisted_ids: Vec<String>,
     #[serde(default)]
     pub context_window: Option<u32>,
     #[serde(default)]
@@ -67,6 +83,8 @@ pub struct ModelInfo {
     pub supports_thinking: Option<bool>,
     #[serde(default)]
     pub requires_thinking: Option<bool>,
+    #[serde(default)]
+    pub thinking_levels: Option<ThinkingLevels>,
     #[serde(default)]
     pub supports_vision: Option<bool>,
     /// Longest side of an image, in pixels.
@@ -142,9 +160,8 @@ impl ModelInfo {
     }
 }
 
-/// Cache rates are missing on purpose: they derive from `input` with the same
-/// multipliers as standard pricing, so storing them would just invite the two
-/// copies to drift apart.
+/// Cache rates are missing on purpose: they rise with `input` from the standard
+/// ones, so storing them would just invite the two copies to drift apart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FastPricing {
     pub input: f64,
@@ -164,9 +181,28 @@ impl ModelPricing {
         self.input == 0.0 && self.output == 0.0 && self.cache_write == 0.0 && self.cache_read == 0.0
     }
 
-    /// Cache multipliers applied on top of the fast input rate.
-    const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
-    const CACHE_READ_MULTIPLIER: f64 = 0.10;
+    pub(crate) fn cost(&self, tokens: TokenTotals, fast: bool) -> f64 {
+        let (input, output, cache_write, cache_read) = match &self.fast {
+            Some(f) if fast => {
+                let premium = if self.input > 0.0 {
+                    f.input / self.input
+                } else {
+                    FLAT_RATE
+                };
+                (
+                    f.input,
+                    f.output,
+                    self.cache_write * premium,
+                    self.cache_read * premium,
+                )
+            }
+            _ => (self.input, self.output, self.cache_write, self.cache_read),
+        };
+        tokens.input as f64 * input / PER_MILLION
+            + tokens.output as f64 * output / PER_MILLION
+            + tokens.cache_creation as f64 * cache_write / PER_MILLION
+            + tokens.cache_read as f64 * cache_read / PER_MILLION
+    }
 }
 
 /// Ordering is a cost guarantee (a subagent may never run on a pricier tier
@@ -198,14 +234,13 @@ impl ModelTier {
         }
     }
 
-    /// The single named way to cap a requested tier, so no call site re-derives
-    /// the cost rule with an ad-hoc comparison.
-    pub fn capped_at(self, ceiling: Self) -> Self {
-        if self.strength() <= ceiling.strength() {
-            self
-        } else {
-            ceiling
-        }
+    /// The tiers to try for this one under {ceiling}, cheapest first and
+    /// {ceiling} left out, so no call site re-derives the cost rule. None are
+    /// left when this tier is not below {ceiling}.
+    pub fn up_to(self, ceiling: Self) -> impl Iterator<Item = Self> {
+        [Self::Compaction, Self::Weak, Self::Medium, Self::Strong]
+            .into_iter()
+            .filter(move |tier| (self..ceiling).contains(tier))
     }
 }
 
@@ -269,6 +304,22 @@ impl ThinkingSupport {
     }
 }
 
+/// {declared} with what [`Model::reconcile`] does first: every setting is off on
+/// a model that does not think, and off is minimal effort on one that must.
+fn thinking_levels(
+    support: Option<ThinkingSupport>,
+    declared: Option<ThinkingLevels>,
+) -> Option<ThinkingLevels> {
+    match support {
+        Some(ThinkingSupport::No) => Some(ThinkingLevels::default()),
+        Some(ThinkingSupport::Required) => declared.map(|levels| ThinkingLevels {
+            off: levels.minimal,
+            ..levels
+        }),
+        Some(ThinkingSupport::Yes) | None => declared,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastSupport {
     /// The provider learns it from discovery, which has not answered yet.
@@ -322,6 +373,9 @@ impl From<bool> for FastSupport {
 pub struct Model {
     #[serde(flatten)]
     pub id: ModelId,
+    /// The id lists show for this model, when `id` is an unlisted one.
+    #[serde(skip)]
+    pub listed_id: Option<ModelId>,
     pub tier: ModelTier,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_examples: Option<bool>,
@@ -329,6 +383,9 @@ pub struct Model {
     /// for a request; a saved level waits for discovery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_support: Option<ThinkingSupport>,
+    /// `None` when the provider does not say what it sends for each setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_levels: Option<ThinkingLevels>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision: Option<bool>,
     #[serde(flatten)]
@@ -344,6 +401,10 @@ pub struct Model {
     pub context_window: u32,
     /// Offered at no charge, as the provider's descriptor says.
     pub free: bool,
+    /// The descriptor's own data, for the provider that wrote it. Reports leave
+    /// it out: it can name an account.
+    #[serde(skip)]
+    pub provider_data: Option<Arc<Value>>,
 }
 
 impl Model {
@@ -352,14 +413,17 @@ impl Model {
     /// unsupported.
     pub fn from_info(provider: &str, info: &ModelInfo, tiers: &ModelTiers) -> Self {
         let id = ModelId::new(provider, info.id.as_str());
+        let thinking_support = ThinkingSupport::from_flags(
+            info.supports_thinking,
+            info.requires_thinking == Some(true),
+        );
         Self {
             tier: tiers.tier_for(&id, info.tier),
             id,
+            listed_id: None,
             tool_examples: info.supports_tool_examples,
-            thinking_support: ThinkingSupport::from_flags(
-                info.supports_thinking,
-                info.requires_thinking == Some(true),
-            ),
+            thinking_support,
+            thinking_levels: thinking_levels(thinking_support, info.thinking_levels.clone()),
             vision: info.supports_vision,
             image_limits: info.image_limits(),
             fast_support: info.supports_fast,
@@ -368,7 +432,18 @@ impl Model {
             max_output_tokens: info.max_output_tokens,
             context_window: info.context_window.unwrap_or(UNKNOWN_CONTEXT_WINDOW),
             free: info.free == Some(true),
+            provider_data: info.provider_data.clone().map(Arc::new),
         }
+    }
+
+    /// Whether {policy} lets a user pick this model by its `id`. Excluding the
+    /// listed id excludes the model under every other id too.
+    pub fn allowed_by(&self, policy: &ModelPolicy) -> bool {
+        policy.allows(&self.id)
+            && self
+                .listed_id
+                .as_ref()
+                .is_none_or(|listed| !policy.excludes(listed))
     }
 
     /// `None` while the descriptor has not answered, which happens before a
@@ -498,7 +573,7 @@ pub type ModelResolved = ModelSelection<Model>;
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum ModelReport {
-    Resolved(ModelResolved),
+    Resolved(Box<ModelResolved>),
     Unresolved(ModelSelection),
 }
 
@@ -599,32 +674,16 @@ impl TokenUsage {
     /// Crate-private on purpose: pricing outside [`Model`] skips the provider's
     /// schedule.
     pub(crate) fn cost(&self, pricing: &ModelPricing, fast: bool) -> f64 {
-        let (input, output, cache_write, cache_read) = match &pricing.fast {
-            Some(f) if fast => (
-                f.input,
-                f.output,
-                f.input * ModelPricing::CACHE_WRITE_MULTIPLIER,
-                f.input * ModelPricing::CACHE_READ_MULTIPLIER,
-            ),
-            _ => (
-                pricing.input,
-                pricing.output,
-                pricing.cache_write,
-                pricing.cache_read,
-            ),
-        };
-        self.input as f64 * input / PER_MILLION
-            + self.output as f64 * output / PER_MILLION
-            + self.cache_creation as f64 * cache_write / PER_MILLION
-            + self.cache_read as f64 * cache_read / PER_MILLION
+        pricing.cost(self.billed(None).into(), fast)
     }
 }
 
-pub fn format_tokens(tokens: u32) -> String {
+pub fn format_tokens(tokens: impl Into<u64>) -> String {
+    let tokens = tokens.into();
     match tokens {
         0..1_000 => tokens.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", f64::from(tokens) / 1_000.0),
-        _ => format!("{:.1}m", f64::from(tokens) / 1_000_000.0),
+        1_000..1_000_000 => format!("{:.1}k", tokens as f64 / 1_000.0),
+        _ => format!("{:.1}m", tokens as f64 / 1_000_000.0),
     }
 }
 
@@ -676,7 +735,7 @@ mod tests {
     const RECORDED_COST: f64 = 0.25;
     const FAST_RATE: f64 = 30.0;
 
-    #[test_case(999, "999"         ; "under_thousand")]
+    #[test_case(999_u32, "999"         ; "under_thousand")]
     #[test_case(1_000, "1.0k"      ; "thousand")]
     #[test_case(999_999, "1000.0k" ; "just_under_million")]
     #[test_case(1_000_000, "1.0m"  ; "million")]
@@ -734,15 +793,17 @@ mod tests {
         assert!((cost - expected).abs() < 1e-10);
     }
 
-    #[test]
-    fn fast_mode_applies_premium_rates() {
+    #[test_case(5.00, 0.50, 30.00 => 30.0 + 150.0 + 37.5 + 3.0 ; "a_cache_read_costs_a_tenth_of_input")]
+    #[test_case(5.00, 0.25, 30.00 => 30.0 + 150.0 + 37.5 + 1.5 ; "a_cache_read_costs_a_twentieth_of_input")]
+    #[test_case(0.00, 0.50, 30.00 => 30.0 + 150.0 + 6.25 + 0.5 ; "free_input_leaves_the_cache_rates")]
+    fn fast_mode_applies_premium_rates(input: f64, cache_read: f64, fast_input: f64) -> f64 {
         let pricing = ModelPricing {
-            input: 5.00,
+            input,
             output: 25.00,
             cache_write: 6.25,
-            cache_read: 0.50,
+            cache_read,
             fast: Some(FastPricing {
-                input: 30.00,
+                input: fast_input,
                 output: 150.00,
             }),
         };
@@ -752,10 +813,7 @@ mod tests {
             cache_creation: 1_000_000,
             cache_read: 1_000_000,
         };
-        let fast = usage.cost(&pricing, true);
-        let expected = 30.0 + 150.0 + 37.5 + 3.0;
-        assert!((fast - expected).abs() < 1e-10);
-        assert!(fast > usage.cost(&pricing, false));
+        usage.cost(&pricing, true)
     }
 
     #[test]
@@ -787,32 +845,32 @@ mod tests {
         assert!(value.get("max_output_tokens").is_none());
     }
 
-    #[test_case(ModelTier::Strong, ModelTier::Weak, ModelTier::Weak ; "strong_child_capped_to_weak_parent")]
-    #[test_case(ModelTier::Weak, ModelTier::Strong, ModelTier::Weak ; "weak_child_stays_weak_under_strong_parent")]
-    #[test_case(ModelTier::Medium, ModelTier::Medium, ModelTier::Medium ; "equal_tiers_pass_through")]
-    #[test_case(ModelTier::Strong, ModelTier::Compaction, ModelTier::Compaction ; "strong_child_capped_to_compaction_parent")]
-    #[test_case(ModelTier::Medium, ModelTier::Compaction, ModelTier::Compaction ; "medium_child_capped_to_compaction_parent")]
-    #[test_case(ModelTier::Compaction, ModelTier::Strong, ModelTier::Compaction ; "compaction_child_is_not_escalated")]
-    fn capped_at_never_exceeds_ceiling(
-        requested: ModelTier,
-        ceiling: ModelTier,
-        expected: ModelTier,
-    ) {
-        assert_eq!(requested.capped_at(ceiling), expected);
-        assert!(requested.capped_at(ceiling) <= ceiling);
-    }
-
     #[test]
-    fn every_tier_under_a_compaction_ceiling_stays_at_compaction() {
-        for &tier in &TIERS {
-            assert_eq!(tier.capped_at(ModelTier::Compaction), ModelTier::Compaction);
-        }
+    fn a_report_leaves_out_what_the_provider_keeps_for_itself() {
+        let account = json!({ "account": "secret" });
+        let info = ModelInfo {
+            provider_data: Some(account.clone()),
+            ..ModelInfo::id_only("m".into())
+        };
+        let model = Model::from_info("p", &info, &ModelTiers::default());
+        assert_eq!(model.provider_data.as_deref(), Some(&account));
+        assert!(
+            !serde_json::to_string(&model.resolve(ModelSettings::default()))
+                .unwrap()
+                .contains("secret")
+        );
     }
 
-    /// Fails if the variants get reordered (the hand-written strength table
-    /// would no longer be the thing that disagrees with declaration order) or if
-    /// the explicit `Ord` is ever replaced by a derive, which would rank
-    /// `Compaction` above `Strong` and turn the subagent cap into a no-op.
+    #[test_case(ModelTier::Weak, ModelTier::Strong, &[ModelTier::Weak, ModelTier::Medium] ; "one_tier_at_a_time")]
+    #[test_case(ModelTier::Medium, ModelTier::Strong, &[ModelTier::Medium] ; "never_the_ceiling")]
+    #[test_case(ModelTier::Compaction, ModelTier::Medium, &[ModelTier::Compaction, ModelTier::Weak] ; "compaction_is_the_cheapest")]
+    #[test_case(ModelTier::Weak, ModelTier::Weak, &[] ; "same_tier")]
+    #[test_case(ModelTier::Strong, ModelTier::Weak, &[] ; "above_the_ceiling")]
+    #[test_case(ModelTier::Weak, ModelTier::Compaction, &[] ; "nothing_is_under_compaction")]
+    fn tiers_climb_to_the_ceiling(tier: ModelTier, ceiling: ModelTier, expected: &[ModelTier]) {
+        assert_eq!(tier.up_to(ceiling).collect::<Vec<_>>(), expected);
+    }
+
     #[test]
     fn tier_order_is_explicit_not_declaration_order() {
         assert_eq!(ModelTier::Compaction as u8, COMPACTION_DECLARED_LAST);
@@ -1023,5 +1081,35 @@ mod tests {
         assert_eq!(model.supports_thinking(), None);
         model.thinking_support = Some(ThinkingSupport::No);
         assert_eq!(model.supports_thinking(), Some(false));
+    }
+
+    /// The levels a model reports hold for what the host sends, so they count
+    /// the settings it changes before the provider sees them.
+    #[test_case(Some(true), false, ThinkingConfig::Off, ThinkingConfig::Off ; "off_on_a_model_that_can_turn_off")]
+    #[test_case(Some(true), true, ThinkingConfig::Off, ThinkingConfig::Effort(Effort::Low) ; "off_on_a_model_that_must_think")]
+    #[test_case(Some(false), false, ThinkingConfig::Effort(Effort::Max), ThinkingConfig::Off ; "a_level_on_a_model_that_does_not_think")]
+    #[test_case(None, false, ThinkingConfig::Effort(Effort::Max), ThinkingConfig::Effort(Effort::High) ; "a_level_before_the_descriptor_answers")]
+    fn thinking_levels_count_what_the_host_changes(
+        supports_thinking: Option<bool>,
+        requires_thinking: bool,
+        setting: ThinkingConfig,
+        sent: ThinkingConfig,
+    ) {
+        let low = ThinkingConfig::Effort(Effort::Low);
+        let high = ThinkingConfig::Effort(Effort::High);
+        let info = ModelInfo {
+            supports_thinking,
+            requires_thinking: Some(requires_thinking),
+            thinking_levels: Some(ThinkingLevels {
+                minimal: low,
+                low,
+                high,
+                max: high,
+                ..ThinkingLevels::default()
+            }),
+            ..ModelInfo::id_only("m".into())
+        };
+        let model = Model::from_info("p", &info, &ModelTiers::default());
+        assert_eq!(model.thinking_levels.unwrap().sends(setting), sent);
     }
 }

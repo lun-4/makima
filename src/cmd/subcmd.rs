@@ -1,4 +1,5 @@
 use crate::BUNDLE;
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::io::{self, BufRead, ErrorKind, IsTerminal, Write};
 use std::path::Path;
@@ -6,14 +7,14 @@ use std::process::Command;
 use std::sync::Arc;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail};
+use color_eyre::eyre::{Context, bail, eyre};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use makima_agent::login::{self, LoginOutcome, LoginRequest, ProviderStatus, drive_login};
 use makima_agent::mcp::{config as mcp_config, oauth as mcp_oauth};
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{self, ProjectConfig, TrustMode};
-use makima_config::providers;
+use makima_config::providers::{self, ProvidersConfig};
 use makima_config::{Config, load_env_files, load_permissions};
 use makima_domain::ModelPolicy;
 use makima_domain::Timeouts;
@@ -27,11 +28,13 @@ use makima_ui::AppSession;
 
 const SESSIONS_JSON_ONLY_ERR: &str =
     "the sessions command only supports --json; use `makima sessions --json`";
+const NO_MODELS_HINT: &str = "no models to list: log in to a provider with `makima auth login`; `makima auth status` shows them all";
 const SAVED_MARK: &str = "\x1b[32m✓\x1b[0m";
 const ENV_MARK: &str = "\x1b[33m~\x1b[0m";
 const CONFIGURED_MARK: &str = "\x1b[34m●\x1b[0m";
 const MISSING_MARK: &str = "\x1b[31m✗\x1b[0m";
 const FAILED_MARK: &str = "\x1b[31m!\x1b[0m";
+const PROVIDERS_PLUGIN: &str = "providers";
 const EMPTY_COMMAND_ERR: &str = "no program to run";
 
 /// Subcommands have no UI, so their hosts print notifications to stderr.
@@ -245,14 +248,10 @@ pub fn auth_logout(provider: &str, storage: &StateDir, registry: &ProviderRegist
     Ok(())
 }
 
-pub fn auth_status(storage: &StateDir, registry: &ProviderRegistry) -> Result<()> {
+pub fn auth_status(registry: &ProviderRegistry) -> Result<()> {
     println!();
     let mut section = None;
-    let statuses = smol::block_on(login::auth_status(
-        registry,
-        storage,
-        &providers::file_path(),
-    ));
+    let statuses = smol::block_on(login::auth_status(registry));
     for provider in statuses.iter().filter(|provider| provider.offers_models) {
         if let Some(heading) = provider.section.as_deref()
             && section != Some(heading.to_owned())
@@ -313,6 +312,39 @@ pub fn provider_host(
     Ok((host, providers, config))
 }
 
+/// The provider registry for a command that only looks up prices: without
+/// project config and logging, which would open the store or write files, and
+/// with no other builtin plugin than the one that registers providers. Fails
+/// on an invalid providers.toml, where the plugin host would end the process.
+pub(super) fn price_host(
+    cwd: &Path,
+    no_plugins: bool,
+    no_jit: bool,
+) -> Result<(PluginHost, Arc<ProviderRegistry>)> {
+    ProvidersConfig::try_load_from(&providers::file_path()).map_err(|error| eyre!(error))?;
+    let trust = project::resolve_noninteractive(cwd, TrustMode::Ignore);
+    let mut host = PluginHost::with_jit(
+        BUNDLE,
+        Arc::clone(ToolRegistry::global()),
+        !no_jit,
+        headless(),
+    )
+    .context("initialize lua plugin host")?;
+    let mut config =
+        load_effective_config(&host, no_plugins, &trust.project_config, &mut Vec::new())?;
+    config.plugins.names.retain(|name| name == PROVIDERS_PLUGIN);
+    config
+        .plugins
+        .opts
+        .retain(|name, _| name == PROVIDERS_PLUGIN);
+    host.load_configured_builtins(&config)
+        .context("load builtin plugins")?;
+    let providers = host
+        .provider_registry(Timeouts::from(&config.provider), ModelTiers::default())
+        .context("build provider registry")?;
+    Ok((host, providers))
+}
+
 pub fn models(
     cwd: &Path,
     no_plugins: bool,
@@ -323,18 +355,47 @@ pub fn models(
     let (_host, providers, config) =
         provider_host(cwd, no_plugins, no_jit, trust_mode, ModelTiers::default())?;
 
+    let policy = &config.provider.model_policy;
+    smol::block_on(print_models(&providers, policy, refresh, &mut io::stdout()))
+        .context("print models")?;
+    if providers.listed_models(policy).is_empty() {
+        eprintln!("{NO_MODELS_HINT}");
+    }
+    Ok(())
+}
+
+/// Writes each provider's listed models to {out} as soon as the provider has
+/// answered and is known to be logged in, so one that is slow or down holds
+/// back only its own.
+async fn print_models(
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+    refresh: bool,
+    out: &mut (impl Write + Send),
+) -> io::Result<()> {
+    let mut unprinted = HashSet::new();
     let mut reading = Ok(true);
-    smol::block_on(
-        providers.fetch_all(&config.provider.model_policy, refresh, |batch| {
-            if matches!(reading, Ok(true)) {
-                reading = print_lines(&mut io::stdout(), batch.models);
-            }
-            for warning in batch.warnings {
+    providers
+        .fetch_all(refresh, |batch| {
+            let failed = batch.failed_check.map(|failed| failed.reason);
+            for warning in batch.warnings.into_iter().chain(failed) {
                 eprintln!("warning: {warning}");
             }
-        }),
-    );
-    reading.map(drop).context("print models")
+            if batch.answered {
+                unprinted.insert(Arc::clone(&batch.provider));
+            }
+            if !matches!(reading, Ok(true)) || !unprinted.contains(&batch.provider) {
+                return;
+            }
+            let mut listed = providers.listed_models(policy);
+            listed.retain(|model| model.provider == batch.provider);
+            if !listed.is_empty() {
+                unprinted.remove(&batch.provider);
+                reading = print_lines(out, listed);
+            }
+        })
+        .await;
+    reading.map(drop)
 }
 
 /// Writes each of `lines` to `out`. False once the reader went away, as
@@ -579,12 +640,16 @@ mod tests {
     use super::*;
     use makima_lua::test_support::InMemoryFs;
     use makima_lua::test_support::PluginHostTestExt;
+    use makima_lua::test_support::offline_registry;
+    use makima_providers::ModelInfo;
     use makima_providers::login::ChoiceOption;
+    use makima_providers::test_util::{FakeAuth, unchecked_registry};
     use makima_storage::auth::{load_credentials, save_credentials};
     use makima_storage::sessions::SessionSummary;
     use serde_json::json;
     use std::collections::BTreeSet;
     use std::io::Cursor;
+    use std::sync::Mutex;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -625,6 +690,60 @@ mod tests {
         let printed = print_lines(&mut out, LINES);
         assert_eq!(out.written, b"a/one\n");
         printed
+    }
+
+    /// Logs a provider in only once something was written.
+    struct ReleasesOnWrite {
+        written: Vec<u8>,
+        auth: FakeAuth,
+    }
+
+    impl Write for ReleasesOnWrite {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.auth.release();
+            self.written.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The slow provider is registered first and answers only after the
+    /// other one's models were written.
+    #[test]
+    fn slow_provider_holds_back_only_its_own_models() {
+        let slow = FakeAuth::new(AuthState::Saved);
+        slow.hold();
+        let models = || vec![ModelInfo::id_only("model".into())];
+        let providers = unchecked_registry(
+            vec![
+                ("slow", slow.clone(), models()),
+                ("logged-out", FakeAuth::new(AuthState::Missing), models()),
+                ("quick", FakeAuth::new(AuthState::Saved), models()),
+            ],
+            ModelTiers::default(),
+        );
+        let mut out = ReleasesOnWrite {
+            written: Vec::new(),
+            auth: slow,
+        };
+        let policy = ModelPolicy::default();
+        smol::block_on(print_models(&providers, &policy, false, &mut out)).unwrap();
+        assert_eq!(out.written, b"quick/model\nslow/model\n");
+    }
+
+    /// The provider is already known to be logged in, so both its check and
+    /// its discovery land with models to list.
+    #[test]
+    fn discovered_models_print_once() {
+        let models = Arc::new(Mutex::new(vec![ModelInfo::id_only("curated".into())]));
+        let providers = offline_registry("discovering", Arc::clone(&models));
+        *models.lock().unwrap() = vec![ModelInfo::id_only("discovered".into())];
+        let mut out = Vec::new();
+        let policy = ModelPolicy::default();
+        smol::block_on(print_models(&providers, &policy, false, &mut out)).unwrap();
+        assert_eq!(out, b"discovering/discovered\n");
     }
 
     /// `storage serve` logs by the user's storage settings from the global
@@ -753,15 +872,11 @@ mod tests {
             .unwrap();
         save_credentials(&storage, PROVIDER, &json!({ "api_key": KEY })).unwrap();
         let status = || {
-            smol::block_on(login::auth_status(
-                &registry,
-                &storage,
-                &providers::file_path(),
-            ))
-            .iter()
-            .map(status_line)
-            .find(|line| line.contains(DISPLAY_NAME))
-            .unwrap()
+            smol::block_on(login::auth_status(&registry))
+                .iter()
+                .map(status_line)
+                .find(|line| line.contains(DISPLAY_NAME))
+                .unwrap()
         };
         assert!(status().contains(SAVED_MARK));
 

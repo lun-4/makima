@@ -90,19 +90,21 @@ fn image_paste_starts_when_the_focused_model_accepts_images(child_vision: bool) 
 
 #[test_case(true  ; "only_child_accepts_images")]
 #[test_case(false ; "only_root_accepts_images")]
-fn finished_image_read_checks_the_chat_focused_on_completion(child_vision: bool) {
+fn finished_image_read_waits_for_the_chat_it_was_pasted_in(child_vision: bool) {
     let (mut app, agents) = app_with_split_vision(child_vision);
-    for (started, finished) in [(0, 1), (1, 0)] {
+    for (started, other) in [(0, 1), (1, 0)] {
         let (tx, rx) = flume::bounded(1);
-        focus_chat(&mut app, started, &agents[started].0);
+        let (agent, vision) = &agents[started];
+        focus_chat(&mut app, started, agent);
         app.image_paste_rx.push(rx);
-        let (agent, vision) = &agents[finished];
-        focus_chat(&mut app, finished, agent);
+        focus_chat(&mut app, other, &agents[other].0);
         tx.send(Ok(ImageSource::new(
             ImageMediaType::Png,
             Arc::from(TEST_IMAGE_DATA),
         )))
         .unwrap();
+        assert_eq!(app.poll_image_paste(), Dirty::NO, "{QUIET}");
+        focus_chat(&mut app, started, agent);
         assert_eq!(app.poll_image_paste(), Dirty::YES, "{OWED}");
         assert_eq!(
             app.input_box.take_pending_images().len(),
@@ -163,8 +165,8 @@ fn folded_tui_inputs_render_once_with_images(displayed: bool) {
     assert_eq!(message.images.len(), 1);
     assert_eq!(message.images[0].data.as_ref(), IMAGE);
     assert_eq!(
-        message.annotation.as_deref(),
-        Some("2 MCP servers are not ready; no MCP tools exposed")
+        message.annotation,
+        Some(format!("2 {MCP_SERVERS_NOT_READY}"))
     );
 }
 

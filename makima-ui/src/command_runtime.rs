@@ -271,8 +271,19 @@ impl CommandRuntime {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn dispatch_input(&self, target: &TargetHandle, content: CommandContent) {
-        let admission = self.target_admission(target);
+        self.dispatch_input_to(target, self.target_admission(target), content);
+    }
+
+    /// Runs {content} on the agent of {admission}, which need not be the one
+    /// on screen.
+    pub(crate) fn dispatch_input_to(
+        &self,
+        target: &TargetHandle,
+        admission: Option<PinnedCommandTarget>,
+        content: CommandContent,
+    ) {
         let future = match &admission {
             Some(admission) => self.registry.dispatch_input_with_admission(
                 target,
@@ -355,13 +366,12 @@ mod tests {
         CommandRuntime, HashMap, ModelArgSource, PinnedCommandTarget, ThemeArgSource,
         TrustedTarget, command,
     };
-    use arc_swap::ArcSwapOption;
     use makima_agent::CompactionOutcome;
     use makima_agent::actor::ActorHistory;
     use makima_agent::{
         ActorBackend, AgentInput, AgentManagerHandle, BackendResult, TurnContext, WorkKind,
     };
-    use makima_lua::orchestration;
+    use makima_lua::orchestration::{self, ModelCatalog};
     use std::{future::Future, pin::Pin, time::Duration};
     use test_case::test_case;
 
@@ -407,7 +417,7 @@ mod tests {
             }],
             CommandRegistry::new(),
             Arc::new(ModelArgSource::new(
-                Arc::new(ArcSwapOption::empty()),
+                ModelCatalog::default(),
                 crate::model_capabilities::test_support::seeded(&[], &[]),
             )),
             Arc::new(ThemeArgSource::new(Arc::new(

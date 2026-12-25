@@ -122,7 +122,6 @@ impl AgentMode {
 pub struct PresentedInput {
     pub input: AgentInput,
     pub already_displayed: bool,
-    pub mcp_startup_notice: Option<usize>,
 }
 
 pub enum ExtractedCommand {

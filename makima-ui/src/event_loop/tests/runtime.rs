@@ -712,6 +712,7 @@ fn recovery_preserves_pending_turns_before_activation(replace: bool) {
     let outgoing = replace.then(|| harness.runtime(harness.session()));
     let (mut session, root, child, root_turn, child_turn) = interrupted_session(&harness);
     session.meta.input_draft = Some(DRAFT.into());
+    session.save(&harness.ctx().storage).unwrap();
     let session_id = session.id;
     let prepared = harness.ctx().prepare_runtime(session).unwrap();
     assert!(prepared.prepared.session().runner_start_is_pending());
@@ -1022,14 +1023,7 @@ fn unsaved_runtime_keeps_transient_seed_without_checkpoint_reload() {
             .as_deref(),
         Some(DRAFT)
     );
-    assert_eq!(
-        AppSession::load(id, &harness.ctx().storage)
-            .unwrap()
-            .meta
-            .input_draft
-            .as_deref(),
-        Some(DRAFT)
-    );
+    assert!(AppSession::load(id, &harness.ctx().storage).is_err());
 }
 
 #[test]
@@ -1111,7 +1105,8 @@ fn recovery_publication_failure_does_not_expose_runtime(replace: bool) {
         const NOT_EXPOSED: &str = "not exposed";
         let harness = RuntimeHarness::new();
         let mut current = replace.then(|| harness.runtime(harness.session()));
-        let (session, _, _, _, _) = interrupted_session(&harness);
+        let (mut session, _, _, _, _) = interrupted_session(&harness);
+        session.save(&harness.ctx().storage).unwrap();
         let session_id = session.id;
         let prepared = harness.ctx().prepare_runtime(session).unwrap();
         let target_count = harness.target_count();
@@ -1185,7 +1180,7 @@ fn recovery_failure_stop_rejects_submissions_and_mailbox_runs() {
 fn guard_loss_after_successful_replacement_initialization_fails_closed() {
     const PROMPT: &str = "must not run after guard loss";
     let harness = RuntimeHarness::new();
-    let mut runtime = harness.runtime(harness.session());
+    let mut runtime = harness.runtime(harness.session_with_message());
     let session_id = runtime.id();
     let generation = runtime.generation;
     let old_actor = runtime
@@ -1248,7 +1243,7 @@ fn guard_loss_after_successful_replacement_initialization_fails_closed() {
 fn failed_same_session_initialization_keeps_current_runtime() {
     const FAILURE: &str = "replacement root activation failed";
     let harness = RuntimeHarness::new();
-    let mut runtime = harness.runtime(harness.session());
+    let mut runtime = harness.runtime(harness.session_with_message());
     let before = runtime.handles.identity();
     let session = AppSession::load(runtime.id(), &harness.ctx().storage).unwrap();
     let mut prepared = harness
@@ -1354,6 +1349,10 @@ fn empty_history_replacement_restores_and_checkpoints_draft() {
     let harness = RuntimeHarness::new();
     let mut session = harness.session();
     session.meta.input_draft = Some(DRAFT.into());
+    session.set_parent(Some(ParentLink {
+        session: MakimaId::generate(),
+        message: None,
+    }));
     let prepared = harness.ctx().prepare_runtime(session).unwrap();
     let mut runtime = prepared.activate(&harness.ctx().model_slot, None).unwrap();
 
@@ -1361,7 +1360,7 @@ fn empty_history_replacement_restores_and_checkpoints_draft() {
     runtime.activate_deferred();
     assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
 
-    assert_eq!(runtime.app.state.projection.draft(), Some(DRAFT));
+    assert_eq!(runtime.app.state.projection.draft(None), Some(DRAFT));
     smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
     let stored = AppSession::load(runtime.id(), &harness.ctx().storage).unwrap();
     assert_eq!(stored.meta.input_draft.as_deref(), Some(DRAFT));
@@ -1446,12 +1445,18 @@ enum Reactivation {
     WakingKey,
 }
 
-#[test_case(Reactivation::LuaSend; "lua_send")]
-#[test_case(Reactivation::TypedInput; "typed_input")]
-#[test_case(Reactivation::InputClearedWhileWaking; "typed_input_cleared_while_waking")]
-#[test_case(Reactivation::WakingCommand; "command_that_wakes_its_agent")]
-#[test_case(Reactivation::WakingKey; "key_that_wakes_its_agent")]
-fn reactivation_persists_plan_fallback_before_first_provider_call(by: Reactivation) {
+#[test_case(Reactivation::LuaSend, false; "lua_send")]
+#[test_case(Reactivation::TypedInput, false; "typed_input")]
+#[test_case(Reactivation::TypedInput, true; "typed_input_with_another_chat_in_front")]
+#[test_case(Reactivation::InputClearedWhileWaking, false; "typed_input_cleared_while_waking")]
+#[test_case(Reactivation::WakingCommand, false; "command_that_wakes_its_agent")]
+#[test_case(Reactivation::WakingCommand, true; "command_that_wakes_its_agent_with_another_chat_in_front")]
+#[test_case(Reactivation::WakingKey, false; "key_that_wakes_its_agent")]
+#[test_case(Reactivation::WakingKey, true; "key_that_wakes_its_agent_with_another_chat_in_front")]
+fn reactivation_persists_plan_fallback_before_first_provider_call(
+    by: Reactivation,
+    switched_while_waking: bool,
+) {
     use makima_agent::manager::{AgentResidency, GraphLifecycle};
     use makima_agent::tools::ToolAudience;
     use makima_storage::session_state::{
@@ -1460,6 +1465,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(by: Reactivati
 
     const PLUGIN: &str = "tui-reactivation-fallback";
     const COMMAND: &str = "/reactivate-plan-child";
+    const ROOT_DRAFT: &str = "typed for the root meanwhile";
     const CHILD: &str = "saved-plan-child";
     const OBSERVED: &str = "reactivated child exposes read-only";
     const READ_ONLY: &str = "recovery_read_only";
@@ -1667,6 +1673,10 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(by: Reactivati
                     event_loop.handle_input(Event::Key(key::QUIT.to_key_event()));
                     assert!(event_loop.sessions[0].app.input_box.is_empty());
                 }
+                if switched_while_waking {
+                    event_loop.sessions[0].app.active_chat = 0;
+                    event_loop.handle_input(Event::Paste(ROOT_DRAFT.into()));
+                }
                 loop {
                     let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
                     let woke = if let InternalEvent::AgentWoken { agent, result, .. } = &completion
@@ -1681,6 +1691,12 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(by: Reactivati
                     if woke {
                         break;
                     }
+                }
+                if switched_while_waking {
+                    let app = &mut event_loop.sessions[0].app;
+                    assert_eq!(app.selected_agent_id(), Some(root));
+                    assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
+                    app.active_chat = app.agent_chat_index[&child];
                 }
                 event_loop.handle_input(Event::Key(key::UNDO.to_key_event()));
                 let app = &event_loop.sessions[0].app;
@@ -1714,6 +1730,8 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(by: Reactivati
                 ));
             }
             let saved = received.recv_timeout(PUMP_TIMEOUT).unwrap().unwrap();
+            let sent = manager.full_history(child, true).unwrap();
+            assert_eq!(sent.last().unwrap().user_text(), Some(INPUT));
             let child_config = saved.scopes[&Some(child)].config.as_ref().unwrap();
             assert_eq!(child_config.mode.id, READ_ONLY);
             assert!(child_config.mode.restrict_write_to.is_none());

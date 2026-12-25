@@ -136,6 +136,14 @@ M.def = {
     max_image_edge = 2048,
     supports_tool_examples = true,
   },
+  -- The levels a ChatGPT plan's listing declares, else the platform API's.
+  thinking = function(model)
+    local plan = model.provider_data
+    if type(plan) ~= "table" then
+      return thinking.dialects.standard
+    end
+    return { supported = plan.efforts or {}, adaptive = plan.adaptive, off = plan.off and thinking.OFF or false }
+  end,
   models = {
     row("gpt-6.2-sol", "strong", pricing(2.00, 10.00, 2.50, 0.10), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
     row("gpt-6.3-astra", "strong", pricing(8.00, 40.00, 10.00, 0.40), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
@@ -343,6 +351,7 @@ local function chatgpt_login(ctx, ui)
 end
 
 -- Request auth for one instance: ChatGPT `tokens`, or a `pool` of API keys.
+-- The third result is true when the user has neither.
 local function load_auth(ctx, config, state)
   local saved, err = ctx.credentials:read()
   if err then
@@ -352,7 +361,7 @@ local function load_auth(ctx, config, state)
   if not state.tokens then
     local keys, key_err = http.api_keys(ctx, config, M.def.env)
     if not keys then
-      return nil, key_err
+      return nil, key_err, true
     end
     state.pool = http.key_pool(keys)
   end
@@ -540,23 +549,32 @@ function M.parse_usage(body)
   return { plan = plan, limits = limits }
 end
 
+-- Moves an instance to the saved login when {model}'s listing is for that
+-- account. A login in another tab refreshes the model but not the instance.
+local function follow_account(ctx, state, model)
+  local plan = model.provider_data
+  local account = type(plan) == "table" and plan.account_id
+  if account and state.tokens and state.tokens.account_id ~= account then
+    local saved = oauth_tokens((ctx.credentials:read()))
+    if saved and saved.account_id == account then
+      state.tokens = saved
+    end
+  end
+end
+
 -- Plan models and models the backend declared speak Responses, with the
 -- declared effort levels; everything else speaks Chat Completions.
 local function stream(state, config, model, ctx, request, emit)
-  local max = thinking.max_budget(request.model)
-  local plan = model.provider_data
-  if not M.plan_window(model.id) and type(plan) ~= "table" then
+  if not M.plan_window(model.id) and type(model.provider_data) ~= "table" then
     local body = chat.build_request(request, { max_tokens_field = MAX_TOKENS_FIELD, include_stream_usage = true })
-    body.reasoning_effort = thinking.effort(request.thinking, thinking.dialects.standard, max)
+    body.reasoning_effort = compat.effort(M.def, request, model)
     return authorized(ctx, config, state, function()
       return http.post_stream(ctx, state.base .. CHAT_PATH, headers(state), body, chat.stream, emit)
     end)
   end
-  local dialect = thinking.dialects.standard
-  if type(plan) == "table" then
-    dialect = { supported = plan.efforts or {}, adaptive = plan.adaptive, off = plan.off and thinking.OFF or nil }
-  end
-  local body = responses.build_request(request, responses.reasoning(request.thinking, dialect, max))
+  follow_account(ctx, state, model)
+  local max = thinking.max_budget(request.model)
+  local body = responses.build_request(request, responses.reasoning(request.thinking, M.def.thinking(model), max))
   return authorized(ctx, config, state, function()
     -- Checked against the live tokens, which may have changed accounts since
     -- the model was prepared.
@@ -599,13 +617,15 @@ function M.provider()
   end
 
   function spec.discover(ctx, config)
-    local state, state_err = new_state(ctx, config)
-    if not state then
+    local state, state_err, logged_out = new_state(ctx, config)
+    if logged_out then
+      return compat.descriptors(M.def)
+    elseif not state then
       return nil, state_err
     end
     if state.tokens then
       local url = M.BACKEND_URL .. PLAN_MODELS_PATH .. M.CODEX_CLIENT_VERSION
-      local rows = authorized(ctx, config, state, function()
+      local rows, list_err = authorized(ctx, config, state, function()
         local body, err = get_json(ctx, url, headers(state, nil, true))
         if err then
           return nil, err
@@ -613,8 +633,12 @@ function M.provider()
         return M.parse_plan_models(body, state.tokens and state.tokens.account_id)
       end)
       discovered = true
-      -- A failed listing falls back to the curated plan models.
-      return compat.merge(M.def, rows or {})
+      -- On an error the host keeps the models it has: the last listing, or the
+      -- curated ones.
+      if not rows then
+        return nil, list_err
+      end
+      return compat.merge(M.def, rows)
     end
     local body, err = authorized(ctx, config, state, function()
       return get_json(ctx, state.base .. compat.MODELS_PATH, headers(state))
@@ -670,7 +694,7 @@ function M.provider()
         end
       end,
       stream = function(call_ctx, request, emit)
-        return stream(state, config, model, call_ctx, request, emit)
+        return stream(state, config, compat.current(model, request), call_ctx, request, emit)
       end,
       -- Quota exists only for ChatGPT logins; API keys have none.
       fetch_usage = function(call_ctx)

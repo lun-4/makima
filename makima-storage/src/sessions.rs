@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use makima_domain::{ModelId, Post, StoredThinking, StoredTokenUsage};
 
-use crate::{StateDir, StorageError, now_epoch, session_lock};
+use crate::{StateDir, StorageError, client_sessions, now_epoch, session_lock};
 
 pub(crate) const LOG_FORMAT_VERSION: u32 = 4;
 /// The oldest log format this build reads.
@@ -108,6 +108,9 @@ pub enum SessionError {
          they must be recorded as root input before the log is rewritten"
     )]
     LegacyQueueNotAdopted { session_id: MakimaId },
+    /// Nothing is published yet, so the next attempt stages everything again.
+    #[error("the records staged for new session {session_id} were lost or replaced")]
+    PublicationConflict { session_id: MakimaId },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -124,6 +127,9 @@ pub struct SessionMeta {
     pub context_size: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_draft: Option<String>,
+    /// Drafts of the subagent chats. The main chat's is `input_draft`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_drafts: BTreeMap<AgentId, String>,
     #[serde(default, skip_serializing)]
     pub thinking: Option<StoredThinking>,
     #[serde(default, skip_serializing)]
@@ -136,6 +142,21 @@ pub struct SessionMeta {
     pub yolo: Option<bool>,
     #[serde(default, skip_serializing)]
     pub session_options: BTreeMap<String, String>,
+}
+
+impl SessionMeta {
+    /// `chat` is `None` for the main chat.
+    fn set_draft(&mut self, chat: Option<AgentId>, draft: Option<String>) {
+        match (chat, draft) {
+            (None, draft) => self.input_draft = draft,
+            (Some(agent), Some(draft)) => {
+                self.child_drafts.insert(agent, draft);
+            }
+            (Some(agent), None) => {
+                self.child_drafts.remove(&agent);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -414,7 +435,13 @@ pub enum SessionRecord<M, U, T> {
     #[serde(rename = "post")]
     Post { d: StoredPost },
     #[serde(rename = "draft")]
-    Draft { text: Option<String> },
+    Draft {
+        /// Whose chat it was typed in. Builds with one draft for all chats
+        /// wrote none, see `shared_draft` in the loader.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentId>,
+        text: Option<String>,
+    },
     #[serde(rename = "title")]
     Title { title: String },
     #[serde(rename = "usage")]
@@ -495,7 +522,16 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     records.iter_mut().try_for_each(fit)?;
     Ok(match head {
         Some(head) => rewrite_legacy(store, lease, &id, head, records)?,
-        None => publish_new_session(store, lease, new_session(session)?, records)?,
+        None => {
+            publish_new_session(store, lease, new_session(session)?, records).map_err(|error| {
+                match error {
+                    StoreError::AppendConflict { .. } => SessionError::PublicationConflict {
+                        session_id: session.id,
+                    },
+                    error => error.into(),
+                }
+            })?
+        }
     })
 }
 
@@ -516,7 +552,7 @@ pub fn publish_new_session(
         store.publish_stage(lease, &head.id, staged, chunk)?;
         staged += len;
     }
-    store.publish_session(lease, head, last)
+    store.publish_session(lease, head, staged, last)
 }
 
 /// Stages the rewrite in calls of at most `WRITE_BATCH_BYTES` of payload,
@@ -573,7 +609,7 @@ fn new_session<M, U, T>(session: &Session<M, U, T>) -> Result<NewSession, Sessio
 }
 
 /// The `t` tag of an encoded record, which `append_record` writes first.
-fn record_kind(line: &str) -> &str {
+pub(crate) fn record_kind(line: &str) -> &str {
     line.strip_prefix(RECORD_TAG_PREFIX)
         .and_then(|rest| rest.split_once('"'))
         .map_or("", |(kind, _)| kind)
@@ -906,6 +942,14 @@ fn root_record(id: AgentId, seq: u64) -> StoredAgentRecord {
     }
 }
 
+/// How drafts name the chat of `agent`: the main chat goes without an id.
+fn chat_key(revisions: &[(u64, StoredAgentRecord)], agent: AgentId) -> Option<AgentId> {
+    revisions
+        .iter()
+        .any(|(_, record)| record.id == agent && record.parent.is_some())
+        .then_some(agent)
+}
+
 fn latest_agents(revisions: &[(u64, StoredAgentRecord)]) -> BTreeMap<AgentId, StoredAgentRecord> {
     let mut ordered: Vec<_> = revisions.iter().collect();
     ordered.sort_by_key(|(seq, _)| *seq);
@@ -1090,6 +1134,9 @@ where
     let mut features = BTreeSet::new();
     let mut state = Vec::new();
     let mut agent_revisions = Vec::new();
+    // The chat of the draft written last. A build with one draft for all chats
+    // shows that one, so its records replace it and leave the others alone.
+    let mut shared_draft = None;
     let mut sequence_high_water = None;
     let mut history_epochs = BTreeMap::new();
     for line in lines {
@@ -1302,7 +1349,10 @@ where
                     forked_agents.insert(agent);
                     cleared_turns.extend(turns.into_iter().map(|turn| (Some(agent), turn)));
                     if let Some(draft) = input_draft {
-                        meta.input_draft = (!draft.is_empty()).then_some(draft);
+                        let draft = (!draft.is_empty()).then_some(draft);
+                        let chat = chat_key(&agent_revisions, agent);
+                        shared_draft = chat.filter(|_| draft.is_some());
+                        meta.set_draft(chat, draft);
                         if !legacy_queue.is_empty() {
                             let root = agent_revisions
                                 .iter()
@@ -1319,7 +1369,12 @@ where
                     tool_outputs.insert(out_id, Arc::new(d));
                 }
                 SessionRecord::Post { d } => posts.push(d),
-                SessionRecord::Draft { text } => meta.input_draft = text,
+                SessionRecord::Draft { agent, text } => {
+                    let chat =
+                        agent.map_or(shared_draft, |agent| chat_key(&agent_revisions, agent));
+                    shared_draft = chat.filter(|_| text.is_some());
+                    meta.set_draft(chat, text);
+                }
                 SessionRecord::Title { title: next_title } => {
                     title = next_title;
                     title_set = true;
@@ -1356,6 +1411,7 @@ where
                     history_epochs = m_history_epochs;
                     usage_by_model = m_usage_by_model;
                     meta = *m_meta;
+                    shared_draft = None;
                     legacy_config = m_legacy_config;
                     legacy_plan = m_legacy_plan;
                 }
@@ -2734,7 +2790,7 @@ where
                 store.delete_session(&id, Some(lease))?;
                 store.claim(&id, lease.pid, Some(lease))?;
             }
-            store.publish_session(lease, head, records).map(drop)
+            store.publish_session(lease, head, 0, records).map(drop)
         };
         match session_lock::held(dir, &self.id) {
             Some(lease) => replace(&lease)?,
@@ -2803,7 +2859,11 @@ where
     pub fn delete(id: MakimaId, dir: &StateDir) -> Result<(), SessionError> {
         dir.store()?
             .delete_session(&id.to_string(), session_lock::held(dir, &id).as_ref())
-            .map_err(session_error)
+            .map_err(session_error)?;
+        if let Err(error) = client_sessions::forget(dir, id) {
+            warn!(%id, %error, "a client that kept the deleted session will find it empty");
+        }
+        Ok(())
     }
 }
 
@@ -2850,6 +2910,6 @@ mod usage_entries {
     }
 }
 
-mod legacy_models;
+pub(crate) mod legacy_models;
 #[cfg(test)]
 mod tests;

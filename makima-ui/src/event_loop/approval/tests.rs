@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use makima_agent::actor::{
     ActorEvent, ActorStatus, AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch,
@@ -126,7 +127,7 @@ fn stage_with_picker(event_loop: &mut EventLoop<'_>, index: usize) {
         fast: true,
     });
     app.model_picker = ModelPicker::new(
-        Arc::clone(&app.available_models),
+        Arc::new(ArcSwapOption::empty()),
         Arc::new(offline_ids(&["anthropic", "openai"])),
         seeded(
             &[(
@@ -2319,7 +2320,7 @@ fn typed_draft_append_preserves_committed_selection(fresh: bool) {
         app.input_box.set_input(DRAFT.into());
         checkpoint(event_loop, index);
         assert_eq!(
-            event_loop.sessions[index].app.state.projection.draft(),
+            event_loop.sessions[index].app.state.projection.draft(None),
             Some(DRAFT)
         );
         assert_eq!(event_loop.sessions[index].id(), id);

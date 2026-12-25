@@ -14,6 +14,7 @@ use makima_agent::plan_state;
 use makima_agent::{AgentMode, ModeRegistry, RunSettings, SessionDefaults};
 #[cfg(test)]
 use makima_agent::{modes, session::defaults as session_defaults};
+use makima_domain::ThinkingLevels;
 #[cfg(test)]
 use makima_providers::Model;
 #[cfg(test)]
@@ -60,6 +61,13 @@ impl ConfigSource {
     pub(crate) fn thinking_supported(&self) -> Option<bool> {
         match self {
             Self::Actor(config) => config.model.supports_thinking(),
+            Self::Chat(_) => None,
+        }
+    }
+
+    pub(crate) fn thinking_levels(&self) -> Option<&ThinkingLevels> {
+        match self {
+            Self::Actor(config) => config.model.thinking_levels.as_ref(),
             Self::Chat(_) => None,
         }
     }

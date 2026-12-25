@@ -346,7 +346,7 @@ impl AgentManagerHandle {
                                         "invalid saved joined input for {turn_id}: {error}"
                                     ))
                                 })?;
-                            Ok((*id, input, saved.mcp_startup_notice))
+                            Ok((*id, input))
                         })
                         .collect::<Result<_, ManagerError>>()?,
                     provenance: crate::actor::TurnProvenance {

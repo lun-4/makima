@@ -92,6 +92,7 @@ macro_rules! store_contract_tests {
             records_page_by_bytes,
             lease_claim_blocks_second_owner,
             stale_lease_is_stolen,
+            takeover_before_publish_starts_clean,
             append_after_steal_is_lease_lost,
             heartbeat_states,
             claim_with_previous_keeps_token,
@@ -109,6 +110,7 @@ macro_rules! store_contract_tests {
             settings_round_trip,
             settings_write_only_while_expected_holds,
             recent_models_trimmed,
+            recent_models_include_those_of_sessions,
             input_history_trimmed,
             trusted_folders_round_trip,
             plugin_state_fenced_by_lease,
@@ -181,6 +183,7 @@ fn published_as(store: &dyn Store, cwd: &str, log_version: u32) -> (String, Leas
         .publish_session(
             &lease,
             new_session(&id, cwd, log_version),
+            0,
             vec![header(&id, log_version)],
         )
         .unwrap();
@@ -317,10 +320,10 @@ pub fn publish_is_idempotent(make: &MakeStore) {
     let head = new_session(&id, CWD, LOG_FORMAT_VERSION);
 
     let first = store
-        .publish_session(&lease, head.clone(), records.clone())
+        .publish_session(&lease, head.clone(), 0, records.clone())
         .unwrap();
     let again = store
-        .publish_session(&lease, head.clone(), records.clone())
+        .publish_session(&lease, head.clone(), 0, records.clone())
         .unwrap();
 
     assert_eq!(again, first);
@@ -328,6 +331,7 @@ pub fn publish_is_idempotent(make: &MakeStore) {
     assert!(is_conflict(store.publish_session(
         &lease,
         head,
+        0,
         vec![header(&id, LEGACY_VERSION)]
     )));
 }
@@ -361,13 +365,17 @@ pub fn publish_includes_staged_records(make: &MakeStore) {
         vec![msg(0, "x")]
     )));
 
-    let ack = store
-        .publish_session(
+    let publish = |staged| {
+        store.publish_session(
             &lease,
             new_session(&id, CWD, LOG_FORMAT_VERSION),
+            staged,
             vec![msg(1, "last")],
         )
-        .unwrap();
+    };
+    assert!(is_conflict(publish(3)), "a staged record is missing");
+    let ack = publish(2).unwrap();
+    assert_eq!(publish(2).unwrap(), ack, "a retry is a no-op");
 
     let expected = [
         header(&id, LOG_FORMAT_VERSION),
@@ -430,6 +438,41 @@ pub fn stale_lease_is_stolen(make: &MakeStore) {
     assert_ne!(second.token, first.token);
     assert!(store.open_elsewhere(&id, Some(&first)).unwrap());
     assert!(!store.open_elsewhere(&id, Some(&second)).unwrap());
+}
+
+/// An owner that died before it published leaves staged records and plugin
+/// state behind. Neither reaches whoever takes the session over.
+pub fn takeover_before_publish_starts_clean(make: &MakeStore) {
+    let clock = ManualClock::default();
+    let h = make(clock.clock());
+    let store = &*h.store;
+    let id = MakimaId::generate().to_string();
+    let first = claim(store, &id);
+    store
+        .publish_stage(
+            &first,
+            &id,
+            0,
+            vec![header(&id, LOG_FORMAT_VERSION), msg(0, "abandoned")],
+        )
+        .unwrap();
+    store
+        .plugin_state_put(&first, PLUGIN, PLUGIN_KEY, PLUGIN_VALUE)
+        .unwrap();
+    clock.advance(PAST_STALE);
+
+    let second = claim(store, &id);
+
+    assert_eq!(
+        store.plugin_state_get(&second, PLUGIN, PLUGIN_KEY).unwrap(),
+        None
+    );
+    let records = vec![header(&id, LOG_FORMAT_VERSION), msg(0, "new")];
+    let head = new_session(&id, CWD, LOG_FORMAT_VERSION);
+    store
+        .publish_session(&second, head, 0, records.clone())
+        .unwrap();
+    assert_eq!(payloads(store, &id), texts(&records));
 }
 
 pub fn append_after_steal_is_lease_lost(make: &MakeStore) {
@@ -988,6 +1031,23 @@ pub fn recent_models_trimmed(make: &MakeStore) {
         ["c", "e", "d", "b"]
     );
     assert_eq!(store.recent_models(1).unwrap(), ["c"]);
+}
+
+pub fn recent_models_include_those_of_sessions(make: &MakeStore) {
+    let h = make(ManualClock::default().clock());
+    let store = &*h.store;
+    let of_sessions = new_session("", CWD, LOG_FORMAT_VERSION).model;
+    published(store);
+    published(store);
+
+    assert_eq!(
+        store.push_recent_model("a", RECENT_MAX).unwrap(),
+        ["a", &of_sessions]
+    );
+    assert_eq!(
+        store.push_recent_model(&of_sessions, RECENT_MAX).unwrap(),
+        [&*of_sessions, "a"]
+    );
 }
 
 pub fn input_history_trimmed(make: &MakeStore) {

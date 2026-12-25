@@ -565,7 +565,6 @@ pub struct StoredPluginValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredJoinedInput {
     pub input: Value,
-    pub mcp_startup_notice: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
