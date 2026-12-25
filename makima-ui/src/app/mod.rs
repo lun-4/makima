@@ -1483,27 +1483,11 @@ impl App {
                 }
                 vec![]
             }
-            PickerId::File => match self.file_picker.handle_key(key) {
-                FilePickerModalAction::Consumed => vec![],
-                FilePickerModalAction::Select(path) => {
-                    self.file_picker.close();
-                    if let InputAction::PaletteSync(val) =
-                        self.input_box.handle_paste_with_spaces(&path)
-                    {
-                        self.pending_dirty |= self.command_palette.sync(&val);
-                        self.sync_command_arguments(
-                            &val,
-                            self.input_box.buffer.cursor_byte_offset(),
-                        );
-                        self.sync_file_completion();
-                    }
-                    vec![]
-                }
-                FilePickerModalAction::Close => {
-                    self.file_picker.close();
-                    vec![]
-                }
-            },
+            PickerId::File => {
+                let action = self.file_picker.handle_key(key);
+                self.pending_dirty |= self.finish_file_picker(action);
+                vec![]
+            }
             PickerId::Task => {
                 if key::TASKS.matches(key) {
                     self.task_picker.close();
@@ -4087,7 +4071,26 @@ impl App {
         if let Some(notice) = notice {
             self.notify(notice);
         }
-        dirty
+        let action = self.file_picker.take_waiting_enter();
+        dirty | self.finish_file_picker(action)
+    }
+
+    /// Closes the file picker when {action} is what it ends with.
+    fn finish_file_picker(&mut self, action: FilePickerModalAction) -> Dirty {
+        let chosen = match action {
+            FilePickerModalAction::Consumed => return Dirty::NO,
+            FilePickerModalAction::Select(path) => Some(path),
+            FilePickerModalAction::Close => None,
+        };
+        self.file_picker.close();
+        if let Some(path) = chosen
+            && let InputAction::PaletteSync(val) = self.input_box.handle_paste_with_spaces(&path)
+        {
+            self.pending_dirty |= self.command_palette.sync(&val);
+            self.sync_command_arguments(&val, self.input_box.buffer.cursor_byte_offset());
+            self.sync_file_completion();
+        }
+        Dirty::YES
     }
 
     fn tick_file_completion(&mut self) -> Dirty {

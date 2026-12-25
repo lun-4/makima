@@ -11,6 +11,7 @@ const ROWS: usize = 40;
 const NO_MATCH: &str = "zqzq";
 const WHEEL_DOWN: i32 = -4;
 const FILES_NEVER_LISTED: &str = "the file picker never listed its files";
+const ENTER_LOST: &str = "the file picker lost the Enter";
 const PASTE_NEVER_FILTERED: &str = "a paste never filtered the picker";
 
 /// The picker {id}, open with more rows than fit.
@@ -92,6 +93,26 @@ fn app_with_open_picker(id: PickerId) -> App {
         }
     }
     app
+}
+
+/// The key comes before any tick could have brought the matches.
+#[test]
+fn enter_right_after_a_file_query_puts_the_match_into_the_input() {
+    const WANTED: &str = "row-07";
+    let mut app = app_with_open_picker(PickerId::File);
+    for c in WANTED.chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(app.file_picker.is_open());
+    wait_for(
+        || {
+            let _ = app.tick();
+            !app.file_picker.is_open()
+        },
+        ENTER_LOST,
+    );
+    assert_eq!(app.input_box.buffer.value().trim(), WANTED);
 }
 
 #[test]
