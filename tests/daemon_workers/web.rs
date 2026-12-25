@@ -412,14 +412,17 @@ fn what_comes_up_under_the_mouse_is_not_answered() {
     page.eval(&format!(
         "new MutationObserver(() => {{
             const allow = {ALLOW};
-            if (allow && !window.clicked) {{ window.clicked = true; allow.click(); }}
+            if (allow && window.wasEarly === undefined) {{
+                window.wasEarly = allow.matches(':disabled');
+                allow.click();
+            }}
         }}).observe(document.body, {{ childList: true, subtree: true }})"
     ));
     send(&page, "go on");
     let turn = desk.home.provider.next_turn();
     turn.call("bash", &json!({ "command": "echo it ran" }));
-    page.wait_until("window.clicked === true");
-    page.wait_until(&format!("{ALLOW}?.matches(':disabled') === false"));
+    page.wait_until("window.wasEarly !== undefined");
+    assert_eq!(page.eval("window.wasEarly"), true);
     page.click("Allow");
     desk.home.provider.next_turn().finish("done");
     page.wait_for_text("done");
