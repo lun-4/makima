@@ -49,6 +49,11 @@ const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 const CURSOR_REPLY: &[u8] = b"\x1b[1;1R";
 const TEXT_REPLY: &str = "ok";
 const RELOAD: &[u8] = b"/reload\r";
+const ENTER: &[u8] = b"\r";
+/// Shows once the TUI takes input.
+const STATUS_BAR: &str = "mock";
+/// The mask of blocked signals as Linux shows it in `/proc`.
+const NO_SIGNALS: &str = "0000000000000000";
 const ALT_O: &[u8] = b"\x1bo";
 const CTRL_C: &[u8] = b"\x03";
 const CTRL_Z: &[u8] = b"\x1a";
@@ -151,6 +156,28 @@ fn a_command_gets_the_signal_handling_of_makima_s_parent(start: Start, survived:
     makima.signal(libc::SIGTERM);
     makima.exit_code();
     assert_eq!(command.survived, survived);
+}
+
+/// What starts after a `/reload` descends from the thread that restored the
+/// terminal for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_after_a_reload_blocks_no_signal() {
+    let world = World::new();
+    let mut makima = world.start(Start::Plain);
+    let command = world.running_command();
+    assert_eq!(command.blocked, NO_SIGNALS);
+
+    makima.terminal.write(RELOAD);
+    makima.terminal.wait_for(ENTER_ALTERNATE_SCREEN);
+    command.wait_for_end();
+    makima.terminal.wait_for(LEAVE_ALTERNATE_SCREEN);
+    makima.terminal.wait_for(ENTER_ALTERNATE_SCREEN);
+    makima.terminal.wait_for(STATUS_BAR);
+    makima.terminal.write(PROMPT.as_bytes());
+    makima.terminal.write(ENTER);
+
+    assert_eq!(world.running_command().blocked, NO_SIGNALS);
 }
 
 #[test]
@@ -267,7 +294,7 @@ fn a_reload_that_hangs_ends_at_once() {
         world.config().join("init.lua"),
         format!(
             "makima.fn.jobstart({{ \"sh\", \"-c\", \"{}\" }}, {{ owner = \"plugin\" }})\nwhile true do end",
-            loading.greeting("")
+            loading.greeting()
         ),
     )
     .unwrap();
@@ -489,15 +516,17 @@ impl World {
     }
 }
 
-/// What the agent runs. It tells which signals a child of it survives, and
-/// keeps {pipe} open for as long as it or a child of it lives.
+/// What the agent runs. It tells which signals a child of it blocks, where the
+/// system shows that, and which ones the child survives. It keeps {pipe} open
+/// for as long as it or a child of it lives.
 fn command(pipe: &Pipe) -> Value {
     json!({
         "command": format!(
             "exec 3>{}; survived=; for s in HUP INT TERM; do \
              sh -c \"kill -$s \\$\\$; exit {SURVIVED}\"; \
              [ $? = {SURVIVED} ] && survived=\"$survived $s\"; \
-             done; echo $$ $PPID $survived >&3; sleep {LONG_SECS}",
+             done; blocked=$(sed -n 's/^SigBlk:[[:space:]]*//p' /proc/self/status 2>&-); \
+             echo $$ $PPID ${{blocked:--}} $survived >&3; sleep {LONG_SECS}",
             pipe.0.display()
         ),
         "description": "never ends",
@@ -517,8 +546,8 @@ impl Pipe {
     }
 
     /// A shell command for [`Self::wait_for_start`].
-    fn greeting(&self, survived: &str) -> String {
-        format!("echo $$ $PPID {survived} > {}", self.0.display())
+    fn greeting(&self) -> String {
+        format!("echo $$ $PPID > {}", self.0.display())
     }
 
     fn wait_for_start(&self, signalled: Signalled) -> Running {
@@ -537,7 +566,7 @@ impl Pipe {
             .recv_timeout(HANG_GUARD)
             .expect("the process never started");
         let line = line.strip_suffix('\n').expect("the process ended early");
-        let mut words = line.splitn(3, ' ');
+        let mut words = line.splitn(4, ' ');
         let mut pid = || words.next().unwrap().parse::<libc::pid_t>().unwrap();
         let (own, parent) = (pid(), pid());
         Running {
@@ -546,6 +575,7 @@ impl Pipe {
                 Signalled::Group => -own,
             },
             parent,
+            blocked: words.next().unwrap_or_default().to_owned(),
             survived: words.next().unwrap_or_default().trim().to_owned(),
             ended,
             gone: false,
@@ -564,6 +594,8 @@ struct Running {
     /// For `kill`.
     target: libc::pid_t,
     parent: libc::pid_t,
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    blocked: String,
     survived: String,
     ended: Receiver<()>,
     gone: bool,

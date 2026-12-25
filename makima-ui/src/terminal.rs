@@ -382,24 +382,33 @@ fn restore() {
         return;
     }
     #[cfg(unix)]
-    allow_from_background();
+    let mask = allow_from_background();
     pop_terminal_modes();
     if let Err(error) = ratatui::try_restore() {
         tracing::warn!(%error, "terminal not restored");
+    }
+    // After a `/reload` this thread starts others, which start commands.
+    // SAFETY: only changes this thread's mask, to one it had.
+    #[cfg(unix)]
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
     }
 }
 
 /// Lets this thread change the terminal although the shell keeps the process in
 /// the background, as after `kill -STOP` and `kill %1`. SIGTTOU would stop it.
-/// Child processes start with an empty mask again.
+/// Threads and child processes inherit the mask, so set the returned one again
+/// before this thread starts any.
 #[cfg(unix)]
-pub(crate) fn allow_from_background() {
+pub(crate) fn allow_from_background() -> libc::sigset_t {
     // SAFETY: a zeroed set is valid, and only this thread's mask changes.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
+        let mut before = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGTTOU);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut before);
+        before
     }
 }
 
