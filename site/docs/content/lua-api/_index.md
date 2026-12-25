@@ -417,6 +417,10 @@ handler raises an error, the error is logged and the default runs too,
 so the user still sees the notice. Unloading the plugin that installed
 the handler also restores the default.
 
+The handler runs for the agent whose code gave the notice, so a window it
+opens goes to the tab of that agent, or nowhere if the tab is closed. Use
+`makima.ui.toast` to show a notice whichever tab is on screen.
+
 **Parameters:**
 
 - `{handler}` (`function|nil`) Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
