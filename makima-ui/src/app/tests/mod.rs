@@ -29,7 +29,7 @@ use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{AnswerRouter, PendingAnswer, SessionEventPump};
-use makima_agent::test_util::{ForbidStoreCalls, GateStore, poll_until};
+use makima_agent::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
 use makima_agent::tools::{
     TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
 };
@@ -69,13 +69,14 @@ use makima_storage::session_state::{
 };
 use makima_storage::sessions::{HistorySnapshot as StoredHistorySnapshot, StoredPost};
 use makima_storage::store::fault::FaultStore;
-use makima_storage::store::{StoreError, install};
+use makima_storage::store::{Store, StoreError, install};
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -401,6 +402,25 @@ fn build_app_with_full(
     build_app_in(Path::new("/tmp/test"), dir, writer, registry, handle, ui)
 }
 
+/// Every app of a process may have the same state dir, and each gate around
+/// another one is a call more for whoever saves something.
+fn gate_once(dir: &StateDir) {
+    static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<dyn Store>>>> =
+        LazyLock::new(Mutex::default);
+    let mut gates = GATES.lock_unpoisoned();
+    let Ok(store) = dir.store() else {
+        return;
+    };
+    let installed = dir.swap_store().unwrap().hold(HANG_GUARD).unwrap().store();
+    let gate = gates.get(dir.path()).and_then(Weak::upgrade);
+    if gate.is_some_and(|gate| Arc::ptr_eq(&gate, &installed)) {
+        return;
+    }
+    let gate: Arc<dyn Store> = Arc::new(GateStore::new(store, |_| Ok(())));
+    gates.insert(dir.path().to_owned(), Arc::downgrade(&gate));
+    install(dir, gate);
+}
+
 fn build_app_in(
     cwd: &Path,
     dir: StateDir,
@@ -411,9 +431,7 @@ fn build_app_in(
 ) -> App {
     // `App::new` prepares under `ForbidStoreCalls`, which only a
     // `GateStore` enforces. A shared temp dir may hold no usable store.
-    if let Ok(store) = dir.store() {
-        install(&dir, Arc::new(GateStore::new(store, |_| Ok(()))));
-    }
+    gate_once(&dir);
     let model = test_model();
     let command_runtime = Arc::new(crate::command_runtime::CommandRuntime::with_standard(
         &[],
