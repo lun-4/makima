@@ -601,7 +601,7 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
     return () => shell.leave(id);
   }, [shell, id]);
   const covers = (["window", "picker", "menu", "editor"] as const).flatMap((name) => surfaces<typeof name>(thread, name));
-  useKeymaps(here, own !== undefined || covers.length > 0);
+  useKeymaps(here, own !== undefined || thread.dialog !== null || covers.length > 0);
   const title = thread.title || info?.title || "Thread";
   useTitle(surface(thread, "title") || title);
   const { agents, shown, link } = thread;
@@ -614,7 +614,7 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
           ‹
         </button>
         <div className="title">
-          <h1>{title}</h1>
+          <h1 dir="auto">{title}</h1>
           <span className="dim">{[project, info && name(info.machine)].filter(Boolean).join(" on ")}</span>
         </div>
         {agents.length > 1 && (

@@ -88,8 +88,13 @@ export class Core {
   }
 }
 
+/** Half of an emoji, as some keyboards send it, is no text to the core. The length stays, and so the caret. */
+function whole(_: string, value: unknown): unknown {
+  return typeof value === "string" ? value.toWellFormed() : value;
+}
+
 function json(value: Start | Input): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify(value));
+  return new TextEncoder().encode(JSON.stringify(value, whole));
 }
 
 function split(bytes: Bytes): Bytes[] {

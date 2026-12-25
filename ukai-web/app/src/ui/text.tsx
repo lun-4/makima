@@ -145,7 +145,7 @@ function blocks(lines: string[], depth = 0): ReactNode[] {
     if (heading) {
       const [, marks = "#", text = ""] = heading;
       out.push(
-        <div key={key} role="heading" aria-level={marks.length} className="heading">
+        <div key={key} dir="auto" role="heading" aria-level={marks.length} className="heading">
           {inline(text)}
         </div>,
       );
@@ -241,7 +241,7 @@ function blocks(lines: string[], depth = 0): ReactNode[] {
       paragraph.push(line());
       at += 1;
     }
-    out.push(<p key={key}>{inline(paragraph.join("\n"))}</p>);
+    out.push(<p key={key} dir="auto">{inline(paragraph.join("\n"))}</p>);
   }
   return out;
 }

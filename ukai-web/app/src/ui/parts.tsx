@@ -33,6 +33,11 @@ export function Passed({ since }: { since: number }) {
   return <span aria-hidden="true"> for {secondsSince(since)} s</span>;
 }
 
+/** Not one that only ends a word in an input method. */
+export function isKey(event: KeyboardEvent, key: string): boolean {
+  return event.key === key && !event.nativeEvent.isComposing;
+}
+
 /** Something above everything else. Escape and a tap beside it close it. */
 export function Dialog(props: {
   title: string;
@@ -51,7 +56,7 @@ export function Dialog(props: {
     return () => (before instanceof HTMLElement ? before.focus() : undefined);
   }, []);
   const key = (event: KeyboardEvent) => {
-    if (event.key === "Escape") {
+    if (isKey(event, "Escape")) {
       event.stopPropagation();
       props.close();
     }
@@ -149,7 +154,7 @@ export function Confirm({ ask, close }: { ask: Question; close: () => void }) {
           value={text}
           aria-label={ask.title}
           onChange={(event) => setText(event.target.value)}
-          onKeyDown={(event) => event.key === "Enter" && go()}
+          onKeyDown={(event) => isKey(event, "Enter") && go()}
         />
       )}
       <Decide close={close} yes={ask.yes} go={go} bad={ask.bad ?? false} />
@@ -230,6 +235,7 @@ export function Pick(props: {
     list.current?.children[next]?.scrollIntoView({ block: "nearest" });
   };
   const key = (event: KeyboardEvent) => {
+    if (event.nativeEvent.isComposing) return;
     const steps: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: 10, PageUp: -10 };
     const step = steps[event.key];
     if (step !== undefined) {

@@ -458,6 +458,49 @@ fn what_comes_up_under_the_mouse_is_not_answered() {
     desk.stop();
 }
 
+/// With several questions, nothing goes out until all have an answer.
+#[test]
+fn an_own_answer_is_one_answer_and_whole() {
+    const OWN: &str = "document.querySelectorAll('.ask fieldset input')";
+    let mut desk = Machine::new();
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Phone);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    let took_it = "dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true }))";
+    assert_eq!(
+        page.eval(&format!(
+            "!document.querySelector('.conversation').{took_it}"
+        )),
+        true,
+        "the browser would open a dropped file"
+    );
+
+    send(&page, "go on");
+    let ask = |text: &str| {
+        let options = [json!({ "label": "left" }), json!({ "label": "right" })];
+        json!({ "question": text, "header": text, "options": options })
+    };
+    let questions = json!({ "questions": [ask("first?"), ask("second?")] });
+    desk.home.provider.next_turn().call("question", &questions);
+    page.wait_for_text("second?");
+    page.wait_until("!document.querySelector('.ask input').matches(':disabled')");
+    page.eval(&format!("{OWN}[0].focus()"));
+    page.write("neither");
+    page.eval(&format!("{OWN}[1].focus()"));
+    page.write("half");
+    page.eval("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }))");
+    page.eval("document.querySelectorAll('.ask .option')[0].click()");
+    page.wait_until(&format!("{OWN}[0]?.value === ''"));
+    page.click("Answer");
+    let request = desk.home.provider.next_turn().request;
+    assert!(request.contains("half") && !request.contains("neither"));
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 const PLUGIN: &str = r##"
 makima.setup({ always_yolo = true })
 makima.api.register_command({
@@ -511,7 +554,7 @@ fn ui_bridge() {
     let info = laptop.wait_for("the thread", |laptop| laptop.thread(&started.thread));
     let folder = Path::new(&info.cwd);
     fs::write(folder.join("needle-in-there"), "").unwrap();
-    fs::write(folder.join("note.txt"), "before").unwrap();
+    fs::write(folder.join("note.txt"), "before\r\nit").unwrap();
     let mut other = laptop.follow(&desk.node, &started.thread, "other");
     let browser = Browser::start();
     let page = laptop.browse(&browser, Screen::Phone);
@@ -612,18 +655,18 @@ fn ui_bridge() {
     page.wait_for_text("Save");
     page.wait_until("document.activeElement === document.querySelector('.editor')");
     page.eval("document.querySelector('.editor').select()");
-    page.write("after");
+    page.write("after\nit");
     // Closed by mistake, nothing is lost.
     page.press("Escape");
     page.wait_for_text("Throw it away");
     assert_eq!(
         page.eval("document.querySelector('.editor').value"),
-        "after"
+        "after\nit"
     );
     page.picture("editor-phone");
     page.click("Save");
     poll_until("the file to be saved", || {
-        fs::read_to_string(folder.join("note.txt")).unwrap() == "after"
+        fs::read_to_string(folder.join("note.txt")).unwrap() == "after\r\nit"
     });
     assert_quiet(&page);
     drop(browser);
@@ -838,8 +881,14 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     page.wait_until_gone("No connection to your daemon");
     page.wait_for_text("No threads yet");
 
+    let unused: String = desk.ask(&Request::LogInBrowser {});
     desk.ask::<Value>(&Request::LogOutBrowsers {});
     page.wait_for_text("makima ukai web");
+    let refused = says_hello(&page, &unused, UKAI_VERSION);
+    assert!(
+        refused.contains(&Refusal::WrongToken.to_string()),
+        "{refused}"
+    );
     page.reload();
     page.wait_for_text("makima ukai web");
     drop(first);
@@ -854,6 +903,9 @@ fn an_address_lets_in_the_page_that_is_open_and_all_tabs_forget_together() {
     let address: String = desk.ask(&Request::LogInBrowser {});
     let browser = Browser::start();
     let page = browser.open(&format!("http://{}/", desk.web()), Screen::Desktop);
+    page.wait_for_text("not logged in");
+    page.eval("void (location.hash = '#%')");
+    page.wait_until("location.hash === ''");
     page.wait_for_text("not logged in");
     page.eval(&format!("void (location.href = {})", json!(address)));
     page.wait_for_text("No threads yet");

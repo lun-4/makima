@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import type { Ask, PermissionChoice } from "../generated/core.ts";
+import { isKey } from "./parts.tsx";
 import { Markdown } from "./text.tsx";
 import type { Here } from "./thread.tsx";
 
@@ -72,6 +73,7 @@ function Questions({ here, ask: { id, questions } }: { here: Here; ask: Of<"ques
     const now = before.includes(label) ? before.filter((other) => other !== label) : [...before, label];
     const next = chosen.with(index, many ? now : [label]);
     setChosen(next);
+    if (!many) setOwn(own.with(index, ""));
     // One question with one answer needs no second tap.
     if (!many && questions.length === 1) send([[label]]);
   };
@@ -115,7 +117,7 @@ function Questions({ here, ask: { id, questions } }: { here: Here; ask: Of<"ques
                 if (!many && event.target.value) setChosen(chosen.with(index, []));
               }}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && answers.every((given) => given.length)) send(answers);
+                if (isKey(event, "Enter") && answers.every((given) => given.length)) send(answers);
               }}
             />
           </fieldset>

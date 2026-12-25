@@ -115,6 +115,8 @@ test("the bytes of writes come behind the JSON, in order", () => {
   assert.deepEqual(found, [[1, "one\n"], "leave", [2, "é"]]);
   assert.equal(given, '"tick"');
   assert.deepEqual(freed, [at, told.length]);
+  core.handle(0, { notice: "half \ud83d" } as never);
+  assert.equal(given, JSON.stringify({ notice: "half \ufffd" }));
 });
 
 test("what an effect brings about is handled behind the effects that are left", () => {

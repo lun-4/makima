@@ -1,7 +1,7 @@
 // The page. Whatever the address has behind its `#` lets a browser in, so it is taken away before
 // anything else happens: it stays in no history and no screenshot.
 
-import { StrictMode, useEffect, useState } from "react";
+import { StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Project } from "./generated/core.ts";
 import look from "./generated/look.ts";
@@ -18,12 +18,15 @@ const AGAIN_MS = 1000;
 const NOTICE_MS = 6000;
 const ERROR_MS = 15_000;
 
-const behind = decodeURIComponent(location.hash.slice(1));
+const behind = decoded(location.hash.slice(1));
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 // Whoever pastes an address into a page that is open already only changes this part of it.
 addEventListener("hashchange", () => {
   if (location.hash) location.reload();
 });
+
+// A browser opens a file that is dropped beside the message in place of the page.
+for (const name of ["dragover", "drop"]) addEventListener(name, (event) => event.preventDefault());
 
 for (const [name, color] of Object.entries({ background: look.background, foreground: look.foreground })) {
   document.documentElement.style.setProperty(`--${name}`, `rgb(${color.join(" ")})`);
@@ -35,6 +38,15 @@ const TABS: [View["tab"], string][] = [
   ["projects", "Projects"],
   ["machines", "Machines"],
 ];
+
+/** A damaged address as it is, so that the core can say what is wrong with it. */
+function decoded(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
 
 /** What is on screen, so that the phone's back button works. */
 function useRoute(): [View, (view: View) => void] {
@@ -186,7 +198,10 @@ function App() {
   const shell = useShell();
   const nameOf = useNames();
   const [view, go] = useRoute();
-  const [ask, setAsk] = useState<Question>();
+  const [asks, setAsks] = useState<Question[]>([]);
+  // One that comes late waits behind the one that the user is looking at.
+  const setAsk = useCallback((ask: Question) => setAsks((asks) => [...asks, ask]), []);
+  const [ask] = asks;
   const [copying, setCopying] = useState<Project>();
   const { open } = view;
   const shownThread = open && "thread" in open ? open.thread : undefined;
@@ -285,7 +300,7 @@ function App() {
         />
       )}
       <Revoking />
-      {ask && <Confirm ask={ask} close={() => setAsk(undefined)} />}
+      {ask && <Confirm key={ask.title} ask={ask} close={() => setAsks((asks) => asks.slice(1))} />}
     </>
   );
 }

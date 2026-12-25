@@ -18,26 +18,31 @@ function fit(box: HTMLTextAreaElement): void {
 export function TextField({ field, write, grows = false, ...rest }: Props) {
   const box = useRef<HTMLTextAreaElement>(null);
   const before = useRef(0);
+  // A box knows no other line end than \n, and a file is to keep its own.
+  const end = useRef("\n");
   useLayoutEffect(() => {
     const it = box.current;
     if (!it) return;
+    end.current = field.text.includes("\r\n") ? "\r\n" : "\n";
     it.value = field.text;
     if (grows) fit(it);
     // Not when it is opened, nor when a message left it: a phone would show its keyboard.
     if (before.current && field.text) it.focus();
     before.current = field.revision;
     if (document.activeElement !== it) return;
-    const caret = [...field.text].slice(0, field.caret).join("").length;
+    const caret = [...field.text].slice(0, field.caret).join("").replaceAll("\r\n", "\n").length;
     it.setSelectionRange(caret, caret);
   }, [field.revision]);
   return (
     <textarea
+      dir="auto"
       {...rest}
       ref={box}
       onChange={({ currentTarget: it }) => {
         if (grows) fit(it);
-        const caret = [...it.value.slice(0, it.selectionStart)].length;
-        write({ revision: field.revision, text: it.value, caret });
+        const text = it.value.replaceAll("\n", end.current);
+        const caret = [...it.value.slice(0, it.selectionStart).replaceAll("\n", end.current)].length;
+        write({ revision: field.revision, text, caret });
       }}
     />
   );
