@@ -345,7 +345,7 @@ fn ask(event_loop: &mut EventLoop<'_>) -> Question {
 
 /// Draws a frame, from which on no time passes, however slow the machine is.
 fn draw_and_stop_the_clock(event_loop: &mut EventLoop<'_>) {
-    event_loop.note_drawn_chat();
+    event_loop.paint().unwrap();
     event_loop.drawn_chat.as_mut().unwrap().1 = Instant::now() + STOPPED;
 }
 
@@ -357,7 +357,7 @@ fn let_the_pause_pass(event_loop: &mut EventLoop<'_>) {
 }
 
 fn read_the_screen(event_loop: &mut EventLoop<'_>) {
-    event_loop.note_drawn_chat();
+    event_loop.paint().unwrap();
     let_the_pause_pass(event_loop);
 }
 
@@ -613,7 +613,7 @@ fn an_enter_answers_a_question_that_came_up_in_front() {
         |event_loop, _, _| {
             read_the_screen(event_loop);
             let question = ask(event_loop);
-            event_loop.note_drawn_chat();
+            event_loop.paint().unwrap();
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(question.keys(), ["enter"]);
         },

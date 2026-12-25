@@ -119,9 +119,9 @@ impl EventLoop<'_> {
     }
 
     /// Whether {msg} is an Enter for a question less than [`ENTER_PAUSE`] after
-    /// a switch to another tab or chat. Such an Enter starts the pause again, or the
-    /// repeats of a held key would answer as soon as it is over. A key whose
-    /// first repeat comes later than that looks like a new press.
+    /// a switch to another tab or chat. Such an Enter starts the pause again,
+    /// or the repeats of a held key would answer as soon as it is over. A key
+    /// whose first repeat comes later than that looks like a new press.
     fn ignores_early_enter(&mut self, msg: &Msg) -> bool {
         let is_enter = matches!(
             msg,

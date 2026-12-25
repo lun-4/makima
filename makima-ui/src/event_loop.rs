@@ -564,14 +564,9 @@ impl<'t> EventLoop<'t> {
             let changed = dirty.take();
             if self.settle_frame(changed, motion.take()) {
                 paint_due = None;
-                let app = &mut self.sessions[self.focused].app;
-                if let Err(e) = self.terminal.draw(|f| {
-                    app.view(f);
-                    color_compat::downgrade_if_needed(f.buffer_mut());
-                }) {
-                    break Err(e.into());
+                if let Err(e) = self.paint() {
+                    break Err(e);
                 }
-                self.note_drawn_chat();
             }
             self.expire_toasts();
 
@@ -631,6 +626,18 @@ impl<'t> EventLoop<'t> {
         self.sessions[self.focused].view_dirty |= changed;
         self.publish_views();
         changed || motion
+    }
+
+    /// Draws the focused session. An Enter answers no question before the frame
+    /// is noted, so the two belong together.
+    fn paint(&mut self) -> Result<()> {
+        let app = &mut self.sessions[self.focused].app;
+        self.terminal.draw(|f| {
+            app.view(f);
+            color_compat::downgrade_if_needed(f.buffer_mut());
+        })?;
+        self.note_drawn_chat();
+        Ok(())
     }
 
     /// Runs the timers of the toasts the focused session drew, so a toast
