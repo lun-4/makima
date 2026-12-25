@@ -230,6 +230,33 @@ fn two_tabs_keep_the_drafts_of_both() {
     desk.stop();
 }
 
+/// The draft comes a moment after the field, on a slow device a long one.
+#[test]
+fn what_is_typed_while_a_thread_opens_is_not_lost() {
+    let mut desk = Machine::new();
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Phone);
+    page.eval(
+        "new MutationObserver((_, observer) => {
+            const field = document.querySelector('.composer textarea');
+            if (!field) return;
+            observer.disconnect();
+            window.tookKeys = !field.disabled;
+            field.focus();
+            document.execCommand('insertText', false, 'early');
+        }).observe(document.body, { childList: true, subtree: true })",
+    );
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    page.wait_until("document.querySelector('.composer textarea')?.disabled === false");
+    let kept = "document.querySelector('.composer textarea').value === 'early'";
+    assert_eq!(page.eval("window.tookKeys"), page.eval(kept));
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// The arrows go through the rows on screen first, and then to earlier messages.
 #[test]
 fn a_long_message_is_gone_through_row_by_row() {

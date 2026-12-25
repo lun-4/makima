@@ -15,7 +15,10 @@ fun String.whole(): String = encodeToByteArray().decodeToString()
 class Writing(private val write: (Written) -> Unit) {
     var value by mutableStateOf(TextFieldValue())
         private set
-    private var revision = 0u
+    private var revision by mutableStateOf(0u)
+
+    /** The core wrote the draft into it. What is typed before that would be gone with it. */
+    val isReady get() = revision != 0u
 
     fun type(value: TextFieldValue) {
         val isSame = value.text == this.value.text && value.selection == this.value.selection

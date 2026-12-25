@@ -525,7 +525,7 @@ private fun Composer(client: Client, thread: OpenThread) {
             if (isWorking) "Say more" else "Message",
             Modifier.weight(1f),
             options = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-            readOnly = thread.isHeld,
+            readOnly = thread.isHeld || !thread.writing.isReady,
         )
         if (isWorking) IconAction(Icons.stop, "Stop", Modifier.padding(start = 4.dp), fill = colors.high, onClick = thread::cancel)
         // It keeps its place, or a second tap on it would stop the turn that the first one began.

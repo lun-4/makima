@@ -117,6 +117,8 @@ export function Composer({ here }: { here: Here }) {
           grows
           rows={1}
           readOnly={is_held}
+          // The core writes the draft into it first, and what was typed before that would be gone.
+          disabled={!field.revision}
           placeholder={is_working ? "Say something meanwhile" : "Message, / for commands, @ for files"}
           aria-label="Message"
           onKeyDown={key}
