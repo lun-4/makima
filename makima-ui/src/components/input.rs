@@ -237,11 +237,10 @@ impl InputBox {
                 buffer,
                 own_images,
             })) => self.cover_draft(prompt, buffer, own_images),
-            None => {
-                if self.uncover_draft().is_none() {
-                    return InputAction::None;
-                }
-            }
+            // An edited prompt without a step left has lost its older ones. The
+            // draft would take the typed words with it, so only down leaves it.
+            None if self.untouched_recall().is_none() => return InputAction::None,
+            None => _ = self.uncover_draft(),
         }
         InputAction::PaletteSync(self.buffer.value())
     }
@@ -2120,6 +2119,23 @@ abcdef"
         let sent = input.submit().unwrap();
         assert_eq!(sent.text, "c!");
         assert_eq!(sent.images, [image("for the prompt")]);
+    }
+
+    #[test]
+    fn undo_stops_at_an_edited_recall_whose_older_steps_are_gone() {
+        const EDITS: usize = 100;
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        for n in 0..EDITS {
+            input.handle_paste(&format!(" word{n}"));
+        }
+        while let InputAction::PaletteSync(_) = input.handle_key(key::UNDO.to_key_event()) {}
+
+        let left = input.buffer.value();
+        assert!(left.starts_with("c word0"), "{left:?}");
+        input.history_down();
+        assert_eq!(input.buffer.value(), "typed draft");
+        assert_eq!(undo(&mut input), left);
     }
 
     #[test_case(false ; "listed")]
