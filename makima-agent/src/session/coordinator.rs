@@ -1764,8 +1764,9 @@ fn reject_operation(operation: Operation, session_id: MakimaId, busy: bool) {
 }
 
 /// The queue of a running coordinator. However the coordinator ends, also by a
-/// panic, this closes the queue before it empties it. So an operation is
-/// refused at the send or answered here, and never left behind with its lease.
+/// panic, this unregisters its session and closes the queue before it empties
+/// it. So an operation is refused at the send or answered here, and never left
+/// behind with its lease, and an answered close means the session is gone.
 struct OperationQueue<'a> {
     handle: &'a SessionCoordinatorHandle,
     rx: Receiver<Operation>,
@@ -1773,9 +1774,17 @@ struct OperationQueue<'a> {
 
 impl Drop for OperationQueue<'_> {
     fn drop(&mut self) {
+        let SessionCoordinatorHandle {
+            session_id,
+            generation,
+            catalog,
+            ..
+        } = self.handle;
+        unregister(*session_id, *generation);
+        catalog.unregister(*session_id, *generation);
         self.rx.close();
         while let Ok(operation) = self.rx.try_recv() {
-            reject_operation(operation, self.handle.session_id, false);
+            reject_operation(operation, *session_id, false);
         }
         #[cfg(test)]
         self.handle
@@ -1799,10 +1808,6 @@ async fn run(handle: SessionCoordinatorHandle, rx: Receiver<Operation>) {
             return;
         }
     }
-    unregister(handle.session_id, handle.generation);
-    handle
-        .catalog
-        .unregister(handle.session_id, handle.generation);
 }
 
 async fn handle_operation(

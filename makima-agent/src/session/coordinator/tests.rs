@@ -3360,11 +3360,10 @@ fn a_change_sent_after_the_last_look_at_the_queue_is_answered() {
     assert!(coordinator.reserve_options().is_ok(), "{LEASE_KEPT}");
 }
 
-#[test]
-fn a_close_queued_behind_an_operation_that_panics_is_answered() {
-    let coordinator = register(MakimaId::generate());
+/// Queues an operation that panics once the returned sender is dropped.
+fn queue_a_panic(coordinator: &SessionCoordinatorHandle) -> mpsc::Sender<()> {
     let agent = coordinator.actor_binding().unwrap().agent;
-    let (go, wait) = mpsc::channel::<()>();
+    let (go, wait) = mpsc::channel();
     let wait = Mutex::new(wait);
     let (reply, _response) = flume::bounded(1);
     let panicking = Operation::ToggleYolo {
@@ -3379,12 +3378,40 @@ fn a_close_queued_behind_an_operation_that_panics_is_answered() {
         reply,
     };
     assert!(coordinator.tx.try_send(panicking).is_ok());
+    go
+}
+
+#[test]
+fn a_close_queued_behind_an_operation_that_panics_is_answered() {
+    let coordinator = register(MakimaId::generate());
+    let go = queue_a_panic(&coordinator);
     let closed = coordinator.request_close().unwrap();
 
     drop(go);
 
     assert_eq!(closed.recv_timeout(HANG_GUARD), Ok(()));
     assert!(coordinator.reserve_options().is_ok(), "{LEASE_KEPT}");
+}
+
+#[test]
+fn a_coordinator_that_panics_leaves_no_session_behind() {
+    let catalog = SessionOptionCatalog::default();
+    let id = MakimaId::generate();
+    let broken = register_with_catalog(id, writer(false), &catalog);
+    let healthy = register_with_catalog(MakimaId::generate(), writer(false), &catalog);
+    let go = queue_a_panic(&broken);
+    let closed = broken.request_close().unwrap();
+    drop(go);
+    closed.recv_timeout(HANG_GUARD).unwrap();
+
+    let options = vec![plugin_option(1, &["a"], "a")];
+    let replaced = smol::block_on(catalog.replace_plugin_options("test", options)).unwrap();
+    let changed: Vec<_> = replaced.into_iter().map(|(session, _)| session).collect();
+    assert_eq!(changed, [healthy.session_id()]);
+
+    let mut again = params(id, writer(false));
+    again.catalog = catalog;
+    assert!(SessionCoordinatorHandle::register(again).is_ok());
 }
 
 #[test]
