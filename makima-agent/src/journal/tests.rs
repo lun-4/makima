@@ -13,6 +13,7 @@ use makima_domain::ModelId;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use makima_storage::plans::PLAN_STATE_KEY;
 use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, ParentLink, StateChange, StoredAgentConfig, StoredDelivery,
@@ -116,7 +117,9 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             },
             Some(0.5),
         );
-        journal.record_tool_output(OUTPUT, &ToolOutput::TodoList(Vec::new()));
+        journal.record_call(OUTPUT, CallOp::Opened(CallStart::default()));
+        let output = ToolOutput::TodoList(Vec::new());
+        journal.record_call(OUTPUT, CallOp::Ended(CallEnd::of(output)));
         journal.record_post(
             root,
             Post {
@@ -164,10 +167,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
         assert_eq!(live.draft(None), replayed.draft(None));
         assert_eq!(live.usage(), replayed.usage());
         assert_eq!(live.posts, replayed.posts);
-        assert_eq!(
-            serde_json::to_value(&*live.tool_outputs).unwrap(),
-            serde_json::to_value(&*replayed.tool_outputs).unwrap()
-        );
+        assert_eq!(format!("{:?}", live.calls), format!("{:?}", replayed.calls));
     });
 }
 

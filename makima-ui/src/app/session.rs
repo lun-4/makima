@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use crate::call_rows::{CallRows, RunningCalls, running_calls};
 use crate::chat::{Chat, history_to_display_with_notes, history_to_display_with_target};
 use crate::components::DisplayRole;
 use crate::components::{Action, SessionReplacementKind, SessionReplacementRequest};
@@ -161,6 +162,19 @@ impl App {
         }
     }
 
+    /// Read this before the projection, so that a call which ends in between is
+    /// in one of the two.
+    pub(super) fn running_calls(&self) -> RunningCalls {
+        running_calls(self.root_agent.as_ref())
+    }
+
+    fn call_rows<'a>(&'a self, running: &'a RunningCalls) -> CallRows<'a> {
+        CallRows {
+            saved: &self.state.projection.calls,
+            running,
+        }
+    }
+
     fn fork_notes(&self, agent: Option<AgentId>) -> HashMap<MakimaId, String> {
         agent
             .and_then(|agent| context_entries(self.state.projection.context_events(), agent).ok())
@@ -188,14 +202,16 @@ impl App {
         history: HistorySnapshot,
         draft: String,
     ) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         self.finish_rewind_input(Some(agent.id()), draft);
         if let Some(&index) = self.agent_chat_index.get(&agent.id()) {
-            self.show_history(index, &history);
+            self.show_history(index, &history, &running);
         }
     }
 
     pub(crate) fn finish_root_rewind(&mut self, draft: String) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         self.queue.unfocus_root();
         let history = self
@@ -204,12 +220,17 @@ impl App {
             .root_history()
             .cloned()
             .unwrap_or_default();
-        self.show_history(0, &history);
+        self.show_history(0, &history, &running);
         self.finish_rewind_input(None, draft);
     }
 
-    /// Redraws the chat at {index} from {history}.
-    pub(super) fn show_history(&mut self, index: usize, history: &HistorySnapshot) {
+    /// Redraws the chat at {index} from {history} and the {running} calls.
+    pub(super) fn show_history(
+        &mut self,
+        index: usize,
+        history: &HistorySnapshot,
+        running: &RunningCalls,
+    ) {
         let child = self.chats[index].agent_id.filter(|_| index != 0);
         let (notes, target) = match child {
             Some(id) => (
@@ -222,7 +243,7 @@ impl App {
         };
         let (display, items) = history_to_display_with_notes(
             &history.messages,
-            &self.state.projection.tool_outputs,
+            self.call_rows(running),
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, child),
             target,
@@ -247,6 +268,7 @@ impl App {
     }
 
     pub(crate) fn restore_display(&mut self) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         let restoring = Arc::new(AtomicBool::new(true));
         self.restoring = restoring.clone();
@@ -346,7 +368,7 @@ impl App {
         let (messages, ids) = history_display_parts(self.state.projection.root_history());
         let (display, items) = history_to_display_with_notes(
             messages,
-            &self.state.projection.tool_outputs,
+            self.call_rows(&running),
             &self.ui_config.tool_output_lines,
             &posts_for(posts, None),
             self.chats[0].agent_id.and_then(|id| {
@@ -367,7 +389,7 @@ impl App {
             let notes = self.fork_notes(self.chats[index].agent_id);
             let (display, items) = history_to_display_with_notes(
                 messages,
-                &self.state.projection.tool_outputs,
+                self.call_rows(&running),
                 &self.ui_config.tool_output_lines,
                 &posts_for(posts, self.chats[index].agent_id),
                 self.chats[index].agent_id.and_then(|id| {
@@ -459,6 +481,7 @@ impl App {
             .context_size
             .saturating_sub(previous_tokens)
             .saturating_add(estimate_message_tokens(&change.messages, limits));
+        let running = self.running_calls();
         self.refresh_session_projection();
         let target = self
             .root_agent
@@ -472,7 +495,10 @@ impl App {
             .map_or(&[][..], |history| history.ids.as_slice());
         let (display, items) = history_to_display_with_target(
             &change.messages,
-            &projection.tool_outputs,
+            CallRows {
+                saved: &projection.calls,
+                running: &running,
+            },
             &self.ui_config.tool_output_lines,
             &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
             target,
@@ -508,7 +534,6 @@ mod tests {
     use makima_agent::{AgentId, HistorySnapshot, SubagentInfo, ToolOutput};
     use makima_domain::{Post, PostLevel};
     use makima_providers::{ContentBlock, Effort, Message, ModelSettings, Role, ThinkingConfig};
-    use std::sync::Arc;
 
     use crate::model_id;
 
@@ -610,8 +635,9 @@ mod tests {
             ..Default::default()
         });
         let mut snapshot = SessionJournal::from_session(&session).unwrap().snapshot();
-        Arc::make_mut(&mut snapshot.tool_outputs)
-            .insert(TOOL_ID.into(), Arc::new(ToolOutput::Plain(OUTPUT.into())));
+        snapshot
+            .calls
+            .insert_output(TOOL_ID, ToolOutput::Plain(OUTPUT.into()));
         snapshot.apply_to(&mut session).unwrap();
         app.set_session_fixture(&session);
         app.restore_display();

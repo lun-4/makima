@@ -418,7 +418,7 @@ fn insert_lines_runs_only_while_its_option_is_on(called: &str) {
         let mut ctx = stub_ctx_with(&AgentMode::Build, None, None);
         ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
         ctx.registry = reg;
-        let done = block_on(tool_dispatch::run(
+        let done = block_on(run_as(
             "insert".to_owned(),
             called,
             &input,
