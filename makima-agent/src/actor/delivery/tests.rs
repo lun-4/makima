@@ -12,9 +12,11 @@ use makima_storage::session_state::{
 use test_case::test_case;
 
 use super::{ChildDelivery, DeliveryRejection, DeliveryStatus, admit_delivery};
+use crate::actor::inbox::ActorTurnInbox;
 use crate::actor::{
     ActorBackend, ActorEvent, ActorHistory, BackendResult, MAX_PENDING_DELIVERIES,
-    MAX_PENDING_PREVIEW_BYTES, TurnContext, TurnProvenance, TurnResult, WorkKind,
+    MAX_PENDING_PREVIEW_BYTES, TurnAdmissionOptions, TurnContext, TurnOrigin, TurnProvenance,
+    TurnResult, TurnTicket, WorkKind,
 };
 use crate::calls::CallScope;
 use crate::test_util::{HANG_GUARD, MockBackend, poll_until};
@@ -28,6 +30,9 @@ const LABEL: &str = "research";
 const CALL: &str = "call";
 const CORRELATION: &str = "child correlation";
 const CONVERSION_TIMEOUT_MESSAGE: &str = "delivery conversion did not settle";
+const MESSAGE: &str = "typed while the report is handled";
+const NEXT_MESSAGE: &str = "typed after the cancel";
+const TURN_MISSING: &str = "the turn did not get this far";
 
 fn delivery(agent_id: AgentId) -> Arc<ChildDelivery> {
     Arc::new(ChildDelivery {
@@ -1062,7 +1067,7 @@ fn idle_child_batch_uses_one_continuation() {
 }
 
 #[test]
-fn submit_during_delivery_continuation_starts_work() {
+fn submit_during_delivery_continuation_joins_it() {
     smol::block_on(async {
         const INSTRUCTION: &str = "ordinary instruction";
         let (_start, rx) = flume::bounded(1);
@@ -1089,7 +1094,7 @@ fn submit_during_delivery_continuation_starts_work() {
                 Default::default(),
             )
             .unwrap();
-        assert_ne!(ticket.turn_id(), continuation);
+        assert_eq!(ticket.turn_id(), continuation);
         assert_eq!(
             actor
                 .submit(
@@ -1104,6 +1109,271 @@ fn submit_during_delivery_continuation_starts_work() {
         );
         actor.close();
         task.await;
+    });
+}
+
+fn say(actor: &AgentActorHandle, text: &str) -> TurnTicket {
+    let options = TurnAdmissionOptions {
+        provenance: TurnProvenance {
+            origin: TurnOrigin::User,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    actor
+        .submit(
+            AgentInput::new(text.into(), Vec::new()),
+            None,
+            text.into(),
+            options,
+        )
+        .unwrap()
+}
+
+/// The messages the user still sees as waiting.
+fn waiting_messages(actor: &AgentActorHandle) -> Vec<String> {
+    actor
+        .pending_submissions()
+        .into_iter()
+        .filter(|submission| !submission.already_displayed)
+        .map(|submission| submission.text)
+        .collect()
+}
+
+fn saved_messages(manager: &crate::AgentManagerHandle, actor: &AgentActorHandle) -> usize {
+    let view = manager.journal().snapshot().fold().unwrap();
+    view.scopes[&Some(actor.agent_id())]
+        .joined_inputs
+        .values()
+        .map(|joined| joined.len())
+        .sum()
+}
+
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    futures_lite::future::or(future, async {
+        smol::Timer::after(HANG_GUARD).await;
+        panic!("{TURN_MISSING}");
+    })
+    .await
+}
+
+#[test_case(true; "child_report")]
+#[test_case(false; "background_result")]
+fn a_late_delivery_does_not_keep_a_continuation_running(report: bool) {
+    smol::block_on(async {
+        let manager = crate::AgentManagerHandle::new(Default::default()).unwrap();
+        let (actor, task, _start) = deferred_actor(&manager, None);
+        admit_delivery(&actor.inner, delivery(AgentId::generate())).unwrap();
+        let turn = schedule_ticket(&actor).turn_id();
+        let inbox = ActorTurnInbox::source(&actor.inner, turn, None);
+        assert_eq!(inbox.drain_completions().len(), 1);
+        if report {
+            admit_delivery(&actor.inner, delivery(AgentId::generate())).unwrap();
+            assert!(inbox.drain_completions().is_empty());
+        } else {
+            queue_call_result(&actor, CHILD_TEXT.into());
+            assert_eq!(inbox.drain_completions().len(), 1);
+        }
+        queue_call_result(&actor, CHILD_TEXT.into());
+        let left = actor.inner.state.lock().unwrap().deliveries.len();
+        if report {
+            assert!(inbox.drain_completions().is_empty(), "behind the report");
+        }
+
+        assert_eq!(say(&actor, MESSAGE).turn_id(), turn);
+        assert!(!inbox.finish(), "the message has to reach a request");
+        assert_eq!(inbox.drain_instructions()[0].message, MESSAGE);
+        inbox.instructions_submitted();
+        assert!(inbox.finish());
+
+        assert_eq!(actor.inner.state.lock().unwrap().deliveries.len(), left);
+        assert_ne!(say(&actor, NEXT_MESSAGE).turn_id(), turn);
+        actor.close();
+        task.await;
+    });
+}
+
+#[test_case(true; "message_joined")]
+#[test_case(false; "no_message")]
+fn a_continuation_without_its_reports_runs_only_for_a_message(joined: bool) {
+    smol::block_on(async {
+        let (taken, messages) = flume::unbounded();
+        let backend = MockBackend::STRICT.with_turn(move |_, context, input, _| {
+            let taken = taken.clone();
+            Box::pin(async move {
+                assert!(input.message.is_empty());
+                let inbox = context.inbox.unwrap();
+                for input in inbox.drain_instructions() {
+                    taken.send(input.message).unwrap();
+                }
+                inbox.instructions_submitted();
+                BackendResult::EnteredRun(TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    1,
+                    crate::DoneReason::EndTurn,
+                ))
+            })
+        });
+        let (start, rx) = flume::bounded(1);
+        let (actor, task) = AgentActorHandle::spawn_inner(
+            AgentId::generate(),
+            Vec::new(),
+            None,
+            Box::new(backend),
+            None,
+            None,
+            Some(rx),
+        );
+        let report = delivery(AgentId::generate());
+        let child_turn = report.result.outcome.turn_id();
+        admit_delivery(&actor.inner, report).unwrap();
+        let continuation = schedule_ticket(&actor);
+        if joined {
+            assert_eq!(say(&actor, MESSAGE).turn_id(), continuation.turn_id());
+        }
+        assert!(actor.withdraw_child_delivery(child_turn));
+        start.send(()).unwrap();
+
+        let outcome = within(continuation.wait()).await;
+        if joined {
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        } else {
+            assert!(matches!(
+                outcome,
+                TurnOutcome::Cancelled {
+                    reason: TurnCancellationReason::Withdrawn,
+                    ..
+                }
+            ));
+        }
+        let taken: Vec<_> = messages.try_iter().collect();
+        assert_eq!(taken, vec![MESSAGE; usize::from(joined)]);
+        actor.close();
+        task.await;
+    });
+}
+
+#[test]
+fn a_cancel_drops_the_message_but_not_the_waiting_continuation() {
+    smol::block_on(async {
+        let manager = crate::AgentManagerHandle::new(Default::default()).unwrap();
+        let (actor, task, _start) = deferred_actor(&manager, None);
+        admit_delivery(&actor.inner, delivery(AgentId::generate())).unwrap();
+        let continuation = schedule_ticket(&actor);
+        assert_eq!(say(&actor, MESSAGE).turn_id(), continuation.turn_id());
+        assert_eq!(waiting_messages(&actor), [MESSAGE]);
+        assert_eq!(saved_messages(&manager, &actor), 1);
+
+        actor.cancel_local(0);
+
+        assert!(continuation.peek().is_none());
+        assert!(waiting_messages(&actor).is_empty());
+        assert_eq!(saved_messages(&manager, &actor), 0);
+        actor.cancel_correlation(MESSAGE, TurnCancellationReason::User);
+        assert!(continuation.peek().is_none());
+        assert_eq!(say(&actor, NEXT_MESSAGE).turn_id(), continuation.turn_id());
+        assert_eq!(waiting_messages(&actor), [NEXT_MESSAGE]);
+        assert_eq!(super::drain(&actor.inner, continuation.turn_id()).len(), 1);
+        actor.close();
+        task.await;
+    });
+}
+
+#[test]
+fn a_message_after_a_cancel_does_not_join_the_cancelled_continuation() {
+    smol::block_on(async {
+        let (entered, running) = flume::unbounded();
+        let (release, released) = flume::unbounded::<()>();
+        let backend = MockBackend::STRICT.with_turn(move |_, context, _, _| {
+            let (entered, released) = (entered.clone(), released.clone());
+            Box::pin(async move {
+                let inbox = context.inbox.unwrap();
+                assert!(inbox.take_initial_submission().is_some());
+                entered.send(context.turn_id.unwrap()).unwrap();
+                let _ = released.recv_async().await;
+                inbox.close();
+                BackendResult::EnteredRun(TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    1,
+                    crate::DoneReason::EndTurn,
+                ))
+            })
+        });
+        let (actor, task) =
+            AgentActorHandle::spawn(AgentId::generate(), Vec::new(), None, Box::new(backend));
+        admit_delivery(&actor.inner, delivery(AgentId::generate())).unwrap();
+        let turn = within(running.recv_async()).await.unwrap();
+        let cancelled = actor.turn_ticket(turn).unwrap();
+        actor.cancel_local(0);
+
+        let next = say(&actor, NEXT_MESSAGE);
+        assert_ne!(next.turn_id(), turn);
+        drop(release);
+        assert!(matches!(
+            within(cancelled.wait()).await,
+            TurnOutcome::Cancelled { .. }
+        ));
+        assert!(matches!(
+            within(next.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        actor.close();
+        task.await;
+    });
+}
+
+#[test]
+fn removing_a_joined_message_keeps_the_continuation() {
+    smol::block_on(async {
+        let manager = crate::AgentManagerHandle::new(Default::default()).unwrap();
+        let (actor, task, _start) = deferred_actor(&manager, None);
+        admit_delivery(&actor.inner, delivery(AgentId::generate())).unwrap();
+        let continuation = schedule_ticket(&actor);
+        say(&actor, MESSAGE);
+        let message = actor
+            .pending_submissions()
+            .into_iter()
+            .find(|submission| submission.text == MESSAGE)
+            .unwrap();
+
+        assert_eq!(actor.remove_submission(message.id).unwrap().text, MESSAGE);
+
+        assert!(waiting_messages(&actor).is_empty());
+        assert_eq!(saved_messages(&manager, &actor), 0);
+        assert!(continuation.peek().is_none());
+        assert_eq!(super::drain(&actor.inner, continuation.turn_id()).len(), 1);
+        actor.close();
+        task.await;
+    });
+}
+
+#[test]
+fn a_continuation_the_user_joined_still_reports_to_the_parent_once() {
+    smol::block_on(async {
+        let manager = crate::AgentManagerHandle::new(Default::default()).unwrap();
+        let (parent, parent_task, _parent_start) = deferred_actor(&manager, None);
+        let (child, child_task, _child_start) = deferred_actor(&manager, Some(&parent));
+        admit_delivery(&child.inner, delivery(AgentId::generate())).unwrap();
+        let continuation = schedule_ticket(&child);
+        assert_eq!(say(&child, MESSAGE).turn_id(), continuation.turn_id());
+        assert_eq!(
+            child.latest_ticket().unwrap().turn_id(),
+            continuation.turn_id()
+        );
+
+        child.cancel_turn(continuation.turn_id()).unwrap();
+
+        let state = parent.inner.state.lock().unwrap();
+        assert_eq!(state.delivery_order, [continuation.turn_id().makima_id()],);
+        drop(state);
+        child.close();
+        parent.close();
+        child_task.await;
+        parent_task.await;
     });
 }
 
@@ -1131,6 +1401,7 @@ fn failed_continuation_recovery_is_bounded(arrival_during_finalization: bool) {
         if arrival_during_finalization {
             admit_delivery(&actor.inner, Arc::clone(&later)).unwrap();
         }
+        actor.inner.state.lock().unwrap().instructions.remove(&id);
         super::settle(&actor.inner, id, None);
         {
             let state = actor.inner.state.lock().unwrap();

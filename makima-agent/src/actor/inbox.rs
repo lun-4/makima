@@ -209,7 +209,10 @@ impl ActorTurnInbox {
             return true;
         };
         let mut state = inner.state.lock_unpoisoned();
+        // A continuation leaves what arrives while it runs to the next turn, so
+        // waiting for it here would never end.
         let pending_completions = await_completions
+            && !state.delivery_runs.contains_key(&self.turn_id)
             && !state.deliveries.is_empty()
             && !super::delivery::held(&inner, &state);
         let Some(inbox) = state.instructions.get_mut(&self.turn_id) else {

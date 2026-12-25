@@ -579,6 +579,33 @@ impl ActorInner {
         Ok(())
     }
 
+    /// Drops the messages that joined a turn which a cancel leaves waiting.
+    /// The log has to say so, or a restart would bring them back.
+    fn drop_joined_input(&self, state: &mut ActorState, turn: TurnId) {
+        let generation = state.policy_generation;
+        let Some(inbox) = state.instructions.get_mut(&turn) else {
+            return;
+        };
+        inbox.correlations.clear();
+        let dropped = inbox
+            .pending
+            .drain(..)
+            .filter_map(|entry| entry.journal_id)
+            .map(|id| JournalChange {
+                agent: Some(self.agent_id),
+                generation,
+                change: StateChange::JoinedInput {
+                    turn,
+                    id,
+                    input: None,
+                },
+            })
+            .collect();
+        if let Err(error) = self.commit_changes(dropped) {
+            warn!(%error, agent_id = %self.agent_id, %turn, "cancelled messages could not be journaled");
+        }
+    }
+
     /// A compaction that settled its request and was then rolled back leaves
     /// no pending request. While suspending the request is queued again so it
     /// runs after restart; otherwise it stays discarded like a failed one.
@@ -1118,14 +1145,12 @@ fn materialize(
             identity,
             ..
         } => {
-            if !state.delivery_runs.contains_key(&ticket.turn_id()) {
-                state
-                    .instructions
-                    .entry(ticket.turn_id())
-                    .or_insert_with(|| {
-                        inbox::InstructionInbox::new((*ticket).clone(), identity.presentation_id)
-                    });
-            }
+            state
+                .instructions
+                .entry(ticket.turn_id())
+                .or_insert_with(|| {
+                    inbox::InstructionInbox::new((*ticket).clone(), identity.presentation_id)
+                });
             if state
                 .instructions
                 .get(&ticket.turn_id())

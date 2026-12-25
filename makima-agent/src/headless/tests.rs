@@ -4334,6 +4334,65 @@ impl Provider for ToolRoundProvider {
     }
 }
 
+/// The report of a subagent starts a turn of the main agent. What the user
+/// types while that turn works reaches its next request, after the results of
+/// its tools.
+#[test]
+fn a_message_reaches_the_next_request_of_the_turn_of_a_child_report() {
+    const REPORT: &str = "report of the subagent";
+    const MESSAGE: &str = "typed while the report is handled";
+    smol::block_on(async {
+        let (streaming_tx, streaming) = flume::unbounded();
+        let (release_stream, stream_released) = flume::unbounded();
+        let (sent_tx, sent) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(ToolRoundProvider {
+            streaming: streaming_tx,
+            release: stream_released,
+            sent: sent_tx,
+            calls: AtomicUsize::new(0),
+        });
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        params.config.auto_compact = false;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        actor.receive_report(REPORT).unwrap();
+        bounded(streaming.recv_async()).await.unwrap();
+        let turn = actor.latest_ticket().unwrap();
+
+        let input = AgentInput::new(MESSAGE.into(), Vec::new());
+        let ticket = bounded(handle.input_tx.admit(input)).await.unwrap();
+        assert_eq!(ticket.turn_id(), turn.turn_id());
+        release_stream.send(()).unwrap();
+
+        let request = bounded(sent.recv_async()).await.unwrap();
+        let [report, _, tool_result, message] = &request[..] else {
+            panic!("{request:?}");
+        };
+        assert!(report.is_observation());
+        assert!(report.first_text_content().unwrap().contains(REPORT));
+        assert!(matches!(
+            tool_result.content[..],
+            [ContentBlock::ToolResult { .. }]
+        ));
+        assert_eq!(message.display_text.as_deref(), Some(MESSAGE));
+        assert!(matches!(
+            bounded(turn.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        bounded(actor.runtime_barrier()).await.unwrap();
+        assert!(sent.is_empty(), "one turn answers both");
+        bounded(handle.task.cancel()).await;
+    });
+}
+
 /// A follow-up that joins while the model streams is still waiting when
 /// the compaction after the tool round fails the turn; it goes to the
 /// history after that round, once, and the next turn sends it to the

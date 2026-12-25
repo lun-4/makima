@@ -13,6 +13,7 @@ use makima_storage::session_state::{
 };
 use serde_json::{Value, json};
 
+use super::inbox::InstructionInbox;
 use super::limits::{MAX_DELIVERY_BATCH, MAX_DELIVERY_BATCH_BYTES, MAX_DELIVERY_PREVIEW_BYTES};
 use super::{
     ActorEvent, ActorInner, ActorLifecycle, ActorOperation, AgentActorHandle, TurnOrigin,
@@ -783,6 +784,25 @@ pub(super) fn settle(inner: &ActorInner, turn_id: TurnId, reason: Option<TurnCan
     }
 }
 
+/// Drops the continuation {turn_id} when nothing is left for it: every report
+/// it was started for was withdrawn, and no message joined it.
+pub(super) fn abandon(state: &mut super::ActorState, turn_id: TurnId) -> bool {
+    let withdrawn = state
+        .delivery_runs
+        .get(&turn_id)
+        .is_some_and(|batch| batch.iter().all(|id| !state.deliveries.contains_key(id)));
+    let abandoned = withdrawn
+        && state
+            .instructions
+            .get(&turn_id)
+            .is_none_or(|inbox| inbox.pending.is_empty());
+    if abandoned {
+        state.delivery_runs.remove(&turn_id);
+        state.instructions.remove(&turn_id);
+    }
+    abandoned
+}
+
 pub(super) fn drain(inner: &Arc<ActorInner>, turn_id: TurnId) -> Vec<Message> {
     let mut messages = Vec::new();
     commit(inner, turn_id, &mut |message| messages.push(message));
@@ -939,6 +959,11 @@ pub(super) fn schedule(inner: &Arc<ActorInner>, state: &mut super::ActorState) {
         },
         presentation_id,
     );
+    let mut inbox = InstructionInbox::new(ticket.clone(), presentation_id);
+    inbox.operation = id;
+    inbox.submit_operation = Some(id);
+    inbox.batchable = true;
+    state.instructions.insert(turn_id, inbox);
     state.operations.push_back(ActorOperation::Turn {
         id,
         input: Box::new(AgentInput::new(String::new(), Vec::new())),
