@@ -138,17 +138,13 @@ impl MessageQueue {
 
     /// Returns `false` when the actor refused to give the entry up.
     #[must_use]
-    fn remove(&self, index: usize) -> bool {
-        let Some(actor) = &self.target else {
-            return true;
-        };
-        match self.entries().get(index).map(pending_identity) {
-            Some(PendingIdentity::Message(id)) => actor.remove_submission(id).is_some(),
-            Some(PendingIdentity::Compact(operation_id)) => {
+    fn remove(&self, entry: PendingIdentity) -> bool {
+        self.target.as_ref().is_none_or(|actor| match entry {
+            PendingIdentity::Message(id) => actor.remove_submission(id).is_some(),
+            PendingIdentity::Compact(operation_id) => {
                 actor.remove_pending_compact(operation_id).is_some()
             }
-            None => true,
-        }
+        })
     }
 
     pub(crate) fn unfocus_root(&mut self) {
@@ -195,10 +191,10 @@ impl MessageQueue {
     /// removal was refused.
     #[must_use]
     pub(crate) fn remove_focused(&mut self) -> bool {
-        let Some(index) = self.focus() else {
+        let (Some(index), Some(entry)) = (self.focus(), self.focused) else {
             return true;
         };
-        let removed = self.remove(index);
+        let removed = self.remove(entry);
         self.unfocus();
         let len = self.len();
         if len > 0 {
@@ -210,9 +206,9 @@ impl MessageQueue {
     /// Returns `false` when the removal was refused.
     #[must_use]
     pub(crate) fn pop_newest(&self) -> bool {
-        self.len()
-            .checked_sub(1)
-            .is_none_or(|index| self.remove(index))
+        self.entries()
+            .last()
+            .is_none_or(|entry| self.remove(pending_identity(entry)))
     }
 
     pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {

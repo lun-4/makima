@@ -288,7 +288,7 @@ fn focused_queue_removes_the_selected_compact_with_a_shared_run_id() {
     actor.push_compact(app.run_id, Some(SECOND.into())).unwrap();
     app.sync_focused_queue();
     app.queue.set_focus_at(1);
-    let _ = app.queue.remove_focused();
+    assert!(app.queue.remove_focused());
     let entries = actor.pending_queue();
     assert_eq!(entries.len(), 1);
     assert!(
@@ -323,11 +323,11 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
         .unwrap();
     actor.remove_submission(first.id).unwrap();
     assert_eq!(app.queue.focus(), None);
-    let _ = app.queue.remove_focused();
+    assert!(app.queue.remove_focused());
     assert_eq!(app.queue.len(), 2);
     assert_eq!(app.queue.panel_entries()[0].text, COMPACT_WITH_GUIDANCE);
     app.queue.set_focus_at(0);
-    let _ = app.queue.remove_focused();
+    assert!(app.queue.remove_focused());
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.queue.panel_entries()[0].text, "after compact");
 }
@@ -463,4 +463,39 @@ fn a_refused_deletion_is_reported(focused: bool) {
     }
     assert_eq!(app.last_notice(), Some(REMOVAL_REFUSED));
     assert_eq!(app.queue.text_messages(), [KEPT_PROMPT]);
+}
+
+/// The journal refuses a `/compact` removal here, which leaves the entry.
+#[test_case(false; "pop")]
+#[test_case(true; "enter")]
+fn a_refused_compact_deletion_is_reported(focused: bool) {
+    let (mut app, entered, _release) = preparing_app();
+    type_and_submit(&mut app, RUNNING_PROMPT);
+    wait_for_receiver(&entered, "the first turn");
+    let actor = root_actor(&app);
+    actor.push_compact(app.run_id, None).unwrap();
+    let journal = app
+        .command_runtime
+        .target_agent(&app.command_target)
+        .unwrap()
+        .manager()
+        .journal();
+    let reservation = journal.incarnation(actor.agent_id()).reservation;
+    journal.set_incarnation(actor.agent_id(), reservation.wrapping_add(1));
+
+    if focused {
+        app.queue.set_focus_at(0);
+        app.update(Msg::Key(key(KeyCode::Enter)));
+    } else {
+        app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
+    }
+    assert_eq!(app.last_notice(), Some(REMOVAL_REFUSED));
+    assert_eq!(app.queue.len(), 1);
+}
+
+#[test]
+fn deleting_from_an_empty_queue_says_nothing() {
+    let (mut app, _entered, _release) = preparing_app();
+    app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
+    assert_eq!(app.last_notice(), None);
 }
