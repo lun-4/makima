@@ -1170,7 +1170,7 @@ fn ui_submission_fires_one_turn_start() {
             async {
                 loop {
                     match lifecycle.recv_async().await {
-                        Ok(makima_agent::actor::ActorEvent::End(_)) => break,
+                        Ok(makima_agent::actor::ActorEvent::End { .. }) => break,
                         Ok(_) => {}
                         Err(_) => break,
                     }

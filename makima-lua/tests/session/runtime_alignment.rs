@@ -989,7 +989,9 @@ fn lua_shared_turn_preserves_tool_group_wrapper_and_usage_once() {
             .observed
             .iter()
             .filter_map(|event| match event {
-                ActorEvent::End(ended) if ended.outcome.turn_id() == result.outcome.turn_id() => {
+                ActorEvent::End { result: ended, .. }
+                    if ended.outcome.turn_id() == result.outcome.turn_id() =>
+                {
                     Some(ended)
                 }
                 _ => None,
@@ -1201,7 +1203,7 @@ impl ActorProbe {
             let mut ended = false;
             loop {
                 let event = self.events.recv_async().await.unwrap();
-                ended |= matches!(event, ActorEvent::End(_));
+                ended |= matches!(event, ActorEvent::End { .. });
                 let idle = ended && matches!(event, ActorEvent::Idle { .. });
                 self.observed.push(event);
                 if idle {
