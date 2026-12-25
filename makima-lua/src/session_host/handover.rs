@@ -39,6 +39,7 @@ pub(super) const NOT_SAVED: &str = "it could not be saved";
 const STORE_BUSY: &str = "its storage did not come to rest";
 const LEASE_GONE: &str = "another makima has it";
 const CLAIM_LATE: &str = "the daemon did not answer in time";
+const OTHER_STORE: &str = "the daemon saves its sessions in another database";
 const OTHER_SESSION: &str = "another session that opens or closes";
 const HANDOVER_LOST: &str = "nobody knows whether the daemon has the session, leaving it to it";
 /// How often a tab looks again for what no event tells of.
@@ -367,10 +368,8 @@ fn switch(
         custody.settle(false);
         Switched::Back(reason)
     };
-    match claim_in_time(&new, lease) {
-        Ok(true) => {}
-        Ok(false) => return back(LEASE_GONE.to_owned()),
-        Err(reason) => return back(reason),
+    if let Err(reason) = claim_in_time(&old, &new, lease) {
+        return back(reason);
     }
     halt_at("claimed");
     let adopted = beating(&*new, lease, || successor.adopt(adoption));
@@ -399,19 +398,46 @@ fn switch(
     switched
 }
 
-/// Whether {store} has the lease for its connection now. An answer that comes
-/// late is no use: the lease would look stale by then.
-fn claim_in_time(store: &Arc<dyn Store>, lease: &LeaseToken) -> Result<bool, String> {
-    let (reply, claimed) = mpsc::sync_channel(1);
-    let (store, lease) = (Arc::clone(store), lease.clone());
+/// Gets the lease for the connection of {new}. An answer that comes late is no
+/// use: the lease would look stale by then.
+fn claim_in_time(
+    old: &Arc<dyn Store>,
+    new: &Arc<dyn Store>,
+    lease: &LeaseToken,
+) -> Result<(), String> {
+    // Without room for an answer, so that sending one fails once nobody waits.
+    let (reply, claimed) = mpsc::sync_channel(0);
+    let (old, new, lease) = (Arc::clone(old), Arc::clone(new), lease.clone());
     thread::spawn(move || {
-        let _ = reply.send(store.claim(&lease.session_id, lease.pid, Some(&lease)));
+        let claimed = claim(&*old, &*new, &lease);
+        let is_won = claimed.is_ok();
+        if reply.send(claimed).is_err()
+            && is_won
+            // The session stayed here, and the end of {new} would take its lease along.
+            && let Err(error) = old.claim(&lease.session_id, lease.pid, Some(&lease))
+        {
+            error!(session = lease.session_id, %error, "lease not taken back from the daemon");
+        }
     });
-    match claimed.recv_timeout(CLAIM_LIMIT) {
-        Ok(Ok(won)) => Ok(won.is_some()),
-        Ok(Err(StoreError::Disconnected)) => Err(DAEMON_LEFT.to_owned()),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err(CLAIM_LATE.to_owned()),
+    let claimed = claimed.recv_timeout(CLAIM_LIMIT);
+    claimed.unwrap_or_else(|_| Err(CLAIM_LATE.to_owned()))
+}
+
+/// A claim says nothing about the session: it would also give out a lease on
+/// one that {new} never saw. Nobody writes to it meanwhile.
+fn claim(old: &dyn Store, new: &dyn Store, lease: &LeaseToken) -> Result<(), String> {
+    let told = |error| match error {
+        StoreError::Disconnected => DAEMON_LEFT.to_owned(),
+        error => error.to_string(),
+    };
+    let session = &lease.session_id;
+    let here = old.journal_head(session).map_err(told)?;
+    if here.is_none() || new.journal_head(session).map_err(told)? != here {
+        return Err(OTHER_STORE.to_owned());
+    }
+    match new.claim(session, lease.pid, Some(lease)).map_err(told)? {
+        Some(_) => Ok(()),
+        None => Err(LEASE_GONE.to_owned()),
     }
 }
 
@@ -436,10 +462,13 @@ fn beating<T: Send>(store: &dyn Store, lease: &LeaseToken, work: impl FnOnce() -
 mod tests {
     use std::sync::Mutex;
 
+    use event_listener::EventListener;
     use makima_storage::StateDir;
     use makima_storage::store::fault::FaultStore;
-    use makima_storage::store::{SqliteStore, install};
+    use makima_storage::store::{CwdKey, NewSession, RecordIn, SqliteStore, install};
+    use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
 
@@ -447,6 +476,72 @@ mod tests {
     const PID: u32 = 7;
     const REASON: &str = "no room";
     const DAEMON: &str = "daemon";
+    const LOG_VERSION: u32 = 4;
+
+    fn publish(store: &dyn Store, lease: &LeaseToken) {
+        let head = NewSession {
+            id: lease.session_id.clone(),
+            cwd: CwdKey::new("/"),
+            parent_id: None,
+            model: "{}".to_owned(),
+            log_version: LOG_VERSION,
+            created_at: 1,
+        };
+        store
+            .publish_session(lease, head, 0, vec![title()])
+            .unwrap();
+    }
+
+    fn title() -> RecordIn {
+        RecordIn {
+            kind: "meta".to_owned(),
+            payload: json!({ "t": "meta", "title": "", "updated_at": 1 }).to_string(),
+        }
+    }
+
+    /// The store over a connection of its own, whose claim waits for {may_claim}. Its end lets go
+    /// of what it claimed last, as the server does.
+    struct Connection {
+        store: Arc<SqliteStore>,
+        lease: LeaseToken,
+        may_claim: flume::Receiver<()>,
+        _over: flume::Sender<()>,
+    }
+
+    impl Drop for Connection {
+        fn drop(&mut self) {
+            self.store.release_as(&self.lease, DAEMON).unwrap();
+        }
+    }
+
+    macro_rules! over_the_connection {
+        ($($kind:ident $name:ident($($arg:ident: $ty:ty),*) -> $ok:ty;)*) => {
+            $(fn $name(&self, $($arg: $ty),*) -> Result<$ok, StoreError> {
+                let is_claim = stringify!($name) == "claim";
+                if is_claim {
+                    let _ = self.may_claim.recv();
+                }
+                let answer = self.store.as_ref().$name($($arg),*);
+                if is_claim {
+                    let lease = Some(&self.lease);
+                    self.store.claim_as(SESSION, PID, lease, DAEMON).unwrap();
+                }
+                answer
+            })*
+        };
+    }
+
+    impl Store for Connection {
+        makima_storage::store_methods!(over_the_connection);
+
+        fn status(&self) -> StoreStatus {
+            self.store.status()
+        }
+
+        fn subscribe_status(&self) -> EventListener {
+            self.store.subscribe_status()
+        }
+    }
 
     /// The daemon's connection, which holds leases under a name of its own.
     struct Fake {
@@ -484,6 +579,7 @@ mod tests {
             let state = StateDir::from_path(dir.path().to_path_buf());
             install(&state, Arc::clone(&old));
             let lease = old.claim(SESSION, PID, None).unwrap().unwrap();
+            publish(&*old, &lease);
             let custody = Arc::<Custody>::default();
             assert!(matches!(custody.ask(), Asking::Asked(_)));
             assert!(custody.begin());
@@ -557,6 +653,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old = Arc::new(SqliteStore::open(dir.path()).unwrap());
         let lease = old.claim(SESSION, PID, None).unwrap().unwrap();
+        publish(&*old, &lease);
         let store = {
             let state = StateDir::from_path(dir.path().to_path_buf());
             install(&state, Arc::clone(&old) as Arc<dyn Store>);
@@ -586,6 +683,71 @@ mod tests {
             "it is still held"
         );
         makima_storage::store::uninstall(&store);
+    }
+
+    /// The daemon's claim lands after this gave up on it and took the lease back.
+    #[test]
+    fn a_claim_that_comes_late_leaves_the_session_its_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let old = Arc::new(SqliteStore::open(dir.path()).unwrap());
+        install(&state, Arc::clone(&old) as Arc<dyn Store>);
+        let lease = old.claim(SESSION, PID, None).unwrap().unwrap();
+        publish(&*old, &lease);
+        let custody = Custody::default();
+        assert!(matches!(custody.ask(), Asking::Asked(_)) && custody.begin());
+        let (claim, may_claim) = flume::bounded::<()>(1);
+        let (over, connection_over) = flume::bounded::<()>(0);
+        let fake = Fake {
+            store: Arc::new(Connection {
+                store: Arc::clone(&old),
+                lease: lease.clone(),
+                may_claim,
+                _over: over,
+            }),
+            answer: Mutex::default(),
+            meanwhile: Box::new(|| {}),
+        };
+        let adoption = Adoption {
+            lease: lease.clone(),
+            cwd: String::new(),
+        };
+        let switched = switch(&state.swap_store().unwrap(), &fake, &adoption, &custody);
+        assert!(matches!(switched, Switched::Back(reason) if reason == CLAIM_LATE));
+        drop(fake);
+
+        claim.send(()).unwrap();
+        let _ = connection_over.recv();
+
+        let head = old.journal_head(SESSION).unwrap().unwrap();
+        old.append(&lease, SESSION, head.next_ord, vec![title()])
+            .unwrap();
+        makima_storage::store::uninstall(&state);
+    }
+
+    /// The daemon could never open it, and what is said from then on would be saved nowhere.
+    #[test_case(false ; "that_does_not_know_the_session")]
+    #[test_case(true ; "that_has_another_state_of_it")]
+    fn a_daemon_with_another_database_does_not_get_the_session(knows_it: bool) {
+        let mut fixture = Fixture::new();
+        let other = tempfile::tempdir().unwrap();
+        let theirs = SqliteStore::open(other.path()).unwrap();
+        if knows_it {
+            let lease = theirs.claim(SESSION, PID, None).unwrap().unwrap();
+            publish(&theirs, &lease);
+            theirs.release(&lease).unwrap();
+            let head = fixture.old.journal_head(SESSION).unwrap().unwrap();
+            fixture
+                .old
+                .append(&fixture.lease, SESSION, head.next_ord, vec![title()])
+                .unwrap();
+        }
+        fixture.new = Arc::new(theirs);
+        let switched = fixture.switch(Ok(()), || panic!("the daemon hears of the lease"));
+        assert!(matches!(switched, Switched::Back(reason) if reason == OTHER_STORE));
+        assert!(fixture.is_on(&fixture.old));
+        assert!(!fixture.new.open_elsewhere(SESSION, None).unwrap());
+        assert!(!fixture.custody.is_daemons());
     }
 
     /// It may be the daemon's by now, so nothing goes back.
