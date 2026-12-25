@@ -3385,9 +3385,13 @@ impl App {
         }
         // The body shows what a hook held back, so it goes from the screen even
         // when the run is over or its agent is closed.
-        if let AgentEvent::ToolBodyCleared { call } = &envelope.event {
-            if let Some(chat) = self.chat_with_call(&call.id) {
-                chat.handle_event(envelope.event, None);
+        if let AgentEvent::ToolBodyCleared { .. } = &envelope.event {
+            let index = match &envelope.subagent {
+                Some(subagent) => self.agent_chat_index.get(&subagent.agent_id).copied(),
+                None => Some(0),
+            };
+            if let Some(index) = index {
+                self.chats[index].handle_event(envelope.event, None);
             }
             return vec![];
         }

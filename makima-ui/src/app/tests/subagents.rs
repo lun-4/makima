@@ -1282,9 +1282,14 @@ fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
 
 /// A closed agent gets no more events, and what its last call drew stays to be
 /// read. Not what a hook held back.
+/// The main chat has a call with the same id, which keeps its body.
 #[test]
 fn a_closed_subagent_shows_no_body_that_was_cleared() {
     let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let (_main_body, events) = secret_drawn_by(&CallRef::outermost("call"));
+    for event in events {
+        app.update(agent_msg_with_run_id(event, app.run_id));
+    }
     let agent_id = app.chats[app.active_chat].agent_id.unwrap();
     let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
     let msg = |event| {
@@ -1308,6 +1313,9 @@ fn a_closed_subagent_shows_no_body_that_was_cleared() {
 
     let screen = rendered(&mut app);
     assert!(!screen.contains(DRAWN_SECRET), "{screen}");
+    app.active_chat = 0;
+    let _ = app.tick_at(Instant::now());
+    assert!(rendered(&mut app).contains(DRAWN_SECRET));
 }
 
 #[test]

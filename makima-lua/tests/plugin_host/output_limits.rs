@@ -784,6 +784,41 @@ fn a_cancelled_call_leaves_no_unfiltered_body(tool: &'static str, input: fn(&str
 }
 
 #[cfg(unix)]
+#[test]
+fn a_hook_that_changes_nothing_leaves_the_body() {
+    let (reg, host) = builtins_host();
+    host.load_source(
+        "probe_pass",
+        r#"makima.api.set_slot("tool.bash.output", function(prev, out, ctx)
+            return prev(out, ctx)
+        end)"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let (events_tx, events) = flume::unbounded();
+    ctx.event_tx = EventSender::new(events_tx);
+
+    let done = block_on(run_as(
+        OFFLOAD_HOOK_ID.to_owned(),
+        "bash",
+        &json!({ "command": BASH_PROBE_COMMAND }),
+        &ctx,
+        CallOrigin::Model,
+    ));
+
+    let mut shown = HashMap::new();
+    bodies_left(&events, &mut shown);
+    assert!(done.output.as_text().contains(BASH_PARTIAL_PROBE));
+    assert!(
+        shown.values().any(|text| text.contains(BASH_PARTIAL_PROBE)),
+        "{shown:?}"
+    );
+}
+
+#[cfg(unix)]
 const HOOK_NEEDLE: &str = "needle-in-the-middle";
 #[cfg(unix)]
 const HOOK_FOUND: &str = "the hook found it";
