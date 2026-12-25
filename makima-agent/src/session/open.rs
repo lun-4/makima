@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use makima_config::SessionDefaults;
 use makima_domain::LockExt;
 use makima_domain::ModelId;
-use makima_domain::id::{AgentId, MakimaId, SessionRef};
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ProviderRegistry};
 use makima_storage::StateDir;
@@ -23,7 +23,6 @@ use tracing::warn;
 
 use super::defaults;
 use crate::actor::PreparedTransactionSnapshot;
-use crate::calls::CallScope;
 use crate::cancel::SessionCancellation;
 use crate::command::SessionCommandHost;
 use crate::headless::{
@@ -160,11 +159,6 @@ impl SessionHandle {
         if let Some(start) = self.start.lock_unpoisoned().take() {
             let _ = start.try_send(());
         }
-    }
-
-    /// See [`AgentManagerHandle::running_calls`].
-    pub fn running_calls(&self) -> Vec<(AgentId, Arc<CallScope>)> {
-        self.manager.running_calls()
     }
 
     pub fn runner_start_is_pending(&self) -> bool {
