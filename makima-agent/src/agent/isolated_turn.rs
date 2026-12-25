@@ -91,7 +91,7 @@ impl IsolatedPrompt {
             .as_deref()
             .map_or_else(default, str::to_owned);
         if let Some(append) = &self.append_text {
-            system.push('\n');
+            system.push_str("\n\n");
             system.push_str(append);
         }
         system
@@ -352,6 +352,22 @@ mod tests {
         thinking: ThinkingConfig::Effort(Effort::High),
         fast: true,
     };
+
+    #[test_case(None, SYSTEM ; "default")]
+    #[test_case(Some("other"), "other" ; "replaced")]
+    fn appended_text_is_a_section_of_its_own(replaced: Option<&str>, system: &str) {
+        const APPENDED: &str = "Answer in French.";
+        let prompt = IsolatedPrompt {
+            override_text: replaced.map(Into::into),
+            append_text: Some(APPENDED.into()),
+            modes: Arc::new(ModeRegistry::builtin()),
+            session_id: None,
+        };
+        assert_eq!(
+            prompt.compose(|| SYSTEM.into()),
+            format!("{system}\n\n{APPENDED}")
+        );
+    }
 
     enum ProviderOutcome {
         Success,

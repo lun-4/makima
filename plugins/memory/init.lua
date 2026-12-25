@@ -43,7 +43,7 @@ makima.api.register_prompt_hint({
     if not tag_line then
       return nil
     end
-    return "Memory tags (memory tool, `read tags=[...]`): " .. tag_line
+    return "\n\nMemory tags (memory tool, `read tags=[...]`): " .. tag_line .. "\n"
   end,
 })
 

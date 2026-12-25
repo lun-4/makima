@@ -337,6 +337,7 @@ mod tests {
         assert!(prompt.contains("AUDIT_DIRECTIVE"));
     }
 
+    /// Also when an extra brings line breaks of its own.
     #[test_case("", "- Date: {date}" ; "without_project_instructions")]
     #[test_case("\nProject instructions here", "Project instructions here" ; "with_project_instructions")]
     #[test_case("\nProject instructions here\n", "Project instructions here" ; "that_end_a_line")]
@@ -352,7 +353,7 @@ mod tests {
             crate::prompt::SlotEntry {
                 plugin: Arc::from("memory"),
                 name: "default".into(),
-                content: EXTRA.into(),
+                content: format!("\n\n{EXTRA}\n"),
             },
         );
         let modes = crate::ModeRegistry::builtin();

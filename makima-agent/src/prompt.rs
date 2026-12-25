@@ -230,7 +230,7 @@ fn render_slot(slots: &ResolvedSlots, prompt: PromptId, slot: Slot, vars: &Vars)
         SlotKind::Aggregate => {
             let mut parts = Vec::new();
             for entry in entries {
-                parts.push(entry.content.as_str());
+                parts.push(entry.content.trim_matches('\n'));
             }
             parts.join("\n")
         }
