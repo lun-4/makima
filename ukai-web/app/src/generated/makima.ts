@@ -538,6 +538,8 @@ export const SESSION_ROOT = "_makima/session/root";
 
 export const SESSION_SYNC = "_makima/session/sync";
 
+export const SESSION_FLUSH = "_makima/session/flush";
+
 export const SESSION_INPUT = "_makima/session/input";
 
 export const SESSION_CONFIG = "_makima/session/config";
@@ -1312,6 +1314,7 @@ export type Requests = {
   "_makima/shutdown": null;
   "_makima/journal/replay": SessionParams;
   "_makima/session/sync": SessionParams;
+  "_makima/session/flush": SessionParams;
   "_makima/session/configure": ConfigureParams;
   "_makima/session/interrupted": SessionParams;
   "_makima/session/plan": PlanParams;
@@ -1356,6 +1359,7 @@ export type Answers = {
   "_makima/shutdown": ShutdownResult;
   "_makima/journal/replay": SubscribeResult;
   "_makima/session/sync": null;
+  "_makima/session/flush": null;
   "_makima/session/configure": Configured;
   "_makima/session/interrupted": Interrupted;
   "_makima/session/plan": null;

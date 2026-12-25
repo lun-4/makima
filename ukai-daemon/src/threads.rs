@@ -417,13 +417,18 @@ impl Threads {
         Ok(worker.open(&params).await?)
     }
 
-    /// Returns once the message is with the agent.
+    /// Returns once the message is with the agent and saved.
     pub async fn prompt(&self, session_id: &str, text: String) -> Result<(), ThreadError> {
         let thread = self.find(session_id)?;
-        let _gate = thread.gate.lock().await;
-        let worker = self.ensure(&thread).await?;
-        thread.activity.touch();
-        Ok(worker.prompt(session_id, text).await?)
+        let worker = {
+            let _gate = thread.gate.lock().await;
+            let worker = self.ensure(&thread).await?;
+            thread.activity.touch();
+            worker.prompt(session_id, text).await?;
+            worker
+        };
+        // Without the gate: a store that fails must not keep anybody from stopping the thread.
+        Ok(worker.saved(session_id).await?)
     }
 
     /// Only the worker of a session writes into it, so there has to be one.

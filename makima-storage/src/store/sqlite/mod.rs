@@ -522,6 +522,20 @@ impl SqliteStore {
         *self.claim_fault.lock_unpoisoned() = error;
     }
 
+    /// Whether every attempt to save a record with `text` fails from now on, whoever makes it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_saving(&self, text: &str, fails: bool) -> Result<(), StoreError> {
+        let sql = match fails {
+            true => format!(
+                "CREATE TRIGGER out_of_order BEFORE INSERT ON records
+                 WHEN instr(NEW.payload, '{text}')
+                 BEGIN SELECT RAISE(ABORT, 'out of order'); END"
+            ),
+            false => "DROP TRIGGER out_of_order".to_owned(),
+        };
+        self.write(|tx| Ok(tx.execute_batch(&sql)?))
+    }
+
     /// Runs a begun rewrite to its end in chunk transactions.
     fn finish_rewrite(&self, session_id: &str) -> Result<AppendAck, StoreError> {
         loop {

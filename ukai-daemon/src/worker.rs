@@ -34,8 +34,9 @@ use makima_protocol::{
     launch::{Launched, Listening},
     method::{
         ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, Method, NOTIFY, QUESTION, RequestMethod,
-        SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_CONFIGURE, SESSION_INPUT, SESSION_OPEN,
-        SESSION_STATE, SESSION_SYNC, SESSION_TITLE, SHUTDOWN, SUBSCRIBE, notice, read,
+        SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_CONFIGURE, SESSION_FLUSH, SESSION_INPUT,
+        SESSION_OPEN, SESSION_STATE, SESSION_SYNC, SESSION_TITLE, SHUTDOWN, SUBSCRIBE, notice,
+        read,
     },
     rpc::{CodecError, Message, Notification, Request, RequestId, RpcError},
     session::{OpenParams, OpenedSession, ShutdownResult},
@@ -272,6 +273,14 @@ impl Worker {
             AdmissionOutcome::Admitted(_) => self.settle(session_id).await,
             AdmissionOutcome::Refused(reason) => Err(WorkerError::PromptRefused(reason)),
         }
+    }
+
+    /// Returns once everything that happened in the session so far is saved, so that a worker which
+    /// crashes after that has lost none of it.
+    pub(crate) async fn saved(&self, session_id: &str) -> Result<(), WorkerError> {
+        self.control
+            .request::<SESSION_FLUSH>(&named(session_id))
+            .await
     }
 
     pub(crate) async fn request<M: RequestMethod>(

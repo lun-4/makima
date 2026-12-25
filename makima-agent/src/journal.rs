@@ -1231,7 +1231,18 @@ impl SessionJournal {
         self.lock().writer.is_some()
     }
 
+    /// Resolves once every change so far is saved, or with the error of a write that fails, also
+    /// while its retry waits.
     pub async fn flush(&self) -> Result<(), String> {
+        self.write_out(SessionWriter::drained).await
+    }
+
+    /// Like [`Self::flush`], but waits for the retries, and fails only once the writer gave up.
+    pub async fn settle(&self) -> Result<(), String> {
+        self.write_out(SessionWriter::mark).await
+    }
+
+    async fn write_out(&self, saved: fn(&SessionWriter) -> Receipt) -> Result<(), String> {
         if !self.persistent {
             return Ok(());
         }
@@ -1249,7 +1260,7 @@ impl SessionJournal {
                     .all(|entry| entry.snapshot.revision > target)
                 {
                     Self::emit_unwritten(&mut state);
-                    Some(state.writer.as_ref().map(SessionWriter::drained))
+                    Some(state.writer.as_ref().map(saved))
                 } else {
                     None
                 }
