@@ -900,8 +900,8 @@ async fn perform(
     let changes_directory = request.is(Mark::ChangesDirectory);
     let answer = match request {
         Request::ListNodes {} => ask::ListNodes::written(mesh.nodes()),
-        Request::Invite {} => ask::Invite::written(mesh.invite(client.and(None))),
-        Request::Enroll { ticket } => ask::Enroll::written(mesh.enroll(&ticket, client.and(None))?),
+        Request::Invite {} => ask::Invite::written(mesh.invite(client)),
+        Request::Enroll { ticket } => ask::Enroll::written(mesh.enroll(&ticket, client)?),
         Request::RevocationImpactOf {
             node,
             keep_nodes,
