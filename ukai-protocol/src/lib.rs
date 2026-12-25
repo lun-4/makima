@@ -275,6 +275,9 @@ pub struct NodeInfo {
     /// A phone or a browser. It shows threads and runs none.
     #[serde(default)]
     pub client_only: bool,
+    /// Why nothing can be asked of it although it is connected. It counts as offline then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// What a machine or a phone needs to become one of the user's devices.

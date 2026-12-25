@@ -215,7 +215,7 @@ class ClientTest {
     @Test
     fun a_filter_goes_with_its_last_thread_and_can_be_taken_away_until_then() {
         val project = Project("p", "app", "m", "/", emptyList(), emptyList(), emptyList())
-        val machine = Machine("m", "desk", true, false, true, false)
+        val machine = Machine("m", "desk", true, false, true, false, null)
         val other = thread("other", ThreadState.Idle)
         val inProject = thread(THREAD, ThreadState.Idle).copy(project = project.id)
         val world = World(listOf(machine), listOf(project), listOf(inProject, other))

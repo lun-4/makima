@@ -462,6 +462,7 @@ pub struct Machine {
     pub is_client: bool,
     pub answers: bool,
     pub is_this_device: bool,
+    pub problem: Option<String>,
 }
 
 #[uniffi::remote(Record)]

@@ -61,6 +61,8 @@ record! {
         pub(crate) is_this = "this": bool,
         /// It shows threads and runs none. Machines from before there were any do not say it.
         pub(crate) is_client = "client_only": bool = default,
+        /// Why it counts as offline, if it is connected.
+        pub(crate) problem: Option<String> = default,
     }
 }
 
@@ -2249,6 +2251,7 @@ mod tests {
             is_online: true,
             is_this: true,
             is_client: false,
+            problem: None,
         };
         assert_read(&written, expected);
     }
@@ -2263,6 +2266,7 @@ mod tests {
             online: is_online,
             this: is_this,
             client_only: is_client,
+            problem: is_client.then(|| TOKEN.to_owned()),
         };
         let expected = Node {
             id: NODE.to_owned(),
@@ -2270,6 +2274,7 @@ mod tests {
             is_online,
             is_this,
             is_client,
+            problem: is_client.then(|| TOKEN.to_owned()),
         };
         assert_read(&[written], vec![expected]);
     }

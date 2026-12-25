@@ -683,6 +683,8 @@ fn revocations_pass_between_versions(version: u32, says: &str) {
     while hear(&link)["type"] != "entries" {}
     assert!(sees_online(&mut at_desk, &id, false));
     let asked = Request::PromptThread {
+    let known = nodes(&mut at_desk).into_iter().find(|node| node.id == id);
+    assert_eq!(known.unwrap().problem.as_deref(), Some(says));
         machine: id.clone(),
         thread: SESSION.to_owned(),
         text: "hi".to_owned(),

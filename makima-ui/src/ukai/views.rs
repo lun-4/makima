@@ -346,6 +346,7 @@ fn machine_rows(world: &World, width: u16) -> Vec<Line<'static>> {
                 (true, _) => ("this machine", t.item_desc),
                 (_, true) if node.is_client => ("phone, online", t.todo_completed),
                 (_, false) if node.is_client => ("phone, away", t.tool_dim),
+                (_, false) if node.problem.is_some() => ("other version", t.tool_dim),
                 (_, true) => ("online", t.todo_completed),
                 (_, false) => ("offline", t.tool_dim),
             };
@@ -355,9 +356,13 @@ fn machine_rows(world: &World, width: u16) -> Vec<Line<'static>> {
                 &node.id
             };
             let id_width = if width < WIDE { SHORT_ID as u16 } else { 64 };
+            let name = match &node.problem {
+                Some(problem) => format!("{} · {problem}", node.name),
+                None => node.name.clone(),
+            };
             row(
                 vec![
-                    Cell::rest(node.name.clone(), t.item),
+                    Cell::rest(name, t.item),
                     Cell::fixed(state, style, 14),
                     Cell::fixed(id, t.tool_dim, id_width),
                 ],

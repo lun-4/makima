@@ -62,7 +62,7 @@ fun MachinesScreen(client: Client, back: () -> Unit, forget: () -> Unit) {
 }
 
 private fun linkWords(contact: Contact?, machine: Machine): String = when {
-    !machine.isOnline -> "offline"
+    !machine.isOnline -> machine.problem ?: "offline"
     contact is Contact.Connected && contact.machine == machine.id ->
         if (contact.isDirect) "connected directly" else "connected through a relay"
     else -> "online"

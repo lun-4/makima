@@ -57,6 +57,7 @@ fn machine(id: &str, name: &str, answers: bool) -> Machine {
         is_client: false,
         answers,
         is_this_device: false,
+        problem: None,
     }
 }
 

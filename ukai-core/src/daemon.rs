@@ -457,6 +457,7 @@ impl Part for Daemon {
                 is_client: node.is_client,
                 answers: node.is_this,
                 is_this_device: known.node.as_ref() == Some(&node.id),
+                problem: node.problem.clone(),
             });
             views.push(View::Machines(machines.collect()));
         }

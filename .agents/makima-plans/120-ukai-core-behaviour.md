@@ -39,6 +39,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **lists-6** To stop or delete a thread goes to its machine. An error is told.
 - **lists-7** Once a machine is shut out, a notice says so with its name. An error is told.
 - **lists-8** Only the connection with the lists takes pushes. Those of threads and questions say `ignores_pushes` in their hello, since nobody would see a push there. *New.*
+- **lists-9** A machine that is connected and cannot be asked anything, because it has another version, is not online. The list says which side to update.
 
 ## Start
 
@@ -56,7 +57,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **follow-3** A replay from the start takes the place of what is shown once it is complete. If it breaks off, the user keeps seeing what was there. *W shows an empty thread meanwhile, and half of one after a break. New.*
 - **follow-4** After the log was rewritten (another `log_version`), what the journal has now is what is shown.
 - **follow-5** A link may break at any point: while opening, in a replay, in a resume, while live. The next try goes on from the same rules.
-- **follow-6** A thread on a machine that is off can be opened. It says `desk is offline` and opens once that is back. **ASK LUNA (3).** *A does this, W greys it out, T refuses with the reason.*
+- **follow-6** A thread on a machine that is off can be opened. It says `desk is offline` and opens once that is back. If the machine is connected and makima on one side is too old for the other, it says which one to update instead. **ASK LUNA (3).** *A does this, W greys it out, T refuses with the reason.*
 - **follow-7** When another client closed the session (`unsubscribed`), the thread is opened again. *W looks connected and hears nothing more.*
 - **follow-8** A deleted thread says that it is not there.
 - **follow-9** If the daemon cannot open it, its reason is shown, and it is tried again.

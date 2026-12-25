@@ -340,13 +340,13 @@ export function Machines({ ask }: { ask: Ask }) {
   return (
     <div className="cards">
       <ul className="rows">
-        {machines.map(({ id, name, is_online, is_client, answers }) => (
+        {machines.map(({ id, name, is_online, is_client, answers, problem }) => (
           <li key={id} className={is_online ? "" : "away"}>
             <span className="row-main">
               <span className="name">{name}</span>
               <span className="dim path">{id.slice(0, 16)}</span>
               <span className="state">
-                {[is_client && "phone", answers ? "answers here" : is_online ? "online" : "offline"]
+                {[is_client && "phone", answers ? "answers here" : is_online ? "online" : (problem ?? "offline")]
                   .filter(Boolean)
                   .join(", ")}
               </span>

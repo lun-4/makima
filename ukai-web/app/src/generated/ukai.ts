@@ -99,7 +99,7 @@ export type Takeover = { store_url: string; store_token: string };
 
 export type OfferedThread = { session: string; cwd: string; pid: number; port: number; token: string; lease_token: string; lease_pid: number; flags: Array<string> };
 
-export type NodeInfo = { id: string; name: string; online: boolean; this: boolean; client_only: boolean };
+export type NodeInfo = { id: string; name: string; online: boolean; this: boolean; client_only: boolean; problem?: string };
 
 export type Invitation = { ticket: string; url: string | null; qr: Array<string> };
 

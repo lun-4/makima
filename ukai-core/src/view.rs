@@ -92,6 +92,9 @@ pub struct Machine {
     /// The one that answers for all of them.
     pub answers: bool,
     pub is_this_device: bool,
+    /// Why nothing can be asked of it although it is connected, as when makima has to be updated
+    /// on it. It is not online then.
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

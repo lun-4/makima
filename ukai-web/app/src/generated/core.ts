@@ -156,7 +156,7 @@ export type Place =
   | { thread: { thread: string } }
   | "new_thread";
 
-export type Machine = { id: string; name: string; is_online: boolean; is_client: boolean; answers: boolean; is_this_device: boolean };
+export type Machine = { id: string; name: string; is_online: boolean; is_client: boolean; answers: boolean; is_this_device: boolean; problem: string | null };
 
 export type Revocation = { machine: string; name: string; fates: Array<Fate>; is_asking: boolean };
 

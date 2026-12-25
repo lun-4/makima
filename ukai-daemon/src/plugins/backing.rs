@@ -359,6 +359,7 @@ fn node(info: NodeInfo) -> Node {
         online,
         this,
         client_only: _,
+        problem: _,
     } = info;
     Node {
         id,

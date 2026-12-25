@@ -352,13 +352,15 @@ impl Mesh {
     }
 
     pub(crate) fn nodes(&self) -> Vec<NodeInfo> {
-        let online: BTreeSet<NodeId> = self
-            .connected
-            .lock_unpoisoned()
-            .iter()
-            .filter(|link| link.is_understood())
-            .map(|link| link.node)
-            .collect();
+        let mut online = BTreeSet::new();
+        let mut others = BTreeMap::new();
+        for link in &*self.connected.lock_unpoisoned() {
+            if link.is_understood() {
+                online.insert(link.node);
+            } else {
+                others.insert(link.node, link.version);
+            }
+        }
         let directory = self.state.directory();
         let known: BTreeMap<NodeId, &Node> = directory
             .live()
@@ -372,12 +374,17 @@ impl Mesh {
             .trusted()
             .map(|node| {
                 let entry = known.get(&node);
+                let name = entry.map_or_else(|| node.to_string(), |entry| entry.name.clone());
+                let is_online = node == self.state.node || online.contains(&node);
+                let version = others.get(&node).filter(|_| !is_online);
+                let problem = version.and_then(|version| other_version(*version, &name));
                 NodeInfo {
                     id: node.to_string(),
-                    name: entry.map_or_else(|| node.to_string(), |entry| entry.name.clone()),
-                    online: node == self.state.node || online.contains(&node),
+                    name,
+                    online: is_online,
                     this: node == self.state.node,
                     client_only: entry.is_some_and(|entry| entry.client_only),
+                    problem: problem.map(|problem| problem.to_string()),
                 }
             })
             .collect()

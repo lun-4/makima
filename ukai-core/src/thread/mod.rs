@@ -404,8 +404,14 @@ impl Thread {
             Err(reason) => return self.away(turn.now, reason.clone()),
         };
         if !is_online {
+            let mut nodes = turn.known.nodes.iter();
+            let problem = nodes.find(|node| node.id == machine);
+            let reason = problem.and_then(|node| node.problem.clone());
             let name = turn.known.machine_name(&machine).unwrap_or(&machine);
-            self.away(turn.now, format!("{name} is offline"));
+            self.away(
+                turn.now,
+                reason.unwrap_or_else(|| format!("{name} is offline")),
+            );
         } else if is_read_only {
             let ask = self.read_on(turn, &machine, None);
             let journal = Box::default();

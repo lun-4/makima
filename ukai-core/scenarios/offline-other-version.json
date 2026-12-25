@@ -1,0 +1,16 @@
+{
+  "about": "a machine that is connected and has another version of makima says which one to update",
+  "behaviour": ["lists-9", "follow-6"],
+  "steps": [
+    {"on": "main", "expect": {"method": "_ukai/nodes/list", "params": {}}, "as": "nodes"},
+    {"on": "main", "answer": "nodes", "result": [{"id": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "name": "desk", "online": true, "this": true, "client_only": false}, {"id": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "name": "laptop", "online": false, "this": false, "client_only": false, "problem": "laptop has an older version of ukai; update makima there"}]},
+    {"on": "main", "expect": {"method": "_ukai/projects/list", "params": {}}, "as": "projects"},
+    {"on": "main", "answer": "projects", "result": []},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "threads"},
+    {"on": "main", "answer": "threads", "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "machine": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "project": null, "cwd": "/w", "title": "New session", "updated_at": 1798140965, "state": {"state": "resting"}, "attached": 0, "jobs": 0, "online": false, "folder_missing": false}]},
+    {"see": {"machines": [{"name": "desk", "is_online": true}, {"name": "laptop", "is_online": false, "problem": "laptop has an older version of ukai; update makima there"}]}},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"link": {"state": "lost", "reason": "laptop has an older version of ukai; update makima there"}}}},
+    {"on": "thread", "never": {"method": "_ukai/thread/open"}}
+  ]
+}

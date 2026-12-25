@@ -74,7 +74,7 @@ object Sample {
     )
 
     private fun machine(id: String, name: String, isOnline: Boolean, isClient: Boolean = false, isThis: Boolean = false) =
-        Machine(id, name, isOnline, isClient, id == DESK, isThis)
+        Machine(id, name, isOnline, isClient, id == DESK, isThis, null)
 
     private fun thread(
         id: String,
