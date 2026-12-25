@@ -439,10 +439,21 @@ pub struct FloatConfigPatch {
 }
 
 pub enum WinEvent {
-    Key { key: String },
-    Resize { width: u16, height: u16 },
-    Paste { text: String },
-    Click { row: u16, col: u16 },
+    Key {
+        key: String,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+    },
+    Paste {
+        text: String,
+    },
+    /// `row` is a line of the buffer, `col` a column on the screen.
+    Click {
+        row: u32,
+        col: u16,
+    },
     Close,
 }
 

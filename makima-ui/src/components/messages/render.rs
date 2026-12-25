@@ -1,3 +1,5 @@
+use std::mem;
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -9,7 +11,9 @@ use ratatui_image::{
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
+use crate::components::scrollbar::saturating_u16;
 use crate::terminal_image::InlineImage;
+use crate::wrap;
 
 pub(super) struct RenderCursor {
     skip: u32,
@@ -34,17 +38,17 @@ impl RenderCursor {
 
     /// The rows to leave out at the top of an item of `height` rows, or `None`
     /// when the whole item is scrolled past.
-    fn skip_into(&mut self, height: u16) -> Option<u16> {
-        match u16::try_from(self.skip) {
-            Ok(skip) if skip < height => {
-                self.skip = 0;
-                Some(skip)
-            }
-            _ => {
-                self.skip -= u32::from(height);
-                None
-            }
+    fn skip_into(&mut self, height: u32) -> Option<u32> {
+        if self.skip >= height {
+            self.skip -= height;
+            return None;
         }
+        Some(mem::take(&mut self.skip))
+    }
+
+    /// How many of an item's `rows` fit below what is already drawn.
+    fn visible_rows(&self, rows: u32) -> u16 {
+        saturating_u16(rows).min(self.bottom.saturating_sub(self.y))
     }
 
     /// `visible` is false while an overlay covers the transcript. The encoded
@@ -69,13 +73,13 @@ impl RenderCursor {
         let height = image.height();
         let Some(protocol) = image.protocol(self.viewport.width) else {
             let fallback = image.fallback().map(Line::from);
-            self.render(fallback.as_slice(), height, None, false, frame);
+            self.render(fallback.as_slice(), height.into(), None, false, frame);
             return;
         };
-        let Some(skip) = self.skip_into(height) else {
+        let Some(skip) = self.skip_into(height.into()) else {
             return;
         };
-        let visible_rows = (height - skip).min(self.bottom.saturating_sub(self.y));
+        let visible_rows = self.visible_rows(u32::from(height) - skip);
         let area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_rows);
         if let SlicedProtocol::Sliced(rows) = protocol {
             // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
@@ -84,7 +88,7 @@ impl RenderCursor {
             // into the segments below. Placing each row ourselves cannot overdraw.
             for (offset, row) in rows
                 .iter()
-                .skip(usize::from(skip))
+                .skip(skip as usize)
                 .take(visible_rows as usize)
                 .enumerate()
             {
@@ -103,7 +107,7 @@ impl RenderCursor {
     pub fn render(
         &mut self,
         lines: &[Line<'static>],
-        h: u16,
+        h: u32,
         style: Option<Style>,
         highlight: bool,
         frame: &mut Frame,
@@ -114,17 +118,17 @@ impl RenderCursor {
         if self.past_bottom() {
             return;
         }
-        let visible_h = (h - skip).min(self.bottom.saturating_sub(self.y));
+        let visible_h = self.visible_rows(h - skip);
+        let (lines, scroll) = wrap::window(lines, self.viewport.width, skip, visible_h);
         let seg_area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_h);
-        let mut p = Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false });
+        let mut p = Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0));
         let mut base = style.unwrap_or_default();
         if highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
         p = p.style(base);
-        if skip > 0 {
-            p = p.scroll((skip, 0));
-        }
         frame.render_widget(p, seg_area);
         self.y += visible_h;
     }

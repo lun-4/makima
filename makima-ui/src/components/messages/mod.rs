@@ -17,7 +17,7 @@ use super::tool_display::{
 };
 use super::{
     AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, LabelOrigin, ToolRole, ToolStatus,
-    code_view::SectionFlags,
+    apply_scroll_delta, code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
 use crate::components::keybindings::key;
@@ -120,7 +120,7 @@ pub struct MessagesPanel {
     thinking_lines: i64,
     default_thinking_collapsed: bool,
     thinking_collapsed: bool,
-    streaming_thinking_height: u16,
+    streaming_thinking_height: u32,
     clock_format: ClockFormat,
     latest_version: LatestVersion,
     /// Last-seen reported latest version; drives the Lua-side version store and
@@ -772,10 +772,7 @@ impl MessagesPanel {
     }
 
     pub fn scroll(&mut self, delta: i32) {
-        self.set_scroll_top(
-            self.scroll_top
-                .saturating_add_signed(delta.saturating_neg()),
-        );
+        self.set_scroll_top(apply_scroll_delta(self.scroll_top, delta));
     }
 
     /// Always unpins, and the next `view` re-pins if this lands on the
@@ -815,7 +812,7 @@ impl MessagesPanel {
             .segments()
             .iter()
             .take(segment_index)
-            .map(|s| u32::from(s.height(width)))
+            .map(|s| s.height(width))
             .sum();
         self.set_scroll_top(offset);
     }
@@ -854,8 +851,7 @@ impl MessagesPanel {
         let (_, segment, start) = self.cache.segment_at_row(doc_row, self.viewport_width)?;
         let message = self.messages.get(segment.msg_index?)?;
         let agent = message.result_agent?;
-        let rel = u16::try_from(doc_row - start).ok()?;
-        let line = segment.source_line_at(rel, self.viewport_width)?;
+        let line = segment.source_line_at(doc_row - start, self.viewport_width)?;
         (line + 1 == segment.lines().len()).then_some(agent)
     }
 
@@ -870,8 +866,7 @@ impl MessagesPanel {
         let Some(tool_id) = segment.tool_id.as_deref() else {
             return self.messages.get(segment.msg_index?)?.agent_link;
         };
-        let rel = u16::try_from(doc_row - start).ok()?;
-        if segment.source_line_at(rel, self.viewport_width) != Some(0) {
+        if segment.source_line_at(doc_row - start, self.viewport_width) != Some(0) {
             return None;
         }
         self.messages
@@ -892,7 +887,7 @@ impl MessagesPanel {
         let Some((seg_idx, seg, seg_start)) = self.cache.segment_at_row(doc_row, width) else {
             return self.try_toggle_collapsed_thinking(doc_row, width);
         };
-        let rel = u16::try_from(doc_row - seg_start).unwrap_or(u16::MAX);
+        let rel = doc_row - seg_start;
         if !seg.images.is_empty() && rel >= seg.text_height(width) {
             return false;
         }
@@ -921,8 +916,8 @@ impl MessagesPanel {
                 }
                 let total = self
                     .last_total_lines
-                    .saturating_sub(u32::from(old_height))
-                    .saturating_add(u32::from(new_height));
+                    .saturating_sub(old_height)
+                    .saturating_add(new_height);
                 let max_scroll = total.saturating_sub(u32::from(self.viewport_height));
                 if self.scroll_top < max_scroll && (new_height > old_height || !expanding) {
                     self.auto_scroll = false;
@@ -933,7 +928,6 @@ impl MessagesPanel {
         };
 
         if self.has_snapshot(tool_id) {
-            let rel = u16::try_from(doc_row - seg_start).unwrap_or(u16::MAX);
             let buf_row = seg.source_line_at(rel, width).map_or(0, |l| seg.buf_row(l));
             if self.tool_in_progress(tool_id) {
                 self.lua_event_handle
@@ -1259,7 +1253,7 @@ impl MessagesPanel {
 
         let cached_count = self.cache.len();
         let spacer_lines: [Line<'static>; 1] = [Line::default()];
-        let mut streaming_heights: Vec<u16> = Vec::new();
+        let mut streaming_heights: Vec<u32> = Vec::new();
 
         let thinking_collapsed = self.streaming_thinking_collapsed();
         let collapsed_thinking_lines = if thinking_collapsed {
@@ -1293,7 +1287,7 @@ impl MessagesPanel {
             streaming_heights.push(crate::wrap::total_rows(lines, width));
         }
 
-        let streaming_sum: u32 = streaming_heights.iter().map(|&h| h as u32).sum();
+        let streaming_sum: u32 = streaming_heights.iter().sum();
         // The reflow window is picked from `scroll_top` and the bottom pin,
         // and the reflow changes the heights both are derived from: resolve
         // before to aim the window, and after to place the result.
@@ -1432,7 +1426,7 @@ impl MessagesPanel {
     }
 
     #[cfg(test)]
-    pub fn segment_heights(&self) -> Vec<u16> {
+    pub fn segment_heights(&self) -> Vec<u32> {
         let width = self.viewport_width;
         self.cache
             .segments()
@@ -1789,9 +1783,7 @@ impl MessagesPanel {
         let cached_height = self.cache.total_height(width);
         let spacer = if self.cache.len() > 0 { 1 } else { 0 };
         let thinking_start = cached_height + spacer;
-        if doc_row >= thinking_start
-            && doc_row < thinking_start + u32::from(self.streaming_thinking_height)
-        {
+        if doc_row >= thinking_start && doc_row < thinking_start + self.streaming_thinking_height {
             self.thinking_collapsed = !self.thinking_collapsed;
             self.anchor_thinking_click(thinking_start);
             return true;
@@ -2015,7 +2007,7 @@ impl MessagesPanel {
         // covering the viewport; counting from the segment's start instead
         // leaves stale segments on screen whenever `rel` exceeds the margin.
         let (start, above, below) = match anchor {
-            Some((i, rel)) => (i, margin, below.saturating_add(rel as u32)),
+            Some((i, rel)) => (i, margin, below.saturating_add(rel)),
             None => (self.cache.len().saturating_sub(1), below, below),
         };
         let len_before = self.cache.len();
@@ -2050,9 +2042,7 @@ impl MessagesPanel {
         if self.cache.get(seg_idx).is_some_and(|s| s.stale) {
             self.reflow_segment(seg_idx, width);
         }
-        self.cache
-            .get(seg_idx)
-            .map_or(0, |s| s.height(width) as u32)
+        self.cache.get(seg_idx).map_or(0, |s| s.height(width))
     }
 
     fn reflow_segment(&mut self, seg_idx: usize, width: u16) {

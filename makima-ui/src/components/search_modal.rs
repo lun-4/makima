@@ -6,7 +6,7 @@ use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
 use crate::components::list_view::{ListViewport, SearchLine, match_row, no_matches_line};
 use crate::components::modal::Modal;
-use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
+use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u32};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -212,7 +212,7 @@ impl SearchModal {
         self.viewport.select(index, len, len)
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         let len = self.matches().len();
         self.viewport.scroll_to(line, len);
     }
@@ -244,12 +244,12 @@ impl SearchModal {
         hits
     }
 
-    pub fn content_len(&self) -> u16 {
-        saturating_u16(self.matches().len())
+    pub fn content_len(&self) -> u32 {
+        saturating_u32(self.matches().len())
     }
 
-    pub fn scroll_line(&self) -> u16 {
-        saturating_u16(self.viewport.offset)
+    pub fn scroll_line(&self) -> u32 {
+        saturating_u32(self.viewport.offset)
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
@@ -264,14 +264,18 @@ impl SearchModal {
         let content_rows = if self.matches().is_empty() && !self.search.value().is_empty() {
             1
         } else {
-            saturating_u16(self.matches().len())
+            saturating_u32(self.matches().len())
         };
 
         let modal = Modal {
             title: MODAL_TITLE,
             size: &mut self.size,
         };
-        let (popup, inner) = modal.render(frame, area, content_rows.saturating_add(SEARCH_ROW));
+        let (popup, inner) = modal.render(
+            frame,
+            area,
+            content_rows.saturating_add(u32::from(SEARCH_ROW)),
+        );
         self.popup = popup;
         let viewport_h = inner.height.saturating_sub(SEARCH_ROW) as usize;
         self.viewport.height = viewport_h;
@@ -283,13 +287,13 @@ impl SearchModal {
         self.input_area = search_area;
         search_line().render(frame, search_area, &self.search);
 
-        let total = saturating_u16(self.matches().len());
-        if total > viewport_h as u16 {
+        let total = self.matches().len();
+        if total > viewport_h {
             self.scrollbar_hit = render_vertical_scrollbar(
                 frame,
                 list_area,
-                total.into(),
-                saturating_u16(self.viewport.offset).into(),
+                saturating_u32(total),
+                saturating_u32(self.viewport.offset),
             );
         }
 
@@ -387,7 +391,7 @@ mod tests {
         let generation = modal.publication.begin(query.clone());
         modal.publication.commit(generation, query, matches);
         modal.viewport.offset = count - 1;
-        assert_eq!(modal.scroll_line(), saturating_u16(count - 1));
+        assert_eq!(modal.scroll_line() as usize, count - 1);
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         terminal
@@ -395,13 +399,10 @@ mod tests {
                 modal.view(frame, frame.area());
             })
             .unwrap();
-        assert_eq!(modal.content_len(), u16::MAX);
+        assert_eq!(modal.content_len() as usize, count);
         assert!(modal.scrollbar_hit.is_some());
-        modal.scroll_to_line(u16::MAX);
-        assert_eq!(
-            modal.viewport.offset,
-            usize::from(u16::MAX).min(count - modal.viewport.height)
-        );
+        modal.scroll_to_line(u32::MAX);
+        assert_eq!(modal.viewport.offset, count - modal.viewport.height);
         assert_eq!(modal.matches().len(), count);
     }
 

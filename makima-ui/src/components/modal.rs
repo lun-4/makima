@@ -1,3 +1,4 @@
+use crate::components::scrollbar::saturating_u16;
 use crate::theme::{self, Theme};
 
 use makima_lua::WindowSize;
@@ -16,11 +17,11 @@ pub struct Modal<'a> {
 }
 
 impl Modal<'_> {
-    pub fn render(self, frame: &mut Frame, area: Rect, content_rows: u16) -> (Rect, Rect) {
+    pub fn render(self, frame: &mut Frame, area: Rect, content_rows: u32) -> (Rect, Rect) {
         let (width, height) = self.size.fit(
             area.width,
             area.height,
-            content_rows.saturating_add(CHROME_LINES),
+            saturating_u16(content_rows).saturating_add(CHROME_LINES),
         );
         let popup = centered(area, width, height);
 
@@ -60,10 +61,10 @@ pub(crate) fn panel_block(title: &str) -> Block<'static> {
 /// Rows `lines` fill when wrapped inside a panel `width` columns wide,
 /// border included.
 pub(crate) fn framed_height(lines: Vec<Line<'static>>, width: u16) -> u16 {
-    Paragraph::new(lines)
+    let rows = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
-        .line_count(width.saturating_sub(CHROME_LINES)) as u16
-        + CHROME_LINES
+        .line_count(width.saturating_sub(CHROME_LINES));
+    saturating_u16(rows).saturating_add(CHROME_LINES)
 }
 
 pub(crate) fn render_form(
