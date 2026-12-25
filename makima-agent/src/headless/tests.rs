@@ -12,8 +12,7 @@ use crate::mcp::{McpCommand, test_support::gated_session};
 use crate::prompt::{PromptId, Slot, SlotEntry};
 use crate::session::coordinator::tests::bind_initializing_actor;
 use crate::session::coordinator::{SessionCoordinatorParams, builtin_option_definitions};
-use crate::test_util::HANG_GUARD;
-use crate::test_util::MockBackend;
+use crate::test_util::{GateStore, HANG_GUARD, MockBackend};
 use crate::tools::QUESTION_TOOL_NAME;
 use crate::tools::offload::{OffloadBackend, OffloadError};
 use crate::{
@@ -23,9 +22,10 @@ use crate::{
 use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
+use makima_providers::test_util::noise_image;
 use makima_providers::{
-    ContentBlock, ImageMediaType, ImageSource, Invocation, InvocationPurpose, ProviderEvent,
-    RequestDelivery, Role, StopReason, StreamResponse, TokenUsage,
+    ContentBlock, Invocation, InvocationPurpose, ProviderEvent, RequestDelivery, Role, StopReason,
+    StreamResponse, TokenUsage, compress_image,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{
@@ -37,7 +37,7 @@ use makima_storage::session_state::{
     StoredStateRecord, StoredTurnOrigin,
 };
 use makima_storage::sessions::{SESSIONS_DIR, Session, offload_dir};
-use makima_storage::store::MAX_RECORD_BYTES;
+use makima_storage::store::{MAX_RECORD_BYTES, install};
 use makima_storage::test_util::test_record;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -55,6 +55,7 @@ const MCP_WIRE_TOOL: &str = "stub__tool";
 const FIRST_MESSAGE: &str = "hello";
 const JOINED_MESSAGE: &str = "and this";
 const OUTPUT_LINES: usize = 12;
+const IMAGE_SIDE: u32 = 64;
 const CHANGED_CWD: &str = "/tmp/changed";
 const PRESENTATION: u64 = 1;
 const HEADLESS_PROVIDER_ERROR: &str = "headless provider failed";
@@ -3662,16 +3663,23 @@ fn a_turn_continued_after_a_restart_shows_no_empty_message() {
 
 /// A resend saves the transcript in one record. One whose images pass the
 /// limit of a record is saved all the same, because the writer shrinks them.
+/// The store has a low limit here, as a debug build takes seconds to encode
+/// images over the real one.
 #[test]
 fn a_resend_with_more_images_than_a_record_holds_is_saved() {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
+        let store = storage.store().unwrap();
+        assert_eq!(store.max_write_bytes(), MAX_RECORD_BYTES);
+        let image = noise_image(IMAGE_SIDE, IMAGE_SIDE);
+        let limit = image.data.len() * 3 / 2;
+        let store = GateStore::new(store, |_| Ok(())).with_max_write_bytes(limit);
+        install(&storage, Arc::new(store));
         let mut session = answered_session(&storage);
         for _ in 0..2 {
-            let data = "A".repeat(MAX_RECORD_BYTES / 2 + 1);
-            let image = ImageSource::new(ImageMediaType::Png, data.into());
-            session.push_message(Message::user_with_images(FIRST.into(), vec![image]));
+            let images = vec![image.clone()];
+            session.push_message(Message::user_with_images(FIRST.into(), images));
             session.push_message(response(SECOND).message);
         }
         session.save(&storage).unwrap();
@@ -3690,16 +3698,20 @@ fn a_resend_with_more_images_than_a_record_holds_is_saved() {
         bounded(handle.task.cancel()).await;
         let saved = Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
         assert_eq!(saved.messages().len(), 8);
-        let images: usize = saved
+        let images: Vec<_> = saved
             .messages()
             .iter()
             .flat_map(|message| &message.content)
-            .map(|block| match block {
-                ContentBlock::Image { source } => source.data.len(),
-                _ => 0,
+            .filter_map(|block| match block {
+                ContentBlock::Image { source } => Some(source),
+                _ => None,
             })
-            .sum();
-        assert!(images < MAX_RECORD_BYTES);
+            .collect();
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().map(|image| image.data.len()).sum::<usize>() < limit);
+        for image in images {
+            assert!(compress_image(image, limit).is_some(), "unreadable image");
+        }
     });
 }
 
