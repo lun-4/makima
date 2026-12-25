@@ -407,9 +407,26 @@ impl Journal {
                     self.say(&agent, Some(id), message, change);
                 }
             }
-            Record::Compaction { agent, ids } => {
+            Record::Compaction {
+                agent,
+                ids,
+                messages,
+            } => {
                 let conversation = self.of(&agent);
                 conversation.failure = None;
+                let is_known = |id: &&String| conversation.known.contains_key(*id);
+                let known = ids.iter().take_while(is_known).count();
+                // What the model sums up gets new ids. A resend cuts the end off and keeps the rest.
+                if let Some(last) = known.checked_sub(1) {
+                    let kept = conversation.go_back(Some(&ids[last]));
+                    change.kept.push((agent.clone(), kept));
+                    let anew = ids.into_iter().zip(messages).skip(known);
+                    for (id, message) in anew {
+                        self.say(&agent, Some(id), message, change);
+                    }
+                    change.spoke.push(agent);
+                    return;
+                }
                 conversation.add(None, vec![note(SUMMARIZED.to_owned(), false)]);
                 // A fork may go back to what is left. It is not shown again.
                 for id in ids {

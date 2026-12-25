@@ -1,0 +1,18 @@
+{
+  "about": "what a stop took out of the queue does not come back a second time with its answer",
+  "behaviour": ["stop-5"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "waits"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"prompt": [{"type": "text", "text": "waits"}]}}, "as": "prompt"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/admitted", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "request": {"$id": "prompt"}, "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"admitted": {"presentation": 3, "starting": false}}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "waits", "goes_in": "next_step"}], "background_calls": 0}}},
+    {"user": "stop"},
+    {"on": "thread", "expect": {"method": "_makima/queue/remove"}, "as": "remove"},
+    {"on": "thread", "answer": "prompt", "result": {"stopReason": "cancelled", "_meta": {"dropped": true}}},
+    {"on": "thread", "answer": "remove", "result": {"removed": {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "waits", "goes_in": "next_step"}}},
+    {"see": {"thread": {"draft": {"text": "waits"}}}},
+    {"see": {"notices": []}}
+  ]
+}

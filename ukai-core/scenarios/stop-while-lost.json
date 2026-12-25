@@ -1,0 +1,11 @@
+{
+  "about": "a stop without a link says that it did not happen",
+  "behaviour": ["stop-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"user": "stop"},
+    {"see": {"notices": [{"text": {"has": "not connected"}, "is_error": true}]}}
+  ]
+}

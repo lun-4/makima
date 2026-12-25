@@ -1,0 +1,12 @@
+{
+  "about": "a thread that the machine cannot save says so until it can",
+  "behaviour": ["fail-7"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/state", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "yolo": false, "save_error": "the disk is full"}}},
+    {"see": {"thread": {"failure": {"has": "not saved: the disk is full"}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/state", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "yolo": false}}},
+    {"see": {"thread": {"failure": null}}}
+  ]
+}

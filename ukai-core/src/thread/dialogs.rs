@@ -75,6 +75,8 @@ pub(crate) enum Asked {
     Plan(String),
     Approved(String),
     Aside,
+    /// The user is done with the plan of this agent.
+    Edited(String),
     /// Only a failure is told.
     Told,
 }
@@ -658,9 +660,8 @@ impl Dialogs {
         if self.scene.path.is_none() {
             return out.notice(NO_PLAN.to_owned(), false);
         }
-        self.ask_agent(PLAN_EDIT, Asked::Told);
-        // It may be another one once the user is done.
-        self.plan().is_asked = false;
+        let agent = self.scene.agent.clone();
+        self.ask_agent(PLAN_EDIT, Asked::Edited(agent));
     }
 
     /// The daemon runs a worker for each thread, so the main agent cannot go on in a new one.
@@ -799,7 +800,7 @@ impl Dialogs {
                     Asked::Approved(agent) => {
                         self.plan_of(agent.clone()).approval = None;
                     }
-                    Asked::Plan(_) | Asked::Told => {}
+                    Asked::Plan(_) | Asked::Told | Asked::Edited(_) => {}
                 }
                 return Some(failed(failure));
             }
@@ -852,6 +853,7 @@ impl Dialogs {
                 }
                 self.id += 1;
             }
+            Asked::Edited(agent) => self.plan_of(agent).is_asked = false,
             Asked::Aside | Asked::Told => {}
         }
         None
@@ -864,7 +866,8 @@ impl Dialogs {
         self.todos.clear();
         for (_, plan) in &mut self.plans {
             plan.approval = None;
-            plan.is_asked = plan.text.is_some();
+            // Nobody hears any more whether the user edited it.
+            plan.is_asked = false;
         }
     }
 
@@ -876,6 +879,19 @@ impl Dialogs {
     }
 
     // What the user does
+
+    /// Whether nothing comes of it without a link. All else is lost with that but the plan, which can
+    /// be put away and prepared.
+    pub(crate) fn needs_the_worker(&self, id: u32, act: &DialogAction) -> bool {
+        let DialogAction::Choose { option } = act else {
+            return false;
+        };
+        let plans = self.plans.iter();
+        let mut plans = plans.filter(|(of, _)| *of == self.scene.agent);
+        let options = plans.next().map(|(_, plan)| self.plan_options(plan));
+        let choice = options.and_then(|options| Some(options.get(*option as usize)?.0));
+        self.id == id && !matches!(choice, Some(PlanChoice::Refine | PlanChoice::Parallel))
+    }
 
     pub(crate) fn act(&mut self, out: &mut Out, id: u32, act: DialogAction) {
         if self.told.is_none() || self.id != id {
@@ -1426,6 +1442,23 @@ mod tests {
         user.dialogs
             .have_servers(from_str(&servers("disabled")).unwrap());
         assert_eq!(user.sees().unwrap().options[0].is_on, Some(false));
+    }
+
+    #[test]
+    fn a_plan_is_read_again_once_it_was_edited() {
+        let mut user = User::new();
+        user.dialogs.follow(scene(true, false));
+        let about = Asked::Plan(AGENT.to_owned());
+        user.answer(about, Ok(json!({ "path": PATH, "content": PLAN })));
+        user.told();
+        user.dialogs.edit_plan(&mut user.out);
+        user.dialogs.follow(scene(true, false));
+        let mut told = user.told();
+        assert_eq!(told.remove(0).0, PLAN_EDIT);
+        assert_eq!(told, [], "the user has not written yet");
+        user.answer(Asked::Edited(AGENT.to_owned()), Ok(Value::Null));
+        user.dialogs.follow(scene(true, false));
+        assert_eq!(user.told()[0].0, PLAN_READ);
     }
 
     #[test]

@@ -31,6 +31,8 @@ pub(crate) struct Setups {
     /// Of agents that run.
     configs: BTreeMap<String, Raw>,
     allows_everything: bool,
+    /// Why the machine cannot save the thread.
+    save_error: Option<String>,
     modes: Raw,
     models: Models,
     /// Those that an agent may use, by agent, once it was on screen.
@@ -95,6 +97,8 @@ struct SessionView<'a> {
     yolo: bool,
     restricted: bool,
     storage: StorageView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    save_error: Option<&'a str>,
     cwd: &'a str,
     chat_count: usize,
     running_tasks: usize,
@@ -155,6 +159,7 @@ impl Setups {
             is_rich,
             configs: BTreeMap::new(),
             allows_everything: false,
+            save_error: None,
             modes: from_str(NOTHING_LISTED).unwrap_or_default(),
             models: Models {
                 models: Vec::new(),
@@ -187,8 +192,9 @@ impl Setups {
     }
 
     /// `SESSION_STATE`.
-    pub(crate) fn stands(&mut self, news: &SessionNews) {
+    pub(crate) fn stands(&mut self, news: SessionNews) {
         self.allows_everything = news.allows_everything;
+        self.save_error = news.save_error;
         self.is_changed = true;
     }
 
@@ -334,6 +340,7 @@ impl Setups {
             yolo: self.allows_everything,
             restricted: false,
             storage: StorageView { connected: true },
+            save_error: self.save_error.as_deref(),
             cwd,
             chat_count: journal.agents().len(),
             running_tasks: 0,
@@ -477,6 +484,10 @@ mod tests {
         let agent = views(&setups).agents.remove(0);
         assert_eq!((agent.context.size, agent.context.window), (5, 200));
         assert_eq!(agent.cost, Some(0.75));
+        setups.stands(known(&json!({ "yolo": false, "save_error": TITLE })));
+        assert!(setups.views(SESSION, &journal, false).is_some());
+        let session = views(&setups).sessions.remove(0);
+        assert_eq!(session.save_error.as_deref(), Some(TITLE));
         setups.lost();
         assert!(setups.views(SESSION, &journal, false).is_some());
     }
@@ -490,7 +501,7 @@ mod tests {
     #[test]
     fn the_setup_of_the_agent_on_screen_is_shown() {
         let mut setups = setups(false, &json!("off"));
-        setups.stands(&known(&json!({ "yolo": true })));
+        setups.stands(known(&json!({ "yolo": true })));
         let modes = json!([{ "id": "build", "label": "[BUILD]" }]);
         setups.have_modes(known(&json!({ "modes": modes })));
         let setup = shown(&mut setups, AGENT).unwrap();

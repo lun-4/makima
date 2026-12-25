@@ -468,6 +468,25 @@ fn an_ask_of_another_agent_stops_that_one() {
     assert_eq!(screen.told(), [ThreadAction::StopAsker { ask: id }]);
 }
 
+/// Nothing can be stopped there, and the key would do nothing.
+#[test_case(ThreadLink::Ready, false)]
+#[test_case(ThreadLink::Opening, true)]
+fn ctrl_c_leaves_a_thread_that_cannot_be_stopped(link: ThreadLink, leaves: bool) {
+    let mut screen = opened();
+    let is_working = true;
+    screen.part(ThreadPart::Status(Status {
+        is_working,
+        failure: None,
+    }));
+    screen.part(ThreadPart::Link(link));
+    screen.told();
+    screen.home.handle(Event::Key(key::QUIT.to_key_event()));
+    let left = screen.acted().contains(&Action::Leave {
+        thread: "one".to_owned(),
+    });
+    assert_eq!(left, leaves);
+}
+
 /// The next core is a real one, and shows the thread from the beginning.
 #[test]
 fn nothing_stays_on_screen_of_a_core_that_ended() {

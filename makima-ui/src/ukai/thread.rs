@@ -1009,7 +1009,7 @@ impl Open {
         }
         let is_working = self.status.is_working;
         if key::QUIT.matches(key) {
-            return if is_working {
+            return if is_working && self.link == ThreadLink::Ready {
                 self.act(ThreadAction::Stop);
             } else {
                 self.wants.push(Want::Leave);

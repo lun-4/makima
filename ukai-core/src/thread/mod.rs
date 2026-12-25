@@ -51,8 +51,8 @@ use makima_protocol::{
         JOURNAL_START, LOGIN_NEWS, MCP_LIST, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE,
         REFERENCES_EXPAND, REFERENCES_LIST, SESSION_ADMITTED, SESSION_BACKGROUND,
         SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT, SESSION_STATE,
-        SESSION_SYNC, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, STATE_GET, STATE_SET, SUBSCRIBE,
-        TOOL_BUF, TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
+        SESSION_SYNC, SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, STATE_GET, STATE_SET,
+        SUBSCRIBE, TOOL_BUF, TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
     },
     queue::{FIELD_IN_USE, RAN_ALREADY},
     reference::ExpandParams,
@@ -92,9 +92,10 @@ use crate::{
         Admission, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf, CommandList,
         CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content, Entry,
         Expansion, Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, OpenOf, Page,
-        PathCompletion, PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, References,
-        ReplayStart, RunOf, START, SavedUpTo, ShellNews, ShellReport, Standing, Started, Stopped,
-        Subscribed, ThreadsAsk, UnqueueOf, Unqueued, Walked, Workplace, WriterName,
+        PathCompletion, PromptMeta, PromptOf, Prompted, READ_THREAD, ReadOf, Redrawn, References,
+        ReplayStart, RunOf, START, SavedUpTo, SessionNews, ShellNews, ShellReport, Standing,
+        Started, Stopped, Subscribed, ThreadsAsk, UnqueueOf, Unqueued, Walked, Workplace,
+        WriterName,
     },
 };
 
@@ -110,6 +111,7 @@ const NOT_THERE: &str = "This thread is not there.";
 const CLOSED_THERE: &str = "Another client closed this thread";
 const OPENING: &str = "The thread is still being opened";
 const READ_ONLY: &str = "The folder of this thread is gone, so nothing can run there";
+const DROPPED: &str = "The agent was stopped or went back, and did not get your message";
 const MAY_HAVE_ARRIVED: &str =
     "The link broke, and this may have arrived. Look before you send it again.";
 const LACKS_PICTURES: &str =
@@ -131,6 +133,16 @@ enum About {
     /// A message whose references plugins replace before it goes out.
     Expand {
         agent: String,
+    },
+    /// The agent is woken for a message, which goes to it as this text.
+    Woken {
+        agent: String,
+        text: String,
+    },
+    /// Or for a change of its setup.
+    WokenFor {
+        agent: String,
+        change: Raw,
     },
     Prompt {
         agent: String,
@@ -685,8 +697,9 @@ impl Thread {
                 }
             }
             SESSION_STATE => {
-                if let Some(news) = read(out, method, params) {
-                    self.setups.stands(&news);
+                if let Some(news) = read::<SessionNews>(out, method, params) {
+                    self.lives.saves(news.save_error.as_deref());
+                    self.setups.stands(news);
                 }
             }
             MODES_LIST => {
@@ -1024,7 +1037,29 @@ impl Thread {
                     Err(failure) => self.give_back(turn, composer, message, failure),
                 }
             }
-            (About::Prompt { .. }, Ok(_)) => self.queue.confirmed(request),
+            (About::Woken { agent, text }, answer) => {
+                let Some(message) = self.queue.answered(request) else {
+                    return;
+                };
+                match answer {
+                    Ok(_) => self.prompt_awake(turn, agent, message, &text),
+                    Err(failure) => self.give_back(turn, composer, message, failure),
+                }
+            }
+            (About::WokenFor { agent, change }, Ok(_)) => {
+                let call = Setups::configure(&self.id, &agent, &change);
+                self.ask(turn, &call, About::Told);
+            }
+            (About::WokenFor { .. }, Err(failure)) => self.tell(turn, failure.message, true),
+            (About::Prompt { .. }, Ok(result)) => {
+                let result = read::<Prompted>(turn.out, SESSION_PROMPT, &result);
+                if !result.is_some_and(|result| result.meta.is_dropped) {
+                    self.queue.answered(request);
+                } else if let Some(message) = self.queue.dropped(request) {
+                    composer.take_back(turn.known, vec![message]);
+                    self.tell(turn, DROPPED.to_owned(), false);
+                }
+            }
             (About::Prompt { agent }, Err(failure)) => match self.queue.answered(request) {
                 Some(message) => self.give_back(turn, composer, message, failure),
                 // The agent had it, and its turn failed.
@@ -1253,8 +1288,16 @@ impl Thread {
                     return turn.out.notice(reason.to_owned(), true);
                 }
                 let agent = self.agent().unwrap_or_default();
-                let call = Setups::configure(&self.id, &agent, &change);
-                self.ask(turn, &call, About::Told);
+                if self.queue.is_dormant(&agent) {
+                    let about = About::WokenFor {
+                        agent: agent.clone(),
+                        change,
+                    };
+                    self.wake(turn, &agent, about);
+                } else {
+                    let call = Setups::configure(&self.id, &agent, &change);
+                    self.ask(turn, &call, About::Told);
+                }
             }
             ThreadAction::Rewind | ThreadAction::Plan | ThreadAction::EditPlan => {
                 if let Some(reason) = self.barred() {
@@ -1271,6 +1314,11 @@ impl Thread {
                 self.dialogs.act(turn.out, id, act);
                 self.do_dialogs(turn, composer);
             }
+                if let Some(reason) = self.barred()
+                    && self.dialogs.needs_the_worker(id, &act)
+                {
+                    return turn.out.notice(reason.to_owned(), true);
+                }
             ThreadAction::Tier {
                 model,
                 tier,
@@ -1516,6 +1564,26 @@ impl Thread {
         let named = Some(agent.as_str()).filter(|agent| !agent.is_empty());
         let prompt = PromptOf {
             session_id: &self.id,
+        if self.queue.is_dormant(&agent) {
+            let (woken, text) = (agent.clone(), text.to_owned());
+            let about = About::Woken { agent: woken, text };
+            if let Some(request) = self.wake(turn, &agent, about) {
+                self.queue.sends(request, agent, message, Way::Expanding);
+            }
+            return;
+        }
+        self.prompt_awake(turn, agent, message, text);
+    }
+
+    fn wake(&mut self, turn: &mut Turn<'_>, agent: &str, about: About) -> Option<i64> {
+        let of = AgentOf {
+            session_id: &self.id,
+            agent,
+        };
+        self.ask(turn, &Call::new(SESSION_WAKE, &of), about)
+    }
+
+    fn prompt_awake(&mut self, turn: &mut Turn<'_>, agent: String, message: Message, text: &str) {
             prompt: content(&message.pictures, text),
             meta: PromptMeta {
                 agent: named.filter(|agent| self.journal.root() != Some(agent)),
@@ -1546,9 +1614,9 @@ impl Thread {
         } else {
             About::Delete
         };
-        let request = self.remove(turn, &agent, &id, about);
-        if let Some(request) = request.filter(|_| is_edited) {
-            self.queue.takes_back(vec![(request, waits)]);
+        match self.remove(turn, &agent, &id, about) {
+            Some(request) if is_edited => self.queue.takes_back(vec![(request, waits)]),
+            _ => self.queue.taken_out(&waits),
         }
     }
 
@@ -1564,8 +1632,8 @@ impl Thread {
 
     /// Whatever waits would end with the turn, and nobody would have it.
     fn stop(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, agent: &str) {
-        if !self.is_ready() {
-            return;
+        if let Some(reason) = self.barred() {
+            return turn.out.notice(reason.to_owned(), true);
         }
         let is_beside = |of: &String| *of == agent;
         let shells = self.shells.iter().filter(|(_, of)| is_beside(of));
@@ -1721,6 +1789,12 @@ struct ShellOf<'a> {
 #[derive(Serialize)]
 struct OfShell<'a> {
     session_id: &'a str,
+#[derive(Serialize)]
+struct AgentOf<'a> {
+    session_id: &'a str,
+    agent: &'a str,
+}
+
     id: &'a str,
 }
 
@@ -1828,7 +1902,6 @@ impl Threads {
         match (thread, self.composers.get_mut(id), act) {
             (Some(thread), Some(composer), act) => {
                 thread.act(turn, composer, act);
-                thread.look_up(turn.now);
                 self.deliver(turn, id);
                 self.sweep(turn);
             }
@@ -1909,6 +1982,7 @@ impl Threads {
                 }
             }
         }
+                    thread.look_up(turn.now);
     }
 
     pub(crate) fn awake(&mut self, turn: &mut Turn<'_>) {
@@ -1988,7 +2062,6 @@ impl Part for Threads {
                 break;
             }
         }
-        thread.look_up(turn.now);
         self.sweep(turn);
         true
     }
@@ -2076,7 +2149,7 @@ mod tests {
         effect::Effect,
         input::Input,
         replay::Replay,
-        view::{Item, MOMENT, ToolState},
+        view::{Answers, Item, MOMENT, ToolState},
     };
 
     const MAIN: StreamId = StreamId(1);
@@ -2226,6 +2299,74 @@ mod tests {
     #[test]
     fn a_worker_that_only_looks_alive_is_given_up() {
         let mut replay = ready();
+    /// The parts of each step in which an agent finishes its plan.
+    fn with_a_plan(replay: &mut Replay) -> Vec<Vec<ThreadPart>> {
+        let id = json!({ "provider": "mock", "id": "slow" });
+        let config = json!({ "cwd": "/", "mode": { "id": "plan", "plan_path": "/plan.md" },
+            "model": { "id": id, "vision": false } });
+        let config = json!({ "agent": ROOT, "config": config });
+        let plans = json!({ ROOT: { "written": true } });
+        let change = json!({ "kind": "plugin", "key": "plan/state", "value": plans });
+        let written = json!({ "t": "state", "d": { "agent": ROOT, "change": change } });
+        let news = [
+            (SESSION_CONFIG, config),
+            (JOURNAL, json!({ "record": written })),
+        ];
+        let steps = news.into_iter().map(|(method, params)| {
+            let effects = replay.says(WORKER, &json!({ "method": method, "params": params }));
+            parts(&drawn(replay, effects))
+        });
+        steps.collect()
+    }
+
+    fn parts(effects: &[Effect]) -> Vec<ThreadPart> {
+        let views = Replay::views(effects).into_iter();
+        let parts = views.filter_map(|view| match view {
+            View::Thread { part, .. } => Some(part),
+            _ => None,
+        });
+        parts.collect()
+    }
+
+    fn dialog(parts: &[ThreadPart]) -> Option<&crate::view::Dialog> {
+        parts.iter().rev().find_map(|part| match part {
+            ThreadPart::Dialog(dialog) => dialog.as_ref(),
+            _ => None,
+        })
+    }
+
+    /// Else a key that comes before the next news chooses what to do with it.
+    #[test]
+    fn a_plan_comes_up_together_with_the_news_that_it_is_early() {
+        let steps = with_a_plan(&mut ready());
+        let with_plan = steps.iter().find(|parts| dialog(parts).is_some());
+        let with_plan = with_plan.expect("no plan comes up");
+        assert!(with_plan.contains(&ThreadPart::Answers(Answers::Early)));
+    }
+
+    /// Nobody would ever answer it, and the plan would wait for that.
+    #[test]
+    fn a_plan_is_not_approved_without_a_link() {
+        let mut replay = ready();
+        let steps = with_a_plan(&mut replay);
+        let shown = steps.iter().rev().find_map(|parts| dialog(parts)).unwrap();
+        let implement = |it: &crate::view::DialogOption| it.label.starts_with("Implement");
+        let option = shown.options.iter().position(implement).unwrap() as u32;
+        replay.wait(MOMENT.as_millis() as u64);
+        let lost = replay.give(Input::Closed {
+            stream: WORKER,
+            reason: Some(REASON.to_owned()),
+        });
+        let lost = drawn(&mut replay, lost);
+        let id = dialog(&parts(&lost)).map_or(shown.id, |dialog| dialog.id);
+        let choose = DialogAction::Choose { option };
+        let effects = replay.give(act(ThreadAction::Dialog { id, act: choose }));
+        let effects = drawn(&mut replay, effects);
+        let is_told = |view: &View| matches!(view, View::Notice(notice) if notice.is_error);
+        assert!(Replay::views(&effects).iter().any(is_told));
+        assert!(!dialog(&parts(&effects)).is_some_and(|dialog| dialog.is_waiting));
+    }
+
         let effects = replay.give(Input::Awake);
         assert_eq!(methods(&effects, WORKER), [SESSION_SYNC]);
         replay.says(MAIN, &json!({ "id": 5, "result": [] }));

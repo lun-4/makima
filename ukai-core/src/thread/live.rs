@@ -52,6 +52,8 @@ struct Told {
     is_void: bool,
 }
 
+const NOT_SAVED: &str = "This thread is not saved";
+
 /// All agents of a thread.
 #[derive(Default)]
 pub(crate) struct Lives {
@@ -60,6 +62,8 @@ pub(crate) struct Lives {
     /// They may have written something while the link was gone.
     missed: BTreeSet<String>,
     failures: BTreeMap<String, String>,
+    /// Of the whole thread, for as long as it is so.
+    not_saved: Option<String>,
     /// How the last turn of each agent ended.
     outcomes: BTreeMap<String, TurnOutcome>,
     /// The last presentation that counts for nothing, of agents that were stopped.
@@ -154,6 +158,11 @@ impl Lives {
         for (agent, outcome) in &change.turns {
             self.ended(agent, outcome);
         }
+    }
+
+    /// `SESSION_STATE`.
+    pub(crate) fn saves(&mut self, error: Option<&str>) {
+        self.not_saved = error.map(|error| format!("{NOT_SAVED}: {error}"));
     }
 
     /// `SESSION_INPUT`.
@@ -265,9 +274,16 @@ impl Lives {
             (told.coming, told.writer) = (coming, writer);
             told.retry.clone_from(&writing.retry);
         }
+        let failure = self.failures.get(agent);
+        let failures: Vec<&str> = self
+            .not_saved
+            .iter()
+            .chain(failure)
+            .map(String::as_str)
+            .collect();
         let status = Status {
             is_working: self.working.contains(agent) || self.shells.contains(agent),
-            failure: self.failures.get(agent).cloned(),
+            failure: (!failures.is_empty()).then(|| failures.join("\n")),
         };
         if status != told.status {
             told.status = status.clone();

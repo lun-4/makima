@@ -401,7 +401,11 @@ tagged! {
         // Only in the journals of old makimas one of them is missing.
         "msg" => Message { id: Option<String>, agent: Option<String>, message = "d": Message },
         "input" => Input { state = "d": InputRecord, messages: Vec<(String, Message)> },
-        "compaction" => Compaction { agent: String, ids: Vec<String> = default },
+        "compaction" => Compaction {
+            agent: String,
+            ids: Vec<String> = default,
+            messages: Vec<Message> = default,
+        },
         "fork" => Fork { agent: String, target: Option<String>, note_id: String },
         "post" => Post { posted = "d": Posted },
         "state" => State { state = "d": StateRecord },
@@ -1050,6 +1054,7 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Standing {
         pub(crate) agent: String,
+        pub(crate) lifecycle: Option<String>,
         pub(crate) status: String,
         pub(crate) is_held = "held": bool = default,
         pub(crate) presentation: u64,
@@ -1069,6 +1074,22 @@ tagged! {
             goes_in: Option<String>,
         },
         "compact" => Compaction { id: Raw, instructions: Option<String>, goes_in: Option<String> },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::acp::PromptResult`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Prompted {
+        pub(crate) meta = "_meta": PromptedMeta = default,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::acp::PromptResultMeta`.
+    #[derive(Debug, Default, Eq, PartialEq)]
+    pub(crate) struct PromptedMeta {
+        pub(crate) is_dropped = "dropped": bool = default,
     }
 }
 
@@ -1637,6 +1658,7 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct SessionNews {
         pub(crate) allows_everything = "yolo": bool,
+        pub(crate) save_error: Option<String>,
     }
 }
 
@@ -2783,6 +2805,7 @@ mod tests {
         };
         let expected = Standing {
             agent: AGENT.to_owned(),
+            lifecycle: Some("live".to_owned()),
             status: "idle".to_owned(),
             is_held: true,
             presentation: 3,

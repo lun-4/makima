@@ -1,8 +1,10 @@
 //! Messages that the agent does not have yet: those on their way, and those in the worker's queue.
 //!
 //! ```text
-//! sent --> Sending -- SESSION_ADMITTED, or SESSION_SYNC for a command --> gone from here
+//! sent --> Sending -- SESSION_ADMITTED, or SESSION_SYNC for a command --> Confirmed
 //!             +-- an error, link lost --> back to the composer, with the reason
+//! Confirmed -- answered: a stop or a rewind dropped it --> back to the composer
+//!       +-- answered, link lost --> gone from here
 //! queued -- edit, stop --> Removing -- removed --> back to the composer
 //!                             +-- ran already --> a notice
 //! ```
@@ -26,10 +28,11 @@ use crate::{
 };
 
 const NEXT_STEP: &str = "next_step";
+const DORMANT: &str = "dormant";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Way {
-    /// Plugins replace its references first, so the agent cannot have it yet.
+    /// Plugins replace its references first, or the agent is woken, so it cannot have it yet.
     Expanding,
     Sent,
     /// Only the answer tells whether the worker knows this command, so its text is kept until then.
@@ -160,20 +163,30 @@ impl Queue {
     pub(crate) fn confirmed(&mut self, request: i64) {
         if let Some(sent) = self.sent.get_mut(&request) {
             sent.is_confirmed = true;
-            if sent.way != Way::Doubtful {
-                self.sent.remove(&request);
-            }
         }
     }
 
     /// The request itself is answered. Gives the message if the worker may have refused it.
     pub(crate) fn answered(&mut self, request: i64) -> Option<Message> {
+        let sent = self.sent.remove(&request)?;
+        let is_taken = sent.is_confirmed && sent.way != Way::Doubtful;
+        (!is_taken).then_some(sent.message)
+    }
+
+    /// The worker had it in its queue, and threw it away.
+    pub(crate) fn dropped(&mut self, request: i64) -> Option<Message> {
         self.sent.remove(&request).map(|sent| sent.message)
     }
 
     /// `SESSION_INPUT`.
     pub(crate) fn stands(&mut self, standing: Standing) {
         self.standings.insert(standing.agent.clone(), standing);
+    }
+
+    /// Whether it takes nothing until it is woken.
+    pub(crate) fn is_dormant(&self, agent: &str) -> bool {
+        let standing = self.standings.get(agent);
+        standing.is_some_and(|it| it.lifecycle.as_deref() == Some(DORMANT))
     }
 
     /// The last presentation that the agent gave out.
@@ -208,8 +221,21 @@ impl Queue {
         messages.collect()
     }
 
+    /// The user took it out of the worker's queue, so it does not come back once more when its
+    /// request is answered.
+    pub(crate) fn taken_out(&mut self, waiting: &Waits) {
+        let is_it = |sent: &Sent| sent.is_confirmed && sent.message.text == waiting.text;
+        let known = self.sent.iter().find(|(_, sent)| is_it(sent));
+        if let Some(request) = known.map(|(request, _)| *request) {
+            self.sent.remove(&request);
+        }
+    }
+
     /// The worker was asked to give back these, by request, in the order they waited.
     pub(crate) fn takes_back(&mut self, asked: Vec<(i64, Waits)>) {
+        for (_, waiting) in &asked {
+            self.taken_out(waiting);
+        }
         let asked = asked.into_iter();
         let removing = asked.map(|(request, waiting)| Removing::Asked { request, waiting });
         self.removing.push(removing.collect());

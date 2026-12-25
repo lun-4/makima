@@ -1,0 +1,20 @@
+{
+  "about": "a message that waits is given back when another client stops the agent or goes back, and one that the agent has is not",
+  "behaviour": ["send-10"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "the first"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"prompt": [{"type": "text", "text": "the first"}]}}, "as": "first"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/admitted", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "request": {"$id": "first"}, "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"admitted": {"presentation": 3, "starting": false}}}}},
+    {"user": "send", "text": "the second"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"prompt": [{"type": "text", "text": "the second"}]}}, "as": "second"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/admitted", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "request": {"$id": "second"}, "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"admitted": {"presentation": 3, "starting": false}}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "the second", "goes_in": "next_step"}], "background_calls": 0}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [], "background_calls": 0}}},
+    {"on": "thread", "answer": "second", "result": {"stopReason": "cancelled", "_meta": {"dropped": true}}},
+    {"on": "thread", "answer": "first", "result": {"stopReason": "cancelled"}},
+    {"see": {"thread": {"draft": {"text": "the second"}}}},
+    {"see": {"notices": [{"text": {"has": "did not get your message"}}]}}
+  ]
+}

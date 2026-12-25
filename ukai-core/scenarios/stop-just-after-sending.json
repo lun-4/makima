@@ -1,0 +1,17 @@
+{
+  "about": "a message that the stop caught in the worker's queue comes back, though nobody listed it yet",
+  "behaviour": ["stop-5"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [], "background_calls": 0}}},
+    {"user": "send", "text": "one more thing"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"prompt": [{"type": "text", "text": "one more thing"}]}}, "as": "prompt"},
+    {"user": "stop"},
+    {"on": "thread", "expect": {"method": "session/cancel"}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/admitted", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "request": {"$id": "prompt"}, "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"admitted": {"presentation": 3, "starting": false}}}}},
+    {"see": {"thread": {"draft": {"text": ""}}}},
+    {"on": "thread", "answer": "prompt", "result": {"stopReason": "cancelled", "_meta": {"dropped": true}}},
+    {"see": {"thread": {"draft": {"text": "one more thing"}}}}
+  ]
+}
