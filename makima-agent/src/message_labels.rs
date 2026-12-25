@@ -643,7 +643,16 @@ mod tests {
             .unwrap();
         let second_end = history.snapshot().ids[0];
         resend(&mut history, SECOND_MODEL, 2, "two");
+        history.push(reply("two, continued"));
         let seen = journal.snapshot();
+        assert_eq!(
+            models(
+                &MessageConfigs::project(&seen),
+                agent,
+                &ids(&journal, agent)
+            ),
+            [None, Some(SECOND_MODEL), Some(SECOND_MODEL)]
+        );
         history.rewind_to(second_end);
         resend(&mut history, FIRST_MODEL, 3, "three");
 
