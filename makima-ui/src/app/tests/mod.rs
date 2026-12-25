@@ -10,7 +10,7 @@ use crate::components::file_completion::DIRECTORY_SUFFIX;
 use crate::components::file_picker::EMPTY_DIR_MSG;
 use crate::components::keybindings::{KeybindContext, key as kb};
 use crate::components::{Action, ExitRequest, TEST_MODEL_PROVIDER, buffer_text, key, test_model};
-use crate::model_capabilities::test_support::seeded;
+use crate::model_capabilities::test_support::{ALL_OPTIONS, seeded};
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use crate::{BUNDLE, model_id};
@@ -24,7 +24,7 @@ use makima_agent::command::{CommandScope, CustomCommand};
 use makima_agent::headless::{
     FrontendProfile, InteractiveHandle, InteractiveParams, spawn_interactive_with_checkpoint,
 };
-use makima_agent::journal::{JournalCommit, SessionJournal};
+use makima_agent::journal::JournalCommit;
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::rewind::{RewindTarget, RewindTargetId};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
@@ -50,7 +50,6 @@ use makima_lua::{
     AgentStatus, AgentView, BarReader, BuiltinAction, CommandArgumentItem, HintReader,
     KeymapReader, NoticeLevel, SessionView, ToastReader,
 };
-use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_ids;
@@ -59,6 +58,7 @@ use makima_providers::{
     ModelIdPatch, ModelSelectionPatch, ModelSettings, ModelSettingsPatch, ProviderEvent,
     RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage,
 };
+use makima_providers::{IMAGE_PLACEHOLDER, PreparedProvider};
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
     StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
@@ -412,7 +412,7 @@ fn build_app_in(
         &[],
         registry,
         Arc::new(crate::components::arg_completion::ModelArgSource::new(
-            Arc::new(ArcSwapOption::empty()),
+            ModelCatalog::default(),
             seeded(&[], &[]),
         )),
         Arc::new(crate::components::arg_completion::ThemeArgSource::new(
@@ -423,7 +423,7 @@ fn build_app_in(
         &model,
         AppSession::new(model.id.clone(), &cwd.to_string_lossy()),
         dir,
-        Arc::new(ArcSwapOption::empty()),
+        ModelCatalog::default(),
         McpSnapshotReader::empty(),
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
@@ -457,7 +457,7 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
         commands,
         makima_commands::CommandRegistry::new(),
         Arc::new(crate::components::arg_completion::ModelArgSource::new(
-            Arc::new(ArcSwapOption::empty()),
+            ModelCatalog::default(),
             seeded(&[], &[]),
         )),
         Arc::new(crate::components::arg_completion::ThemeArgSource::new(
@@ -468,7 +468,7 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
         &model,
         AppSession::new(model.id.clone(), "/tmp/test"),
         dir,
-        Arc::new(ArcSwapOption::empty()),
+        ModelCatalog::default(),
         McpSnapshotReader::empty(),
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
@@ -540,7 +540,6 @@ fn running_root_app() -> (App, flume::Receiver<AgentInput>) {
                 presentation: SubmissionPresentation {
                     id: Some(run_id),
                     already_displayed: true,
-                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -737,17 +736,13 @@ fn app_with_model_slot() -> (App, Arc<ArcSwapOption<Vec<ModelId>>>) {
 
 fn install_model_slot(app: &mut App) -> Arc<ArcSwapOption<Vec<ModelId>>> {
     let models = Arc::new(ArcSwapOption::empty());
-    let options = ModelCapabilities {
-        thinking: ThinkingSupport::Yes,
-        fast: true,
-    };
     let resolved = [
         PLAN_OPTIONS_MODEL,
         PLAN_OPTIONS_OTHER,
         PLAN_OPTIONS_LONG_MODEL,
         LATE_MODEL_SPEC,
     ]
-    .map(|spec| (spec, options));
+    .map(|spec| (spec, ALL_OPTIONS));
     app.model_picker = ModelPicker::new(
         Arc::clone(&models),
         Arc::new(offline_ids(&[
@@ -758,7 +753,6 @@ fn install_model_slot(app: &mut App) -> Arc<ArcSwapOption<Vec<ModelId>>> {
         ])),
         seeded(&resolved, &[]),
     );
-    app.available_models = Arc::clone(&models);
     models
 }
 
@@ -1526,6 +1520,7 @@ fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_s
             context_size,
             context_window: 0,
             measured_tip: None,
+            request_end: None,
             status: StoredTurnStatus::Completed {
                 reason: StoredDoneReason::EndTurn,
             },
@@ -2265,6 +2260,7 @@ fn install_override(
             desc: "plugin override".into(),
             plugin: Arc::from("test-plugin"),
             id: OVERRIDE_ID,
+            wakes_agent: false,
         }]);
     let (handle, probe) = makima_lua::test_support::probed_event_handle();
     app.lua_event_handle = handle;
@@ -2779,6 +2775,7 @@ mod btw;
 mod commands;
 mod image_paste;
 mod input_demand;
+mod input_history;
 mod mode;
 mod mouse;
 mod plan_form;

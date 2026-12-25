@@ -377,6 +377,8 @@ impl App {
             self.task_picker.close();
             self.task_picker_original = None;
             self.active_chat = index;
+            // A plugin may go on with the input, with no `update` in between.
+            self.sync_loaded_chat();
         } else {
             self.notify(Notice::warn(FLASH_NO_AGENT_CHAT));
         }

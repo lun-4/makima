@@ -29,7 +29,7 @@ use makima_storage::StateDir;
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
 use crate::agent::{ProviderSlot, SystemPromptOverride, shared_queue::actor_queue};
-use crate::app::{App, session_has_content};
+use crate::app::App;
 use crate::command_runtime::CommandRuntime;
 use crate::model_capabilities::ModelCapabilityCache;
 
@@ -277,7 +277,7 @@ impl SpawnCtx {
                     skip_startup_if_children_continue: true,
                 },
                 options: self.lua_event_handle.session_option_catalog(),
-                model_options: self.catalog.snapshot(),
+                model_options: self.catalog.listed(),
                 prepare,
                 services: &mut UiSessionServices,
             },
@@ -306,7 +306,7 @@ impl SpawnCtx {
             &self.config,
             prepared.stored().expect("persistent session seed").clone(),
             self.storage.clone(),
-            self.catalog.models(),
+            self.catalog.clone(),
             self.mcp_handle
                 .as_ref()
                 .map(McpHandle::reader)
@@ -331,7 +331,7 @@ impl SpawnCtx {
             .warnings
             .extend_from_slice(prepared.warnings());
         app.app.trust_question = self.trust_question.clone();
-        let resumed = session_has_content(&app.app.state.projection);
+        let resumed = !app.app.is_blank();
         let lease = prepared.take_lease();
         Ok(PreparedSessionRuntime {
             app,

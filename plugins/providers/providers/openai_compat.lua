@@ -14,6 +14,11 @@
 --   `key_headers(key)`: the headers that carry a key, instead of a bearer
 --   `Authorization`.
 --   `max_tokens_field` (default `max_tokens`), `include_stream_usage`.
+--   `thinking`: the dialect from `thinking.lua` the API takes, or a function
+--   of the descriptor that returns it, plus the largest budget when that is not
+--   half the output window. Declares `thinking_levels`; nil declares nothing.
+--   `row_id(id)`: the id a model is looked up by in `models`, when it is not
+--   {id} itself; nil means it is.
 --   `adjust(descriptor)`: returns the descriptor with model quirks applied.
 --   `encode(body, request, model)`: edits the request body; may return
 --   extra headers.
@@ -25,6 +30,7 @@
 
 local chat = require("providers.chat_completions")
 local http = require("providers.http")
+local thinking = require("providers.thinking")
 local util = require("providers.util")
 
 local M = {}
@@ -91,11 +97,42 @@ local function lookup(models, id)
   return best
 end
 
+local function dialect(def, model)
+  if type(def.thinking) == "function" then
+    return def.thinking(model)
+  end
+  return def.thinking
+end
+
+-- What {def} sends descriptor {model} for each thinking setting, or nil when
+-- it does not say or the model does not think.
+function M.thinking_levels(def, model)
+  local chosen, max = dialect(def, model)
+  if chosen and model.supports_thinking then
+    return thinking.levels(chosen, max or thinking.max_budget(model))
+  end
+end
+
+-- The effort {request} asks descriptor {model} for, or nil to send none.
+function M.effort(def, request, model)
+  local chosen, max = dialect(def, model)
+  return chosen and thinking.effort(request.thinking, chosen, max or thinking.max_budget(request.model))
+end
+
+-- Descriptor {model} with the `provider_data` {request} comes with. Discovery
+-- can answer after `prepare`, and the instance outlives that.
+function M.current(model, request)
+  local out = table.clone(model)
+  out.provider_data = request.model.provider_data or model.provider_data
+  return out
+end
+
 -- {info} over the curated row it matches over `def.defaults`, then
--- `def.adjust`.
+-- `def.adjust`, with the levels `def.thinking` declares.
 function M.describe(def, info)
   local out = table.clone(def.defaults or {})
-  for key, value in pairs(lookup(def.models, info.id) or {}) do
+  local row_id = def.row_id and def.row_id(info.id) or info.id
+  for key, value in pairs(lookup(def.models, row_id) or {}) do
     if key ~= "aliases" then
       out[key] = value
     end
@@ -103,7 +140,11 @@ function M.describe(def, info)
   for key, value in pairs(info) do
     out[key] = value
   end
-  return def.adjust and def.adjust(out) or out
+  out = def.adjust and def.adjust(out) or out
+  if def.thinking then
+    out.thinking_levels = M.thinking_levels(def, out)
+  end
+  return out
 end
 
 -- The curated rows and their aliases as descriptors, rows first so a row is
@@ -385,7 +426,7 @@ function M.provider(def)
         return client.pool.rotate()
       end,
       stream = function(call_ctx, request, emit)
-        return M.stream(def, client, model, call_ctx, request, emit)
+        return M.stream(def, client, M.current(model, request), call_ctx, request, emit)
       end,
     }
     if def.fetch_usage then

@@ -8,7 +8,9 @@ use agent_client_protocol_schema::{
 use makima_agent::DoneReason;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::types::{ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent};
-use makima_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
+use makima_providers::{
+    ContentBlock as MsgBlock, ImageMediaType, ImageSource, Message, Role as MsgRole,
+};
 
 const MIN_FENCE_LEN: usize = 3;
 const WRITE_TOOL: &str = "write";
@@ -78,6 +80,18 @@ pub fn text_delta(text: &str) -> SessionUpdate {
     SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
         text.to_string(),
     ))))
+}
+
+/// A message the client has not shown yet, as a replay sends it.
+pub fn user_message(text: String, images: Vec<ImageSource>) -> Vec<SessionUpdate> {
+    let mut updates = Vec::new();
+    replay_user(&Message::user_with_images(text, images), &mut updates);
+    updates
+}
+
+/// A failed turn as a message of its own, apart from the reply after it.
+pub fn turn_failure(message: &str) -> SessionUpdate {
+    text_delta(&format!("The turn failed: {message}\n\n"))
 }
 
 pub fn thinking_delta(text: &str) -> SessionUpdate {
@@ -534,7 +548,6 @@ mod tests {
     use std::sync::Arc;
 
     use makima_domain::ModelId;
-    use makima_providers::ImageSource;
     use serde_json::json;
     use test_case::test_case;
 

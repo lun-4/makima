@@ -16,6 +16,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 rusqlite = { workspace = true }
+url = { workspace = true }
 smol = { workspace = true }
 etcetera = { workspace = true }
 

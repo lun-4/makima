@@ -350,6 +350,10 @@ pub struct StoredTurnOutcome {
     /// behind the turn's final reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_tip: Option<MeasuredTip>,
+    /// The last message of the turn's last request, which a resend sends
+    /// again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_end: Option<MakimaId>,
     #[serde(flatten)]
     pub status: StoredTurnStatus,
 }
@@ -561,7 +565,6 @@ pub struct StoredPluginValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredJoinedInput {
     pub input: Value,
-    pub mcp_startup_notice: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -826,6 +829,10 @@ impl SessionStateReducer {
             .iter()
             .find(|(id, _)| *id == turn)
             .map(|(_, result)| result)
+    }
+
+    pub fn last_result(&self, agent: AgentId) -> Option<&(TurnId, StoredTurnResult)> {
+        self.scopes.get(&Some(agent))?.results.back()
     }
 
     pub fn apply_agent(

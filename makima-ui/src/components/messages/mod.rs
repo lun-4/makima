@@ -149,6 +149,9 @@ pub struct MessagesPanel {
     /// The (agent, labels version, message count) the labels were last
     /// applied for.
     label_sync: Option<(AgentId, u64, usize)>,
+    /// The row of the latest cancel notice, for the input that the cancelled
+    /// run reports only afterwards.
+    cancel_notice: Option<usize>,
 }
 
 impl MessagesPanel {
@@ -219,6 +222,7 @@ impl MessagesPanel {
             rebake_requested: HashMap::new(),
             prompt_progress: None,
             label_sync: None,
+            cancel_notice: None,
         }
     }
 
@@ -237,6 +241,21 @@ impl MessagesPanel {
         self.messages.push(msg);
     }
 
+    pub fn push_cancel_notice(&mut self, text: String) {
+        self.cancel_notice = Some(self.messages.len());
+        self.push(DisplayMessage::new(DisplayRole::Error, text));
+    }
+
+    /// Does nothing once the chat was reloaded: its rows then come from the
+    /// history, which has the message.
+    pub fn insert_above_cancel_notice(&mut self, msg: DisplayMessage) {
+        if let Some(row) = &mut self.cancel_notice {
+            self.messages.insert(*row, msg);
+            *row += 1;
+            self.cache.clear();
+        }
+    }
+
     pub fn annotate_last_user_message(&mut self, annotation: String) {
         if let Some(message) = self
             .messages
@@ -252,7 +271,7 @@ impl MessagesPanel {
     /// Puts {agent}'s labels on its assistant and thinking messages and on
     /// the streaming reply, asking {labels} for any it has not cached.
     pub(crate) fn sync_labels(&mut self, agent: AgentId, labels: &mut MessageLabels) -> Dirty {
-        let state = (agent, labels.version(), self.messages.len());
+        let state = (agent, labels.version(agent), self.messages.len());
         if self.label_sync == Some(state) {
             return Dirty::NO;
         }
@@ -312,6 +331,10 @@ impl MessagesPanel {
         }
     }
 
+    pub fn messages(&self) -> &[DisplayMessage] {
+        &self.messages
+    }
+
     pub fn load_messages(&mut self, mut msgs: Vec<DisplayMessage>) {
         for msg in &mut msgs {
             if matches!(msg.role, DisplayRole::Thinking) {
@@ -329,6 +352,7 @@ impl MessagesPanel {
         self.highlight_segment = None;
         self.thinking_collapsed = self.default_thinking_collapsed;
         self.label_sync = None;
+        self.cancel_notice = None;
     }
 
     pub fn show_all_thinking(&mut self) {
@@ -1790,6 +1814,12 @@ impl MessagesPanel {
     }
 
     fn rebuild_thinking_segment(&mut self, msg_idx: usize, width: u16) {
+        let seg_idx = self
+            .cache
+            .segments()
+            .iter()
+            .position(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none());
+        let Some(seg_idx) = seg_idx else { return };
         let Some((text, collapsed, prefix)) = self.messages.get(msg_idx).map(|m| {
             (
                 m.text.clone(),
@@ -1812,12 +1842,6 @@ impl MessagesPanel {
                 None,
             )
         };
-        let seg_idx = self
-            .cache
-            .segments()
-            .iter()
-            .position(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none());
-        let Some(seg_idx) = seg_idx else { return };
         if let Some(seg) = self.cache.get_mut(seg_idx) {
             seg.set_message_lines(lines, width);
         }

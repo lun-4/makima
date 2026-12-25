@@ -44,6 +44,7 @@ pub use api::util::command::{
     WinView,
 };
 pub use api::util::picker::{PickerConfig, PickerEvent, PickerItemSpec, PickerResult};
+pub use api::util::window::{WindowKind, WindowSize};
 pub use bundle::Bundle;
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::{PluginError, SessionOptionMutationError};

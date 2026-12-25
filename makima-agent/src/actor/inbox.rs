@@ -73,7 +73,6 @@ pub struct PendingSubmission {
     pub text: String,
     pub images: Vec<ImageSource>,
     pub already_displayed: bool,
-    pub mcp_startup_notice: Option<usize>,
 }
 
 pub(super) struct InstructionEntry {

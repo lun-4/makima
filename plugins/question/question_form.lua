@@ -6,18 +6,25 @@ local QuestionForm = {}
 
 local MAX_HEIGHT_RATIO = 0.75
 local CUSTOM_OPTION = "Type your own answer"
+local FEEDBACK_HINT = "Type feedback for the model (optional)"
 local CHROME = 3
 local DESC_SEP = " — "
 local DESC_SEP_WIDTH = 3
 local ARROW_PREFIX = "    → "
 local ARROW_PREFIX_W = 6
+local INPUT_PREFIX = "  ❯ "
+local INPUT_PREFIX_W = 4
 local SEPARATOR_CHAR = "─"
+local TAB_SEPARATOR = "│"
+local ELLIPSIS = "…"
+local ELLIPSIS_WIDTH = 1
 local LABEL_MAX_RATIO = 0.5
 
 local MODE = {
   SELECTING = "selecting",
   EDITING_CUSTOM = "editing_custom",
   CONFIRMING = "confirming",
+  EDITING_FEEDBACK = "editing_feedback",
 }
 
 local NEWLINE_KEYS = {
@@ -144,6 +151,10 @@ local function has_confirm(state)
   return state.questions[1] and state.questions[1].multiple or false
 end
 
+local function on_review(state)
+  return state.mode == MODE.CONFIRMING or state.mode == MODE.EDITING_FEEDBACK
+end
+
 local function initial_state(questions)
   return {
     mode = MODE.SELECTING,
@@ -152,6 +163,7 @@ local function initial_state(questions)
     cursor = 1,
     answers = {},
     custom_input = TextInput.new(),
+    feedback_input = TextInput.new(),
     rendered_questions = { width = nil, by_idx = {} },
   }
 end
@@ -277,15 +289,27 @@ local function handle_selecting(state, key)
   return state
 end
 
-local function handle_editing_custom(state, key)
+-- The text field being typed in, if any.
+local function focused_input(state)
+  if state.mode == MODE.EDITING_CUSTOM then
+    return state.custom_input
+  elseif state.mode == MODE.EDITING_FEEDBACK then
+    return state.feedback_input
+  end
+end
+
+local function handle_editing(state, key)
+  local input = focused_input(state)
   if NEWLINE_KEYS[key] then
-    state.custom_input:handle_key("newline")
+    input:handle_key("newline")
   elseif key == "enter" then
-    if state.custom_input:char_before_cursor() == "\\" then
-      state.custom_input:handle_key("backspace")
-      state.custom_input:handle_key("newline")
+    if input:char_before_cursor() == "\\" then
+      input:handle_key("backspace")
+      input:handle_key("newline")
+    elseif on_review(state) then
+      state.mode = MODE.CONFIRMING
     else
-      local text = state.custom_input:value()
+      local text = input:value()
       text = trim(text)
       local q = state.questions[state.tab]
       if text == "" then
@@ -314,25 +338,35 @@ local function handle_editing_custom(state, key)
         advance(state)
       end
     end
-  elseif key == "esc" then
-    state.mode = MODE.SELECTING
+  elseif key == "esc" or (key == "shift+tab" and on_review(state)) then
+    -- Unlike a custom answer, feedback keeps its text: the next Enter submits the
+    -- form, and nothing would tell the user that their words were dropped.
+    state.mode = on_review(state) and MODE.CONFIRMING or MODE.SELECTING
   elseif key == "ctrl+c" then
     state.done = { type = "dismiss" }
   else
-    state.custom_input:handle_key(key)
+    input:handle_key(key)
   end
   return state
 end
 
+local function feedback_text(state)
+  local text = trim(state.feedback_input:value())
+  return text ~= "" and text or nil
+end
+
 local function handle_confirming(state, key)
   if key == "enter" then
-    state.done = { type = "submit", answers = state.answers }
+    state.done = { type = "submit", answers = state.answers, feedback = feedback_text(state) }
   elseif key == "shift+tab" or key == "left" then
     state.tab = #state.questions
     state.cursor = 1
     state.mode = MODE.SELECTING
   elseif key == "esc" or key == "ctrl+c" then
     state.done = { type = "dismiss" }
+  elseif key == "tab" or key == "down" or state.feedback_input:handle_key(key) ~= TextInput.Result.IGNORED then
+    -- Typing opens the field, so that Enter never submits without the text just typed.
+    state.mode = MODE.EDITING_FEEDBACK
   end
   return state
 end
@@ -340,41 +374,77 @@ end
 local function handle_key(state, key)
   if state.mode == MODE.SELECTING then
     return handle_selecting(state, key)
-  elseif state.mode == MODE.EDITING_CUSTOM then
-    return handle_editing_custom(state, key)
   elseif state.mode == MODE.CONFIRMING then
     return handle_confirming(state, key)
+  end
+  return handle_editing(state, key)
+end
+
+local function handle_paste(state, text)
+  if state.mode == MODE.CONFIRMING then
+    state.mode = MODE.EDITING_FEEDBACK
+  end
+  local input = focused_input(state)
+  if input then
+    input:insert_text(text)
   end
   return state
 end
 
-local function render_tab_bar(state)
-  local spans, ranges = {}, {}
+-- Shows the {active} tab and the neighbours that fit in {width} with it, the
+-- next one first. An ellipsis stands in for the tabs hidden on each side.
+local function fit_tabs(tabs, ranges, active, width)
+  local function fits(from, to)
+    local ellipses = (from > 1 and ELLIPSIS_WIDTH or 0) + (to < #tabs and ELLIPSIS_WIDTH or 0)
+    return from >= 1 and to <= #tabs and ranges[to].last - ranges[from].first + 1 + ellipses <= width
+  end
+  local first, last = active, active
+  for _ = 1, #tabs do
+    last = fits(first, last + 1) and last + 1 or last
+    first = fits(first - 1, last) and first - 1 or first
+  end
+
+  local spans = {}
+  local shift = ranges[first].first - 1
+  if first > 1 then
+    spans[1] = { ELLIPSIS, "dim" }
+    shift = shift - ELLIPSIS_WIDTH
+  end
+  for i = first, last do
+    spans[#spans + 1] = tabs[i]
+    if i < #tabs then
+      spans[#spans + 1] = { i < last and TAB_SEPARATOR or ELLIPSIS, "dim" }
+    end
+    ranges[i].first = ranges[i].first - shift
+    ranges[i].last = ranges[i].last - shift
+  end
+  return spans, table.move(ranges, first, last, 1, {})
+end
+
+local function render_tab_bar(state, width)
+  local active = on_review(state) and #state.questions + 1 or state.tab
+  local tabs, ranges = {}, {}
   local col = 1
   for i, q in ipairs(state.questions) do
     local label = q.header ~= "" and q.header or ("Q" .. i)
     local answered = state.answers[i] and #state.answers[i] > 0
-    if i == state.tab and state.mode ~= MODE.CONFIRMING then
-      spans[#spans + 1] = { " " .. label .. " ", "active" }
+    if i == active then
+      -- The active tab is never hidden, so a label wider than the form is cut.
+      local max_cells = math.max(0, width - 2 * ELLIPSIS_WIDTH)
+      tabs[i] = { split_at(" " .. label .. " ", max_cells), "active" }
     elseif answered then
-      spans[#spans + 1] = { " " .. label .. " ✓ ", "success" }
+      tabs[i] = { " " .. label .. " ✓ ", "success" }
     else
-      spans[#spans + 1] = { " " .. label .. " ", "dim" }
+      tabs[i] = { " " .. label .. " ", "dim" }
     end
-    local cells = display_width(spans[#spans][1])
-    ranges[#ranges + 1] = { first = col, last = col + cells - 1, tab = i }
-    col = col + cells
-    spans[#spans + 1] = { "│", "dim" }
-    col = col + display_width("│")
+    local cells = display_width(tabs[i][1])
+    ranges[i] = { first = col, last = col + cells - 1, tab = i }
+    col = col + cells + display_width(TAB_SEPARATOR)
   end
   local confirm_label = " Review "
-  if state.mode == MODE.CONFIRMING then
-    spans[#spans + 1] = { confirm_label, "active" }
-  else
-    spans[#spans + 1] = { confirm_label, "dim" }
-  end
+  tabs[#tabs + 1] = { confirm_label, active > #state.questions and "active" or "dim" }
   ranges[#ranges + 1] = { first = col, last = col + display_width(confirm_label) - 1, review = true }
-  return spans, ranges
+  return fit_tabs(tabs, ranges, active, width)
 end
 
 local function separator_row(width)
@@ -459,6 +529,17 @@ local function render_option_rows(pointer, chk, chk_style, label, lbl_style, des
   return rows
 end
 
+-- Appends {input} as the field being typed in. Returns the row of its caret.
+local function append_input(lines, row_actions, input, width)
+  local r = input:render(INPUT_PREFIX, INPUT_PREFIX_W, width)
+  local caret_row = #lines + r.cursor_row
+  for i, ln in ipairs(r.lines) do
+    lines[#lines + 1] = ln
+    row_actions[#lines] = { input = r, input_row = i }
+  end
+  return caret_row
+end
+
 local function render_selecting(state, width)
   local lines = {}
   local row_actions = {}
@@ -468,7 +549,7 @@ local function render_selecting(state, width)
   local q = state.questions[state.tab]
 
   if has_confirm(state) then
-    local tabs, ranges = render_tab_bar(state)
+    local tabs, ranges = render_tab_bar(state, width)
     lines[#lines + 1] = tabs
     row_actions[1] = { tabs = ranges }
     lines[#lines + 1] = {}
@@ -518,12 +599,7 @@ local function render_selecting(state, width)
   local custom_checked = custom_text ~= nil
 
   if state.mode == MODE.EDITING_CUSTOM then
-    local r = state.custom_input:render("  \xe2\x9d\xaf ", 4, usable)
-    focus_row = #lines + r.cursor_row
-    for i, ln in ipairs(r.lines) do
-      lines[#lines + 1] = ln
-      row_actions[#lines] = { input = r, input_row = i }
-    end
+    focus_row = append_input(lines, row_actions, state.custom_input, usable)
   else
     local cptr = custom_cur and "▸ " or "  "
     local cchk = custom_checked and (q.multiple and "✓ " or "● ") or (q.multiple and "  " or "○ ")
@@ -551,7 +627,7 @@ local function render_selecting(state, width)
 
   local footer
   if state.mode == MODE.EDITING_CUSTOM then
-    footer = { { "Enter", "submit" }, { "Shift+Enter", "newline" }, { "Esc", "cancel" } }
+    footer = { { "Enter", "submit" }, { "Shift+Enter", "newline" }, { "Esc", "back" } }
   elseif q.multiple then
     footer = { { "Enter", "toggle" }, { "Tab", "next" }, { "Esc", "dismiss" } }
   else
@@ -575,10 +651,28 @@ local function render_selecting(state, width)
   }
 end
 
+-- Appends the feedback field. Returns the row to keep in view.
+local function append_feedback(state, lines, row_actions, width)
+  if state.mode == MODE.EDITING_FEEDBACK then
+    return append_input(lines, row_actions, state.feedback_input, width)
+  end
+  local text = feedback_text(state)
+  local pad = string.rep(" ", INPUT_PREFIX_W)
+  local first = #lines + 1
+  for i, line in ipairs(makima.split(text or FEEDBACK_HINT, "\n")) do
+    local spans = { { line, text and "success" or "dim" } }
+    append_wrapped(lines, spans, width - INPUT_PREFIX_W, i == 1 and INPUT_PREFIX or pad, "dim", pad)
+  end
+  for row = first, #lines do
+    row_actions[row] = { feedback = true }
+  end
+  return text and #lines or 1
+end
+
 local function render_confirming(state, width)
   local lines = {}
   local row_actions = {}
-  local tabs, ranges = render_tab_bar(state)
+  local tabs, ranges = render_tab_bar(state, width)
   lines[#lines + 1] = tabs
   row_actions[1] = { tabs = ranges }
   lines[#lines + 1] = {}
@@ -598,17 +692,22 @@ local function render_confirming(state, width)
       append_wrapped(lines, md_line, width - q_prefix_w, j == 1 and q_prefix or q_pad, "", q_pad)
     end
     append_wrapped(lines, { { ans_text, "success" } }, width - ARROW_PREFIX_W, ARROW_PREFIX, "dim", arrow_pad)
-
-    if i < #state.questions then
-      lines[#lines + 1] = separator_row(width)
-    end
+    lines[#lines + 1] = separator_row(width)
   end
 
+  local focus_row = append_feedback(state, lines, row_actions, width - 1)
+
   lines[#lines + 1] = {}
-  local footer = { { "Enter", "submit" }, { "Shift+Tab", "back" }, { "Esc", "dismiss" } }
+  local footer
+  if state.mode == MODE.EDITING_FEEDBACK then
+    footer = { { "Shift+Enter", "newline" }, { "Shift+Tab", "back" }, { "Enter/Esc", "done" } }
+  else
+    -- A narrow form cuts the hints off from the left, so the optional key goes first.
+    footer = { { "Tab", "feedback" }, { "Enter", "submit" }, { "Shift+Tab", "back" }, { "Esc", "dismiss" } }
+  end
   return {
     lines = lines,
-    focus_row = 1,
+    focus_row = focus_row,
     reserved_top = 2,
     footer = footer,
     row_actions = row_actions,
@@ -616,7 +715,7 @@ local function render_confirming(state, width)
 end
 
 local function render(state, width)
-  if state.mode == MODE.CONFIRMING then
+  if on_review(state) then
     return render_confirming(state, width)
   end
   return render_selecting(state, width)
@@ -637,7 +736,9 @@ local function handle_click(state, result, ev)
       end
     end
   elseif action.input then
-    state.custom_input:click(action.input, action.input_row, ev.col)
+    focused_input(state):click(action.input, action.input_row, ev.col)
+  elseif action.feedback then
+    state.mode = MODE.EDITING_FEEDBACK
   elseif action.cursor then
     state.cursor = action.cursor
     state.mode = MODE.SELECTING
@@ -689,8 +790,8 @@ function QuestionForm.open(questions)
     if ev.type == "resize" then
       width = ev.width
       max_h = math.floor(makima.ui.terminal_size().rows * MAX_HEIGHT_RATIO)
-    elseif ev.type == "paste" and state.mode == MODE.EDITING_CUSTOM then
-      state.custom_input:insert_text(ev.text)
+    elseif ev.type == "paste" then
+      state = handle_paste(state, ev.text)
     elseif ev.type == "click" then
       state = handle_click(state, result, ev)
       if state.done then

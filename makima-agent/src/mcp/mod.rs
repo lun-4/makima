@@ -67,7 +67,11 @@ use crate::tools::{CallOrigin, ToolFilter, ToolRegistry};
 
 const SEPARATOR: &str = ".";
 const WIRE_SEPARATOR: &str = "__";
+/// Follows the number of servers whose tools a turn goes without.
+pub const MCP_SERVERS_NOT_READY: &str =
+    "MCP servers are not ready; their tools are unavailable for this turn";
 pub const UNKNOWN_MCP: &str = "unknown_mcp";
+const PROMPT_SEPARATOR: &str = ":";
 /// Below this many deferrable tools, a search round-trip plus its
 /// prompt-cache miss cost more than a handful of upfront definitions.
 /// Overridden by `defer_tools` in mcp.toml.
@@ -118,7 +122,7 @@ impl McpPromptDef {
 
     fn to_info(&self, server_name: &str) -> McpPromptInfo {
         McpPromptInfo {
-            display_name: format!("{server_name}:{}", self.raw_name),
+            display_name: format!("{server_name}{PROMPT_SEPARATOR}{}", self.raw_name),
             qualified_name: self.qualified_name.clone(),
             description: self.description.clone(),
             arguments: self
@@ -238,6 +242,17 @@ struct ToolRef {
 pub struct McpPublishedBinding {
     published: Arc<ArcSwap<McpPublishedState>>,
     state: Arc<McpPublishedState>,
+}
+
+impl McpPublishedBinding {
+    pub(crate) fn connecting_count(&self) -> usize {
+        self.state
+            .snapshot
+            .infos
+            .iter()
+            .filter(|info| info.status == McpServerStatus::Connecting)
+            .count()
+    }
 }
 
 #[derive(Clone)]
@@ -391,6 +406,50 @@ pub struct McpSnapshot {
     pub prompts: Vec<McpPromptInfo>,
     pub pids: Vec<u32>,
     pub generation: u64,
+}
+
+/// The command of the prompt {qualified_name}, as the user types it.
+pub(crate) fn prompt_command(qualified_name: &str) -> String {
+    format!(
+        "/{}",
+        qualified_name.replacen(SEPARATOR, PROMPT_SEPARATOR, 1)
+    )
+}
+
+impl McpSnapshot {
+    /// Tells the user why {command}, which nobody has registered, is not
+    /// there; `None` when it does not name a prompt of a known server.
+    pub fn missing_command(&self, command: &str) -> Option<String> {
+        let (server, prompt) = command.strip_prefix('/')?.split_once(PROMPT_SEPARATOR)?;
+        self.infos
+            .iter()
+            .any(|info| info.name == server)
+            .then(|| self.missing_prompt(&format!("{server}{SEPARATOR}{prompt}")))
+    }
+
+    /// Tells the user why the prompt {qualified_name} is not there.
+    pub fn missing_prompt(&self, qualified_name: &str) -> String {
+        let server = qualified_name
+            .split_once(SEPARATOR)
+            .map_or(qualified_name, |(server, _)| server);
+        let status = self
+            .infos
+            .iter()
+            .find(|info| info.name == server)
+            .map(|info| &info.status);
+        let reason = match status {
+            None => "is not configured".into(),
+            Some(McpServerStatus::Connecting) => "is still connecting".into(),
+            Some(McpServerStatus::Running) => "has no such prompt".into(),
+            Some(McpServerStatus::Disabled) => "is turned off".into(),
+            Some(McpServerStatus::NeedsAuth { .. }) => "needs a login".into(),
+            Some(McpServerStatus::Failed(error)) => format!("did not start: {error}"),
+        };
+        format!(
+            "{} is not available: the MCP server '{server}' {reason}",
+            prompt_command(qualified_name)
+        )
+    }
 }
 
 /// Read-only view of the latest published `McpSnapshot`. Handing this out instead of the
@@ -772,16 +831,6 @@ impl McpHandle {
         }
     }
 
-    pub fn connecting_count(&self) -> usize {
-        self.published
-            .load()
-            .snapshot
-            .infos
-            .iter()
-            .filter(|info| info.status == McpServerStatus::Connecting)
-            .count()
-    }
-
     pub fn reader(&self) -> McpSnapshotReader {
         McpSnapshotReader(Arc::clone(&self.published))
     }
@@ -891,30 +940,19 @@ impl McpHandle {
 
 /// Returns as soon as the config is read, so nothing with a screen waits on a
 /// slow `initialize`. Await `McpHandle::ready` before touching the tool index.
+/// The prompts of a server become commands in {registry} while it runs.
 pub async fn start(
-    cwd: &Path,
-    project_config: ProjectConfig,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    start_inner(cwd, project_config, None).await
-}
-
-pub async fn start_with_commands(
     cwd: &Path,
     project_config: ProjectConfig,
     registry: CommandRegistry,
 ) -> (Option<McpHandle>, McpConfigErrors) {
-    start_inner(cwd, project_config, Some(registry)).await
-}
-
-async fn start_inner(
-    cwd: &Path,
-    project_config: ProjectConfig,
-    commands: Option<CommandRegistry>,
-) -> (Option<McpHandle>, McpConfigErrors) {
     tracing::info!(cwd = %cwd.display(), "starting MCP");
     let cwd = cwd.to_owned();
     let (config, config_errors) = smol::unblock(move || load_config(&cwd, project_config)).await;
-    (start_with_config_inner(config, commands), config_errors)
+    (
+        start_with_config_inner(config, Some(registry)),
+        config_errors,
+    )
 }
 
 /// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
@@ -1529,20 +1567,24 @@ pub mod test_support {
     use super::error::McpError;
     use super::transport::{self, McpTransport};
     use super::{
-        McpHandle, McpManagerInner, McpPromptDef, McpPublishedState, McpSession, McpToolDef,
-        SEPARATOR, ServerEntry, publish,
+        McpCommand, McpHandle, McpManagerInner, McpPromptDef, McpPublishedState, McpSession,
+        McpSnapshot, McpToolDef, SEPARATOR, ServerEntry, publish,
     };
-
-    #[cfg(test)]
-    use super::{McpCommand, McpSnapshot};
-    #[cfg(test)]
     use flume::Receiver;
 
-    #[cfg(test)]
-    pub(crate) fn gated_session(
+    /// A session whose one server connects, and publishes `tools`, once the
+    /// returned closure runs. The receiver gets the commands sent to it.
+    pub fn gated_session(
         tools: &[(&str, &str)],
     ) -> (McpSession, impl FnOnce(), Receiver<McpCommand>) {
-        let published = stub_session(tools).handle.published.load_full();
+        gated(&stub_session(tools))
+    }
+
+    /// [`gated_session`] that publishes what `connected` has.
+    pub(crate) fn gated(
+        connected: &McpSession,
+    ) -> (McpSession, impl FnOnce() + use<>, Receiver<McpCommand>) {
+        let published = connected.handle.published.load_full();
         let mut session = stub_session(&[]);
         let mut infos = session.reader().load().infos.clone();
         infos[0].status = McpServerStatus::Connecting;

@@ -752,57 +752,6 @@ fn picker_escape_restores_chat() {
 }
 
 #[test]
-fn session_has_content_covers_each_branch() {
-    let mut session = AppSession::new(test_model().id, "/tmp/test");
-    assert!(!session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-
-    session.meta.input_draft = Some("draft".into());
-    assert!(session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-    session.meta.input_draft = None;
-
-    session.meta.mode = Some(StoredMode::Plan);
-    assert!(session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-    session.meta.mode = Some(StoredMode::Build);
-    session.push_state(makima_storage::session_state::StoredStateRecord {
-        seq: 0,
-        agent: None,
-        generation: 0,
-        change: makima_storage::session_state::StateChange::Plugin {
-            key: makima_storage::plans::PLAN_STATE_KEY.into(),
-            version: makima_storage::plans::PLAN_STATE_VERSION,
-            value: Some(serde_json::json!({})),
-        },
-    });
-    assert!(session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-    session.push_state(makima_storage::session_state::StoredStateRecord {
-        seq: 1,
-        agent: None,
-        generation: 0,
-        change: makima_storage::session_state::StateChange::Plugin {
-            key: makima_storage::plans::PLAN_STATE_KEY.into(),
-            version: makima_storage::plans::PLAN_STATE_VERSION,
-            value: None,
-        },
-    });
-    assert!(!session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-
-    session.push_message(Message::user("hello".into()));
-    assert!(session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-}
-
-#[test]
 fn observation_history_does_not_set_the_session_title() {
     let mut app = test_app();
     let root = bind_test_session_root(&mut app);
@@ -818,13 +767,13 @@ fn observation_history_does_not_set_the_session_title() {
 fn restore_resumed_session_keeps_recovered_draft_inactive() {
     const DRAFT: &str = "q1\n\nq2";
     let mut app = test_app();
-    app.journal().unwrap().set_draft(Some(DRAFT.into()));
+    app.journal().unwrap().set_draft(None, Some(DRAFT.into()));
 
     app.restore_resumed_session();
     assert!(app.queue.is_empty());
     assert_eq!(app.input_box.buffer.value(), DRAFT);
 
-    assert_eq!(app.session_projection().draft(), Some(DRAFT));
+    assert_eq!(app.session_projection().draft(None), Some(DRAFT));
 }
 
 #[test]

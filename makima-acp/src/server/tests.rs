@@ -23,16 +23,19 @@ use makima_agent::{AgentId, AgentMode, DoneReason, EventSender, ModeId, ToolOutp
 use makima_agent::{TurnCancellationReason, TurnOutcome};
 use makima_commands::TargetCapabilities;
 use makima_config::ToolKey;
-use makima_domain::{Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch, StoredThinking};
+use makima_domain::{
+    Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch, Post, PostLevel, StoredThinking,
+};
 use makima_lua::orchestration::{OrchestrationServices, TurnCompletion};
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_lua::{Bundle, PluginHost};
-use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
+use makima_providers::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use makima_providers::model::Model;
 use makima_providers::provider::Provider;
-use makima_providers::test_util::noise_image;
+use makima_providers::test_util::{FakeAuth, noise_image, unchecked_registry};
 use makima_providers::{
-    AgentError, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry, RegisteredProvider,
+    AgentError, ImageMediaType, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
+    RegisteredProvider,
 };
 use makima_providers::{
     ContentBlock as MsgBlock, FastSupport, Invocation, InvocationPurpose, ModelInfo,
@@ -54,7 +57,7 @@ use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, UNKNOWN_SERVER_ERR};
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
 use makima_agent::types::AgentEvent;
-use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
+use makima_agent::{AgentInput, CompactionStatus, ImageSource, McpPromptRef, TurnFailureKind};
 use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError};
 
 /// What a test substitutes for the parts of a session it does not open.
@@ -101,6 +104,8 @@ const SAVED_PLAN_CONTENT: &str = "saved legacy plan content";
 const THINKING_MODEL_ID: &str = "acp-load-thinker";
 const LIFECYCLE_STRESS_ITERATIONS: usize = 64;
 const SPAWN_TEST_SPEC: &str = "acp-test/acp-end-turn-test";
+const REFUSED_SPEC: &str = "acp-test/refused";
+const REFUSAL: &str = "this model has no such window";
 const DISCOVERY_PROVIDER: &str = "acp-test";
 const DISCOVERY_MODEL_ID: &str = "acp-discovery-refresh-test";
 const DISCOVERED_WINDOW: u32 = 524_000;
@@ -110,6 +115,9 @@ const BLOCKED_INJECTED_TOOL: &str = "injected.get";
 const CLAUDE_CODE_INJECTED_TOOL: &str = "mcp__injected__get";
 const SERVER_NAMED_MCP: &str = "mcp";
 const UNREACHABLE_SERVER_URL: &str = "http://127.0.0.1:9";
+const CURRENT_SPEC: &str = "acp-test/current";
+const OTHER_SPEC: &str = "acp-test/other";
+const NO_OPTION_UPDATE: &str = "the client never got the new model options";
 const RESET_STATE_KEY: &str = "acp/reset-state";
 const RESET_STATE_VALUE: &str = "previous session value";
 static MANAGED_PLUGIN_TEST: Mutex<()> = Mutex::new(());
@@ -526,13 +534,8 @@ async fn managed_test_session(
             }),
             None => persist,
         };
-        makima_lua::orchestration::frontend_root(
-            &ModelCatalog::default(),
-            root.clone(),
-            child_config,
-            coordinator.clone(),
-        )
-        .with_completion(completion)
+        makima_lua::orchestration::frontend_root(root.clone(), child_config, coordinator.clone())
+            .with_completion(completion)
     });
     let observer = HeadlessObserver::new(host.event_handle(), id.id());
     observer.install(root.target.clone(), Arc::default());
@@ -843,6 +846,20 @@ async fn within<T>(work: impl std::future::Future<Output = T>, failure: &str) ->
     .await
 }
 
+/// Gives the session its first content, with which a new one is saved.
+async fn save_with_post(session: &SessionState) {
+    const POST: &str = "shown in the session";
+    session.manager().journal().record_post(
+        session.handle.root().id(),
+        Post {
+            text: POST.into(),
+            level: PostLevel::Info,
+            agent: None,
+        },
+    );
+    session.handle.drain().await.unwrap();
+}
+
 fn take_operation(
     pending: &PendingState,
     operation_id: u64,
@@ -999,7 +1016,14 @@ impl ProviderBackend for FixedProviderBackend {
         _: ModelInfo,
     ) -> BoxFuture<'static, Result<PreparedProvider, makima_agent::AgentError>> {
         let provider = Arc::clone(&self.0);
-        Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+        Box::pin(async move {
+            if model.id == model_id(REFUSED_SPEC) {
+                return Err(makima_agent::AgentError::Config {
+                    message: REFUSAL.into(),
+                });
+            }
+            Ok(PreparedProvider { model, provider })
+        })
     }
     fn discover(
         &self,
@@ -1017,9 +1041,14 @@ impl ProviderBackend for FixedProviderBackend {
     }
     fn auth_status(
         &self,
-        _: Value,
-    ) -> Option<BoxFuture<'static, Result<AuthStatus, makima_agent::AgentError>>> {
-        None
+        _: Option<Value>,
+    ) -> BoxFuture<'static, Result<AuthStatus, makima_agent::AgentError>> {
+        Box::pin(async {
+            Ok(AuthStatus {
+                state: AuthState::Configured,
+                detail: None,
+            })
+        })
     }
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), makima_agent::AgentError>>> {
         None
@@ -1095,6 +1124,7 @@ fn acp_install_binds_permissions_before_first_config_request(resumed: bool) {
         let current = server.session.as_ref().unwrap();
         assert!(current.handle.permissions.is_yolo());
         assert_eq!(current.handle.permissions.persisted_yolo(), Some(true));
+        save_with_post(current).await;
         let saved = StoredSession::load(id, &storage).unwrap();
         assert_eq!(saved.latest_state().unwrap().scopes[&None].yolo, Some(true));
         assert!(received.is_empty());
@@ -1429,6 +1459,190 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                 .await;
             }
         }
+        close_session(&mut server).await;
+    });
+}
+
+/// A saved session whose root was asked {input} and never started on it.
+fn session_with_queued_input(cwd: &Path, input: &AgentInput) -> StoredSession {
+    let mut seed = StoredSession::new(model_id(SPAWN_TEST_SPEC), &cwd.to_string_lossy());
+    seed.bind_root_id(AgentId::generate()).unwrap();
+    let turn = TurnId::generate();
+    for change in [
+        StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        },
+        StateChange::TurnInput {
+            turn,
+            input: Some(serde_json::to_value(input).unwrap()),
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+            policy_generation: None,
+        },
+    ] {
+        seed.push_state(StoredStateRecord {
+            seq: seed.next_state_seq(),
+            agent: seed.root_agent_id(),
+            generation: 0,
+            change,
+        });
+    }
+    seed
+}
+
+fn load_request(id: i64, session: MakimaId, cwd: &Path) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/load",
+        "params": { "sessionId": session.to_string(), "cwd": cwd, "mcpServers": [] }
+    })
+    .to_string()
+}
+
+/// A server without a session, and what it sends.
+fn disconnected_server(params: &AcpParams) -> (Server, Receiver<Value>) {
+    let (out_tx, out_rx) = flume::unbounded();
+    let server = Server {
+        out_tx,
+        catalog: ModelCatalog::default(),
+        session: None,
+        elicitation: false,
+        supports_boolean: false,
+        lua_event_handle: params.lua_event_handle.clone(),
+        dispatch: None,
+    };
+    (server, out_rx)
+}
+
+/// The text of the next {kind}, without the notice about continued turns.
+async fn next_chunk_of(out: &Receiver<Value>, kind: &str) -> String {
+    within(
+        async {
+            loop {
+                let frame = out.recv_async().await.unwrap();
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == kind
+                    && let Some(text) = update["content"]["text"].as_str()
+                    && !text.starts_with("continuing ")
+                {
+                    return text.to_owned();
+                }
+            }
+        },
+        "the client got no such message",
+    )
+    .await
+}
+
+#[test_case(false, "mcp_prompt: /gone:hello is not available: the MCP server 'gone' is not configured"; "its_server_is_gone")]
+#[test_case(true, "The agent could not start this turn."; "its_admission_fails")]
+fn a_restored_prompt_that_cannot_run_reports_why(admission_fails: bool, reason: &str) {
+    const LOAD_ID: i64 = 1;
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let cwd = directory.path();
+        let providers = spawn_test_providers(Arc::new(EndTurnProvider));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
+        params.providers = providers;
+        if admission_fails {
+            params.prompt_slots = PromptSlotSource::new(|| panic!("no prompt slots"));
+        }
+        let mut input = AgentInput::new("/gone:hello you".into(), Vec::new());
+        input.prompt = Some(Box::new(McpPromptRef {
+            qualified_name: "gone.hello".into(),
+            arguments: HashMap::new(),
+        }));
+        let mut seed = session_with_queued_input(cwd, &input);
+        seed.save(&params.storage).unwrap();
+        let (mut server, out_rx) = disconnected_server(&params);
+        handle_line(&mut server, &load_request(LOAD_ID, seed.id, cwd), &params).await;
+        assert_eq!(
+            next_chunk_of(&out_rx, "user_message_chunk").await,
+            "/gone:hello you"
+        );
+        let failure = next_chunk_of(&out_rx, "agent_message_chunk").await;
+        assert!(failure.contains(reason), "{failure}");
+        close_session(&mut server).await;
+    });
+}
+
+/// The client has no other way to learn a message that waited in a saved
+/// session. It shows its own prompts itself.
+#[test]
+fn only_a_restored_message_is_sent_to_the_client() {
+    const LOAD_ID: i64 = 1;
+    const PROMPT_ID: i64 = 2;
+    const RESTORED: &str = "asked before the crash";
+    const LIVE: &str = "asked by this client";
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let cwd = directory.path();
+        let (requests, _received) = flume::unbounded();
+        let (release, permits) = flume::unbounded();
+        let providers = spawn_test_providers(Arc::new(ParkedProvider {
+            requests,
+            release: permits,
+            isolated_release: None,
+        }));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
+        params.providers = providers;
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from("b64data"));
+        let input = AgentInput::new(RESTORED.into(), vec![image]);
+        let mut seed = session_with_queued_input(cwd, &input);
+        seed.save(&params.storage).unwrap();
+        let (mut server, out_rx) = disconnected_server(&params);
+        handle_line(&mut server, &load_request(LOAD_ID, seed.id, cwd), &params).await;
+        let mut updates = Vec::new();
+        let mut until_reply = async || {
+            loop {
+                let frame = within(out_rx.recv_async(), "the turn never answered")
+                    .await
+                    .unwrap();
+                let update = &frame["params"]["update"];
+                let content = &update["content"];
+                match update["sessionUpdate"].as_str() {
+                    Some("user_message_chunk") => {
+                        updates.push(content["text"].as_str().unwrap_or("image").to_owned());
+                    }
+                    Some("agent_message_chunk") if content["text"] == PARKED_REPLY => {
+                        updates.push(PARKED_REPLY.to_owned());
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        release.send(Ok(())).unwrap();
+        until_reply().await;
+        handle_line(
+            &mut server,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": PROMPT_ID,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": seed.id.to_string(),
+                    "prompt": [{ "type": "text", "text": LIVE }]
+                }
+            })
+            .to_string(),
+            &params,
+        )
+        .await;
+        let dispatched = (&mut server.dispatch.as_mut().unwrap().future).await;
+        respond_dispatch(&mut server, dispatched).await;
+        release.send(Ok(())).unwrap();
+        until_reply().await;
+        assert_eq!(updates, [RESTORED, "image", PARKED_REPLY, PARKED_REPLY]);
         close_session(&mut server).await;
     });
 }
@@ -1906,7 +2120,9 @@ fn switching_back_to_session_preserves_intervening_append() {
         let (mut srv, _, _, _) = server_awaiting_answer();
         let request = serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] }});
         new_session(&mut srv, &request, &params).await.unwrap();
-        let id = srv.session.as_ref().unwrap().handle.session_id.id();
+        let session = srv.session.as_ref().unwrap();
+        let id = session.handle.session_id.id();
+        save_with_post(session).await;
         new_session(&mut srv, &request, &params).await.unwrap();
 
         let store = params.storage.store().unwrap();
@@ -1935,7 +2151,8 @@ fn switching_back_to_session_preserves_intervening_append() {
         load_session(&mut srv, &load, &params).await.unwrap();
         let handle = &srv.session.as_ref().unwrap().handle;
         assert_eq!(handle.projection().title(), OTHER_TITLE);
-        handle.manager.journal().set_draft(Some(NEW_DRAFT.into()));
+        let journal = handle.manager.journal();
+        journal.set_draft(None, Some(NEW_DRAFT.into()));
         handle.drain().await.unwrap();
         close_session(&mut srv).await;
 
@@ -1943,6 +2160,87 @@ fn switching_back_to_session_preserves_intervening_append() {
         let loaded = StoredSession::load(id, &params.storage).unwrap();
         assert_eq!(loaded.title, OTHER_TITLE);
         assert_eq!(loaded.meta.input_draft.as_deref(), Some(NEW_DRAFT));
+    });
+}
+
+/// An editor keeps the id of a thread the user never prompted and loads it
+/// later. The store has no such session, so the client gets it back empty.
+#[test_case(false; "still_open")]
+#[test_case(true; "after_a_restart")]
+fn unprompted_session_loads_empty(restarted: bool) {
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            cwd.path().to_path_buf(),
+        );
+        params.providers = spec_providers();
+        let (mut srv, _, _, _) = server_awaiting_answer();
+        let request = serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] }});
+        new_session(&mut srv, &request, &params).await.unwrap();
+        let id = srv.session.as_ref().unwrap().handle.session_id.id();
+        let plan = ModeId::Plan.key();
+        let set_mode =
+            serde_json::json!({ "params": { "sessionId": id.to_string(), "modeId": plan }});
+        handle_set_mode(&mut srv, &set_mode, &params).await.unwrap();
+        if restarted {
+            close_session(&mut srv).await;
+        }
+
+        let request = serde_json::json!({ "params": {
+            "sessionId": id.to_string(), "cwd": cwd.path(), "mcpServers": []
+        }});
+        load_session(&mut srv, &request, &params).await.unwrap();
+
+        let session = srv.session.as_ref().unwrap();
+        assert_eq!(session.handle.session_id.id(), id);
+        assert!(session.handle.opening_history().is_empty());
+        let config = session.handle.root().effective_config().unwrap().unwrap();
+        let expected = if restarted {
+            AgentMode::Build.id()
+        } else {
+            ModeId::Plan
+        };
+        assert_eq!(config.mode.id(), expected);
+        assert!(StoredSession::load(id, &params.storage).is_err());
+        save_with_post(session).await;
+        assert!(StoredSession::load(id, &params.storage).is_ok());
+        close_session(&mut srv).await;
+    });
+}
+
+/// An empty answer would hide that the session is gone, or that the client
+/// asks the wrong makima for it.
+#[test_case(false; "never_existed")]
+#[test_case(true; "deleted")]
+fn session_that_is_gone_does_not_load(deleted: bool) {
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            cwd.path().to_path_buf(),
+        );
+        params.providers = spec_providers();
+        let (mut srv, _, _, _) = server_awaiting_answer();
+        let request = serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] }});
+        new_session(&mut srv, &request, &params).await.unwrap();
+        let session = srv.session.as_ref().unwrap();
+        let mut id = session.handle.session_id.id();
+        save_with_post(session).await;
+        close_session(&mut srv).await;
+        if deleted {
+            StoredSession::delete(id, &params.storage).unwrap();
+        } else {
+            id = MakimaId::generate();
+        }
+
+        let request = serde_json::json!({ "params": {
+            "sessionId": id.to_string(), "cwd": cwd.path(), "mcpServers": []
+        }});
+        let error = load_session(&mut srv, &request, &params).await.unwrap_err();
+
+        assert_eq!(error.code, AcpError::resource_not_found(None).code);
+        assert!(srv.session.is_none());
     });
 }
 
@@ -3989,6 +4287,8 @@ fn expired_waiter_cannot_answer_the_next_ask_in_the_same_turn() {
 }
 
 #[test_case(serde_json::json!({"action": "accept", "content": {"q1": "a", "q2": ["x", "y"]}}), r#"{"answers":[["a"],["x","y"]]}"#; "accepted")]
+#[test_case(serde_json::json!({"action": "accept", "content": {"q1": "a", (elicitation::FEEDBACK_KEY): null}}), r#"{"answers":[["a"]]}"#; "null_feedback")]
+#[test_case(serde_json::json!({"action": "accept", "content": {"q1": null, "q2": "b"}}), elicitation::DISMISSED; "null_answer_does_not_shift_the_next_one")]
 #[test_case(serde_json::json!({"nonsense": true}), elicitation::DISMISSED; "malformed")]
 fn elicitation_answer_is_routed_by_id_and_decoded(result: Value, expected: &str) {
     smol::block_on(async {
@@ -5786,10 +6086,7 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
         assert_ne!(model.context_window, DISCOVERED_WINDOW);
         let mut params = test_params(model, cwd.clone());
         params.providers = Arc::clone(&providers);
-        srv.catalog = ModelCatalog::offline(
-            Arc::clone(&providers),
-            &makima_domain::ModelPolicy::default(),
-        );
+        srv.catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
         handle_request(
             &mut srv,
             "session/new",
@@ -5808,20 +6105,16 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
         let read = session.coordinator().read();
         let actor = root.actor().unwrap();
         let commits = actor.subscribe_config_commits();
-        *models.lock().unwrap() = vec![ModelInfo {
-            context_window: Some(DISCOVERED_WINDOW),
-            ..ModelInfo::id_only(DISCOVERY_MODEL_ID.into())
-        }];
-        providers
-            .fetch_all(&makima_domain::ModelPolicy::default(), false, |_| {})
-            .await;
+        *models.lock().unwrap() = vec![
+            ModelInfo {
+                context_window: Some(DISCOVERED_WINDOW),
+                ..ModelInfo::id_only(DISCOVERY_MODEL_ID.into())
+            },
+            ModelInfo::id_only(model_id(DISCOVERED_SPEC).id.to_string()),
+        ];
+        providers.fetch_all(false, |_| {}).await;
 
-        srv.catalog
-            .apply(
-                vec![model_id(DISCOVERED_SPEC)],
-                Some(DISCOVERY_PROVIDER.into()),
-            )
-            .await;
+        srv.catalog.apply(DISCOVERY_PROVIDER).await;
 
         let commit = commits.recv_async().await.unwrap();
         assert_eq!(commit.config.model.context_window, DISCOVERED_WINDOW);
@@ -5835,28 +6128,154 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
                 .iter()
                 .any(|model| model.id == model_id(DISCOVERED_SPEC))
         );
-        let options = loop {
-            let update = out_rx.recv_async().await.unwrap();
-            if let Some(options) = update["params"]["update"]["configOptions"].as_array() {
-                break options.clone();
-            }
-        };
         assert!(
-            options[0]["options"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|option| option["value"] == DISCOVERED_SPEC)
+            updated_models(&out_rx)
+                .await
+                .1
+                .contains(&DISCOVERED_SPEC.to_owned())
         );
         let version = read.options().version;
-        srv.catalog
-            .apply(
-                vec![model_id(DISCOVERED_SPEC)],
-                Some(DISCOVERY_PROVIDER.into()),
-            )
-            .await;
+        srv.catalog.apply(DISCOVERY_PROVIDER).await;
         assert_eq!(read.options().version, version);
         close_session(&mut srv).await;
+    });
+}
+
+/// The current model and the offered ones in a message's `configOptions`.
+fn offered_models(options: &Value) -> Option<(String, Vec<String>)> {
+    let model = options
+        .as_array()?
+        .iter()
+        .find(|option| option["id"] == MODEL_OPTION_ID)?;
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let offered = model["options"].as_array()?.iter();
+    Some((
+        text(&model["currentValue"]),
+        offered.map(|option| text(&option["value"])).collect(),
+    ))
+}
+
+/// The next models the client is told about after its session opened.
+async fn updated_models(out_rx: &Receiver<Value>) -> (String, Vec<String>) {
+    loop {
+        let update = within(out_rx.recv_async(), NO_OPTION_UPDATE).await.unwrap();
+        if let Some(models) = offered_models(&update["params"]["update"]["configOptions"]) {
+            return models;
+        }
+    }
+}
+
+/// A server whose client opened a session on [`CURRENT_SPEC`], of a provider
+/// that also lists [`OTHER_SPEC`] while {auth} says it is logged in.
+struct AuthSession {
+    srv: Server,
+    providers: Arc<ProviderRegistry>,
+    out_rx: Receiver<Value>,
+    /// What the `session/new` answer offered.
+    offered: Vec<String>,
+    _cwd: TempDir,
+}
+
+impl AuthSession {
+    async fn open(auth: &FakeAuth) -> Self {
+        configure_test_paths();
+        let cwd = TempDir::new().unwrap();
+        let (mut srv, _, out_rx, _) = server_awaiting_answer();
+        let infos = [CURRENT_SPEC, OTHER_SPEC]
+            .map(|spec| ModelInfo::id_only(model_id(spec).id.to_string()));
+        let providers = Arc::new(unchecked_registry(
+            vec![(DISCOVERY_PROVIDER, auth.clone(), infos.to_vec())],
+            ModelTiers::default(),
+        ));
+        let mut params = test_params(
+            providers.model(&model_id(CURRENT_SPEC)).unwrap(),
+            cwd.path().to_path_buf(),
+        );
+        params.providers = Arc::clone(&providers);
+        srv.catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
+        handle_request(
+            &mut srv,
+            "session/new",
+            RequestId::Number(NEW_SESSION_REQUEST),
+            &serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await;
+        let answer = out_rx.recv_async().await.unwrap();
+        assert_eq!(answer["id"], NEW_SESSION_REQUEST);
+        let (current, offered) = offered_models(&answer["result"]["configOptions"]).unwrap();
+        assert_eq!(current, CURRENT_SPEC);
+        Self {
+            srv,
+            providers,
+            out_rx,
+            offered,
+            _cwd: cwd,
+        }
+    }
+}
+
+#[test]
+fn lost_credentials_shrink_the_client_catalog() {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Saved);
+        let mut session = AuthSession::open(&auth).await;
+        assert_eq!(session.offered, [CURRENT_SPEC, OTHER_SPEC]);
+
+        auth.set(AuthState::Missing);
+        session.srv.catalog.check_auth(HANG_GUARD).await;
+        assert_eq!(
+            updated_models(&session.out_rx).await,
+            (CURRENT_SPEC.to_owned(), vec![CURRENT_SPEC.to_owned()])
+        );
+        close_session(&mut session.srv).await;
+    });
+}
+
+#[test]
+fn a_round_publishes_changes_it_did_not_make() {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Missing);
+        let mut session = AuthSession::open(&auth).await;
+        assert_eq!(session.offered, [CURRENT_SPEC]);
+
+        auth.set(AuthState::Saved);
+        session.providers.check_auth(|| {}).await;
+        session.srv.catalog.check_auth(HANG_GUARD).await;
+        let (_, offered) = updated_models(&session.out_rx).await;
+        assert_eq!(offered, [CURRENT_SPEC, OTHER_SPEC]);
+        close_session(&mut session.srv).await;
+    });
+}
+
+/// The check lands after the options were read, and perhaps before the root is
+/// attached, when the round that waited for it has no session to tell.
+#[test]
+fn check_landing_during_the_open_reaches_the_client() {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Saved);
+        auth.hold_until_prepare();
+        let mut session = AuthSession::open(&auth).await;
+        if session.offered == [CURRENT_SPEC] {
+            session.offered = updated_models(&session.out_rx).await.1;
+        }
+        assert_eq!(session.offered, [CURRENT_SPEC, OTHER_SPEC]);
+        close_session(&mut session.srv).await;
+    });
+}
+
+#[test]
+fn late_check_reaches_the_open_session() {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Saved);
+        auth.hold();
+        let mut session = AuthSession::open(&auth).await;
+        assert_eq!(session.offered, [CURRENT_SPEC]);
+
+        auth.release();
+        let (_, offered) = updated_models(&session.out_rx).await;
+        assert_eq!(offered, [CURRENT_SPEC, OTHER_SPEC]);
+        close_session(&mut session.srv).await;
     });
 }
 
@@ -6707,7 +7126,10 @@ fn load_uses_explicit_model_over_folded_root_model_and_options() {
         let (out_tx, _out_rx) = flume::unbounded();
         let mut srv = Server {
             out_tx,
-            catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+            catalog: ModelCatalog::new(
+                Arc::clone(&params.providers),
+                Arc::clone(&params.model_policy),
+            ),
             session: None,
             elicitation: false,
             supports_boolean: false,
@@ -6736,6 +7158,59 @@ fn load_uses_explicit_model_over_folded_root_model_and_options() {
     });
 }
 
+#[test]
+fn a_saved_session_opens_on_a_refused_model_so_another_can_be_picked() {
+    smol::block_on(async {
+        let tmp = TempDir::new().unwrap();
+        let providers = spawn_test_providers(Arc::new(EndTurnProvider));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            tmp.path().to_path_buf(),
+        );
+        params.providers = providers;
+        let mut seed = StoredSession::new(model_id(REFUSED_SPEC), &tmp.path().to_string_lossy());
+        seed.save(&params.storage).unwrap();
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut srv = Server {
+            out_tx,
+            catalog: ModelCatalog::new(
+                Arc::clone(&params.providers),
+                Arc::clone(&params.model_policy),
+            ),
+            session: None,
+            elicitation: false,
+            supports_boolean: false,
+            lua_event_handle: params.lua_event_handle.clone(),
+            dispatch: None,
+        };
+        load_session(
+            &mut srv,
+            &serde_json::json!({ "params": { "sessionId": seed.id.to_string(), "cwd": tmp.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            out_rx
+                .drain()
+                .any(|update| update.to_string().contains(REFUSAL)),
+            "the client is told why the model cannot be used"
+        );
+        let session = srv.session.as_ref().unwrap();
+        let root = session.handle.root().clone();
+        let model = || root.effective_config().unwrap().unwrap().model.id.clone();
+        assert_eq!(model(), model_id(REFUSED_SPEC));
+        session
+            .coordinator()
+            .set_option(MODEL_OPTION_ID, SPAWN_TEST_SPEC)
+            .await
+            .unwrap();
+        assert_eq!(model(), model_id(SPAWN_TEST_SPEC));
+        close_session(&mut srv).await;
+    });
+}
+
 #[test_case(false, FAST_SPEC; "saved_default")]
 #[test_case(true, OFFLINE_SPEC; "explicit_model")]
 fn next_new_session_starts_on_the_saved_defaults(explicit: bool, expected: &str) {
@@ -6752,7 +7227,10 @@ fn next_new_session_starts_on_the_saved_defaults(explicit: bool, expected: &str)
         let (out_tx, _out_rx) = flume::unbounded();
         let mut srv = Server {
             out_tx,
-            catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+            catalog: ModelCatalog::new(
+                Arc::clone(&params.providers),
+                Arc::clone(&params.model_policy),
+            ),
             session: None,
             elicitation: false,
             supports_boolean: false,
@@ -7194,4 +7672,17 @@ fn the_writer_ends_once_the_client_stops_reading() {
         write_messages(out_rx, ClosedOutput),
         WRITER_OUTLIVED_OUTPUT,
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lost_client_is_noticed_without_a_write() {
+    const UNNOTICED: &str = "a closed output was not noticed";
+    let (client, output) = std::io::pipe().unwrap();
+    smol::block_on(async {
+        let mut gone = Box::pin(reader_gone(output));
+        assert!(smol::future::poll_once(&mut gone).await.is_none());
+        drop(client);
+        within(gone, UNNOTICED).await;
+    });
 }

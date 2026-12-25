@@ -46,10 +46,12 @@ Bundled Lua plugins register these commands at startup. Plugin commands have hig
 | `/automode` | Toggle bash auto mode (classifier gates every bash command) | none |  | all |
 | `/build` | Switch to build mode (full tool access) | none |  | all |
 | `/goal` | Show, set, pause, resume, or clear the root session goal | raw (optional) | [objective] | TUI only |
+| `/history` | Browse and reuse earlier prompts | none |  | TUI only |
 | `/memory` | View, edit, and delete memory files | none |  | TUI only |
 | `/options` | Browse and change session options | none |  | TUI only |
 | `/plan` | Switch to plan mode (analyse and write only the plan file) | none |  | all |
 | `/rename` | Rename the current session | raw (required) |  | TUI only |
+| `/resend` | Send the last request again with the current model and options | none |  | TUI only |
 | `/sessions` | Browse and switch sessions | typed | [query] | TUI only |
 | `/splash` | Preview and select a splash renderer | typed | [splash] | TUI only |
 | `/splash-fps` | Toggle the splash fps overlay: live fps and per-frame render time. | none |  | TUI only |
@@ -83,23 +85,41 @@ Completion callbacks receive the typed argument name as `ctx.argument`, its type
 
 `/model` and `/theme` also accept an argument. While you type it, the palette lists the possible values (model specs, theme names), and submitting resolves the argument without opening the picker:
 
-- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model.
+- **`/model <model>`**: a full `provider/id` works even if it is not in the list, which holds the models of the providers you are logged in to. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model. When nothing matches, the notice also names the providers whose login check failed or is still running.
 - **`/model [model] [thinking=value] [fast=true|false]`**: the selected agent applies the model, thinking level and fast mode in one change. Omitting the model keeps the current one, so `/model thinking=high` only changes thinking. Any `model` argument accepts options in braces immediately after the model name, as in `/model openai/gpt-5{thinking=high,fast=true}`. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports.
 - **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names show a notice and leave the current theme. With no argument, the picker opens and previews each theme as you navigate.
+
+With no model typed yet, `/model` lists the models you used before at the top of the palette, the latest first. They include the ones your saved sessions began with. Enter fills in the highlighted model, and a second Enter switches to it. The model picker shows the latest four under `Recent`. Once you type, the closest match comes first and recent use only breaks ties.
 
 ## Sessions
 
 Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here. When a background session finishes or needs input, Makima shows a toast. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open.
 
+## Prompt history
+
+`/history`, or `Ctrl+R`, lists the prompts you sent before, newest first, from every session and directory. Type to filter: the whole prompt is searched, not only the line on screen. `Ctrl+R` goes to the next older match, and `Enter` puts the prompt in the input so you can edit it before you send it. From there the arrow keys go on to the prompts around it, and your draft comes back after the newest one. `Alt+Z` takes back one step at a time, so right after `Enter` it returns your draft. `Alt+P` and `Alt+N` move by one prompt without the list.
+
+`Ctrl+D` twice deletes a prompt from the history. `input_history_size` sets how many prompts are kept, see [Configuration](/docs/configuration/#storage). Prompts from before Makima 0.7 show no age, because the time was not saved.
+
+A delete tidies the list, but it does not wipe the text. These can still have it:
+
+- the session where you sent the prompt
+- another Makima that is already running: the arrow keys there reach the prompt until you close it or pick a prompt from its own list
+- `makima.db`, in space that is free but not overwritten yet
+- the [archive](/docs/storage/#free-the-archive), if the prompt is from before Makima 0.7
+
+If you sent a password or a key by accident, the model provider has it too. Replace it with a new one.
+
 ## Modes and toggles
 
 - **`/yolo`**: skip permission prompts for this session (deny rules still apply). Config: `always_yolo = true`.
-- **`/thinking`**: bare opens the selector; an optional setting applies it. On the main agent it also becomes the default for new sessions, even when that level was already set, and a notice says when that save is under way, done, pending (another process holds the save, so it is retried) or failed; on a subagent it applies only there. Completion lists the finite options supplied by the host. Positive numeric token budgets are accepted as arguments but are not suggested. A level shown with a `?` in the status bar, like `[thinking: high?]`, is kept but not sent yet: makima does not know yet whether the model can think. Config: `always_thinking`.
+- **`/thinking`**: bare opens the selector; an optional setting applies it. On the main agent it also becomes the default for new sessions, even when that level was already set, and a notice says when that save is under way, done, pending (another process holds the save, so it is retried) or failed; on a subagent it applies only there. The selector offers the levels the model has and says what each one is sent as; completion, also of `thinking=` in `/model`, offers the same levels. A level the model lacks, like one kept from another model, goes out as the closest one it has. Higher levels cost more, because thinking is billed as output: `xhigh` and `max`, which Claude 4.7 and later also take, use noticeably more tokens than `high`. Positive numeric token budgets are accepted as arguments but are not suggested. A level shown with a `?` in the status bar, like `[thinking: high?]`, is kept but not sent yet: makima does not know yet whether the model can think. Config: `always_thinking`.
 - **`/fast`**: toggle fast mode when the selected model reports support for it. Availability can depend on the provider, model, and signed-in account. Config: `always_fast = true`.
 - **`/workflow`**: let `code_execution` call the task tools (and other workflow-only tools) from inside the Python sandbox. Config: `always_workflow = true`.
 - **Plan / build**: not a slash command. Press `Shift+Tab` in the input to toggle plan mode (plan-file writes only).
 - **`/reload`**: rebuild plugins and config without leaving the app.
 - **`/btw`**: one-shot side question that never runs tools and leaves no trace in the history.
+- **`/resend`** (`Alt+R`): get a new answer to the last request, for example after a model change. See [Resend](/docs/agent-work/#resend).
 - **`/memory`**: open the memory file picker (view / edit / delete). See the `memory` tool under [Tools](/docs/tools/).
 
 ## Custom commands

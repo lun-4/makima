@@ -9,7 +9,8 @@
 --   `default_host` (offered at login).
 --   `cloud_url`: the base URL used with a key but no host.
 --   `defaults`: descriptor fields every model starts from.
---   `local_thinking`: Chat requests carry the local thinking fields.
+--   `thinking`: the dialect of Chat requests, which then carry the local
+--   thinking fields.
 --   `list_models(ctx, client)`: the discovered descriptors, sorted by id.
 --   `notes`: Markdown for the providers reference page.
 
@@ -30,6 +31,7 @@ local RESPONSES_PROTOCOL = "openai-responses"
 local MAX_TOKENS_FIELD = "max_tokens"
 local BASE_URL_KEY = "base_url"
 local HOST_PROMPT = "%s host URL"
+local NOT_SET = " not set"
 
 local function host(def, config)
   local value = config.base_url or makima.uv.os_getenv(def.host_env)
@@ -47,7 +49,7 @@ function M.client(ctx, def, config)
   elseif keys and def.cloud_url then
     base = def.cloud_url
   else
-    return nil, http.config_error(def.host_env .. " not set")
+    return nil, http.config_error(def.host_env .. NOT_SET)
   end
   local configured, err = http.headers(def.id, {}, config.headers)
   if not configured then
@@ -77,19 +79,29 @@ function M.client(ctx, def, config)
   return client
 end
 
+-- How {def}'s server takes thinking over the protocol {config} asks for.
+local function dialect(def, config)
+  return config.protocol == RESPONSES_PROTOCOL and thinking.dialects.standard or def.thinking
+end
+
+local function describe(def, config, info)
+  local served = table.clone(def)
+  served.thinking = dialect(def, config)
+  return compat.describe(served, info)
+end
+
 -- Streams {request} through {client} (`base` and `headers(extra)`), with
 -- the Responses API when {config} asks for it. {fields} are the model's
 -- local thinking fields, if it declares any.
 function M.stream(def, client, config, ctx, request, emit, fields)
   local max = thinking.max_budget(request.model)
   if config.protocol == RESPONSES_PROTOCOL then
-    local body =
-      responses.build_request(request, responses.reasoning(request.thinking, thinking.dialects.standard, max))
+    local body = responses.build_request(request, responses.reasoning(request.thinking, dialect(def, config), max))
     body.return_progress = true
     return responses.post_stream(ctx, client.base .. RESPONSES_PATH, client.headers(), body, emit)
   end
   local body = chat.build_request(request, { max_tokens_field = MAX_TOKENS_FIELD, include_stream_usage = true })
-  if def.local_thinking then
+  if def.thinking then
     thinking.apply_local(body, request.thinking, fields, max)
   end
   return http.post_stream(ctx, client.base .. CHAT_PATH, client.headers(), body, chat.stream, emit)
@@ -98,11 +110,16 @@ end
 local function auth_status(def)
   local key_status = compat.auth_status(def)
   return function(ctx, config)
+    if not host(def, config) and not def.cloud_url then
+      return { state = "missing", detail = def.host_env .. NOT_SET }
+    end
     local status = key_status(ctx, config)
-    if status.state == "missing" and config.base_url then
+    if status.state ~= "missing" or not host(def, config) then
+      return status
+    elseif config.base_url then
       return { state = "configured" }
     end
-    return status
+    return { state = "env", detail = "via " .. def.host_env }
   end
 end
 
@@ -127,7 +144,7 @@ function M.provider(def)
     end
     local out = {}
     for i, row in ipairs(rows) do
-      out[i] = compat.describe(def, row)
+      out[i] = describe(def, config, row)
     end
     return out
   end
@@ -148,7 +165,7 @@ function M.provider(def)
         return client.pool.rotate()
       end
     end
-    return instance, compat.describe(def, info)
+    return instance, describe(def, config, info)
   end
 
   return spec

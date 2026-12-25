@@ -44,7 +44,7 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `Ctrl+Alt+G` | Scroll to bottom |
 | `Ctrl+Q` | Pop queue |
 | `Alt+O` | Edit input in external editor |
-| `Alt+Z` | Undo the last edit or clear |
+| `Alt+Z` | Undo the last edit, clear or recall |
 
 ### macOS-specific
 
@@ -83,6 +83,8 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `PageUp` / `PageDown` | Scroll page up / down |
 | `Ctrl+U` / `Ctrl+D` | Scroll page up / down |
 
+A list is as tall as its entries need, from 40% to 70% of the terminal. While it is open it can grow but never shrinks, so typing a filter does not move it.
+
 ## Context-Specific
 
 Some pickers add extra bindings on top of the defaults:
@@ -97,6 +99,8 @@ Some pickers add extra bindings on top of the defaults:
 | Session Picker | `Ctrl+N` | New session |
 | Session Picker | `Ctrl+R` | Rename session |
 | Session Picker | `Ctrl+D` | Delete session (press twice) |
+| Prompt History | `Ctrl+R` | Next older match |
+| Prompt History | `Ctrl+D` | Delete prompt (press twice) |
 
 ## Mouse
 
@@ -120,6 +124,10 @@ Built-in plugins register these themselves, and your own plugins can add more wi
 | Key | Action |
 |-----|--------|
 | `Ctrl+P` | Browse sessions |
+| `Ctrl+R` | Browse prompt history |
+| `Alt+P` | Previous prompt, however many lines it has |
+| `Alt+N` | Next prompt, or back to your draft |
+| `Alt+R` | Send the last request again |
 
 ## Context Inheritance
 

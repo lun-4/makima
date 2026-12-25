@@ -35,8 +35,8 @@ use super::runtime::{StoreFailure, disconnected_flash, session_store_disconnecte
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR, RuntimeTarget,
     SessionRuntime, SpawnCtx, assign_session_focus, bounded_session_op, close_coordinator,
-    discard_session, drain_session_tool_lifecycles, ensure_replacement_lock_available,
-    release_when_saved, replace_session_runtime,
+    drain_session_tool_lifecycles, ensure_replacement_lock_available, release_when_saved,
+    replace_session_runtime,
 };
 
 pub(super) const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
@@ -110,6 +110,7 @@ impl EventLoop<'_> {
     /// non-empty. The lock stays with the runtime, for its teardown to release.
     pub(super) fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
         let mut rt = self.sessions.remove(idx);
+        rt.save_drafts();
         drain_session_tool_lifecycles(std::iter::once(&rt.handles));
         rt.handles.manager_and_root().0.retire_plugin_session();
         rt.cancel_background_work();
@@ -121,18 +122,16 @@ impl EventLoop<'_> {
         rt
     }
 
+    /// Stops {runtime}, opened for a new tab whose prompt was rejected, then
+    /// answers with {error}.
     pub(super) fn discard_rejected_runtime(
         &mut self,
         runtime: SessionRuntime,
         error: String,
         reply: flume::Sender<UiReply>,
     ) {
-        let storage = self.ctx.storage.clone();
-        self.retire_in_background(None, async move {
-            let error = match discard_session(runtime, storage).await {
-                Ok(()) => error,
-                Err(cleanup) => format!("{error}; new-session cleanup failed: {cleanup}"),
-            };
+        self.retire_in_background(Some(runtime.checkpoint.clone()), async move {
+            runtime.park().await;
             let _ = reply.send(Err(error));
         });
     }
@@ -636,22 +635,11 @@ impl EventLoop<'_> {
         }
     }
 
-    /// Stops a runtime opened off the loop that has nowhere to go: an empty
-    /// session it created is deleted again, so none is left behind; an
-    /// existing one, or one that carries a prompt such as an approved plan's
-    /// implementation, is parked and stays in the session list.
+    /// Parks a runtime opened off the loop that has nowhere to go. An existing
+    /// session, or an approved plan's implementation, stays in the session
+    /// list; an empty one was never saved, so none is left behind.
     pub(super) fn retire_opened(&mut self, runtime: SessionRuntime) {
-        let carries = runtime.app.has_content() || !runtime.app.input_box.buffer.value().is_empty();
-        if runtime.handles.session.was_existing() || carries {
-            self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
-            return;
-        }
-        let storage = self.ctx.storage.clone();
-        self.retire_in_background(None, async move {
-            if let Err(error) = discard_session(runtime, storage).await {
-                warn!(%error, "session opened for nowhere could not be discarded");
-            }
-        });
+        self.retire_in_background(Some(runtime.checkpoint.clone()), runtime.park());
     }
 
     /// Everything after the runtime at {idx} replaced {old}: the old one
@@ -660,7 +648,7 @@ impl EventLoop<'_> {
     fn finish_replacement(
         &mut self,
         idx: usize,
-        old: SessionRuntime,
+        mut old: SessionRuntime,
         kind: Option<&SessionReplacementKind>,
         implementation: Option<String>,
     ) -> Result<(), String> {
@@ -670,6 +658,7 @@ impl EventLoop<'_> {
             .then(|| old.handles.manager_and_root().0.journal());
         let writer = old.checkpoint.clone();
         if matches!(kind, Some(SessionReplacementKind::Planning)) {
+            old.save_drafts();
             self.retire_in_background(Some(writer), old.park());
         } else {
             let retirement = self.retire_runtime(idx, old, ());
@@ -716,7 +705,7 @@ impl EventLoop<'_> {
         session.quiescent()
             && actor_idle
             && !session.app.replacement_pending
-            && !session.app.has_content()
+            && session.app.is_blank()
             && manager.journal().snapshot().posts.is_empty()
             && session.app.input_box.buffer.value().is_empty()
     }
@@ -961,6 +950,7 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn set_focused(&mut self, next: usize) {
+        self.sessions[self.focused].save_drafts();
         assign_session_focus(
             &mut self.sessions[self.focused].app,
             &mut self.focused,

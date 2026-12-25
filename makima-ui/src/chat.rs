@@ -312,7 +312,8 @@ impl Chat {
                 }
             }
             AgentEvent::BackgroundDone(e) => self.messages_panel.tool_done(*e),
-            AgentEvent::SubagentHistory { .. }
+            AgentEvent::HistoryRewound { .. }
+            | AgentEvent::SubagentHistory { .. }
             | AgentEvent::SubagentClosed
             | AgentEvent::ToolMoved { .. }
             | AgentEvent::BackgroundLost { .. }
@@ -685,6 +686,10 @@ impl Chat {
         self.messages_panel.set_tool_turn_usage(tool_id, usage);
     }
 
+    pub fn messages(&self) -> &[DisplayMessage] {
+        self.messages_panel.messages()
+    }
+
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages_panel.load_messages(msgs);
     }
@@ -721,6 +726,20 @@ impl Chat {
         message.annotation = notice;
         self.messages_panel.push(message);
         self.enable_auto_scroll();
+    }
+
+    pub fn show_cancel_notice(&mut self, text: &str) {
+        self.messages_panel.push_cancel_notice(text.into());
+    }
+
+    /// Shows input that a cancelled run had taken above its cancel notice.
+    pub fn show_cancelled_input(&mut self, text: String, images: Vec<ImageSource>) {
+        self.messages_panel
+            .insert_above_cancel_notice(DisplayMessage::with_images(
+                DisplayRole::User,
+                text,
+                images,
+            ));
     }
 
     pub fn shell_tool_start(&mut self, event: ToolStartEvent) {

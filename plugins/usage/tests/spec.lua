@@ -208,16 +208,11 @@ case("reset_text_falls_back_to_raw_epoch_for_invalid_timestamp", function()
   eq(result, "Resets 9223372036854776000")
 end)
 
-case("close_keys_and_modal_height_are_pure", function()
+case("close_keys_are_pure", function()
   eq(h.is_close_key("q"), true)
   eq(h.is_close_key("esc"), true)
   eq(h.is_close_key("ctrl+c"), true)
   eq(h.is_close_key("ctrl+r"), false)
-  eq(h.modal_height(100, 20), 12)
-  eq(h.modal_height(3, 100), 3)
-  eq(h.modal_height(0, 1), 1)
-  eq(h.modal_window_height(12), 14)
-  eq(h.modal_window_height(3), 5)
 end)
 
 case("modal_lines_include_quota_session_and_recorded_costs", function()
@@ -279,6 +274,111 @@ case("scroll_and_viewport_clamp_after_resize", function()
   eq(scroll, 1)
   eq(#visible, 3)
   eq(visible[1], "b")
+end)
+
+local QUOTA = ready({ { window = { kind = "hours", value = 5 }, percentage = 30 } })
+local FRESH = { total = { input = 1, output = 2 } }
+local USED = {
+  total = { input = 1, output = 2 },
+  models = {
+    { provider = "provider", id = "one", input = 1, output = 2 },
+    { provider = "provider", id = "two", input = 1, output = 2 },
+  },
+}
+local TIMEOUT = { type = "timeout" }
+
+-- Runs /usage on {sessions}, one for each time it reads the session, and feeds
+-- it {events}. An event can be a function of the window. Returns the rows asked
+-- for when it opened, the rows asked for last and the number of lines shown.
+local function dialog(sessions, events)
+  local originals = {
+    buf = makima.ui.buf,
+    open_win = makima.ui.open_win,
+    command = makima.api.register_command,
+    autocmd = makima.api.create_autocmd,
+    run = makima.async.run,
+    read = makima.session.read,
+    get = makima.usage.get,
+    fetch = makima.usage.fetch,
+  }
+  local handler, opened, asked, shown
+  makima.api.register_command = function(spec)
+    handler = spec.handler
+  end
+  makima.api.create_autocmd = function() end
+  makima.async.run = function(fn)
+    fn()
+  end
+  makima.usage.get = function()
+    return QUOTA
+  end
+  makima.usage.fetch = function() end
+  local reads, step = 0, 0
+  makima.session.read = function()
+    reads = math.min(reads + 1, #sessions)
+    return { usage = sessions[reads] }
+  end
+  makima.ui.buf = function()
+    return {
+      set_lines = function(_, lines)
+        shown = #lines
+      end,
+    }
+  end
+  makima.ui.open_win = function(_, opts)
+    opened = opts.content_rows
+    local win = { height = 20, close = function() end }
+    function win:set_config(config)
+      asked = config.content_rows
+    end
+    function win:recv()
+      step = step + 1
+      local event = events[step] or { type = "close" }
+      return type(event) == "function" and event(win) or event
+    end
+    return win
+  end
+  local ok, err = pcall(function()
+    load_plugin()
+    handler(nil, {
+      session_id = function()
+        return "session"
+      end,
+    })
+  end)
+  makima.ui.buf, makima.ui.open_win = originals.buf, originals.open_win
+  makima.api.register_command, makima.api.create_autocmd = originals.command, originals.autocmd
+  makima.async.run, makima.session.read = originals.run, originals.read
+  makima.usage.get, makima.usage.fetch = originals.get, originals.fetch
+  assert(ok, tostring(err))
+  return opened, asked, shown
+end
+
+case("the_dialog_opens_with_room_for_the_session_rows", function()
+  local rows = #h.lines(QUOTA, USED)
+  local opened, asked, shown = dialog({ USED }, {})
+  eq(opened, rows)
+  eq(asked, rows)
+  eq(shown, rows)
+end)
+
+case("the_dialog_asks_for_more_rows_when_the_session_has_more", function()
+  local opened, asked = dialog({ FRESH, USED }, { TIMEOUT })
+  eq(opened, #h.lines(QUOTA, FRESH))
+  eq(asked, #h.lines(QUOTA, USED))
+end)
+
+case("the_dialog_fills_its_new_size_after_a_resize", function()
+  local function resize_to(height)
+    return function(win)
+      win.height = height
+      return { type = "resize" }
+    end
+  end
+  local _, _, shown = dialog({ USED }, { resize_to(4) })
+  eq(shown, 4)
+  _, _, shown = dialog({ USED }, { resize_to(4), resize_to(20) })
+  eq(shown, #h.lines(QUOTA, USED))
 end)
 
 th.report()

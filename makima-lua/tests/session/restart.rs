@@ -33,7 +33,7 @@ use makima_providers::{
     AgentError, ContentBlock, Effort, Invocation, Message, Model, ModelInfo, ModelSelectionPatch,
     ModelSettings, ModelTiers, PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry,
     RegisteredProvider, RequestDelivery, StreamResponse, ThinkingConfig,
-    login::{AuthSpec, AuthStatus, InteractionService},
+    login::{AuthSpec, AuthState, AuthStatus, InteractionService},
     provider::{BoxFuture, Provider},
 };
 use makima_storage::session_state::{SessionStateView, StoredAgentLifecycle};
@@ -686,8 +686,13 @@ impl ProviderBackend for DiscoveredModels {
         Box::pin(async { Ok(None) })
     }
 
-    fn auth_status(&self, _: Value) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-        None
+    fn auth_status(&self, _: Option<Value>) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        Box::pin(async {
+            Ok(AuthStatus {
+                state: AuthState::Configured,
+                detail: None,
+            })
+        })
     }
 
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
@@ -874,7 +879,7 @@ fn wake_restored_child_without_focus(register_first: bool) {
         Err(WakeError::ReactivatorUnavailable(child_id)),
     );
 
-    let services = Arc::new(AgentOrchestration::new(Arc::default()));
+    let services = Arc::new(AgentOrchestration::default());
     if register_first {
         services.register_root(host.root.clone(), None);
     }

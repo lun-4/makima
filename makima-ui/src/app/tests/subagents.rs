@@ -1234,6 +1234,49 @@ fn dormant_child_submission_requests_wake() {
     ));
 }
 
+/// A message can also be a shell command, or carry an image.
+#[test_case("answer me"; "message")]
+#[test_case("!ls"; "shell_command")]
+fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
+    const ROOT_DRAFT: &str = "for the root";
+    let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
+    let child = app.focused_input_target().unwrap();
+    app.root_agent = Some(child.manager().root().unwrap());
+    app.update(Msg::Paste(text.into()));
+    let image = ImageSource::new(ImageMediaType::Png, Arc::from(TEST_IMAGE_DATA));
+    app.input_box.attach_image(image.clone());
+    let sub = Submission {
+        text: text.into(),
+        images: vec![image],
+    };
+    app.waking_agents.insert(child.id());
+    app.active_chat = 0;
+    app.update(Msg::Paste(ROOT_DRAFT.into()));
+
+    let actions = app.finish_input_wake(child.id(), sub, Ok(()));
+
+    if let [
+        Action::ShellCommand {
+            agent,
+            submission,
+            command,
+            visible,
+        },
+    ] = actions.as_slice()
+    {
+        assert_eq!(*agent, Some(child.id()));
+        app.accept_shell_command(child.id(), submission, command, *visible);
+        assert_eq!(app.chats[1].last_message_text(), "! ls");
+    } else {
+        assert_eq!(received_input(&input_rx).message, text);
+    }
+    assert!(!app.main_chat().last_message_text().contains("ls"));
+    assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
+    app.active_chat = 1;
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert!(app.input_box.is_empty());
+}
+
 #[test]
 fn subagent_closed_marks_despawned_and_rejects_input() {
     const LATE_FAILURE: &str = "late failure";

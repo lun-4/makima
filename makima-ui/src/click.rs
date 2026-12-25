@@ -3,6 +3,7 @@ use ratatui::layout::{Position, Rect};
 
 /// One UI surface family that owns a vertical scrollbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 pub enum PickerId {
     Rewind,
     Model,
