@@ -71,6 +71,9 @@ const PROVIDER_FAILURE: &str = "approval provider preparation failed";
 const GRAPH_SHUTDOWN_MSG: &str = "Implementation cannot start: agent graph is shutting down.";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const WAIT: Duration = Duration::from_secs(30);
+/// Longer than any test. The loop holds an approval back while a heartbeat is
+/// in flight, so a test that wants one starts it itself.
+const NO_HEARTBEAT: Duration = Duration::from_secs(60 * 60);
 const CHILD_COMMAND: &str = "/approval-child";
 const CHILD_PROMPT: &str = "gated managed child";
 const RESET_COMMAND: &str = "/approval-reset";
@@ -1235,6 +1238,7 @@ fn setup_with_registry(
     event_loop: &mut EventLoop<'_>,
     registry: Arc<ToolRegistry>,
 ) -> (usize, PathBuf, flume::Receiver<RecordedRequest>, PluginHost) {
+    event_loop.last_heartbeat = Instant::now() + NO_HEARTBEAT;
     let host = PluginHost::with_command_registry(
         BUNDLE,
         registry,
