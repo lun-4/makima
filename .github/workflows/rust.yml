@@ -97,7 +97,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - uses: taiki-e/install-action@v2
         with:
-          tool: just
+          tool: just,cargo-nextest
       - run: just lint
 
   web:
@@ -127,8 +127,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      # The tests of the web client use the runner's own Chrome.
+      # The tests of the web client use the runner's own Chrome. Many tests start daemons, workers and
+      # wasm compilers. The 64 at once of .config/nextest.toml starve each other on the 4 cores here
+      # until their hang guards fire.
       - run: just test
+        env:
+          NEXTEST_TEST_THREADS: 16
       # These live here to reuse the warm target dir instead of building the graph again.
       - run: just gen-docs-check
       - run: just build
