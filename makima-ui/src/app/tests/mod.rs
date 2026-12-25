@@ -33,17 +33,19 @@ use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{AnswerKey, AnswerRouter, PendingAnswer};
 use makima_agent::test_util::{ForbidStoreCalls, GateStore, poll_until};
 use makima_agent::tools::{
-    TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
+    BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
 };
 use makima_agent::{
     ActorBackend, AgentId, AgentInput, AgentManagerHandle, AgentMode, AgentRef, BackendResult,
-    BufferSnapshot, DoneReason, EffectiveAgentConfig, HistorySnapshot, ImageMediaType,
+    BufferSnapshot, CallRef, DoneReason, EffectiveAgentConfig, HistorySnapshot, ImageMediaType,
     McpConfigErrors, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, ModeDefSpec,
-    ModeRegistry, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
-    TurnContext, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
+    ModeRegistry, Post, PostLevel, SharedBuf, SnapshotLine, ToolDoneEvent, ToolOutput,
+    ToolStartEvent, TurnCompleteEvent, TurnContext, TurnFailure, TurnFailureKind, TurnId,
+    TurnOutcome,
 };
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
+use makima_domain::calls::ChildCalls;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
@@ -933,17 +935,34 @@ fn subagent_msg_with_model(event: AgentEvent, parent_id: &str, name: &str, model
 }
 
 fn tool_start(id: &str, tool: &str) -> AgentEvent {
+    tool_start_with(&id.into(), tool, None)
+}
+
+fn tool_start_with(call: &CallRef, tool: &str, children: Option<ChildCalls>) -> AgentEvent {
     AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        call: id.into(),
+        call: call.clone(),
         tool: tool.into(),
-        summary: id.into(),
+        summary: call.id.clone(),
         annotation: None,
         input: None,
         raw_input: None,
         output: None,
         render_header: None,
-        children: None,
+        children,
     }))
+}
+
+const DRAWN_SECRET: &str = "key=secret";
+
+/// A running bash {call} that draws [`DRAWN_SECRET`] into the returned body.
+fn secret_drawn_by(call: &CallRef) -> (Arc<SharedBuf>, [AgentEvent; 2]) {
+    let body = Arc::new(SharedBuf::new());
+    body.append(SnapshotLine::plain(DRAWN_SECRET.into()));
+    let drawn = AgentEvent::LiveToolBuf {
+        call: call.clone(),
+        body: Arc::clone(&body),
+    };
+    (body, [tool_start_with(call, BASH_TOOL_NAME, None), drawn])
 }
 
 fn turn_complete(usage: TokenUsage, model: ModelId, cost: Option<f64>) -> AgentEvent {

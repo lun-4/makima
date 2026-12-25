@@ -25,7 +25,8 @@ use super::task::{
 use super::test_util::reply_from_lua;
 use super::tool_call::{compute_mutable_path, dispatch_async, run_tool_call};
 use super::watchdog::{
-    INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, Watchdog, store_interrupt, watchdog_interrupt,
+    INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, WATCHDOG_POLL_INTERVAL, Watchdog,
+    store_interrupt, watchdog_interrupt,
 };
 use super::worker::{LuaThread, SpawnConfig, spawn, splash_frame};
 use super::*;
@@ -1675,6 +1676,49 @@ fn stale_cancelled_handle_aborts_callback_after_the_grace() {
     );
 }
 
+/// What the watchdog decides about Lua that runs from {from} to {to} without
+/// a break.
+fn poke_running(cell: &TaskCell, from: Instant, to: Instant) -> Option<KillReason> {
+    let pokes = std::iter::successors(Some(from), |at| Some(*at + WATCHDOG_POLL_INTERVAL));
+    pokes
+        .take_while(|at| *at <= to)
+        .find_map(|at| cell.kill_due(at))
+}
+
+/// The grace is for Lua that runs on and on. A cleanup that waits, for a slow
+/// disk or for a CPU on a busy machine, must live to hand back the output.
+#[test]
+fn waiting_does_not_use_up_the_kill_grace() {
+    let cell = TaskCell::new(cancelled_token(), None, None);
+    let start = Instant::now();
+    assert_eq!(cell.kill_due(start), None);
+
+    let resumed = start + KILL_GRACE * 10;
+    assert_eq!(poke_running(&cell, resumed, resumed + KILL_GRACE / 2), None);
+    assert_eq!(
+        poke_running(&cell, resumed + KILL_GRACE / 2, resumed + KILL_GRACE * 2),
+        Some(KillReason::Cancelled),
+        "a loop must still be killed"
+    );
+}
+
+/// A native call looks like a wait, so a loop of them is forgiven every round.
+/// The Lua thread still has to come back, however long one round takes.
+#[test]
+fn a_loop_of_long_native_calls_is_still_killed() {
+    const ROUND: Duration = Duration::from_secs(2);
+    let cell = TaskCell::new(cancelled_token(), None, None);
+    let start = Instant::now();
+    let killed_at = std::iter::successors(Some(start), |at| Some(*at + ROUND))
+        .find(|at| cell.kill_due(*at).is_some())
+        .unwrap();
+    assert!(
+        killed_at - start <= MAX_FORGIVEN_WAIT + KILL_GRACE + ROUND * 2,
+        "killed after {:?}",
+        killed_at - start
+    );
+}
+
 /// A healthy poke must leave nothing armed, or the first poke after esc
 /// kills instantly instead of granting the grace.
 #[test]
@@ -1688,12 +1732,12 @@ fn kill_grace_is_armed_once_then_renewed_per_execution_slice() {
     trigger.cancel();
     assert_eq!(cell.kill_due(start), None, "first doomed poke only arms");
     assert_eq!(
-        cell.kill_due(start + KILL_GRACE),
+        poke_running(&cell, start, start + KILL_GRACE),
         None,
         "cleanup must get a full grace counted from the cancel"
     );
     assert_eq!(
-        cell.kill_due(start + KILL_GRACE * 2),
+        poke_running(&cell, start + KILL_GRACE, start + KILL_GRACE * 2),
         Some(KillReason::Cancelled)
     );
     assert_eq!(

@@ -492,6 +492,7 @@ fn call_of<'a>(
         authority,
         cancel,
         deadline: Instant::now() + DISPATCH_TIMEOUT,
+        promised: &[],
     }
 }
 

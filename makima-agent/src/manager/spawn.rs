@@ -647,6 +647,37 @@ impl AgentManagerHandle {
         ticket: crate::TurnTicket,
         timeout: Option<Duration>,
     ) -> Result<ManagedPromptWait, ManagerError> {
+        self.validate_turn_wait(current, lease, child_id, &ticket)?;
+        let result_ticket = ticket.clone();
+        Ok(ManagedPromptWait {
+            wait: self.lend_permit(lease, timeout, async move { ticket.wait().await })?,
+            ticket: result_ticket,
+        })
+    }
+
+    pub(super) fn register_unheld_turn_wait(
+        &self,
+        current: &CurrentManagedTurn,
+        lease: &TurnPermitLease,
+        child_id: AgentId,
+        ticket: crate::TurnTicket,
+    ) -> Result<ManagedWait<()>, ManagerError> {
+        let actor = self.validate_turn_wait(current, lease, child_id, &ticket)?;
+        self.lend_permit(
+            lease,
+            None,
+            async move { actor.settled_or_held(&ticket).await },
+        )
+    }
+
+    /// Returns the actor of the descendant that owns {ticket}.
+    fn validate_turn_wait(
+        &self,
+        current: &CurrentManagedTurn,
+        lease: &TurnPermitLease,
+        child_id: AgentId,
+        ticket: &crate::TurnTicket,
+    ) -> Result<AgentActorHandle, ManagerError> {
         if !Arc::ptr_eq(&lease.inner, &current.lease.inner) {
             return Err(ManagerError::WrongManager);
         }
@@ -663,22 +694,19 @@ impl AgentManagerHandle {
                     )
             })
             .ok_or(ManagerError::NonLiveAgent(child_id))?;
-        if !managed_actor.owns_ticket(&ticket) {
+        if !managed_actor.owns_ticket(ticket) {
             return Err(ManagerError::TicketActorMismatch {
                 agent_id: child_id,
                 turn_id: ticket.turn_id(),
             });
         }
+        let actor = managed_actor.clone();
         drop(graph);
         #[cfg(debug_assertions)]
         self.0
             .checkpoints
             .hit(ManagerCheckpoint::PromptWaitRegistration);
-        let result_ticket = ticket.clone();
-        Ok(ManagedPromptWait {
-            wait: self.lend_permit(lease, timeout, async move { ticket.wait().await })?,
-            ticket: result_ticket,
-        })
+        Ok(actor)
     }
 
     pub(super) fn register_compaction_wait(

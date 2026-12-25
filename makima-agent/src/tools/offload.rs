@@ -24,9 +24,11 @@ use rustix::io::Errno;
 use thiserror::Error;
 use tracing::warn;
 
+use super::DEADLINE_EXCEEDED;
 use super::truncation::{
     FILE_TRUNCATED_MARKER, FILE_TRUNCATED_PREFIX, NOTE_SEPARATOR, format_line_cut,
 };
+use crate::cancel::CancelToken;
 
 #[cfg(windows)]
 mod windows;
@@ -714,20 +716,61 @@ impl OutputLimitOptions {
         self.trailer = Some(trailer);
     }
 
-    pub async fn apply(self, body: String, store: Option<Arc<OffloadStore>>) -> String {
-        smol::unblock(move || {
-            limit_output(
-                &body,
-                &LimitOpts {
-                    trailer: self.trailer.as_deref(),
-                    shape: self.shape,
-                    lines_clipped: self.lines_clipped,
-                    limits: self.limits,
-                },
-                store.as_deref(),
-            )
+    /// Saves `body` and cuts it to the limits. The saving ends at the deadline,
+    /// or when `cancel` fires. What the tool printed is then cut all the same
+    /// and says why it is not saved.
+    pub async fn apply(
+        self,
+        body: String,
+        store: Option<Arc<OffloadStore>>,
+        cancel: Option<&CancelToken>,
+    ) -> String {
+        let deadline = self.deadline;
+        let has_store = store.is_some();
+        let output = Arc::new((self, body));
+        let save = async {
+            let output = Arc::clone(&output);
+            smol::unblock(move || {
+                let (opts, body) = &*output;
+                limit_output(body, &opts.borrowed(), store.as_deref())
+            })
+            .await
+        };
+        let bounded = async {
+            match deadline {
+                Some(at) if at <= Instant::now() => Err(DEADLINE_EXCEEDED.to_owned()),
+                Some(at) => {
+                    futures_lite::future::race(async { Ok(save.await) }, async {
+                        smol::Timer::at(at).await;
+                        Err(DEADLINE_EXCEEDED.to_owned())
+                    })
+                    .await
+                }
+                None => Ok(save.await),
+            }
+        };
+        let saved = match cancel {
+            Some(cancel) => cancel.race(bounded).await.flatten(),
+            None => bounded.await,
+        };
+        saved.unwrap_or_else(|reason| {
+            let (opts, body) = &*output;
+            limit_with(body, &opts.borrowed(), |body| {
+                has_store.then(|| {
+                    warn!(%reason, bytes = body.len(), "tool output not offloaded in time");
+                    Err(reason)
+                })
+            })
         })
-        .await
+    }
+
+    fn borrowed(&self) -> LimitOpts<'_> {
+        LimitOpts {
+            trailer: self.trailer.as_deref(),
+            shape: self.shape,
+            lines_clipped: self.lines_clipped,
+            limits: self.limits.clone(),
+        }
     }
 
     /// Full results skip the limits but keep the trailer, which carries text
@@ -800,24 +843,38 @@ pub struct LimitOpts<'a> {
 /// text: preview, footer and trailer. Metadata is never cut, so when it alone
 /// exceeds the limits the result is the metadata with no preview.
 pub fn limit_output(body: &str, opts: &LimitOpts, store: Option<&OffloadStore>) -> String {
+    limit_with(body, opts, |body| {
+        let store = store?;
+        let saved = store.put(body).inspect_err(|e| {
+            warn!(error = %e, dir = %store.dir().display(), bytes = body.len(), "tool output not offloaded");
+        });
+        Some(
+            saved
+                .map(|saved| (store.path_of(&saved), saved))
+                .map_err(|e| e.to_string()),
+        )
+    })
+}
+
+/// `save` keeps the whole body and says where, or why it could not. It is
+/// `None` where nothing is ever saved.
+fn limit_with(
+    body: &str,
+    opts: &LimitOpts,
+    save: impl FnOnce(&str) -> Option<Result<(PathBuf, Saved), String>>,
+) -> String {
     let body = body.trim_end_matches('\n');
     let whole = with_trailer(body, opts.trailer);
     if fits(&whole, opts.limits.max_lines, opts.limits.max_bytes) {
         return whole;
     }
-    let (metadata, shape) = match store.map(|store| (store, store.put(body))) {
+    let (metadata, shape) = match save(body) {
         None => (FILE_TRUNCATED_MARKER.to_owned(), PreviewShape::Head),
-        Some((store, Err(e))) => {
-            warn!(error = %e, dir = %store.dir().display(), bytes = body.len(), "tool output not offloaded");
-            (
-                format!("{FILE_TRUNCATED_MARKER} (full output not saved: {e})"),
-                PreviewShape::Head,
-            )
-        }
-        Some((store, Ok(saved))) => {
-            let path = store.path_of(&saved);
-            (footer(&saved, &path, opts), opts.shape)
-        }
+        Some(Err(reason)) => (
+            format!("{FILE_TRUNCATED_MARKER} (full output not saved: {reason})"),
+            PreviewShape::Head,
+        ),
+        Some(Ok((path, saved))) => (footer(&saved, &path, opts), opts.shape),
     };
     let metadata = with_trailer(&metadata, opts.trailer);
     let budget = Budget {
@@ -1227,7 +1284,7 @@ mod tests {
         body = body.replace(TRAILER, REDACTED_TRAILER);
         options.recover_filtered_trailer(&mut body);
         assert!(options.trailer.is_none());
-        let output = smol::block_on(options.apply(body, None));
+        let output = smol::block_on(options.apply(body, None, None));
         assert_eq!(output, format!("{TEST_BODY}\n{REDACTED_TRAILER}"));
     }
 

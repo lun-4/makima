@@ -92,7 +92,13 @@ pub struct HookCall<'a> {
     pub cancel: &'a CancelToken,
     /// When the chain has to be dead by, whatever it is waiting on.
     pub deadline: Instant,
+    /// Who wrapped the output when the call began. The tool ran under the
+    /// promise that they see it, so without one of them the hook denies.
+    pub promised: &'a [Arc<str>],
 }
+
+/// The plugins with a layer on one stage of one tool.
+pub type Layers = Arc<[Arc<str>]>;
 
 /// How a hook answered. Broken layers can return `Unchanged`; dispatch denies
 /// output when its hook is cancelled or exceeds the deadline.
@@ -142,7 +148,11 @@ pub type InstalledPreToolCallHook = Arc<Box<dyn PreToolCallHook>>;
 pub trait ToolHook: Send + Sync + 'static {
     /// Synchronous and allocation free, because dispatch asks it for every
     /// call: a stage nobody wrapped never leaves the calling thread.
-    fn wraps(&self, tool: &str, stage: HookStage) -> bool;
+    fn layers(&self, tool: &str, stage: HookStage) -> Layers;
+
+    fn wraps(&self, tool: &str, stage: HookStage) -> bool {
+        !self.layers(tool, stage).is_empty()
+    }
 
     /// `value` is the call's input at [`HookStage::Input`], and
     /// `{ [OUTPUT_TEXT]: string, [OUTPUT_IS_ERROR]: bool }` at
