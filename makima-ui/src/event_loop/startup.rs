@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::Once;
 
 use color_eyre::Result;
-use color_eyre::eyre::eyre;
+use color_eyre::eyre::bail;
 use makima_lua::{OpenParams, OpenReason, OpenSession};
 
 use crate::app::{App, Notice};
@@ -77,11 +77,13 @@ impl ShownNotices {
 }
 
 /// Opens the sessions this client starts with, all at once, each in its worker.
-/// When one fails, the workers release the others once this client is gone.
+/// When one fails, the workers release the others once this client is gone. A
+/// reload goes on with those that it can open, for each of which there was a
+/// tab, and fails only without any.
 pub(super) fn open_runtimes(
     tabs: Vec<(OpenSession, TabCtx)>,
     reloads: bool,
-) -> Result<Vec<SessionRuntime>> {
+) -> Result<Vec<Result<SessionRuntime, String>>> {
     let reason = if reloads {
         OpenReason::Reload
     } else {
@@ -99,14 +101,22 @@ pub(super) fn open_runtimes(
             }))
         })
         .collect();
-    opening
+    let opened: Vec<_> = opening
         .into_iter()
         .map(|opened| {
             smol::block_on(opened)
                 .map(|runtime| *runtime)
-                .map_err(|refusal| eyre!(refusal.message))
+                .map_err(|refusal| refusal.message)
         })
-        .collect()
+        .collect();
+    let goes_on = match reloads {
+        true => opened.iter().any(Result::is_ok),
+        false => opened.iter().all(Result::is_ok),
+    };
+    if !goes_on && let Some(Err(refusal)) = opened.iter().find(|opened| opened.is_err()) {
+        bail!(refusal.clone());
+    }
+    Ok(opened)
 }
 
 /// What the user must see on the first frame of the focused session. Each

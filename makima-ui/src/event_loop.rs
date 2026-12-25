@@ -73,6 +73,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const STILL_SENDING: &str = "Waiting until the session worker has what you sent";
 const WORKER_STUCK: &str = "the session worker did not finish in time";
 const NOT_LIVE_ERR: &str = "session not live";
+const TAB_LOST: &str = "A tab did not come back with the reload";
 const NO_TABS_ERR: &str = "event loop needs at least one session";
 const DAEMON_KEEPS_WORKER: &str =
     "the ukai daemon runs a session of this makima; close that tab before you reload";
@@ -297,10 +298,25 @@ impl<'t> EventLoop<'t> {
             .into_iter()
             .map(|(session, ctx, greeting)| ((session, ctx), greeting))
             .unzip();
-        let mut runtimes = startup::open_runtimes(tabs, reloads)?;
+        let opened = startup::open_runtimes(tabs, reloads)?;
+        let lost_before = opened.iter().take(focused).filter(|tab| tab.is_err());
+        let focused = focused - lost_before.count();
+        let mut runtimes = Vec::with_capacity(opened.len());
+        let mut kept_greetings = Vec::with_capacity(opened.len());
+        for (opened, greeting) in opened.into_iter().zip(greetings) {
+            match opened {
+                Ok(runtime) => {
+                    runtimes.push(runtime);
+                    kept_greetings.push(greeting);
+                }
+                Err(refusal) => warnings.push(format!("{TAB_LOST}: {refusal}")),
+            }
+        }
+        let focused = focused.min(runtimes.len().saturating_sub(1));
         let mut shown_notices = ShownNotices::default();
         runtimes[focused].app.exit_on_done = exit_on_done;
-        for (index, (runtime, mut greeting)) in runtimes.iter_mut().zip(greetings).enumerate() {
+        for (index, (runtime, mut greeting)) in runtimes.iter_mut().zip(kept_greetings).enumerate()
+        {
             if index == focused {
                 greeting.warnings.append(&mut warnings);
             }

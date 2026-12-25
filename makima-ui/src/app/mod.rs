@@ -1104,6 +1104,9 @@ impl App {
         tracing::info!(notice = %notice.text, level = notice.level.as_str(), "host notice");
         #[cfg(test)]
         self.fixture.notices.push(notice.clone());
+        if matches!(self.phase, Phase::WorkerLost { .. }) {
+            return self.say_without_worker(&notice.text);
+        }
         self.lua_event_handle.notify(
             self.state.projection.id.to_string(),
             notice.into_host(self.ui_config.flash_duration_ms),
@@ -2872,9 +2875,14 @@ impl App {
             true => format!("{DAEMON_LOST_MSG} {RESTART_HINT}"),
             false => format!("{WORKER_LOST_MSG}: {reason}. {RESTART_HINT}"),
         };
+        self.say_without_worker(&text);
+    }
+
+    /// In the transcript, which nobody else has to draw.
+    fn say_without_worker(&mut self, text: &str) {
         for chat in &mut self.chats {
             chat.flush();
-            chat.push(DisplayMessage::new(DisplayRole::Error, text.clone()));
+            chat.push(DisplayMessage::new(DisplayRole::Error, text.to_owned()));
         }
         self.pending_dirty |= Dirty::YES;
     }

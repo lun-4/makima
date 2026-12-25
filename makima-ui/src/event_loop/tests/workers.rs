@@ -406,6 +406,21 @@ fn a_lost_worker_is_told_and_replaced_only_on_request(typed: &str) {
     });
 }
 
+/// No worker is there that could draw a toast.
+#[test]
+fn a_restart_that_fails_says_so_in_the_transcript() {
+    with_lost_worker(false, |event_loop| {
+        event_loop.start_worker = Arc::new(|_| Err(NO_WORKER.into()));
+        let app = &mut event_loop.sessions[0].app;
+        let actions = app.update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
+        event_loop.dispatch(0, actions);
+        pump_until(event_loop, |event_loop| {
+            let chat = &event_loop.sessions[0].app.chats[0];
+            chat.last_message_text().contains(NO_WORKER)
+        });
+    });
+}
+
 /// The worker saved a post, and was gone before the tab heard of it.
 #[test]
 fn a_restarted_tab_that_looks_blank_goes_on_with_its_session() {

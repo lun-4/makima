@@ -1224,9 +1224,28 @@ fn reload(harness: &mut RuntimeHarness, mut event_loop: EventLoop<'_>) -> Sessio
     *harness = RuntimeHarness::in_dir(temp_dir, PermissionsConfig::default());
     let session = makima_lua::session_host::reopen(&shown);
     let tabs = vec![(session, harness.ctx().clone())];
-    let mut runtime = startup::open_runtimes(tabs, true).unwrap().pop().unwrap();
+    let mut runtime = startup::open_runtimes(tabs, true)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
     runtime.activate_deferred();
     runtime
+}
+
+/// It may be deleted, or somebody else has it.
+#[test]
+fn a_reload_goes_on_without_a_tab_that_cannot_be_opened() {
+    let harness = RuntimeHarness::new();
+    let mut kept = harness.session();
+    kept.save(&harness.ctx().storage).unwrap();
+    let tabs = [MakimaId::generate(), kept.id];
+    let tabs = tabs.map(|id| (OpenSession::Stored { id }, harness.ctx().clone()));
+    let opened = startup::open_runtimes(tabs.clone().into(), true).unwrap();
+    assert!(matches!(&opened[..], [Err(_), Ok(runtime)] if runtime.id() == kept.id));
+    drop(opened);
+    let [lost, _] = tabs;
+    assert!(startup::open_runtimes(vec![lost], true).is_err());
 }
 
 /// The last keys before a reload are in no log yet.
