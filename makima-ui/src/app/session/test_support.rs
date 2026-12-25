@@ -78,7 +78,7 @@ impl App {
             }
         }
         session.replace_context_events(snapshot.context_events().to_vec());
-        session.meta.input_draft = snapshot.draft().map(str::to_owned);
+        session.meta.input_draft = snapshot.draft(None).map(str::to_owned);
         session
     }
 
