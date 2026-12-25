@@ -1864,6 +1864,9 @@ record! {
 record! {
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) struct ToastSpec {
+        pub(crate) level: String,
+        pub(crate) title: Option<String>,
+        pub(crate) body: Line,
         pub(crate) scope: Maybe<Scope>,
         pub(crate) timeout_ms: Option<u64>,
     }

@@ -519,6 +519,12 @@ impl Surfaces {
             method,
             WIN_OPEN | WIN_UPDATE | WIN_COMMAND | TOAST | BAR | HINTS | KEYMAPS | SPLASH_UPDATE
         );
+        if method == TOAST
+            && !self.is_rich
+            && let Some(toasts) = read(out, method, params)
+        {
+            self.tell_toasts(out, now, toasts);
+        }
         if !is_known || !self.is_rich {
             return is_known;
         }
@@ -672,6 +678,27 @@ impl Surfaces {
             }
         });
         self.toasts = toasts.collect();
+    }
+
+    /// For a screen that has no place for them. Each is told once, and again when it says something
+    /// else.
+    fn tell_toasts(&mut self, out: &mut Out, now: Time, toasts: Toasts) {
+        let said = |shown: &Shown| (shown.toast.known.id, shown.toast.known.epoch);
+        let before: Vec<(u32, u32)> = self.toasts.iter().map(said).collect();
+        self.toast(now, toasts);
+        for shown in &mut self.toasts {
+            // Whoever draws them says when they are over.
+            shown.ends_at = None;
+            if before.contains(&said(shown)) {
+                continue;
+            }
+            let spec = &shown.toast.known.spec;
+            let text = match &spec.title {
+                Some(title) => format!("{title}: {}", spec.body.text),
+                None => spec.body.text.clone(),
+            };
+            out.notice(text, spec.level == ERROR_LEVEL);
+        }
     }
 
     /// `agent` is the one on screen, if that counts.
@@ -1290,7 +1317,8 @@ impl Surfaces {
             };
             (!state.items.is_empty()).then(|| ((BAR_LIST, ONLY), json(&state)))
         });
-        let toasts: Vec<&Raw> = self.toasts.iter().map(|shown| &shown.toast.raw).collect();
+        let toasts = self.toasts.iter().filter(|_| self.is_rich);
+        let toasts: Vec<&Raw> = toasts.map(|shown| &shown.toast.raw).collect();
         let lists = [
             (TOAST_LIST, toasts),
             (HINT_LIST, self.hints.iter().collect()),
@@ -1931,6 +1959,41 @@ mod tests {
         let event = ToastEvent::Dismissed;
         let dismissed = tell(TOAST_EVENT, &ToastEventParams { id: 2, event });
         assert_eq!(worker.todos(), [dismissed]);
+        assert!(worker.names().is_empty() && worker.surfaces.deadline().is_none());
+    }
+
+    /// With the plugin that is on by default, nothing else comes of `makima.notify`.
+    #[test]
+    fn a_screen_without_toasts_tells_what_they_say() {
+        let mut worker = Worker::new(false);
+        let mut entries = vec![
+            toast(1, ToastScope::Global, Some(TIMEOUT)),
+            toast(3, ToastScope::Session(OTHER.to_owned()), None),
+        ];
+        for _ in 0..2 {
+            let entries = entries.clone();
+            let generation = 1;
+            worker.says(
+                TOAST,
+                &ToastSnapshot {
+                    entries,
+                    generation,
+                },
+            );
+        }
+        assert_eq!(worker.notices(), ["number 2"]);
+        entries[0].epoch += 1;
+        entries[0].spec.title = Some("build".to_owned());
+        entries[0].spec.level = NoticeLevel::Error;
+        let generation = 2;
+        worker.says(
+            TOAST,
+            &ToastSnapshot {
+                entries,
+                generation,
+            },
+        );
+        assert_eq!(worker.notices(), ["build: number 2"]);
         assert!(worker.names().is_empty() && worker.surfaces.deadline().is_none());
     }
 
