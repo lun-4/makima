@@ -1367,9 +1367,10 @@ fn a_continuation_the_user_joined_still_reports_to_the_parent_once() {
 
         child.cancel_turn(continuation.turn_id()).unwrap();
 
-        let state = parent.inner.state.lock().unwrap();
-        assert_eq!(state.delivery_order, [continuation.turn_id().makima_id()],);
-        drop(state);
+        assert_eq!(
+            parent.inner.state.lock().unwrap().delivery_order,
+            [continuation.turn_id().makima_id()]
+        );
         child.close();
         parent.close();
         child_task.await;
