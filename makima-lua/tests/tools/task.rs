@@ -690,21 +690,21 @@ fn tool_snapshots(rx: &flume::Receiver<Envelope>, tool_use_id: &str) -> ToolView
     let mut link = None;
     for env in rx.drain() {
         match env.event {
-            AgentEvent::ToolSnapshot { id, snapshot, .. } => {
-                assert_eq!(id, tool_use_id);
+            AgentEvent::ToolSnapshot { call, snapshot, .. } => {
+                assert_eq!(call.id, tool_use_id);
                 body = Some(snapshot);
             }
-            AgentEvent::LiveToolBuf { id, body } => {
-                assert_eq!(id, tool_use_id);
+            AgentEvent::LiveToolBuf { call, body } => {
+                assert_eq!(call.id, tool_use_id);
                 live_body = Some(body);
             }
             AgentEvent::ToolHeaderSnapshot {
-                id,
+                call,
                 snapshot,
                 agent,
                 ..
             } => {
-                assert_eq!(id, tool_use_id);
+                assert_eq!(call.id, tool_use_id);
                 header = Some(snapshot);
                 link = agent;
             }
@@ -814,6 +814,7 @@ fn task_wait_presentation_matches_standalone_restore(
     handle.request_restore(
         RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(TASK_WAIT_TOOL),
             tool_use_id: WAIT_TOOL_USE_ID.to_owned(),
             input,
@@ -891,6 +892,7 @@ fn task_send_presentation_shows_message_and_matches_restore(scenario: &str, fail
     handle.request_restore(
         RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(TASK_SEND_TOOL),
             tool_use_id: SEND_TOOL_USE_ID.to_owned(),
             input,
@@ -990,6 +992,7 @@ fn task_lifecycle_presentation_matches_restore(
     handle.request_restore(
         RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: LIFECYCLE_TOOL_USE_ID.to_owned(),
             input,
@@ -1051,6 +1054,7 @@ fn task_stop_links_only_a_resolved_task(known: bool) {
     handle.request_restore(
         RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(TASK_STOP_TOOL),
             tool_use_id: LIFECYCLE_TOOL_USE_ID.to_owned(),
             input,
@@ -2194,7 +2198,10 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         wait_ctx.cancel = wait_cancel;
         let (wait_tx, wait_rx) = flume::unbounded();
         wait_ctx.event_tx = EventSender::new(wait_tx);
-        wait_ctx.tool_use_id = Some(WAIT_TOOL_USE_ID.to_owned());
+        wait_ctx.call = Some(makima_agent::tools::test_support::stub_call(
+            WAIT_TOOL_USE_ID,
+            &wait_ctx.event_tx,
+        ));
         let wait = invocation.execute(&wait_ctx);
         futures_lite::pin!(wait);
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
@@ -2206,10 +2213,10 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         .await;
         let pending = bounded(async {
             loop {
-                if let AgentEvent::LiveToolBuf { id, body } =
+                if let AgentEvent::LiveToolBuf { call, body } =
                     wait_rx.recv_async().await.unwrap().event
                 {
-                    assert_eq!(id, WAIT_TOOL_USE_ID);
+                    assert_eq!(call.id, WAIT_TOOL_USE_ID);
                     break body;
                 }
             }

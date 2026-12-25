@@ -95,71 +95,6 @@ fn reload_clears_stale_rules_of_that_plugin_only() {
     assert_eq!(rules[0].effect, Effect::Deny);
 }
 
-/// `get_tool` handles are the boundary between plugins: they never throw
-/// (errors become nil) and their returns are normalized, so a composing
-/// caller like batch needs no pcall of its own.
-#[test]
-fn get_tool_returns_normalized_header_and_restore_handles() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
-
-    let src = format!(
-        r#"
-        makima.api.register_tool({{
-            name = "styled_tool",
-            description = "t",
-            schema = {STRING_FIELD_SCHEMA},
-            handler = function() return "ok" end,
-            header = function(input) return "H:" .. input.url end,
-            restore = function(input)
-                if input.with_body then
-                    local b = makima.ui.buf()
-                    b:line("body")
-                    return {{ body = b }}
-                end
-                return {{}}
-            end,
-        }})
-        makima.api.register_tool({{
-            name = "throwing_tool",
-            description = "t",
-            schema = {MINIMAL_SCHEMA},
-            handler = function() return "ok" end,
-            header = function() error("kaboom") end,
-            restore = function() error("kaboom") end,
-        }})
-        makima.api.register_tool({{
-            name = "handle_probe",
-            description = "p",
-            schema = {MINIMAL_SCHEMA},
-            handler = function()
-                local t = makima.api.get_tool("styled_tool")
-                if not t then return nil, "not found" end
-                local thrower = makima.api.get_tool("throwing_tool")
-                local h = t.header({{ url = "abc" }})
-                return table.concat({{
-                    t.name,
-                    h[1][1] .. "/" .. h[1][2],
-                    type(t.restore({{}}, "", false, nil)),
-                    type(t.restore({{ with_body = true }}, "", false, nil)),
-                    tostring(thrower.header({{}}) == nil),
-                    tostring(thrower.restore({{}}, "", false, nil) == nil),
-                    tostring(makima.api.get_tool("nope_tool") == nil),
-                    type(makima.api.get_tool("handle_probe").header),
-                }}, "|")
-            end
-        }})
-        "#,
-    );
-    host.load_source("get_tool_plugin", &src).unwrap();
-
-    let out = exec_tool(&reg, "handle_probe", serde_json::json!({})).unwrap();
-    assert_eq!(
-        out,
-        "styled_tool|H:abc/tool|nil|userdata|true|true|true|nil"
-    );
-}
-
 #[test]
 fn handler_state_flows_to_tool_output_and_serde() {
     let reg = fresh_registry();
@@ -205,6 +140,7 @@ fn restore_snapshot_text(
     handle.request_restore(
         makima_lua::RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: "ok".to_owned(),
@@ -293,55 +229,6 @@ fn restore_ctx_is_userdata_with_gated_capabilities() {
     assert!(
         text.contains("hi tol_ok config_err finish_err deadline_err cancelled_ok"),
         "restore ctx capability matrix mismatch: {text}"
-    );
-}
-
-#[test]
-fn get_tool_restore_accepts_table_or_userdata_ctx() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"local probe
-makima.api.register_tool({{
-    name = "child_r",
-    description = "t",
-    schema = {MINIMAL_SCHEMA},
-    handler = function() return "ok" end,
-    restore = function(input, output, is_error, rctx)
-        probe = {{ state = rctx:state(), tol = rctx:tool_output_lines() }}
-        local buf = makima.ui.buf()
-        buf:line("body")
-        return buf
-    end
-}})
-makima.api.register_tool({{
-    name = "restore_driver",
-    description = "t",
-    schema = {MINIMAL_SCHEMA},
-    audiences = {{ "main" }},
-    handler = function(input, ctx)
-        local t = makima.api.get_tool("child_r")
-        local parts = {{}}
-        local buf = t.restore({{}}, "out", false, {{ tool_output_lines = {{ bash = 42 }}, state = {{ tag = "T" }} }})
-        parts[1] = buf ~= nil and "buf_ok" or "buf_nil"
-        parts[2] = (probe.state and probe.state.tag == "T") and "state_ok" or "state_bad"
-        parts[3] = probe.tol.bash == 42 and "tol_ok" or "tol_bad"
-        probe = nil
-        local buf2 = t.restore({{}}, "out", false, ctx)
-        parts[4] = buf2 ~= nil and "buf2_ok" or "buf2_nil"
-        parts[5] = (probe.state == nil and type(probe.tol) == "table") and "ud_ok" or "ud_bad"
-        probe = nil
-        local buf3 = t.restore({{}}, "out", false)
-        parts[6] = (buf3 ~= nil and type(probe.tol) == "table") and "default_ok" or "default_bad"
-        return table.concat(parts, " ")
-    end
-}})"#
-    );
-    host.load_source("restore_compose_plugin", &src).unwrap();
-    let out = exec_tool(&reg, "restore_driver", serde_json::json!({})).unwrap();
-    assert_eq!(
-        out, "buf_ok state_ok tol_ok buf2_ok ud_ok default_ok",
-        "wrap_restore ctx normalization mismatch"
     );
 }
 
@@ -676,6 +563,7 @@ fn restore_tool_async_ordering_and_delivery() {
 
     let bash_item = |id: &str| makima_lua::RestoreItem {
         state_target: None,
+        header_only: false,
         tool: Arc::from("bash"),
         tool_use_id: id.to_owned(),
         output: "tool bash timed out after 1s".to_owned(),
@@ -688,6 +576,7 @@ fn restore_tool_async_ordering_and_delivery() {
     };
     let unknown_item = makima_lua::RestoreItem {
         state_target: None,
+        header_only: false,
         tool: Arc::from("definitely_not_a_tool"),
         tool_use_id: "unknown_id".to_owned(),
         output: "ignored".to_owned(),
@@ -710,7 +599,7 @@ fn restore_tool_async_ordering_and_delivery() {
     let tool_ids: Vec<&str> = snapshots
         .iter()
         .filter_map(|env| match &env.event {
-            makima_agent::AgentEvent::ToolSnapshot { id, .. } => Some(id.as_str()),
+            makima_agent::AgentEvent::ToolSnapshot { call, .. } => Some(call.id.as_str()),
             _ => None,
         })
         .collect();
@@ -756,6 +645,7 @@ fn restore_rebuilds_body_from_input_content(
     handle.request_restore(
         makima_lua::RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: summary.to_owned(),

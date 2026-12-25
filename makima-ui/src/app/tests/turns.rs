@@ -36,7 +36,7 @@ fn mailbox_wake_starts_without_an_empty_user_bubble() {
                 && input.preamble[0].is_observation()
     ));
     assert_eq!(app.status, Status::Streaming);
-    assert!(app.main_chat().segment_search_texts().is_empty());
+    assert!(app.main_chat().search_texts().is_empty());
 }
 
 #[test_case(with_text as fn(&mut App)  ; "clears_text")]
@@ -531,13 +531,15 @@ fn tool_lifecycle_events_name_the_tool() {
     assert_eq!(data["tool"], "bash");
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "tool-1".into(),
+        call: "tool-1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("done".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
 
     let (event, data) = probe.try_recv_autocmd().expect("ToolDone fired");
@@ -751,7 +753,7 @@ fn focused_retry_tracks_only_target_until_request_progress(child: bool) {
 fn retry_clears_in_progress_tools() {
     let mut app = streaming_app();
     app.update(agent_msg(AgentEvent::ToolPending {
-        id: "t1".into(),
+        call: "t1".into(),
         name: "bash".into(),
     }));
     assert_eq!(app.chats[0].in_progress_count(), 1);
@@ -842,13 +844,15 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
     app.update(Msg::Key(kb::SEARCH.to_key_event()));
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "tool-1".into(),
+        call: "tool-1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain(LATE_TEXT.into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     rendered(&mut app);
     for c in LATE_TEXT.chars() {
@@ -856,7 +860,7 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
     }
 
     assert!(
-        app.search_modal.current_segment_index().is_some(),
+        app.search_modal.current_row().is_some(),
         "search must see output that landed in a segment opened before it"
     );
 }
@@ -884,7 +888,7 @@ fn search_reaches_output_that_lands_while_the_modal_is_open(status: Status) {
     }
 
     assert!(
-        app.search_modal.current_segment_index().is_some(),
+        app.search_modal.current_row().is_some(),
         "search must see the message that arrived after the modal opened"
     );
 }

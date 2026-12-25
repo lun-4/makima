@@ -1,51 +1,10 @@
 use super::*;
 use crate::support::BUNDLE;
-
-const USAGE_TOOL_NAME: &str = "usage_child";
-
-const USAGE_VALUE: &str = "12.3k↑ 456↓ $0.123";
-
-const USAGE_OUTPUT: &str = "usage_done";
-
-/// Lua tools cannot publish `ToolLive::Usage` (only the subagent relay does), so
-/// a native stub stands in for one.
-struct UsageTool;
-
-impl ToolInvocation for UsageTool {
-    fn start_header(&self) -> HeaderFuture {
-        HeaderFuture::Ready(HeaderResult::plain(USAGE_TOOL_NAME.into()))
-    }
-
-    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
-        Box::pin(async move {
-            if let Some(sink) = &ctx.live_sink {
-                let _ = sink.send(ToolLive::Usage(USAGE_VALUE.into()));
-            }
-            ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(USAGE_OUTPUT.into())))
-        })
-    }
-}
-
-impl Tool for UsageTool {
-    fn name(&self) -> &str {
-        USAGE_TOOL_NAME
-    }
-
-    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
-        "emits usage".into()
-    }
-
-    fn schema(&self) -> Value {
-        json!({"type": "object", "properties": {}, "additionalProperties": false})
-    }
-
-    fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        Ok(Box::new(UsageTool))
-    }
-}
+use makima_agent::agent::tool_dispatch;
 
 /// Flashed by a click test's handler once its click handler is wired.
 const CLICK_ARMED: &str = "click armed";
+const CLICKED_ROW: usize = 3;
 
 /// Runs `tool`, whose handler flashes [`CLICK_ARMED`] once its click handler
 /// is wired and then parks on `jobstart("sleep 30")`, and clicks it once.
@@ -75,7 +34,8 @@ fn click_when_armed(
             _ => {}
         }
     }
-    host.event_handle().request_click(click_id.to_owned(), 0);
+    host.event_handle()
+        .request_click(click_id.to_owned(), CLICKED_ROW);
     let out = worker.join().expect("worker thread").expect("tool output");
     match out {
         makima_agent::ToolOutput::Plain(s) => s.text,
@@ -86,7 +46,6 @@ fn click_when_armed(
 #[test]
 fn live_click_reaches_running_tool() {
     const LIVE_CLICK_ID: &str = "live-click-1";
-    const CLICKED_MSG: &str = "clicked";
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
@@ -97,8 +56,8 @@ fn live_click_reaches_running_tool() {
             audiences = {{ "main" }},
             handler = function(input, ctx)
                 local buf = makima.ui.buf()
-                buf:on("click", function()
-                    ctx:finish("{CLICKED_MSG}")
+                buf:on("click", function(ev)
+                    ctx:finish(tostring(ev.row))
                 end)
                 assert(makima.fn.jobstart("sleep 30", {{}}))
                 makima.notify("{CLICK_ARMED}")
@@ -108,7 +67,7 @@ fn live_click_reaches_running_tool() {
     host.load_source("live_click", &src).unwrap();
     assert_eq!(
         click_when_armed(&host, &reg, "live_click", LIVE_CLICK_ID),
-        CLICKED_MSG
+        CLICKED_ROW.to_string()
     );
 }
 
@@ -213,6 +172,7 @@ fn barrier(host: &PluginHost) {
 fn warm_restore_item(id: &str, clicks: Vec<usize>) -> makima_lua::RestoreItem {
     makima_lua::RestoreItem {
         state_target: None,
+        header_only: false,
         tool: Arc::from(WARM_TOOL_NAME),
         tool_use_id: id.to_owned(),
         output: "done".to_owned(),
@@ -228,9 +188,7 @@ fn warm_restore_item(id: &str, clicks: Vec<usize>) -> makima_lua::RestoreItem {
 fn snapshot_texts(rx: &flume::Receiver<makima_agent::Envelope>, id: &str) -> Vec<String> {
     rx.drain()
         .filter_map(|env| match env.event {
-            makima_agent::AgentEvent::ToolSnapshot {
-                id: got, snapshot, ..
-            } if got == id => Some(
+            makima_agent::AgentEvent::ToolSnapshot { call, snapshot, .. } if call.id == id => Some(
                 snapshot
                     .lines
                     .iter()
@@ -412,6 +370,26 @@ fn warm_fifo_evicts_oldest_runtime_side() {
     );
 }
 
+/// One script can make more calls than the cache holds, so its calls stay out
+/// of it and are restored on a click.
+#[test]
+fn nested_calls_do_not_push_out_the_calls_of_the_model() {
+    const WARM_ID: &str = "warm-model-call";
+    let (reg, host) = warm_host(false, true);
+    let (ctx, rx) = warm_ctx(WARM_ID);
+    exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx).expect("tool output");
+    let body = recv_live_buf(&rx, WARM_ID).expect("live buf published");
+    for _ in 0..=WARM_TOOL_CAP {
+        let call = tool_dispatch::nested_call(&ctx, WARM_TOOL_NAME, &serde_json::json!({}));
+        exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx.for_child(call)).expect("tool output");
+    }
+
+    host.event_handle().request_click(WARM_ID.to_owned(), 0);
+    barrier(&host);
+
+    assert_eq!(body.read()[0].spans[0].text, WARM_CLICK_LINE);
+}
+
 /// After a plugin (re)load the old handlers are gone, so stale warm
 /// clicks must be dropped, never run.
 #[test]
@@ -491,30 +469,15 @@ fn warm_click_survives_post_completion_cancel() {
     assert_eq!(body.read()[0].spans[0].text, WARM_CLICK_LINE);
 }
 
-/// `makima.agent.call_tool` returns `(text, err)` and delivers live bufs,
-/// annotations (live and completion alike) and usage through the callbacks.
+/// `makima.agent.call_tool` returns `(text, err)` to the tool. What there is to
+/// see goes out under the id of the call, like that of any other.
 #[test]
-fn call_tool_streams_live_buf_and_annotations() {
+fn a_nested_call_shows_itself_like_one_of_the_model() {
+    const DRIVER_ID: &str = "driver-call";
     let reg = fresh_registry();
-    reg.register(
-        Arc::new(UsageTool),
-        ToolSource::Lua {
-            plugin: Arc::from("usage_fixture"),
-        },
-    )
-    .unwrap();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"
-makima.api.register_tool({{
-    name = "annotated_child",
-    description = "returns an annotation",
-    schema = {MINIMAL_SCHEMA},
-    audiences = {{ "main" }},
-    handler = function(input, ctx)
-        return {{ llm_output = "child_done", annotation = "5 items" }}
-    end
-}})
 makima.api.register_tool({{
     name = "streaming_child",
     description = "publishes a live buf then finishes",
@@ -524,7 +487,7 @@ makima.api.register_tool({{
         local buf = makima.ui.buf()
         buf:line("streamed line")
         ctx:live_buf(buf)
-        return "stream_done"
+        return {{ llm_output = "stream_done", annotation = "5 items" }}
     end
 }})
 makima.api.register_tool({{
@@ -542,48 +505,49 @@ makima.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function(input, ctx)
-        local ann = "nil"
-        local text, err = makima.agent.call_tool(ctx, "annotated_child", {{}}, {{
-            on_annotation = function(a) ann = a end,
-        }})
-        local live_text = "none"
-        local ann2 = "nil"
-        local text2 = makima.agent.call_tool(ctx, "streaming_child", {{}}, {{
-            on_live_buf = function(b)
-                local lines = b:get_lines()
-                live_text = lines[1] and lines[1][1] and lines[1][1][1] or "empty"
-            end,
-            on_annotation = function(a) ann2 = a end,
-        }})
-        local usage = "nil"
-        local text3 = makima.agent.call_tool(ctx, "{USAGE_TOOL_NAME}", {{}}, {{
-            on_usage = function(value) usage = value end,
-        }})
-        local ann3 = "nil"
-        local _, err3 = makima.agent.call_tool(ctx, "failing_child", {{}}, {{
-            on_annotation = function(a) ann3 = a end,
-        }})
-        return tostring(text) .. "/" .. ann
-            .. " " .. tostring(text2) .. "/" .. live_text .. "/" .. ann2
-            .. " " .. tostring(text3) .. "/" .. usage
-            .. " " .. tostring(err3) .. "/" .. ann3
+        local text = makima.agent.call_tool(ctx, "streaming_child", {{}})
+        local _, err = makima.agent.call_tool(ctx, "failing_child", {{}})
+        assert(makima.agent.refuse_call(ctx, "refused_child", {{}}, "not today"))
+        return tostring(text) .. "/" .. tostring(err)
     end
 }})
 "#,
     );
     host.load_source("call_tool_live", &src).unwrap();
-    let out = exec_tool_in(
-        &reg,
-        "driver",
-        serde_json::json!({}),
-        Some(Arc::clone(&reg)),
-    )
-    .expect("driver ok");
+    let (mut ctx, rx) = warm_ctx(DRIVER_ID);
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let output = exec_warm_tool(&reg, "driver", &ctx).unwrap();
+    assert_eq!(output.as_text(), "stream_done/boom");
+
+    let mut bodies = Vec::new();
+    let mut ended = Vec::new();
+    for envelope in rx.drain() {
+        let event = envelope.event;
+        if event.call().and_then(|call| call.parent.as_deref()) != Some(DRIVER_ID) {
+            continue;
+        }
+        match event {
+            AgentEvent::LiveToolBuf { body, .. } => {
+                bodies.push(body.read()[0].spans[0].text.clone())
+            }
+            AgentEvent::ToolDone(done) => ended.push((
+                done.output.as_text(),
+                done.is_error,
+                done.annotation.clone(),
+                done.run.is_some(),
+            )),
+            _ => {}
+        }
+    }
+    assert_eq!(bodies, ["streamed line"]);
+    let annotation = Some("5 items".to_owned());
     assert_eq!(
-        out,
-        format!(
-            "child_done/5 items stream_done/streamed line/1 lines \
-             {USAGE_OUTPUT}/{USAGE_VALUE} boom/nil"
-        )
+        ended,
+        [
+            ("stream_done".to_owned(), false, annotation, true),
+            ("boom".to_owned(), true, None, true),
+            ("not today".to_owned(), true, None, false),
+        ]
     );
 }

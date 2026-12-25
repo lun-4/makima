@@ -33,7 +33,11 @@ Instruction changes on disk do not silently replace the session's recorded conte
 
 A new session is saved as soon as you send its first message. A draft or a mode change alone does not save it, so a tab you never used leaves nothing behind. Things you cannot enter again do save it: the output of a `!` command, a post, a subagent, or state that a plugin keeps.
 
-The session log is append-only. It keeps every saved message, including cut-off branches and the original messages from before compaction, until the session is deleted. Saved TUI, SDK, and ACP sessions also retain tool outputs, posts, and usage, including recorded cost.
+The session log is append-only. It keeps every saved message, including cut-off branches and the original messages from before compaction, until the session is deleted. Saved TUI, SDK, and ACP sessions also retain tool calls, posts, and usage, including recorded cost.
+
+A tool call is saved when it starts and when it ends, and so is each call that `batch` or `code_execution` makes. Those are written together, at most a tenth of a second later. If Makima stops in between, the calls that ended keep their output, and the others show as `interrupted`. The model never sees the saved calls inside another one, just the text that the outer one returned. A script can make thousands of calls, so [`agent.max_nested_output_bytes`](/docs/configuration/) limits what a session saves of the calls under one call of the model. Past the limit, a call is saved without its input and output.
+
+An older version of Makima refuses to open a session that has such records.
 
 If a write fails, the terminal UI shows an unsaved warning. Makima keeps the records in memory and retries while agents keep working. If any records remain unsaved at quit, Makima warns before exiting. Unsaved records may be lost on exit or crash.
 
@@ -68,7 +72,7 @@ An ordinary message starts work on an idle agent or joins compatible work that s
 
 A queued configuration change, working-directory change, control operation, or explicitly queued turn keeps later messages from joining earlier work. Those messages receive a new turn ID. Messages and attachments stay separate. Instructions consumed after a turn starts use the `<user-interrupt>` wrapper; its initial input remains an ordinary user message.
 
-Acceptance does not mean the model has received the message. A pending message can be recalled or removed before consumption. Removing one message does not cancel its turn or other messages in that turn. A stale queue selection cannot remove a different message after consumption. Queue limits reject further input without cancelling accepted work.
+Acceptance does not mean the model has received the message. A pending message can be recalled or removed before consumption. Removing one message does not cancel its turn or other messages in that turn. A message that waits for its own turn, for example after a mode change or behind `/compact`, can be removed until that turn starts. The mode change stays. If it is too late, Makima says so. The output of a `!` command that the removed message would have carried waits for the next message you send; messages already in the queue do not get it. A stale queue selection cannot remove a different message after consumption. Queue limits reject further input without cancelling accepted work.
 
 In the TUI, a failed turn or compaction holds the agent's queued user messages. They stay visible in the queue. The next message releases them in order and starts a separate turn behind them. Cancelling the agent discards the held messages.
 
@@ -86,7 +90,7 @@ Reset and new-session operations remain session-wide. The Lua `makima.session.*`
 
 ## Cancellation
 
-UI cancellation stops the viewed agent's current work and removes its ordinary messages already pending when cancellation is accepted. Descendants, siblings, pending child reports, queued configuration and control operations, and later messages survive. If no work is active, cancellation clears only pending ordinary messages.
+UI cancellation stops the viewed agent's current work and removes its ordinary messages already pending when cancellation is accepted. Descendants, siblings, pending child reports, queued configuration and control operations, and later messages survive. If no work is active, cancellation clears only pending ordinary messages. A subagent reports its cancelled turn to its parent, but not your messages that never ran.
 
 Cancelling a managed turn through `ticket:cancel` also closes the child subtrees that turn delegated. UI cancellation does not close those children. Explicit close through `task_despawn` or `agent:close` permanently closes the selected agent and its descendants without retiring their durable identities. Children created by trusted plugin handlers have independent ownership; unrelated turn cancellation does not close them, but explicit close or revoking the plugin does.
 
@@ -104,7 +108,7 @@ A failed continuation keeps reports it has not consumed, without retrying automa
 
 ## Background calls
 
-A running tool call can move to the background. The user moves it with `Ctrl+B`. The `bash` tool moves its own call with `background = true`, or at its timeout when [`background_on_timeout`](/docs/configuration/) is on. The turn continues with a receipt, and the result arrives later as a message to the agent that made the call. The result of a subagent's call does not go to its parent.
+A running tool call can move to the background. The user moves it with `Ctrl+B`. The `bash` tool moves its own call with `background = true`, or at its timeout when [`background_on_timeout`](/docs/configuration/) is on. The turn continues with a receipt, and the result arrives later as a message to the agent that made the call. The result of a subagent's call does not go to its parent. A call that waits for a permission at that moment fails, also one inside a `batch` that moves, and its prompt goes away.
 
 A busy agent receives the result before its next model request. An idle agent receives it in a new turn, in the TUI, SDK mode and ACP. `--print`, SDK mode and ACP wait for background calls before they exit, up to a limit, as [Headless](/docs/headless/#waiting-for-background-calls) describes. Results arrive in the order the calls ended. One model request takes up to 8 waiting results and reports, or fewer when they are long. The rest follow with later requests, and no limit discards a result.
 
