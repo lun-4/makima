@@ -89,6 +89,12 @@ impl ActiveCancel {
 }
 
 impl AgentActorHandle {
+    pub(crate) fn mark_dropped(&self, turn: TurnId) {
+        if let Some(ticket) = self.inner.tickets.lock_unpoisoned().get(&turn) {
+            ticket.mark_dropped();
+        }
+    }
+
     pub(crate) fn capture_local_cancel(
         &self,
         state: &mut ActorState,
@@ -129,6 +135,16 @@ impl AgentActorHandle {
             !matches!(work,
             ActorWork::Turn(admission) if !deliveries.contains(&admission.turn_id))
         });
+        for work in &deferred {
+            if let ActorOperation::Turn { ticket, .. } = work {
+                ticket.mark_dropped();
+            }
+        }
+        for work in &drained {
+            if let ActorWork::Turn(admission) = work {
+                self.mark_dropped(admission.turn_id);
+            }
+        }
         drive_operations(&self.inner, state);
         LocalCancellationCut {
             turn_id,

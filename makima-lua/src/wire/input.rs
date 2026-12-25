@@ -1064,7 +1064,7 @@ impl SessionInput {
             }) => {
                 let id = id.clone();
                 self.answer_later(async move {
-                    match prompt_result(ticket.wait().await) {
+                    match prompt_result(&ticket).await {
                         Ok(result) => encode_result(id, &result),
                         Err(error) => encode_error(id, error),
                     }

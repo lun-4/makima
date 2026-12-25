@@ -34,7 +34,9 @@ export type PromptOrigin =
 
 export type McpPrompt = { name: string; arguments: Record<string, string> };
 
-export type PromptResult = { stopReason: StopReason };
+export type PromptResult = { stopReason: StopReason; _meta?: PromptResultMeta };
+
+export type PromptResultMeta = { dropped: boolean };
 
 export type StopReason =
   | "end_turn"
@@ -894,7 +896,8 @@ export type OpenReason =
   | "reload"
   | "reset"
   | "planning"
-  | "restart";
+  | "restart"
+  | "stopped";
 
 export type OpenParams = { session: OpenSession; reason: OpenReason; in_place_of?: MakimaId; beside?: MakimaId; previous?: SessionLease };
 

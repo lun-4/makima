@@ -157,6 +157,7 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
         ));
         let live = journal.snapshot().fold().unwrap();
         let scope = &live.scopes[&Some(root.id())];
+        assert!(old.was_dropped(), "whoever sent it does not hear of it");
         assert!(!scope.admitted.contains_key(&old.turn_id()));
         assert!(!scope.turn_inputs.contains_key(&old.turn_id()));
         let active = smol::future::race(async { running.recv_async().await.unwrap() }, async {

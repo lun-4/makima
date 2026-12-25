@@ -102,6 +102,15 @@ pub struct McpPrompt {
 #[serde(rename_all = "camelCase")]
 pub struct PromptResult {
     pub stop_reason: StopReason,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<PromptResultMeta>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptResultMeta {
+    /// A stop or a rewind threw the prompt away while it waited. The agent never
+    /// had it, and nobody but the client has its text.
+    pub dropped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

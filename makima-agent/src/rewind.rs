@@ -258,6 +258,7 @@ impl RewindGuard {
         prepared.install_fork(agent, event)?;
         self.idle.install_rewind(history.clone());
         for turn in cleared_turns {
+            actor.mark_dropped(turn);
             if let Err(error) = actor.remove(turn) {
                 warn!(%turn, %error, "rewind could not remove a cleared turn");
             }

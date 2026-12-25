@@ -7,10 +7,11 @@ use makima_agent::manager::{AgentIncarnation, AgentInputState};
 use makima_agent::{
     ActorStatus, AgentId, AgentInput, DoneReason, GraphLifecycle, ImageMediaType, ImageSource,
     McpPromptRef, PendingQueueEntry, PendingSubmission, SubmissionId, SubmitWhen, TurnOutcome,
+    TurnTicket,
 };
 use makima_protocol::acp::{
-    ContentBlock, McpPrompt, PromptMeta, PromptOrigin, PromptParams, PromptResult, PromptWhen,
-    StopReason,
+    ContentBlock, McpPrompt, PromptMeta, PromptOrigin, PromptParams, PromptResult,
+    PromptResultMeta, PromptWhen, StopReason,
 };
 use makima_protocol::input::{AgentLifecycle, Incarnation, InputState, TurnStatus};
 use makima_protocol::queue::{GoesIn, QueueEntry, QueueEntryId, QueueEntryKind, QueueRemoveResult};
@@ -256,7 +257,8 @@ pub(in crate::wire) fn turn_origin(origin: PromptOrigin) -> TurnOrigin {
     }
 }
 
-pub(in crate::wire) fn prompt_result(outcome: TurnOutcome) -> Result<PromptResult, RpcError> {
+pub(in crate::wire) async fn prompt_result(ticket: &TurnTicket) -> Result<PromptResult, RpcError> {
+    let outcome = ticket.wait().await;
     let stop_reason = match outcome {
         TurnOutcome::Completed { reason, .. } => match reason {
             DoneReason::EndTurn | DoneReason::Compact => StopReason::EndTurn,
@@ -268,5 +270,8 @@ pub(in crate::wire) fn prompt_result(outcome: TurnOutcome) -> Result<PromptResul
             return Err(RpcError::new(INTERNAL_ERROR, failure.user_message));
         }
     };
-    Ok(PromptResult { stop_reason })
+    let meta = ticket
+        .was_dropped()
+        .then_some(PromptResultMeta { dropped: true });
+    Ok(PromptResult { stop_reason, meta })
 }

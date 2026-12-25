@@ -28,12 +28,12 @@ use makima_agent::{
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
-use makima_protocol::acp::SESSION_PROMPT;
+use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
 use makima_protocol::method::{
     HELLO, METHODS, Route, SESSION_ADMITTED, SESSION_EVENT, SESSION_INPUT, SUBSCRIBE,
     TOOL_BUF_RESYNC,
 };
-use makima_protocol::rpc::{METHOD_NOT_FOUND, Notification, Outcome};
+use makima_protocol::rpc::{METHOD_NOT_FOUND, Notification, Outcome, RequestId};
 use makima_providers::provider::{BoxFuture, unconfigured};
 use makima_providers::{Model, TokenUsage};
 use makima_storage::StateDir;
@@ -1205,6 +1205,18 @@ impl Lines {
         }
     }
 
+    /// The next answer, with its request.
+    fn response(&self) -> (i64, Value) {
+        loop {
+            if let Message::Response(response) = self.next() {
+                let Some(RequestId::Number(id)) = response.id else {
+                    panic!("an answer to nothing: {response:?}");
+                };
+                return (id, response.into_result().unwrap());
+            }
+        }
+    }
+
     pub(super) fn answer(&self) -> Value {
         loop {
             if let Message::Response(response) = self.next() {
@@ -1275,6 +1287,41 @@ fn a_plain_acp_prompt_is_admitted_at_once_and_answered_when_its_turn_ends() {
     fixture.running(FIRST);
     fixture.release.send(()).unwrap();
     assert_eq!(lines.answer(), json!({ "stopReason": "end_turn" }));
+}
+
+/// Whoever sent it has it back. One that the agent began with is in the conversation.
+#[test]
+fn a_prompt_that_a_stop_drops_from_the_queue_says_so() {
+    let fixture = Fixture::new(false);
+    let (_stream, raw) = flume::unbounded();
+    let lines = Lines::follow(source(&fixture.root, raw));
+    for (id, text, when) in [(2, FIRST, "join"), (3, SECOND, "queue")] {
+        let content = json!([{ "type": "text", "text": text }]);
+        let meta = json!({ "when": when });
+        let params = json!({ "sessionId": SESSION, "prompt": content, "_meta": meta });
+        lines
+            .client
+            .send(request(id, SESSION_PROMPT, params))
+            .unwrap();
+        lines.notified(SESSION_ADMITTED);
+    }
+    fixture.running(FIRST);
+    let params = json!({ "sessionId": SESSION });
+    let cancel = json!({ "jsonrpc": "2.0", "method": SESSION_CANCEL, "params": params });
+    lines.client.send(cancel.to_string()).unwrap();
+    let mut answers = [lines.response(), lines.response()];
+    answers.sort_by_key(|(id, _)| *id);
+    let cancelled = |meta: Value| match meta {
+        Value::Null => json!({ "stopReason": "cancelled" }),
+        meta => json!({ "stopReason": "cancelled", "_meta": meta }),
+    };
+    assert_eq!(
+        answers,
+        [
+            (2, cancelled(Value::Null)),
+            (3, cancelled(json!({ "dropped": true })))
+        ]
+    );
 }
 
 #[test]

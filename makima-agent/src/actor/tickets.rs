@@ -116,6 +116,7 @@ pub struct TurnTicket {
 
 struct Shared {
     outcome: Mutex<Option<TurnOutcome>>,
+    dropped: AtomicBool,
     event: Event,
 }
 
@@ -131,6 +132,7 @@ impl TurnTicket {
             provenance: result.provenance.clone(),
             shared: Arc::new(Shared {
                 outcome: Mutex::new(Some(result.outcome.clone())),
+                dropped: AtomicBool::new(false),
                 event: Event::new(),
             }),
             output: TurnOutput(Arc::new(Mutex::new(OutputState {
@@ -148,6 +150,7 @@ impl TurnTicket {
             provenance: TurnProvenance::default(),
             shared: Arc::new(Shared {
                 outcome: Mutex::new(None),
+                dropped: AtomicBool::new(false),
                 event: Event::new(),
             }),
         }
@@ -183,6 +186,17 @@ impl TurnTicket {
 
     pub fn turn_id(&self) -> TurnId {
         self.turn_id
+    }
+
+    /// Before it is resolved.
+    pub(super) fn mark_dropped(&self) {
+        self.shared.dropped.store(true, Ordering::Release);
+    }
+
+    /// A stop or a rewind threw the turn away while it waited, so that its
+    /// input is nowhere in the conversation.
+    pub fn was_dropped(&self) -> bool {
+        self.shared.dropped.load(Ordering::Acquire)
     }
 
     pub(crate) fn mark_started(&self) {
