@@ -83,9 +83,9 @@ use makima_agent::session::{AnswerKey, AnswerRouter};
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef,
-    CompactionStatus, Envelope, GraphLifecycle, ImageMediaType, ImageSource, McpConfigErrors,
-    McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages, SubagentInfo, ToolDoneEvent,
-    ToolOutput,
+    CompactionStatus, Envelope, GraphLifecycle, HistorySnapshot, ImageMediaType, ImageSource,
+    McpConfigErrors, McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages,
+    SubagentInfo, ToolDoneEvent, ToolOutput,
 };
 #[cfg(test)]
 use makima_commands::CommandOutcome;
@@ -416,8 +416,9 @@ pub struct App {
     pub(super) rewind_picker: ListPicker<rewind::RewindEntry>,
     pub(crate) rewind_guard: Option<RewindGuard>,
     pub(crate) rewind_pending: bool,
-    /// Dormant agents a typed message is waking. Their chats take no input
-    /// until it is sent.
+    /// Dormant agents a typed message or command is waking. Their chats take
+    /// no input until it is sent. A key that wakes an agent has no text to
+    /// keep, so it is not in here.
     pub(crate) waking_agents: HashSet<AgentId>,
     pub(super) task_picker: ListPicker<TaskEntry>,
     pub(super) task_picker_original: Option<usize>,
@@ -573,6 +574,12 @@ impl PreparedApp {
         scrollbar::set_enabled(self.app.ui_config.scrollbar);
         self.app
     }
+}
+
+pub(crate) fn is_dormant(target: &AgentRef) -> bool {
+    target
+        .snapshot()
+        .is_ok_and(|node| node.graph_lifecycle == GraphLifecycle::Dormant)
 }
 
 impl App {
@@ -2652,6 +2659,15 @@ impl App {
         self.handle_chat_key(key)
     }
 
+    /// Whether keymap callback {id} asked for a live agent.
+    pub(crate) fn keybind_wakes_agent(&self, id: u64) -> bool {
+        self.keymap_reader
+            .load()
+            .entries
+            .iter()
+            .any(|entry| entry.id == id && entry.wakes_agent)
+    }
+
     fn dispatch_override(&self, key: KeyEvent) -> Option<u64> {
         let (code, modifiers) = normalize_key(key.code, key.modifiers);
         self.keymap_reader
@@ -2717,6 +2733,19 @@ impl App {
                 return vec![];
             }
             CommandAction::Execute(cmd) => {
+                let text = format!("{} {}", cmd.command.invoked_name(), cmd.args);
+                // Like a prompt, it stays in the input until the agent is awake.
+                if cmd.command.behavior().wakes_agent()
+                    && self.focused_input_target().as_ref().is_some_and(is_dormant)
+                {
+                    let text = text.trim_end();
+                    self.input_box.edit_input(text, text.len());
+                    self.file_completion.close();
+                    return self
+                        .input_box
+                        .current_submission()
+                        .map_or_else(Vec::new, |sub| self.handle_submit(sub));
+                }
                 let attachments = self
                     .input_box
                     .take_pending_images()
@@ -2726,11 +2755,7 @@ impl App {
                         data: image.data,
                     })
                     .collect();
-                self.input_box.record_and_discard(format!(
-                    "{} {}",
-                    cmd.command.invoked_name(),
-                    cmd.args
-                ));
+                self.input_box.record_and_discard(text);
                 self.persist_input();
                 self.file_completion.close();
                 return self
@@ -3059,39 +3084,28 @@ impl App {
         if self.input_wake_pending() {
             return vec![];
         }
-        if let SlashClass::Command(_) = classify_input(&sub.text) {
-            let attachments = sub
-                .images
-                .iter()
-                .map(|image| CommandAttachment {
-                    media_type: Arc::from(image.media_type.mime()),
-                    data: Arc::clone(&image.data),
-                })
-                .collect::<Arc<[_]>>();
-            self.command_runtime.dispatch_input(
-                &self.command_target,
-                CommandContent {
-                    text: Arc::from(sub.text.as_str()),
-                    attachments,
-                },
-            );
-            self.accept_submission(&sub);
-            return vec![];
-        }
-        if self.active_subagent_closed() {
-            self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
-            return vec![];
-        }
-        if let Some(target) = self.focused_input_target()
-            && target
-                .snapshot()
-                .is_ok_and(|node| node.graph_lifecycle == GraphLifecycle::Dormant)
+        let is_command = matches!(classify_input(&sub.text), SlashClass::Command(_));
+        if !is_command
+            || self
+                .command_runtime
+                .wakes_agent(&self.command_target, &sub.text)
         {
-            self.waking_agents.insert(target.id());
-            return vec![Action::WakeForInput {
-                target,
-                submission: sub,
-            }];
+            if self.active_subagent_closed() {
+                self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
+                return vec![];
+            }
+            if let Some(target) = self.focused_input_target().filter(is_dormant) {
+                self.waking_agents.insert(target.id());
+                return vec![Action::WakeForInput {
+                    target,
+                    submission: sub,
+                }];
+            }
+        }
+        if is_command {
+            let target = self.command_runtime.target_admission(&self.command_target);
+            self.run_command(self.loaded_chat, target, &sub);
+            return vec![];
         }
         self.send_submission(self.selected_agent_id(), sub)
             .unwrap_or_else(|error| {
@@ -3100,8 +3114,35 @@ impl App {
             })
     }
 
-    /// Sends a message that waited for {agent} to wake, whichever chat is in
-    /// front by now.
+    /// Runs the command in {sub} on {target}, and clears it from the input of
+    /// {chat}, which need not be in front.
+    pub(crate) fn run_command(
+        &mut self,
+        chat: Option<AgentId>,
+        target: Option<PinnedCommandTarget>,
+        sub: &Submission,
+    ) {
+        let attachments = sub
+            .images
+            .iter()
+            .map(|image| CommandAttachment {
+                media_type: Arc::from(image.media_type.mime()),
+                data: Arc::clone(&image.data),
+            })
+            .collect::<Arc<[_]>>();
+        self.command_runtime.dispatch_input_to(
+            &self.command_target,
+            target,
+            CommandContent {
+                text: Arc::from(sub.text.as_str()),
+                attachments,
+            },
+        );
+        self.accept_submission_in(chat, sub);
+    }
+
+    /// Sends a message or a command that waited for {agent} to wake, whichever
+    /// chat is in front by now.
     pub(crate) fn finish_input_wake(
         &mut self,
         agent: AgentId,
@@ -3109,8 +3150,16 @@ impl App {
         woken: Result<(), String>,
     ) -> Vec<Action> {
         self.waking_agents.remove(&agent);
+        let is_command = matches!(classify_input(&sub.text), SlashClass::Command(_));
         woken
-            .and_then(|()| self.send_submission(Some(agent), sub))
+            .and_then(|()| match is_command {
+                true if self.replacement_pending => Err(REPLACEMENT_IN_PROGRESS.into()),
+                true => Ok(vec![Action::AgentCommand {
+                    agent,
+                    submission: sub,
+                }]),
+                false => self.send_submission(Some(agent), sub),
+            })
             .unwrap_or_else(|error| {
                 self.notify_not_sent(agent, &error);
                 vec![]
@@ -3185,6 +3234,15 @@ impl App {
         vec![Action::CancelAgent]
     }
 
+    /// Shows {history} once a turn dropped the end of what the chat shows, or
+    /// got it back.
+    fn rewind_chat(&mut self, index: usize, history: &HistorySnapshot, context_size: u32) {
+        self.refresh_session_projection();
+        self.chats[index].stream_reset();
+        self.chats[index].context_size = context_size;
+        self.show_history(index, history);
+    }
+
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {
         let Some(presentation) = envelope.presentation() else {
             return;
@@ -3193,6 +3251,7 @@ impl App {
             && matches!(
                 envelope.event,
                 AgentEvent::QueueItemConsumed { .. }
+                    | AgentEvent::HistoryRewound { .. }
                     | AgentEvent::ModelSwitched { .. }
                     | AgentEvent::CompactionStarted { .. }
                     | AgentEvent::CompactionDone { .. }
@@ -3293,6 +3352,16 @@ impl App {
             // is stale, so its cost is counted.
             if let AgentEvent::CompactionDone { cost, .. } = &envelope.event {
                 add_cost(&mut self.chats[0].cost, *cost);
+            }
+            // The cancel came after the cut, so the saved session has it.
+            if let AgentEvent::HistoryRewound {
+                history,
+                context_size,
+            } = &envelope.event
+                && self.status == Status::Idle
+            {
+                self.rewind_chat(0, history, *context_size);
+                self.main_chat().show_cancel_notice(CANCEL_MSG);
             }
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
@@ -3499,6 +3568,15 @@ impl App {
                 message,
                 Duration::from_millis(delay_ms),
             ));
+            return vec![];
+        }
+
+        if let AgentEvent::HistoryRewound {
+            history,
+            context_size,
+        } = &envelope.event
+        {
+            self.rewind_chat(chat_idx, history, *context_size);
             return vec![];
         }
 
@@ -4042,6 +4120,7 @@ impl App {
                         .collect(),
                 })
             }),
+            resend: None,
         };
         let actor = match admission.actor() {
             Ok(actor) => actor,
@@ -4649,7 +4728,7 @@ impl App {
 
     /// How plan forms, inputs and drafts name the chat of `target`: the main
     /// chat goes without an id.
-    pub(super) fn chat_key(&self, target: AgentId) -> Option<AgentId> {
+    pub(crate) fn chat_key(&self, target: AgentId) -> Option<AgentId> {
         (self.chats.first().and_then(|chat| chat.agent_id) != Some(target)).then_some(target)
     }
 

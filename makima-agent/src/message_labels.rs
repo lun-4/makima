@@ -209,11 +209,24 @@ fn walk(
                         .into_iter()
                         .map(|RetainedMessage { id, origin }| (id, origin))
                         .collect();
+                let mut previous = None;
                 for id in &ids {
-                    let owner = retained.get(id).map_or(Owner::NoTurn, |origin| {
-                        owners.get(origin).copied().unwrap_or_default()
-                    });
+                    let origin = retained.get(id).unwrap_or(id);
+                    // A message that a cut kept has its id and its turn. The
+                    // first answer of a resend is saved together with the cut.
+                    let owner = match owners.get(origin) {
+                        Some(owner) => *owner,
+                        None if retained.contains_key(id) => Owner::default(),
+                        None => match anchors.get(&(agent, previous)) {
+                            Some(config) if previous.is_some() => {
+                                walk.owner = Owner::Turn(*config);
+                                walk.owner
+                            }
+                            _ => Owner::NoTurn,
+                        },
+                    };
                     owners.insert(*id, owner);
+                    previous = Some(*id);
                 }
                 if let Some(last) = ids.last() {
                     walk.last = Some(*last);
@@ -406,6 +419,53 @@ mod tests {
         assert_eq!(
             model(&projected, agent, projected.live(agent)),
             Some(SECOND_MODEL)
+        );
+    }
+
+    /// The messages a resend keeps stay with their turns, and the new answer
+    /// shows the model of the turn that sent the request again.
+    #[test]
+    fn a_resent_request_keeps_its_turn_and_the_new_answer_has_its_own() {
+        let journal = Arc::new(SessionJournal::default());
+        let agent = AgentId::generate();
+        let mut history = History::new(Vec::new()).with_journal(agent, Arc::clone(&journal));
+        let [first, last, resend] = [(); 3].map(|_| TurnId::generate());
+        commit(&journal, agent, 1, StateChange::Config(config(FIRST_MODEL)));
+        history.set_policy_generation(1);
+        commit(&journal, agent, 1, admitted(first));
+        history.append_turn_input(first, vec![Message::user("one".into())]);
+        history.push(reply("one"));
+        commit(&journal, agent, 1, admitted(last));
+        history.append_turn_input(last, vec![Message::user("two".into())]);
+        let request_end = history.snapshot().ids[2];
+        history.push(reply("two"));
+
+        commit(
+            &journal,
+            agent,
+            2,
+            StateChange::Config(config(SECOND_MODEL)),
+        );
+        history.set_policy_generation(2);
+        commit(&journal, agent, 2, admitted(resend));
+        history.rewind_to(request_end);
+        history.append_turn_input(resend, Vec::new());
+        history.push(reply("two again"));
+        history.push(reply("two again, continued"));
+        assert_eq!(
+            models(
+                &MessageConfigs::project(&journal.snapshot()),
+                agent,
+                &ids(&journal, agent)
+            ),
+            [
+                FIRST_MODEL,
+                FIRST_MODEL,
+                FIRST_MODEL,
+                SECOND_MODEL,
+                SECOND_MODEL
+            ]
+            .map(Some)
         );
     }
 

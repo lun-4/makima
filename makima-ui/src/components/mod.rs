@@ -135,6 +135,11 @@ pub enum Action {
         target: AgentRef,
         submission: Submission,
     },
+    /// Run a command on the agent it woke, whichever chat is in front.
+    AgentCommand {
+        agent: AgentId,
+        submission: Submission,
+    },
     ShellCommand {
         agent: Option<AgentId>,
         submission: Submission,

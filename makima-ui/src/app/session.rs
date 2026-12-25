@@ -19,6 +19,7 @@ use makima_storage::sessions::{ContextEntry, StoredPost, context_entries};
 use crate::AppSession;
 use makima_providers::ModelSettings;
 
+use super::shell::keep_shell_rows;
 use super::{App, Mode, Notice};
 
 #[cfg(test)]
@@ -189,41 +190,49 @@ impl App {
         draft: String,
     ) {
         self.refresh_session_projection();
-        let id = agent.id();
-        self.finish_rewind_input(Some(id), draft);
-        let Some(&index) = self.agent_chat_index.get(&id) else {
-            return;
-        };
-        let notes = self.fork_notes(Some(id));
-        let (display, items) = history_to_display_with_notes(
-            &history.messages,
-            &self.state.projection.tool_outputs,
-            &self.ui_config.tool_output_lines,
-            &posts_for(&self.state.projection.posts, Some(id)),
-            Some(agent),
-            (&history.ids, &notes),
-        );
-        self.chats[index].load_messages(display);
-        self.chats[index].retry_info = None;
-        self.fire_restore_items(items);
+        self.finish_rewind_input(Some(agent.id()), draft);
+        if let Some(&index) = self.agent_chat_index.get(&agent.id()) {
+            self.show_history(index, &history);
+        }
     }
 
     pub(crate) fn finish_root_rewind(&mut self, draft: String) {
         self.refresh_session_projection();
         self.queue.unfocus_root();
-        let notes = self.root_fork_notes();
-        let (messages, ids) = history_display_parts(self.state.projection.root_history());
+        let history = self
+            .state
+            .projection
+            .root_history()
+            .cloned()
+            .unwrap_or_default();
+        self.show_history(0, &history);
+        self.finish_rewind_input(None, draft);
+    }
+
+    /// Redraws the chat at {index} from {history}.
+    pub(super) fn show_history(&mut self, index: usize, history: &HistorySnapshot) {
+        let child = self.chats[index].agent_id.filter(|_| index != 0);
+        let (notes, target) = match child {
+            Some(id) => (
+                self.fork_notes(child),
+                self.root_agent
+                    .as_ref()
+                    .map(|root| root.manager().reference(id)),
+            ),
+            None => (self.root_fork_notes(), self.root_agent.clone()),
+        };
         let (display, items) = history_to_display_with_notes(
-            messages,
+            &history.messages,
             &self.state.projection.tool_outputs,
             &self.ui_config.tool_output_lines,
-            &posts_for(&self.state.projection.posts, None),
-            self.root_agent.clone(),
-            (ids, &notes),
+            &posts_for(&self.state.projection.posts, child),
+            target,
+            (&history.ids, &notes),
         );
-        self.chats[0].load_messages(display);
+        let display = keep_shell_rows(self.chats[index].messages(), display);
+        self.chats[index].load_messages(display);
+        self.chats[index].retry_info = None;
         self.fire_restore_items(items);
-        self.finish_rewind_input(None, draft);
     }
 
     /// Another chat may have come to the front while the rewind was saved.

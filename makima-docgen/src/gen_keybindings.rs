@@ -22,6 +22,7 @@ const PLUGIN_BINDS: &[(&str, &str)] = &[
     ("`Ctrl+R`", "Browse prompt history"),
     ("`Alt+P`", "Previous prompt, however many lines it has"),
     ("`Alt+N`", "Next prompt, or back to your draft"),
+    ("`Alt+R`", "Send the last request again"),
 ];
 
 // Mouse has no crossterm KeyEvent to read from, so the contract lives here.

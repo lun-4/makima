@@ -194,6 +194,12 @@ fn bundled_commands_project_complete_metadata() {
                 true
             ),
             (
+                "/resend".into(),
+                "Send the last request again with the current model and options".into(),
+                None,
+                true
+            ),
+            (
                 "/sessions".into(),
                 "Browse and switch sessions".into(),
                 Some("[query]".into()),

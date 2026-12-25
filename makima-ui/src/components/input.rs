@@ -379,7 +379,7 @@ impl InputBox {
         });
     }
 
-    fn current_submission(&self) -> Option<Submission> {
+    pub(crate) fn current_submission(&self) -> Option<Submission> {
         let text = self.buffer.value().trim().to_string();
         if text.is_empty() && self.pending_images.is_empty() {
             return None;

@@ -139,6 +139,20 @@ Context replay applies the agent's `Msg`, `Compaction`, and `Fork` records in lo
 
 Clear-context plan approval creates a separate implementation session with a durable `ParentLink`. The root picker can follow that link as a separate navigation action. It suspends the implementation session and opens the planning session without appending a fork to either log.
 
+### Resend
+
+`SubmitWhen::Resend { turn }` admits a turn that sends the last request of `turn` again under the current configuration. Every `TurnOutcome` names its last request with `request_end`, the ID of the last message that request carried. Message IDs are unique, survive a restart, and leave the active history on a rewind or compaction. The request can therefore be repeated exactly while its last message is in the active history and no later turn has started. A turn that stopped between requests names the request it would have sent next, so a resend never drops input the turn accepted. The same goes for a tool round that finished before the turn was cancelled. A round that the cancel cut short is dropped, and plugin notes from `makima.session.notify` that arrived during it stay in the mailbox for the next turn with a message.
+
+After a restart the request comes from the last stored turn result. A turn that the restart ended without continuing it has no `request_end`, so there is nothing to resend until the next turn. A dormant agent offers its request too, and the TUI wakes it first.
+
+A resend saves the remaining transcript in one record. The session writer shrinks the images of a record that is over the limit of the store. The run refuses the resend before its request when the text alone is over it.
+
+The run cuts the history, not the admission. It does so once the model is prepared, and at first only in memory (`History::rewind_to`). The journal and the published history keep the old answer until the first message of the new attempt is added. That message, the cut, and the end of the journaled turn input are then saved in one commit, whose `Compaction` record keeps the IDs of the remaining messages. A compaction that runs before the request waits for the same commit.
+
+Until that commit, `History::restore_replaced` takes the cut back. A request that fails, with or without part of an answer, therefore leaves the old answer in the context, and the resend can be tried again. A cancelled request is an attempt of its own: what it streamed and the cancel marker take the place of the old answer. A turn that a crash or a quit interrupts still has its input with the marker (`AgentInput::resend`), so it repeats the same request when it continues.
+
+Both the cut and its return start a new provider conversation, as a rewind does. `AgentEvent::HistoryRewound` carries the history that a frontend then shows in the chat.
+
 ## The actor
 
 The actor API is exported from `makima-agent::actor` and re-exported from `makima-agent`.
@@ -174,7 +188,7 @@ TUI input, child input, Lua `Agent:send` with `when = "join"`, and print, SDK, a
 
 The actor orders submissions with configuration, working-directory changes, controls, and explicit turns. Those operations prevent later messages from joining earlier work across the operation. Every backend consumes pending inputs before an eligible model request, preserving separate messages, images, preambles, and presentation metadata. Admission and finish share actor-state synchronization so an input joins the open turn or receives a new ticket.
 
-`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle` and `SubmitWhen::After` reject a busy actor. Compact requests and history edits use the FIFO but never become turns. `AgentRef::ask_isolated` takes a history snapshot and runs outside the queue, even during an active turn. It does not change conversation history.
+`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle`, `SubmitWhen::After`, and [`SubmitWhen::Resend`](#resend) reject a busy actor. Compact requests and history edits use the FIFO but never become turns. `AgentRef::ask_isolated` takes a history snapshot and runs outside the queue, even during an active turn. It does not change conversation history.
 
 If the profile enables input hold and user input is pending after a failed turn or compaction, the actor records `StateChange::InputHold`. Held input does not continue on wake or recovery. The next accepted user submission releases the hold and queues a separate turn behind the held work. Cancellation can discard held input. `AgentRef::run_shell` runs in the selected agent's working directory. The `!` form records a `StateChange::Preamble` for that agent's next accepted user submission. Previously held turns and mailbox wakes do not consume it. `!!` records no preamble.
 
@@ -339,7 +353,7 @@ Dropping ordinary `AgentRef` or actor-handle clones does not cancel work.
 
 The TUI renders the shared session projection and reads in-flight history and queue state from the actors. It keeps no writable session copy or separate queue. It uses `ActorWorkIdentity` for runtime routing and `run_id` only for presentation and cancellation fences.
 
-Child routing uses durable `AgentId`. The bundled task plugin returns that id as `task_id` and an exact `turn_id` for each admitted turn. Restorable dormant children can reactivate; imported legacy children without a complete spawn specification remain display-only. Tool-use ids remain history correlation. The UI is a flat list of agents, not a graph navigator.
+Child routing uses durable `AgentId`. The bundled task plugin returns that id as `task_id` and an exact `turn_id` for each admitted turn. Restorable dormant children can reactivate; imported legacy children without a complete spawn specification remain display-only. A message wakes the agent of its chat first, and so does a command or key registered with `wakes_agent`. Once that agent is awake they run on it, also when another chat is in front by then. Tool-use ids remain history correlation. The UI is a flat list of agents, not a graph navigator.
 
 The TUI coordinates tab replacement and teardown and schedules session lease heartbeats. `ProviderSlot` projects the committed provider for discovery and usage. The replacement runtime stays inactive until the TUI installs the new tab and its routes.
 
@@ -349,6 +363,7 @@ The TUI coordinates tab replacement and teardown and schedules session lease hea
 
 - Spawn creates a child through the manager and returns an `Agent` handle.
 - `Agent:send` requires `opts.when`: `idle` admits only when no work is active, preparing, or queued; `join` joins compatible work or starts a turn; `queue` admits a distinct queued turn.
+- `Agent:resend` sends the last request of the turn it names again. `Agent:status` reports that turn as `resend_turn` while a [resend](#resend) is possible.
 - Accepted sends return an exact `AgentTurn`. `Agent:turn(id)` and `Agent:latest_turn()` resolve retained results without following future turns.
 - `Agent:close` permanently closes the managed subtree.
 - Interactive child cancellation uses reusable actor cancellation and keeps the agent available for later turns.

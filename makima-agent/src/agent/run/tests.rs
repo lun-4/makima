@@ -2,13 +2,15 @@ use makima_domain::ModelId;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use makima_domain::RetryPolicy;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    ContentBlock, ConversationLink, ConversationRelation, Invocation, Message, Model,
-    ModelSettings, PreparedProvider, ProviderEvent, RequestDelivery, RetryKind, Role, StopReason,
-    StreamResponse, TokenUsage,
+    ContentBlock, ConversationLink, ConversationRelation, ImageMediaType, ImageSource, Invocation,
+    Message, Model, ModelSettings, PreparedProvider, ProviderEvent, RequestDelivery, RetryKind,
+    Role, StopReason, StreamResponse, TokenUsage,
 };
 use makima_storage::test_util::test_record;
 use serde_json::Value;
@@ -1438,6 +1440,7 @@ fn default_input() -> AgentInput {
         images: Vec::new(),
         preamble: Vec::new(),
         prompt: None,
+        resend: None,
     }
 }
 
@@ -3661,4 +3664,585 @@ fn build_mode_inherits_full_toolset() {
     let def = modes.current(&AgentMode::Build);
     assert!(def.tools.is_none(), "build inherits the default toolset");
     assert_eq!(modes.current(&AgentMode::Build).id, crate::ModeId::Build);
+}
+
+const PARTIAL_REPLY: &str = "partial reply";
+const CANCELLING_TOOL: &str = "cancelling_tool";
+const SWITCHED_MODEL: &str = "claude-opus-4-20250514";
+const PLUGIN_NOTE: &str = "a note a plugin left";
+
+/// How the turn whose request goes out again ended.
+#[derive(Clone, Copy)]
+enum LastTurn {
+    Completed,
+    Failed,
+    CancelledMidReply,
+    CompletedAfterTools,
+    CancelledMidTools,
+}
+
+/// Runs a turn that ends like {last} on {history}, and returns the end of
+/// its last request.
+async fn run_last_turn(history: &mut History, last: LastTurn) -> MakimaId {
+    run_last_turn_with(history, last, None).await
+}
+
+/// [`run_last_turn`], whose tool leaves a note in {mailbox} as it runs.
+async fn run_last_turn_with(
+    history: &mut History,
+    last: LastTurn,
+    mailbox: Option<SessionMailbox>,
+) -> MakimaId {
+    let (trigger, cancel) = CancelToken::new();
+    let trigger = Mutex::new(Some(trigger));
+    let reply = || text_response(StopReason::EndTurn);
+    let provider: Arc<dyn Provider> = match last {
+        LastTurn::Completed => MockProvider::replying(vec![reply()]),
+        LastTurn::Failed => MockProvider::new(vec![Err(api_error(400, None))]),
+        LastTurn::CancelledMidReply => Arc::new(StubStreamProvider {
+            delta: Some(PARTIAL_REPLY),
+            cancel_after_delta: Mutex::new(trigger.lock().unwrap().take()),
+            ..Default::default()
+        }),
+        LastTurn::CompletedAfterTools => {
+            MockProvider::replying(vec![tool_call_response("glob", "t1"), reply()])
+        }
+        LastTurn::CancelledMidTools => {
+            MockProvider::replying(vec![tool_call_response(CANCELLING_TOOL, "t1")])
+        }
+    };
+    let (mut agent, _events) = make_agent(provider, history);
+    agent.mailbox = mailbox.clone();
+    let stopped_by_user = crate::tools::local_tool(ToolAudience::MODEL, move |_, _| {
+        if let Some(mailbox) = &mailbox {
+            mailbox.push(PLUGIN_NOTE.into(), false);
+        }
+        trigger.lock().unwrap().take().unwrap().cancel();
+        Box::pin(async { Ok("ran".into()) })
+    });
+    let mut agent = agent
+        .with_cancel(cancel)
+        .with_local_tools(Arc::new(HashMap::from([(
+            CANCELLING_TOOL.into(),
+            stopped_by_user,
+        )])));
+    agent.tools = RequestTools::assembled(
+        serde_json::json!([{"name": CANCELLING_TOOL, "description": "fixture", "input_schema": {"type": "object"}}]),
+        &agent.config,
+        &agent.model,
+    );
+    let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+    let cancelled = matches!(
+        last,
+        LastTurn::CancelledMidReply | LastTurn::CancelledMidTools
+    );
+    assert_eq!(matches!(outcome, TurnOutcome::Cancelled { .. }), cancelled);
+    outcome.request_end().unwrap()
+}
+
+fn resend(end: MakimaId) -> AgentInput {
+    AgentInput {
+        resend: Some(end),
+        ..AgentInput::new(String::new(), Vec::new())
+    }
+}
+
+/// A resend sends the {sent} messages of the last request and nothing that
+/// came after them, to the model and with the options the agent has now.
+/// Tool rounds that finished are part of that request; one that a cancel
+/// cut short is not.
+#[test_case(LastTurn::Completed, 1 ; "completed")]
+#[test_case(LastTurn::Failed, 1 ; "failed")]
+#[test_case(LastTurn::CancelledMidReply, 1 ; "cancelled_mid_reply")]
+#[test_case(LastTurn::CompletedAfterTools, 3 ; "completed_after_tools")]
+#[test_case(LastTurn::CancelledMidTools, 1 ; "cancelled_mid_tools")]
+fn a_resend_repeats_the_last_request(last: LastTurn, sent: usize) {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let end = run_last_turn(&mut history, last).await;
+        let before = history.snapshot().clone();
+        assert_eq!(before.ids[sent - 1], end);
+
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
+        let (mut agent, events) = make_agent(provider, &mut history);
+        agent.model = Arc::new(Model::from_id(ModelId::new("anthropic", SWITCHED_MODEL)));
+        agent.opts.thinking = ThinkingConfig::Budget(TEST_THINKING_BUDGET);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(outcome.request_end(), Some(end));
+        let requests: Vec<_> = requests.drain().collect();
+        let [request] = &requests[..] else {
+            panic!("expected one request, got {}", requests.len());
+        };
+        assert_eq!(request.messages, before.messages[..sent]);
+        assert!(request.model.ends_with(SWITCHED_MODEL));
+        assert_eq!(
+            request.options.thinking,
+            ThinkingConfig::Budget(TEST_THINKING_BUDGET)
+        );
+        assert_eq!(history.snapshot().ids[..sent], before.ids[..sent]);
+        assert_eq!(history.len(), sent + 1);
+        let shown = events.drain().find_map(|envelope| match envelope.event {
+            AgentEvent::HistoryRewound { history, .. } => Some(history),
+            _ => None,
+        });
+        assert_eq!(shown.unwrap().messages[..], before.messages[..sent]);
+    });
+}
+
+/// A resend that cannot start its request costs neither the answer it
+/// would replace nor the next try.
+#[test_case(None ; "model_not_prepared")]
+#[test_case(Some(AgentError::Config { message: "no such prompt".into() }) ; "setup_failed")]
+#[test_case(Some(AgentError::Cancelled) ; "cancelled_while_it_waits_for_mcp_servers")]
+fn a_resend_that_cannot_start_keeps_the_answer(setup_error: Option<AgentError>) {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let end = run_last_turn(&mut history, LastTurn::Completed).await;
+        let answered = history.snapshot().clone();
+        let provider = Arc::new(FlakyPreparation {
+            inner: MockProvider::replying(vec![text_response(StopReason::EndTurn)]),
+            failed: AtomicBool::new(setup_error.is_some()),
+        });
+        let (agent, _events) = make_agent(provider, &mut history);
+        let mut agent = agent.with_setup_error(setup_error);
+
+        let stopped = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        assert!(!matches!(stopped, TurnOutcome::Completed { .. }));
+        assert_eq!(stopped.request_end(), Some(end));
+        assert_eq!(agent.history.snapshot().ids, answered.ids);
+
+        let retried = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        assert!(matches!(retried, TurnOutcome::Completed { .. }));
+        assert_eq!(agent.history.len(), answered.ids.len());
+        assert_ne!(agent.history.snapshot().ids, answered.ids);
+    });
+}
+
+/// What ends a resend before its request is answered.
+#[derive(Clone, Copy)]
+enum FailedResend {
+    Refused,
+    MidReply,
+    AfterCompaction,
+    InCompaction,
+}
+
+/// The history the journal would restore after a crash now.
+fn saved_ids(journal: &SessionJournal, agent: AgentId) -> Vec<MakimaId> {
+    journal.snapshot().histories[&agent].ids.to_vec()
+}
+
+/// A resend that fails before its request is answered gives back the answer
+/// it was to replace, to the history, the journal and the frontend alike.
+/// The request can then be sent again, and only its answer takes the place.
+#[test_case(FailedResend::Refused ; "refused")]
+#[test_case(FailedResend::MidReply ; "mid_reply")]
+#[test_case(FailedResend::AfterCompaction ; "after_a_compaction")]
+#[test_case(FailedResend::InCompaction ; "in_its_compaction")]
+fn a_failed_resend_gives_the_old_answer_back(failed: FailedResend) {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let owner = AgentId::generate();
+        let mut history = History::new(vec![
+            Message::user("question".into()),
+            reply_text("x".repeat(OVER_THRESHOLD_CHARS)),
+        ])
+        .with_journal(owner, Arc::clone(&journal));
+        let end = run_last_turn(&mut history, LastTurn::Completed).await;
+        let answered = history.snapshot().ids.to_vec();
+        let conversation = history.conversation_id().clone();
+
+        let refusal = Some((400, None));
+        let provider: Arc<dyn Provider> = Arc::new(StubStreamProvider {
+            delta: matches!(failed, FailedResend::MidReply).then_some(PARTIAL_REPLY),
+            fail: refusal,
+            ..Default::default()
+        });
+        let (mut agent, events) = make_agent(provider, &mut history);
+        if matches!(
+            failed,
+            FailedResend::AfterCompaction | FailedResend::InCompaction
+        ) {
+            agent.model = Arc::new(compacting_model());
+        }
+        match failed {
+            FailedResend::InCompaction => agent
+                .registry
+                .set_compaction_strategy(ScriptedStrategy::new(Script::Raise("no".into()))),
+            _ => drop(ScriptedStrategy::install(&agent.registry)),
+        }
+        let outcome = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        assert_eq!(outcome.request_end(), Some(end));
+        assert_eq!(history.snapshot().ids[..], answered);
+        assert_eq!(saved_ids(&journal, owner), answered);
+        assert_ne!(history.conversation_id(), &conversation);
+        let shown: Vec<_> = events
+            .drain()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::HistoryRewound { history, .. } => Some(history.ids.to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, [answered[..3].to_vec(), answered.clone()]);
+
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let retried = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+        assert!(matches!(retried, TurnOutcome::Completed { .. }));
+        let replaced = history.snapshot().ids.to_vec();
+        assert_eq!(replaced[..3], answered[..3]);
+        assert_eq!(replaced.len(), answered.len());
+        assert_ne!(replaced[3], answered[3]);
+        assert_eq!(saved_ids(&journal, owner), replaced);
+    });
+}
+
+/// The journal keeps the old answer until the new one can replace it, so a
+/// crash in between loses neither, and a provider that is asked again after
+/// its first error costs nothing either.
+#[test]
+fn a_resend_saves_its_cut_with_the_new_answer() {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let owner = AgentId::generate();
+        let mut history = History::new(Vec::new()).with_journal(owner, Arc::clone(&journal));
+        let end = run_last_turn(&mut history, LastTurn::Completed).await;
+        let answered = history.snapshot().ids.to_vec();
+
+        let provider = Arc::new(SavedHistoryProbe {
+            journal: Arc::clone(&journal),
+            owner,
+            attempts: Mutex::default(),
+        });
+        let (mut agent, _events) = make_agent(dyn_probe(&provider), &mut history);
+        agent.timeouts.retry = RetryPolicy {
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..Default::default()
+        };
+        let outcome = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(
+            *provider.attempts.lock().unwrap(),
+            [answered.clone(), answered.clone()]
+        );
+        let replaced = history.snapshot().ids.to_vec();
+        assert_eq!(replaced[..1], answered[..1]);
+        assert_ne!(replaced[1], answered[1]);
+        assert_eq!(saved_ids(&journal, owner), replaced);
+    });
+}
+
+fn dyn_probe(provider: &Arc<SavedHistoryProbe>) -> Arc<dyn Provider> {
+    Arc::clone(provider) as Arc<dyn Provider>
+}
+
+/// Notes what the journal holds at each request. The first one breaks off
+/// with an error the host retries, the second one gets an answer.
+struct SavedHistoryProbe {
+    journal: Arc<SessionJournal>,
+    owner: AgentId,
+    attempts: Mutex<Vec<Vec<MakimaId>>>,
+}
+
+impl Provider for SavedHistoryProbe {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        ptx: &'a flume::Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            assert!(delivery.mark());
+            ptx.send(ProviderEvent::TextDelta {
+                text: PARTIAL_REPLY.into(),
+            })
+            .unwrap();
+            let saved = saved_ids(&self.journal, self.owner);
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push(saved);
+            match attempts.len() {
+                1 => Err(api_error(529, Some(RetryKind::Transient))),
+                _ => Ok(text_response(StopReason::EndTurn)),
+            }
+        })
+    }
+}
+
+/// A cut that no store can save is refused before a request goes out, and
+/// costs nothing. Images do not count, as the writer shrinks them to fit.
+#[test_case(false ; "text")]
+#[test_case(true ; "image")]
+fn a_resend_too_large_to_save_is_refused(image: bool) {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let owner = AgentId::generate();
+        let large = "x".repeat(MAX_RECORD_BYTES);
+        let question = if image {
+            let source = ImageSource::new(ImageMediaType::Png, large.into());
+            Message::user_with_images("question".into(), vec![source])
+        } else {
+            Message::user(large)
+        };
+        let mut history = History::new(vec![question, reply_text("answer".into())])
+            .with_journal(owner, Arc::clone(&journal));
+        let end = run_last_turn(&mut history, LastTurn::Failed).await;
+        history.push(reply_text("old answer".into()));
+        let answered = history.snapshot().ids.to_vec();
+
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let requests = provider.requests.clone();
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        agent.config.auto_compact = false;
+        let outcome = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+        if image {
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            assert_eq!(requests.len(), 1);
+            return;
+        }
+        assert!(
+            matches!(&outcome, TurnOutcome::Failed { failure, .. } if failure.user_message.contains(RESEND_TOO_LARGE)),
+            "{outcome:?}"
+        );
+        assert!(requests.is_empty());
+        assert_eq!(history.snapshot().ids[..], answered);
+        assert_eq!(saved_ids(&journal, owner), answered);
+    });
+}
+
+/// A resend can wait behind a held input while a compaction takes its request
+/// away. Nothing is left to repeat then, so no request goes out.
+#[test]
+fn a_resend_whose_request_is_gone_is_refused() {
+    smol::block_on(async {
+        let mut history = History::new(vec![
+            Message::user("question".into()),
+            reply_text("answer".into()),
+        ]);
+        let before = history.snapshot().ids.to_vec();
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let requests = provider.requests.clone();
+        let (mut agent, _events) = make_agent(provider, &mut history);
+
+        let gone = resend(MakimaId::generate());
+        let outcome = run_admitted(&mut agent, TurnId::generate(), gone).await;
+        drop(agent);
+
+        let refusal = ActorError::RequestGone.to_string();
+        assert!(
+            matches!(&outcome, TurnOutcome::Failed { failure, .. } if failure.user_message.contains(&refusal)),
+            "{outcome:?}"
+        );
+        assert!(requests.is_empty());
+        assert_eq!(history.snapshot().ids[..], before);
+    });
+}
+
+/// When a resend is cancelled after its model is ready.
+#[derive(Clone, Copy)]
+enum CancelledResend {
+    InCompaction,
+    BeforeItsReply,
+    MidReply,
+}
+
+/// A cancelled resend is an attempt that takes the place of the old answer:
+/// what it streamed and the marker of the cancel follow the request.
+#[test_case(CancelledResend::InCompaction, &[CANCEL_MARKER] ; "in_its_compaction")]
+#[test_case(CancelledResend::BeforeItsReply, &[CANCEL_MARKER] ; "before_its_reply")]
+#[test_case(CancelledResend::MidReply, &[PARTIAL_REPLY, CANCEL_MARKER] ; "mid_reply")]
+fn a_cancelled_resend_takes_the_place_of_the_old_answer(
+    cancelled: CancelledResend,
+    follows: &[&str],
+) {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let owner = AgentId::generate();
+        let mut history = History::new(vec![
+            Message::user("question".into()),
+            reply_text("x".repeat(OVER_THRESHOLD_CHARS)),
+        ])
+        .with_journal(owner, Arc::clone(&journal));
+        let end = run_last_turn(&mut history, LastTurn::Completed).await;
+        let answered = history.snapshot().ids.to_vec();
+
+        let (trigger, cancel) = CancelToken::new();
+        let compacts = matches!(cancelled, CancelledResend::InCompaction);
+        let (trigger, stopped) = (Some(trigger), Mutex::default());
+        let provider = Arc::new(StubStreamProvider {
+            delta: matches!(cancelled, CancelledResend::MidReply).then_some(PARTIAL_REPLY),
+            cancel_after_delta: stopped,
+            ..Default::default()
+        });
+        let (agent, _events) = make_agent(Arc::clone(&provider) as Arc<dyn Provider>, &mut history);
+        let mut agent = agent.with_cancel(cancel);
+        let outcome = if compacts {
+            agent.model = Arc::new(compacting_model());
+            let (entered, compacting) = flume::unbounded();
+            let (_release, released) = flume::unbounded();
+            agent
+                .registry
+                .set_compaction_strategy(ScriptedStrategy::new(Script::RaiseWhenReleased(
+                    entered,
+                    released,
+                    String::new(),
+                )));
+            let cancel = async {
+                compacting.recv_async().await.unwrap();
+                trigger.unwrap().cancel();
+            };
+            futures_lite::future::zip(
+                run_admitted(&mut agent, TurnId::generate(), resend(end)),
+                cancel,
+            )
+            .await
+            .0
+        } else {
+            *provider.cancel_after_delta.lock().unwrap() = trigger;
+            run_admitted(&mut agent, TurnId::generate(), resend(end)).await
+        };
+        drop(agent);
+
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        assert_eq!(outcome.request_end(), Some(end));
+        assert_eq!(history.snapshot().ids[..3], answered[..3]);
+        assert_eq!(saved_ids(&journal, owner), history.snapshot().ids[..]);
+        let after = texts(&history.as_slice()[3..]);
+        assert_eq!(after.len(), follows.len(), "{after:?}");
+        assert!(
+            after
+                .iter()
+                .zip(follows)
+                .all(|(text, expected)| text.starts_with(expected)),
+            "{after:?}"
+        );
+    });
+}
+
+/// A note a plugin leaves during a tool round that a cancel cuts short waits
+/// for the next turn with a message, also when a resend drops that round.
+#[test_case(false ; "message_next")]
+#[test_case(true ; "resend_next")]
+fn a_note_in_a_cancelled_round_reaches_the_model(resent: bool) {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let mailbox = SessionMailbox::new(MakimaId::generate());
+        let end = run_last_turn_with(
+            &mut history,
+            LastTurn::CancelledMidTools,
+            Some(mailbox.clone()),
+        )
+        .await;
+
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let requests = provider.requests.clone();
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        agent.mailbox = Some(mailbox);
+        if resent {
+            run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        }
+        run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        let request = sent_messages(&requests).pop().unwrap();
+        let sent = texts(&request);
+        assert_eq!(
+            sent.iter().filter(|text| **text == PLUGIN_NOTE).count(),
+            1,
+            "{sent:?}"
+        );
+    });
+}
+
+/// What the user typed and a plugin noted since the last request stays out
+/// of the repeated one, and reaches the model with the one after it.
+#[test]
+fn waiting_input_joins_the_second_request_of_a_resend() {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let end = run_last_turn(&mut history, LastTurn::Completed).await;
+        let mailbox = SessionMailbox::new(MakimaId::generate());
+        mailbox.push(PLUGIN_NOTE.into(), false);
+        let mut typed = default_input();
+        typed.message = STEERING_MESSAGE.into();
+        let provider = MockProvider::replying(vec![
+            tool_call_response("glob", "t1"),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = provider.requests.clone();
+        let (agent, _events) = make_agent(provider, &mut history);
+        let mut agent = agent.with_turn_inbox(Some(Arc::new(FinishRaceInbox {
+            pending: Mutex::new(vec![typed]),
+            inject_on_finish: Mutex::default(),
+            submitted: Mutex::default(),
+        })));
+        agent.mailbox = Some(mailbox);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+        let requests = sent_messages(&requests);
+        let [repeated, next] = &requests[..] else {
+            panic!("expected two requests, got {}", requests.len());
+        };
+        assert_eq!(texts(repeated), [default_input().message]);
+        let next = texts(next).join("\n");
+        assert!(next.contains(PLUGIN_NOTE) && next.contains(STEERING_MESSAGE));
+    });
+}
+
+/// A transcript too long for the model it now goes to is compacted first,
+/// without the answer the resend drops. The last {kept} messages, which no
+/// model has answered, follow the checkpoint whole.
+#[test_case(LastTurn::Completed, 1 ; "ends_with_a_prompt")]
+#[test_case(LastTurn::CompletedAfterTools, 0 ; "ends_with_a_tool_round")]
+fn a_resend_compacts_what_its_model_cannot_take(last: LastTurn, kept: usize) {
+    smol::block_on(async {
+        let mut history = History::new(vec![
+            Message::user("question".into()),
+            reply_text("x".repeat(OVER_THRESHOLD_CHARS)),
+        ]);
+        let end = run_last_turn(&mut history, last).await;
+        let answered = Arc::clone(&history.snapshot().messages);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        agent.model = Arc::new(compacting_model());
+        let strategy = ScriptedStrategy::install(&agent.registry);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let repeated = &answered[..answered.len() - 1];
+        let (compacted, unanswered) = repeated.split_at(repeated.len() - kept);
+        assert_eq!(strategy.histories.lock().unwrap()[0][..], *compacted);
+        let request = sent_messages(&requests).pop().unwrap();
+        let [checkpoint, go_on, rest @ ..] = &request[..] else {
+            panic!("expected a checkpoint and a prompt: {request:?}");
+        };
+        assert_eq!(checkpoint.first_text_content(), Some(SCRIPTED_CHECKPOINT));
+        assert!(
+            go_on
+                .first_text_content()
+                .is_some_and(|text| text.starts_with(CONTINUE_AFTER_COMPACT_PREFIX))
+        );
+        assert_eq!(rest, unanswered);
+        assert_eq!(
+            outcome.request_end(),
+            Some(history.snapshot().ids[request.len() - 1])
+        );
+    });
 }

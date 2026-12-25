@@ -119,6 +119,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "providers",
     "question",
     "read",
+    "resend",
     "sessions",
     "skill",
     "splashes",

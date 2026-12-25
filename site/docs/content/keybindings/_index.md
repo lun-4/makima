@@ -127,6 +127,7 @@ Built-in plugins register these themselves, and your own plugins can add more wi
 | `Ctrl+R` | Browse prompt history |
 | `Alt+P` | Previous prompt, however many lines it has |
 | `Alt+N` | Next prompt, or back to your draft |
+| `Alt+R` | Send the last request again |
 
 ## Context Inheritance
 

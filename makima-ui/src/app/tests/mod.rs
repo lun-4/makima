@@ -1522,6 +1522,7 @@ fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_s
             context_size,
             context_window: 0,
             measured_tip: None,
+            request_end: None,
             status: StoredTurnStatus::Completed {
                 reason: StoredDoneReason::EndTurn,
             },
@@ -2261,6 +2262,7 @@ fn install_override(
             desc: "plugin override".into(),
             plugin: Arc::from("test-plugin"),
             id: OVERRIDE_ID,
+            wakes_agent: false,
         }]);
     let (handle, probe) = makima_lua::test_support::probed_event_handle();
     app.lua_event_handle = handle;

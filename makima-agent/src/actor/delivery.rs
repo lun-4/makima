@@ -172,6 +172,7 @@ impl ChildDelivery {
                 ..Message::observation(format!("{DELIVERY_HEADER}\n{}", without_nulls(envelope)))
             }],
             prompt: None,
+            resend: None,
         }
     }
 }
