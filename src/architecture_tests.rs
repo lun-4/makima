@@ -94,6 +94,12 @@ const BATCH_KNOWN_IN: &[&str] = &[
     "makima-config/src/lib.rs",
     "makima-docgen/src/gen_tools.rs",
 ];
+const BTW_PLUGIN: &str = "btw";
+/// The default plugin list, and the page that lists the commands.
+const BTW_KNOWN_IN: &[&str] = &[
+    "makima-config/src/lib.rs",
+    "makima-docgen/src/gen_commands.rs",
+];
 const FORBIDDEN_ACP_IDENTIFIERS: &[&str] = &[
     "BuiltinId",
     "BuiltinOperation",
@@ -1307,6 +1313,26 @@ fn rust_does_not_know_the_batch_tool() {
         }
     }
     assert!(found.is_empty(), "{BATCH_TOOL} named in {found:?}");
+}
+
+/// `/btw` uses what every plugin can, so nothing on the way from a client to its
+/// worker may know of it.
+#[test]
+fn rust_does_not_know_the_btw_plugin() {
+    let roots = workspace_source_roots();
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let mut found = Vec::new();
+    for source in production_sources(&roots).expect(SOURCE_SCAN_ERROR) {
+        let path = source.path.strip_prefix(".").unwrap_or(&source.path);
+        if BTW_KNOWN_IN.iter().any(|known| path == Path::new(known)) {
+            continue;
+        }
+        let mut names = source.strings.iter().chain(&source.identifiers);
+        if names.any(|name| name.to_lowercase().contains(BTW_PLUGIN)) {
+            found.push(path.display().to_string());
+        }
+    }
+    assert!(found.is_empty(), "{BTW_PLUGIN} named in {found:?}");
 }
 
 struct Source {
