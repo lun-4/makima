@@ -3414,6 +3414,53 @@ fn a_coordinator_that_panics_leaves_no_session_behind() {
     assert!(SessionCoordinatorHandle::register(again).is_ok());
 }
 
+/// Sends another operation when the one that owns it is answered and dropped.
+struct SendsWhenDropped {
+    tx: Sender<Operation>,
+    refused: Arc<AtomicBool>,
+}
+
+impl Drop for SendsWhenDropped {
+    fn drop(&mut self) {
+        let (reply, _response) = flume::bounded(1);
+        let sent = self.tx.try_send(Operation::Close { reply });
+        self.refused.store(sent.is_err(), Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_queue_that_is_being_emptied_takes_no_more_operations() {
+    let prepared =
+        PreparedSessionCoordinator::new(params(MakimaId::generate(), writer(false))).unwrap();
+    let PreparedSessionCoordinator { handle, rx, .. } = prepared;
+    let refused = Arc::new(AtomicBool::new(false));
+    let late = SendsWhenDropped {
+        tx: handle.tx.clone(),
+        refused: Arc::clone(&refused),
+    };
+    let (reply, _response) = flume::bounded(1);
+    let queued = Operation::SetOption {
+        actor: None,
+        id: YOLO_OPTION_ID.into(),
+        value: ENABLED_VALUE.into(),
+        reservation: handle.reserve_options().unwrap(),
+        publication: CheckpointPublication::default(),
+        claim: Arc::new(move |_| {
+            let _ = &late;
+            Ok(())
+        }),
+        reply,
+    };
+    assert!(handle.tx.try_send(queued).is_ok());
+
+    drop(OperationQueue {
+        handle: &handle,
+        rx,
+    });
+
+    assert!(refused.load(Ordering::SeqCst));
+}
+
 #[test]
 fn discovered_models_wait_for_a_held_change_instead_of_being_dropped() {
     smol::block_on(async {
