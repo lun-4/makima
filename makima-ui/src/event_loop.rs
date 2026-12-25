@@ -265,9 +265,10 @@ pub(crate) struct EventLoop<'t> {
     focused: usize,
     session_picker: bool,
     last_focused: Option<MakimaId>,
-    /// The session and chat in front in the last frame, and when a frame first
-    /// showed them. `None` also after an ignored Enter, until the next frame.
-    drawn_chat: Option<((MakimaId, usize), Instant)>,
+    /// The session and window of the question that had the keys in the last
+    /// frame, and since when. `None` also after an ignored Enter, until the next
+    /// frame.
+    drawn_question: Option<((MakimaId, u32), Instant)>,
     terminal_focused: bool,
     notifier: Option<terminal::TerminalNotifier>,
     ctx: SpawnCtx,
@@ -472,7 +473,7 @@ impl<'t> EventLoop<'t> {
             focused,
             session_picker,
             last_focused: None,
-            drawn_chat: None,
+            drawn_question: None,
             terminal_focused: false,
             notifier,
             ctx,
@@ -636,7 +637,7 @@ impl<'t> EventLoop<'t> {
             app.view(f);
             color_compat::downgrade_if_needed(f.buffer_mut());
         })?;
-        self.note_drawn_chat();
+        self.note_drawn_question();
         Ok(())
     }
 

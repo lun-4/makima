@@ -302,13 +302,13 @@ fn a_question_held_back_by_typing_is_announced_from_the_background() {
     );
 }
 
-/// The two ends of a question that its plugin holds.
-struct Question {
+/// The two ends of a window that its plugin holds. The window closes with them.
+struct PluginWindow {
     events: flume::Receiver<WinEvent>,
     _commands: flume::Sender<WinCommand>,
 }
 
-impl Question {
+impl PluginWindow {
     fn keys(&self) -> Vec<String> {
         let events = self.events.try_iter();
         events
@@ -320,38 +320,47 @@ impl Question {
     }
 }
 
-/// Opens a question of the main agent of the first tab.
-fn ask(event_loop: &mut EventLoop<'_>) -> Question {
+/// Opens a window of the main agent of {tab}.
+fn open_window(event_loop: &mut EventLoop<'_>, tab: usize, config: FloatConfig) -> PluginWindow {
     let (event_tx, events) = flume::unbounded();
     let (commands, cmd_rx) = flume::unbounded();
     event_loop.render(UiAction::OpenWin {
-        target: Some(root(event_loop, 0)),
+        target: Some(root(event_loop, tab)),
         buf: Arc::new(makima_agent::SharedBuf::new()),
-        config: FloatConfig {
-            split: Split::Below,
-            needs_input: true,
-            footer: vec![(SUBMIT_KEY.into(), SUBMIT_LABEL.into())],
-            ..Default::default()
-        },
+        config,
         focus: true,
         event_tx,
         cmd_rx,
     });
-    Question {
+    PluginWindow {
         events,
         _commands: commands,
     }
 }
 
+fn ask(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    ask_in(event_loop, 0)
+}
+
+fn ask_in(event_loop: &mut EventLoop<'_>, tab: usize) -> PluginWindow {
+    let config = FloatConfig {
+        split: Split::Below,
+        needs_input: true,
+        footer: vec![(SUBMIT_KEY.into(), SUBMIT_LABEL.into())],
+        ..Default::default()
+    };
+    open_window(event_loop, tab, config)
+}
+
 /// Draws a frame, from which on no time passes, however slow the machine is.
 fn draw_and_stop_the_clock(event_loop: &mut EventLoop<'_>) {
     event_loop.paint().unwrap();
-    event_loop.drawn_chat.as_mut().unwrap().1 = Instant::now() + STOPPED;
+    event_loop.drawn_question.as_mut().unwrap().1 = Instant::now() + STOPPED;
 }
 
 /// As if the last frame was drawn long enough ago for an Enter.
 fn let_the_pause_pass(event_loop: &mut EventLoop<'_>) {
-    if let Some((_, since)) = &mut event_loop.drawn_chat {
+    if let Some((_, since)) = &mut event_loop.drawn_question {
         *since = Instant::now() - ENTER_PAUSE;
     }
 }
@@ -361,88 +370,219 @@ fn read_the_screen(event_loop: &mut EventLoop<'_>) {
     let_the_pause_pass(event_loop);
 }
 
-fn ask_behind_another_tab(event_loop: &mut EventLoop<'_>) -> Question {
+fn ask_behind_another_tab(event_loop: &mut EventLoop<'_>) -> PluginWindow {
     event_loop.set_focused(1);
     read_the_screen(event_loop);
     ask(event_loop)
 }
 
-fn switch_to_its_tab(event_loop: &mut EventLoop<'_>) -> Question {
+fn switch_to_its_tab(event_loop: &mut EventLoop<'_>) -> PluginWindow {
     let question = ask_behind_another_tab(event_loop);
     event_loop.set_focused(0);
     question
 }
 
-fn close_the_tab_in_front(event_loop: &mut EventLoop<'_>) -> Question {
+/// Each tab counts its windows from the start, so both have the same id.
+fn switch_from_the_question_of_another_tab(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    event_loop.set_focused(1);
+    let _other = ask_in(event_loop, 1);
+    read_the_screen(event_loop);
+    let question = ask(event_loop);
+    event_loop.set_focused(0);
+    question
+}
+
+fn close_the_tab_in_front(event_loop: &mut EventLoop<'_>) -> PluginWindow {
     let question = ask_behind_another_tab(event_loop);
     release_runtime(event_loop.remove_runtime(1));
     question
 }
 
 /// The question came up while the user moved through the task list.
-fn pick_a_subagent_in_the_task_list(event_loop: &mut EventLoop<'_>) -> Question {
+fn pick_a_subagent_in_the_task_list(event_loop: &mut EventLoop<'_>) -> PluginWindow {
     spawn_child_chat(event_loop);
     let app = &mut event_loop.sessions[0].app;
     app.run_builtin(BuiltinAction::PrevChat);
     read_the_screen(event_loop);
     press(event_loop, KeyCode::Char('x'), KeyModifiers::CONTROL);
     press(event_loop, KeyCode::Down, KeyModifiers::NONE);
-    event_loop.sessions[0].app.last_input = Some(Instant::now() + STOPPED);
+    keep_typing(event_loop);
     let question = ask(event_loop);
     press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
     assert!(!event_loop.sessions[0].app.is_main_chat());
     question
 }
 
-fn ask_behind_a_subagent(event_loop: &mut EventLoop<'_>) -> Question {
-    spawn_child_chat(event_loop);
+fn ask_while_idle(event_loop: &mut EventLoop<'_>) -> PluginWindow {
     read_the_screen(event_loop);
     ask(event_loop)
 }
 
-fn go_to_the_previous_chat(event_loop: &mut EventLoop<'_>) -> Question {
-    let question = ask_behind_a_subagent(event_loop);
-    event_loop.render(UiAction::Builtin {
-        target: None,
-        action: BuiltinAction::PrevChat,
-        anchor: None,
-    });
+fn ask_and_let_the_user_read(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    let question = ask_while_idle(event_loop);
+    read_the_screen(event_loop);
     question
 }
 
-fn open_the_chat_of_an_agent(event_loop: &mut EventLoop<'_>) -> Question {
-    let question = ask_behind_a_subagent(event_loop);
-    let main = root(event_loop, 0).id();
-    event_loop.render(UiAction::FocusAgent(main));
+fn ask_while_the_user_types(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    keep_typing(event_loop);
+    let question = ask_while_idle(event_loop);
+    read_the_screen(event_loop);
+    event_loop.sessions[0].app.forget_last_input();
+    let _ = event_loop.tick();
     question
+}
+
+fn put_it_off_until_the_next_prompt(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    let question = ask_and_let_the_user_read(event_loop);
+    press(event_loop, KeyCode::Char('m'), KeyModifiers::ALT);
+    press(event_loop, KeyCode::Char('x'), KeyModifiers::NONE);
+    read_the_screen(event_loop);
+    press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+    question
+}
+
+fn ask_again_after_an_answer(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    drop(ask_and_let_the_user_read(event_loop));
+    let _ = event_loop.tick();
+    assert!(!event_loop.sessions[0].app.question_active());
+    ask(event_loop)
+}
+
+fn ask_in_place_of_another_question(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    let _first = ask_and_let_the_user_read(event_loop);
+    let question = ask(event_loop);
+    let _ = event_loop.tick();
+    question
+}
+
+fn close_a_window_above_it(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    let question = ask_and_let_the_user_read(event_loop);
+    let window = open_window(event_loop, 0, FloatConfig::default());
+    event_loop.paint().unwrap();
+    press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(window.keys(), ["enter"]);
+    drop(window);
+    let _ = event_loop.tick();
+    question
+}
+
+fn close_the_help_above_it(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    let question = ask_and_let_the_user_read(event_loop);
+    event_loop.sessions[0].app.help_modal.toggle();
+    event_loop.paint().unwrap();
+    press(event_loop, KeyCode::Esc, KeyModifiers::NONE);
+    question
+}
+
+fn close_the_rewind_list_above_it(event_loop: &mut EventLoop<'_>) -> PluginWindow {
+    let question = ask_and_let_the_user_read(event_loop);
+    let list = &mut event_loop.sessions[0].app.rewind_picker;
+    list.open(Vec::new(), ANSWER);
+    event_loop.paint().unwrap();
+    press(event_loop, KeyCode::Esc, KeyModifiers::NONE);
+    question
+}
+
+/// Presses Enter on a {question} that no frame has shown with the keys yet.
+fn only_an_enter_after_the_pause_answers(event_loop: &mut EventLoop<'_>, question: &PluginWindow) {
+    assert!(event_loop.sessions[0].app.question_active());
+    press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(question.keys().is_empty(), "before the first frame");
+
+    draw_and_stop_the_clock(event_loop);
+    press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(question.keys().is_empty(), "right after the first frame");
+    assert!(event_loop.sessions[0].app.question_active());
+
+    let_the_pause_pass(event_loop);
+    press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(question.keys().is_empty(), "a repeated Enter");
+
+    read_the_screen(event_loop);
+    for _ in 0..2 {
+        press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+        event_loop.paint().unwrap();
+    }
+    assert_eq!(question.keys(), ["enter"; 2], "one form can ask twice");
 }
 
 #[test_case(switch_to_its_tab ; "another_tab")]
+#[test_case(switch_from_the_question_of_another_tab ; "another_tab_with_a_question")]
 #[test_case(close_the_tab_in_front ; "closed_tab")]
 #[test_case(pick_a_subagent_in_the_task_list ; "task_list")]
-#[test_case(go_to_the_previous_chat ; "previous_chat")]
-#[test_case(open_the_chat_of_an_agent ; "chat_of_an_agent")]
-fn an_enter_right_after_a_switch_does_not_answer(switch: fn(&mut EventLoop<'_>) -> Question) {
+#[test_case(ask_while_idle ; "idle_user")]
+#[test_case(ask_while_the_user_types ; "typing_user_who_pauses")]
+#[test_case(put_it_off_until_the_next_prompt ; "put_off")]
+#[test_case(ask_again_after_an_answer ; "second_question")]
+#[test_case(ask_in_place_of_another_question ; "replaced_question")]
+#[test_case(close_a_window_above_it ; "window_above")]
+#[test_case(close_the_help_above_it ; "help_above")]
+#[test_case(close_the_rewind_list_above_it ; "rewind_list_above")]
+fn an_enter_right_after_a_question_gets_the_keys_does_not_answer(
+    ask: fn(&mut EventLoop<'_>) -> PluginWindow,
+) {
     with_tabs(
         2,
         &[],
         |_| {},
         |event_loop, _, _| {
-            let question = switch(event_loop);
-            assert!(event_loop.sessions[0].app.question_active());
-            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
-            assert!(question.keys().is_empty(), "before the first frame");
+            let question = ask(event_loop);
+            only_an_enter_after_the_pause_answers(event_loop, &question);
+        },
+    );
+}
 
-            draw_and_stop_the_clock(event_loop);
+#[test]
+fn a_second_enter_in_a_list_above_a_question_does_not_answer() {
+    with_tabs(
+        1,
+        &["sessions"],
+        |_| {},
+        |event_loop, _, actions| {
+            press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            turn_until(event_loop, actions, |event_loop| {
+                lists_sessions(event_loop, 0)
+            });
+            event_loop.sessions[0].app.forget_last_input();
+            let question = ask_while_idle(event_loop);
+            assert!(!event_loop.sessions[0].app.question_active());
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
-            assert!(question.keys().is_empty(), "right after the first frame");
-            assert!(event_loop.sessions[0].app.question_active());
+            turn_until(event_loop, actions, |event_loop| {
+                !lists_sessions(event_loop, 0)
+            });
+            only_an_enter_after_the_pause_answers(event_loop, &question);
+        },
+    );
+}
 
-            let_the_pause_pass(event_loop);
-            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
-            assert!(question.keys().is_empty(), "a repeated Enter");
+fn go_to_the_previous_chat(event_loop: &mut EventLoop<'_>) {
+    event_loop.render(UiAction::Builtin {
+        target: None,
+        action: BuiltinAction::PrevChat,
+        anchor: None,
+    });
+}
 
-            read_the_screen(event_loop);
+fn open_the_chat_of_the_main_agent(event_loop: &mut EventLoop<'_>) {
+    let main = root(event_loop, 0).id();
+    event_loop.render(UiAction::FocusAgent(main));
+}
+
+/// The question is on screen in every chat of its tab.
+#[test_case(go_to_the_previous_chat ; "previous_chat")]
+#[test_case(open_the_chat_of_the_main_agent ; "chat_of_an_agent")]
+fn an_enter_answers_right_after_a_change_of_the_chat(change: fn(&mut EventLoop<'_>)) {
+    with_tabs(
+        1,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            spawn_child_chat(event_loop);
+            let question = ask_and_let_the_user_read(event_loop);
+            change(event_loop);
+            assert!(event_loop.sessions[0].app.is_main_chat());
+            event_loop.paint().unwrap();
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(question.keys(), ["enter"]);
         },
@@ -460,7 +600,7 @@ fn close_the_session_list_over_a_held_question(
     event_loop: &mut EventLoop<'_>,
     actions: &flume::Receiver<UiAction>,
     close: fn(&mut EventLoop<'_>),
-) -> Question {
+) -> PluginWindow {
     press(event_loop, KeyCode::Char('n'), KeyModifiers::NONE);
     keep_typing(event_loop);
     let question = ask(event_loop);
@@ -567,56 +707,6 @@ fn a_click_answers_a_question_right_after_a_switch() {
     );
 }
 
-fn open_a_window(event_loop: &mut EventLoop<'_>) {
-    event_loop.render(UiAction::OpenWin {
-        target: Some(root(event_loop, 0)),
-        buf: Arc::new(makima_agent::SharedBuf::new()),
-        config: FloatConfig::default(),
-        focus: true,
-        event_tx: flume::unbounded().0,
-        cmd_rx: flume::unbounded().1,
-    });
-}
-
-#[test_case(open_a_window ; "window_of_a_plugin")]
-#[test_case(|event_loop| event_loop.sessions[0].app.help_modal.toggle() ; "help")]
-#[test_case(|event_loop| {
-    event_loop.sessions[0].app.rewind_picker.open(Vec::new(), ANSWER);
-} ; "rewind_list")]
-fn an_enter_for_a_window_above_the_question_is_not_dropped(open: fn(&mut EventLoop<'_>)) {
-    with_tabs(
-        2,
-        &[],
-        |_| {},
-        |event_loop, _, _| {
-            let question = ask_behind_another_tab(event_loop);
-            open(event_loop);
-            event_loop.set_focused(0);
-            draw_and_stop_the_clock(event_loop);
-            assert!(event_loop.sessions[0].app.question_active());
-            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
-            assert!(question.keys().is_empty());
-            assert!(event_loop.drawn_chat.is_some(), "the Enter was dropped");
-        },
-    );
-}
-
-#[test]
-fn an_enter_answers_a_question_that_came_up_in_front() {
-    with_tabs(
-        1,
-        &[],
-        |_| {},
-        |event_loop, _, _| {
-            read_the_screen(event_loop);
-            let question = ask(event_loop);
-            event_loop.paint().unwrap();
-            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
-            assert_eq!(question.keys(), ["enter"]);
-        },
-    );
-}
-
 #[test]
 fn a_permission_prompt_takes_its_keys_right_after_a_switch() {
     with_tabs(
@@ -645,7 +735,7 @@ fn a_permission_prompt_takes_its_keys_right_after_a_switch() {
             };
             event_loop.handle_agent(0, Box::new(request));
             event_loop.set_focused(0);
-            draw_and_stop_the_clock(event_loop);
+            event_loop.paint().unwrap();
 
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
             assert!(event_loop.sessions[0].app.permission_active());
