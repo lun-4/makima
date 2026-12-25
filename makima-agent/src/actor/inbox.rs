@@ -36,6 +36,10 @@ pub trait TurnInbox: Send + Sync {
     /// leaving pending completions for a successor turn.
     fn finish_instructions(&self) -> bool;
     fn close(&self) {}
+    /// Whether what joined the turn is kept though the turn is cancelled.
+    fn outlives_cancel(&self) -> bool {
+        false
+    }
     /// Whether this turn's agent reports its results to a managed parent.
     fn is_managed_child(&self) -> bool {
         false
@@ -95,6 +99,7 @@ pub(super) struct InstructionInbox {
     pub initial: Option<PendingSubmission>,
     pub operation: u64,
     pub batchable: bool,
+    pub outlives_cancel: bool,
     pub correlations: Vec<String>,
 }
 
@@ -112,6 +117,7 @@ impl InstructionInbox {
             initial: None,
             operation: 0,
             batchable: false,
+            outlives_cancel: false,
             correlations: Vec::new(),
         }
     }
@@ -223,6 +229,14 @@ impl ActorTurnInbox {
 }
 
 impl TurnInbox for ActorTurnInbox {
+    fn outlives_cancel(&self) -> bool {
+        self.inner.upgrade().is_some_and(|inner| {
+            let state = inner.state.lock_unpoisoned();
+            let inbox = state.instructions.get(&self.turn_id);
+            inbox.is_some_and(|inbox| inbox.outlives_cancel)
+        })
+    }
+
     fn drain_instructions(&self) -> Vec<AgentInput> {
         self.drain_presented_instructions()
             .into_iter()

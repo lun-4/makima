@@ -35,8 +35,8 @@ use makima_protocol::{
     method::{
         ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, Method, NOTIFY, QUESTION, RequestMethod,
         SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_CONFIGURE, SESSION_FLUSH, SESSION_INPUT,
-        SESSION_OPEN, SESSION_RESTORED, SESSION_STATE, SESSION_SYNC, SESSION_TITLE, SHUTDOWN,
-        SUBSCRIBE, notice, read,
+        SESSION_OPEN, SESSION_RESTORED, SESSION_STATE, SESSION_STOP, SESSION_SYNC, SESSION_TITLE,
+        SHUTDOWN, SUBSCRIBE, notice, read,
     },
     rpc::{CodecError, Message, Notification, Request, RequestId, RpcError},
     session::{OpenParams, OpenedSession, ShutdownResult},
@@ -65,6 +65,8 @@ const ADOPT_TIMEOUT: Duration = Duration::from_secs(5);
 const ENDED: &str = "it ended";
 /// A worker gives its own agents, writers and plugins less than this to end.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long agents may take to end their turns when the user stops a thread.
+const TURNS_LIMIT: Duration = Duration::from_secs(10);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_NAME: &str = "daemon";
 /// Of what a worker prints, for the error when it does not start.
@@ -262,6 +264,30 @@ impl Worker {
         };
         self.control.request::<SESSION_CONFIGURE>(&params).await?;
         Ok(())
+    }
+
+    /// Has every agent end its turn as after a cancel by the user, and waits for that. One that takes
+    /// too long is cut off with the worker.
+    pub(crate) async fn stop_turns(&self, session_id: &str, activity: &Activity) {
+        if !activity.is_working() {
+            return;
+        }
+        activity.stops();
+        if let Err(error) = self.control.notify::<SESSION_STOP>(&named(session_id)) {
+            return tracing::warn!(pid = self.pid, %error, "a worker was not asked to stop");
+        }
+        let rests = async {
+            loop {
+                let changed = activity.changed();
+                if !activity.is_working() {
+                    return true;
+                }
+                changed.await;
+            }
+        };
+        if !rests.or(after(TURNS_LIMIT)).await {
+            tracing::warn!(pid = self.pid, session_id, "a turn did not end in time");
+        }
     }
 
     /// Returns once everything that happened in the session so far is known here.

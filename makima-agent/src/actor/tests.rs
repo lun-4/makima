@@ -5943,6 +5943,59 @@ fn local_cancel_stops_popped_compaction_before_it_starts() {
     });
 }
 
+#[test_case::test_case(TurnOrigin::User; "of_the_user")]
+#[test_case::test_case(TurnOrigin::Plugin; "of_a_plugin")]
+fn a_stop_holds_what_waits_until_somebody_writes_again(origin: TurnOrigin) {
+    const FIRST: &str = "first";
+    const WAITS: &str = "waits";
+    const NEXT: &str = "next";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend {
+            takes_input: true,
+            ..ScriptedBackend::gated(Arc::clone(&gate))
+        };
+        let state = Arc::clone(&backend.state);
+        let (actor, task) = spawn(backend);
+        let admit = |text, origin| {
+            let options = super::TurnAdmissionOptions {
+                when: SubmitWhen::Queue,
+                provenance: TurnProvenance {
+                    origin,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            actor
+                .submit(input(text), None, String::new(), options)
+                .unwrap()
+        };
+        let first = admit(FIRST, TurnOrigin::User);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        let waits = admit(WAITS, origin);
+        actor.stop_turn();
+        gate.open();
+        assert!(matches!(
+            first.wait().await,
+            TurnOutcome::Cancelled {
+                reason: TurnCancellationReason::User,
+                ..
+            }
+        ));
+        assert!(actor.runtime_barrier().await.unwrap().is_quiescent());
+        assert!(actor.input_held());
+        assert!(actor.outcome(waits.turn_id()).is_none());
+
+        let next = admit(NEXT, TurnOrigin::User);
+        for ticket in [waits, next] {
+            assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
+        }
+        assert!(!actor.input_held());
+        actor.close();
+        task.await;
+    });
+}
+
 #[test]
 fn local_cancel_cut_wins_over_completed_backend_with_joined_input() {
     smol::block_on(async {

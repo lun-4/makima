@@ -95,13 +95,8 @@ impl AgentActorHandle {
         }
     }
 
-    pub(crate) fn capture_local_cancel(
-        &self,
-        state: &mut ActorState,
-        displayed: u64,
-    ) -> LocalCancellationCut {
-        state.stop_tools("cancelled");
-        state.cancel_prepared_where(|turn| turn.is_some());
+    /// The turn that the runner has.
+    fn mark_cancelled(state: &mut ActorState) -> Option<TurnId> {
         let turn_id = state
             .processing
             .as_ref()
@@ -117,6 +112,40 @@ impl AgentActorHandle {
                 .cancellation_reason
                 .get_or_insert(TurnCancellationReason::User);
         }
+        turn_id
+    }
+
+    fn fire_active(state: &mut ActorState, turn_id: Option<TurnId>) {
+        let compacting = matches!(state.status, ActorStatus::Compacting(_));
+        if (turn_id.is_some() || compacting)
+            && let Some(active) = state.active.take()
+        {
+            active.fire(TurnCancellationReason::User);
+        }
+    }
+
+    /// Cancels the turn under way alone. What joined it goes into its history,
+    /// and what waits is held until somebody writes again.
+    pub(crate) fn capture_stop(&self, state: &mut ActorState) -> Option<TurnId> {
+        state.hold_every_turn(&self.inner);
+        state.stop_tools("cancelled");
+        let turn_id = Self::mark_cancelled(state);
+        if let Some(inbox) = turn_id.and_then(|id| state.instructions.get_mut(&id)) {
+            inbox.outlives_cancel = true;
+        }
+        state.cancellation_generation = state.cancellation_generation.wrapping_add(1);
+        Self::fire_active(state, turn_id);
+        turn_id
+    }
+
+    pub(crate) fn capture_local_cancel(
+        &self,
+        state: &mut ActorState,
+        displayed: u64,
+    ) -> LocalCancellationCut {
+        state.stop_tools("cancelled");
+        state.cancel_prepared_where(|turn| turn.is_some());
+        let turn_id = Self::mark_cancelled(state);
         let deliveries: HashSet<_> = state.delivery_runs.keys().copied().collect();
         state.cut_inboxes(|id| !deliveries.contains(&id));
         state.cancellation_generation = state.cancellation_generation.wrapping_add(1);
@@ -125,12 +154,7 @@ impl AgentActorHandle {
             ActorOperation::Prepared(pending) => pending.turn.is_none(),
             _ => true,
         });
-        let compacting = matches!(state.status, ActorStatus::Compacting(_));
-        if (turn_id.is_some() || compacting)
-            && let Some(active) = state.active.take()
-        {
-            active.fire(TurnCancellationReason::User);
-        }
+        Self::fire_active(state, turn_id);
         let drained = self.inner.queue.drain_except(|work| {
             !matches!(work,
             ActorWork::Turn(admission) if !deliveries.contains(&admission.turn_id))

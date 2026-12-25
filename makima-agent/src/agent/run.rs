@@ -500,12 +500,14 @@ impl<'h> Agent<'h> {
         let failed = matches!(&loop_result, Err(error) if !matches!(error, AgentError::Cancelled));
         let resumes_whole = resend.is_some() && self.is_suspended();
         if keep_accepted || (failed && !resumes_whole) {
-            // What joined it and was not sent yet goes there too, and
-            // admission closes in the same step so nothing joins after.
-            // Only a cancelled turn discards it.
-            self.compaction_pending = false;
-            if let Err(error) = self.consume_instructions(true).await {
-                warn!(%error, agent_id = %self.agent_id, "accepted input could not be kept");
+            self.keep_joined().await;
+        }
+        let cancelled = matches!(loop_result, Err(AgentError::Cancelled)) && !self.is_suspended();
+        if cancelled {
+            self.history.sanitize_cancelled(self.rollback_len).await;
+            let inbox = self.turn_inbox.as_ref();
+            if inbox.is_some_and(|inbox| inbox.outlives_cancel()) {
+                self.keep_joined().await;
             }
         }
         if let Some(inbox) = &self.turn_inbox {
@@ -536,15 +538,8 @@ impl<'h> Agent<'h> {
                 request_end: self.request_end,
             },
             Err(AgentError::Cancelled) => {
-                if !self.is_suspended() {
-                    self.history.sanitize_cancelled(self.rollback_len).await;
-                    if let Some(ended) = self.history.continue_cancelled_conversation() {
-                        end_conversation_detached(
-                            &self.provider,
-                            ended,
-                            ConversationEnd::Cancelled,
-                        );
-                    }
+                if cancelled && let Some(ended) = self.history.continue_cancelled_conversation() {
+                    end_conversation_detached(&self.provider, ended, ConversationEnd::Cancelled);
                 }
                 let reason = match &self.cancel_reason_source {
                     Some(source) => source
@@ -827,6 +822,16 @@ impl<'h> Agent<'h> {
         {
             turn.manager()
                 .record_request(turn, Arc::new(RequestBaseline { inputs, messages }));
+        }
+    }
+
+    /// What joined the turn and was not sent yet goes to the history, and
+    /// admission closes in the same step so nothing joins after. Only a
+    /// cancelled turn discards it, unless the user stopped the whole session.
+    async fn keep_joined(&mut self) {
+        self.compaction_pending = false;
+        if let Err(error) = self.consume_instructions(true).await {
+            warn!(%error, agent_id = %self.agent_id, "accepted input could not be kept");
         }
     }
 

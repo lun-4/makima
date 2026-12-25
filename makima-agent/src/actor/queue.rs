@@ -42,8 +42,8 @@ impl From<&ActorWork> for QueueProjection {
 /// One lock-backed FIFO deque of [`ActorWork`]. Shared through `Arc`.
 pub struct ActorQueue {
     items: Mutex<VecDeque<ActorWork>>,
-    /// Whether the input hold keeps every turn waiting, as a restart with
-    /// continuation off holds a child's; a live hold keeps only the user's.
+    /// Whether the input hold keeps every turn waiting, as a stop does, and a
+    /// restart with continuation off a child's. Any other keeps only the user's.
     holds_every_turn: AtomicBool,
     notify_tx: flume::Sender<()>,
     notify_rx: Mutex<Option<flume::Receiver<()>>>,

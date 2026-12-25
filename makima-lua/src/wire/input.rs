@@ -46,8 +46,8 @@ use makima_protocol::method::{
     PLAN_READ, QUEUE_LIST, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT, RequestMethod,
     SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG,
     SESSION_CONFIGURE, SESSION_DRAFT, SESSION_FLUSH, SESSION_HOLD, SESSION_INPUT,
-    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_SAVE, SESSION_STATE, SESSION_TITLE, SESSION_WAKE,
-    SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_HEADERS, notice, read,
+    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_SAVE, SESSION_STATE, SESSION_STOP, SESSION_TITLE,
+    SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_HEADERS, notice, read,
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{ApproveCancel, ApproveParams, PlanChange, PlanParams, PlanReadParams};
@@ -1022,6 +1022,10 @@ impl SessionInput {
                 } = read::<SESSION_DRAFT>(params)?;
                 let journal = self.root.manager().journal();
                 journal.set_draft(id, agent, draft, images);
+            }
+            SESSION_STOP => {
+                read::<SESSION_STOP>(params)?;
+                self.root.manager().stop_turns();
             }
             SESSION_SAVE => {
                 read::<SESSION_SAVE>(params)?;

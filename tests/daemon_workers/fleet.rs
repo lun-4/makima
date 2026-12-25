@@ -1880,6 +1880,82 @@ fn a_deletion_that_fails_keeps_the_waiting_messages() {
     machine.stop();
 }
 
+/// As after a cancel in the thread: else the model takes up again what nobody answered.
+#[test]
+fn a_stopped_turn_keeps_what_was_said_and_that_it_was_cut_off() {
+    const LOOK: &str = "look into it";
+    const SAID: &str = "one, two, three";
+    const CUT_OFF: &str = "cut off by user cancel";
+    let mut desk = Machine::new();
+    desk.home.set_init(YOLO);
+    let (id, turn) = desk.host.asking(&desk.home);
+    let phone = desk.host.attach(&id);
+    turn.call(
+        "task_spawn",
+        &json!({ "description": "a look", "prompt": LOOK }),
+    );
+    let turns = [
+        desk.home.provider.next_turn(),
+        desk.home.provider.next_turn(),
+    ];
+    for turn in &turns {
+        turn.say(SAID);
+    }
+    // Both of them, and then a message that nobody has read yet.
+    let mut said = 0;
+    phone.wait_for("both to speak", |message| {
+        said += usize::from(message["params"].to_string().contains(SAID));
+        said == 2
+    });
+    desk.host.prompt(&id, "not read yet");
+    desk.ask::<Value>(&Request::StopThread {
+        machine: desk.node.clone(),
+        thread: id.clone(),
+    });
+    turns.iter().for_each(Turn::assert_cancelled);
+    let store = SqliteStore::open(desk.home.place.state().path()).unwrap();
+    let records = store.load_all(&id).unwrap();
+    let cut_off = records
+        .iter()
+        .filter(|record| record.payload.contains(SAID) && record.payload.contains(CUT_OFF));
+    assert_eq!(cut_off.count(), 2);
+
+    desk.host.prompt(&id, "and now?");
+    let next = desk.home.provider.next_turn();
+    for known in [CUT_OFF, "not read yet", "and now?"] {
+        assert!(next.request.contains(known), "{known} is gone");
+    }
+    next.finish(ANSWER);
+    desk.stop();
+}
+
+#[test]
+fn a_stop_ends_a_turn_that_waits_for_a_permission() {
+    let mut desk = Machine::new();
+    let (id, turn) = desk.host.asking(&desk.home);
+    turn.call("bash", &json!({ "command": "true" }));
+    desk.wait_state(&id, "the permission", |thread| {
+        thread.state
+            == State::Waiting {
+                on: Ask::Permission,
+            }
+    });
+    desk.ask::<Value>(&Request::StopThread {
+        machine: desk.node.clone(),
+        thread: id.clone(),
+    });
+    assert_eq!(desk.thread(&id).unwrap().state, State::Resting);
+
+    let near = desk.follow(&desk.node, &id, "desk");
+    desk.host.prompt(&id, "and now?");
+    let next = desk.home.provider.next_turn();
+    assert!(next.request.contains("and now?"), "it went on by itself");
+    next.finish(ANSWER);
+    desk.host.wait_idle(&id);
+    drop(near);
+    desk.stop();
+}
+
 /// A full disk is no reason to let an agent go on that does something wrong.
 #[test]
 fn a_thread_stops_though_that_cannot_be_recorded() {

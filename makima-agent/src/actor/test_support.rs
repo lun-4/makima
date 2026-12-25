@@ -118,6 +118,10 @@ impl AgentActorHandle {
         captured
     }
 
+    pub(crate) fn stop_turn(&self) {
+        self.capture_stop(&mut self.inner.state.lock_unpoisoned());
+    }
+
     pub fn committed_message_count(&self) -> usize {
         self.inner.history.load().messages.len()
     }

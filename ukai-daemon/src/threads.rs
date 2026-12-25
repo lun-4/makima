@@ -750,7 +750,10 @@ impl Threads {
         // On record before the worker is gone: it leaves its turns to be continued.
         let is_marked = self.mark_stopped(&thread).await;
         let unsaved = match running {
-            Some(worker) => worker.stop().await,
+            Some(worker) => {
+                worker.stop_turns(session_id, &thread.activity).await;
+                worker.stop().await
+            }
             None => Vec::new(),
         };
         let rested = self.rest(&thread).await;

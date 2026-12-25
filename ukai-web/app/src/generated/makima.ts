@@ -567,6 +567,8 @@ export const SESSION_ADMITTED = "_makima/session/admitted";
 
 export const SESSION_CANCELLED = "_makima/session/cancelled";
 
+export const SESSION_STOP = "_makima/session/stop";
+
 export const SESSION_COMPACT = "_makima/session/compact";
 
 export const SESSION_BACKGROUND = "_makima/session/background";
@@ -1423,6 +1425,7 @@ export type Notices = {
   "_makima/mcp/toggle": McpToggle;
   "_makima/session/hold": HoldParams;
   "_makima/session/plan/approve/cancel": ApproveCancel;
+  "_makima/session/stop": SessionParams;
   "_makima/session/shell/run": ShellParams;
   "_makima/session/shell/cancel": ShellCancel;
   "_makima/session/draft": DraftParams;

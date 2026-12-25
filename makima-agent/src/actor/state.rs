@@ -171,20 +171,24 @@ impl SubmissionPresentation {
 
 impl ActorState {
     pub(super) fn set_input_hold(&mut self, inner: &ActorInner, held: bool) {
-        if self.input_held == held {
-            return;
+        if self.input_held != held {
+            self.change_hold(inner, held, false);
         }
+    }
+
+    pub(super) fn hold_every_turn(&mut self, inner: &ActorInner) {
+        self.change_hold(inner, true, true);
+    }
+
+    fn change_hold(&mut self, inner: &ActorInner, held: bool, every_origin: bool) {
         if let Err(error) = inner.record_input_change(
             self.policy_generation,
-            StateChange::InputHold {
-                held,
-                every_origin: false,
-            },
+            StateChange::InputHold { held, every_origin },
         ) {
             tracing::warn!(%error, agent_id = %inner.agent_id, held, "input hold could not be journaled");
         }
         self.input_held = held;
-        inner.queue.set_holds_every_turn(false);
+        inner.queue.set_holds_every_turn(every_origin);
         inner.queue.notify();
     }
 

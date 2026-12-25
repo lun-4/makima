@@ -140,7 +140,7 @@ A thread that nobody watches keeps running while it has something to do. A turn 
 A thread that only has calls in the background shows `1 job running` instead of `idle`. A dev server never ends by itself, so such a thread keeps running until one of these happens:
 
 - You ask the agent to stop the job. It has the `task_stop` tool for that.
-- You stop the thread: `s` in the list, **Stop** in the browser, or `makima ukai thread stop <ID>`. That also ends a turn: it does not go on when you open the thread again, and messages that waited for it go in with your next one. With that the agent hears that the job was cut off.
+- You stop the thread: `s` in the list, **Stop** in the browser, or `makima ukai thread stop <ID>`. That also ends a turn, as `Esc` in the thread does: what the agent said so far stays, marked as cut off. It does not go on when you open the thread again, and messages that waited for it go in with your next one. With that the agent hears that the job was cut off.
 - The daemon stops. A turn goes on when the daemon is back, but a job does not.
 
 ## The lists

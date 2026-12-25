@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use event_listener::Event;
+use event_listener::{Event, EventListener};
 use makima_domain::{LockExt, id::AgentId};
 use makima_protocol::{
     hello::ClientId,
@@ -74,6 +74,8 @@ struct Doing {
     cut_off: bool,
     /// The worker has records that it could not save, and nobody else has them.
     has_unsaved: bool,
+    /// The user stops the thread, and does not have to be told that its turn is over.
+    is_stopping: bool,
 }
 
 impl Doing {
@@ -101,6 +103,7 @@ impl Activity {
             asks: Vec::new(),
             cut_off: false,
             has_unsaved: false,
+            is_stopping: false,
         };
         Self {
             now,
@@ -153,7 +156,7 @@ impl Activity {
             } else {
                 doing.work.remove(&agent);
             }
-            finished = had_turn && !doing.has_turn();
+            finished = had_turn && !doing.has_turn() && !doing.is_stopping;
             // A call in the background may ask too.
             if doing.work.is_empty() {
                 doing.asks.clear();
@@ -168,9 +171,18 @@ impl Activity {
         self.change(|doing| doing.has_unsaved = !is_saved);
     }
 
+    pub(crate) fn stops(&self) {
+        self.change(|doing| doing.is_stopping = true);
+    }
+
+    pub(crate) fn changed(&self) -> EventListener {
+        self.changed.listen()
+    }
+
     pub(crate) fn worker_ended(&self) {
         self.change(|doing| {
             doing.has_unsaved = false;
+            doing.is_stopping = false;
             doing.cut_off |= doing.has_turn();
             doing.work.clear();
             doing.asks.clear();

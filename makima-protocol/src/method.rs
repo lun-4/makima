@@ -225,6 +225,9 @@ methods! {
     "_makima/session/plan/approve/cancel" => PLAN_APPROVE_CANCEL: ToSession(ApproveCancel);
     "_makima/session/admitted" => SESSION_ADMITTED: FromSession(Admitted);
     "_makima/session/cancelled" => SESSION_CANCELLED: FromSession(Cancelled);
+    /// Ends the turn of every agent as a cancel does. What waits is held until the
+    /// next prompt.
+    "_makima/session/stop" => SESSION_STOP: ToSession(SessionParams);
     /// Answered once the compaction is queued.
     "_makima/session/compact" => SESSION_COMPACT: ToSession(CompactParams) -> (), ByUser;
     /// Moves a running tool call to the background.
