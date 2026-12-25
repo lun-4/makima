@@ -74,6 +74,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
 use makima_agent::actor::EffectiveAgentConfig;
+use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::permissions::PermissionManager;
 #[cfg(test)]
@@ -161,6 +162,7 @@ pub(crate) const RUN_ERROR_KEY: &str = "run_error";
 const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `makima auth login` in another terminal, then press Enter to retry.";
 pub(crate) const NOT_SENT_PREFIX: &str = "not sent, the text is still in the chat of ";
+pub(crate) const RECALLED_PREFIX: &str = "The prompt is in the input of ";
 const FLASH_NO_AGENT_CHAT: &str = "Agent chat is unavailable";
 const FLASH_NO_PLAN: &str = "No plan file";
 const FLASH_NO_PLAN_BODY: &str = "Plan file is empty or unreadable";
@@ -1071,10 +1073,10 @@ impl App {
     }
 
     fn swap_input(&mut self, chat: Option<AgentId>) {
-        let mut input = self.parked_inputs.remove(&chat).unwrap_or_else(|| {
-            let saved = self.state.projection.draft(chat);
-            ParkedInput::new(saved.unwrap_or_default().to_owned())
-        });
+        let mut input = self
+            .parked_inputs
+            .remove(&chat)
+            .unwrap_or_else(|| saved_input(&self.state.projection, chat));
         self.input_box.swap(&mut input);
         std::mem::swap(&mut self.image_paste_rx, &mut input.image_pastes);
         self.parked_inputs.insert(self.loaded_chat, input);
@@ -2605,24 +2607,59 @@ impl App {
         self.sync_recalled_input()
     }
 
-    /// Puts the prompt with `id` in `listed` in the input, as the up arrow
-    /// would.
+    /// Puts the prompt with `id` in `listed` in the input of the chat of
+    /// `agent`, or of the chat in front without one, as the up arrow would.
     pub(crate) fn recall_prompt(
         &mut self,
+        agent: Option<AgentId>,
         id: u64,
         listed: &[HistoryEntry],
     ) -> Result<Vec<Action>, &'static str> {
-        if self.input_wake_pending() {
+        let agent = agent.or_else(|| self.selected_agent_id());
+        if agent.is_some_and(|agent| self.waking_agents.contains(&agent)) {
             return Err(INPUT_WAITING_ERR);
         }
         self.input_box.poll_history();
         if self.input_box.history_loading() {
             return Err(HISTORY_LOADING_ERR);
         }
+        if let Some(agent) = agent.filter(|agent| self.chat_key(*agent) != self.loaded_chat) {
+            self.recall_in_parked(agent, id, listed)?;
+            return Ok(vec![]);
+        }
         if !self.input_box.recall(id, listed) {
             return Err(UNKNOWN_PROMPT_ERR);
         }
         Ok(self.sync_recalled_input())
+    }
+
+    /// Nothing on screen shows the prompt then, so a notice names the chat. A
+    /// closed subagent gets none, because nothing can be sent from its chat.
+    fn recall_in_parked(
+        &mut self,
+        agent: AgentId,
+        id: u64,
+        listed: &[HistoryEntry],
+    ) -> Result<(), &'static str> {
+        let Some(name) = self.chat_of(agent).map(|chat| chat.name.clone()) else {
+            return Err(FLASH_NO_AGENT_CHAT);
+        };
+        let chat = self.chat_key(agent);
+        if chat.is_some() && self.agent_closed(agent) {
+            return Err(queue::NO_SUBAGENT_ERR);
+        }
+        let parked = self
+            .parked_inputs
+            .entry(chat)
+            .or_insert_with(|| saved_input(&self.state.projection, chat));
+        if !self
+            .input_box
+            .with_parked(parked, |input| input.recall(id, listed))
+        {
+            return Err(UNKNOWN_PROMPT_ERR);
+        }
+        self.notify(Notice::info(format!("{RECALLED_PREFIX}{name}")));
+        Ok(())
     }
 
     fn sync_recalled_input(&mut self) -> Vec<Action> {
@@ -4776,6 +4813,11 @@ impl App {
         self.queue.set_run_id(run_id);
         self.record_run_start(run_id);
     }
+}
+
+/// The input of a chat that has not been in front yet.
+fn saved_input(saved: &SessionJournalSnapshot, chat: Option<AgentId>) -> ParkedInput {
+    ParkedInput::new(saved.draft(chat).unwrap_or_default().to_owned())
 }
 
 fn is_streaming_stop_key(key: KeyEvent) -> bool {

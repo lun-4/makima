@@ -2,6 +2,7 @@ use makima_storage::store::HistoryEntry;
 use test_case::test_case;
 
 use super::*;
+use crate::app::queue::NO_SUBAGENT_ERR;
 
 const OLDER: &str = "older\nprompt";
 const NEWER: &str = "newer\nprompt";
@@ -44,7 +45,7 @@ fn history_actions_move_by_whole_prompts() {
 }
 
 #[test_case(|app| { step(app, BuiltinAction::HistoryPrev); } ; "history_prev")]
-#[test_case(|app| { app.recall_prompt(ID, &listed(COMMAND)).unwrap(); } ; "recall")]
+#[test_case(|app| { app.recall_prompt(None, ID, &listed(COMMAND)).unwrap(); } ; "recall")]
 fn a_command_put_in_the_input_closes_the_palette(put: fn(&mut App)) {
     let mut app = test_app();
     app.wait_for_stored_state();
@@ -70,10 +71,51 @@ fn a_prompt_waiting_for_its_agent_stays_in_the_input() {
     app.waking_agents.insert(agent);
 
     assert_eq!(step(&mut app, BuiltinAction::HistoryPrev), DRAFT);
-    let refused = app.recall_prompt(ID, &listed(OLDER)).err();
+    let refused = app.recall_prompt(None, ID, &listed(OLDER)).err();
 
     assert_eq!(refused, Some(INPUT_WAITING_ERR));
     assert_eq!(app.input_box.buffer.value(), DRAFT);
+}
+
+/// The subagent asked, and the main chat is in front.
+#[test_case(|_, _| () => Ok(OLDER.to_owned()) ; "running")]
+#[test_case(|app, _| {
+    let main = app.chats[0].agent_id.unwrap();
+    app.waking_agents.insert(main);
+} => Ok(OLDER.to_owned()) ; "main_agent_waking")]
+#[test_case(|app, child| {
+    app.waking_agents.insert(child);
+} => Err(INPUT_WAITING_ERR) ; "waking")]
+#[test_case(|app, child| {
+    let info = subagent_info_for_agent(child, TASK_ID, "research");
+    app.active_chat = 1;
+    close_input_child(app, &info);
+    app.active_chat = 0;
+} => Err(NO_SUBAGENT_ERR) ; "closed")]
+#[test_case(|app, child| {
+    app.chats.retain(|chat| chat.agent_id != Some(child));
+} => Err(FLASH_NO_AGENT_CHAT) ; "without_a_chat")]
+fn recall_behind_the_front_chat_depends_on_the_agent_that_asked(
+    change: fn(&mut App, AgentId),
+) -> Result<String, &'static str> {
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let child = app.selected_agent_id().unwrap();
+    app.chats[0].agent_id.get_or_insert_with(AgentId::generate);
+    app.active_chat = 0;
+    app.sync_focused_queue();
+    for c in "/he".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+    settle_command_palette(&mut app);
+    change(&mut app, child);
+
+    let recalled = app.recall_prompt(Some(child), ID, &listed(OLDER));
+
+    assert_eq!(app.input_box.buffer.value(), "/he");
+    assert!(app.command_palette.is_active());
+    let _ = recalled?;
+    app.run_builtin(BuiltinAction::NextChat);
+    Ok(app.input_box.buffer.value())
 }
 
 #[test]
@@ -81,11 +123,11 @@ fn recall_needs_the_stored_history_to_have_loaded() {
     let mut app = test_app();
     let (loaded, stored) = flume::bounded(1);
     app.input_box.load_history(stored);
-    let refused = app.recall_prompt(ID, &listed(OLDER)).err();
+    let refused = app.recall_prompt(None, ID, &listed(OLDER)).err();
     assert_eq!(refused, Some(HISTORY_LOADING_ERR));
 
     loaded.send(InputHistory::default()).unwrap();
-    app.recall_prompt(ID, &listed(OLDER)).unwrap();
+    app.recall_prompt(None, ID, &listed(OLDER)).unwrap();
 
     assert_eq!(app.input_box.buffer.value(), OLDER);
 }

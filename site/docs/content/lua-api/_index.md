@@ -4669,9 +4669,14 @@ Puts the prompt with {id} in the input without sending it, as if the user
 had reached it with the up arrow: the arrow keys go on from it, and the
 text it replaces comes back after the newest prompt, or with undo.
 
+Every chat has an input of its own. When the chat of {ctx} is not in front,
+the user sees a notice that names it. It is an error when that chat has a
+message waiting for its agent to wake, or when it is behind another chat and
+its subagent has closed.
+
 **Parameters:**
 
-- `{ctx?}` ([`LuaCtx?`](#LuaCtx)) Trusted context. The prompt goes to the input of its session. A command or keymap gets nil while the chat in front has no running agent; pass that on and the prompt goes to the session in front.
+- `{ctx?}` ([`LuaCtx?`](#LuaCtx)) Trusted context. The prompt goes to the input of the chat of its agent. A command or keymap gets nil while the chat in front has no running agent; pass that on and the prompt goes to the chat in front.
 - `{id}` (`integer`) Prompt id from the latest `list()`.
 
 **Returns:** (`boolean?`, `string?`) True once the prompt is in the input, or nil and an error.

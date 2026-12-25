@@ -455,12 +455,17 @@ impl InputBox {
 
     /// Runs `change` on the input of a chat that is not in front. The input in
     /// front keeps its place on screen.
-    pub(crate) fn with_parked(&mut self, parked: &mut ParkedInput, change: impl FnOnce(&mut Self)) {
+    pub(crate) fn with_parked<T>(
+        &mut self,
+        parked: &mut ParkedInput,
+        change: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let place = (self.scroll_y, self.follow_cursor);
         self.swap(parked);
-        change(self);
+        let result = change(self);
         self.swap(parked);
         (self.scroll_y, self.follow_cursor) = place;
+        result
     }
 
     #[cfg(test)]

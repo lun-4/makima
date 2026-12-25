@@ -44,9 +44,11 @@ impl EventLoop<'_> {
             Some(target) => self.target_runtime_index(target)?,
             None => self.focused,
         };
-        let actions = self.sessions[index]
-            .app
-            .recall_prompt(id, &self.listed_prompts)?;
+        let actions = self.sessions[index].app.recall_prompt(
+            target.map(AgentRef::id),
+            id,
+            &self.listed_prompts,
+        )?;
         self.dispatch(index, actions);
         Ok(())
     }

@@ -10,7 +10,7 @@ use test_case::test_case;
 use super::bars::{draw, load_builtins, row};
 use super::views::spawn_child_chat;
 use super::*;
-use crate::app::UNKNOWN_PROMPT_ERR;
+use crate::app::{RECALLED_PREFIX, UNKNOWN_PROMPT_ERR};
 use crate::components::key;
 use crate::components::keybindings::key as kb;
 
@@ -142,6 +142,42 @@ fn recall_fills_the_input_of_the_tab_that_asked(agent: fn(&mut EventLoop<'_>) ->
 
         assert_eq!(input(event_loop, 0), PROMPT);
         assert_eq!(input(event_loop, 1), "");
+    });
+}
+
+/// The list was opened in one chat, and the other one came to the front before
+/// a prompt was picked.
+#[test_case(true ; "subagent_chat_asked")]
+#[test_case(false ; "main_chat_asked")]
+fn recall_fills_the_input_of_the_chat_that_asked(subagent_asked: bool) {
+    const PROMPT: &str = "stored";
+    const OTHER_DRAFT: &str = "typed in front";
+    with_tabs(&[PROMPT], |event_loop| {
+        let id = listed_id(event_loop, PROMPT);
+        let child = spawn_child_chat(event_loop);
+        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+        let app = &mut event_loop.sessions[0].app;
+        let (asking, leave, come_back) = if subagent_asked {
+            (child, BuiltinAction::PrevChat, BuiltinAction::NextChat)
+        } else {
+            app.run_builtin(BuiltinAction::PrevChat);
+            (root, BuiltinAction::NextChat, BuiltinAction::PrevChat)
+        };
+        app.update(Msg::Paste(DRAFT.into()));
+        let notice = format!("{RECALLED_PREFIX}{}", app.chats[app.active_chat].name);
+        app.run_builtin(leave);
+        app.update(Msg::Paste(OTHER_DRAFT.into()));
+
+        let target = manager.lookup(asking).unwrap();
+        recall(event_loop, Some(target), id).unwrap();
+
+        assert_eq!(input(event_loop, 0), OTHER_DRAFT);
+        let app = &mut event_loop.sessions[0].app;
+        assert_eq!(app.last_notice(), Some(notice.as_str()));
+        app.run_builtin(come_back);
+        assert_eq!(app.input_box.buffer.value(), PROMPT);
+        app.update(Msg::Key(kb::UNDO.to_key_event()));
+        assert_eq!(app.input_box.buffer.value(), DRAFT);
     });
 }
 
