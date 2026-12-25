@@ -76,6 +76,7 @@ mod unix {
     use std::mem;
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::net::UnixStream;
+    use std::process;
     use std::ptr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,6 +103,8 @@ mod unix {
     const SHUTDOWN_LIMIT: Duration = Duration::from_secs(60);
     /// Another limit in seconds, for tests.
     const SHUTDOWN_LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
+    /// Without any time, every signal would be a forced exit.
+    const MIN_SHUTDOWN_LIMIT: Duration = Duration::from_secs(1);
     /// For a hangup that does not wake `poll`, and a deferral that ends.
     const CHECK_INTERVAL: Duration = Duration::from_secs(1);
     /// The thread that gets a Ctrl+C can be so slow to handle it that the editor
@@ -145,6 +148,13 @@ mod unix {
         }
     }
 
+    fn shutdown_limit(setting: Option<&str>) -> Duration {
+        setting
+            .and_then(|secs| secs.parse().ok())
+            .map_or(SHUTDOWN_LIMIT, Duration::from_secs)
+            .max(MIN_SHUTDOWN_LIMIT)
+    }
+
     /// Whether a signal insists on a request made {since} ago. A closing window
     /// can send SIGHUP several times, from the kernel, the shell and the
     /// terminal, so a repeated one never cuts the shutdown short.
@@ -165,7 +175,6 @@ mod unix {
             input.set_nonblocking(true)?;
             let (news, told) = UnixStream::pair()?;
             news.set_nonblocking(true)?;
-            let limit = env::var(SHUTDOWN_LIMIT_ENV).ok();
             let watched = Watched {
                 release: terminal.first().and_then(|&fd| Release::new(fd)),
                 terminal,
@@ -177,9 +186,7 @@ mod unix {
                 start: Instant::now(),
                 editing_until: AtomicU64::new(0),
                 news,
-                limit: limit
-                    .and_then(|secs| secs.parse().ok())
-                    .map_or(SHUTDOWN_LIMIT, Duration::from_secs),
+                limit: shutdown_limit(env::var(SHUTDOWN_LIMIT_ENV).ok().as_deref()),
             };
             let request = Self(Arc::new(Shared {
                 watched: Some(watched),
@@ -190,17 +197,11 @@ mod unix {
             sender.set_nonblocking(true)?;
             signals.set_nonblocking(true)?;
             let sender = Arc::new(sender);
+            let own = process::id();
             for signal in STOP_SIGNALS.into_iter().filter(|&s| !is_ignored(s)) {
                 let (sender, request) = (Arc::clone(&sender), request.clone());
-                // SAFETY: loads atomics, reads the clock and writes to a socket,
-                // which a signal handler may do.
-                unsafe {
-                    register(signal, move || {
-                        if signal != libc::SIGINT || !request.is_editing() {
-                            let _ = (&*sender).write(&[signal as u8]);
-                        }
-                    })?;
-                }
+                // SAFETY: `pass_on` does only what a signal handler may do.
+                unsafe { register(signal, move || request.pass_on(signal, &sender, own))? };
             }
             let telling = request.clone();
             thread::Builder::new()
@@ -211,6 +212,16 @@ mod unix {
                 .name("stop-watch".into())
                 .spawn(move || watching.run(signals))?;
             Ok(request)
+        }
+
+        /// The signal handler of the process {own}. A child has it too until it
+        /// execs, and the socket with it, but its signals are not for makima.
+        /// Loads atomics, reads the clock, and makes system calls.
+        fn pass_on(&self, signal: i32, mut sender: &UnixStream, own: u32) {
+            let for_editor = signal == libc::SIGINT && self.is_editing();
+            if process::id() == own && !for_editor {
+                let _ = sender.write(&[signal as u8]);
+            }
         }
 
         /// Turns a terminal that is gone into a request now. Output can fail
@@ -431,6 +442,39 @@ mod unix {
         #[test_case(libc::SIGHUP, REPEAT_AFTER, false ; "late_hangup_of_a_closing_window")]
         fn only_a_later_signal_insists(signal: i32, since: Duration, expected: bool) {
             assert_eq!(insists(signal, since), expected);
+        }
+
+        #[test_case(None, SHUTDOWN_LIMIT ; "unset")]
+        #[test_case(Some("abc"), SHUTDOWN_LIMIT ; "no_number")]
+        #[test_case(Some("5"), Duration::from_secs(5) ; "set")]
+        #[test_case(Some("0"), MIN_SHUTDOWN_LIMIT ; "zero_would_force_every_exit")]
+        fn the_shutdown_limit_is_never_zero(setting: Option<&str>, expected: Duration) {
+            assert_eq!(shutdown_limit(setting), expected);
+        }
+
+        #[test]
+        fn a_signal_to_a_child_before_its_exec_is_not_passed_on() {
+            let request = StopRequest::default();
+            let (sender, mut signals) = UnixStream::pair().unwrap();
+            signals.set_nonblocking(true).unwrap();
+            let own = process::id();
+            let mut signal = [0];
+
+            // SAFETY: the child only makes system calls and never returns.
+            unsafe {
+                let child = libc::fork();
+                if child == 0 {
+                    request.pass_on(libc::SIGTERM, &sender, own);
+                    libc::_exit(0);
+                }
+                assert_eq!(libc::waitpid(child, ptr::null_mut(), 0), child);
+            }
+            let from_child = signals.read(&mut signal).unwrap_err();
+            assert_eq!(from_child.kind(), io::ErrorKind::WouldBlock);
+
+            request.pass_on(libc::SIGTERM, &sender, own);
+            assert_eq!(signals.read(&mut signal).unwrap(), 1);
+            assert_eq!(i32::from(signal[0]), libc::SIGTERM);
         }
     }
 }
