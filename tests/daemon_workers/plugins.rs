@@ -2,7 +2,7 @@
 
 use serde::de::DeserializeOwned;
 use test_case::test_case;
-use ukai_daemon::{Client as Ukai, ClientError};
+use ukai_daemon::{Client as Ukai, ClientError, RECOVERY_PAUSE};
 use ukai_protocol::{EntryInfo, EntryState, Event, PluginsInfo, ProjectInfo, Request};
 
 use super::*;
@@ -573,6 +573,40 @@ fn a_finished_turn_without_a_client_is_pushed() {
     };
     assert_eq!(push.thread.unwrap().thread, session);
     assert_eq!(cli.entry("notifications").diagnostic, None);
+    host.stop();
+}
+
+/// A turn may be what crashes its worker, so it does not go on by itself again and again.
+#[test]
+fn a_turn_goes_on_after_one_crash_and_the_user_hears_of_the_next() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let mut cli = Cli::new(&home);
+    let (session, turn) = host.asking(&home);
+    let crash_again = |turn: Turn| {
+        host.crash(&session, &turn);
+        let turn = home.provider.next_turn();
+        assert!(turn.request.contains(PROMPT), "{}", turn.request);
+        host.wait_working(&session);
+        host.crash(&session, &turn);
+    };
+    crash_again(turn);
+    let push = loop {
+        if let Event::Push(push) = cli.0.next_event().unwrap()
+            && push.title.contains("failed")
+        {
+            break push;
+        }
+    };
+    assert_eq!(push.thread.unwrap().thread, session);
+    assert!(!home.provider.has_turn());
+
+    // A client has it go on whenever it wants, and later the daemon does so again.
+    host.pass(RECOVERY_PAUSE);
+    let _phone = host.attach(&session);
+    let turn = home.provider.next_turn();
+    host.wait_working(&session);
+    crash_again(turn);
     host.stop();
 }
 

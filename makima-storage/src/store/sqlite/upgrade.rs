@@ -146,24 +146,28 @@ fn remove_snapshots(database: &Path) {
     }
 }
 
+/// Never closed: on POSIX, that would drop every lock that SQLite has on the file in this process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_for_good(path: &Path) -> io::Result<&'static fs::File> {
+    Ok(Box::leak(Box::new(fs::File::open(path)?)))
+}
+
 #[cfg(target_os = "linux")]
 fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
-    use std::fs::{File, OpenOptions};
+    use std::fs::OpenOptions;
 
-    let source = File::open(from)?;
+    let source = open_for_good(from)?;
     let copy = OpenOptions::new().write(true).create_new(true).open(to)?;
     copy.set_permissions(source.metadata()?.permissions())?;
-    Ok(rustix::fs::ioctl_ficlone(&copy, &source)?)
+    Ok(rustix::fs::ioctl_ficlone(&copy, source)?)
 }
 
 #[cfg(target_os = "macos")]
 fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
-    use std::fs::File;
-
     use rustix::fs::{CWD, CloneFlags, fclonefileat};
 
     Ok(fclonefileat(
-        &File::open(from)?,
+        open_for_good(from)?,
         CWD,
         to,
         CloneFlags::empty(),
@@ -345,6 +349,25 @@ mod migration_space {
         assert!(logged.contains(NO_SNAPSHOT), "{logged}");
         assert_eq!(user_version(&conn).unwrap(), 2);
         assert!(snapshots(&dir).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clone_leaves_the_locks_of_sqlite_alone() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (dir, _conn) = old_database();
+        let database = dir.path().join(DB_FILE);
+        let inode = format!(":{} ", fs::metadata(&database).unwrap().ino());
+        let locks = || {
+            let all = fs::read_to_string("/proc/locks").unwrap();
+            all.lines().filter(|lock| lock.contains(&inode)).count()
+        };
+        let before = locks();
+        assert!(before > 0);
+        // It may say no, which must not cost the locks either.
+        let _ = clone_file(&database, &dir.path().join("clone"));
+        assert_eq!(locks(), before);
     }
 
     /// Whether this file system has reflinks or not.
