@@ -1,5 +1,6 @@
-# Builds ukai's web client once, for every job that embeds it: the artifact `ukai-web` belongs into
-# ukai-web/dist.
+# Builds and tests ukai's web client once, with the ukai-core.wasm that every client runs. The artifact
+# `ukai-web` belongs into ukai-web/dist, and `just web-all` takes it for what it would build. The tests
+# in a browser are among those of the job `test` in rust.yml, since they need a daemon.
 name: Web client
 
 on:
@@ -11,7 +12,7 @@ env:
 
 jobs:
   build:
-    name: Build
+    name: Build + Test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -55,6 +56,7 @@ jobs:
           echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
           .github/scripts/retry.sh rustup target add wasm32-unknown-unknown
       - run: just web-all
+      - run: just web-test
       - uses: actions/upload-artifact@v4
         with:
           name: ukai-web
