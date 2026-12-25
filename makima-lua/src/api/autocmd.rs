@@ -528,8 +528,9 @@ impl FromLua for ExecOpts {
 /// `text` (the message that started the turn, empty when child results or the
 /// mailbox started it), `origin` and `selection`; `"TurnEnd"` carries the same fields as
 /// `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
-/// `context_window` and `num_turns` (a queued message deleted before it ran
-/// ends its turn with 0, without a `"TurnStart"`); `"AgentIdle"` fires once work (a turn,
+/// `context_window`, `num_turns` and `started`, which is false for a turn that
+/// ended before it ran, like a queued message the user deleted. Such a turn
+/// had no `"TurnStart"`; `"AgentIdle"` fires once work (a turn,
 /// a compaction) settled, not after a config change alone, and adds `settled`;
 /// `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 /// is the model as `Agent:config` reports it);

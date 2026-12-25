@@ -189,9 +189,9 @@ makima.keymap.set("n", "<C-t>", toggle, { desc = "Toggle todo panel" })
 
 makima.api.create_autocmd({ "TurnEnd", "SessionReset" }, {
   callback = function(ev)
-    -- A queued message deleted before it ran ends a turn without a model call,
+    -- A turn that never started, such as a deleted queued message, can end
     -- while the list still belongs to the turn that runs.
-    if ev.data.parent_id or ev.data.num_turns == 0 then
+    if ev.data.parent_id or ev.data.started == false then
       return
     end
     local sid = ev.data.session_id or ""

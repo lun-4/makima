@@ -120,8 +120,9 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
                 "text": text,
             }),
         )),
-        ActorEvent::End { result, .. } => {
+        ActorEvent::End { result, started } => {
             let mut data = result_json(&result);
+            data["started"] = started.into();
             let outcome = &result.outcome;
             if let TurnOutcome::Completed { reason, .. } = outcome {
                 data["reason"] = turn_end_reason(*reason)?.into();
@@ -418,6 +419,17 @@ mod tests {
         let expected =
             presentation.map(|presentation| (AGENT_IDLE_EVENT, json!({ "settled": presentation })));
         assert_eq!(fired, expected);
+    }
+
+    #[test_case(true ; "ran")]
+    #[test_case(false ; "never_started")]
+    fn turn_end_says_whether_the_turn_started(ran: bool) {
+        let mut event = ended(failed(TurnFailureKind::Internal));
+        if let ActorEvent::End { started, .. } = &mut event {
+            *started = ran;
+        }
+        let (_, data) = actor_autocmd(event).unwrap();
+        assert_eq!(data["started"], ran);
     }
 
     /// A budget watchdog reads the whole bill off this one payload, so the keys
