@@ -327,6 +327,7 @@ pub fn seed_fork(
     seed.set_model(source.model.clone());
     seed.meta = source.meta.clone();
     seed.meta.child_drafts.clear();
+    seed.meta.child_draft_images.clear();
     seed.adopt_history(&history);
     seed.set_parent(Some(fork_parent(source)));
     let root = AgentId::generate();

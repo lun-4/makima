@@ -1041,13 +1041,16 @@ fn fork_leaves_the_drafts_of_subagents_behind() {
     let mut source = StoredSession::new(model.clone(), CWD);
     source.bind_root_id(AgentId::generate()).unwrap();
     source.meta.input_draft = Some(DRAFT.into());
-    source.meta.child_drafts = [(AgentId::generate(), DRAFT.into())].into();
+    let child = AgentId::generate();
+    source.meta.child_drafts = [(child, DRAFT.into())].into();
+    source.meta.child_draft_images = [(child, vec![json!(DRAFT)])].into();
     let mut seed = StoredSession::new(model, CWD);
 
     seed_fork(&mut seed, &source, CWD).unwrap();
 
     assert_eq!(seed.meta.input_draft.as_deref(), Some(DRAFT));
     assert!(seed.meta.child_drafts.is_empty());
+    assert!(seed.meta.child_draft_images.is_empty());
 }
 
 /// The queue is admitted before the config that resolves the old mode is
