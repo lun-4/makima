@@ -46,7 +46,9 @@ use test_case::test_case;
 const MODEL: &str = "test/restart-model";
 const INITIAL: &str = "retained history before report";
 const REPORT: &str = "disk-backed child report";
-const JOINED: &str = "message that joined the turn of a report";
+const JOINED: &str = "message that joined the turn";
+const FINISHED: &str = "turn that finished";
+const FOLLOW_UP: &str = "follow-up of a plugin";
 const REACTIVATION_FAILURE: &str = "restored model is unavailable";
 const SUMMARY: &str = "compacted retained history";
 const CHILD_KEY: &str = "restart-child";
@@ -827,11 +829,32 @@ enum Off {
     ReadOnlyFallback,
 }
 
-#[test_case(Off::Setting, true; "setting_turn_of_a_report")]
-#[test_case(Off::Setting, false; "setting_turn_of_a_user")]
-#[test_case(Off::ReadOnlyFallback, true; "fallback_turn_of_a_report")]
-#[test_case(Off::ReadOnlyFallback, false; "fallback_turn_of_a_user")]
-fn a_restart_with_continuation_off_holds_the_messages_that_joined(off: Off, report: bool) {
+/// What started the turn that messages joined.
+#[derive(Clone, Copy, PartialEq)]
+enum Joined {
+    Report,
+    User,
+    FollowUp,
+}
+
+/// Runs a turn and starts a follow-up of a plugin after it.
+async fn follow_up(actor: &AgentActorHandle) {
+    let first = AgentInput::new(FINISHED.into(), Vec::new());
+    let first = actor
+        .submit(first, None, FINISHED.into(), Default::default())
+        .unwrap();
+    first.wait().await;
+    actor.runtime_barrier().await.unwrap();
+    actor.follow_up(FOLLOW_UP).unwrap();
+}
+
+#[test_case(Off::Setting, Joined::Report; "setting_turn_of_a_report")]
+#[test_case(Off::Setting, Joined::User; "setting_turn_of_a_user")]
+#[test_case(Off::Setting, Joined::FollowUp; "setting_follow_up_of_a_plugin")]
+#[test_case(Off::ReadOnlyFallback, Joined::Report; "fallback_turn_of_a_report")]
+#[test_case(Off::ReadOnlyFallback, Joined::User; "fallback_turn_of_a_user")]
+#[test_case(Off::ReadOnlyFallback, Joined::FollowUp; "fallback_follow_up_of_a_plugin")]
+fn a_restart_with_continuation_off_holds_the_messages_that_joined(off: Off, joined: Joined) {
     const FIRST: &str = "message that started the turn";
     const LAST: &str = "message behind the turn";
     let scenario = async {
@@ -844,8 +867,18 @@ fn a_restart_with_continuation_off_holds_the_messages_that_joined(off: Off, repo
             let entered = entered.clone();
             Box::pin(async move {
                 let turn = context.turn_id.unwrap();
+                let finished = input.message == FINISHED;
                 let taken = vec![Message::user(input.message)];
                 history.input_batch().await.append_turn_input(turn, taken);
+                if finished {
+                    return BackendResult::EnteredRun(TurnOutcome::completed(
+                        context.agent_id,
+                        turn,
+                        TokenUsage::default(),
+                        0,
+                        DoneReason::EndTurn,
+                    ));
+                }
                 entered.send(turn).unwrap();
                 std::future::pending::<BackendResult>().await
             })
@@ -868,10 +901,10 @@ fn a_restart_with_continuation_off_holds_the_messages_that_joined(off: Off, repo
             let input = AgentInput::new(text.into(), Vec::new());
             actor.submit(input, None, text.into(), options).unwrap()
         };
-        if report {
-            manager.deliver(parent, delivery).unwrap();
-        } else {
-            say(FIRST, SubmitWhen::Join);
+        match joined {
+            Joined::Report => manager.deliver(parent, delivery).unwrap(),
+            Joined::User => drop(say(FIRST, SubmitWhen::Join)),
+            Joined::FollowUp => follow_up(&actor).await,
         }
         let turn = running.recv_async().await.unwrap();
         assert_eq!(say(JOINED, SubmitWhen::Join).turn_id(), turn);

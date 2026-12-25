@@ -126,9 +126,9 @@ pub enum SubmitWhen {
     Queue,
     /// Admits a distinct turn only when the actor is idle.
     Idle,
-    /// Admits a distinct turn only when the actor is idle and {turn} is its
-    /// latest settled turn, and with a {tool_fence} only while the tools are
-    /// as that fence saw them.
+    /// Admits a turn later input can join, only when the actor is idle and
+    /// {turn} is its latest settled turn, and with a {tool_fence} only while
+    /// the tools are as that fence saw them.
     After {
         turn: TurnId,
         tool_fence: Option<ToolIdleFence>,
@@ -2523,7 +2523,9 @@ impl AgentActorHandle {
         );
         let presentation = state.pending_submission(turn_id, &input, options.presentation);
         if let Some(inbox) = state.instructions.get_mut(&turn_id) {
-            inbox.batchable = input.resend.is_some();
+            let follow_up = matches!(options.when, SubmitWhen::After { .. });
+            inbox.batchable = input.resend.is_some() || follow_up && crate::batchable(&input);
+            inbox.submit_operation = follow_up.then_some(after);
             inbox.initial = Some(presentation);
             inbox.preambles = preambles;
             inbox.drained.push((ticket.provenance().clone(), bytes));
@@ -2539,6 +2541,7 @@ impl AgentActorHandle {
             identity,
         };
         if let Some(reason) = reason {
+            state.cut_inbox(turn_id);
             drop(state);
             settle_deferred(&self.inner, vec![work], reason);
         } else {

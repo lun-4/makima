@@ -196,7 +196,7 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "Each allowance is ten root turns. A turn counts once if any of its requests offered the `goal` tool, including turns started by normal input or child-result delivery, and turns that fail or are cancelled. Child turns never count. The gold `goal:0/10` badge starts at zero and includes the current turn as soon as the tool is offered. Only settled counts are saved. While the goal is active, it can start another turn when the root is idle and has no higher-priority work or recovery text."
+        "Each allowance is ten root turns. A turn counts once if any of its requests offered the `goal` tool, including turns started by normal input or child-result delivery, and turns that fail or are cancelled. Child turns never count. The gold `goal:0/10` badge starts at zero and includes the current turn as soon as the tool is offered. Only settled counts are saved. While the goal is active, it can start another turn when the root is idle and has no higher-priority work or recovery text. A message you send during such a turn joins it: the model sees it with its next request, and the turn still counts once."
     );
     doc_line!(out);
     doc_line!(
