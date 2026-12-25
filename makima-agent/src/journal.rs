@@ -28,7 +28,7 @@ use makima_storage::session_state::{
     StoredTurnOutcome, StoredTurnResult, StoredTurnStatus,
 };
 use makima_storage::sessions::{
-    DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule,
+    ContextEvents, DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule,
     append_context_events,
 };
 use thiserror::Error;
@@ -244,7 +244,7 @@ pub struct SessionJournalSnapshot {
     parent: Option<ParentLink>,
     root: Option<AgentId>,
     rootless_history: Option<HistorySnapshot>,
-    context_events: Arc<Vec<serde_json::Value>>,
+    context_events: ContextEvents,
     seed_meta: Arc<SessionMeta>,
     drafts: OrdMap<Option<AgentId>, Arc<str>>,
     drafts_changed: bool,
@@ -287,7 +287,7 @@ impl SessionJournalSnapshot {
             .or(self.rootless_history.as_ref())
     }
 
-    pub fn context_events(&self) -> &[serde_json::Value] {
+    pub fn context_events(&self) -> &ContextEvents {
         &self.context_events
     }
 
@@ -367,7 +367,7 @@ impl SessionJournalSnapshot {
         self.parent = session.parent().cloned();
         self.root = session.root_agent_id();
         self.rootless_history = self.root.is_none().then(|| session.history_snapshot());
-        self.context_events = Arc::new(session.context_events().to_vec());
+        self.context_events = session.context_events().clone();
         self.seed_meta = Arc::new(session.meta.clone());
         let main = session.meta.input_draft.iter().map(|draft| (None, draft));
         let children = session.meta.child_drafts.iter();
@@ -488,7 +488,7 @@ impl SessionJournalSnapshot {
             parent: None,
             root: None,
             rootless_history: None,
-            context_events: Arc::default(),
+            context_events: ContextEvents::new(),
             seed_meta: Arc::default(),
             drafts: OrdMap::new(),
             drafts_changed: false,
@@ -684,7 +684,7 @@ pub struct JournalPrepared {
     pending: Option<JournalPending>,
     commit: JournalCommit,
     candidate: SessionJournalSnapshot,
-    fork: Option<(AgentId, serde_json::Value)>,
+    fork: Option<(AgentId, Arc<serde_json::Value>)>,
     _boundary: RwLockWriteGuardArc<()>,
     _publication: RwLockWriteGuardArc<()>,
 }
@@ -697,7 +697,7 @@ impl JournalPrepared {
     pub(crate) fn install_fork(
         mut self,
         agent: AgentId,
-        event: serde_json::Value,
+        event: Arc<serde_json::Value>,
     ) -> Result<u64, JournalError> {
         self.fork = Some((agent, event));
         self.install()
@@ -838,7 +838,7 @@ impl JournalPrepared {
         if let Some((agent, event)) = &self.fork {
             let history = &self.commit.histories[agent];
             let snapshot = Arc::make_mut(&mut state.ready);
-            Arc::make_mut(&mut snapshot.context_events).push(event.clone());
+            snapshot.context_events.push_back(Arc::clone(event));
             if let Some(draft) = event["input_draft"].as_str() {
                 let chat = snapshot.chat_id(*agent);
                 snapshot.update_draft(chat, Some(draft).filter(|draft| !draft.is_empty()));
@@ -1264,8 +1264,8 @@ impl SessionJournal {
             .collect()
     }
 
-    pub fn context_events(&self) -> Vec<serde_json::Value> {
-        self.projection().context_events().to_vec()
+    pub fn context_events(&self) -> ContextEvents {
+        self.projection().context_events().clone()
     }
 
     pub(crate) fn writer(&self) -> Option<SessionWriter> {
@@ -2933,7 +2933,7 @@ impl SessionJournal {
                 ) && let Ok(event) = serde_json::to_value(record)
                 {
                     let snapshot = Arc::make_mut(&mut state.ready);
-                    append_context_events(Arc::make_mut(&mut snapshot.context_events), event);
+                    append_context_events(&mut snapshot.context_events, event);
                 }
             }
         }
@@ -2957,7 +2957,7 @@ impl SessionJournal {
         entry.snapshot.updated_at = now_epoch();
         entry.snapshot.drafts = state.ready.drafts.clone();
         entry.snapshot.drafts_changed = state.ready.drafts_changed;
-        entry.snapshot.context_events = Arc::clone(&state.ready.context_events);
+        entry.snapshot.context_events = state.ready.context_events.clone();
         entry.snapshot.title = state.ready.title.clone();
         entry.snapshot.cwd = Arc::clone(&state.ready.cwd);
         entry.snapshot.model = state.ready.model.clone();

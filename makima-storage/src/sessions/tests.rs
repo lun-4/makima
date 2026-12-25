@@ -3,8 +3,8 @@ use super::{
     journal_records, load_jsonl, offload_dir, root_record, write_full_session,
 };
 use super::{
-    ContextEntry, HistorySnapshot, Session, SessionError, SessionMeta, SessionRecord, StorageError,
-    context_entries, encode_records,
+    ContextEntry, ContextEvents, HistorySnapshot, Session, SessionError, SessionMeta,
+    SessionRecord, StorageError, context_entries, encode_records,
 };
 use super::{LEGACY_CHILD_UNRESTORABLE, LEGACY_PLAN_SLOT, StoredMode};
 use super::{Post, StoredPost};
@@ -95,7 +95,13 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
         session.meta.conversation = Some(ConversationState::fresh(None));
     }
     session.save(&dir).unwrap();
-    let historical_events = session.context_events().to_vec();
+    let historical_events = session.context_events().clone();
+    let keeps_history = |events: &ContextEvents| {
+        events
+            .iter()
+            .take(historical_events.len())
+            .eq(&historical_events)
+    };
     let previous = session.meta.conversation.clone();
     session.fork(Some(first_id), NOTE.into()).unwrap();
     assert!(!session.meta.compacted);
@@ -105,9 +111,9 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
     assert_eq!(session.messages()[1]["kind"], "observation");
     session.push_message(user_message("new branch"));
     session.save(&dir).unwrap();
-    assert!(session.context_events().starts_with(&historical_events));
+    assert!(keeps_history(session.context_events()));
     let mut loaded = TestSession::load(session.id, &dir).unwrap();
-    assert!(loaded.context_events().starts_with(&historical_events));
+    assert!(keeps_history(loaded.context_events()));
     assert_eq!(loaded.messages(), session.messages());
     assert_eq!(
         loaded.chat_message_ids(None),
@@ -211,7 +217,8 @@ fn a_compaction_keeps_the_notes_whose_ids_it_keeps() {
         serde_json::json!({"t": "fork", "agent": agent, "target": prompt, "note_id": note, "note": NOTE}),
         serde_json::json!({"t": "compaction", "agent": agent, "ids": [prompt, note, copy],
             "messages": [message, message, message]}),
-    ];
+    ]
+    .map(Arc::new);
     let expected = |id| ContextEntry::Message {
         id,
         d: message.clone(),
@@ -241,13 +248,13 @@ fn fork_retains_prior_notes_and_does_not_rewind_children() {
     session.set_subagent_messages("child".into(), vec![user_message("child work")]);
     let child_ids = session.chat_message_ids(Some("child"));
     let child_messages = session.subagent_messages()["child"].clone();
-    let events = session.context_events().to_vec();
+    let events = session.context_events().clone();
     let child_target = child_ids[0];
     assert!(
         matches!(session.fork(Some(child_target), FIRST_NOTE.into()),
         Err(SessionError::InvalidForkTarget { target }) if target == child_target)
     );
-    assert_eq!(session.context_events(), events);
+    assert_eq!(session.context_events(), &events);
     session.fork(Some(first_id), FIRST_NOTE.into()).unwrap();
     let first_note = session.last_message_id().unwrap();
     session.fork(Some(first_note), SECOND_NOTE.into()).unwrap();
@@ -419,12 +426,12 @@ fn invalid_fork_target_leaves_context_and_log_unchanged() {
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("first"));
     let messages = session.messages().to_vec();
-    let events = session.context_events().to_vec();
+    let events = session.context_events().clone();
     let target = MakimaId::generate();
     assert!(matches!(session.fork(Some(target), String::new()),
         Err(SessionError::InvalidForkTarget { target: found }) if found == target));
     assert_eq!(session.messages(), messages);
-    assert_eq!(session.context_events(), events);
+    assert_eq!(session.context_events(), &events);
 }
 
 #[test]
