@@ -689,7 +689,7 @@ fn action_anchor_resolves_own_item() {
     assert_eq!(call(&lua, &source), (Some(true), None));
     assert!(matches!(
         actions.try_recv(),
-        Ok(UiAction::Builtin { action: BuiltinAction::ModeMenu, anchor: Some(anchor) })
+        Ok(UiAction::Builtin { action: BuiltinAction::ModeMenu, anchor: Some(anchor), .. })
             if anchor == handle
     ));
 }

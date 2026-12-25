@@ -522,7 +522,7 @@ fn bars_new_layout_order_wide() {
             click(app, rect);
             host.drain_tasks_for_test();
             let action = loop {
-                if let UiAction::Builtin { action, anchor } = actions
+                if let UiAction::Builtin { action, anchor, .. } = actions
                     .recv_timeout(PUMP_TIMEOUT)
                     .expect("the click ran no action")
                 {

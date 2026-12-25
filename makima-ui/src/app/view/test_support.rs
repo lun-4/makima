@@ -24,6 +24,11 @@ impl App {
         self.compute_layout(area, form_visible).bar_top_area
     }
 
+    /// As if the user typed here long ago.
+    pub(crate) fn forget_last_input(&mut self) {
+        self.last_input = None;
+    }
+
     pub(crate) fn active_keybind_contexts(&self) -> Vec<KeybindContext> {
         let mut contexts = vec![KeybindContext::General];
         if self.permission_active()

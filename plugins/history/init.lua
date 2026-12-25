@@ -70,17 +70,19 @@ local function browse(ctx)
   end
 end
 
--- A press can arrive before the window of an earlier one is up, for example over
--- a slow connection. It must not open a second list.
-local browsing = false
+-- By session id. A press can arrive before the window of an earlier one is up,
+-- for example over a slow connection. It must not open a second list, but a list
+-- that waits in another tab must not block this one.
+local browsing = {}
 
 local function open(_, ctx)
-  if browsing then
+  local session = ctx and ctx:session_id() or ""
+  if browsing[session] then
     return
   end
-  browsing = true
+  browsing[session] = true
   local ok, err = pcall(browse, ctx)
-  browsing = false
+  browsing[session] = nil
   if not ok then
     error(err, 0)
   end
