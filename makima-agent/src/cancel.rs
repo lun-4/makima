@@ -652,6 +652,20 @@ mod tests {
         }
     }
 
+    /// A cancel notes its instant before it reaches the children, so one of them
+    /// can be unlinked in between.
+    #[test]
+    fn a_token_unlinked_from_a_fired_parent_has_its_instant() {
+        let (_trigger, parent) = CancelToken::new();
+        let (_child_trigger, child) = parent.child();
+        let at = Instant::now();
+        parent.0.cancelled.set(at).unwrap();
+
+        child.unlink(&parent);
+
+        assert_eq!(child.0.cancelled.get(), Some(&at));
+    }
+
     #[test_case(CancelAt::Never, Ok(RACE_VALUE); "not_cancelled_returns_value")]
     #[test_case(CancelAt::Before, Err(RACE_CANCELLED.to_owned()); "already_cancelled")]
     #[test_case(CancelAt::During, Err(RACE_CANCELLED.to_owned()); "cancelled_concurrently")]

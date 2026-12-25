@@ -4,6 +4,8 @@ use crate::support::BUNDLE;
 use makima_agent::agent::tool_dispatch;
 #[cfg(unix)]
 use makima_agent::{CallGuard, CallScope};
+#[cfg(unix)]
+use rustix::process::{Signal, kill_process_group};
 
 const JOB_BAD_CWD: &str = "~/definitely/not/a/dir";
 
@@ -711,9 +713,14 @@ fn jobwait_on_a_flooding_job_lets_other_tools_run() {
     assert!(err.contains(FLOOD_STOPPED), "{err}");
 }
 
-/// The job of a call that ended well, which goes on without it.
+/// The job of a call that ends well while it runs, and which goes on without it.
 #[cfg(unix)]
-const LEAVES_A_JOB: &str = "makima.async.run(function() makima.fn.jobwait(job(SPARED)) end)";
+const LEAVES_A_JOB: &str = r#"local left
+    makima.async.run(function()
+        left = job(SPARED)
+        makima.fn.jobwait(left)
+    end)
+    while not left do makima.async.sleep(1) end"#;
 
 /// The job that a call starts when it is cancelled, to clean up.
 #[cfg(unix)]
@@ -756,7 +763,10 @@ fn only_cancelled_jobs_end_while_something_holds_the_lua_thread(spares: &str, ca
         r#"local RUNS, SPARED, OTHER, LOOPS = "runs", "spared", "other", "loops"
         local hold = false
         local function job(name)
-            return assert(makima.fn.jobstart("echo $$ > '{}/" .. name .. "'; kill -STOP $$"))
+            local path = "{}/" .. name
+            return assert(makima.fn.jobstart(
+                "echo $$ > '" .. path .. "'; kill -STOP $$; echo > '" .. path .. "-goes-on'"
+            ))
         end
         {tools}"#,
         dir.path().display()
@@ -799,7 +809,12 @@ fn only_cancelled_jobs_end_while_something_holds_the_lua_thread(spares: &str, ca
     poll_until_within(HANG_GUARD, "the command must end", || {
         test_kill_process_group(running).is_err().then_some(())
     });
-    assert!(test_kill_process_group(spared).is_ok(), "it was killed too");
+    // One that was just killed can still be there, but does nothing any more.
+    poll_until_within(HANG_GUARD, "the other job must go on", || {
+        // Fails when it has ended, after it went on.
+        kill_process_group(spared, Signal::CONT).ok();
+        path("spared-goes-on").exists().then_some(())
+    });
     assert!(!loops.is_finished(), "the thread is still held");
     cancel_loops.cancel();
     block_on(loops);

@@ -839,19 +839,28 @@ const A_MINUTE: Duration = Duration::from_secs(60);
 #[cfg(unix)]
 const PROBE_HIDDEN: &str = "[hidden]";
 
-/// Takes the probe out of what bash and {tool} print, after it ran {before}.
+/// Takes the probe out of what {tools} print, after it ran {before}.
 #[cfg(unix)]
-fn load_probe_filter(host: &PluginHost, tool: &str, before: &str) {
+fn load_probe_filter(host: &PluginHost, tools: &[&str], before: &str) {
     let source = format!(
-        r#"for name in pairs({{ bash = true, {tool} = true }}) do
+        r#"for _, name in ipairs({{ "{}" }}) do
             makima.api.set_slot("tool." .. name .. ".output", function(prev, out, ctx)
                 {before}
                 out.text = out.text:gsub("{BASH_PARTIAL_PROBE}", "{PROBE_HIDDEN}")
                 return prev(out, ctx)
             end)
-        end"#
+        end"#,
+        tools.join("\", \"")
     );
     host.load_source(HOOK_PLUGIN, &source).unwrap();
+}
+
+#[cfg(unix)]
+fn probes_in_a_batch(command: &str) -> Value {
+    json!({ "tool_calls": [
+        { "tool": "bash", "parameters": { "command": BASH_PROBE_COMMAND } },
+        { "tool": "bash", "parameters": { "command": command } },
+    ] })
 }
 
 #[cfg(unix)]
@@ -865,21 +874,20 @@ const WAIT_FOR_A_JOB: &str = r#"assert(makima.fn.jobwait(assert(makima.fn.jobsta
 /// can lose the output of a call that ends in that time. One of the calls has
 /// ended before.
 #[cfg(unix)]
-#[test_case::test_case("bash", "", 0, |command| json!({ "command": command }) ; "bash")]
-#[test_case::test_case("bash", WAIT_FOR_A_JOB, 0, |command| json!({ "command": command }) ; "a_hook_that_waits")]
-#[test_case::test_case("batch", "", 1, |command| json!({ "tool_calls": [
-    { "tool": "bash", "parameters": { "command": BASH_PROBE_COMMAND } },
-    { "tool": "bash", "parameters": { "command": command } },
-] }) ; "batch")]
-#[test_case::test_case("code_execution", "", 0, |command| json!({ "code": format!("print('partial' + '_probe')\nawait bash(command={})", json!(command)) }) ; "a_script")]
+#[test_case::test_case("bash", &["bash"], "", 0, |command| json!({ "command": command }) ; "bash")]
+#[test_case::test_case("bash", &["bash"], WAIT_FOR_A_JOB, 0, |command| json!({ "command": command }) ; "a_hook_that_waits")]
+#[test_case::test_case("batch", &["bash"], "", 1, probes_in_a_batch ; "calls_in_a_batch")]
+#[test_case::test_case("batch", &["bash", "batch"], "", 1, probes_in_a_batch ; "the_batch_too")]
+#[test_case::test_case("code_execution", &["bash", "code_execution"], "", 0, |command| json!({ "code": format!("print('partial' + '_probe')\nawait bash(command={})", json!(command)) }) ; "a_script")]
 fn esc_leaves_what_the_output_hook_leaves(
     tool: &'static str,
+    hooked: &[&str],
     before: &str,
     ended: usize,
     input: fn(&str) -> Value,
 ) {
     let (reg, host) = builtins_host();
-    load_probe_filter(&host, tool, before);
+    load_probe_filter(&host, hooked, before);
 
     let printing = Printing::start(&reg, &host, tool, input, ended);
     // However slow the machine is, the hook has the time it needs.
@@ -910,7 +918,7 @@ fn esc_ends_an_output_hook_that_never_does(tool: &'static str, input: fn(&str) -
         r#"makima.fn.jobwait(makima.fn.jobstart("echo > '{}'")) while true do end"#,
         asked.display()
     );
-    load_probe_filter(&host, "bash", &hangs);
+    load_probe_filter(&host, &["bash"], &hangs);
     let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
     ctx.registry = Arc::clone(&reg);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));

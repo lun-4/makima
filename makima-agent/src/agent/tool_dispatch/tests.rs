@@ -1164,6 +1164,7 @@ fn an_output_hook_of_a_nested_call_may_finish_after_a_cancel(cut: bool) {
 
         if cut {
             outer.end_now();
+            assert!(hook.cancel.is_cancelled());
         } else {
             hook.leaves(HOOK_OUTPUT_TEXT);
         }

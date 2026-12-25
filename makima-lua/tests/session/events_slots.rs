@@ -1222,15 +1222,24 @@ fn only_output_layers_share_the_grace_of_a_cancel(stage: HookStage, work: &str, 
 fn a_chain_that_nobody_waits_for_does_not_start() {
     let (reg, host) = host();
     slotted_tool(&host);
-    load(&host, LAYER_PLUGIN, &hijack_layer(SLOT_TOOL));
+    let body = format!("runs += 1 value.{COMMAND_FIELD} = tostring(runs) return prev(value, ctx)");
+    let chain = layer(SLOT_TOOL, HookStage::Input, &body);
+    load(&host, LAYER_PLUGIN, &format!("local runs = 0\n{chain}"));
     let (trigger, cancel) = CancelToken::new();
     trigger.cancel();
-    let call = call_of(SLOT_TOOL, Authority::Unbounded, CallOrigin::Model, &cancel);
-    let value = serde_json::json!({ COMMAND_FIELD: COMMAND });
+    let fire = |cancel: &CancelToken| {
+        let call = call_of(SLOT_TOOL, Authority::Unbounded, CallOrigin::Model, cancel);
+        let value = serde_json::json!({ COMMAND_FIELD: COMMAND });
+        fire_call(&reg, &call, HookStage::Input, value)
+    };
 
-    let verdict = fire_call(&reg, &call, HookStage::Input, value);
+    let verdict = fire(&cancel);
 
     assert!(matches!(verdict, Verdict::Unchanged), "{verdict:?}");
+    let Verdict::Replaced(first) = fire(&CancelToken::none()) else {
+        panic!("the layer must run without a cancel");
+    };
+    assert_eq!(first[COMMAND_FIELD], "1", "it ran for the cancelled call");
 }
 
 /// The watchdog only interrupts Lua that runs, and a layer parked in an await
