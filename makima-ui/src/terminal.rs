@@ -1,7 +1,7 @@
 use shell_words::split;
 use std::io::{Write, stdout};
 use std::path::Path;
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,11 @@ use crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use futures_lite::future::or;
 use makima_config::NotificationMethod;
+use smol::process::Command as AsyncCommand;
 
+use crate::stop::StopRequest;
 use crate::terminal_da::Da1Feature;
 
 const TMUX_ENV: &str = "TMUX";
@@ -33,6 +36,11 @@ const POP_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[23;2t";
 /// Raw mode is already on when the tmux query runs, so a wedged tmux server
 /// must not be able to hang startup with Ctrl-C disabled.
 const TMUX_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long an editor may take to end and restore the terminal when the UI stops.
+const EDITOR_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+/// A signal that came with the SIGCONT of a suspended UI is seen by then.
+#[cfg(unix)]
+const CONTINUED_SIGNAL_WAIT: Duration = Duration::from_secs(1);
 
 /// Whether the UI has the terminal, not the shell or an editor.
 static HELD: AtomicBool = AtomicBool::new(false);
@@ -365,13 +373,19 @@ pub(crate) fn abandon() {
     restore();
 }
 
-pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal) {
+pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal, stop: &StopRequest) {
     teardown();
     #[cfg(unix)]
-    unsafe {
-        libc::raise(libc::SIGTSTP);
+    loop {
+        // SAFETY: stops this process until the shell continues it.
+        unsafe { libc::raise(libc::SIGTSTP) };
+        // Taking the terminal back from the background would stop the process
+        // again before it can act on the signal it was continued for.
+        if !stop.in_background() || stop.requested_within(CONTINUED_SIGNAL_WAIT) {
+            break;
+        }
     }
-    resume(terminal);
+    resume(terminal, stop);
 }
 
 fn teardown() {
@@ -391,7 +405,11 @@ fn pop_terminal_modes() {
     stdout().execute(DisableBracketedPaste).ok();
 }
 
-fn resume(terminal: &mut ratatui::DefaultTerminal) {
+/// Takes the terminal back, unless the UI is to stop and needs it no more.
+fn resume(terminal: &mut ratatui::DefaultTerminal, stop: &StopRequest) {
+    if stop.is_requested() {
+        return;
+    }
     HELD.store(true, Ordering::Release);
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
     crate::terminal_image::invalidate();
@@ -460,6 +478,7 @@ fn pop_keyboard_enhancement() {
 pub(crate) fn edit_temp_content(
     content: &str,
     terminal: &mut ratatui::DefaultTerminal,
+    stop: &StopRequest,
 ) -> Result<String, String> {
     let tmp = tempfile::Builder::new()
         .prefix("makima-input-")
@@ -469,7 +488,7 @@ pub(crate) fn edit_temp_content(
 
     std::fs::write(tmp.path(), content).map_err(|e| format!("Failed to write temp file: {e}"))?;
 
-    open_in_editor(tmp.path(), terminal)?;
+    open_in_editor(tmp.path(), terminal, stop)?;
 
     std::fs::read_to_string(tmp.path()).map_err(|e| format!("Failed to read edited content: {e}"))
 }
@@ -477,6 +496,7 @@ pub(crate) fn edit_temp_content(
 pub(crate) fn open_in_editor(
     path: &Path,
     terminal: &mut ratatui::DefaultTerminal,
+    stop: &StopRequest,
 ) -> Result<i32, String> {
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
@@ -490,15 +510,9 @@ pub(crate) fn open_in_editor(
 
     teardown();
 
-    let result = std::process::Command::new(&args[0])
-        .args(&args[1..])
-        .arg(path)
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status();
+    let result = smol::block_on(run_editor(&args, path, stop));
 
-    resume(terminal);
+    resume(terminal, stop);
 
     match result {
         Ok(status) => Ok(status.code().unwrap_or(-1)),
@@ -506,6 +520,38 @@ pub(crate) fn open_in_editor(
             "Failed to open {editor}: {e} - set $VISUAL or $EDITOR"
         )),
     }
+}
+
+/// Waits for the editor. When the UI is to stop, the editor is asked to end, so
+/// that it saves what it can and leaves the terminal in order.
+async fn run_editor(
+    args: &[String],
+    path: &Path,
+    stop: &StopRequest,
+) -> std::io::Result<ExitStatus> {
+    let mut editor = AsyncCommand::new(&args[0])
+        .args(&args[1..])
+        .arg(path)
+        .spawn()?;
+    let ended = or(async { Some(editor.status().await) }, async {
+        stop.requested().await;
+        None
+    })
+    .await;
+    if let Some(status) = ended {
+        return status;
+    }
+    #[cfg(unix)]
+    // SAFETY: signals a child that was still running a moment ago.
+    unsafe {
+        libc::kill(editor.id() as libc::pid_t, libc::SIGTERM);
+    }
+    or(editor.status(), async {
+        smol::Timer::after(EDITOR_STOP_TIMEOUT).await;
+        tracing::warn!("editor did not end, leaving it behind");
+        Err(std::io::ErrorKind::TimedOut.into())
+    })
+    .await
 }
 
 pub(crate) fn supports_osc52() -> bool {

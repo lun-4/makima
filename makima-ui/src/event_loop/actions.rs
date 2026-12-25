@@ -18,6 +18,7 @@ use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::Action;
 use crate::components::input::Submission;
 
+use crate::stop::StopRequest;
 use crate::terminal;
 use ratatui::DefaultTerminal;
 
@@ -106,7 +107,10 @@ impl EventLoop<'_> {
 
     /// Lends the terminal to {run} (an editor, a suspend) with input paused;
     /// the terminal's focus is unknown until the next event proves it.
-    fn hand_off_terminal<T>(&mut self, run: impl FnOnce(&mut DefaultTerminal) -> T) -> T {
+    fn hand_off_terminal<T>(
+        &mut self,
+        run: impl FnOnce(&mut DefaultTerminal, &StopRequest) -> T,
+    ) -> T {
         self.save_drafts();
         prepare_terminal_handoff(
             self.sessions.iter_mut().map(|rt| &mut rt.app),
@@ -114,7 +118,7 @@ impl EventLoop<'_> {
         );
         let result = {
             let _pause = self.input.pause();
-            run(self.terminal)
+            run(self.terminal, &self.stop)
         };
         self.terminal_focused = false;
         result
@@ -165,7 +169,9 @@ impl EventLoop<'_> {
     /// Exits with the editor's status code; `-1` (flashed on the session's
     /// app) when the editor could not be launched.
     pub(super) fn open_editor(&mut self, idx: usize, path: &Path) -> i32 {
-        match self.hand_off_terminal(|terminal| terminal::open_in_editor(path, terminal)) {
+        match self
+            .hand_off_terminal(|terminal, stop| terminal::open_in_editor(path, terminal, stop))
+        {
             Ok(code) => code,
             Err(e) => {
                 self.sessions[idx].app.notify(Notice::error(e));
@@ -397,8 +403,8 @@ impl EventLoop<'_> {
             }
             Action::EditInputInEditor => {
                 let current_text = self.sessions[idx].app.input_box.buffer.value();
-                match self.hand_off_terminal(|terminal| {
-                    terminal::edit_temp_content(&current_text, terminal)
+                match self.hand_off_terminal(|terminal, stop| {
+                    terminal::edit_temp_content(&current_text, terminal, stop)
                 }) {
                     Ok(edited) => {
                         self.sessions[idx].app.refresh_at_ref_labels(&edited);

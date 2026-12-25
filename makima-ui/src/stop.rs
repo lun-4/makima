@@ -66,7 +66,7 @@ mod unix {
 
     use async_signal::{Signal, Signals};
     use futures_lite::StreamExt;
-    use futures_lite::future::{block_on, poll_once};
+    use futures_lite::future::{block_on, or, poll_once};
     use tracing::{info, warn};
 
     use super::{Shared, StopRequest, exit_code};
@@ -156,6 +156,29 @@ mod unix {
             if self.terminal().is_some_and(|fd| !is_terminal(fd)) {
                 self.lose_terminal();
             }
+        }
+
+        /// Whether the shell keeps this process in the background, where it is
+        /// stopped for changing the terminal. Without job control it never is.
+        pub(crate) fn in_background(&self) -> bool {
+            self.terminal().is_some_and(|fd| {
+                // SAFETY: both only read process state.
+                let (owner, own) = unsafe { (libc::tcgetpgrp(fd), libc::getpgrp()) };
+                owner >= 0 && owner != own
+            })
+        }
+
+        pub(crate) fn requested_within(&self, limit: Duration) -> bool {
+            smol::block_on(or(
+                async {
+                    self.requested().await;
+                    true
+                },
+                async {
+                    smol::Timer::after(limit).await;
+                    false
+                },
+            ))
         }
 
         fn request(&self, signal: Signal) {

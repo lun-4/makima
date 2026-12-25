@@ -43,6 +43,8 @@ const DRAFT_END: &str = "\u{a7}";
 const TRUST_QUESTION: &str = "restricted";
 const LEAVE_ALTERNATE_SCREEN: &str = "\u{1b}[?1049l";
 const TEXT_REPLY: &str = "ok";
+const ALT_O: &[u8] = b"\x1bo";
+const CTRL_Z: &[u8] = b"\x1a";
 /// Longer than [`HANG_GUARD`]; `sleep infinity` is not portable.
 const LONG_SECS: u32 = 600;
 const COLUMNS: u16 = 110;
@@ -54,6 +56,18 @@ const SIGNAL_LOG: &str = "signal received, shutting down";
 const FORCED_LOG: &str = "exiting without a shutdown";
 /// Any request that leaves loopback dies here instead of reaching the network.
 const DEAD_PROXY: &str = "http://127.0.0.1:1";
+/// Goes on once the TUI is suspended, and ends it as a user does from the
+/// shell. `wait` answers 148, a job stopped by SIGTSTP, until bash has noticed
+/// that the job runs again.
+const JOB_CONTROL_SHELL: &str = r#"
+set -m
+"$0" "$@"
+kill -TERM %1
+status=148
+while [ $status = 148 ]; do wait %1; status=$?; done
+exit $status
+"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
     Signal(i32),
@@ -114,6 +128,45 @@ fn a_command_gets_the_signal_handling_of_makima_s_parent(start: Start, survived:
     assert_eq!(command.survived, survived);
 }
 
+#[test]
+fn an_open_editor_can_save_before_the_tui_ends() {
+    let world = World::new();
+    let mut makima = world.start(Start::Plain);
+    let command = world.running_command();
+    makima.terminal.write(ALT_O);
+    let editor = world.running_editor();
+
+    makima.signal(libc::SIGTERM);
+
+    assert_eq!(makima.exit_code(), 128 + libc::SIGTERM);
+    editor.wait_for_end();
+    assert!(world.editor_saved().exists());
+    command.wait_for_end();
+    world.assert_session_saved_and_free();
+    makima.terminal.assert_restored();
+}
+
+#[test]
+fn a_suspended_tui_shuts_down_from_the_background() {
+    let world = World::new();
+    let mut command = Command::new("bash");
+    command
+        .args(["-c", JOB_CONTROL_SHELL, env!("CARGO_BIN_EXE_makima")])
+        .args(["--yolo", "-p", PROMPT]);
+    let mut shell = world.spawn(command, Start::Plain);
+    let command = world.running_command();
+    shell.terminal.write(DRAFT.as_bytes());
+    shell.terminal.wait_for(DRAFT_END);
+
+    shell.terminal.write(CTRL_Z);
+
+    assert_eq!(shell.exit_code(), 128 + libc::SIGTERM);
+    command.wait_for_end();
+    world.assert_session_saved_and_free();
+    world.assert_saved(DRAFT);
+    shell.terminal.assert_restored();
+}
+
 /// No session is open yet, so nothing waits for the answer.
 #[test_case(Start::Plain, End::Signal(libc::SIGTERM), libc::SIGTERM ; "sigterm")]
 #[test_case(Start::HangupIgnored, End::CloseTerminal, libc::SIGHUP ; "closed_terminal_with_sighup_ignored")]
@@ -151,9 +204,11 @@ impl World {
         for dir in [&config, &world.state(), &world.work()] {
             fs::create_dir_all(dir).unwrap();
         }
-        let path = CString::new(world.command_pipe().as_os_str().as_bytes()).unwrap();
-        // SAFETY: `path` is a valid C string.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        for fifo in [world.command_pipe(), world.editor_pipe()] {
+            let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `path` is a valid C string.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
         fs::write(
             config.join("providers.toml"),
             format!(
@@ -181,6 +236,15 @@ impl World {
         self.home.path().join("command")
     }
 
+    fn editor_pipe(&self) -> PathBuf {
+        self.home.path().join("editor")
+    }
+
+    /// What the editor writes when it is asked to end.
+    fn editor_saved(&self) -> PathBuf {
+        self.home.path().join("saved")
+    }
+
     fn log(&self) -> String {
         let logs = self.home.path().join(".local/logs").join(APP_NAME);
         fs::read_to_string(logs.join("makima.log")).unwrap()
@@ -197,6 +261,12 @@ impl World {
 
     fn spawn(&self, mut command: Command, start: Start) -> Makima {
         let home = self.home.path();
+        let editor = format!(
+            "bash -c 'exec 3>{}; trap \"touch {}; exit\" TERM; echo started >&3; \
+             sleep {LONG_SECS} & wait' editor",
+            self.editor_pipe().display(),
+            self.editor_saved().display(),
+        );
         command
             .current_dir(self.work())
             .env_clear()
@@ -211,12 +281,17 @@ impl World {
             .env("https_proxy", DEAD_PROXY)
             .env("all_proxy", DEAD_PROXY)
             .env("no_proxy", "127.0.0.1,localhost")
-            .env("MOCK_API_KEY", "test");
+            .env("MOCK_API_KEY", "test")
+            .env("EDITOR", editor);
         Makima::spawn(command, start)
     }
 
     fn running_command(&self) -> Running {
         Running::wait_for(&self.command_pipe())
+    }
+
+    fn running_editor(&self) -> Running {
+        Running::wait_for(&self.editor_pipe())
     }
 
     fn session(&self) -> (SqliteStore, String) {

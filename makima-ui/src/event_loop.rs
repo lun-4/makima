@@ -545,6 +545,8 @@ impl<'t> EventLoop<'t> {
                 Ok(d) => dirty |= d,
                 Err(e) => break Err(e),
             }
+            // Before the next frame: an editor or a suspend that the request
+            // cut short did not take the terminal back.
             if self.stop.is_requested() {
                 break Ok(());
             }
