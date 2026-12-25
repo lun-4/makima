@@ -106,6 +106,20 @@ impl Composer {
         self.writing.change(text, caret);
     }
 
+    /// Another core of this device may have written the draft. What waits for its pictures stays as
+    /// it is.
+    pub(crate) fn follow(&mut self, known: &Known) {
+        let text = known.drafts.get(&self.thread);
+        if self.is_held() {
+            return;
+        }
+        if let Some(recalled) = &mut self.recalled {
+            text.clone_into(&mut recalled.written);
+        } else if self.writing.field().text != text {
+            self.writing.change(text.to_owned(), text.len());
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.attachments.is_empty() && self.writing.field().text.is_empty()
     }
@@ -491,6 +505,28 @@ mod tests {
         assert_eq!(known.drafts.get(THREAD), TYPED);
         composer.take_back(&mut known, vec![message(BACK)]);
         assert_eq!(text(&composer), format!("{BACK}{BETWEEN}{TYPED}"));
+    }
+
+    #[test]
+    fn a_draft_from_another_tab_takes_its_place_but_not_that_of_a_held_message() {
+        let mut known = known();
+        let mut composer = typing(&mut known, TYPED);
+        composer.remembers(vec![BACK.to_owned()]);
+        composer.recall(true);
+        known.drafts.set(THREAD, "a");
+        composer.follow(&known);
+        assert_eq!(text(&composer), BACK);
+        composer.recall(false);
+        assert_eq!(text(&composer), "a");
+        let before = composer.writing.field().clone();
+        composer.follow(&known);
+        assert_eq!(*composer.writing.field(), before);
+        let mut out = Out::default();
+        composer.attach(&mut out, 1, picture(PNG), 1);
+        composer.send(&mut known, &mut out, AGENT, None);
+        known.drafts.set(THREAD, "b");
+        composer.follow(&known);
+        assert_eq!(text(&composer), "a");
     }
 
     #[test]

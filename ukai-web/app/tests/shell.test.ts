@@ -237,6 +237,18 @@ test("a question is answered once, or when the core ends", async () => {
   await assert.rejects(it.ask("_ukai/nodes/list", {}));
 });
 
+test("the core hears of what other tabs wrote, at once or when the page is back", () => {
+  const { it, heard } = shell(() => []);
+  it.hear({ key: "ukai.drafts", newValue: "a" });
+  it.hear({ key: "ukai.drafts", newValue: null });
+  it.hear({ key: "of another page", newValue: "b" });
+  it.hear({ key: null, newValue: null });
+  Object.assign(globalThis, { localStorage: { "ukai.drafts": "c", "of another page": "d" } });
+  it.wake();
+  const stored = (text: string | null) => ({ stored: { slot: "ukai.drafts", text } });
+  assert.deepEqual(heard, [stored("a"), stored(null), stored("c"), "awake"]);
+});
+
 test("only a picture that the core took is read", async () => {
   const { it, heard } = shell(() => []);
   const [taken, refused] = [new File(["img"], "a.png", { type: "image/png" }), new File(["x"], "b.txt")];

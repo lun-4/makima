@@ -1469,6 +1469,13 @@ impl Threads {
         }
     }
 
+    /// Another core of this device wrote some of them.
+    pub(crate) fn drafts_changed(&mut self, known: &Known) {
+        for composer in self.composers.values_mut() {
+            composer.follow(known);
+        }
+    }
+
     /// Sends a message that waited for its pictures.
     fn deliver(&mut self, turn: &mut Turn<'_>, id: &str) {
         let Some(composer) = self.composers.get_mut(id) else {

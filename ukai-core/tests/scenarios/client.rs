@@ -249,6 +249,15 @@ impl Client {
         self.compose(ComposeAction::Attached { id, data })
     }
 
+    /// Another client of this device, such as a second tab, writes a slot.
+    pub fn store(&mut self, slot: &str, text: String) {
+        self.start.stored.insert(slot.to_owned(), text.clone());
+        self.inputs.push_back(Input::Stored {
+            slot: slot.to_owned(),
+            text: Some(text),
+        });
+    }
+
     /// What was sent before, the oldest first.
     pub fn history(&mut self) -> Played<Value> {
         let mut found: Vec<String> = Vec::new();

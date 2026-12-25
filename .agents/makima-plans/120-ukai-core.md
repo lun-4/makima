@@ -49,6 +49,7 @@ That is all of it, with two pure helpers: `Ticket::find` for a camera or a field
 | `Received { stream, bytes }` | any chunk. The core cuts the lines |
 | `Closed { stream, reason }` | the other end is done with it |
 | `Saved { save, problem }` | it would outlive the app now, or never will |
+| `Stored { slot, text }` | another tab saved it |
 | `Drawn` | the screen has the last `Show` |
 | `Tick` | it is as late as `WakeAt` said |
 | `Act(Action)` | the user did something |
@@ -168,7 +169,7 @@ Slots with names, as text. The shell knows no format.
 | Slot | |
 |---|---|
 | `ukai.core` | the key, name, token, machines, directory, and the ticket being used |
-| `ukai.drafts` | text that was not sent or not confirmed, by thread. Added by the composer, saved at most once a second. Without pictures |
+| `ukai.drafts` | text that was not sent or not confirmed, by thread. Added by the composer, saved at most once a second. Without pictures. With when each was written, also of those that were sent, so that two tabs can merge them |
 
 - **Phones** have one encrypted file, which is `ukai.core`. The new format is the old one with more fields and `version: 2`. So a phone that is enrolled reads as it is, and an older app could read what the new one wrote. The drafts get a second file.
 - **Browsers** have `ukai.phone`, `ukai.phone.enrolling`, `ukai.token` and `ukai.name`. They are read when `ukai.core` is not there, written into it, and deleted once `Saved` says that it is safe.

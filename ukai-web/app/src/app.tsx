@@ -157,16 +157,19 @@ function Notice({ notice, open }: { notice: Told; open: ((thread: string) => voi
 function useAwake(shell: Shell): void {
   useEffect(() => {
     const wake = () => {
-      if (document.visibilityState === "visible") shell.give("awake");
+      if (document.visibilityState === "visible") shell.wake();
     };
+    const hear = (event: StorageEvent) => shell.hear(event);
     // What was typed last is saved with it.
     const sleep = () => shell.give("asleep");
-    shell.give("awake");
+    shell.wake();
+    addEventListener("storage", hear);
     document.addEventListener("visibilitychange", wake);
     addEventListener("online", wake);
     addEventListener("pageshow", wake);
     addEventListener("pagehide", sleep);
     return () => {
+      removeEventListener("storage", hear);
       document.removeEventListener("visibilitychange", wake);
       removeEventListener("online", wake);
       removeEventListener("pageshow", wake);

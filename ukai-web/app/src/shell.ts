@@ -45,6 +45,11 @@ export function textOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** What the core saved, by the name of the slot. */
+function saved(): [slot: string, text: string][] {
+  return Object.entries(localStorage).filter(([slot]) => slot.startsWith(SLOTS));
+}
+
 export class Shell {
   readonly store = new Store();
   readonly pictures = new Pictures(this);
@@ -72,9 +77,8 @@ export class Shell {
 
   /** `ended` hears why the core ended by a mistake. Then nothing here does anything any more. */
   static async start({ module, isServed }: Program, text: string, ended: (reason: string) => void): Promise<Shell> {
-    const slots = Object.entries(localStorage).filter(([slot]) => slot.startsWith(SLOTS));
     const core = await Core.load(module, {
-      stored: Object.fromEntries(slots),
+      stored: Object.fromEntries(saved()),
       text,
       is_served: isServed,
       screen: {
@@ -107,6 +111,17 @@ export class Shell {
     } finally {
       this.#isBusy = false;
     }
+  }
+
+  /** The user or the network is back. A page that was put away heard nothing of other tabs. */
+  wake(): void {
+    for (const [slot, text] of saved()) this.give({ stored: { slot, text } });
+    this.give("awake");
+  }
+
+  /** Another tab wrote what they share. */
+  hear({ key, newValue }: Pick<StorageEvent, "key" | "newValue">): void {
+    if (key?.startsWith(SLOTS)) this.give({ stored: { slot: key, text: newValue } });
   }
 
   act(action: Action): void {

@@ -17,6 +17,7 @@ export type Input =
   | { received: { stream: StreamId; bytes: Array<number> } }
   | { closed: { stream: StreamId; reason: string | null } }
   | { saved: { save: SaveId; problem: string | null } }
+  | { stored: { slot: string; text: string | null } }
   | "drawn"
   | "tick"
   | { act: Action };

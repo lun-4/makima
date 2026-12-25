@@ -1,8 +1,11 @@
 //! What outlives the app: what this device is in one slot, and [`Drafts`] in another. The first one's shape is that of the first phones with more fields, so
 //! phones that were enrolled before read as they are. Browsers had a slot for each thing: those are
 //! read once, and deleted when the new slot is safe.
+//!
+//! Two tabs of a browser are two cores with the same slots. Each writes all drafts at once, so it
+//! takes in what the other one saved first: see [`Drafts::merge`].
 
-use std::{collections::BTreeMap, mem, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use ukai_json::record;
@@ -15,10 +18,12 @@ use crate::{
 };
 
 pub(crate) const SLOT: &str = "ukai.core";
-const DRAFTS_SLOT: &str = "ukai.drafts";
-const DRAFTS_VERSION: u32 = 1;
+pub(crate) const DRAFTS_SLOT: &str = "ukai.drafts";
+const DRAFTS_VERSION: u32 = 2;
 /// So that not every letter is written to a disk.
 const DRAFTS_PAUSE: Duration = Duration::from_secs(1);
+/// How long it is known that a draft was sent or deleted. A tab that slept for longer brings it back.
+const EMPTY_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The first phones wrote none, and count as 0.
 const VERSION: u32 = 2;
 const BROWSER_DEVICE: &str = "ukai.phone";
@@ -198,17 +203,43 @@ fn unhex(text: &str) -> Result<Key, String> {
     Ok(Key(key))
 }
 
+/// The later one is the greater one.
+#[derive(Clone, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct Draft {
+    written: Time,
+    /// Empty once it was sent or deleted, so that nobody brings it back.
+    text: String,
+}
+
 #[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 struct StoredDrafts {
     version: u32,
+    drafts: BTreeMap<String, Draft>,
+    /// What version 1 had in their place.
+    #[serde(skip_serializing)]
     texts: BTreeMap<String, String>,
+}
+
+fn read_drafts(text: &str) -> Result<BTreeMap<String, Draft>, String> {
+    let stored: StoredDrafts = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if stored.version > DRAFTS_VERSION {
+        return Err(NEWER.to_owned());
+    }
+    let old = stored.texts.into_iter().map(|(thread, text)| {
+        let written = Time::default();
+        (thread, Draft { written, text })
+    });
+    Ok(old.chain(stored.drafts).collect())
 }
 
 /// Text that was not sent, by the id of its thread. It is saved at once, and then at most once in
 /// [`DRAFTS_PAUSE`].
 #[derive(Default)]
 pub(crate) struct Drafts {
-    texts: BTreeMap<String, String>,
+    /// [`Core`](crate::Core) sets it with every input.
+    pub(crate) now: Time,
+    drafts: BTreeMap<String, Draft>,
     is_changed: bool,
     save_after: Time,
 }
@@ -219,27 +250,21 @@ impl Drafts {
 
     /// With why they could not be read, if so.
     pub(crate) fn load(slots: &BTreeMap<String, String>) -> (Self, Option<String>) {
-        let read = slots.get(DRAFTS_SLOT).map(|text| {
-            let stored: StoredDrafts =
-                serde_json::from_str(text).map_err(|error| error.to_string())?;
-            if stored.version > DRAFTS_VERSION {
-                return Err(NEWER.to_owned());
-            }
-            Ok(stored.texts)
-        });
-        let (texts, problem) = match read.transpose() {
-            Ok(texts) => (texts.unwrap_or_default(), None),
+        let read = slots.get(DRAFTS_SLOT).map(|text| read_drafts(text));
+        let (drafts, problem) = match read.transpose() {
+            Ok(drafts) => (drafts.unwrap_or_default(), None),
             Err(problem) => (BTreeMap::new(), Some(problem)),
         };
         let drafts = Self {
-            texts,
+            drafts,
             ..Self::default()
         };
         (drafts, problem)
     }
 
     pub(crate) fn get(&self, thread: &str) -> &str {
-        self.texts.get(thread).map_or("", String::as_str)
+        let draft = self.drafts.get(thread);
+        draft.map_or("", |draft| &draft.text)
     }
 
     pub(crate) fn set(&mut self, thread: &str, text: &str) {
@@ -247,16 +272,37 @@ impl Drafts {
             return;
         }
         self.is_changed = true;
-        if text.is_empty() {
-            self.texts.remove(thread);
-        } else {
-            self.texts.insert(thread.to_owned(), text.to_owned());
+        let draft = self.drafts.entry(thread.to_owned()).or_default();
+        // It follows what is there, also if that was written by a clock that is ahead.
+        draft.written = self.now.max(Time(draft.written.0 + 1));
+        text.clone_into(&mut draft.text);
+    }
+
+    /// Takes in what another core of this device saved: of each draft, what was written last counts.
+    /// What only this one has is saved again. Without a text, the user forgot everything there.
+    pub(crate) fn merge(&mut self, text: Option<&str>) -> Result<(), String> {
+        let Some(text) = text else {
+            self.drafts.clear();
+            self.is_changed = false;
+            return Ok(());
+        };
+        let mut theirs = read_drafts(text)?;
+        for drafts in [&mut theirs, &mut self.drafts] {
+            drop_old(drafts, self.now);
         }
+        for (thread, theirs) in &theirs {
+            let ours = self.drafts.entry(thread.clone()).or_default();
+            if *ours < *theirs {
+                ours.clone_from(theirs);
+            }
+        }
+        self.is_changed = self.drafts != theirs;
+        Ok(())
     }
 
     pub(crate) fn forget(&mut self) {
-        self.is_changed |= !self.texts.is_empty();
-        self.texts.clear();
+        self.is_changed |= !self.drafts.is_empty();
+        self.drafts.clear();
         self.hurry();
     }
 
@@ -269,33 +315,45 @@ impl Drafts {
         self.is_changed.then_some(self.save_after)
     }
 
-    pub(crate) fn save(&mut self, now: Time, out: &mut Out) {
-        if self.deadline().is_none_or(|at| at > now) {
+    pub(crate) fn save(&mut self, out: &mut Out) {
+        if self.deadline().is_none_or(|at| at > self.now) {
             return;
         }
         self.is_changed = false;
-        self.save_after = now.after(DRAFTS_PAUSE);
-        let texts = mem::take(&mut self.texts);
-        let stored = StoredDrafts {
-            version: DRAFTS_VERSION,
-            texts,
-        };
-        let has_any = !stored.texts.is_empty();
-        out.save(DRAFTS_SLOT, has_any.then(|| json(&stored)));
-        self.texts = stored.texts;
+        self.save_after = self.now.after(DRAFTS_PAUSE);
+        drop_old(&mut self.drafts, self.now);
+        let has_any = !self.drafts.is_empty();
+        let stored = has_any.then(|| {
+            json(&StoredDrafts {
+                version: DRAFTS_VERSION,
+                drafts: self.drafts.clone(),
+                texts: BTreeMap::new(),
+            })
+        });
+        out.save(DRAFTS_SLOT, stored);
     }
+}
+
+fn drop_old(drafts: &mut BTreeMap<String, Draft>, now: Time) {
+    drafts.retain(|_, draft| !draft.text.is_empty() || draft.written.after(EMPTY_KEPT) > now);
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use test_case::test_case;
 
     use super::*;
+    use crate::effect::Effect;
 
     const RELAY: &str = "https://relay.example/";
     const TICKET: &str = "a ticket";
     const TOKEN: &str = "a token";
     const NAME: &str = "my phone";
+    const THREAD: &str = "a thread";
+    const OTHER: &str = "another thread";
+    const TEXT: &str = "half a thought";
+    const LATER: &str = "a whole one";
 
     fn slots(slots: &[(&str, String)]) -> BTreeMap<String, String> {
         let slots = slots.iter();
@@ -361,11 +419,99 @@ mod tests {
 
     #[test]
     fn drafts_that_cannot_be_read_are_told() {
-        let newer = json!({ "version": DRAFTS_VERSION + 1, "texts": {} }).to_string();
+        let newer = json!({ "version": DRAFTS_VERSION + 1, "drafts": {} }).to_string();
         for text in ["{".to_owned(), newer] {
             let (drafts, problem) = Drafts::load(&slots(&[(DRAFTS_SLOT, text)]));
             assert!(problem.is_some() && drafts.deadline().is_none());
         }
+    }
+
+    #[test]
+    fn drafts_of_the_first_version_are_read() {
+        let old = json!({ "version": 1, "texts": { THREAD: TEXT } }).to_string();
+        let (drafts, problem) = Drafts::load(&slots(&[(DRAFTS_SLOT, old)]));
+        assert_eq!((drafts.get(THREAD), problem), (TEXT, None));
+    }
+
+    fn at(now: u64) -> Drafts {
+        Drafts {
+            now: Time(now),
+            ..Drafts::default()
+        }
+    }
+
+    /// What is in the slot then, if it was written.
+    fn saved(drafts: &mut Drafts) -> Option<String> {
+        let mut out = Out::default();
+        drafts.hurry();
+        drafts.save(&mut out);
+        out.take().into_iter().find_map(|effect| match effect {
+            Effect::Save { text, .. } => text,
+            _ => None,
+        })
+    }
+
+    /// Both hear of each save of the other, until nobody has more to say.
+    fn talk(one: &mut Drafts, other: &mut Drafts) {
+        const MOST_SAVES: usize = 4;
+        for _ in 0..MOST_SAVES {
+            let first = saved(one);
+            if let Some(text) = &first {
+                other.merge(Some(text)).unwrap();
+            }
+            let second = saved(other);
+            if let Some(text) = &second {
+                one.merge(Some(text)).unwrap();
+            }
+            if first.is_none() && second.is_none() {
+                return;
+            }
+        }
+        panic!("they never agree");
+    }
+
+    #[test_case(1, 2 ; "one_after_the_other")]
+    #[test_case(2, 1 ; "the_other_way_around")]
+    #[test_case(1, 1 ; "at_once")]
+    fn two_tabs_keep_the_drafts_of_both(first: u64, second: u64) {
+        let (mut one, mut other) = (at(first), at(second));
+        one.set(THREAD, TEXT);
+        other.set(OTHER, LATER);
+        talk(&mut one, &mut other);
+        for tab in [&one, &other] {
+            assert_eq!((tab.get(THREAD), tab.get(OTHER)), (TEXT, LATER));
+        }
+    }
+
+    #[test_case(LATER ; "an_edit")]
+    #[test_case("" ; "a_draft_that_was_sent")]
+    fn what_was_written_last_counts_in_both_tabs(later: &str) {
+        let (mut one, mut other) = (at(1), at(0));
+        one.set(THREAD, TEXT);
+        talk(&mut one, &mut other);
+        // Even by a clock that is behind.
+        other.set(THREAD, later);
+        talk(&mut one, &mut other);
+        assert_eq!((one.get(THREAD), other.get(THREAD)), (later, later));
+    }
+
+    #[test]
+    fn that_a_draft_was_sent_is_forgotten_in_the_end() {
+        let mut drafts = at(1);
+        drafts.set(THREAD, TEXT);
+        drafts.set(THREAD, "");
+        assert!(saved(&mut drafts).unwrap().contains(THREAD));
+        drafts.now = drafts.now.after(EMPTY_KEPT * 2);
+        drafts.set(OTHER, TEXT);
+        assert!(!saved(&mut drafts).unwrap().contains(THREAD));
+    }
+
+    #[test]
+    fn a_tab_forgets_with_the_other() {
+        let mut drafts = at(1);
+        drafts.set(THREAD, TEXT);
+        drafts.merge(None).unwrap();
+        assert_eq!((drafts.get(THREAD), drafts.deadline()), ("", None));
     }
 
     #[test]
