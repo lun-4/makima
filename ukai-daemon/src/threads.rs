@@ -28,7 +28,6 @@ use makima_protocol::{
 };
 use makima_storage::{
     halt::halt_at,
-    paths::canonicalize_clean,
     sessions::{OFFLOAD_DIR, SESSIONS_DIR},
     store::{LeaseToken, OwnedSession},
 };
@@ -552,9 +551,7 @@ impl Threads {
             lease_token,
             lease_pid,
         } = offered;
-        let folder = canonicalize_clean(Path::new(&cwd));
-        let project = projects::at(&self.0.state, &folder.to_string_lossy());
-        let project = project.map(|project| project.id);
+        let project = projects::around(&self.0.state, Path::new(&cwd));
         let owned = OwnedSession {
             session_id: session.clone(),
             project,

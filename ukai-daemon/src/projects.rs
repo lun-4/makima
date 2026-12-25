@@ -125,6 +125,24 @@ pub(crate) fn at(state: &State, path: &str) -> Option<ProjectInfo> {
     })
 }
 
+/// The project that a folder of this machine is in. Of several, the innermost.
+pub(crate) fn around(state: &State, folder: &Path) -> Option<String> {
+    let folder = canonicalize_clean(folder);
+    let here = state.node.to_string();
+    let places = list(state).into_iter().flat_map(|project| {
+        let copies = project.copies.into_iter().map(|copy| copy.place);
+        copies
+            .chain([project.primary])
+            .map(move |place| (project.id.clone(), place))
+    });
+    places
+        .filter(|(_, place)| place.machine == here)
+        .map(|(id, place)| (id, canonicalize_clean(Path::new(&place.path))))
+        .filter(|(_, path)| folder.starts_with(path))
+        .max_by_key(|(_, path)| path.components().count())
+        .map(|(id, _)| id)
+}
+
 fn project_key(id: &str) -> Key {
     Key::Project {
         project: id.to_owned(),
@@ -351,6 +369,49 @@ mod tests {
         assert!(list(&state).is_empty());
         assert!(state.directory().get(&copy_on(LAPTOP)).is_none());
         assert!(folder.is_dir());
+    }
+
+    #[test_case("app", Some("app") ; "its_root")]
+    #[test_case("app/crates/one", Some("app") ; "a_folder_in_it")]
+    #[test_case("app/vendor/lib/src", Some("lib") ; "in_a_project_in_a_project")]
+    #[test_case("app-two", None ; "a_name_that_begins_the_same")]
+    #[test_case("copy/src", Some("elsewhere") ; "in_a_copy")]
+    fn a_folder_belongs_to_the_innermost_project_around_it(folder: &str, expected: Option<&str>) {
+        let root = tempfile::tempdir().unwrap();
+        let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
+        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
+        let at = |folder: &str| {
+            let path = root.path().join(folder);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let app = add(&state, &at("app"), None).unwrap();
+        let lib = add(&state, &at("app/vendor/lib"), None).unwrap();
+        let elsewhere = add(&state, &at("elsewhere"), None).unwrap();
+        let mut far = find(&state, &elsewhere.id).unwrap();
+        // What another machine has at a path says nothing about the folder there.
+        far.primary = Location {
+            machine: LAPTOP,
+            path: at("app/crates").to_string_lossy().into_owned(),
+        };
+        let copy = Copy {
+            path: at("copy").to_string_lossy().into_owned(),
+            copied_at_ms: 1,
+            from: LAPTOP,
+            created_by_ukai: true,
+        };
+        let entries = vec![
+            (project_key(&elsewhere.id), Body::Project(far)),
+            (copy_key(&elsewhere.id, state.node), Body::Copy(copy)),
+        ];
+        state.write(entries).unwrap();
+
+        let name = |id| match id {
+            id if id == app.id => "app",
+            id if id == lib.id => "lib",
+            _ => "elsewhere",
+        };
+        assert_eq!(around(&state, &at(folder)).map(name), expected);
     }
 
     #[test_case("app", "app-0123abcd" ; "plain")]

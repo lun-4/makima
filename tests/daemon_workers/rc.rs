@@ -7,7 +7,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 
@@ -26,7 +26,9 @@ use makima_ui::KEPT_BY_DAEMON;
 use serde_json::{Value, json};
 use test_case::test_case;
 use ukai_daemon::{DaemonFile, IDLE_LIMIT, NoDaemon, ThreadState};
+use ukai_protocol::{ProjectInfo, Request};
 
+use super::plugins;
 use super::terminal::Tui;
 use super::{
     ANSWER, Client, HOME_ENV, Home, Host, PERMISSION, PORT_ENV, PROMPT, Place, READY, Turn, WAITS,
@@ -122,17 +124,23 @@ struct Tab {
 impl Tab {
     fn open(home: &Home, halt: Option<&Halt>) -> Self {
         let new = json!({ "session": { "type": "new" }, "reason": "startup" });
-        Self::start(home, halt, &new)
+        Self::start(home.command(), halt, &new)
+    }
+
+    fn open_with(home: &Home, folder: &Path, flags: &[&str]) -> Self {
+        let mut command = home.command();
+        command.current_dir(folder).args(flags);
+        let new = json!({ "session": { "type": "new" }, "reason": "startup" });
+        Self::start(command, None, &new)
     }
 
     fn resume(home: &Home, session: &str) -> Self {
         let stored = json!({ "session": { "type": "stored", "id": session }, "reason": "reload" });
-        Self::start(home, None, &stored)
+        Self::start(home.command(), None, &stored)
     }
 
-    fn start(home: &Home, halt: Option<&Halt>, open: &Value) -> Self {
-        let mut worker = home
-            .command()
+    fn start(mut command: Command, halt: Option<&Halt>, open: &Value) -> Self {
+        let mut worker = command
             .args([MODEL_ARG, "worker"])
             .envs(halt.map(Halt::env))
             .stdin(Stdio::piped())
@@ -567,6 +575,43 @@ fn a_lost_handover_starts_no_tool(step: &'static str) {
     let next = home.provider.next_turn();
     assert!(!home.place.project().join("too-late").exists());
     finish_and_check(&home, next, &tab.session);
+    host.stop();
+}
+
+/// Its project may have a sandbox of its own.
+#[test]
+fn a_session_from_below_a_project_belongs_to_it() {
+    let home = plugins::home();
+    let host = Host::start(&home.place);
+    let mut cli = plugins::Cli::new(&home);
+    let project: ProjectInfo = cli
+        .ask(&Request::AddProject {
+            path: home.place.project().to_string_lossy().into_owned(),
+            name: None,
+        })
+        .unwrap();
+    plugins::compose(&home, &plugins::sandboxed(&project.id));
+    cli.reload().unwrap();
+    let below = home.place.project().join("crates/one");
+    fs::create_dir_all(&below).unwrap();
+    let tab = Tab::open_with(&home, &below, &[]);
+    let session = tab.session.clone();
+    tab.rc();
+    tab.wait_told("done", HANDED_OVER);
+    assert_eq!(host.info(&session).project, Some(project.id));
+    tab.leave();
+    poll_until("the worker to rest", || {
+        host.pass(IDLE_LIMIT);
+        host.info(&session).state == ThreadState::Resting
+    });
+
+    host.prompt(&session, PROMPT);
+    home.provider.next_turn().finish(ANSWER);
+    host.wait_idle(&session);
+    assert_eq!(
+        plugins::mark(&host, &session).as_deref(),
+        Some(plugins::SANDBOX)
+    );
     host.stop();
 }
 

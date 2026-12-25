@@ -271,9 +271,10 @@ What to know once the daemon has the session:
 - `--print` with stream-json input and ACP cannot open it while the daemon runs it. Write to it with `makima ukai thread send <ID> <MESSAGE>`.
 - While the daemon has it, no makima can delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
 - If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.
+- In the folder of a [project](#machines-and-projects), or in one below it, the session belongs to that project from then on, with the sandbox that you may have given it.
 - When the daemon starts a session again, it does so with its own environment. API keys that only your shell has are missing there, so save them with `makima auth login`, or start the daemon with them.
 
-If the daemon goes away before it has the session, the session stays with your makima, and a notice says so.
+If the daemon goes away before it has the session, the session stays with your makima, and a notice says so. The same happens when the daemon keeps its sessions in another database, because makima was started with `--storage-server`.
 
 #### Machines and projects
 

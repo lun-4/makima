@@ -9,6 +9,7 @@ use super::fleet::{next_push, screen};
 use super::*;
 
 const MARK: &str = "SPAWNED_BY";
+pub(super) const SANDBOX: &str = "sandbox";
 /// Starts workers through `env`, which leaves a mark on them. It needs `rules`, and with `stuck` it
 /// cannot clean up.
 const SPAWNER: &str = "--!strict
@@ -106,6 +107,13 @@ pub(super) fn replaced(settings: &str, rest: &str) -> String {
     )
 }
 
+/// A project with a spawner of its own, which leaves [`SANDBOX`] as its mark.
+pub(super) fn sandboxed(project: &str) -> String {
+    format!(
+        "return {{ add = {{ {RULES_ENTRY}, {{ id = 'sandbox', projects = {{ '{project}' }}, isolate = {{ 'ukai/spawner' }}, entries = {{ {{ id = 'container', package = 'marking', config = {{ mark = '{SANDBOX}' }} }} }} }} }}, {LAUNCHERS} }}"
+    )
+}
+
 /// As the marking one, but it needs what nobody granted.
 fn greedy() -> String {
     let threads = "local rules = require './rules-contract'\nlocal threads = require '@ukai-contracts/threads'";
@@ -114,21 +122,21 @@ fn greedy() -> String {
         .replace("{ rules }", "{ rules, threads } :: any")
 }
 
-struct Cli(Ukai);
+pub(super) struct Cli(Ukai);
 
 impl Cli {
-    fn new(home: &Home) -> Self {
+    pub(super) fn new(home: &Home) -> Self {
         let cli = Ukai::connect(&home.place.state(), "test").unwrap();
         // An answer may have to wait for a worker to start.
         cli.wait_at_most(HANG_GUARD).unwrap();
         Self(cli)
     }
 
-    fn ask<T: DeserializeOwned>(&mut self, request: &Request) -> Result<T, ClientError> {
+    pub(super) fn ask<T: DeserializeOwned>(&mut self, request: &Request) -> Result<T, ClientError> {
         self.0.request(request)
     }
 
-    fn reload(&mut self) -> Result<(), ClientError> {
+    pub(super) fn reload(&mut self) -> Result<(), ClientError> {
         self.ask::<Value>(&Request::ReloadPlugins {}).map(drop)
     }
 
@@ -149,7 +157,7 @@ impl Cli {
 }
 
 /// Who started a worker, or `None` for makima itself.
-fn mark(host: &Host, session: &str) -> Option<String> {
+pub(super) fn mark(host: &Host, session: &str) -> Option<String> {
     let environ = fs::read(format!("/proc/{}/environ", host.pid(session))).unwrap();
     let environ = String::from_utf8_lossy(&environ).into_owned();
     environ

@@ -314,6 +314,9 @@ impl Starter {
         if self.has_begun(&name) || self.pending.lock_unpoisoned().contains_key(&name) {
             return Ok(name);
         }
+        // Its project may have a sandbox of its own, also for whoever names only the folder.
+        let around = |cwd: &String| projects::around(&self.state, Path::new(cwd));
+        let project = project.or_else(|| cwd.as_ref().and_then(around));
         let folder = match (cwd, &project) {
             (Some(cwd), _) => Some(PathBuf::from(cwd)),
             (None, None) => Some(self.scratch_folder(&id)?),
