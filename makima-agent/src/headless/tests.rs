@@ -4393,6 +4393,74 @@ fn a_message_reaches_the_next_request_of_the_turn_of_a_child_report() {
     });
 }
 
+/// The main agent finishes while its subagents work, also in the turn of a
+/// report that a message joined.
+#[test]
+fn a_joined_report_turn_of_the_main_agent_does_not_wait_for_running_subagents() {
+    const REPORT: &str = "report of the subagent";
+    const WORK: &str = "work that goes on";
+    const MESSAGE: &str = "typed while the report is handled";
+    smol::block_on(async {
+        let (streaming_tx, streaming) = flume::unbounded();
+        let (release_stream, stream_released) = flume::unbounded();
+        let (sent_tx, sent) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(ToolRoundProvider {
+            streaming: streaming_tx,
+            release: stream_released,
+            sent: sent_tx,
+            calls: AtomicUsize::new(0),
+        });
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        params.config.auto_compact = false;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        let config = actor.effective_config().unwrap().as_ref().clone();
+        let child = bounded(handle.manager.spawn_child_trusted_with_config(
+            &root,
+            config,
+            Default::default(),
+            Vec::new(),
+            None,
+            |_| {
+                let working = MockBackend::STRICT
+                    .with_turn(|_, _, _, _| Box::pin(future::pending::<BackendResult>()));
+                Ok::<_, String>(Box::new(working) as Box<dyn ActorBackend>)
+            },
+        ))
+        .await
+        .unwrap();
+        let child = child.actor().unwrap();
+        child.configure_parent_delivery(true).unwrap();
+        let work = AgentInput::new(WORK.into(), Vec::new());
+        let working = child
+            .submit(work, None, WORK.into(), Default::default())
+            .unwrap();
+
+        actor.receive_report(REPORT).unwrap();
+        bounded(streaming.recv_async()).await.unwrap();
+        let input = AgentInput::new(MESSAGE.into(), Vec::new());
+        let turn = bounded(handle.input_tx.admit(input)).await.unwrap();
+        assert_eq!(turn.turn_id(), actor.latest_ticket().unwrap().turn_id());
+        release_stream.send(()).unwrap();
+
+        assert!(matches!(
+            bounded(turn.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert!(working.peek().is_none());
+        assert_eq!(sent.len(), 1);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
 /// A turn is cancelled while it starts, so either side can come first. A
 /// message that joined it sees one end in every case.
 #[test]

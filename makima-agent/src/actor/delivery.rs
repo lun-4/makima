@@ -803,6 +803,18 @@ pub(super) fn abandon(state: &mut super::ActorState, turn_id: TurnId) -> bool {
     abandoned
 }
 
+/// The reports that the continuation {turn_id} is limited to. One that a
+/// message joined has no limit: its sender gets the result of the turn, which
+/// has to include whatever the message set off.
+pub(super) fn own_batch(state: &super::ActorState, turn_id: TurnId) -> Option<&Vec<MakimaId>> {
+    state.delivery_runs.get(&turn_id).filter(|_| {
+        state
+            .instructions
+            .get(&turn_id)
+            .is_none_or(|inbox| !inbox.ticket.end_awaited())
+    })
+}
+
 pub(super) fn drain(inner: &Arc<ActorInner>, turn_id: TurnId) -> Vec<Message> {
     let mut messages = Vec::new();
     commit(inner, turn_id, &mut |message| messages.push(message));
@@ -820,7 +832,7 @@ pub(super) fn commit(inner: &Arc<ActorInner>, turn_id: TurnId, commit: &mut dyn 
     {
         return;
     }
-    let eligible = state.delivery_runs.get(&turn_id).cloned();
+    let eligible = own_batch(&state, turn_id).cloned();
     if eligible.is_none()
         && state
             .instructions

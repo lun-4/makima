@@ -1180,14 +1180,40 @@ fn a_late_delivery_does_not_keep_a_continuation_running(report: bool) {
             assert!(inbox.drain_completions().is_empty(), "behind the report");
         }
 
+        assert!(inbox.finish());
+
+        assert_eq!(actor.inner.state.lock().unwrap().deliveries.len(), left);
+        assert_ne!(say(&actor, MESSAGE).turn_id(), turn);
+        actor.close();
+        task.await;
+    });
+}
+
+/// Whoever sent a message gets the result of the turn, so the turn waits for
+/// what the message set off. It still ends once nothing is left.
+#[test]
+fn a_joined_continuation_takes_and_awaits_every_delivery() {
+    smol::block_on(async {
+        const LATE: usize = 5;
+        let manager = crate::AgentManagerHandle::new(Default::default()).unwrap();
+        let (actor, task, _start) = deferred_actor(&manager, None);
+        admit_delivery(&actor.inner, delivery(AgentId::generate())).unwrap();
+        let turn = schedule_ticket(&actor).turn_id();
+        let inbox = ActorTurnInbox::source(&actor.inner, turn, None);
+        assert_eq!(inbox.drain_completions().len(), 1);
         assert_eq!(say(&actor, MESSAGE).turn_id(), turn);
         assert!(!inbox.finish(), "the message has to reach a request");
         assert_eq!(inbox.drain_instructions()[0].message, MESSAGE);
         inbox.instructions_submitted();
-        assert!(inbox.finish());
 
-        assert_eq!(actor.inner.state.lock().unwrap().deliveries.len(), left);
-        assert_ne!(say(&actor, NEXT_MESSAGE).turn_id(), turn);
+        for _ in 0..LATE {
+            admit_delivery(&actor.inner, delivery(AgentId::generate())).unwrap();
+            queue_call_result(&actor, CHILD_TEXT.into());
+            assert!(!inbox.finish(), "a report is waiting");
+            assert_eq!(inbox.drain_completions().len(), 2);
+        }
+        assert!(inbox.finish());
+        assert!(actor.inner.state.lock().unwrap().deliveries.is_empty());
         actor.close();
         task.await;
     });

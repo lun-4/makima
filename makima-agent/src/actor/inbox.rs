@@ -212,7 +212,7 @@ impl ActorTurnInbox {
         // A continuation leaves what arrives while it runs to the next turn, so
         // waiting for it here would never end.
         let pending_completions = await_completions
-            && !state.delivery_runs.contains_key(&self.turn_id)
+            && super::delivery::own_batch(&state, self.turn_id).is_none()
             && !state.deliveries.is_empty()
             && !super::delivery::held(&inner, &state);
         let Some(inbox) = state.instructions.get_mut(&self.turn_id) else {
