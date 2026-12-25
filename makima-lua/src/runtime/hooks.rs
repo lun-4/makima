@@ -3,7 +3,7 @@ use super::gate::{GateGuard, InflightGate, covered};
 use super::plugins::PluginMap;
 use super::task::{TaskCell, TaskScope, run_awaited, run_scoped};
 use super::tool_call::strip_traceback;
-use super::{HookRun, PreToolHookRun};
+use super::{CANCELLED_MSG, HookRun, PreToolHookRun};
 use crate::api::slot::{HostAnswer, run_host_chain};
 use crate::api::util::convert::{json_to_lua, lua_to_json_within};
 use crate::api::util::lua_serde::{LuaJson, from_lua_serde, to_lua};
@@ -106,18 +106,22 @@ pub(super) async fn run_hook(
         call,
     } = run;
     let slot = slot.as_str();
-    // Nobody waits for the answer. A layer that loops would hold up all others
-    // on this thread, until the watchdog ends it.
-    if cancel.is_cancelled() {
-        return no_verdict(stage, slot);
-    }
-    let args = match (json_to_lua(lua, &value), json_to_lua(lua, &call)) {
-        (Ok(value), Ok(call)) => MultiValue::from_vec(vec![value, call]),
-        _ => return no_verdict(stage, slot),
-    };
     let allow_layer = layer_delegation(plugins, authority, slot);
-    let chain = run_host_chain(lua, slot, &value, args, &promised, &allow_layer);
-    let returned = match run_awaited(lua, gate, cancel, deadline, caller, chain).await {
+    let chain = async {
+        let args = vec![json_to_lua(lua, &value)?, json_to_lua(lua, &call)?];
+        let args = MultiValue::from_vec(args);
+        run_host_chain(lua, slot, &value, args, &promised, &allow_layer).await
+    };
+    // Looked at before the chain, so one that nobody waits for neither starts nor
+    // goes on after a wait. Each that loops would hold up all others on this
+    // thread until the watchdog ends it.
+    let gone = async {
+        cancel.cancelled().await;
+        Err(mlua::Error::runtime(CANCELLED_MSG))
+    };
+    let chain = futures_lite::future::or(gone, chain);
+    let returned = match run_awaited(lua, gate, cancel.clone(), deadline, caller, chain).await {
+        _ if cancel.is_cancelled() => return no_verdict(stage, slot),
         Ok(Ok(HostAnswer::Values(values))) => values,
         Ok(Ok(HostAnswer::Untouched)) => return Verdict::Unchanged,
         Ok(Ok(HostAnswer::Broken(reason))) => return Verdict::Broken(reason),

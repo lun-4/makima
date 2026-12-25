@@ -1118,6 +1118,56 @@ fn cancelling_the_call_kills_the_chain() {
     );
 }
 
+/// Chains that wait for something when the cancel comes do not go on after it.
+/// Each that loops would hold the Lua thread for a grace of its own.
+#[cfg(unix)]
+#[test]
+fn a_parked_chain_that_nobody_waits_for_does_not_go_on() {
+    const CHAINS: usize = 4;
+    const COUNT: &str = "count";
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let dir = tempfile::tempdir().unwrap();
+    let (parked, go) = (dir.path().join("parked"), dir.path().join("go"));
+    let body = format!(
+        r#"if value.{COMMAND_FIELD} == "{COUNT}" then
+            value.{COMMAND_FIELD} = tostring(went_on)
+            return prev(value, ctx)
+        end
+        makima.fn.jobwait(assert(makima.fn.jobstart(
+            "echo >> '{}'; while [ ! -e '{}' ]; do sleep 0.01; done"
+        )))
+        went_on = went_on + 1"#,
+        parked.display(),
+        go.display()
+    );
+    let chain = layer(SLOT_TOOL, HookStage::Input, &body);
+    load(&host, LAYER_PLUGIN, &format!("local went_on = 0\n{chain}"));
+    let fire = |cancel: &CancelToken, command: &str| {
+        let call = call_of(SLOT_TOOL, Authority::Unbounded, CallOrigin::Model, cancel);
+        let value = serde_json::json!({ COMMAND_FIELD: command });
+        fire_call(&reg, &call, HookStage::Input, value)
+    };
+    let (trigger, cancel) = CancelToken::new();
+
+    std::thread::scope(|scope| {
+        for _ in 0..CHAINS {
+            scope.spawn(|| fire(&cancel, COMMAND));
+        }
+        poll_until_within(DISPATCH_TIMEOUT, "the chains must wait", || {
+            let parked = fs::read_to_string(&parked).unwrap_or_default();
+            (parked.lines().count() == CHAINS).then_some(())
+        });
+        trigger.cancel();
+        fs::write(&go, "").unwrap();
+    });
+
+    let Verdict::Replaced(value) = fire(&CancelToken::none(), COUNT) else {
+        panic!("no count");
+    };
+    assert_eq!(value[COMMAND_FIELD], "0");
+}
+
 /// Calls that are cancelled together can have hooks that wait for each other on
 /// the Lua thread. When nobody waits for them any more, none of them starts.
 #[test]
