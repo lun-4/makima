@@ -19,6 +19,8 @@ use ukai_lua::{
 type Plugin = Entry<Package, Value>;
 
 const WATCHERS: &str = "watchers";
+/// Code that never ends takes all of it.
+const LUA_SLICE: Duration = Duration::from_millis(200);
 
 const GREETER: &str = "
 local plugin = require '@ukai-plugin'
@@ -109,6 +111,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(sources: SourceTree) -> Self {
+        Self::with_slice(sources, LUA_SLICE)
+    }
+
+    fn with_slice(sources: SourceTree, lua_slice: Duration) -> Self {
         let journal = Arc::new(Mutex::new(Vec::new()));
         let lines = Arc::clone(&journal);
         let note = NativeMethod::sync(move |caller, arguments| {
@@ -151,7 +157,7 @@ impl Fixture {
                 load: Duration::from_secs(5),
                 drain: Duration::from_secs(5),
             },
-            lua_slice: Duration::from_millis(200),
+            lua_slice,
             memory_limit: 64 * 1024 * 1024,
             guard: Guard {
                 contracts: "guarded/",
@@ -646,7 +652,9 @@ fn a_plugin_can_be_reloaded_any_number_of_times(build: &str, composes: bool) {
     // The VM has room for half of them.
     const BALLAST: &str = "local ballast = string.rep('x', 2 * 1024 * 1024)";
     const TIMES: usize = 64;
-    let mut fixture = Fixture::new(sources(&[("@test/guarded", GUARDED)]));
+    // It is about memory, and a busy machine takes its time to fill that much.
+    const SLICE: Duration = Duration::from_secs(10);
+    let mut fixture = Fixture::with_slice(sources(&[("@test/guarded", GUARDED)]), SLICE);
     let thing = |time: usize, build: &str| {
         let build = build.replace("return {}", "return { ballast = #ballast }");
         let thing = THING.replace("return {} end", &format!("{build} end"));
