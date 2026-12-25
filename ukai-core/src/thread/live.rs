@@ -143,7 +143,7 @@ impl Lives {
     }
 
     fn ended(&mut self, agent: &str, outcome: &TurnOutcome) {
-        if self.outcomes.get(agent) == Some(outcome) {
+        if outcome.never_ran() || self.outcomes.get(agent) == Some(outcome) {
             return;
         }
         self.outcomes.insert(agent.to_owned(), outcome.clone());
@@ -339,6 +339,11 @@ mod tests {
         json!({ "type": "turn_outcome", "outcome": ended(TURN, failure) })
     }
 
+    fn deleted() -> Value {
+        let outcome = json!({ "turn_id": NEXT_TURN, "num_turns": 0, "context_size": 0 });
+        json!({ "type": "turn_outcome", "outcome": outcome })
+    }
+
     fn ended(turn: &str, failure: Option<&str>) -> Value {
         let failure = failure.map(|reason| json!({ "user_message": reason }));
         json!({ "turn_id": turn, "failure": failure })
@@ -492,6 +497,7 @@ mod tests {
     #[test_case(&[outcome(Some(REASON)), call()], None ; "until_it_calls")]
     #[test_case(&[outcome(Some(REASON)), json!({ "type": "compaction_started" })], None ; "until_it_compacts")]
     #[test_case(&[outcome(Some(REASON)), outcome(None)], None ; "until_a_turn_works")]
+    #[test_case(&[outcome(Some(REASON)), deleted()], Some(REASON) ; "also_after_a_message_was_deleted")]
     #[test_case(&[compacted(FAILED, Some("too long"))], Some("The compaction failed: too long") ; "a_compaction")]
     #[test_case(&[compacted("cancelled", None)], None ; "not_a_cancelled_one")]
     fn a_failure_is_told(events: &[Value], expected: Option<&str>) {

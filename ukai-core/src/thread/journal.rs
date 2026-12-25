@@ -554,6 +554,9 @@ impl Journal {
         match now {
             StateChange::Turn { result } => {
                 let outcome = result.outcome;
+                if outcome.never_ran() {
+                    return;
+                }
                 if self.root.as_ref() == Some(&agent) {
                     self.context_size = outcome.context_size.unwrap_or(self.context_size);
                 }
@@ -1009,6 +1012,25 @@ mod tests {
         let fields = more.as_object().unwrap().clone();
         record["d"].as_object_mut().unwrap().extend(fields);
         assert_eq!(words(&journal([record]), ROOT), expected);
+    }
+
+    #[test_case(ROOT ; "the_main_agent")]
+    #[test_case("child" ; "a_subagent")]
+    fn a_message_that_was_deleted_changes_nothing_of_its_agent(agent: &str) {
+        let ended = |outcome: Value| {
+            let change = json!({ "kind": "turn", "result": { "outcome": outcome } });
+            json!({ "t": "state", "d": { "agent": agent, "generation": 0, "change": change } })
+        };
+        let failure = json!({ "user_message": REASON });
+        let journal = journal([
+            text("1", "user", "x"),
+            ended(
+                json!({ "turn_id": "t1", "num_turns": 2, "context_size": 7, "failure": failure }),
+            ),
+            ended(json!({ "turn_id": "t2", "num_turns": 0, "context_size": 0 })),
+        ]);
+        assert_eq!(journal.context_size(agent), 7);
+        assert_eq!(journal.failures().collect::<Vec<_>>(), [(agent, REASON)]);
     }
 
     #[test_case("info", "note:false" ; "a_hint")]

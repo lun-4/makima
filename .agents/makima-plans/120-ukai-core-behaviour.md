@@ -172,7 +172,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **dialog-2** Going back offers the newest prompt first. The one that was chosen is in the field again.
 - **dialog-3** With the link, all of them go but the plan.
 - **dialog-4** What `/btw` asks and hears is not in the conversation.
-- **dialog-5** A plan is offered when it is written and the agent rests. Closed, it stays away until the next such turn, or until the user wants it. While another dialog is open, it waits behind it.
+- **dialog-5** A plan is offered when it is written and the agent rests. Closed, it stays away until the next such turn, or until the user wants it. While another dialog is open, it waits behind it. That of an agent behind another one waits until the user looks at that agent.
 - **dialog-6** A login goes on in the background for 10 minutes, as the user goes to a browser for it. One that ends with the link is told.
 - **shell-1** `!make` runs in a shell of the machine, and the agent reads the output with the next message. It does not with `!!make`. Stop ends both.
 - **shell-2** They are in no journal, so they are on screen only while the thread is open. One that the link was lost for has failed.
@@ -187,6 +187,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **fail-5** It is known to who was not there: the journal has it, in the `state` record with `change.kind` `turn`. *Nobody reads that. The study says it is known only to who was there, which is wrong, so no new field of `InputState` is needed.*
 - **fail-6** A `control_error` is a notice.
 - **fail-7** While the machine cannot save the thread (`save_error` of `session/state`), its status says so before anything else, and the bars get it too.
+- **fail-8** A queued message that was deleted leaves a cancelled turn that asked the model nothing. It takes no failure away and changes no context size.
 
 ## Folder gone
 

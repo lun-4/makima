@@ -728,6 +728,8 @@ record! {
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) struct TurnOutcome {
         pub(crate) turn_id: String,
+        /// Requests to the model.
+        pub(crate) num_turns: Option<u32>,
         pub(crate) context_size: Option<u32>,
         /// Only of a turn that failed.
         pub(crate) failure: Option<TurnFailure>,
@@ -745,6 +747,12 @@ impl TurnOutcome {
     pub(crate) fn reason(&self) -> Option<&str> {
         let failure = self.failure.as_ref();
         failure.map(|failure| failure.user_message.as_str())
+    }
+
+    /// Of a message that the user took out of the queue before its turn began. It says nothing of
+    /// how the agent stands.
+    pub(crate) fn never_ran(&self) -> bool {
+        self.num_turns == Some(0) && self.context_size == Some(0) && self.failure.is_none()
     }
 }
 
@@ -1819,6 +1827,14 @@ tagged! {
     }
 }
 
+record! {
+    /// Of `makima_protocol::ui::Asker`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Asker {
+        pub(crate) agent: String,
+    }
+}
+
 tagged! {
     /// Of `makima_protocol::ui`, what the worker wants of the screen.
     #[derive(Debug, Eq, PartialEq)]
@@ -1826,7 +1842,7 @@ tagged! {
         "notice" => Notice { text: String, level: String },
         "set_window_title" => Title { title: Raw },
         "message_label_changed" => NamesChanged { label: String },
-        "builtin" => Builtin { action: String, anchor: Option<u32> },
+        "builtin" => Builtin { asker: Option<Asker>, action: String, anchor: Option<u32> },
         "focus_agent" => Focus { agent: String },
         "win_rest_view" => Scroll { scroll_top: Raw },
         "win_save_view" => Scrolled,

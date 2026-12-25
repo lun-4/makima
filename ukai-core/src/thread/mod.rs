@@ -923,7 +923,7 @@ impl Thread {
                             dialogs.aside(agent, None, &question);
                         }
                         Wanted::PlanToggled => dialogs.toggle_plan(out),
-                        Wanted::PlanSubmitted => dialogs.show_plan(out),
+                        Wanted::PlanSubmitted(agent) => dialogs.show_plan(out, agent),
                         Wanted::PlanEdited => dialogs.edit_plan(out),
                     }
                     self.do_dialogs(turn, composer);

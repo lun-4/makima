@@ -68,9 +68,9 @@ use crate::{
     values::Raw,
     view::{Field, Surface, ThreadPart},
     wire::{
-        Bars, CommandWants, CommandWish, Entries, Failure, HistoryEntry, Key, Keymap, Maybe, Scope,
-        Scoped, ScreenAct, SplashFrame, ThreadsAsk, Toast, Toasts, WindowChanged, WindowCommand,
-        WindowOpened, WindowTold,
+        Asker, Bars, CommandWants, CommandWish, Entries, Failure, HistoryEntry, Key, Keymap, Maybe,
+        Scope, Scoped, ScreenAct, SplashFrame, ThreadsAsk, Toast, Toasts, WindowChanged,
+        WindowCommand, WindowOpened, WindowTold,
     },
 };
 
@@ -169,7 +169,8 @@ pub(crate) enum Wanted {
     /// Beside the conversation.
     Question(Raw),
     PlanToggled,
-    PlanSubmitted,
+    /// By this agent, or by the one on screen.
+    PlanSubmitted(Option<String>),
     PlanEdited,
 }
 
@@ -796,7 +797,14 @@ impl Surfaces {
                 self.title = Some(title);
                 self.is_changed = true;
             }
-            (ScreenAct::Builtin { action, anchor }, None) => self.builtin(out, &action, anchor),
+            (
+                ScreenAct::Builtin {
+                    asker,
+                    action,
+                    anchor,
+                },
+                None,
+            ) => self.builtin(out, asker, &action, anchor),
             (ScreenAct::Scroll { scroll_top }, request) => {
                 let scroll_top = &scroll_top;
                 self.want(&WishState::Restore { scroll_top }, None);
@@ -853,14 +861,17 @@ impl Surfaces {
         }
     }
 
-    fn builtin(&mut self, out: &mut Out, action: &str, anchor: Option<u32>) {
+    fn builtin(&mut self, out: &mut Out, asker: Option<Asker>, action: &str, anchor: Option<u32>) {
         let turn = |is_next| Todo::Turn { is_next };
         match action {
             _ if MENUS.contains(&action) || self.has_own(action) => {
                 self.open_menu(action, anchor, None);
             }
             "plan_toggle" => self.todos.push(Todo::Dialog(Wanted::PlanToggled)),
-            "plan_submit" => self.todos.push(Todo::Dialog(Wanted::PlanSubmitted)),
+            "plan_submit" => {
+                let agent = asker.map(|asker| asker.agent);
+                self.todos.push(Todo::Dialog(Wanted::PlanSubmitted(agent)));
+            }
             "plan_editor" => self.todos.push(Todo::Dialog(Wanted::PlanEdited)),
             "resume_auto_scroll" => self.want(&WishState::Follow, None),
             "file_picker" => self.todos.push(Todo::Mention),
@@ -2199,7 +2210,7 @@ mod tests {
     #[test_case(BuiltinAction::NextChat, &[Todo::Turn { is_next: true }], None ; "the_next_agent")]
     #[test_case(BuiltinAction::PopQueue, &[Todo::DeleteNewest], None ; "what_waits")]
     #[test_case(BuiltinAction::FilePicker, &[Todo::Mention], None ; "a_file")]
-    #[test_case(BuiltinAction::PlanSubmit, &[Todo::Dialog(Wanted::PlanSubmitted)], None ; "the_plan")]
+    #[test_case(BuiltinAction::PlanSubmit, &[Todo::Dialog(Wanted::PlanSubmitted(None))], None ; "the_plan")]
     #[test_case(BuiltinAction::Search, &[], Some("search") ; "a_menu_of_the_screen")]
     fn a_plugin_uses_what_the_client_has(
         action: BuiltinAction,

@@ -653,8 +653,16 @@ impl Dialogs {
         self.read_plan();
     }
 
-    /// An agent submitted it. It comes up once no other dialog is open.
-    pub(crate) fn show_plan(&mut self, out: &mut Out) {
+    /// `agent` submitted it, or the one on screen. It comes up once no other dialog is open, and that
+    /// of an agent behind another one once the user looks at it.
+    pub(crate) fn show_plan(&mut self, out: &mut Out, agent: Option<String>) {
+        if let Some(agent) = agent.filter(|agent| *agent != self.scene.agent) {
+            let plan = self.plan_of(agent);
+            plan.is_shown = true;
+            plan.is_raised = true;
+            plan.is_asked = false;
+            return;
+        }
         if self.open.is_none() || self.scene.path.is_none() {
             self.plan().is_shown = false;
             return self.toggle_plan(out);
@@ -1477,12 +1485,31 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_of_an_agent_behind_another_one_waits_until_it_is_on_screen() {
+        const CHILD: &str = "child";
+        let mut user = User::new();
+        user.dialogs
+            .show_plan(&mut user.out, Some(CHILD.to_owned()));
+        assert_eq!(user.sees(), None);
+        assert!(user.told().is_empty());
+        user.dialogs.follow(Scene {
+            agent: CHILD.to_owned(),
+            ..scene(false, true)
+        });
+        assert_eq!(user.told()[0].0, PLAN_READ);
+        assert_eq!(user.sees().unwrap().kind, DialogKind::Plan);
+        user.dialogs.follow(scene(false, false));
+        assert_eq!(user.sees(), None);
+    }
+
+    #[test]
     fn a_plan_waits_behind_another_dialog() {
         let mut user = offered();
         user.told();
         let before = user.sees();
         user.dialogs.follow(scene(true, false));
-        user.dialogs.show_plan(&mut user.out);
+        user.dialogs
+            .show_plan(&mut user.out, Some(AGENT.to_owned()));
         assert_eq!(user.sees(), before);
         assert!(user.told().iter().all(|(method, _)| method == PLAN_READ));
         user.does(DialogAction::Close);
