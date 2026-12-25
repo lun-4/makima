@@ -124,7 +124,7 @@ function PluginWindow(props: { here: Here; win: number; window: WindowState; top
     if (!view) return;
     const before = view.scrollTop;
     for (const row of [cursor_before, cursor]) {
-      if (row !== null) view.children[row - 1]?.scrollIntoView({ block: "nearest" });
+      if (row !== null) view.children[row]?.scrollIntoView({ block: "nearest" });
     }
     if (view.scrollTop !== before) placed.current = view.scrollTop;
   }, [cursor_before, cursor, cells?.height]);
@@ -201,7 +201,7 @@ function PluginWindow(props: { here: Here; win: number; window: WindowState; top
             <div
               key={index}
               data-row={index + 1}
-              className={config.cursor_line && cursor === index + 1 ? "row at" : "row"}
+              className={config.cursor_line && cursor === index ? "row at" : "row"}
             >
               <Styled line={line} />
               {"\u200b"}

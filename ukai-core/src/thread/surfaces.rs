@@ -436,6 +436,13 @@ tagged! {
 }
 
 tagged! {
+    /// In a window.
+    enum Handled by "type" {
+        "close" => Close,
+    }
+}
+
+tagged! {
     enum Edited by "type" {
         "write" => Write { revision: u32, text: String, caret: u32 },
         "save" => Save,
@@ -963,6 +970,11 @@ impl Surfaces {
         match name {
             WINDOW if self.windows.contains_key(&id) => {
                 self.tell(WIN_EVENT, &WindowEvent { win: id, event });
+                // The worker tells only the others that it is closed.
+                if let Some(Handled::Close) = read(out, name, event) {
+                    self.windows.remove(&id);
+                    self.is_changed = true;
+                }
             }
             PICKER => {
                 if let Some(picked) = read(out, name, event) {
@@ -1778,6 +1790,12 @@ mod tests {
         worker.says(WIN_OPEN, &window());
         worker.user(WINDOW, WIN, &event);
         let win = WindowId(WIN);
+        let expected = tell(WIN_EVENT, &WindowEventParams { win, event });
+        assert_eq!(worker.todos(), [expected]);
+
+        let event = UserEvent::Close;
+        worker.user(WINDOW, WIN, &event);
+        assert!(worker.names().is_empty());
         let expected = tell(WIN_EVENT, &WindowEventParams { win, event });
         assert_eq!(worker.todos(), [expected]);
     }
