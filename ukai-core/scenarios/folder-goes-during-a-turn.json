@@ -1,7 +1,6 @@
 {
   "about": "the folder goes while the agent writes: nothing works there any more",
   "behaviour": ["folder-2"],
-  "fails_today": {"web": "\"Working\" and the live text stay"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

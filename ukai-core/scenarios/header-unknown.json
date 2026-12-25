@@ -1,7 +1,6 @@
 {
   "about": "a call that nobody named shows what the agent says of it",
   "behaviour": ["items-7"],
-  "fails_today": {"web": "shows the first text of the input, here the command"},
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [

@@ -1,7 +1,6 @@
 {
   "about": "what the user sends can be recalled on every client of that machine",
   "behaviour": ["history-1"],
-  "fails_today": {"app": "neither writes nor reads it"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

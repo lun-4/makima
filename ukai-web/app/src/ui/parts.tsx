@@ -1,11 +1,15 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { DARK_MODULE } from "../generated/ukai.ts";
-import { textOf } from "../rpc.ts";
+import type { Choice } from "../generated/core.ts";
 
 const DAY = 86_400;
 
-export function age(seconds: number): string {
-  const passed = Math.max(0, Math.floor(Date.now() / 1000) - seconds);
+export function secondsSince(at: number): number {
+  return Math.max(0, Math.floor((Date.now() - at) / 1000));
+}
+
+export function age(at: number): string {
+  const passed = secondsSince(at);
   if (passed < 60) return "now";
   if (passed < 3600) return `${Math.floor(passed / 60)}m`;
   if (passed < DAY) return `${Math.floor(passed / 3600)}h`;
@@ -95,8 +99,6 @@ export function QrCode({ rows, label }: { rows: string[]; label: string }) {
   );
 }
 
-export type Check = { key: string; label: string; on: boolean };
-
 export type Question = {
   title: string;
   text: string[];
@@ -105,42 +107,31 @@ export type Question = {
   input?: string;
   /** That line may stay empty. */
   optional?: boolean;
-  checks?: Check[];
-  /** What there is to check once these keys are on, when that depends on them. */
-  recheck?(checked: string[]): Promise<Check[]>;
   bad?: boolean;
-  /** Gets the line, and the keys of the checks that are on. */
-  then(text: string, checked: string[]): void;
+  /** Gets the line. */
+  then(text: string): void;
 };
 
+/** Below what a dialog asks. */
+export function Decide(props: { close: () => void; yes: string; go: () => void; bad?: boolean; disabled?: boolean }) {
+  return (
+    <footer>
+      <button type="button" onClick={props.close}>
+        Cancel
+      </button>
+      <button type="button" className={props.bad ? "bad" : "good"} disabled={props.disabled} onClick={props.go}>
+        {props.yes}
+      </button>
+    </footer>
+  );
+}
+
 export function Confirm({ ask, close }: { ask: Question; close: () => void }) {
-  const [checks, setChecks] = useState(ask.checks ?? []);
-  /** Whether what the checks mean is still asked for, or why nobody knows. */
-  const [unsure, setUnsure] = useState<boolean | string>(false);
-  const turn = useRef(0);
   const [text, setText] = useState(ask.input ?? "");
-  const [checked, setChecked] = useState(checks.flatMap(({ key, on }) => (on ? [key] : [])));
-  const check = async (key: string, on: boolean) => {
-    const next = on ? [...checked, key] : checked.filter((other) => other !== key);
-    setChecked(next);
-    if (!ask.recheck) return;
-    const mine = ++turn.current;
-    setUnsure(true);
-    try {
-      const now = await ask.recheck(next);
-      if (mine !== turn.current) return;
-      setChecks(now);
-      setChecked(now.flatMap(({ key, on }) => (on ? [key] : [])));
-      setUnsure(false);
-    } catch (error) {
-      if (mine === turn.current) setUnsure(textOf(error));
-    }
-  };
   const go = () => {
-    if (unsure) return;
     if (ask.input !== undefined && !ask.optional && !text.trim()) return;
     close();
-    ask.then(text.trim(), checked);
+    ask.then(text.trim());
   };
   return (
     <Dialog title={ask.title} close={close}>
@@ -155,59 +146,51 @@ export function Confirm({ ask, close }: { ask: Question; close: () => void }) {
           onKeyDown={(event) => event.key === "Enter" && go()}
         />
       )}
-      {checks.length > 0 && (
-        <div className="checks">
-          {checks.map(({ key, label }) => (
-            <label key={key} className="check">
-              <input
-                type="checkbox"
-                checked={checked.includes(key)}
-                onChange={(event) => void check(key, event.target.checked)}
-              />
-              {label}
-            </label>
-          ))}
-        </div>
-      )}
-      {typeof unsure === "string" && <p>{unsure}</p>}
-      <footer>
-        <button type="button" onClick={close}>
-          Cancel
-        </button>
-        <button type="button" className={ask.bad ? "bad" : "good"} disabled={unsure !== false} onClick={go}>
-          {ask.yes}
-        </button>
-      </footer>
+      <Decide close={close} yes={ask.yes} go={go} bad={ask.bad ?? false} />
     </Dialog>
   );
 }
 
 export type Option = { key: string; label: string; detail?: string; section?: string; chosen?: boolean };
 
+/** Which of the choices the keys are at. A new list begins at its first one, and Escape hides it. */
+export function useChoices(choices: Choice[], take: (choice: number) => void) {
+  const [at, setAt] = useState(0);
+  const [hidden, setHidden] = useState<Choice[]>();
+  useEffect(() => setAt(0), [choices]);
+  const shown = choices === hidden ? [] : choices;
+  /** Whether the key was for the list. */
+  const press = (key: string): boolean => {
+    const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
+    if (!shown.length) return false;
+    if (step) setAt((at + step + shown.length) % shown.length);
+    else if (key === "Escape") setHidden(choices);
+    else if (key === "Enter" || key === "Tab") take(at);
+    else return false;
+    return true;
+  };
+  return { shown, at, press };
+}
+
 /** What fits what is being typed. The field itself handles the keys. */
-export function Completions<C extends { label: string; detail?: string }>(props: {
-  choices: C[];
-  at: number;
-  take: (choice: C) => void;
-}) {
-  const { choices, at, take } = props;
+export function Completions({ choices, at, take }: { choices: Choice[]; at: number; take: (choice: number) => void }) {
   if (!choices.length) return null;
   return (
     <div className="completions" role="listbox" aria-label="Completions">
-      {choices.map((choice, index) => (
+      {choices.map(({ label, detail }, index) => (
         <button
-          key={choice.label}
+          key={index}
           type="button"
           role="option"
           aria-selected={index === at}
           className={index === at ? "option at" : "option"}
           // The text keeps the focus, and a phone its keyboard.
           onPointerDown={(event) => event.preventDefault()}
-          onClick={() => take(choice)}
+          onClick={() => take(index)}
           ref={(shown) => (index === at ? shown?.scrollIntoView({ block: "nearest" }) : undefined)}
         >
-          <span>{choice.label}</span>
-          {choice.detail && <span className="dim">{choice.detail}</span>}
+          <span>{label}</span>
+          {detail && <span className="dim">{detail}</span>}
         </button>
       ))}
     </div>

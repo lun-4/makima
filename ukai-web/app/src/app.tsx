@@ -3,30 +3,27 @@
 
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Daemon } from "./daemon.ts";
+import type { Project } from "./generated/core.ts";
 import look from "./generated/look.ts";
-import type { NodeInfo, ProjectInfo } from "./generated/ukai.ts";
-import { NO_RELAY, Phone, readTicket } from "./phone.ts";
-import { textOf } from "./rpc.ts";
-import { useStore } from "./ui/store.ts";
-import { Thread } from "./thread.ts";
-import { Machines, Projects, Threads } from "./ui/lists.tsx";
+import { type Program, Shell, loadProgram, textOf } from "./shell.ts";
+import type { Told } from "./store.ts";
+import { Machines, Projects, Revoking, Threads } from "./ui/lists.tsx";
 import { New } from "./ui/new.tsx";
-import { Confirm, Pick, type Question, size, useSeconds } from "./ui/parts.tsx";
+import { Confirm, Pick, type Question, secondsSince, size, useSeconds } from "./ui/parts.tsx";
 import { ThreadView } from "./ui/thread.tsx";
+import { ShellContext, useNames, useShell, useView } from "./ui/use.ts";
+
+/** Before a new core takes the place of one that ended. */
+const AGAIN_MS = 1000;
+const NOTICE_MS = 6000;
+const ERROR_MS = 15_000;
 
 const behind = decodeURIComponent(location.hash.slice(1));
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
-const code = /^login=([0-9a-f]+)$/.exec(behind)?.[1];
-const ticket = readTicket(behind);
-const isLocal = ["127.0.0.1", "localhost"].includes(location.hostname);
-const isPhone = !code && (ticket !== undefined || Phone.stored("") !== undefined || !isLocal);
 
 for (const [name, color] of Object.entries({ background: look.background, foreground: look.foreground })) {
   document.documentElement.style.setProperty(`--${name}`, `rgb(${color.join(" ")})`);
 }
-
-const daemon = new Daemon(isPhone);
 
 type View = { tab: "threads" | "projects" | "machines"; open?: { new: string | null } | { thread: string } };
 const TABS: [View["tab"], string][] = [
@@ -36,7 +33,7 @@ const TABS: [View["tab"], string][] = [
 ];
 
 /** What is on screen, so that the phone's back button works. */
-function useView(): [View, (view: View) => void] {
+function useRoute(): [View, (view: View) => void] {
   const [view, setView] = useState<View>((history.state as View | null) ?? { tab: "threads" });
   useEffect(() => {
     const back = (event: PopStateEvent) => setView((event.state as View | null) ?? { tab: "threads" });
@@ -50,28 +47,18 @@ function useView(): [View, (view: View) => void] {
   return [view, go];
 }
 
-function Enroll() {
+function Enroll({ hasTicket, problem, isBusy }: { hasTicket: boolean; problem: string | null; isBusy: boolean }) {
+  const shell = useShell();
+  const own = useView(({ name }) => name);
   const [text, setText] = useState("");
-  const [name, setName] = useState(daemon.name);
-  const [problem, setProblem] = useState("");
-  const [busy, setBusy] = useState(false);
-  const found = readTicket(text) ?? ticket;
-  const trouble = found && !found.relay ? NO_RELAY : problem;
-  const enroll = () => {
-    if (!found || busy) return;
-    setBusy(true);
-    setProblem("");
-    daemon.rename(name);
-    daemon.enroll(found).catch((error) => {
-      setBusy(false);
-      setProblem(textOf(error));
-    });
-  };
+  const [name, setName] = useState(own);
+  const ticket = text.trim() || shell.text;
+  const trouble = (ticket && shell.ticketProblem(ticket)) || problem;
   return (
     <main className="gate">
       <h1>ukai</h1>
       <p>Make this phone one of your devices, and use the threads of all your machines from here.</p>
-      {!ticket?.relay && (
+      {!hasTicket && (
         <>
           <p className="dim">
             Run <code>makima ukai invite</code> on one of your machines and scan the code, or paste its text:
@@ -88,122 +75,20 @@ function Enroll() {
           {trouble}
         </p>
       )}
-      <button type="button" className="good" disabled={!found?.relay || busy} onClick={enroll}>
-        {busy ? "Connecting…" : "Connect"}
+      <button type="button" className="good" disabled={!ticket || isBusy} onClick={() => shell.enroll(text, name)}>
+        {isBusy ? "Connecting…" : "Connect"}
       </button>
       <p className="dim">Whoever has this phone can run commands on your machines. If you lose it, revoke it.</p>
     </main>
   );
 }
 
-function Gate({ reason }: { reason: string }) {
-  if (isPhone) {
-    return reason ? (
-      <main className="gate">
-        <h1>ukai</h1>
-        <p role="alert">{reason}</p>
-        <button
-          type="button"
-          onClick={() => {
-            Phone.forget();
-            location.reload();
-          }}
-        >
-          Start over with a new code
-        </button>
-      </main>
-    ) : (
-      <Enroll />
-    );
-  }
-  return (
-    <main className="gate">
-      <h1>ukai</h1>
-      {reason && <p role="alert">{reason}</p>}
-      <p>
-        This browser is not logged in. Run <code>makima ukai web</code> and open the address that it prints.
-      </p>
-    </main>
-  );
-}
-
-function Contact() {
-  const { contact } = daemon;
-  useSeconds(contact.kind === "lost");
-  if (contact.kind !== "lost") return null;
-  const seconds = Math.floor((Date.now() - contact.since) / 1000);
-  return (
-    <p className="trouble" role="alert">
-      No connection to your {isPhone ? "machines" : "daemon"} for {seconds} s: {contact.reason}. Trying again.
-    </p>
-  );
-}
-
-/** One thread at a time is followed, as each one costs a connection. */
-function useThread(id: string | undefined): Thread | undefined {
-  const [thread, setThread] = useState<Thread>();
-  const known = id !== undefined && daemon.thread(id) !== undefined;
-  useEffect(() => {
-    const info = id === undefined ? undefined : daemon.thread(id);
-    if (!known || !info) return;
-    const opened = new Thread(daemon, info);
-    setThread(opened);
-    return () => {
-      opened.leave();
-      setThread(undefined);
-    };
-  }, [id, known]);
-  return thread?.id === id ? thread : undefined;
-}
-
-/** What the open thread wants of the page around it. */
-function Following({ thread, go }: { thread: Thread; go: (view: View) => void }) {
-  const { wants, windowTitle, info } = useStore(thread);
-  useEffect(() => {
-    if (!wants) return;
-    thread.wants = undefined;
-    const project = thread.info?.project ?? null;
-    go({ tab: "threads", open: wants === "new" ? { new: project } : wants });
-  });
-  const title = windowTitle || info?.title;
-  useEffect(() => {
-    document.title = title ? `${title} · ukai` : "ukai";
-    return () => {
-      document.title = "ukai";
-    };
-  }, [title]);
-  return null;
-}
-
-function App() {
-  useStore(daemon);
-  const [view, go] = useView();
-  const [ask, setAsk] = useState<Question>();
-  const [copying, setCopying] = useState<ProjectInfo>();
-  const open = view.open;
-  const thread = useThread(open && "thread" in open ? open.thread : undefined);
-  useEffect(() => {
-    const wake = () => {
-      if (document.visibilityState !== "visible") return;
-      daemon.nudge();
-      thread?.nudge();
-    };
-    document.addEventListener("visibilitychange", wake);
-    addEventListener("online", wake);
-    return () => {
-      document.removeEventListener("visibilitychange", wake);
-      removeEventListener("online", wake);
-    };
-  }, [thread]);
-  const { said } = daemon;
-  useEffect(() => {
-    if (!said) return;
-    const timer = setTimeout(() => daemon.hush(), said.bad ? 15_000 : 6000);
-    return () => clearTimeout(timer);
-  }, [said]);
-
-  if (daemon.contact.kind === "out") return <Gate reason={daemon.contact.reason} />;
-  if (daemon.contact.kind === "looking") {
+function Gate() {
+  const shell = useShell();
+  const contact = useView(({ contact }) => contact);
+  const isOut = typeof contact === "object" && "out" in contact;
+  const reason = typeof contact === "object" && "refused" in contact ? contact.refused.reason : undefined;
+  if (contact === "connecting") {
     return (
       <main className="gate">
         <h1>ukai</h1>
@@ -211,29 +96,127 @@ function App() {
       </main>
     );
   }
+  if (!shell.isServed && !reason) {
+    const { has_ticket, problem } = isOut ? contact.out : { has_ticket: true, problem: null };
+    return <Enroll hasTicket={has_ticket} problem={problem} isBusy={!isOut} />;
+  }
+  return (
+    <main className="gate">
+      <h1>ukai</h1>
+      {reason && <p role="alert">{reason}</p>}
+      {shell.isServed ? (
+        <p>
+          This browser is not logged in. Run <code>makima ukai web</code> and open the address that it prints.
+        </p>
+      ) : (
+        <button type="button" onClick={() => shell.act("forget")}>
+          Start over with a new code
+        </button>
+      )}
+    </main>
+  );
+}
+
+function Contact() {
+  const { isServed } = useShell();
+  const contact = useView(({ contact }) => contact);
+  const lost = typeof contact === "object" && "lost" in contact ? contact.lost : undefined;
+  useSeconds(lost !== undefined);
+  if (!lost) return null;
+  return (
+    <p className="trouble" role="alert">
+      No connection to your {isServed ? "daemon" : "machines"} for {secondsSince(lost.since)} s: {lost.reason}. Trying
+      again.
+    </p>
+  );
+}
+
+function Notice({ notice, open }: { notice: Told; open: ((thread: string) => void) | undefined }) {
+  const { store } = useShell();
+  const { id, text, is_error, thread } = notice;
+  useEffect(() => {
+    const timer = setTimeout(() => store.hush(id), is_error ? ERROR_MS : NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [store, id, is_error]);
+  return (
+    <div className={is_error ? "said bad" : "said"} role={is_error ? "alert" : "status"}>
+      <span className="pre">{text}</span>
+      {thread && open && (
+        <button type="button" onClick={() => open(thread)}>
+          Open
+        </button>
+      )}
+      <button type="button" className="quiet" aria-label="Dismiss" onClick={() => store.hush(id)}>
+        ✕
+      </button>
+    </div>
+  );
+}
+
+/** Tells the core whenever the user or the network is back, and when the page goes. */
+function useAwake(shell: Shell): void {
+  useEffect(() => {
+    const wake = () => {
+      if (document.visibilityState === "visible") shell.give("awake");
+    };
+    // What was typed last is saved with it.
+    const sleep = () => shell.give("asleep");
+    shell.give("awake");
+    document.addEventListener("visibilitychange", wake);
+    addEventListener("online", wake);
+    addEventListener("pageshow", wake);
+    addEventListener("pagehide", sleep);
+    return () => {
+      document.removeEventListener("visibilitychange", wake);
+      removeEventListener("online", wake);
+      removeEventListener("pageshow", wake);
+      removeEventListener("pagehide", sleep);
+    };
+  }, [shell]);
+}
+
+function App() {
+  const shell = useShell();
+  const nameOf = useNames();
+  const [view, go] = useRoute();
+  const [ask, setAsk] = useState<Question>();
+  const [copying, setCopying] = useState<Project>();
+  const { open } = view;
+  const shownThread = open && "thread" in open ? open.thread : undefined;
+  const isKnown = useView(({ has_lists, contact }) => has_lists || (typeof contact === "object" && "lost" in contact));
+  const warning = useView(({ warning }) => warning);
+  const machines = useView(({ machines }) => machines);
+  const notices = useView(({ notices }) => notices);
+  const place = useView(({ go }) => go);
+  const project = useView(({ threads }) => threads.find(({ id }) => id === shownThread)?.project ?? null);
+  useAwake(shell);
+  useEffect(() => {
+    if (!place) return;
+    shell.store.went();
+    go({ tab: "threads", open: place === "new_thread" ? { new: project } : place.thread });
+  }, [place]);
+
+  if (!isKnown) return <Gate />;
   const list = () => go({ tab: view.tab });
   const show = (id: string) => go({ tab: "threads", open: { thread: id } });
-  const copyTo = async (project: ProjectInfo, to: string) => {
+  const copyTo = async ({ id, name }: Project, to: string) => {
     try {
-      const plan = await daemon.ask("_ukai/transfer/plan", { project: project.id, to, from: null });
-      const start = () =>
-        void daemon.tell("_ukai/transfer/start", { project: project.id, to, from: plan.from });
+      const plan = await shell.ask("_ukai/transfer/plan", { project: id, to, from: null });
       setAsk({
-        title: `Copy ${project.name} to ${daemon.machine(to)}?`,
+        title: `Copy ${name} to ${nameOf(to)}?`,
         text: [
-          `${plan.files} files, ${size(plan.bytes)}, from ${daemon.machine(plan.from)} to ${plan.path}`,
+          `${plan.files} files, ${size(plan.bytes)}, from ${nameOf(plan.from)} to ${plan.path}`,
           ...plan.warnings,
           plan.confirm ?? "",
         ].filter(Boolean),
         yes: "Copy",
-        then: start,
+        then: () => void shell.do("_ukai/transfer/start", { project: id, to, from: plan.from }),
       });
     } catch (error) {
-      daemon.complain(error);
+      shell.complain(error);
     }
   };
-  const hasIt = ({ primary, copies }: ProjectInfo, node: NodeInfo) =>
-    primary.machine === node.id || copies.some((copy) => copy.place.machine === node.id);
+  const hasIt = ({ machine, copies }: Project, id: string) => machine === id || copies.some((copy) => copy.machine === id);
   return (
     <>
       <div className={open ? "app opened" : "app"}>
@@ -257,65 +240,36 @@ function App() {
             </button>
           </header>
           <Contact />
-          {daemon.warning && <p className="warning">{daemon.warning}</p>}
+          {warning && <p className="warning">{warning}</p>}
           <div className="scroll">
-            {view.tab === "threads" && <Threads daemon={daemon} open={show} shown={thread?.id} ask={setAsk} />}
+            {view.tab === "threads" && <Threads open={show} shown={shownThread} ask={setAsk} />}
             {view.tab === "projects" && (
               <Projects
-                daemon={daemon}
                 ask={setAsk}
                 copyTo={setCopying}
                 start={(project) => go({ tab: "projects", open: { new: project } })}
               />
             )}
-            {view.tab === "machines" && <Machines daemon={daemon} ask={setAsk} />}
+            {view.tab === "machines" && <Machines ask={setAsk} />}
           </div>
         </nav>
         <main className="main">
-          {open && "new" in open && (
-            <New
-              key={open.new ?? ""}
-              daemon={daemon}
-              project={open.new ?? undefined}
-              ask={setAsk}
-              started={show}
-              back={list}
-            />
-          )}
-          {open && "thread" in open && thread && (
-            <ThreadView key={thread.id} thread={thread} back={list} ask={setAsk} />
-          )}
-          {open && "thread" in open && !thread && (
-            <div className="gate">
-              <p>This thread is not there.</p>
-              <button type="button" onClick={list}>
-                Back
-              </button>
-            </div>
-          )}
+          {open && "new" in open && <New project={open.new} back={list} />}
+          {shownThread !== undefined && <ThreadView key={shownThread} id={shownThread} back={list} ask={setAsk} />}
           {!open && <p className="empty">Open a thread, or start a new one.</p>}
         </main>
       </div>
-      {thread && <Following key={thread.id} thread={thread} go={go} />}
-      {said && (
-        <div className={said.bad ? "said bad" : "said"} role={said.bad ? "alert" : "status"}>
-          <span className="pre">{said.text}</span>
-          {said.thread && said.thread.id !== thread?.id && (
-            <button type="button" onClick={() => said.thread && show(said.thread.id)}>
-              Open
-            </button>
-          )}
-          <button type="button" className="quiet" aria-label="Dismiss" onClick={() => daemon.hush()}>
-            ✕
-          </button>
-        </div>
-      )}
+      <div className="notices">
+        {notices.map((notice) => (
+          <Notice key={notice.id} notice={notice} open={notice.thread === shownThread ? undefined : show} />
+        ))}
+      </div>
       {copying && (
         <Pick
           title={`Copy ${copying.name} to`}
-          options={daemon.nodes
-            .filter((node) => node.online && !node.client_only && !hasIt(copying, node))
-            .map((node) => ({ key: node.id, label: node.name }))}
+          options={machines
+            .filter(({ id, is_online, is_client }) => is_online && !is_client && !hasIt(copying, id))
+            .map(({ id, name }) => ({ key: id, label: name }))}
           pick={(to) => {
             setCopying(undefined);
             void copyTo(copying, to);
@@ -323,17 +277,49 @@ function App() {
           close={() => setCopying(undefined)}
         />
       )}
+      <Revoking />
       {ask && <Confirm ask={ask} close={() => setAsk(undefined)} />}
     </>
   );
 }
 
-daemon.logIn(code);
+/** Keeps a core running. What the user would miss of one that ended is stored. */
+function Page() {
+  const [shell, setShell] = useState<Shell>();
+  const [problem, setProblem] = useState<string>();
+  useEffect(() => {
+    const begin = async (program: Program, text: string) => {
+      const again = (reason: string) => {
+        console.error(`the core ended: ${reason}`);
+        setTimeout(() => void begin(program, "").catch(fail), AGAIN_MS);
+      };
+      setShell(await Shell.start(program, text, again));
+    };
+    const fail = (error: unknown) => setProblem(textOf(error));
+    loadProgram()
+      .then((program) => begin(program, behind))
+      .catch(fail);
+  }, []);
+  if (problem !== undefined) {
+    return (
+      <main className="gate">
+        <h1>ukai</h1>
+        <p role="alert">The page cannot start: {problem}</p>
+      </main>
+    );
+  }
+  return shell && (
+    <ShellContext value={shell}>
+      <App />
+    </ShellContext>
+  );
+}
+
 const root = document.getElementById("root");
 if (root) {
   createRoot(root).render(
     <StrictMode>
-      <App />
+      <Page />
     </StrictMode>,
   );
 }

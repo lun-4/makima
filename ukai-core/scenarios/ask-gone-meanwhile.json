@@ -1,7 +1,6 @@
 {
   "about": "an ask that does not come again was settled while the link was gone",
   "behaviour": ["asks-7"],
-  "fails_today": {"web": "takes both away with the link"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

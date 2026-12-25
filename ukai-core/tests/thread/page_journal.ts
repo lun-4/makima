@@ -1,5 +1,6 @@
-// The conversation of each agent, put together from the records of a thread's journal. Worker and
-// daemon send the same records, so a thread reads the same with a worker and without one.
+// How the web page read journals before it ran the core: the conversation of each agent, put together
+// from the records. `journals.rs` compares the core with it, since two that were written apart rarely
+// have the same mistake.
 
 import type {
   ContentBlock,
@@ -10,7 +11,7 @@ import type {
   StoredStateRecord,
   StoredTokenUsage,
   TokenUsage,
-} from "./generated/records.ts";
+} from "../../../ukai-web/app/src/generated/records.ts";
 
 export type StoredMessage = Message;
 export type JournalRecord = SessionRecord<StoredMessage, TokenUsage, unknown>;
@@ -264,42 +265,4 @@ function shown(id: string, message: StoredMessage, generation: number | undefine
         return [];
     }
   });
-}
-
-/** Where a replay goes on after a lost link: only where everything that came is saved for sure. */
-export class Cursor {
-  logVersion: number | undefined;
-  #next: number | undefined;
-  #saved: number | undefined;
-  #startingOver = false;
-
-  started(after: number | undefined): void {
-    this.#saved = after;
-    this.#next = after === undefined ? undefined : after + 1;
-    this.#startingOver = after === undefined;
-  }
-
-  received(ord: number | undefined, live: boolean): void {
-    if (live) {
-      if (this.#next !== undefined) this.#next += 1;
-      return;
-    }
-    this.#saved = ord;
-    this.#next = ord === undefined ? undefined : ord + 1;
-  }
-
-  caughtUp(logVersion: number | undefined, next: number | undefined): void {
-    this.logVersion = logVersion;
-    this.#next = next;
-    this.#startingOver = false;
-  }
-
-  saved(ord: number): void {
-    this.#saved = ord;
-  }
-
-  after(): number | undefined {
-    if (this.#saved === undefined || this.#startingOver) return undefined;
-    return this.#next === this.#saved + 1 ? this.#saved : undefined;
-  }
 }

@@ -34,7 +34,7 @@ pub use self::{
         Attachment, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, SHUTTING_DOWN,
         ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
     },
-    web::{CONTENT_POLICY, LOGIN_LIFETIME, WRONG_HOST, WRONG_ORIGIN},
+    web::{CONTENT_POLICY, LOGIN_LIFETIME, SERVER, WRONG_HOST, WRONG_ORIGIN},
     worker::WorkerError,
 };
 pub use starting::{INTERRUPTED, STILL_COPYING, TOO_MANY_PROMPTS};

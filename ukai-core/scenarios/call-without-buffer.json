@@ -1,7 +1,6 @@
 {
   "about": "a call that prints without a drawing shows its last lines",
   "behaviour": ["items-8"],
-  "fails_today": {"web": "shows the first 12 lines"},
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [

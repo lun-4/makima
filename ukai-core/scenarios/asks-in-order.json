@@ -1,7 +1,6 @@
 {
   "about": "several asks wait in the order they came, and one that comes again is there once",
   "behaviour": ["asks-8"],
-  "fails_today": {"web": "puts the one that came again last", "app": "puts the one that came again last"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

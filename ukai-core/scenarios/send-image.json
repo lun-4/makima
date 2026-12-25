@@ -1,7 +1,6 @@
 {
   "about": "images go before the text, and an image alone is a message",
   "behaviour": ["image-1", "send-7"],
-  "fails_today": {"app": "cannot add images"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

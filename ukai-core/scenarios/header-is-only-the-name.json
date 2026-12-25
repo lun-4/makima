@@ -1,7 +1,6 @@
 {
   "about": "a worker that only knows the name of a tool does not take a better header away",
   "behaviour": ["items-7"],
-  "fails_today": {"web": "every call reads \"bash bash\" once it was on screen"},
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [

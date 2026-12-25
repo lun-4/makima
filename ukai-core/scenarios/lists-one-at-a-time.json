@@ -1,7 +1,6 @@
 {
   "about": "changes that come while a list is asked for make one more request, after the answer",
   "behaviour": ["lists-2"],
-  "fails_today": {"web": "asks once for every change"},
   "steps": [
     {"include": "parts/lists.json"},
     {"on": "main", "say": {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "threads_changed"}}},

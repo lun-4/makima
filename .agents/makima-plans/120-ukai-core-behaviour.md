@@ -36,6 +36,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **lists-4** News are told as `title: body`, or the title alone. Not over the thread that they are about. *T drops those. W and A show them, and A leaves ": " behind an empty body.*
 - **lists-5** An error in place of a list changes nothing. *A gives up the whole link. New.*
 - **lists-6** To stop or delete a thread goes to its machine. An error is told.
+- **lists-7** Once a machine is shut out, a notice says so with its name. An error is told.
 
 ## Start
 
@@ -177,7 +178,7 @@ Found bugs worth a fix in today's clients, if the core takes long: stop-1 and se
 
 ## The scenarios
 
-122 files. A client passes one if every step holds. Today's page passes 75 of them. `fails_today` names who does not and how. For `web` this was played, for `app` only read. All 122 passed on a throwaway page that was patched to do what this says, so no two of them contradict each other.
+122 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
 
 The messages are recordings of real daemons and workers (`tests/daemon_workers`), some with one field changed. Records, ids and order are as they came. The Rust types read all of them and write them back the same, but for the four that are unknown on purpose (`from_the_future`). That check was a throwaway test.
 
@@ -186,7 +187,7 @@ The messages are recordings of real daemons and workers (`tests/daemon_workers`)
 | `about`, `behaviour` | one sentence, and the ids above |
 | `over: "net"` | the client dials machines. Otherwise it has a daemon that takes its streams |
 | `stored` | what an enrolled device kept: `key`, `first`, `relay`, `machines` |
-| `fails_today`, `taste` | see above |
+| `taste` | see above |
 | `steps` | one after the other. After each, everything that follows from it has happened |
 
 Every step is one of these. Time passes only with `wait`.
@@ -194,7 +195,7 @@ Every step is one of these. Time passes only with `wait`.
 | Step | |
 |---|---|
 | `{"include": file}` | the steps in that file |
-| `{"user": ..}` | what the user does. `Action` in `ukai-web/app/tests/client.ts` lists them |
+| `{"user": ..}` | what the user does. `ukai-core/tests/scenarios/client.rs` has all of it |
 | `{"wait": ms}` | |
 | `{"see": view}`, `{"see_no": path}` | a part of what the user sees. Fields that are not named may be anything. A list has exactly these entries. `{"has": text}` is a text with that in it. `notices` are all since the last look at them |
 | `{"on": s, "expect": m, "as": a}` | the client sent a message with these fields on stream `s`, and not those in `without`. It is used up. The order among several does not count. The first one gives a new stream its name |
@@ -211,7 +212,7 @@ Every step is one of these. Time passes only with `wait`.
 | `{"image": name, "is": "read"}` or `"failed"` | a picture that was still being read |
 | `{"keys": n}` | the client has used so many keys |
 
-`node --test ukai-web/app/tests/*.test.ts` plays them. `client.ts` there is the only file that knows today's page, and `world.ts` has the daemon, the network and time. A scenario that is marked and passes makes the run fail, so marks cannot get old. The form for a new thread is a React component and cannot run there, so `client.ts` stands in for it: the `start-*` scenarios show that they can be played, and nothing about the page.
+`cargo nextest run -p ukai-core -p ukai-core-host` plays them.
 
 ## Questions for luna
 

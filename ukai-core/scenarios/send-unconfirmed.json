@@ -1,7 +1,6 @@
 {
   "about": "the link breaks before the worker said that it has the message: it is back, with a warning",
   "behaviour": ["send-3"],
-  "fails_today": {"web": "the text is only in the notice"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

@@ -1,7 +1,6 @@
 {
   "about": "a waiting message is taken back into the empty field, with its images",
   "behaviour": ["queue-3"],
-  "fails_today": {"app": "loses the images"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

@@ -1,45 +1,46 @@
 // What an agent asks. Every client of the thread shows it, and the first answer counts.
 
 import { useState } from "react";
-import type { PermissionAnswer, PermissionOptionKind } from "../generated/makima.ts";
-import type { Ask, Thread } from "../thread.ts";
-import { questionsOf } from "../question.ts";
+import type { Ask, PermissionChoice } from "../generated/core.ts";
 import { Markdown } from "./text.tsx";
+import type { Here } from "./thread.tsx";
 
-const ANSWERS: [string, PermissionOptionKind, PermissionAnswer, string][] = [
-  ["Allow", "allow_once", { type: "allow_once" }, "good"],
-  ["For this thread", "allow_always", { type: "allow_session" }, ""],
-  ["Always in this project", "allow_always", { type: "allow_always_project" }, ""],
-  ["Always", "allow_always", { type: "allow_always_global" }, ""],
-  ["Deny", "reject_once", { type: "deny" }, "bad"],
-];
+type Of<Kind extends string> = Extract<Ask, Record<Kind, unknown>>[Kind];
 
-function Permission({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: "permission" }> }) {
-  const { tool, scopes } = ask.params._meta;
+const CHOICES: Record<Extract<PermissionChoice, string>, [label: string, look: string]> = {
+  allow_once: ["Allow", "good"],
+  allow_thread: ["For this thread", ""],
+  allow_project: ["Always in this project", ""],
+  allow_always: ["Always", ""],
+  deny: ["Deny", "bad"],
+};
+
+function Permission({ here, ask }: { here: Here; ask: Of<"permission"> }) {
+  const { id, from, tool, scope, choices } = ask;
   const [guidance, setGuidance] = useState("");
-  const give = (option: PermissionOptionKind, answer: PermissionAnswer) =>
-    thread.answer(ask, {
-      outcome: { outcome: "selected", optionId: option },
-      _meta: { answer },
-    });
+  const give = (choice: PermissionChoice) => here.tell({ permit: { ask: id, choice } });
   return (
     <>
       <p>
-        <strong>{tool}</strong> wants to run{ask.from ? ` for ${ask.from}` : ""}:
+        <strong>{tool}</strong> wants to run{from ? ` for ${from}` : ""}:
       </p>
-      <pre className="scopes">{scopes.length ? scopes.join("\n") : ask.params.toolCall.title}</pre>
+      <pre className="scopes">{scope}</pre>
       <div className="choices">
-        {ANSWERS.map(([label, option, answer, look]) => (
-          <button key={label} type="button" className={look} onClick={() => give(option, answer)}>
-            {label}
-          </button>
-        ))}
+        {choices.map((choice) => {
+          if (typeof choice !== "string") return null;
+          const [label, look] = CHOICES[choice];
+          return (
+            <button key={choice} type="button" className={look} onClick={() => give(choice)}>
+              {label}
+            </button>
+          );
+        })}
       </div>
       <form
         className="line"
         onSubmit={(event) => {
           event.preventDefault();
-          if (guidance.trim()) give("reject_once", { type: "deny_with_guidance", guidance });
+          if (guidance.trim()) give({ deny_with_guidance: { guidance } });
         }}
       >
         <input
@@ -56,15 +57,14 @@ function Permission({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind:
   );
 }
 
-function Questions({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: "question" }> }) {
-  const questions = questionsOf(ask.params.questions);
+function Questions({ here, ask: { id, questions } }: { here: Here; ask: Of<"question"> }) {
   const [chosen, setChosen] = useState<string[][]>(() => questions.map(() => []));
   const [own, setOwn] = useState<string[]>(() => questions.map(() => ""));
   const answers = questions.map((_, index) => {
     const text = own[index]?.trim();
     return [...(chosen[index] ?? []), ...(text ? [text] : [])];
   });
-  const send = (given: string[][]) => thread.answer(ask, { answer: { answers: given } });
+  const send = (answers: string[][] | null) => here.tell({ answer: { ask: id, answers } });
   const choose = (index: number, label: string, many: boolean) => {
     const before = chosen[index] ?? [];
     const now = before.includes(label) ? before.filter((other) => other !== label) : [...before, label];
@@ -77,11 +77,11 @@ function Questions({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: 
     <>
       {!questions.length && <p>This question cannot be shown.</p>}
       {questions.map((question, index) => {
-        const { many } = question;
+        const { takes_many: many } = question;
         return (
           <fieldset key={index}>
             <legend>
-              <Markdown text={question.question} />
+              <Markdown text={question.text} />
             </legend>
             <div className="options">
               {question.options.map(({ label, description }) => {
@@ -128,7 +128,7 @@ function Questions({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: 
         >
           Answer
         </button>
-        <button type="button" onClick={() => thread.answer(ask, { answer: { dismissed: true } })}>
+        <button type="button" onClick={() => send(null)}>
           Dismiss
         </button>
       </div>
@@ -136,19 +136,16 @@ function Questions({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: 
   );
 }
 
-/** The agent waits until the user has logged in, which this page cannot see. */
-function Login({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: "login" }> }) {
+/** Something that this page cannot see. */
+function Elsewhere({ here, ask: { id, text } }: { here: Here; ask: Of<"other"> }) {
   return (
     <>
-      <p>
-        The provider refused the login of {thread.daemon.machine(thread.info?.machine ?? "")}. Log in
-        again on that machine, with <code>makima auth login</code>. Then try again here.
-      </p>
+      <p>{text}</p>
       <div className="choices">
-        <button type="button" className="good" onClick={() => thread.answer(ask, null)}>
+        <button type="button" className="good" onClick={() => here.tell({ done: { ask: id } })}>
           Try again
         </button>
-        <button type="button" onClick={() => thread.cancel()}>
+        <button type="button" onClick={() => here.tell("stop")}>
           Stop
         </button>
       </div>
@@ -156,27 +153,41 @@ function Login({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: "log
   );
 }
 
-export function Asks({ thread }: { thread: Thread }) {
-  const [ask] = thread.asks;
-  if (!ask) {
-    return thread.answered ? (
-      <p className="answered" role="status">
-        {thread.answered}
-      </p>
-    ) : null;
-  }
-  const more = thread.asks.length - 1;
-  const titles = { permission: "Permission", question: "Question", login: "Login needed" };
+function Head({ title, from, more }: { title: string; from?: string | null; more: number }) {
   return (
-    <section className="ask" aria-label={titles[ask.kind]} key={ask.key}>
-      <h3>
-        {titles[ask.kind]}
-        {ask.kind !== "permission" && ask.from && ` from ${ask.from}`}
-        {more > 0 && <span className="dim"> and {more} more</span>}
-      </h3>
-      {ask.kind === "permission" && <Permission thread={thread} ask={ask} />}
-      {ask.kind === "question" && <Questions thread={thread} ask={ask} />}
-      {ask.kind === "login" && <Login thread={thread} ask={ask} />}
+    <h3>
+      {title}
+      {from && ` from ${from}`}
+      {more > 0 && <span className="dim"> and {more} more</span>}
+    </h3>
+  );
+}
+
+export function Asks({ here }: { here: Here }) {
+  const { asks } = here.thread;
+  const [ask] = asks;
+  if (!ask) return null;
+  const more = asks.length - 1;
+  if ("permission" in ask) {
+    return (
+      <section className="ask" aria-label="Permission" key={ask.permission.id}>
+        <Head title="Permission" more={more} />
+        <Permission here={here} ask={ask.permission} />
+      </section>
+    );
+  }
+  if ("question" in ask) {
+    return (
+      <section className="ask" aria-label="Question" key={ask.question.id}>
+        <Head title="Question" from={ask.question.from} more={more} />
+        <Questions here={here} ask={ask.question} />
+      </section>
+    );
+  }
+  return (
+    <section className="ask" aria-label="Needs you" key={ask.other.id}>
+      <Head title="Needs you" from={ask.other.from} more={more} />
+      <Elsewhere here={here} ask={ask.other} />
     </section>
   );
 }

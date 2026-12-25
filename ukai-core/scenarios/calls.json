@@ -1,7 +1,6 @@
 {
   "about": "of two calls at once, each shows how it goes",
   "behaviour": ["items-6", "items-7", "items-8"],
-  "fails_today": {"web": "the first call looks as if it runs until both are done"},
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [

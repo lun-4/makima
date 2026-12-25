@@ -1,7 +1,6 @@
 {
   "about": "the worker asks its client to rename the thread, and gets an answer",
   "behaviour": ["plugin-1"],
-  "fails_today": {"app": "refuses, so that /rename fails"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

@@ -1,7 +1,7 @@
-//! Random journals: they read the same as in `ukai-web/app/src/journal.ts`, and a screen that is
-//! told of them in steps has all of them in the end.
+//! Random journals: they read the same as in `page_journal.ts`, which the page had before it ran the
+//! core, and a screen that is told of them in steps has all of them in the end.
 //!
-//! The page differs on purpose in what the generator leaves out: messages without an agent before
+//! That one differs on purpose in what the generator leaves out: messages without an agent before
 //! the main one is known, a second agent without a parent, and records that cannot be read.
 
 use std::{
@@ -47,8 +47,7 @@ const SCENARIOS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scenarios");
 const KINDS: usize = 10;
 const ID: &str = "CiM7WjYTqWDzhkpJRaNin";
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/thread/journals.ts");
-const NEEDS_NODE: &str =
-    "this test reads journals with the page's code, and needs node 22.18 or newer";
+const NEEDS_NODE: &str = "this test reads journals with TypeScript, and needs node 22.18 or newer";
 
 #[derive(Clone, Debug)]
 enum Block {
@@ -350,7 +349,7 @@ fn read(records: &[Value]) -> Value {
         transcript.read(&mut Out::default(), &record.to_string());
     }
     let mut usage: Value = serde_json::from_str(&transcript.usage()).unwrap();
-    // The page leaves it out if there is none.
+    // `page_journal.ts` leaves it out if there is none.
     usage["total"]
         .as_object_mut()
         .unwrap()
@@ -377,7 +376,7 @@ fn read(records: &[Value]) -> Value {
 }
 
 #[test]
-fn random_journals_read_as_on_the_page() {
+fn random_journals_read_as_in_typescript() {
     let journals = journals();
     let node = Command::new(NODE)
         .arg(SCRIPT)

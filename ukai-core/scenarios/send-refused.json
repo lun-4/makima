@@ -1,7 +1,6 @@
 {
   "about": "a message that the worker refuses is back in the field, with the reason",
   "behaviour": ["send-2"],
-  "fails_today": {"web": "the text is only in the notice, which goes after a while"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

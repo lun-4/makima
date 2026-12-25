@@ -1,8 +1,8 @@
-// Reads journals with the page's code, for `journals.rs`. From stdin comes a list of journals, each
+// Reads journals with the code that the page had, for `journals.rs`. From stdin comes a list of journals, each
 // a list of records, and to stdout goes what each of them shows.
 
 import { readFileSync, writeSync } from "node:fs";
-import { type Item, Journal, type JournalRecord } from "../../../ukai-web/app/src/journal.ts";
+import { type Item, Journal, type JournalRecord } from "./page_journal.ts";
 
 const STDIN = 0;
 const STDOUT = 1;

@@ -1,5 +1,5 @@
 // Bundles src/ and puts it into ../dist. `node build.mjs <dir>` writes the plain files there instead,
-// with net.js and net.wasm, for a look at them without makima.
+// with those of the other parts, for a look at them without makima.
 import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -21,7 +21,7 @@ await build({
 });
 for (const file of ["index.html", "app.css"]) copyFileSync(join("src", file), join(out, file));
 if (plain) {
-  for (const file of ["net.js", "net.wasm"]) {
+  for (const file of ["ukai-core.wasm", "net.js", "net.wasm"]) {
     writeFileSync(join(out, file), gunzipSync(readFileSync(join("../dist", `${file}.gz`))));
   }
 } else {

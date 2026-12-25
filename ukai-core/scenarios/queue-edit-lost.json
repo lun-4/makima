@@ -1,7 +1,6 @@
 {
   "about": "the link breaks while a message is taken back: twice is better than not at all",
   "behaviour": ["queue-4"],
-  "fails_today": {"web": "says only that the connection was lost, and the message may be gone"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

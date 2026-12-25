@@ -1,7 +1,6 @@
 {
   "about": "a slash command that the user sends takes an old failure away",
   "behaviour": ["fail-1"],
-  "fails_today": {"web": "leaves it there"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

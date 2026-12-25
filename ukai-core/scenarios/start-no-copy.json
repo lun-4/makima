@@ -1,7 +1,6 @@
 {
   "about": "the primary is off and there is no copy: the form says why, and keeps the text",
   "behaviour": ["start-3", "start-4"],
-  "fails_today": {"app": "offers a choice of nothing"},
   "steps": [
     {"on": "main", "expect": {"method": "_ukai/nodes/list", "params": {}}, "as": "nodes"},
     {"on": "main", "answer": "nodes", "result": [{"id": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "name": "desk", "online": true, "this": false, "client_only": false}, {"id": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "name": "laptop", "online": true, "this": true, "client_only": false}]},

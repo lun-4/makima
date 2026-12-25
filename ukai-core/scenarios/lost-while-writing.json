@@ -1,7 +1,6 @@
 {
   "about": "a link breaks in the middle of an answer: what was missed is marked until the record comes",
   "behaviour": ["live-4", "follow-2", "link-3"],
-  "fails_today": {"web": "throws away what was there, and shows the rest without a sign"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},
