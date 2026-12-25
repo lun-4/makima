@@ -131,6 +131,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **stop-3** Nothing is stopped without a link, and a notice says so.
 - **stop-4** A message whose references are still being replaced was not sent yet. A stop takes it back, behind those that waited. *New.*
 - **stop-5** A message that a stop caught in the queue before anybody listed it comes back with the answer to its request, which says `dropped`. What came back out of the queue does not come a second time.
+- **stop-6** A stop that the worker did not confirm (`session/cancelled`) before the link broke may not have reached it, and a notice says so. What the stop took out of the queue is in the field, with the warning of send-3 for each message that nobody confirmed to be out. A thread that is left waits for the confirmation, for 30 seconds at most.
 
 ## Drafts, history
 

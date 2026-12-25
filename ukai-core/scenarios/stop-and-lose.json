@@ -9,6 +9,7 @@
     {"user": "stop"},
     {"on": "thread", "expect": {"method": "session/cancel", "params": {}}},
     {"on": "thread", "cut": "the machine hung up"},
-    {"see": {"thread": {"draft": {"text": "first waits\n\nsecond waits"}}}}
+    {"see": {"thread": {"draft": {"text": "first waits\n\nsecond waits"}}}},
+    {"see": {"notices": [{"text": {"has": "may not have stopped"}, "is_error": true}, {"text": {"has": "may have arrived"}, "is_error": true}]}}
   ]
 }

@@ -40,7 +40,11 @@ mod writers;
 #[path = "../../tests/thread/journals.rs"]
 mod journals;
 
-use std::{collections::BTreeMap, mem, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+    time::Duration,
+};
 
 use makima_protocol::{
     acp::{SESSION_CANCEL, SESSION_PROMPT},
@@ -103,6 +107,9 @@ use crate::{
 const LISTED_LIMIT: Duration = Duration::from_secs(2);
 /// As for the connection of the daemon part.
 const ALIVE_LIMIT: Duration = Duration::from_secs(4);
+/// How long a thread that the user left waits for a worker that does not confirm a stop.
+const STOP_LIMIT: Duration = Duration::from_secs(30);
+const UNCONFIRMED: &str = "The machine did not confirm the stop";
 const IDLE: &str = "idle";
 /// A message joins the turn that runs.
 const JOIN: &str = "join";
@@ -112,6 +119,7 @@ const CLOSED_THERE: &str = "Another client closed this thread";
 const OPENING: &str = "The thread is still being opened";
 const READ_ONLY: &str = "The folder of this thread is gone, so nothing can run there";
 const DROPPED: &str = "The agent was stopped or went back, and did not get your message";
+const MAY_GO_ON: &str = "The machine did not confirm the stop, so the agent may not have stopped. Look at the thread again.";
 const MAY_HAVE_ARRIVED: &str =
     "The link broke, and this may have arrived. Look before you send it again.";
 const LACKS_PICTURES: &str =
@@ -210,6 +218,8 @@ struct Thread {
     lost: Option<(Time, String)>,
     pauses: Pauses,
     alive_by: Option<Time>,
+    /// The link of a thread that was left ends then, if a stop is not confirmed.
+    stopped_by: Option<Time>,
     journal: Journal,
     /// From a replay that started over. It takes the place of the other one once it is complete.
     coming: Option<Journal>,
@@ -231,6 +241,8 @@ struct Thread {
     dialogs: Dialogs,
     /// Commands of the user that run, each with the agent that they are beside.
     shells: BTreeMap<String, String>,
+    /// Agents that the user stopped, and that the worker said nothing about yet.
+    stopping: BTreeSet<String>,
     last_shell: u32,
     /// To be on screen next.
     wanted: Option<Place>,
@@ -250,6 +262,7 @@ impl Thread {
             lost: None,
             pauses: Pauses::default(),
             alive_by: None,
+            stopped_by: None,
             journal: Journal::default(),
             coming: None,
             cursor: Cursor::default(),
@@ -267,6 +280,7 @@ impl Thread {
             surfaces,
             dialogs,
             shells: BTreeMap::new(),
+            stopping: BTreeSet::new(),
             last_shell: 0,
             wanted: None,
             told: Told::default(),
@@ -282,8 +296,13 @@ impl Thread {
         let is_held = composer.is_some_and(Composer::is_held);
         // The worker ends a command with the link of whoever runs it.
         let is_running = !self.shells.is_empty();
+        let is_stopping = !self.stopping.is_empty();
         self.is_ready()
-            && (is_held || is_running || !self.queue.is_settled() || self.surfaces.is_saving())
+            && (is_held
+                || is_running
+                || is_stopping
+                || !self.queue.is_settled()
+                || self.surfaces.is_saving())
     }
 
     /// The agent on screen, once one is known.
@@ -406,6 +425,7 @@ impl Thread {
     /// Everything that was asked is void.
     fn void(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
         self.alive_by = None;
+        self.stopped_by = None;
         self.coming = None;
         self.errands.clear();
         self.readings.clear();
@@ -420,6 +440,9 @@ impl Thread {
         self.items.lost();
         self.asks.lost();
         self.commands.lost();
+        if !mem::take(&mut self.stopping).is_empty() {
+            self.tell(turn, MAY_GO_ON.to_owned(), true);
+        }
         let returned = self.queue.lost();
         composer.take_back(turn.known, returned.messages);
         if returned.may_have_arrived {
@@ -620,7 +643,9 @@ impl Thread {
             }
             Heard::Notice { method, params } => {
                 // Whoever left only waits until the worker has everything, and its commands are over.
-                if !self.is_left || [SESSION_ADMITTED, SHELL_NEWS].contains(&method.as_str()) {
+                if !self.is_left
+                    || [SESSION_ADMITTED, SESSION_CANCELLED, SHELL_NEWS].contains(&method.as_str())
+                {
                     self.hear_notice(turn, composer, &method, &params);
                 }
             }
@@ -726,6 +751,8 @@ impl Thread {
             }
             SESSION_CANCELLED => {
                 if let Some(Stopped { agent, outcome }) = read(out, method, params) {
+                    self.stopping.remove(&agent);
+                    self.stopped_by.take_if(|_| self.stopping.is_empty());
                     if let Some(fence) = outcome.fence {
                         self.lives.stopped(&agent, fence);
                     }
@@ -1669,6 +1696,7 @@ impl Thread {
             },
         };
         self.notify(turn, &Call::new(SESSION_CANCEL, &cancel));
+        self.stopping.insert(agent.to_owned());
     }
 
     // Time and the screen
@@ -1679,6 +1707,7 @@ impl Thread {
             _ => None,
         };
         let of_link = of_step.into_iter().chain(self.alive_by);
+        let of_link = of_link.chain(self.stopped_by);
         let of_screen = self.surfaces.deadline().into_iter();
         let of_screen = of_screen.chain(self.attention.deadline());
         of_link.chain(of_screen).min()
@@ -1692,6 +1721,9 @@ impl Thread {
             let machine = info.map(|info| info.machine.as_str());
             let reason = turn.known.silence_of(machine);
             return self.lost(turn, composer, reason);
+        }
+        if self.stopped_by.is_some_and(is_over) {
+            return self.lost(turn, composer, UNCONFIRMED.to_owned());
         }
         match self.step {
             Step::Unlisted { until } if until.is_some_and(is_over) => {
@@ -1893,6 +1925,9 @@ impl Threads {
         turn.known.open_threads.remove(id);
         if let Some(mut thread) = self.open.remove(id) {
             thread.is_left = true;
+            if !thread.stopping.is_empty() {
+                thread.stopped_by = Some(turn.now.after(STOP_LIMIT));
+            }
             self.leaving.push(thread);
             self.sweep(turn);
         }

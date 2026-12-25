@@ -59,7 +59,7 @@ pub(crate) struct Waits {
 pub(crate) struct Returned {
     /// The oldest first.
     pub(crate) messages: Vec<Message>,
-    /// One of them was on its way to the worker.
+    /// One of them was on its way to the worker, or is still in its queue as far as anybody knows.
     pub(crate) may_have_arrived: bool,
     /// One of them had pictures that only the worker has.
     pub(crate) lacks_pictures: bool,
@@ -289,11 +289,13 @@ impl Queue {
         let has_more =
             |it: &Removing| matches!(it, Removing::Asked { waiting, .. } if waiting.pictures > 0);
         let lacks_pictures = self.removing.iter().flatten().any(has_more);
+        let is_asked = |it: &Removing| matches!(it, Removing::Asked { .. });
+        let may_still_wait = self.removing.iter().flatten().any(is_asked);
         let removing = mem::take(&mut self.removing).into_iter().flat_map(back);
         let mut messages: Vec<Message> = removing.collect();
         let sent = mem::take(&mut self.sent).into_values();
         let unconfirmed: Vec<Sent> = sent.filter(|sent| !sent.is_confirmed).collect();
-        let may_have_arrived = !unconfirmed.is_empty();
+        let may_have_arrived = may_still_wait || !unconfirmed.is_empty();
         messages.extend(unconfirmed.into_iter().map(|sent| sent.message));
         Returned {
             messages,
@@ -413,7 +415,8 @@ mod tests {
         queue.removed(gone, None);
         let expected = Returned {
             messages: vec![message(text)],
-            may_have_arrived: false,
+            // The worker did not say whether the other one is out of the queue.
+            may_have_arrived: true,
             lacks_pictures,
         };
         assert_eq!(queue.lost(), expected);

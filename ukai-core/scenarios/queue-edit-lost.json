@@ -9,6 +9,7 @@
     {"user": "edit_queued", "entry": {"submission": 4}},
     {"on": "thread", "expect": {"method": "_makima/queue/remove", "params": {"id": {"submission": 4}}}, "as": "gone"},
     {"on": "thread", "cut": "the machine hung up"},
-    {"see": {"thread": {"draft": {"text": "first waits"}}}}
+    {"see": {"thread": {"draft": {"text": "first waits"}}}},
+    {"see": {"notices": [{"text": {"has": "may have arrived"}, "is_error": true}]}}
   ]
 }
