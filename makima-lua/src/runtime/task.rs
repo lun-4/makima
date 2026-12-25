@@ -1,6 +1,7 @@
 use super::async_task::{BufsClaim, PendingAsyncTask, SpawnQueue, TaskCall, until_abandoned};
 use super::gate::{ActiveMutationTask, GateGuard, InflightGate, MUTATION_TASK, covered};
 use super::tool_call::strip_traceback;
+use super::watchdog::WATCHDOG_POLL_INTERVAL;
 use super::{
     ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG,
     KILL_GRACE,
@@ -68,6 +69,8 @@ pub(crate) struct TaskCell {
     /// sees a doomed task and cleared at every yield.
     pub(super) kill_at: Cell<Option<Instant>>,
     kill_grace: Duration,
+    /// When the watchdog last found the task doomed.
+    poked_at: Cell<Option<Instant>>,
     /// Shared with the call's context, so a permission prompt pauses the
     /// budget the watchdog and [`until_abandoned`] enforce here too.
     pub(crate) deadline: RefCell<Deadline>,
@@ -212,6 +215,7 @@ impl TaskCell {
             defer_close: Vec::new(),
             kill_at: Cell::new(None),
             kill_grace: KILL_GRACE,
+            poked_at: Cell::new(None),
             deadline: RefCell::new(Deadline::from(deadline)),
             deadline_secs: Cell::new(None),
             call: None,
@@ -254,14 +258,23 @@ impl TaskCell {
     }
 
     /// [`Self::doomed`] gated by [`KILL_GRACE`]: the task is only shot
-    /// once it has burned a whole grace inside one execution slice.
+    /// once it has run for a whole grace inside one execution slice.
     pub(super) fn kill_due(&self, now: Instant) -> Option<KillReason> {
         let Some(reason) = self.doomed(now) else {
             self.renew_kill_grace();
             return None;
         };
-        match self.kill_at.get() {
-            Some(kill_at) if now <= kill_at => None,
+        // A running task is poked once per tick. A longer gap means it waited,
+        // for a disk or for a CPU, so the kill moves back by as much.
+        let gap = self.poked_at.replace(Some(now)).map(|last| now - last);
+        let waited = gap
+            .unwrap_or_default()
+            .saturating_sub(WATCHDOG_POLL_INTERVAL);
+        match self.kill_at.get().map(|kill_at| kill_at + waited) {
+            Some(kill_at) if now <= kill_at => {
+                self.kill_at.set(Some(kill_at));
+                None
+            }
             // A new slice starts: a raise is usually caught, and what runs
             // next is the cleanup the grace exists for.
             stamp => {
@@ -275,6 +288,7 @@ impl TaskCell {
     /// would otherwise burn the whole budget before it gets to clean up.
     pub(super) fn renew_kill_grace(&self) {
         self.kill_at.set(None);
+        self.poked_at.set(None);
     }
 
     /// Hooks of a task that ended without a cancel never fire, so this is

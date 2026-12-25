@@ -1,5 +1,7 @@
 use super::*;
 use makima_agent::test_util::poll_until;
+#[cfg(unix)]
+use makima_agent::tools::offload::OffloadBackend;
 
 const ZERO_LINES_OPTION: &str = "max_output_lines";
 
@@ -844,14 +846,15 @@ fn write_new_file_with_preview_cut_marker_is_rejected() {
 /// Esc on a run whose output already passed the limits: the full output is
 /// saved, and the partial marker still comes last.
 #[cfg(unix)]
-#[test]
-fn cancelled_bash_large_output_keeps_partial_marker_last() {
+#[test_case::test_case(disk_store ; "on_disk")]
+#[test_case::test_case(|dir| Arc::new(OffloadStore::new(Box::new(SlowBackend(dir.to_path_buf())))) ; "on_a_slow_disk")]
+fn cancelled_bash_large_output_keeps_partial_marker_last(open: fn(&Path) -> Arc<OffloadStore>) {
     let (tx, events) = flume::unbounded();
     let event_tx = makima_agent::EventSender::new(tx);
     let (trigger, token) = makima_agent::CancelToken::new();
     let (result_tx, result_rx) = flume::bounded(1);
     let dir = tempfile::tempdir().unwrap();
-    let store = disk_store(dir.path());
+    let store = open(dir.path());
     let worker = std::thread::spawn(move || {
         let (reg, host) = builtins_host();
         let session = test_session(&host);
@@ -880,6 +883,7 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
     let buf = await_live_buf(&events, &result_rx, BASH_CANCEL_ID);
     wait_for_partial_output(&buf);
 
+    std::thread::sleep(BEFORE_ESC);
     trigger.cancel();
 
     let err = result_rx
@@ -896,6 +900,56 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
         "q".repeat(BASH_CANCEL_OUTPUT_BYTES)
     );
     assert_eq!(only_offloaded(dir.path()), expected);
+}
+
+/// Longer than Lua may run on after a cancel, as a busy or a slow disk needs.
+#[cfg(unix)]
+const SLOW_WRITE: Duration = Duration::from_secs(1);
+/// Nobody presses Esc within a few milliseconds of the last line, and the
+/// watchdog needs some to look at Lua again.
+#[cfg(unix)]
+const BEFORE_ESC: Duration = Duration::from_millis(200);
+
+#[cfg(unix)]
+struct SlowBackend(PathBuf);
+
+#[cfg(unix)]
+struct SlowWriter(std::fs::File);
+
+#[cfg(unix)]
+impl std::io::Write for SlowWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        std::thread::sleep(SLOW_WRITE);
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(unix)]
+impl OffloadBackend for SlowBackend {
+    fn create_new(&self, _: &str, _: &[u8]) -> std::io::Result<bool> {
+        unreachable!("bash saves its output in a log")
+    }
+
+    fn create_writer(&self, name: &str) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+        let file = std::fs::File::create_new(self.path(name))?;
+        Ok(Box::new(SlowWriter(file)))
+    }
+
+    fn total_bytes(&self) -> std::io::Result<u64> {
+        Ok(0)
+    }
+
+    fn remove_all(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
 }
 
 const CODE_EXECUTION_BLOCKED_TOOL: &str = "blocked_interpreter_child";
