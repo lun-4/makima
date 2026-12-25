@@ -71,6 +71,7 @@ impl State {
                 name: name.to_owned(),
                 introduced_by: node,
                 client_only: false,
+                asked_by: None,
             };
             state.write(vec![(Key::Node { node }, Body::Node(entry))])?;
         }
@@ -87,7 +88,7 @@ impl State {
         let missing = self.directory().missing_anchors();
         let entries = missing
             .into_iter()
-            .map(|node| (Key::Anchor { node }, Body::Anchor));
+            .map(|node| (Key::Anchor { node }, Body::Anchor { asked_by: None }));
         self.write(entries.collect())?;
         Ok(self.store.set_anchored()?)
     }
@@ -136,12 +137,12 @@ impl State {
         Ok(())
     }
 
-    /// Trusts a node whose ticket this one used, for good.
-    pub(crate) fn anchor(&self, node: NodeId) -> Result<(), StateError> {
-        if self.directory().is_anchored_to(node) {
+    /// Trusts a node whose ticket this one used, for good, or as long as whoever asked for that.
+    pub(crate) fn anchor(&self, node: NodeId, asked_by: Option<NodeId>) -> Result<(), StateError> {
+        if self.directory().is_anchored_to(node, asked_by) {
             return Ok(());
         }
-        self.write(vec![(Key::Anchor { node }, Body::Anchor)])
+        self.write(vec![(Key::Anchor { node }, Body::Anchor { asked_by })])
     }
 
     /// Takes entries from a peer and returns the ones that were news. A forged one is dropped and
@@ -161,7 +162,8 @@ impl State {
             let mut own = Vec::new();
             if let Some(node) = directory.way_back(&before) {
                 tracing::info!(%node, "whoever let this machine in was revoked, going on with another");
-                own.push(directory.write(Key::Anchor { node }, Body::Anchor, &self.key, now)?);
+                let anchor = Body::Anchor { asked_by: None };
+                own.push(directory.write(Key::Anchor { node }, anchor, &self.key, now)?);
             }
             let stored = news.iter().chain(&own).cloned().collect();
             Ok((stored, (news, own)))
@@ -392,6 +394,7 @@ mod tests {
             name: "phone".to_owned(),
             introduced_by: state.node,
             client_only: true,
+            asked_by: None,
         };
         let entries = vec![(Key::Node { node: phone }, Body::Node(entry))];
         state.write(entries).unwrap();
@@ -421,6 +424,7 @@ mod tests {
             name: "laptop".to_owned(),
             introduced_by: NodeId::of(&issuer),
             client_only: false,
+            asked_by: None,
         };
         let node = Key::Node { node: state.node };
         let entry = other.write(node, Body::Node(entry), &issuer, 1).unwrap();

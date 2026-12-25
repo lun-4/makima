@@ -201,7 +201,7 @@ Then make a code as [for a machine](#from-nothing-to-a-thread-on-the-desk), with
 
 A few things to know about it:
 
-- Whoever holds the unlocked phone can run commands on your machines. If you lose it, revoke it like any other machine. Its connection ends at once, and it cannot come back.
+- Whoever holds the unlocked phone can run commands on your machines. If you lose it, revoke it like any other machine. Its connection ends at once, and it cannot come back. Machines you added with a code from that phone go with it unless you keep them. Revoke it on a machine that you did not add that way, or your other machines shut that one out too.
 - Whoever controls the web server controls the page, and with it what your phone may do. Use a server you trust.
 - The phone needs a relay, so it does not work with `--relay off`. The relay sees who talks to whom and how much, but not what.
 - If the browser's data is deleted, the key is gone too, and so is what you did not send. Revoke the old entry and scan a new code.
