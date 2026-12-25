@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::future::pending;
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use flume::{Receiver, Sender};
 use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt};
+use makima_storage::lock::Lock;
 use makima_storage::{StateDir, StorageError, atomic_write_owner_only, now_millis};
 use smol::net::TcpStream;
 use smol::{Task, Timer, block_on};
@@ -32,6 +33,13 @@ use super::world::World;
 /// Until the daemon told what this machine is called.
 pub(super) const NAMELESS: &str = "ukai";
 const SLOTS_DIR: &str = "ukai-tui";
+/// Beside the slots, all of which are read.
+const SLOTS_LOCK: &str = "ukai-tui.lock";
+/// A save takes no longer than the disk.
+const LOCK_LIMIT: Duration = Duration::from_secs(10);
+const LOCK_POLL: Duration = Duration::from_millis(5);
+/// How often a shell that closes saves again since others wrote meanwhile.
+const LAST_SAVES: usize = 10;
 const STARTER: &str = "ukai-start";
 /// Whatever ends the core so often may do it each time.
 const MOST_ENDS: usize = 3;
@@ -189,6 +197,8 @@ pub(super) struct Shell {
     ends: Vec<Instant>,
     saves: Sender<Save>,
     saver: Task<()>,
+    #[cfg(test)]
+    slow: SlowSave,
     last_question: u32,
     /// The thread on screen, which the next core has to open as well.
     open: Option<String>,
@@ -224,7 +234,14 @@ impl Shell {
 
     fn with(state: StateDir, core: Core) -> Self {
         let (saves, to_save) = flume::unbounded();
-        let saver = smol::spawn(save(state.path().join(SLOTS_DIR), to_save));
+        #[cfg(test)]
+        let slow = SlowSave::default();
+        let saver = smol::spawn(save(
+            state.clone(),
+            to_save,
+            #[cfg(test)]
+            Arc::clone(&slow),
+        ));
         Self {
             state,
             core,
@@ -247,6 +264,8 @@ impl Shell {
             ends: Vec::new(),
             saves,
             saver,
+            #[cfg(test)]
+            slow,
             last_question: 0,
             open: None,
             world: Arc::default(),
@@ -466,23 +485,32 @@ impl Shell {
         Away { back, shell }
     }
 
+    fn is_saving(&self) -> bool {
+        matches!(&self.core, Core::Running(session) if session.saving > 0)
+    }
+
     /// Whatever was typed is on the disk after this.
     pub(super) fn close(self) {
         block_on(self.end());
     }
 
     async fn end(mut self) {
-        // The answer to a save comes after what another makima had there.
-        while matches!(&self.core, Core::Running(session) if session.saving > 0) {
-            let news = self.heard().await;
-            self.hear(news);
+        // Another makima may have written since the last save, also while this one makes its last.
+        for _ in 0..LAST_SAVES {
+            for (slot, text) in stored(&self.state.path().join(SLOTS_DIR)) {
+                let text = Some(text);
+                self.give(Input::Stored { slot, text });
+            }
+            self.give(Input::Asleep);
+            if !self.is_saving() {
+                break;
+            }
+            // The answer to a save comes after what another makima had there.
+            while self.is_saving() {
+                let news = self.heard().await;
+                self.hear(news);
+            }
         }
-        // Another makima may have written since the last save, and nothing is told after this one.
-        for (slot, text) in stored(&self.state.path().join(SLOTS_DIR)) {
-            let text = Some(text);
-            self.give(Input::Stored { slot, text });
-        }
-        self.give(Input::Asleep);
         drop(self.core);
         drop(self.saves);
         self.saver.await;
@@ -614,9 +642,31 @@ async fn tell(news: &Sender<News>, input: Input) {
     let _ = news.send_async(News::Input(input)).await;
 }
 
+/// Where a save stands still in a test: before it looks at what is there, or before it writes.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum Slow {
+    Before,
+    Between,
+}
+
+/// Says that it is there, and goes on once the other end is dropped.
+#[cfg(test)]
+type SlowSave = Arc<std::sync::Mutex<Option<(Slow, Sender<()>, Receiver<()>)>>>;
+
+#[cfg(test)]
+fn slow_down(slow: &SlowSave, at: Slow) {
+    let here = slow.lock().unwrap().take_if(|(wanted, ..)| *wanted == at);
+    if let Some((_, reached, go_on)) = here {
+        let _ = reached.send(());
+        let _ = go_on.recv();
+    }
+}
+
 /// One after the other, so that the newest text stays. The core hears first of what another makima
-/// wrote there, and saves again if both have something.
-async fn save(slots: PathBuf, saves: Receiver<Save>) {
+/// wrote there, and saves again if both have something. So nobody may write between a look at the slot
+/// and the save.
+async fn save(state: StateDir, saves: Receiver<Save>, #[cfg(test)] slow: SlowSave) {
     while let Ok(Save {
         id,
         slot,
@@ -625,9 +675,19 @@ async fn save(slots: PathBuf, saves: Receiver<Save>) {
         news,
     }) = saves.recv_async().await
     {
-        let (path, new) = (slots.join(&slot), text);
+        let (path, new) = (state.path().join(SLOTS_DIR).join(&slot), text);
+        let lock = state.path().join(SLOTS_LOCK);
+        #[cfg(test)]
+        let slow = Arc::clone(&slow);
         let (before, saved) = smol::unblock(move || {
+            #[cfg(test)]
+            slow_down(&slow, Slow::Before);
+            let lock = Lock::acquire_within(&lock, LOCK_LIMIT, LOCK_POLL);
+            // Some file systems have none, and what was typed is worth more than what may be lost.
+            let _lock = lock.inspect_err(|error| tracing::warn!(%error, "saving without a lock"));
             let before = fs::read_to_string(&path).ok();
+            #[cfg(test)]
+            slow_down(&slow, Slow::Between);
             (before, write_slot(&path, new))
         })
         .await;
@@ -686,6 +746,7 @@ mod tests {
 
     use makima_agent::test_util::{HANG_GUARD, poll_until};
     use serde_json::{Value, json};
+    use test_case::test_case;
     use ukai_core_host::view::Contact;
     use ukai_core_host::{ComposeAction, NewThreadAction, ThreadAction, Written};
 
@@ -773,6 +834,73 @@ mod tests {
             drafts.contains(TYPED) && drafts.contains(THREAD),
             "{drafts}"
         );
+    }
+
+    /// A thread that is open, with something typed in it.
+    fn write_to(shell: &mut Shell, text: &str) {
+        const OPENED: u32 = 2;
+        let thread = "a thread".to_owned();
+        shell.act(Action::Open {
+            thread: thread.clone(),
+        });
+        let write = ComposeAction::Write(Written {
+            revision: OPENED,
+            text: text.to_owned(),
+            caret: 0,
+        });
+        let act = ThreadAction::Compose(write);
+        shell.act(Action::Thread { thread, act });
+    }
+
+    /// The disk is slow, and one of the two knows nothing of what the other one saves meanwhile.
+    #[test_case(Slow::Between ; "in_the_middle_of_a_save")]
+    #[test_case(Slow::Before ; "before_the_last_save")]
+    fn a_slow_save_takes_nothing_from_another_makima(slow: Slow) {
+        const OTHER: &str = "in the other one";
+        const AT_ONCE: Duration = Duration::from_millis(500);
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(dir.path().into());
+        let (mut one, mut other) = (running(&state), running(&state));
+        if matches!(slow, Slow::Before) {
+            // The next letter waits for the next save, which is that of the end.
+            write(&mut one, "half");
+            hear_until(&mut one, |one| {
+                let is_saved = matches!(&one.core, Core::Running(session) if session.saving == 0);
+                is_saved.then_some(())
+            });
+        }
+        let (reached, held) = flume::bounded(1);
+        let (go_on, over) = flume::bounded::<()>(0);
+        *one.slow.lock().unwrap() = Some((slow, reached, over));
+        one.act(Action::NewThread(NewThreadAction::Open { project: None }));
+        let revision = one.world.form.as_ref().unwrap().field.revision;
+        one.act(Action::NewThread(NewThreadAction::Write(Written {
+            revision,
+            text: TYPED.to_owned(),
+            caret: 0,
+        })));
+        let (closed, one_is_closed) = flume::bounded(1);
+        let one = thread::spawn(move || {
+            one.close();
+            let _ = closed.send(());
+        });
+        held.recv_timeout(HANG_GUARD).unwrap();
+
+        write_to(&mut other, OTHER);
+        let (other_closed, other_is_closed) = flume::bounded(1);
+        let other = thread::spawn(move || {
+            other.close();
+            let _ = other_closed.send(());
+        });
+        // It may have to wait for the slow one.
+        let _ = other_is_closed.recv_timeout(AT_ONCE);
+        drop(go_on);
+        one_is_closed.recv_timeout(HANG_GUARD).unwrap();
+        one.join().unwrap();
+        other.join().unwrap();
+        let slots = stored(&state.path().join(SLOTS_DIR));
+        let drafts = slots.values().next().unwrap();
+        assert!(drafts.contains(TYPED) && drafts.contains(OTHER), "{drafts}");
     }
 
     #[test]
