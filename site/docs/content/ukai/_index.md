@@ -114,7 +114,7 @@ A thread looks like a session of `makima`, with the commands, permissions and pl
 
 Several of your machines can look at one thread. A permission or a question shows up on all of them, and the first answer counts. The others see who gave it, as in `answered on laptop`.
 
-When the connection breaks, the row at the top says so, and for how long. What you see is how it was before. The thread goes on meanwhile, and once the connection is back you get everything you missed. Until then you cannot send anything.
+When the connection breaks, the row at the top says so, and for how long. What you see is how it was before. The thread goes on meanwhile, and once the connection is back you get everything you missed. Until then you cannot send anything. A permission or a question stays on screen, and you can answer it: your answer goes out once the connection is back, if the thread still waits for it.
 
 ## Jobs in the background
 
@@ -147,9 +147,24 @@ On the machine itself, no setup is needed. Run this and open the address it prin
 makima ukai web
 ```
 
-The address works once and for two minutes. After that this browser stays logged in, and `http://127.0.0.1:7745` is enough. You get the same threads, permissions, commands and plugin windows as in the TUI. Keys that plugins bind work too, apart from those the browser keeps for itself, such as `Ctrl+T`. **Keys** at the top of a thread lists them, so a phone can use them as well. `makima ukai web --log-out` ends all browser sessions of this machine at once.
+The address works once and for two minutes. After that this browser stays logged in, and `http://127.0.0.1:7745` is enough. You get the same threads, permissions, commands and plugin windows as in the TUI. Keys that plugins bind work too, apart from those the browser keeps for itself, such as `Ctrl+T`. **Keys** at the top of a thread lists them, so a phone can use them as well. **Revoke** under **Machines** shows the same choices as in the TUI before it does anything, and says so once the machine is shut out.
+
+`makima ukai web --log-out` ends all browser sessions of this machine at once.
 
 Only this machine can open the page. There is no way to serve it to your network: for that, make your phone one of your devices.
+
+### What you wrote stays
+
+You write half a message on the train, and then comes a tunnel. In the web client, on your machine and on your phone:
+
+- **What you did not send stays.** Each thread keeps its text in this browser, also after you close or reload the page, and other tabs of the browser have it too. Your other devices do not. Images that you attached stay until you close or reload the page.
+- **What did not arrive comes back.** If the connection breaks before the thread has your message, the message is in the field again, and a notice warns you that it may have arrived after all. Look before you send it again: nothing is ever sent twice by itself.
+- **What waits comes back when you stop.** A message that you send during a turn waits above the field, where you can edit or delete it. **Stop** ends the turn and puts what still waits back into the field. **Edit** needs an empty field.
+- **What comes back goes first.** If you wrote something else meanwhile, the returned message goes before it, with an empty line between. Its images come back with it.
+
+Text that begins with `/` is a [command](/docs/commands/), as in the TUI. If the thread does not know it, it is back in the field with the reason, and the model never sees it. To send such a text as a message, begin it with `//`.
+
+You can also open a thread on a machine that is off. It says `desk is offline`, and what was said appears once the machine is back.
 
 ## On your phone
 
@@ -176,7 +191,9 @@ A few things to know about it:
 - Whoever holds the unlocked phone can run commands on your machines. If you lose it, revoke it like any other machine. Its connection ends at once, and it cannot come back.
 - Whoever controls the web server controls the page, and with it what your phone may do. Use a server you trust.
 - The phone needs a relay, so it does not work with `--relay off`. The relay sees who talks to whom and how much, but not what.
-- If the browser's data is deleted, the key is gone too. Revoke the old entry and scan a new code.
+- If the browser's data is deleted, the key is gone too, and so is what you did not send. Revoke the old entry and scan a new code.
+
+There is also an app for Android. It is an experiment, and you [build it yourself](https://github.com/lun-4/makima/blob/mistress/android/README.md). It scans the same code, needs no web server, and treats your messages as the web client does. It does not show the windows and pickers of plugins.
 
 ## What it does not do
 

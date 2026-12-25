@@ -1,5 +1,5 @@
-//! The files of the web client, as `just web-all` built them from `app/` and `net/` into `dist/`.
-//! `build.rs` embeds what it finds there, and a makima that was built without them says so.
+//! The files of the web client, as `just web-all` built them from `app/`, `net/` and ukai-core into
+//! `dist/`. `build.rs` embeds what it finds there, and a makima that was built without them says so.
 
 const PAGE: &str = "index.html";
 const PHONE_PART: &str = "net.wasm";
