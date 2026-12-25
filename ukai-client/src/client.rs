@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use makima_protocol::rpc::{CodecError, Message, Request as RpcRequest, RequestId, RpcError};
+use makima_protocol::{
+    hello::PROTOCOL_VERSION as WORKER_PROTOCOL_VERSION,
+    rpc::{CodecError, Message, Request as RpcRequest, RequestId, RpcError},
+};
 use makima_storage::StateDir;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -90,20 +93,6 @@ impl Client {
         self.writer.set_read_timeout(Some(limit))
     }
 
-    /// False once the daemon hung up, so that nothing sent now reaches it.
-    pub fn is_connected(&self) -> bool {
-        if self.writer.set_nonblocking(true).is_err() {
-            return false;
-        }
-        let read = self.writer.peek(&mut [0]);
-        let blocks = self.writer.set_nonblocking(false).is_ok();
-        let open = match read {
-            Ok(bytes) => bytes > 0,
-            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
-        };
-        open && blocks
-    }
-
     pub fn request<T: DeserializeOwned>(
         &mut self,
         request: impl Asks<T>,
@@ -160,6 +149,7 @@ impl Client {
         self.request(ask::OpenThread {
             machine: machine.to_owned(),
             thread: thread.to_owned(),
+            worker_protocol: WORKER_PROTOCOL_VERSION,
         })?;
         Ok((self.reader, self.writer))
     }

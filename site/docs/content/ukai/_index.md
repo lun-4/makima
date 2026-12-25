@@ -214,7 +214,7 @@ There is also an app for Android. It is an experiment, and you [build it yoursel
 - **A thread never moves.** To go on elsewhere, start another one there.
 - **A machine that is off is off.** You see its threads in the list as they were, but you cannot read them until it is back.
 - **Nobody shares.** There are no accounts and no read-only access: whoever is in, is you.
-- **Versions should match.** Machines with very different versions of makima refuse to talk, and say which one to update.
+- **Versions should match.** Machines with very different versions of makima refuse to work together, and say which one to update. They still tell each other which devices are yours, so a device that you revoke is out everywhere.
 - **A thread that crashes goes on once.** If the process of a thread dies in the middle of a turn, another one goes on with the turn within half a minute. If that happens again within an hour, the thread stays failed until you open it or send a message, and you get the notice "A thread failed".
 - **A killed thread may leave something running.** If the system kills the process of a thread, for example because memory ran out, on Linux the command of a running tool ends with it. What that command had started may go on, and on macOS so does the command. In every other case all of it ends.
 - **A sleeping phone hears nothing.** The page shows what waits for you once you open it. It sends no push notifications.

@@ -9,11 +9,18 @@
 //! good. Then every `digest` is answered with all entries, and `entries` are merged into
 //! `Stored::device`: the newest entry of every author about everything stays. Machines check the
 //! signatures, so this does not.
+//!
+//! With a machine of another version nothing but the directory is exchanged, once, and then the link
+//! fails with the reason. This device may be the only way on which that machine hears of a revocation.
+//!
+//! ```text
+//! hear welcome --> hear digest --> say entries and digest --> hear entries --> fail
+//! ```
 
-use std::{collections::BTreeMap, mem};
+use std::{cmp::Ordering, collections::BTreeMap, mem};
 
 use makima_protocol::rpc::LINE_END;
-use ukai_json::{from_slice, from_str};
+use ukai_json::{Read, from_slice, from_str};
 
 use crate::{
     effect::Via,
@@ -24,7 +31,7 @@ use crate::{
     wire::{EntryHead, PeerHeard, PeerSaid, Stamp},
 };
 
-/// Of `ukai-daemon/src/mesh.rs`, as the next one.
+/// Of `ukai-daemon/src/mesh.rs`, which says what stays the same between versions, as the next one.
 const PEER_PROTOCOL_VERSION: u32 = 2;
 const REVOKED: &str = "this node was revoked";
 const UNREADABLE: &str = "The machine speaks another version of ukai: update makima or this app";
@@ -43,12 +50,20 @@ enum Step {
     Hello,
     Welcome,
     Gossip,
+    /// With a machine of another version. It has our entries once it answers our digest, which
+    /// follows them.
+    Swap {
+        has_asked: bool,
+    },
 }
 
 pub(crate) struct Peer {
     pub(crate) stream: StreamId,
     lines: Lines,
     step: Step,
+    is_new: bool,
+    /// Which side to update, if the versions differ.
+    pub(crate) mismatch: Option<String>,
 }
 
 impl Peer {
@@ -58,6 +73,8 @@ impl Peer {
             stream: turn.out.open(Via::Link(link)),
             lines: Lines::default(),
             step: Step::Hello,
+            is_new: secret.is_some(),
+            mismatch: None,
         };
         let name = turn.known.name().to_owned();
         let hello = PeerSaid::Hello {
@@ -85,22 +102,23 @@ impl Peer {
         let heard = from_slice::<PeerHeard>(line);
         match self.step {
             Step::Hello => match heard {
-                Ok(PeerHeard::Hello { version, .. }) if version == PEER_PROTOCOL_VERSION => {
+                Ok(PeerHeard::Hello { version, name }) => {
+                    self.mismatch = mismatch(version, &name);
+                    if self.is_new && self.mismatch.is_some() {
+                        return self.mismatch.clone().map(Met::Failed);
+                    }
                     self.step = Step::Welcome;
                     self.say(turn, &PeerSaid::Welcome {});
                     None
-                }
-                Ok(PeerHeard::Hello { version, name }) => {
-                    Some(Met::Failed(if version < PEER_PROTOCOL_VERSION {
-                        format!("{name} has an older version of ukai: update makima there")
-                    } else {
-                        format!("{name} has a newer version of ukai: update this app")
-                    }))
                 }
                 Ok(PeerHeard::Refused { reason }) => Some(refused(reason)),
                 _ => Some(Met::Failed(UNREADABLE.to_owned())),
             },
             Step::Welcome => match heard {
+                Ok(PeerHeard::Welcome) if self.mismatch.is_some() => {
+                    self.step = Step::Swap { has_asked: false };
+                    None
+                }
                 Ok(PeerHeard::Welcome) => {
                     self.step = Step::Gossip;
                     self.say(turn, &PeerSaid::Digest { digest: [] });
@@ -110,19 +128,30 @@ impl Peer {
                 _ => Some(Met::Failed(UNREADABLE.to_owned())),
             },
             Step::Gossip => {
-                match heard {
-                    Ok(heard) => self.gossip(turn, heard),
-                    Err(error) => {
-                        turn.out
-                            .log(format!("a machine is not understood: {error}"));
-                    }
-                }
+                self.gossip(turn, heard);
                 None
+            }
+            Step::Swap { has_asked } => {
+                let is_digest = matches!(heard, Ok(PeerHeard::Digest));
+                let is_over = has_asked && matches!(heard, Ok(PeerHeard::Entries { .. }));
+                self.gossip(turn, heard);
+                if is_digest && !has_asked {
+                    self.say(turn, &PeerSaid::Digest { digest: [] });
+                    self.step = Step::Swap { has_asked: true };
+                }
+                self.mismatch.clone().filter(|_| is_over).map(Met::Failed)
             }
         }
     }
 
-    fn gossip(&self, turn: &mut Turn<'_>, heard: PeerHeard) {
+    fn gossip(&self, turn: &mut Turn<'_>, heard: Read<PeerHeard>) {
+        let heard = match heard {
+            Ok(heard) => heard,
+            Err(error) => {
+                let problem = format!("a machine is not understood: {error}");
+                return turn.out.log(problem);
+            }
+        };
         let Some(device) = &mut turn.known.stored.device else {
             return;
         };
@@ -137,6 +166,18 @@ impl Peer {
             | PeerHeard::Refused { .. }
             | PeerHeard::Unknown => {}
         }
+    }
+}
+
+fn mismatch(version: u32, name: &str) -> Option<String> {
+    match version.cmp(&PEER_PROTOCOL_VERSION) {
+        Ordering::Less => Some(format!(
+            "{name} has an older version of ukai: update makima there"
+        )),
+        Ordering::Equal => None,
+        Ordering::Greater => Some(format!(
+            "{name} has a newer version of ukai: update this app"
+        )),
     }
 }
 

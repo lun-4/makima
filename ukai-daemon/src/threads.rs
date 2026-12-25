@@ -60,10 +60,16 @@ pub const MODELS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const LONGEST_RETRY: Duration = Duration::from_secs(10 * 60);
 /// A turn that a crash cut off goes on by itself, unless another crash was less than this ago.
 pub const RECOVERY_PAUSE: Duration = Duration::from_secs(60 * 60);
+/// How long an adoption waits for whoever starts or stops a worker of the thread. With the time to
+/// connect, that is shorter than the worker waits for the answer: it leaves then, and a refusal
+/// would leave the session to nobody.
+const ADOPTION_GATE_LIMIT: Duration = Duration::from_secs(3);
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(40);
 /// Some providers take their time to list what they have.
 const MODELS_TIMEOUT: Duration = Duration::from_secs(60);
 pub const NO_PROVIDER: &str = "no provider configured on";
+pub const BUSY: &str =
+    "the ukai daemon is starting or stopping a worker for this session; try again in a moment";
 pub const SHUTTING_DOWN: &str = "the daemon is shutting down";
 
 #[derive(Debug, Error)]
@@ -78,6 +84,16 @@ pub enum ThreadError {
     ShuttingDown,
     #[error("the ukai daemon runs this session already")]
     RunsAlready,
+    #[error("{BUSY}")]
+    Busy,
+    #[error(
+        "{machine} speaks worker protocol {ours} and this client {client}; update makima on the older one"
+    )]
+    OtherProtocol {
+        machine: String,
+        ours: u32,
+        client: u32,
+    },
     #[error("the providers of {0} did not list their models in time")]
     ModelsTimeout(String),
     #[error("the spawner failed: {0}")]
@@ -561,7 +577,14 @@ impl Threads {
                 self.0.threads.lock_unpoisoned().remove(&session);
             }
         };
-        let gate = thread.gate.lock_arc().await;
+        let gate = async { Some(thread.gate.lock_arc().await) }.or(async {
+            Timer::after(ADOPTION_GATE_LIMIT).await;
+            None
+        });
+        let Some(gate) = gate.await else {
+            forget();
+            return Err(AdoptionError::Refused(ThreadError::Busy));
+        };
         // `shut_down` waits for the gate of every thread that is known when it begins.
         if self.0.closing.load(Ordering::Acquire) {
             forget();

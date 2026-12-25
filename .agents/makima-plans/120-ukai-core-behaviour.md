@@ -12,7 +12,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **enrol-4** Hello, hello, welcome, welcome. This device says that it only asks (`client_only`). A refusal is shown in the words of the machine.
 - **enrol-5** With another version of the peer protocol, the text names the machine and says which side to update.
 - **enrol-6** Once let in, it connects by itself.
-- **enrol-7** The directory is carried between machines: the newest entry of each author about each thing. Stored.
+- **enrol-7** The directory is carried between machines: the newest entry of each author about each thing. Stored. Also with a machine of another version, which is good for nothing else.
 - **enrol-8** To forget deletes the key and everything known, and dials nobody.
 
 ## Link

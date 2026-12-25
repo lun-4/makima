@@ -703,8 +703,14 @@ async fn converse(
         let read = async {
             while let Some(line) = incoming.next_line(MAX_MESSAGE_BYTES).await? {
                 let answer = match asks_for_channel(&line) {
-                    Some((id, machine, thread)) => {
-                        match shared.fleet.open(&machine, &thread, &guest.name).await {
+                    Some((id, asked)) => {
+                        let ask::OpenThread {
+                            machine,
+                            thread,
+                            worker_protocol,
+                        } = asked;
+                        let (fleet, client) = (&shared.fleet, &guest.name);
+                        match fleet.open(&machine, &thread, client, worker_protocol).await {
                             Ok(pipe) => return Ok(Some((id, pipe))),
                             Err(error) => Some(respond(Some(id), Err(error))),
                         }
@@ -751,13 +757,23 @@ async fn converse(
     Ok(())
 }
 
-/// The id of the request, the machine and the thread.
-fn asks_for_channel(line: &str) -> Option<(RequestId, String, String)> {
+fn asks_for_channel(line: &str) -> Option<(RequestId, ask::OpenThread)> {
     let Ok(Message::Request(request)) = Message::decode(line) else {
         return None;
     };
     match parse(&request) {
-        Ok(Request::OpenThread { machine, thread }) => Some((request.id, machine, thread)),
+        Ok(Request::OpenThread {
+            machine,
+            thread,
+            worker_protocol,
+        }) => Some((
+            request.id,
+            ask::OpenThread {
+                machine,
+                thread,
+                worker_protocol,
+            },
+        )),
         _ => None,
     }
 }
