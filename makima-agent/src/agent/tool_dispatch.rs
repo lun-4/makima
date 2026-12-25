@@ -2,7 +2,6 @@ use makima_domain::LockExt;
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::mem;
 use std::panic::AssertUnwindSafe;
@@ -290,18 +289,13 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         if ctx.output_mode == ToolOutputMode::Full {
             *text = opts.apply_trailer(mem::take(text));
         } else {
-            let deadline = match (deadline, opts.deadline) {
+            opts.deadline = match (deadline, opts.deadline) {
                 (Some(left), Some(right)) => Some(left.min(right)),
                 (left, right) => left.or(right),
             };
-            let apply = opts.apply(mem::take(text), ctx.offload.clone());
-            match finalize_output(apply, deadline, ctx).await {
-                Ok(limited) => *text = limited,
-                Err(reason) => {
-                    *text = reason.to_owned();
-                    done.is_error = true;
-                }
-            }
+            *text = opts
+                .apply(mem::take(text), ctx.offload.clone(), Some(&ctx.cancel))
+                .await;
         }
     }
     if mcp_succeeded
@@ -311,21 +305,14 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     {
         let text = done.output.as_text();
         let opts = OutputLimitOptions {
-            deadline: None,
+            deadline: ctx.deadline.instant(),
             trailer: None,
             shape: PreviewShape::Head,
             lines_clipped: false,
             limits: OutputLimits::from_config(&ctx.config),
         };
-        let apply = opts.apply(text, Some(store));
-        let deadline = ctx.deadline.instant();
-        match finalize_output(apply, deadline, ctx).await {
-            Ok(limited) => done.output = ToolOutput::Plain(limited.into()),
-            Err(reason) => {
-                done.output = ToolOutput::Plain(reason.into());
-                done.is_error = true;
-            }
-        }
+        let limited = opts.apply(text, Some(store), Some(&ctx.cancel)).await;
+        done.output = ToolOutput::Plain(limited.into());
     }
     if let Some(path) = ctx.mode.plan_path().filter(|path| done.wrote_to(path))
         && let Some(turn) = &ctx.managed_turn
@@ -381,33 +368,6 @@ async fn pre_tool_call(ctx: &ToolContext, tool: &str, input: &Value) -> PreToolV
         Ok(verdict) if !ctx.cancel.is_cancelled() => verdict,
         _ => PreToolVerdict::Reject(ERROR_CANCELLED.to_owned()),
     }
-}
-
-async fn finalize_output(
-    apply: impl Future<Output = String>,
-    deadline: Option<Instant>,
-    ctx: &ToolContext,
-) -> Result<String, &'static str> {
-    let result = ctx
-        .cancel
-        .race(async {
-            match deadline {
-                Some(deadline) if deadline <= Instant::now() => Err(DEADLINE_EXCEEDED),
-                Some(deadline) => {
-                    futures_lite::future::race(async { Ok(apply.await) }, async {
-                        smol::Timer::at(deadline).await;
-                        Err(DEADLINE_EXCEEDED)
-                    })
-                    .await
-                }
-                None => Ok(apply.await),
-            }
-        })
-        .await;
-    if ctx.cancel.is_cancelled() {
-        return Err(ERROR_CANCELLED);
-    }
-    result.map_err(|_| ERROR_CANCELLED)?
 }
 
 /// The hook installed on this registry, bound to one call. `None` when nobody

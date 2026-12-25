@@ -14,7 +14,9 @@ use makima_agent::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadBackend, Offloa
 use makima_agent::tools::registry::BoxFuture;
 use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::test_support::stub_ctx;
-use makima_agent::tools::{CallOrigin, Deadline, ToolContext, ToolRegistry, TurnToolBindings};
+use makima_agent::tools::{
+    CallOrigin, Deadline, FILE_TRUNCATED_MARKER, ToolContext, ToolRegistry, TurnToolBindings,
+};
 use makima_agent::{AgentMode, ToolDoneEvent};
 use makima_lua::{PluginHost, UiAction};
 use serde_json::{Value, json};
@@ -32,6 +34,7 @@ const SIBLING_REPLY: &str = "sibling completed";
 const STORE_DIR: &str = "/output-limit-test";
 const DISPATCH_ID: &str = "output-limit-dispatch";
 const CANCELLED_ERROR: &str = "cancelled";
+const TIMEOUT_ERROR: &str = "timeout exceeded";
 
 const SOURCE: &str = r#"
 makima.api.register_tool({
@@ -47,7 +50,7 @@ makima.api.register_tool({
         makima.notify(input.mode .. ":ready")
         local reply = {
             llm_output = input.body,
-            output_limits = { max_lines = 0, trailer = input.trailer },
+            output_limits = { max_lines = 4, trailer = input.trailer },
             is_error = input.is_error,
         }
         if input.mode == "finish" then
@@ -57,7 +60,7 @@ makima.api.register_tool({
         if input.mode == "cancel_finish" then
             makima.async.on_cancel(function()
                 ctx:finish({ llm_output = input.body,
-                    output_limits = { max_lines = 0, trailer = input.trailer }, is_error = true })
+                    output_limits = { max_lines = 4, trailer = input.trailer }, is_error = true })
                 -- notify is refused once the invocation is cancelled
                 makima.ui.set_window_title("cancel:finished")
             end)
@@ -269,10 +272,12 @@ fn assert_offloaded(output: &str) {
     assert!(output.contains(OFFLOAD_FOOTER_PREFIX), "{output}");
 }
 
-fn assert_timeout(output: &str) {
-    assert!(
-        output.contains("timeout") || output.contains("deadline exceeded"),
-        "{output}"
+/// The start of the output and its trailer, as far as the limits allow, and why
+/// the rest is not saved.
+fn assert_cut_without_saving(output: &str, reason: &str, trailer: &str) {
+    assert_eq!(
+        output,
+        format!("first\n\n{FILE_TRUNCATED_MARKER} (full output not saved: {reason})\n{trailer}")
     );
 }
 
@@ -371,8 +376,13 @@ fn cancellation_returns_while_store_worker_is_blocked(hooked: bool) {
         trigger.cancel();
         let done = checked(caller).await;
         let output = done.output.as_text();
-        assert!(done.is_error, "{output}");
-        assert!(output.ends_with(CANCELLED_ERROR), "{output}");
+        assert!(!done.is_error, "{output}");
+        let trailer = if hooked {
+            REDACTED_TRAILER
+        } else {
+            SECRET_TRAILER
+        };
+        assert_cut_without_saving(&output, CANCELLED_ERROR, trailer);
         assert!(gate.saved_bodies().is_empty());
 
         sibling(&ctx).await;
@@ -409,12 +419,13 @@ fn synchronous_cancel_callback_can_finish_with_output_limits() {
     });
 }
 
+/// The output is there and may be shown, so it does not depend on the disk.
 async fn finalization_times_out(caller: smol::Task<ToolDoneEvent>, gate: &Gate) {
     checked(gate.entered.recv_async()).await.unwrap();
     let done = checked(caller).await;
     let output = done.output.as_text();
-    assert!(done.is_error, "{output}");
-    assert_timeout(&output);
+    assert!(!done.is_error, "{output}");
+    assert_cut_without_saving(&output, TIMEOUT_ERROR, TRAILER);
     assert!(gate.saved_bodies().is_empty());
     gate.release();
     checked(gate.created.recv_async()).await.unwrap();
