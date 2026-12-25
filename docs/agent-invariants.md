@@ -15,6 +15,8 @@ These invariants cover the actor, manager and agent frontends as they are curren
 ## Turn terminalization
 
 8. Every explicit turn successfully admitted to an actor reaches exactly one retained `TurnOutcome`: completed, failed, or cancelled.
+    - The turn's ticket is the one record of whether the turn ran. It is marked in the critical section that emits `ActorEvent::Start`, and `ActorEvent::End` carries the answer.
+    - A turn that never ran is not the agent's `latest` turn, and it does not replace work that ran and still waits for its idle report. If only the user sent input to it, the parent gets no report and `latest_ticket` passes over it. The parent hears of every turn that it or a plugin sent input to.
 9. Cancellation is a top-level terminal state, never a successful `DoneReason` or a `TurnFailure`.
 10. `Agent::run` determines one authoritative outcome, attempts one terminal event delivery, and returns the same value even if the sink rejects it.
 11. The actor must not re-emit `BackendResult::EnteredRun`; `Agent::run` already attempted delivery. The actor only synthesizes terminal delivery for work that never entered the run.
@@ -36,7 +38,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 22. Controls and compaction are not turns. They have no `TurnId`, no managed turn admission, and no retained `TurnOutcome`.
 23. `AgentInput` has one ownership transfer from queue to backend. Do not clone input payloads to avoid fixing ownership or lifetime design.
 24. Each actor orders configuration and admission through one operation FIFO and executes materialized work through its execution queue. UI queue projections and interrupt extraction must use actor-owned work, not a shadow deque.
-25. Settlement publication must linearize with concurrent push so `QueueSettled` cannot race ahead of newly accepted work. The actor checks queue and ticket emptiness under its own lock before emitting the settled identity.
+25. Settlement publication must linearize with concurrent push so `QueueSettled` cannot race ahead of newly accepted work. The actor checks queue and ticket emptiness under its own lock before emitting the settled identity. It emits each identity once, so an idle event without one means that nothing settled since the last.
 
 ## Cancellation and closure
 

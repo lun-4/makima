@@ -114,8 +114,11 @@ pub struct TurnTicket {
     provenance: TurnProvenance,
 }
 
+#[derive(Default)]
 struct Shared {
     outcome: Mutex<Option<TurnOutcome>>,
+    /// Input that did not come from the user joined this turn.
+    joined_by_others: AtomicBool,
     event: Event,
 }
 
@@ -131,7 +134,7 @@ impl TurnTicket {
             provenance: result.provenance.clone(),
             shared: Arc::new(Shared {
                 outcome: Mutex::new(Some(result.outcome.clone())),
-                event: Event::new(),
+                ..Default::default()
             }),
             output: TurnOutput(Arc::new(Mutex::new(OutputState {
                 result: Some(result),
@@ -146,10 +149,7 @@ impl TurnTicket {
             actor_identity,
             output: TurnOutput::default(),
             provenance: TurnProvenance::default(),
-            shared: Arc::new(Shared {
-                outcome: Mutex::new(None),
-                event: Event::new(),
-            }),
+            shared: Arc::default(),
         }
     }
 
@@ -190,6 +190,27 @@ impl TurnTicket {
         if state.result.is_none() && state.started.is_none() {
             state.started = Some(Instant::now());
         }
+    }
+
+    /// Whether the turn ran. This is the one record of it: a turn starts in
+    /// the critical section that emits [`super::ActorEvent::Start`]. A ticket
+    /// built from a stored result does not know.
+    pub(crate) fn has_started(&self) -> bool {
+        self.output.0.lock_unpoisoned().started.is_some()
+    }
+
+    pub(crate) fn note_joined(&self, origin: &TurnOrigin) {
+        if *origin != TurnOrigin::User {
+            self.shared.joined_by_others.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether only the user knows of this turn: it never ran, and nobody
+    /// else sent input to it.
+    pub(crate) fn known_to_user_only(&self) -> bool {
+        self.provenance.origin == TurnOrigin::User
+            && !self.shared.joined_by_others.load(Ordering::Acquire)
+            && !self.has_started()
     }
 
     /// Freezes the result for [`Self::peek_result`] without waking waiters.

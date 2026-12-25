@@ -1369,7 +1369,7 @@ fn submitted_preparation_failure_is_visible_once_and_successors_progress() {
         assert!(matches!(next.wait().await, TurnOutcome::Completed { .. }));
         let mut failed_ends = 0;
         while let Ok(event) = events.try_recv() {
-            if let ActorEvent::End(result) = event
+            if let ActorEvent::End { result, .. } = event
                 && result.outcome.turn_id() == failed.turn_id()
             {
                 failed_ends += 1;
@@ -1411,7 +1411,7 @@ fn final_submitted_preparation_panic_publishes_end_before_idle_once() {
         release_tx.send(()).unwrap();
         assert!(matches!(
             events.recv_async().await.unwrap(),
-            ActorEvent::End(result)
+            ActorEvent::End { result, .. }
                 if result.outcome.turn_id() == failed.turn_id() && matches!(result.outcome, TurnOutcome::Failed { .. })
         ));
         assert!(matches!(

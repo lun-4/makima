@@ -20,6 +20,10 @@ use std::sync::Arc;
 /// event recipient can observe the outcome. When `settle_runner` is set, the
 /// runner's active slot clears in the same critical section, so no snapshot
 /// pairs a running or idle status with the wrong latest outcome.
+///
+/// A turn that never ran leaves no trace in what others read as the agent's
+/// last work: `latest`, the tool controllers, and `settled` while work that
+/// did run waits for its idle report.
 pub(super) fn retire_turn(
     inner: &ActorInner,
     turn_id: TurnId,
@@ -79,8 +83,9 @@ pub(super) fn retire_turn(
         return None;
     };
     let mut tickets = inner.tickets.lock_unpoisoned();
+    let started = tickets.get(&turn_id).is_some_and(TurnTicket::has_started);
     vacant.insert(outcome.clone());
-    state.tool_settled(turn_id, outcome, settle_runner);
+    state.tool_settled(turn_id, outcome, started);
     if state.release_idle_permission(turn_id) {
         inner.queue.notify();
         inner.policy_changed.notify(usize::MAX);
@@ -90,11 +95,11 @@ pub(super) fn retire_turn(
         turn_id,
         history_ready.then_some((history.epoch, history.messages.len())),
     );
-    state.latest = Some(outcome.clone());
-    // A turn cancelled while it waited showed nothing, so an idle report still
-    // names the work that did.
-    if settle_runner || state.settled.is_none() || !matches!(outcome, TurnOutcome::Cancelled { .. })
-    {
+    if started {
+        state.latest = Some(outcome.clone());
+    }
+    // A failure to start is shown to the user, a cancelled wait is not.
+    if started || state.settled.is_none() || matches!(outcome, TurnOutcome::Failed { .. }) {
         state.settled = Some(settled);
     }
     if history_ready {
@@ -112,6 +117,13 @@ pub(super) fn retire_turn(
     state.pending_publications += 1;
     state.pending_terminal_publications += 1;
     let ticket = tickets.remove(&turn_id);
+    if ticket.as_ref().is_some_and(TurnTicket::known_to_user_only) {
+        let mut latest_admitted = inner.latest_admitted.lock_unpoisoned();
+        if *latest_admitted == Some(turn_id) {
+            let last_run = state.latest.as_ref().map(TurnOutcome::turn_id);
+            *latest_admitted = tickets.keys().max().copied().or(last_run);
+        }
+    }
     if let Some(ticket) = &ticket {
         inner
             .retained_tickets
@@ -334,7 +346,10 @@ pub(super) fn publish_terminal(
     if let Some(ticket) = ticket {
         ticket.resolve(outcome);
         if let Some(result) = ticket.peek_result() {
-            state.emit(ActorEvent::End(result));
+            state.emit(ActorEvent::End {
+                result,
+                started: ticket.has_started(),
+            });
         }
     }
     state.turn_work.remove(&turn_id);

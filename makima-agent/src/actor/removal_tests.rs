@@ -8,15 +8,21 @@ use makima_providers::Message;
 use test_case::test_case;
 
 use super::{
-    Gate, ScriptedBackend, compact_scope, input, journaled_root, spawn, test_image, until,
+    Gate, QueuedTool, ScriptedBackend, compact_scope, input, journaled_root, policy, spawn,
+    test_image, until,
 };
 use crate::actor::{
-    ActorCheckpoint, ActorEvent, AgentActorHandle, BackendResult, ConfigChange, PendingQueueEntry,
-    PendingSubmission, TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnTicket,
+    ActorBackend, ActorCheckpoint, ActorError, ActorEvent, AgentActorHandle, BackendResult,
+    ConfigChange, DeliveryStatus, EffectiveAgentConfig, PendingQueueEntry, PendingSubmission,
+    SubmitWhen, ToolMailbox, TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnTicket,
 };
 use crate::agent::TurnAdmissionSnapshot;
 use crate::modes::ModeRegistry;
-use crate::{AgentInput, AgentMode, ModeDef, TurnCancellationReason, TurnId, TurnOutcome};
+use crate::tools::{RegisteredTool, ToolSource};
+use crate::{
+    AgentInput, AgentManagerHandle, AgentMode, CancelToken, ModeDef, TurnCancellationReason,
+    TurnId, TurnOutcome,
+};
 
 const RUNNING: &str = "running";
 const REMOVED: &str = "removed";
@@ -26,6 +32,8 @@ const PREAMBLE: &str = "own preamble";
 const SHELL_OUTPUT: &str = "I ran: $ ls";
 const PLAN_FILE: &str = "plan.md";
 const COMPACT_RUN: u64 = 1;
+const CORRELATION: &str = "message";
+const PLUGIN: &str = "goal";
 
 /// Counts how often the actor prepares a turn.
 fn preparing(backend: ScriptedBackend) -> (ScriptedBackend, Arc<AtomicUsize>) {
@@ -66,25 +74,37 @@ async fn switch_to_plan(actor: &AgentActorHandle) {
         .unwrap();
 }
 
-fn submit_input(actor: &AgentActorHandle, input: AgentInput) -> TurnTicket {
-    actor
-        .submit(
-            input,
-            None,
-            String::new(),
-            TurnAdmissionOptions {
-                provenance: TurnProvenance {
-                    origin: TurnOrigin::User,
-                    ..Default::default()
-                },
+fn try_submit(
+    actor: &AgentActorHandle,
+    input: AgentInput,
+    origin: TurnOrigin,
+    when: SubmitWhen,
+) -> Result<TurnTicket, ActorError> {
+    actor.submit(
+        input,
+        None,
+        CORRELATION.into(),
+        TurnAdmissionOptions {
+            when,
+            provenance: TurnProvenance {
+                origin,
                 ..Default::default()
             },
-        )
-        .unwrap()
+            ..Default::default()
+        },
+    )
+}
+
+fn submit_input(actor: &AgentActorHandle, input: AgentInput) -> TurnTicket {
+    try_submit(actor, input, TurnOrigin::User, SubmitWhen::Join).unwrap()
 }
 
 fn submit(actor: &AgentActorHandle, text: &str) -> TurnTicket {
     submit_input(actor, input(text))
+}
+
+fn submit_from_parent(actor: &AgentActorHandle, text: &str) -> TurnTicket {
+    try_submit(actor, input(text), TurnOrigin::Plugin, SubmitWhen::Join).unwrap()
 }
 
 /// A turn enters the queue once it is prepared.
@@ -135,13 +155,26 @@ fn ran(backend: &super::ScriptedState) -> Vec<String> {
     runs.iter().map(|(_, text)| text.clone()).collect()
 }
 
-fn ends(events: &flume::Receiver<ActorEvent>, turn: TurnId) -> usize {
+/// Whether {turn} had started, for each time it ended.
+fn ends(events: &flume::Receiver<ActorEvent>, turn: TurnId) -> Vec<bool> {
     events
         .drain()
-        .filter(
-            |event| matches!(event, ActorEvent::End(result) if result.outcome.turn_id() == turn),
-        )
-        .count()
+        .filter_map(|event| match event {
+            ActorEvent::End { result, started } if result.outcome.turn_id() == turn => {
+                Some(started)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The turn the next idle event names.
+async fn next_idle(events: &flume::Receiver<ActorEvent>) -> Option<TurnId> {
+    loop {
+        if let ActorEvent::Idle { settled, .. } = events.recv_async().await.unwrap() {
+            break settled.and_then(|settled| settled.turn_id());
+        }
+    }
 }
 
 fn cancelled_by_user(outcome: &TurnOutcome) -> bool {
@@ -199,7 +232,7 @@ fn a_prepared_message_can_be_removed(compacting: bool) {
         assert!(matches!(next.wait().await, TurnOutcome::Completed { .. }));
         assert!(!ran(&state).contains(&REMOVED.to_owned()));
         assert!(!history_texts(&actor).contains(&REMOVED.to_owned()));
-        assert_eq!(ends(&events, removed.turn_id()), 1);
+        assert_eq!(ends(&events, removed.turn_id()), [false]);
         actor.shutdown();
     });
 }
@@ -337,7 +370,7 @@ fn a_turn_is_either_removed_or_started(removal_first: bool) {
             assert!(matches!(outcome, TurnOutcome::Completed { .. }));
             assert_eq!(ran(&state), [RUNNING, REMOVED]);
         }
-        assert_eq!(ends(&events, raced.turn_id()), 1);
+        assert_eq!(ends(&events, raced.turn_id()), [!removal_first]);
         actor.shutdown();
     });
 }
@@ -366,11 +399,7 @@ fn a_message_held_after_a_failure_can_be_removed() {
         assert!(cancelled_by_user(&held.wait().await));
         until(|| !actor.input_held()).await;
         assert!(!compact_scope(&journal, actor.agent_id()).input_held);
-        let settled = events.drain().find_map(|event| match event {
-            ActorEvent::Idle { settled, .. } => settled,
-            _ => None,
-        });
-        assert_eq!(settled.unwrap().turn_id(), Some(failed.turn_id()));
+        assert_eq!(next_idle(&events).await, Some(failed.turn_id()));
         assert_eq!(ran(&state), [RUNNING]);
         actor.shutdown();
     });
@@ -405,6 +434,212 @@ fn shell_output_outlives_the_removed_message(joined: bool) {
         last.wait().await;
         expected.extend([SHELL_OUTPUT, LAST]);
         assert_eq!(history_texts(&actor), expected);
+        actor.shutdown();
+    });
+}
+
+/// `/goal` goes on only after the turn that is still the latest work.
+#[test_case(true; "removed")]
+#[test_case(false; "cancelled")]
+fn a_turn_that_never_ran_is_not_the_latest_work(removal: bool) {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend {
+            compact_gate: Some(Arc::clone(&gate)),
+            ..ScriptedBackend::new()
+        });
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, _) = journaled_root(backend).await;
+        let ran = submit(&actor, RUNNING);
+        ran.wait().await;
+        actor.push_compact(COMPACT_RUN, None).unwrap();
+        until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
+        let waiting = submit_prepared(&actor, REMOVED).await;
+        if removal {
+            assert!(remove(&actor, REMOVED).is_some());
+        } else {
+            actor.cancel_turn(waiting.turn_id()).unwrap();
+        }
+        assert!(cancelled_by_user(&waiting.wait().await));
+        gate.open();
+        until(|| !actor.has_pending_work()).await;
+
+        let latest = actor.snapshot().latest.unwrap();
+        assert_eq!(latest.turn_id(), ran.turn_id());
+        let after = SubmitWhen::After {
+            turn: ran.turn_id(),
+            tool_fence: None,
+        };
+        let next = try_submit(&actor, input(NEXT), TurnOrigin::Plugin, after).unwrap();
+        assert!(matches!(next.wait().await, TurnOutcome::Completed { .. }));
+        actor.shutdown();
+    });
+}
+
+/// Every idle event names work that settled since the last one.
+#[test_case(true; "removed")]
+#[test_case(false; "cancelled")]
+fn idle_names_a_waiting_turn_when_nothing_else_settled(removal: bool) {
+    smol::block_on(async {
+        let (backend, _) = preparing(ScriptedBackend::new());
+        let prepare = backend.preparation.clone().unwrap();
+        let (release, released) = flume::unbounded();
+        let backend = ScriptedBackend {
+            preparation: Some(Arc::new(move |input, config| {
+                released.recv().unwrap();
+                prepare(input, config)
+            })),
+            ..backend
+        };
+        let (_manager, actor, _) = journaled_root(backend).await;
+        let events = actor.subscribe_events();
+        release.send(()).unwrap();
+        let ran = submit(&actor, RUNNING);
+        assert_eq!(next_idle(&events).await, Some(ran.turn_id()));
+
+        let waiting = submit(&actor, REMOVED);
+        if removal {
+            assert!(remove(&actor, REMOVED).is_some());
+        } else {
+            actor.cancel_turn(waiting.turn_id()).unwrap();
+        }
+        release.send(()).unwrap();
+        assert_eq!(next_idle(&events).await, Some(waiting.turn_id()));
+
+        switch_to_plan(&actor).await;
+        assert_eq!(next_idle(&events).await, None);
+        actor.shutdown();
+    });
+}
+
+async fn child_that_reports(
+    backend: ScriptedBackend,
+) -> (AgentManagerHandle, AgentActorHandle, AgentActorHandle) {
+    let (manager, parent, _) = journaled_root(ScriptedBackend::new()).await;
+    let child = manager
+        .spawn_child_trusted_with_config(
+            &manager.root().unwrap(),
+            EffectiveAgentConfig::new(policy(false), AgentMode::Build),
+            Default::default(),
+            Vec::new(),
+            None,
+            |_| Ok::<_, String>(Box::new(backend) as Box<dyn ActorBackend>),
+        )
+        .await
+        .unwrap()
+        .actor()
+        .unwrap();
+    child.configure_parent_delivery(true).unwrap();
+    (manager, parent, child)
+}
+
+/// The turns the parent got a report about.
+fn reports(events: &flume::Receiver<ActorEvent>) -> Vec<TurnId> {
+    events
+        .drain()
+        .filter_map(|event| match event {
+            ActorEvent::Delivery(event) if event.status == DeliveryStatus::Accepted => {
+                Some(event.delivery.result.outcome.turn_id())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test_case(&[TurnOrigin::User], false; "of_the_user")]
+#[test_case(&[TurnOrigin::Plugin], true; "of_the_parent")]
+#[test_case(&[TurnOrigin::User, TurnOrigin::Plugin], true; "of_the_parent_that_joined_one_of_the_user")]
+fn a_parent_hears_of_a_removed_message(origins: &[TurnOrigin], reported: bool) {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend::gated(Arc::clone(&gate)));
+        let state = Arc::clone(&backend.state);
+        let (_manager, parent, child) = child_that_reports(backend).await;
+        let events = parent.subscribe_events();
+        let task = submit_from_parent(&child, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        switch_to_plan(&child).await;
+        let tickets: Vec<_> = origins
+            .iter()
+            .map(|origin| {
+                try_submit(&child, input(REMOVED), origin.clone(), SubmitWhen::Join).unwrap()
+            })
+            .collect();
+        for entry in queued(&child) {
+            assert!(child.remove_submission(entry.id).is_some());
+        }
+        let removed = tickets[0].turn_id();
+        for ticket in &tickets {
+            assert_eq!(ticket.turn_id(), removed);
+            assert!(cancelled_by_user(&ticket.wait().await));
+        }
+
+        let (reports_so_far, latest) = if reported {
+            (vec![removed], removed)
+        } else {
+            (Vec::new(), task.turn_id())
+        };
+        assert_eq!(reports(&events), reports_so_far);
+        assert_eq!(child.latest_ticket().unwrap().turn_id(), latest);
+        gate.open();
+        task.wait().await;
+        assert_eq!(reports(&events), [task.turn_id()]);
+        child.shutdown();
+        parent.shutdown();
+    });
+}
+
+#[test]
+fn esc_reports_the_running_task_and_not_what_the_user_had_queued() {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend::gated(Arc::clone(&gate)));
+        let state = Arc::clone(&backend.state);
+        let (_manager, parent, child) = child_that_reports(backend).await;
+        let events = parent.subscribe_events();
+        let task = submit_from_parent(&child, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        switch_to_plan(&child).await;
+        let waiting = submit_prepared(&child, REMOVED).await;
+        child.cancel_local(0);
+        assert!(cancelled_by_user(&waiting.wait().await));
+        gate.open();
+        assert!(cancelled_by_user(&task.wait().await));
+        assert_eq!(reports(&events), [task.turn_id()]);
+        assert_eq!(child.latest_ticket().unwrap().turn_id(), task.turn_id());
+        child.shutdown();
+        parent.shutdown();
+    });
+}
+
+/// A controller like `/goal` pauses when a turn is cancelled.
+#[test]
+fn tool_controllers_do_not_hear_of_a_turn_that_never_ran() {
+    smol::block_on(async {
+        let (_manager, actor, _) = journaled_root(ScriptedBackend::new()).await;
+        let (_trigger, owner) = CancelToken::new();
+        let entry = RegisteredTool {
+            tool: Arc::new(QueuedTool),
+            source: ToolSource::Lua {
+                plugin: PLUGIN.into(),
+            },
+        };
+        let name = entry.name().to_owned();
+        let mailbox = ToolMailbox::new(entry, owner);
+        {
+            let mut state = actor.inner.state.lock().unwrap();
+            state.tool_mailboxes.insert(name.clone(), mailbox);
+        }
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
+        let turn = submit_from_parent(&actor, REMOVED);
+        popped.recv_async().await.unwrap();
+        actor.cancel_correlation(CORRELATION, TurnCancellationReason::Interrupted);
+        release.send(()).unwrap();
+        assert!(matches!(turn.wait().await, TurnOutcome::Cancelled { .. }));
+        {
+            let state = actor.inner.state.lock().unwrap();
+            assert!(state.tool_mailboxes[&name].facts.is_empty());
+        }
         actor.shutdown();
     });
 }

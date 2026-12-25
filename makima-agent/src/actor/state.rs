@@ -96,9 +96,9 @@ pub(crate) struct ActorState {
     pub(super) next_submission_id: u64,
     /// Handles of queued and running compactions, by journal id, until they settle.
     pub(super) compactions: HashMap<MakimaId, CompactionHandle>,
-    /// Identity of the work that settled most recently, published with the
-    /// idle notification so a frontend can fence the settlement against the
-    /// presentation that actually produced it.
+    /// Identity of the work that settled most recently and is not reported
+    /// yet, published once with the idle notification so a frontend can fence
+    /// the settlement against the presentation that actually produced it.
     pub(super) settled: Option<ActorWorkIdentity>,
 }
 
@@ -336,9 +336,10 @@ impl ActorState {
             && inner.tickets.lock_unpoisoned().is_empty()
         {
             self.idle_pending = false;
+            let settled = self.settled.take();
             self.emit(ActorEvent::Idle {
                 agent_id: inner.agent_id,
-                settled: self.settled,
+                settled,
             });
         }
     }

@@ -155,7 +155,11 @@ pub enum ActorEvent {
         /// The message that started the turn, empty when none did.
         text: String,
     },
-    End(TurnResult),
+    End {
+        result: TurnResult,
+        /// False for a turn that ended without a [`Self::Start`].
+        started: bool,
+    },
     SubmissionConsumed(PendingSubmission),
     Delivery(DeliveryEvent),
     DeliveryContinuationFailed {
@@ -164,8 +168,8 @@ pub enum ActorEvent {
     },
     Idle {
         agent_id: AgentId,
-        /// The work that settled last, or `None` when the actor went idle
-        /// without running any.
+        /// The work that settled last, or `None` when nothing settled since
+        /// the previous idle.
         settled: Option<ActorWorkIdentity>,
     },
     Config(ConfigCommit),
@@ -1503,11 +1507,14 @@ impl AgentActorHandle {
                     let presentation =
                         state.pending_submission(turn_id, &input, Default::default());
                     let bytes = submission_bytes(&input).unwrap_or(MAX_PENDING_INSTRUCTION_BYTES);
+                    // The record does not say who sent the input.
+                    let provenance = TurnProvenance::default();
+                    ticket.note_joined(&provenance.origin);
                     inbox.pending.push_back(inbox::InstructionEntry {
                         journal_id: Some(id),
                         presentation,
                         input,
-                        provenance: Default::default(),
+                        provenance,
                         bytes,
                     });
                 }
@@ -2285,6 +2292,7 @@ impl AgentActorHandle {
                 if !inbox.correlations.contains(&correlation) {
                     inbox.correlations.push(correlation.clone());
                 }
+                inbox.ticket.note_joined(&options.provenance.origin);
                 inbox.pending.push_back(inbox::InstructionEntry {
                     journal_id,
                     presentation,

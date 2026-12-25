@@ -1399,7 +1399,7 @@ fn root_setup_failure_resolves_started_ticket_and_emits_end() {
         let ticket = actor.turn_ticket(turn_id).unwrap();
         gate.open();
         assert!(matches!(ticket.wait().await, TurnOutcome::Failed { .. }));
-        until(|| events.drain().any(|event| matches!(event, ActorEvent::End(result) if result.outcome.turn_id() == turn_id))).await;
+        until(|| events.drain().any(|event| matches!(event, ActorEvent::End { result, .. } if result.outcome.turn_id() == turn_id))).await;
         actor.close();
         task.await;
     });
@@ -1459,7 +1459,7 @@ fn typed_actor_events_are_ordered_future_only_and_broadcast() {
                 super::ActorEvent::SubmissionConsumed(_)
             ));
             assert!(
-                matches!(events.recv_async().await.unwrap(), super::ActorEvent::End(result) if result.outcome.turn_id() == ticket.turn_id())
+                matches!(events.recv_async().await.unwrap(), super::ActorEvent::End { result, .. } if result.outcome.turn_id() == ticket.turn_id())
             );
             assert!(
                 matches!(events.recv_async().await.unwrap(), super::ActorEvent::Idle { agent_id, .. } if agent_id == actor.agent_id())
@@ -2468,7 +2468,7 @@ fn pending_cancellation_publishes_end_before_single_idle(
         assert!(presentation.is_empty());
         assert!(matches!(
             events.try_recv().unwrap(),
-            super::ActorEvent::End(result) if result.outcome == outcome
+            super::ActorEvent::End { result, .. } if result.outcome == outcome
         ));
         if let Some(second) = second {
             let second_outcome = second.wait().await;
@@ -2480,7 +2480,7 @@ fn pending_cancellation_publishes_end_before_single_idle(
                 }
             ));
             assert!(
-                matches!(events.try_recv().unwrap(), super::ActorEvent::End(result)
+                matches!(events.try_recv().unwrap(), super::ActorEvent::End { result, .. }
                 if result.outcome == second_outcome)
             );
         }
@@ -2546,7 +2546,7 @@ fn clearing_pending_work_waits_for_processing_before_idle() {
             TurnOutcome::Cancelled { .. }
         ));
         assert!(
-            matches!(events.try_recv().unwrap(), super::ActorEvent::End(result) if result.outcome.turn_id() == pending.turn_id())
+            matches!(events.try_recv().unwrap(), super::ActorEvent::End { result, .. } if result.outcome.turn_id() == pending.turn_id())
         );
         assert!(events.is_empty());
         release.send(()).unwrap();
@@ -2566,7 +2566,7 @@ fn clearing_pending_work_waits_for_processing_before_idle() {
         ));
         assert!(matches!(
             events.recv_async().await.unwrap(),
-            super::ActorEvent::End(_)
+            super::ActorEvent::End { .. }
         ));
         assert!(matches!(
             events.recv_async().await.unwrap(),
@@ -3407,7 +3407,7 @@ fn terminal_ticket_is_retired_before_notification(setup_failure: bool, close_bef
         );
         assert!(presentation.is_empty());
         assert!(
-            matches!(events.recv_async().await.unwrap(), super::ActorEvent::End(result) if result.outcome == outcome)
+            matches!(events.recv_async().await.unwrap(), super::ActorEvent::End { result, .. } if result.outcome == outcome)
         );
         if close_before_publish {
             task.await;
@@ -4068,7 +4068,7 @@ fn permitted_idle_turn_with_invalid_backend_result_settles_and_releases_actor() 
         let result = approved.wait_result().await;
         assert!(matches!(result.outcome, TurnOutcome::Failed { .. }));
         assert_eq!(handle.outcome(approved.turn_id()), Some(result.outcome));
-        assert_eq!(events.drain().filter(|event| matches!(event, super::ActorEvent::End(result) if result.outcome.turn_id() == approved.turn_id())).count(), 1);
+        assert_eq!(events.drain().filter(|event| matches!(event, super::ActorEvent::End { result, .. } if result.outcome.turn_id() == approved.turn_id())).count(), 1);
         assert_eq!(state.entered.load(Ordering::SeqCst), 2);
         drop(guard);
         handle.close();
@@ -4215,6 +4215,7 @@ fn duplicate_finalize_keeps_the_first_settled_identity() {
         None,
         Box::new(ScriptedBackend::new()),
     );
+    let events = actor.subscribe_events();
     let settle = |turn_id: TurnId, presentation: u64| {
         super::finalize::retire_and_publish(
             &actor.inner,
@@ -4231,14 +4232,21 @@ fn duplicate_finalize_keeps_the_first_settled_identity() {
     // A repeated finalize of already-retired work publishes nothing, so it must
     // not move the settled identity either.
     settle(reconciled, 2);
+    let settled: Vec<_> = {
+        // The starting runner may report idle in the meantime.
+        let state = actor.inner.state.lock_unpoisoned();
+        let reported = events.drain().filter_map(|event| match event {
+            ActorEvent::Idle { settled, .. } => settled,
+            _ => None,
+        });
+        reported
+            .chain(state.settled)
+            .map(|settled| settled.presentation_id)
+            .collect()
+    };
     assert_eq!(
-        actor
-            .inner
-            .state
-            .lock_unpoisoned()
-            .settled
-            .map(|settled| settled.presentation_id),
-        Some(1),
+        settled,
+        [1],
         "a duplicate finalize keeps the identity that actually settled"
     );
     actor.close();
@@ -4371,7 +4379,7 @@ fn close_retains_billed_request_after_active_backend_unwinds(shutdown: bool, use
             matches!(queued_outcome, TurnOutcome::Cancelled { reason: actual, .. } if actual == reason)
         );
         assert!(
-            matches!(events.try_recv().unwrap(), super::ActorEvent::End(result) if result.outcome.turn_id() == queued.turn_id())
+            matches!(events.try_recv().unwrap(), super::ActorEvent::End { result, .. } if result.outcome.turn_id() == queued.turn_id())
         );
         let closing_events = actor.subscribe_events();
         assert!(closing_events.is_empty());
@@ -4416,7 +4424,7 @@ fn close_retains_billed_request_after_active_backend_unwinds(shutdown: bool, use
         assert!(presentation.is_empty());
         for observer in [&events, &closing_events] {
             assert!(
-                matches!(observer.try_recv().unwrap(), super::ActorEvent::End(end) if end.outcome == result.outcome && end.text == result.text)
+                matches!(observer.try_recv().unwrap(), super::ActorEvent::End { result: end, .. } if end.outcome == result.outcome && end.text == result.text)
             );
             assert!(
                 matches!(observer.try_recv().unwrap(), super::ActorEvent::Close { lifecycle: actual, .. } if actual == lifecycle)
