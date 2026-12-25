@@ -1437,6 +1437,36 @@ fn a_broken_output_layer_holds_the_output_back(breaks: &str) {
     }
 }
 
+/// A layer that may not run cannot take out what its plugin wants out. The
+/// message says what to grant.
+#[test_case(GUARDED_TOOL, PluginPermissions::denied, "the permission `run`" ; "without_the_one_it_needs")]
+#[test_case(SLOT_TOOL, all_but_run, "every permission" ; "without_all_of_them")]
+fn an_output_layer_that_may_not_run_holds_the_output_back(
+    tool: &str,
+    granted: fn() -> PluginPermissions,
+    needs: &str,
+) {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    guarded_tool(&host);
+    let redact = "value.text = 'clean'; return prev(value, ctx)";
+    let source = layer(tool, HookStage::Output, redact);
+    let clean = Some(("clean".to_owned(), false));
+    load_granted(&host, OUTER_LAYER, &source, PluginPermissions::trusted());
+    load_granted(&host, LAYER_PLUGIN, &source, PluginPermissions::trusted());
+    assert_eq!(output(&reg, tool, "secret", false), clean);
+
+    load_granted(&host, LAYER_PLUGIN, &source, granted());
+
+    let (reason, is_error) = output(&reg, tool, "secret", false).unwrap();
+    assert!(is_error);
+    assert!(reason.contains(LAYER_PLUGIN), "{reason}");
+    assert!(reason.contains(needs), "{reason}");
+
+    host.unload(LAYER_PLUGIN).unwrap();
+    assert_eq!(output(&reg, tool, "secret", false), clean);
+}
+
 /// A diff has a text of its own, and an error about it could quote that.
 #[test_case("value.output = value.text; return value", false ; "returned")]
 #[test_case("value.output = { type = 'diff', path = value.text }; return prev(value, ctx)", false ; "handed_to_prev")]

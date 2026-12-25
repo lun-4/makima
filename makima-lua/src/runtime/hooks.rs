@@ -21,6 +21,7 @@ pub(crate) const RUNTIME_ERROR_PREFIX: &str = "runtime error: ";
 const LUA_TRACEBACK_MARKER: &str = "\nstack traceback:";
 /// The ctx method a cancelled compaction ctx makes raise `{ kind = "cancelled" }`.
 const CTX_AGENT_METHOD: &str = "agent";
+const EVERY_PERMISSION: &str = "every permission";
 const HOOK_INPUT_ERR: &str = "hook answered input with a non-table value";
 
 /// What a pre-tool-call hook answers besides `nil`: exactly one of
@@ -44,7 +45,7 @@ struct CompactionStrategyInput<'a> {
     request_tokens: u32,
 }
 
-/// Whether a plugin may layer this host slot at all.
+/// Whether a plugin may layer this host slot at all, or what it lacks.
 ///
 /// A layer on `tool.<name>.input` rewrites the call the tool then makes, so it
 /// borrows that call's [`Authority`] and has to already hold it. Without this,
@@ -54,7 +55,7 @@ fn layer_delegation<'a>(
     plugins: &'a PluginMap,
     authority: Authority,
     slot: &'a str,
-) -> impl Fn(&str) -> bool + 'a {
+) -> impl Fn(&str) -> Result<(), String> + 'a {
     move |plugin| {
         let loaded = plugins.borrow();
         let granted = loaded.get(plugin).map(|owner| &owner.permissions);
@@ -67,9 +68,18 @@ fn layer_delegation<'a>(
         if !held {
             // Every call of a layered tool re-decides this, so a warning here
             // would repeat for the life of the misconfiguration.
-            tracing::debug!(plugin, slot, ?authority, "slot layer skipped: not granted");
+            tracing::debug!(
+                plugin,
+                slot,
+                ?authority,
+                "slot layer may not run: not granted"
+            );
+            return Err(match authority {
+                Authority::Capability(required) => format!("the permission `{required}`"),
+                Authority::Unbounded => EVERY_PERMISSION.to_owned(),
+            });
         }
-        held
+        Ok(())
     }
 }
 

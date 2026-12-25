@@ -206,9 +206,10 @@ Limits apply to `text`, after the layers ran. A diff is not limited.
 ### Broken output layers
 
 The layer that broke may be the one that takes a key out, and makima cannot tell
-it from one that counts lines. So when an output layer throws, or returns
-something that is no answer, the call fails and nobody gets its output, whatever
-the other layers say. You and the model read which plugin it was, and where:
+it from one that counts lines. So when an output layer throws, returns something
+that is no answer, or lacks the permission to run, the call fails and nobody gets
+its output, whatever the other layers say. You and the model read which plugin it
+was, and where:
 
 ```
 output held back: the layer of plugin 'makima_init.global' on tool.bash.output (global/init.lua:3) raised an error on line 5: attempt to index nil. The call may have run all the same. Its output stays held back until this plugin is fixed or removed.
@@ -239,9 +240,11 @@ something else. The prompt you see names the rewritten call.
 
 **A layer borrows the tool's capability.** Wrapping `tool.bash.input` decides
 what bash runs, so the plugin holding that layer needs `run`, the capability the
-bash tool declares. A layer from a plugin without it is skipped and the rest of
-the chain still runs. The check happens per call, so a missing grant shows up in
-debug logs rather than as a warning at load.
+bash tool declares. An input layer from a plugin without it is skipped and the
+rest of the chain still runs. The check happens per call, so a missing grant shows
+up in debug logs rather than as a warning at load. An output layer without it
+cannot do its work, so it [holds the output back](#broken-output-layers), and the
+message says which permission is missing.
 
 | Tool | A layer needs |
 | --- | --- |
@@ -311,9 +314,9 @@ for _, tool in ipairs(makima.api.get_tools()) do
 end
 ```
 
-Most builtins declare no capability, so this loop only does anything for a plugin
-granted every permission. Run it from a plugin without them and each layer is
-skipped when its tool is called.
+Most builtins declare no capability, so this loop only works for a plugin
+granted every permission. Run it from a plugin without them and the output of each
+of these tools is held back.
 
 This sees the tools registered so far, so run it from `init.lua`, which loads
 after the builtin plugins. It also misses MCP tools, which arrive when their

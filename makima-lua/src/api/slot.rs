@@ -29,6 +29,7 @@ const SEAM: &str = "slot";
 const BAD_ANSWER: &str =
     "it must return a table, nil, or nil plus a reason, and the table of an output needs a text";
 const BAD_OUTPUT: &str = "but an output layer returns nothing, nil and a reason, or a table with a text in valid UTF-8 and, if it keeps `output`, a whole diff";
+const NOT_GRANTED: &str = "cannot run without";
 const PREV_STILL_RUNS: &str = "returned before its prev did";
 const HELD_BACK: &str = "output held back: the layer of plugin";
 const HELD_BACK_ADVICE: &str = "The call may have run all the same. Its output stays held back until this plugin is fixed or removed.";
@@ -605,8 +606,9 @@ pub(crate) fn host_slot_target(slot: &str) -> Option<(&str, HookStage)> {
 /// Fires a host-owned slot: same layer contract as a declared one, with an
 /// identity default nobody can replace, and the rules of [`HostSlot`] for the
 /// {value} that {args} start with. `allow_layer` says which plugins'
-/// layers may see it, and living in the caller keeps slots ignorant of tools
-/// and permissions.
+/// layers may see it, or what they lack, and living in the caller keeps slots
+/// ignorant of tools and permissions. A layer that may not see an output cannot
+/// take anything out of it, so nobody gets that output.
 ///
 /// `None` means nothing ran, which the identity default handing back `args`
 /// would not say: the caller has to leave the value alone rather than report a
@@ -616,19 +618,11 @@ pub(crate) async fn run_host_chain(
     name: &str,
     value: &JsonValue,
     args: MultiValue,
-    allow_layer: &dyn Fn(&str) -> bool,
+    allow_layer: &dyn Fn(&str) -> Result<(), String>,
 ) -> LuaResult<Option<MultiValue>> {
     let Some((_, layers)) = slot_snapshot(lua, None, name) else {
         return Ok(None);
     };
-    let layers: Arc<[SlotLayer]> = layers
-        .iter()
-        .filter(|layer| allow_layer(&layer.plugin))
-        .cloned()
-        .collect();
-    if layers.is_empty() {
-        return Ok(None);
-    }
     let host = host_slot_target(name).map(|(_, stage)| {
         Arc::new(HostSlot {
             stage,
@@ -636,11 +630,25 @@ pub(crate) async fn run_host_chain(
             held_back: OnceLock::new(),
         })
     });
+    let mut allowed = Vec::with_capacity(layers.len());
+    for layer in layers.iter() {
+        match (allow_layer(&layer.plugin), &host) {
+            (Ok(()), _) => allowed.push(layer.clone()),
+            (Err(lacks), Some(host)) if host.stage == HookStage::Output => {
+                let what = format!("{NOT_GRANTED} {lacks}");
+                return host.hold_back(lua, name, layer, &what).map(Some);
+            }
+            (Err(_), _) => {}
+        }
+    }
+    if allowed.is_empty() {
+        return Ok(None);
+    }
     let left = run_chain(
         lua,
         Arc::from(name),
         identity_default(lua)?,
-        layers,
+        allowed.into(),
         host.clone(),
         args,
     )
@@ -963,7 +971,7 @@ mod tests {
             .finish();
 
         tracing::subscriber::with_default(subscriber, || {
-            smol::block_on(run_host_chain(&lua, &slot, &value, args, &|_| true)).unwrap()
+            smol::block_on(run_host_chain(&lua, &slot, &value, args, &|_| Ok(()))).unwrap()
         });
 
         let log = String::from_utf8(log.0.lock_unpoisoned().clone()).unwrap();
