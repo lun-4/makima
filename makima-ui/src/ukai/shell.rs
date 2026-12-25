@@ -958,11 +958,16 @@ mod tests {
             exchange(ends, stream, &to_write, &news).await.is_none()
         });
         writes.send(b"{\"id\":1,\"params\":{}}\n".to_vec()).unwrap();
-        let answered = block_on(poll_until(HANG_GUARD, || heard.try_recv().ok()));
-        let Some(News::Input(Input::Received { bytes, .. })) = answered else {
-            panic!("no answer");
-        };
-        assert!(String::from_utf8(bytes).unwrap().contains("\"result\":[]"));
+        // It may come in several pieces.
+        let mut answer = Vec::new();
+        let answered = block_on(poll_until(HANG_GUARD, || {
+            if let Ok(News::Input(Input::Received { bytes, .. })) = heard.try_recv() {
+                answer.extend(bytes);
+            }
+            answer.ends_with(b"\n").then_some(())
+        }));
+        assert!(answered.is_some(), "no answer");
+        assert!(String::from_utf8(answer).unwrap().contains("\"result\":[]"));
         drop(writes);
         assert!(block_on(carried), "the daemon was done first");
         served.join().unwrap();
