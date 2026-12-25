@@ -136,7 +136,7 @@ When the connection breaks, the row at the top says so, and for how long. What y
 
 ## Jobs in the background
 
-A thread that nobody watches keeps running while it has something to do. A turn counts, and so does a [call in the background](/docs/agent-work/#background-calls), such as a dev server or a long build. Once neither is left and nobody watches, the thread rests after 15 minutes. If the machine could not save the end of it, for example because the disk is full, the thread says so and stays awake until it can. The next message wakes it.
+A thread that nobody watches keeps running while it has something to do. A turn counts, and so does a [call in the background](/docs/agent-work/#background-calls), such as a dev server or a long build. Once neither is left and nobody watches, the thread rests after 15 minutes. Timers of your plugins do not count, nor do jobs that they start with `owner = "plugin"`: those end with the rest, and nothing starts them again before the thread wakes. If the machine could not save the end of it, for example because the disk is full, the thread says so and stays awake until it can. The next message wakes it.
 
 A thread that only has calls in the background shows `1 job running` instead of `idle`. A dev server never ends by itself, so such a thread keeps running until one of these happens:
 
