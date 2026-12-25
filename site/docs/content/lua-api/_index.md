@@ -8421,7 +8421,7 @@ agent has no chat.
 
 - `{agent}` ([`AgentRef`](#makima-agent-AgentRef)) The agent, from `agent:ref()`, `makima.agent.root` or an entry of `agent_views`.
 
-**Returns:** (`table|nil`, `string|nil`) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
+**Returns:** (`table|nil`, `string|nil`) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `parent?` (the id of the agent that spawned it), `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
 
 **Example:**
 
@@ -8467,14 +8467,14 @@ makima.ui.session_view({session_id?})
 ```
 
 The view of a session: its title, focus, permissions, storage state,
-working directory and branch, costs and tasks, as the interactive
-frontend shows them.
+working directory, branch and cost, as the interactive frontend shows
+them.
 
 **Parameters:**
 
 - `{session_id?}` (`string?`) The session. Omit for the focused one.
 
-**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
 
 **Example:**
 
@@ -8562,6 +8562,35 @@ makima.ui.bar.set("mode", {
     makima.ui.action("mode_menu", { anchor = "mode" })
   end,
 })
+```
+
+---
+
+### `makima.ui.focus_agent()` {#makima-ui-focus_agent}
+
+```lua
+makima.ui.focus_agent({agent})
+```
+
+Switches the focused session to {agent}'s chat, closing the task switcher
+if it is open. The user sees a warning when the session shows no chat for
+that agent.
+
+**Parameters:**
+
+- `{agent}` ([`AgentRef`](#makima-agent-AgentRef)) The agent, from `agent:ref()` or an entry of `agent_views`.
+
+**Returns:** (`boolean|nil`, `string|nil`) `true` once asked, or nil and an error.
+
+**Example:**
+
+```lua
+for _, entry in ipairs(makima.ui.agent_views() or {}) do
+  if entry.view.status == "streaming" then
+    makima.ui.focus_agent(entry.agent)
+    break
+  end
+end
 ```
 
 ---
@@ -9331,15 +9360,18 @@ closes.
   - `bar` (`string`) "top" or "bottom".
   - `side` (`string`) "left" or "right".
   - `order` (`integer`) where it sits among the items on its side, which run left to right in ascending order.
-  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color.
+  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color. The keyed form also takes `bold`, `dim` and an `id`, and writes text as `{text = "...", id = "..."}`. Once a span has an id, only the spans with one are clickable. Control characters show as spaces.
+  - `shorter` (`table?`) a list of contents to show instead when `content` is too wide. The first one that fits wins, so put the ones you prefer first.
   - `style` (`string?`) the style of spans that name none.
   - `priority` (`integer`) higher keeps its room longer when the bar is narrow. Default 0.
   - `truncate` (`string?`) "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
   - `min_width` (`integer`) the narrowest a truncated item gets before it hides. Default 0.
+  - `joined` (`boolean`) leave no space between this item and the next one on its side. Default false.
   - `pinned` (`boolean`) a top item that moves to the bottom bar when the top bar has no room. Default false.
+  - `over_tasks` (`boolean`) keep it clickable while the task switcher is open. Default false.
   - `scope` (`string|table`) "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.
   - `provider_scoped` (`boolean`) hide it after a provider change until the usage callbacks have run. Default false.
-  - `on_click` (`function?`) called when the user clicks the item.
+  - `on_click` (`function?`) called when the user clicks the item, with the `id` of the clicked span if it has one.
 
   Any other key is an error.
 

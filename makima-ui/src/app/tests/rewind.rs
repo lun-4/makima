@@ -308,7 +308,7 @@ fn a_cancel_does_not_hide_the_cut_of_a_resend() {
     let shown: Vec<_> = (0..app.chats[0].message_count())
         .map(|index| app.chats[0].message_at(index).unwrap().text.clone())
         .collect();
-    assert_eq!(shown, [PROMPT, JOINED, CANCEL_MSG]);
+    assert_eq!(shown, [PROMPT, JOINED, CANCELLED_TEXT]);
 }
 
 #[test]

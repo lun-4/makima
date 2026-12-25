@@ -28,7 +28,7 @@ pub(crate) const RESTORE_IN_PROGRESS: &str = "Session restore is in progress";
 pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
     "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
-pub(crate) const NO_SUBAGENT_ERR: &str = "subagent is no longer accepting messages";
+pub(crate) const CLOSED_AGENT_ERR: &str = "This agent is no longer accepting messages";
 
 pub(crate) enum SubmitOutcome {
     Started(Vec<Action>),
@@ -288,7 +288,7 @@ impl App {
             .filter(|agent| self.chat_key(*agent).is_none() || !self.agent_closed(*agent))
             .and_then(|agent| self.input_target(agent))
         else {
-            return SubmitOutcome::Rejected(NO_SUBAGENT_ERR.into());
+            return SubmitOutcome::Rejected(CLOSED_AGENT_ERR.into());
         };
         let input = self.build_agent_input(&msg);
         match self.admit_user_turn(&target, input, Some(msg.text)) {

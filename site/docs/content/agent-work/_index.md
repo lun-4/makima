@@ -78,7 +78,7 @@ In the TUI, a failed turn or compaction holds the agent's queued user messages. 
 
 ## Focused controls
 
-Main and subagent views share input, queue, status, and controls. The subagent label identifies the viewed agent. Each view keeps its own draft and attachments, so you can look at another agent halfway through a message. The session saves the text of every draft within about a second of typing, but not the attachments. The input history is shared.
+Main and subagent views share input, queue, status, and controls. The breadcrumb in the top bar shows the path from the main agent to the viewed one, and a click on a name opens that agent's chat. Each view keeps its own draft and attachments, so you can look at another agent halfway through a message. The session saves the text of every draft within about a second of typing, but not the attachments. The input history is shared.
 
 Model, mode, plan, compact, rewind, shell commands, reference expansion, and file completion target the viewed agent. Each new child inherits its parent's working directory. Later directory changes affect only the target agent and take effect in queue order. Commands and pickers keep their original target when the view changes. A closed target returns an error rather than redirecting work to the main agent. Agent restrictions still apply.
 

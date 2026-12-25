@@ -843,9 +843,10 @@ impl EventHandle {
         self.post(Request::RestoreToolAsync { item, event_tx });
     }
 
-    /// Runs the `on_click` of the bar item with {id}.
-    pub fn click_region(&self, id: u32) {
-        self.post(Request::ClickRegion { id });
+    /// Runs the `on_click` of the bar item with {id}, on its span named
+    /// {span} when the click hit one.
+    pub fn click_region(&self, id: u32, span: Option<String>) {
+        self.post(Request::ClickRegion { id, span });
     }
 
     /// Reports that toast {id} was dismissed or that its timer ran out.

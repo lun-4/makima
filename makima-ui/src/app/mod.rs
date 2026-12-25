@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::AppSession;
 use crate::chat::Chat;
-use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT};
+use crate::chat::{CANCELLED_TEXT, ChatEventResult, ERROR_TEXT};
 use crate::click::{ClickTarget, CompletionGrid, HitRegistry, PickerId, ScrollOwner, Surface};
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::command_runtime::{CommandRuntime, PreparedCommandTarget};
@@ -53,12 +53,13 @@ use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::menu::{Menu, MenuAction, MenuItem, MenuKind};
 use crate::components::messages::labels::MessageLabels;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
-use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::permission_prompt::{Asker, PermissionPrompt};
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::tool_display;
+use crate::components::truncate;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
@@ -139,15 +140,14 @@ pub(crate) use crate::agent::QueuedMessage;
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
-use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll};
+use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll, PendingClick};
 pub(crate) use notice::Notice;
 pub(crate) use queue::{
-    EMPTY_PROMPT_ERR, MessageQueue, NO_SUBAGENT_ERR, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS,
+    CLOSED_AGENT_ERR, EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS,
     SubmitOutcome,
 };
 use session_state::{ConfigSource, SessionState};
 
-const CANCEL_MSG: &str = "Cancelled.";
 pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
 const FLASH_COPIED: &str = "Copied selection";
 /// Presentation reserved for re-bake replies. They belong to no agent run, so
@@ -266,7 +266,7 @@ impl Notification {
 }
 
 fn notification_preview(text: &str) -> Option<String> {
-    let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = truncate::one_line(text);
     (!preview.is_empty()).then(|| preview.chars().take(NOTIFICATION_PREVIEW_CHARS).collect())
 }
 
@@ -353,8 +353,12 @@ impl PickerItem for TaskEntry {
     }
 }
 
+/// {text} on one line, cut to `SNIPPET_CHARS`. Each word takes at least one of
+/// them, so a long reply is not read past that many words.
 fn truncate_snippet(text: &str) -> String {
-    let mut chars = text.chars();
+    let words: Vec<&str> = text.split_whitespace().take(SNIPPET_CHARS).collect();
+    let line = words.join(" ");
+    let mut chars = line.chars();
     let truncated: String = chars.by_ref().take(SNIPPET_CHARS).collect();
     if chars.next().is_some() {
         format!("{truncated}…")
@@ -385,7 +389,6 @@ pub(crate) struct PermissionPayload {
     ask: AnswerKey,
     tool: ToolKey,
     scopes: Vec<String>,
-    is_subagent: bool,
 }
 
 /// One entry in the input-arbitration queue. FIFO: only the head can activate.
@@ -477,8 +480,10 @@ pub struct App {
     pub(super) hits: HitRegistry,
     /// Every bar item the last frame placed, so an action can anchor to one
     /// that takes no clicks.
-    pub(super) bar_rects: Vec<(u32, Rect)>,
-    pub(super) pending_click: Option<(ClickTarget, Position)>,
+    pub(super) bar_items: Vec<bar::Drawn>,
+    /// What the bars in the last frame were drawn from.
+    pub(super) bar_drawn: Option<Arc<BarSnapshot>>,
+    pending_click: Option<PendingClick>,
     scroll_drag: Option<mouse::ScrollDrag>,
     pub(super) hover: Option<ClickTarget>,
     /// Where the pointer last moved, so hover follows what is drawn under a
@@ -726,7 +731,8 @@ impl App {
             run_context_window: None,
             zones: ZoneRegistry::new(),
             hits: HitRegistry::default(),
-            bar_rects: Vec::new(),
+            bar_items: Vec::new(),
+            bar_drawn: None,
             pending_click: None,
             scroll_drag: None,
             hover: None,
@@ -1615,7 +1621,14 @@ impl App {
                 vec![]
             }
             ClickTarget::BarItem(handle) => {
-                self.lua_event_handle.click_region(handle);
+                self.lua_event_handle.click_region(handle, None);
+                vec![]
+            }
+            ClickTarget::BarSpan { handle, .. } => {
+                if let Some(id) = self.bar_span_id(target) {
+                    self.lua_event_handle
+                        .click_region(handle, Some(id.to_owned()));
+                }
                 vec![]
             }
             ClickTarget::WindowFooter { id, index } => {
@@ -1927,6 +1940,7 @@ impl App {
             Surface::Picker(PickerId::File) => self.file_picker.scroll(delta),
             Surface::Help => self.help_modal.scroll(delta),
             Surface::Btw => self.btw_modal.scroll(delta),
+            Surface::Permission => self.permission_prompt.scroll(delta),
             Surface::Float(id) => self.float_mgr.scroll_window(id, delta),
             _ => {}
         }
@@ -2641,12 +2655,12 @@ impl App {
         id: u64,
         listed: &[HistoryEntry],
     ) -> Result<(), &'static str> {
-        let Some(name) = self.chat_of(agent).map(|chat| chat.name.clone()) else {
+        let Some(index) = self.chat_of(agent) else {
             return Err(FLASH_NO_AGENT_CHAT);
         };
         let chat = self.chat_key(agent);
         if chat.is_some() && self.agent_closed(agent) {
-            return Err(queue::NO_SUBAGENT_ERR);
+            return Err(queue::CLOSED_AGENT_ERR);
         }
         let parked = self
             .parked_inputs
@@ -2658,6 +2672,7 @@ impl App {
         {
             return Err(UNKNOWN_PROMPT_ERR);
         }
+        let name = &self.chats[index].name;
         self.notify(Notice::info(format!("{RECALLED_PREFIX}{name}")));
         Ok(())
     }
@@ -3128,7 +3143,7 @@ impl App {
                 .wakes_agent(&self.command_target, &sub.text)
         {
             if self.active_subagent_closed() {
-                self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
+                self.notify(Notice::error(queue::CLOSED_AGENT_ERR));
                 return vec![];
             }
             if let Some(target) = self.focused_input_target().filter(is_dormant) {
@@ -3208,14 +3223,8 @@ impl App {
     pub(crate) fn notify_not_sent(&mut self, agent: AgentId, error: &str) {
         let name = self
             .chat_of(agent)
-            .map_or_else(|| agent.to_string(), |chat| chat.name.clone());
+            .map_or_else(|| agent.to_string(), |chat| self.chats[chat].name.clone());
         self.notify(Notice::error(format!("{NOT_SENT_PREFIX}{name}: {error}")));
-    }
-
-    fn chat_of(&mut self, agent: AgentId) -> Option<&mut Chat> {
-        self.chats
-            .iter_mut()
-            .find(|chat| chat.agent_id == Some(agent))
     }
 
     pub(crate) fn accept_shell_command(
@@ -3230,7 +3239,7 @@ impl App {
         }
         let sigil = if visible { "!" } else { "!!" };
         if let Some(chat) = self.chat_of(agent) {
-            chat.show_user_message(format!("{sigil} {command}"), Vec::new());
+            self.chats[chat].show_user_message(format!("{sigil} {command}"), Vec::new());
         }
         self.accept_submission_in(self.chat_key(agent), sub);
     }
@@ -3241,7 +3250,7 @@ impl App {
             .target_agent(&self.command_target)
             .filter(|target| Some(target.id()) == self.selected_agent_id())
         else {
-            self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
+            self.notify(Notice::error(queue::CLOSED_AGENT_ERR));
             return Vec::new();
         };
         let run_id = self.run_id;
@@ -3266,7 +3275,7 @@ impl App {
         self.close_all_overlays();
         self.input_queue.clear();
         self.active_input = None;
-        self.main_chat().show_cancel_notice(CANCEL_MSG);
+        self.main_chat().show_cancel_notice(CANCELLED_TEXT);
         self.status = Status::Idle;
         vec![Action::CancelAgent]
     }
@@ -3398,7 +3407,7 @@ impl App {
                 && self.status == Status::Idle
             {
                 self.rewind_chat(0, history, *context_size);
-                self.main_chat().show_cancel_notice(CANCEL_MSG);
+                self.main_chat().show_cancel_notice(CANCELLED_TEXT);
             }
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
@@ -3492,7 +3501,7 @@ impl App {
             self.chats[chat_idx].retry_info = None;
             match outcome {
                 makima_agent::TurnOutcome::Completed { .. } => {
-                    self.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+                    self.chats[chat_idx].finish();
                 }
                 makima_agent::TurnOutcome::Cancelled { .. } => {
                     self.chats[chat_idx].mark_finished(DisplayRole::Error, CANCELLED_TEXT);
@@ -3516,9 +3525,8 @@ impl App {
                 .or_else(|| self.chat_index.get(&tool_use_id).copied());
             if subagent_agent_id.is_none()
                 && let Some(sub_idx) = subagent_chat
-                && !self.chats[sub_idx].is_finished()
             {
-                self.chats[sub_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+                self.chats[sub_idx].finish();
             }
             self.sync_task_picker();
             return vec![];
@@ -3571,23 +3579,12 @@ impl App {
                 .then(|| self.chat_index.get(&e.id).copied())
                 .flatten();
             if let Some(sub_idx) = sub_idx {
-                let (role, text) = if e.is_error {
+                if e.is_error {
                     let text = e.output.as_text();
-                    let text = if text.is_empty() {
-                        ERROR_TEXT.into()
-                    } else {
-                        text
-                    };
-                    (DisplayRole::Error, text)
+                    let text = if text.is_empty() { ERROR_TEXT } else { &text };
+                    self.chats[sub_idx].mark_finished(DisplayRole::Error, text);
                 } else {
-                    (DisplayRole::Done, DONE_TEXT.into())
-                };
-                if !self.chats[sub_idx].is_finished() {
-                    if e.is_error {
-                        self.chats[sub_idx].mark_failed(&text);
-                    } else {
-                        self.chats[sub_idx].mark_finished(role, &text);
-                    }
+                    self.chats[sub_idx].finish();
                 }
             }
             self.sync_task_picker();
@@ -3626,7 +3623,8 @@ impl App {
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = &subagent_id {
                 let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
-                self.chats[0].set_tool_turn_usage(tool_id, formatted);
+                let parent = self.parent_chat(self.chats[chat_idx].parent_agent_id);
+                self.chats[parent].set_tool_turn_usage(tool_id, formatted);
             }
         }
 
@@ -3675,12 +3673,7 @@ impl App {
                 kind: InputKind::Permission,
                 blocked_by_modal: self.has_blocking_modal(),
                 hold_until_submit: false,
-                perm: Some(PermissionPayload {
-                    ask,
-                    tool,
-                    scopes,
-                    is_subagent: subagent_agent_id.is_some(),
-                }),
+                perm: Some(PermissionPayload { ask, tool, scopes }),
             };
             let defer = self.begin_input_demand(demand);
             if !defer && self.ui_config.bell.permission {
@@ -3794,6 +3787,12 @@ impl App {
         self.chats[chat_idx].push_post(post);
     }
 
+    /// The chat whose task header stands for a child of {parent}: the main
+    /// one when the parent is unknown.
+    fn parent_chat(&self, parent: Option<AgentId>) -> usize {
+        parent.and_then(|id| self.chat_of(id)).unwrap_or(0)
+    }
+
     fn resolve_or_create_chat(&mut self, subagent: &SubagentInfo) -> usize {
         let name = || {
             self.root_agent
@@ -3824,9 +3823,10 @@ impl App {
         self.agent_chat_index.insert(subagent.agent_id, idx);
         self.observed_live_agents.insert(subagent.agent_id);
         let name = name();
-        self.chats[0].update_tool_summary(id, &name);
+        let parent = self.parent_chat(subagent.parent_agent_id);
+        self.chats[parent].update_tool_summary(id, &name);
         if let Some(ref model) = subagent.model {
-            self.chats[0].update_tool_model(id, &model.to_string());
+            self.chats[parent].update_tool_model(id, &model.to_string());
         }
         let mut chat = Chat::new(
             name,
@@ -4280,6 +4280,16 @@ impl App {
         self.pending_dirty |= dirty;
     }
 
+    /// The agent behind the open permission prompt, unless its chat is the one
+    /// on screen.
+    pub(super) fn permission_asker(&self) -> Option<Asker> {
+        let chat = self.chat_of(self.permission_prompt.answer_key()?.agent_id())?;
+        (chat != self.resolve_render_chat()).then(|| Asker {
+            name: self.chats[chat].name.clone(),
+            named_by_model: chat != 0,
+        })
+    }
+
     pub(crate) fn permission_active(&self) -> bool {
         self.active_input == Some(InputKind::Permission) && self.permission_prompt.is_open()
     }
@@ -4311,7 +4321,7 @@ impl App {
         self.active_input = Some(demand.kind);
         if let Some(perm) = demand.perm {
             self.permission_prompt
-                .open_request(perm.ask, perm.tool, perm.scopes, perm.is_subagent);
+                .open_request(perm.ask, perm.tool, perm.scopes);
         }
         false
     }
@@ -4358,12 +4368,8 @@ impl App {
         let bell = match d.kind {
             InputKind::Permission => {
                 if let Some(perm) = d.perm {
-                    self.permission_prompt.open_request(
-                        perm.ask,
-                        perm.tool,
-                        perm.scopes,
-                        perm.is_subagent,
-                    );
+                    self.permission_prompt
+                        .open_request(perm.ask, perm.tool, perm.scopes);
                 }
                 self.ui_config.bell.permission
             }
@@ -4436,16 +4442,11 @@ impl App {
     fn active_permission_payload(&self) -> PermissionPayload {
         match &self.permission_prompt {
             PermissionPrompt::Open {
-                ask,
-                tool,
-                scopes,
-                is_subagent,
-                ..
+                ask, tool, scopes, ..
             } => PermissionPayload {
                 ask: ask.clone(),
                 tool: tool.clone(),
                 scopes: scopes.clone(),
-                is_subagent: *is_subagent,
             },
             PermissionPrompt::Closed => unreachable!("permission_active requires an open prompt"),
         }
@@ -4511,17 +4512,10 @@ impl App {
     /// the fit hid, or one in a top bar without a row, owes no frame; a
     /// snapshot that changes what shows repaints on its own.
     fn bar_cadence(&self) -> Cadence {
-        let Some(snapshot) = self.bar.get() else {
-            return Cadence::IDLE;
-        };
-        let placed = self.bar_rects.iter().filter_map(|(handle, _)| {
-            snapshot
-                .items
-                .iter()
-                .find(|entry| entry.handle == *handle)
-                .map(Arc::as_ref)
-        });
-        bar::cadence(placed, bar::Clock::now().unix_ms)
+        let spans = self
+            .drawn_bar_items()
+            .flat_map(|(drawn, entry)| drawn.content(entry));
+        bar::cadence(spans, bar::Clock::now().unix_ms)
     }
 
     /// The toasts the last frame drew, which are the ones whose timers run.

@@ -3459,6 +3459,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "unicode-width",
  "wait-timeout",
  "windows-sys 0.61.2",
