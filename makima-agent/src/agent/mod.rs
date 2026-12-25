@@ -15,12 +15,12 @@ pub(crate) use admission::resolve_prompt_inputs;
 pub use admission::{
     PROMPT_INPUTS_CLOSED, PROMPT_SLOTS_CLOSED, PromptContext, PromptSlotSource, TurnSetup,
 };
-pub(crate) use history::CompactSettlements;
 pub use history::{
     CANCEL_MARKER, History, HistorySnapshot, RESTART_TOOL_INTERRUPTION, SharedMessages,
     UNAVAILABLE_RESULT, USER_TOOL_INTERRUPTION, branched_mirror, close_dangling_tool_calls,
     remove_orphaned_tool_results,
 };
+pub(crate) use history::{CompactSettlements, saved_answer};
 pub use instructions::{
     InstructionSource, Instructions, LoadedInstructions, build_mode_system_prompt,
     build_system_prompt, build_system_prompt_with_def, find_subdirectory_instructions,

@@ -166,6 +166,12 @@ pub struct Agent<'h> {
     /// The next request repeats an earlier one that is not answered yet, so
     /// what waits for this turn comes with the one after it.
     repeat_request: bool,
+    /// A restart came after the answer of this turn was saved, so the turn
+    /// goes on with what follows an answer instead of asking again.
+    answered: bool,
+    /// The turn began with its saved answer, which needs no request. What
+    /// [`Self::prepare_turn`] checks waits until one is needed.
+    unprepared: bool,
 }
 
 impl<'h> Agent<'h> {
@@ -319,6 +325,8 @@ impl<'h> Agent<'h> {
             compaction_pending: false,
             request_end: None,
             repeat_request: false,
+            answered: false,
+            unprepared: false,
         }
     }
 
@@ -442,7 +450,15 @@ impl<'h> Agent<'h> {
         self.ledger = Arc::new(RunLedger::default());
         self.tool_abort = ToolAbort::default();
         self.measured = None;
-        self.compaction_pending = false;
+        let saved_answer = self.history.saved_answer(turn_id);
+        self.answered = saved_answer.is_some();
+        self.unprepared = self.answered;
+        self.compaction_pending = self.answered;
+        if let Some(answer) = saved_answer
+            && let Some(output) = self.event_tx.output()
+        {
+            output.reconcile_text_attempt(&answer);
+        }
         let resend = input.resend;
         self.request_end = resend;
         self.repeat_request = resend.is_some();
@@ -452,6 +468,10 @@ impl<'h> Agent<'h> {
         // anything that can fail and before the new input, so whatever
         // happens next no user message ever separates a call from its result.
         let mut ready = match self.resume_pending_calls().await {
+            Ok(()) if self.unprepared => {
+                self.estimate_context();
+                Ok(())
+            }
             Ok(()) => self.prepare_turn().await,
             Err(error) => Err(error),
         };
@@ -460,7 +480,7 @@ impl<'h> Agent<'h> {
         {
             ready = self.rewind_to_request(end).await;
         }
-        if ready.is_ok() {
+        if ready.is_ok() && !self.unprepared {
             ready = match self.compact_before_turn().await {
                 Ok(()) => self.check_replacement_size(),
                 failed => failed,
@@ -469,8 +489,9 @@ impl<'h> Agent<'h> {
         let mut keep_accepted = false;
         let loop_result = match ready {
             Ok(()) => {
-                // The message a resend repeats counts as its input.
-                let repeated = usize::from(resend.is_some());
+                // What a resend repeats and a saved answer belong to this turn,
+                // so a cancel leaves its marker after them.
+                let repeated = usize::from(resend.is_some() || self.answered);
                 self.rollback_len = self.history.len().saturating_sub(repeated);
                 self.take_input(turn_id, input).await;
                 self.run_loop().await
@@ -497,9 +518,10 @@ impl<'h> Agent<'h> {
             self.restore_replaced().await;
             self.request_end = resend;
         }
-        if keep_accepted || matches!(loop_result, Err(AgentError::Compaction { .. })) {
-            // What joined it and was not sent yet goes there too, and
-            // admission closes in the same step so nothing joins after.
+        let failed = matches!(&loop_result, Err(error) if !matches!(error, AgentError::Cancelled));
+        if keep_accepted || failed {
+            // What joined it and was not sent yet goes to the history too,
+            // and admission closes in the same step so nothing joins after.
             self.compaction_pending = false;
             if let Err(error) = self.consume_instructions(true).await {
                 warn!(%error, agent_id = %self.agent_id, "accepted input could not be kept");
@@ -579,9 +601,11 @@ impl<'h> Agent<'h> {
         outcome
     }
 
-    /// The history holds all the next request sends.
+    /// The history holds all the next request sends, or has the answer to the
+    /// last one after it.
     fn mark_request(&mut self) {
-        self.request_end = self.history.snapshot().ids.last().copied();
+        let ids = &self.history.snapshot().ids;
+        self.request_end = ids.iter().nth_back(usize::from(self.answered)).copied();
     }
 
     /// Drops what followed the request a resend repeats: its answer, and
@@ -620,13 +644,17 @@ impl<'h> Agent<'h> {
         if let Some(ended) = ended {
             end_conversation_detached(&self.provider, ended, ConversationEnd::Rewound);
         }
-        if let Ok(context_size) = self.current_context(self.measurement) {
-            self.context_size = context_size;
-        }
+        self.estimate_context();
         self.event_tx.try_send(AgentEvent::HistoryRewound {
             history: self.history.snapshot().clone(),
             context_size: self.context_size,
         });
+    }
+
+    fn estimate_context(&mut self) {
+        if let Ok(context_size) = self.current_context(self.measurement) {
+            self.context_size = context_size;
+        }
     }
 
     /// Journals the turn's input after any compaction it waited for, so the
@@ -643,6 +671,7 @@ impl<'h> Agent<'h> {
         let mut initial = self.history.input_batch().await;
         let mut messages = preamble;
         if resend.is_none()
+            && !self.answered
             && let Some(mailbox) = &self.mailbox
         {
             messages.extend(mailbox.drain());
@@ -894,7 +923,15 @@ impl<'h> Agent<'h> {
                 }
                 return Ok(DoneReason::MaxTurns);
             }
-            match self.turn().await? {
+            let progress = if std::mem::take(&mut self.answered) {
+                if let Some(inbox) = &self.turn_inbox {
+                    inbox.instructions_submitted();
+                }
+                TurnProgress::Done(DoneReason::EndTurn)
+            } else {
+                self.turn().await?
+            };
+            match progress {
                 TurnProgress::Continue => {}
                 TurnProgress::Done(reason) => {
                     if self.cancel.is_cancelled() {
@@ -1194,12 +1231,7 @@ impl<'h> Agent<'h> {
                 .saturating_sub(sent_inputs)
                 .saturating_add(next.overhead_tokens());
         } else {
-            if response.message.first_text_content().is_some() {
-                self.history
-                    .push_observation(response.message)
-                    .map_err(|error| AgentError::Config {
-                        message: error.to_string(),
-                    })?;
+            let reply = if response.message.first_text_content().is_some() {
                 // The provider measured the request, not the reply it sent
                 // back, so the reply is estimated with whatever follows. A
                 // stream that reported no usage measured nothing.
@@ -1211,9 +1243,12 @@ impl<'h> Agent<'h> {
                             request,
                             context_size: self.context_size,
                         });
+                response.message
             } else if self.recover_stalled_turn().await? {
                 return Ok(TurnProgress::Continue);
-            }
+            } else {
+                Message::empty_marker()
+            };
 
             // A compaction's helper keeps a truncated reply. Its strategy reads
             // the stop reason and decides, as a fork of a full window has no
@@ -1226,14 +1261,14 @@ impl<'h> Agent<'h> {
                     self.num_turns,
                     "response truncated (max_tokens), re-prompting"
                 );
-                self.history
-                    .push(Message::synthetic(CONTINUE_PROMPT.into()))
-                    .await
-                    .map_err(|error| AgentError::Config {
-                        message: error.to_string(),
-                    })?;
+                self.push_unfinished_reply(reply, CONTINUE_PROMPT).await;
                 return Ok(TurnProgress::Continue);
             }
+            self.history
+                .push_observation(reply)
+                .map_err(|error| AgentError::Config {
+                    message: error.to_string(),
+                })?;
         }
 
         if has_tools {
@@ -1327,17 +1362,17 @@ impl<'h> Agent<'h> {
         }
     }
 
-    /// The turn came back without text, so [`Message::empty_marker`] takes its
-    /// place in history. Returns true when the model was nudged to try again.
+    async fn push_unfinished_reply(&mut self, reply: Message, prompt: &str) {
+        let prompt = Message::synthetic(prompt.into());
+        let mut history = self.history.input_batch().await;
+        history.push_unfinished_reply(reply, prompt);
+    }
+
+    /// The turn came back without text. Returns true when the model was nudged
+    /// to try again, with [`Message::empty_marker`] in place of its reply.
     async fn recover_stalled_turn(&mut self) -> Result<bool, AgentError> {
         let nudges = self.history.recent_nudges();
-        let nudge = nudges < MAX_NUDGES && self.history.has_recent_tool_results(RECENT_TOOL_WINDOW);
-        self.history
-            .push_observation(Message::empty_marker())
-            .map_err(|error| AgentError::Config {
-                message: error.to_string(),
-            })?;
-        if !nudge {
+        if nudges >= MAX_NUDGES || !self.history.has_recent_tool_results(RECENT_TOOL_WINDOW) {
             return Ok(false);
         }
 
@@ -1345,13 +1380,9 @@ impl<'h> Agent<'h> {
             nudges = nudges + 1,
             "empty response after tool calls, nudging model to continue"
         );
+        self.push_unfinished_reply(Message::empty_marker(), NUDGE_PROMPT)
+            .await;
         self.event_tx.send(AgentEvent::Nudge)?;
-        self.history
-            .push(Message::synthetic(NUDGE_PROMPT.into()))
-            .await
-            .map_err(|error| AgentError::Config {
-                message: error.to_string(),
-            })?;
         Ok(true)
     }
 
@@ -1537,6 +1568,10 @@ impl<'h> Agent<'h> {
     /// round, counting the reply the provider did not measure.
     async fn compact_if_pending(&mut self) -> Result<(), AgentError> {
         if std::mem::take(&mut self.compaction_pending) {
+            if self.unprepared {
+                self.prepare_turn().await?;
+                self.unprepared = false;
+            }
             self.reconcile_request_tools().await;
             let context_size = self.current_context(self.measured)?;
             if self.exceeds_threshold(context_size) {

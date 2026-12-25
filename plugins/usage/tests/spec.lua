@@ -288,8 +288,9 @@ local USED = {
 local TIMEOUT = { type = "timeout" }
 
 -- Runs /usage on {sessions}, one for each time it reads the session, and feeds
--- it {events}. An event can be a function of the window. Returns the rows asked
--- for when it opened, the rows asked for last and the number of lines shown.
+-- it {events}. An event can be a function of the window and of a function that
+-- runs /usage in another session. Returns the rows asked for when it opened, the
+-- rows asked for last and the number of lines shown.
 local function dialog(sessions, events)
   local originals = {
     buf = makima.ui.buf,
@@ -302,6 +303,13 @@ local function dialog(sessions, events)
     fetch = makima.usage.fetch,
   }
   local handler, opened, asked, shown
+  local function usage_in(session)
+    handler(nil, {
+      session_id = function()
+        return session
+      end,
+    })
+  end
   makima.api.register_command = function(spec)
     handler = spec.handler
   end
@@ -334,17 +342,13 @@ local function dialog(sessions, events)
     function win:recv()
       step = step + 1
       local event = events[step] or { type = "close" }
-      return type(event) == "function" and event(win) or event
+      return type(event) == "function" and event(win, usage_in) or event
     end
     return win
   end
   local ok, err = pcall(function()
     load_plugin()
-    handler(nil, {
-      session_id = function()
-        return "session"
-      end,
-    })
+    usage_in("session")
   end)
   makima.ui.buf, makima.ui.open_win = originals.buf, originals.open_win
   makima.api.register_command, makima.api.create_autocmd = originals.command, originals.autocmd
@@ -379,6 +383,21 @@ case("the_dialog_fills_its_new_size_after_a_resize", function()
   eq(shown, 4)
   _, _, shown = dialog({ USED }, { resize_to(4), resize_to(20) })
   eq(shown, #h.lines(QUOTA, USED))
+end)
+
+case("a_dialog_that_waits_in_another_session_blocks_none", function()
+  local waits
+  dialog({ USED }, {
+    function(_, usage_in)
+      usage_in("other")
+      return TIMEOUT
+    end,
+    function()
+      waits = true
+      return { type = "close" }
+    end,
+  })
+  eq(waits, true)
 end)
 
 th.report()

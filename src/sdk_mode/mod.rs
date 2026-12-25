@@ -652,6 +652,7 @@ impl SdkRuntime {
                 .discover(params.model.id.provider.to_string(), |_| {}),
         );
         self.handle.activate();
+        self.handle.release_load_memory();
     }
 
     fn dispatch(&self) -> UserDispatch {
@@ -1332,13 +1333,12 @@ fn sdk_session_source(
         })
         .transpose()?;
     let latest = if explicit.is_none() && cli.last_session {
-        StoredSession::latest(cwd, storage)?
+        StoredSession::latest_id(cwd, storage)?
     } else {
         None
     };
-    let selected = explicit.or_else(|| latest.as_ref().map(|session| session.id));
     if !cli.fork_session
-        && let Some(id) = selected
+        && let Some(id) = explicit.or(latest)
     {
         if pinned.is_some_and(|pinned| pinned != id) {
             return Err(eyre!(SESSION_ID_CONFLICT));
@@ -1355,7 +1355,8 @@ fn sdk_session_source(
             let source = StoredSession::load(id, storage)
                 .map_err(|error| eyre!("load session {id}: {error}"))?;
             seed_fork(&mut seed, &source, cwd)?;
-        } else if let Some(source) = latest {
+        } else if let Some(id) = latest {
+            let source = StoredSession::load(id, storage)?;
             if let Some(block) = session_lock::resume_block(
                 &source.cwd,
                 cwd,
@@ -2063,6 +2064,12 @@ impl EventPump {
                 let text = mem::take(&mut self.result_text);
                 let result = TurnResult::from(outcome);
                 let (is_error, text) = match result.end {
+                    // A turn that a restart continued after its answer was
+                    // saved ends without a `TurnComplete`.
+                    TurnEnd::Completed(_) if text.is_empty() => {
+                        let saved = self.read.turn_text(outcome.turn_id());
+                        (false, saved.unwrap_or_default())
+                    }
                     TurnEnd::Completed(_) => (false, text),
                     TurnEnd::Cancelled => (true, text),
                     TurnEnd::Failed(failure) if text.is_empty() => (true, failure),
