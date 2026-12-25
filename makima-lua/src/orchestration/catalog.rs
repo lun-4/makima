@@ -280,7 +280,8 @@ impl ModelCatalog {
         let pending = self.pending_checks(bound);
         let publisher = self.publisher.clone();
         let round = smol::spawn(async move {
-            zip(checks, publisher.run(landings, |_| {}, |_| {})).await;
+            let run = publisher.run(landings, |_| {}, |_| {});
+            zip(publisher.refresh_tiers(), zip(checks, run)).await;
         });
         let replaced = self.checks.lock_unpoisoned().replace(round);
         drop(replaced);
@@ -331,7 +332,8 @@ impl ModelCatalog {
             let published = |answered: &[Arc<str>]| {
                 ready.take_if(|_| answered.iter().any(|provider| **provider == *active));
             };
-            zip(fetch, publisher.run(landings, applied, published)).await;
+            let run = publisher.run(landings, applied, published);
+            zip(publisher.refresh_tiers(), zip(fetch, run)).await;
         });
         Discovery {
             _task: task,
@@ -355,6 +357,13 @@ impl Publisher {
     fn forget_capabilities(&self) {
         self.capabilities.clear();
         self.tell();
+    }
+
+    /// Another process may have assigned some.
+    async fn refresh_tiers(&self) {
+        if self.providers.tiers().refresh().await {
+            self.tell();
+        }
     }
 
     fn tell(&self) {
