@@ -108,7 +108,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Pictures
 
 - **image-1** They go before the text.
-- **image-2** They come back with their message, from a refusal and from the queue. *W loses them in a refusal. A has none.*
+- **image-2** They come back with their message, from a refusal and from the queue. *W loses them in a refusal. A has none.* The screen asks the core for those, since it has no file for them. If the link breaks while one is taken out of the queue, its pictures are lost, and a notice says so.
 - **image-3** PNG, JPEG, GIF and WebP up to 20 MB, 120 MB of base64 in one message, and only for a model with `vision`.
 - **image-4** A message waits for pictures that are still read. If one cannot be read, it does not go out.
 

@@ -167,6 +167,11 @@ export class Shell {
     return this.#question((question) => this.tell(thread, { picture: { question, item, picture } }));
   }
 
+  /** One that waits in the field with its message. */
+  attachment(thread: string, id: number): Promise<{ type: string; data: string }> {
+    return this.#question((question) => this.tell(thread, { attachment: { question, id } }));
+  }
+
   /** The only place that says what an answer is. */
   #question<T>(ask: (question: QuestionId) => void): Promise<T> {
     return new Promise<T>((done, failed) => {

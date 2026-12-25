@@ -51,6 +51,8 @@ const localStorage = {
   },
   removeItem: (slot: string) => slots.delete(slot),
 };
+const TYPE = "image/png";
+const DATA = "aW1n";
 
 beforeEach(() => {
   Socket.all = [];
@@ -249,18 +251,45 @@ test("the core hears of what other tabs wrote, at once or when the page is back"
   assert.deepEqual(heard, [stored("a"), stored(null), stored("c"), "awake"]);
 });
 
+test("a picture that came back with its message is asked for", async () => {
+  const { it } = shell((input) => {
+    if (typeof input !== "object" || !("act" in input)) return [];
+    const { act } = input;
+    if (typeof act === "string" || !("thread" in act)) return [];
+    const inThread = act.thread.act;
+    if (typeof inThread === "string" || !("attachment" in inThread)) return [];
+    const { question, id } = inThread.attachment;
+    const answer = id === 7 ? { Ok: { type: TYPE, data: DATA } } : { Err: "it is not there" };
+    return [{ answer: { question, answer } }];
+  });
+  const blob = await it.pictures.blob("t", 7);
+  assert.deepEqual([blob?.type, await blob?.text()], [TYPE, "img"]);
+  await assert.rejects(it.pictures.blob("t", 8), /not there/);
+});
+
 test("only a picture that the core took is read", async () => {
   const { it, heard } = shell(() => []);
-  const [taken, refused] = [new File(["img"], "a.png", { type: "image/png" }), new File(["x"], "b.txt")];
+  const [taken, refused] = [new File(["img"], "a.png", { type: TYPE }), new File(["x"], "b.txt")];
   it.pictures.attach("t", [taken, refused]);
   const shown = { id: 1, name: "a.png", is_read: false };
   it.pictures.follow("t", []);
   it.pictures.follow("t", [shown]);
   it.pictures.follow("t", [shown]);
   await settle();
-  const attached = { compose: { attached: { id: 1, data: { Ok: "aW1n" } } } };
+  const attached = { compose: { attached: { id: 1, data: DATA } } };
   assert.deepEqual(heard.slice(2), [{ act: { thread: { thread: "t", act: attached } } }]);
-  assert.equal(it.pictures.file(1), taken);
-  it.pictures.follow("t", []);
-  assert.equal(it.pictures.file(1), undefined);
+  assert.equal(await it.pictures.blob("t", 1), taken);
+});
+
+test("a file that cannot be read says why", async () => {
+  const { it, heard } = shell(() => []);
+  const file = new File([], "a.png", { type: TYPE });
+  file.arrayBuffer = async () => {
+    throw new Error("it was moved");
+  };
+  it.pictures.attach("t", [file]);
+  it.pictures.follow("t", [{ id: 1, name: "a.png", is_read: false }]);
+  await settle();
+  const unreadable = { compose: { unreadable: { id: 1, reason: "it was moved" } } };
+  assert.deepEqual(heard.slice(1), [{ act: { thread: { thread: "t", act: unreadable } } }]);
 });

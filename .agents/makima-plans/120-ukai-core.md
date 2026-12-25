@@ -61,8 +61,8 @@ That is all of it, with two pure helpers: `Ticket::find` for a camera or a field
 | `Revoke(Open, Choose, Confirm, Close)` | a machine, with the fates of others |
 | `NewThread(Open, Close, Write, Take, Project, Machine, Model, Models, Start, Answer)` | the form |
 | `Open { thread }`, `Leave { thread }` | follow a thread |
-| `Thread { thread, act }` | `Earlier`, `Agent`, `Look`, `Click`, `Picture`, `Compose`, `Stop`, `Background`, `DeleteQueued`, `EditQueued`, `Permit`, `Answer`, `Done`, `Configure`, `Surface` |
-| `Compose(..)` in it | `Write`, `Take`, `Recall`, `Attach`, `Attached`, `Detach`, `Send`, `Unhold` |
+| `Thread { thread, act }` | `Earlier`, `Agent`, `Look`, `Click`, `Picture`, `Attachment`, `Compose`, `Stop`, `Background`, `DeleteQueued`, `EditQueued`, `Permit`, `Answer`, `Done`, `Configure`, `Surface` |
+| `Compose(..)` in it | `Write`, `Take`, `Recall`, `Attach`, `Attached`, `Unreadable`, `Detach`, `Send`, `Unhold` |
 
 ### What comes out
 

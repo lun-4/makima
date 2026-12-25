@@ -1,5 +1,7 @@
 package pm.l4.ukai
 
+import android.content.ContentResolver
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -61,6 +63,7 @@ class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInte
     private var isInFront = false
     private val open = mutableMapOf<String, OpenThread>()
     val core = makeCore(this)
+    val pictures = Pictures(core, scope)
 
     override fun show(views: List<View>) = onMain {
         val threads = known.threads
@@ -120,11 +123,15 @@ class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInte
 
     fun open(id: String): OpenThread {
         core.act(Action.Open(id))
-        return OpenThread(id, core).also { open[id] = it }
+        return OpenThread(id, core, pictures).also { open[id] = it }
     }
 
     fun leave(thread: OpenThread) {
         if (open.remove(thread.id, thread)) core.act(Action.Leave(thread.id))
+    }
+
+    fun attach(thread: OpenThread, files: ContentResolver, chosen: List<Uri>) = trying {
+        chosen.forEach { pictures.attach(thread.id, files.chosen(it)) }
     }
 
     fun stop(thread: Thread) = ask(STOP, thread, "Stopped")
@@ -133,14 +140,20 @@ class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInte
 
     private fun ask(method: String, thread: Thread, done: String) {
         val params = JSONObject().put("machine", thread.machine).put("thread", thread.id).toString()
+        trying {
+            core.ask(method, params)
+            notice = Notice(done, false, null)
+        }
+    }
+
+    private fun trying(work: suspend () -> Unit) {
         scope.launch {
-            notice = try {
-                core.ask(method, params)
-                Notice(done, false, null)
+            try {
+                work()
             } catch (gone: CancellationException) {
                 throw gone
             } catch (error: Exception) {
-                Notice(textOf(error), true, null)
+                notice = Notice(textOf(error), true, null)
             }
         }
     }

@@ -264,12 +264,14 @@ fun Field(
     singleLine: Boolean = false,
     options: KeyboardOptions = KeyboardOptions.Default,
     actions: KeyboardActions = KeyboardActions.Default,
+    readOnly: Boolean = false,
 ) {
     val colors = Look.colors
     BasicTextField(
         value,
         onValueChange,
         modifier.semantics { contentDescription = hint },
+        readOnly = readOnly,
         textStyle = style.copy(color = colors.text),
         cursorBrush = SolidColor(colors.needs),
         singleLine = singleLine,

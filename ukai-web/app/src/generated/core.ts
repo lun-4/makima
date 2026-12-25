@@ -64,6 +64,7 @@ export type ThreadAction =
   | { look: { call: string; is_seen: boolean } }
   | { click: { call: string; line: number | null } }
   | { picture: { question: QuestionId; item: number; picture: number } }
+  | { attachment: { question: QuestionId; id: number } }
   | { compose: ComposeAction }
   | "stop"
   | "background"
@@ -88,7 +89,8 @@ export type ComposeAction =
   | { take: { choice: number } }
   | { recall: { is_older: boolean } }
   | { attach: { id: number; name: string; media_type: string; bytes: number } }
-  | { attached: { id: number; data: ({ Ok: string } | { Err: string }) } }
+  | { attached: { id: number; data: string } }
+  | { unreadable: { id: number; reason: string } }
   | { detach: { id: number } }
   | "send"
   | "unhold";

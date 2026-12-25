@@ -1,5 +1,6 @@
 package pm.l4.ukai
 
+import android.graphics.Bitmap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -9,7 +10,8 @@ import net.ln4.ukai.core.Agent
 import net.ln4.ukai.core.Ask
 import net.ln4.ukai.core.Attached
 import net.ln4.ukai.core.Choice
-import net.ln4.ukai.core.Composing
+import net.ln4.ukai.core.ComposeAction
+import net.ln4.ukai.core.CoreException
 import net.ln4.ukai.core.CoreInterface
 import net.ln4.ukai.core.Live
 import net.ln4.ukai.core.PermissionChoice
@@ -21,7 +23,7 @@ import net.ln4.ukai.core.ThreadPart
 import net.ln4.ukai.core.Waiting
 
 /** A thread that is followed. [Client] gives it what the core shows. */
-class OpenThread(val id: String, private val core: CoreInterface) {
+class OpenThread(val id: String, private val core: CoreInterface, private val files: Pictures) {
     var link by mutableStateOf<ThreadLink>(ThreadLink.Opening)
         private set
     var title by mutableStateOf("")
@@ -48,10 +50,13 @@ class OpenThread(val id: String, private val core: CoreInterface) {
     var choices by mutableStateOf(emptyList<Choice>())
         private set
 
-    /** They came back with their message. */
     var pictures by mutableStateOf(emptyList<Attached>())
         private set
-    val writing = Writing { compose(Composing.Write(it)) }
+
+    /** The message goes out once its pictures are read. */
+    var isHeld by mutableStateOf(false)
+        private set
+    val writing = Writing { compose(ComposeAction.Write(it)) }
 
     fun take(part: ThreadPart) {
         when (part) {
@@ -70,17 +75,29 @@ class OpenThread(val id: String, private val core: CoreInterface) {
             is ThreadPart.Draft -> {
                 choices = part.v1.choices
                 pictures = part.v1.pictures
+                isHeld = part.v1.isHeld
+                files.follow(id, pictures)
                 writing.take(part.v1.field)
             }
             is ThreadPart.Setup, is ThreadPart.Surface -> Unit
         }
     }
 
-    fun send() = compose(Composing.Send)
+    fun send() = compose(ComposeAction.Send)
 
-    fun choose(choice: Int) = compose(Composing.Take(choice.toUInt()))
+    fun choose(choice: Int) = compose(ComposeAction.Take(choice.toUInt()))
 
-    fun detach(picture: Attached) = compose(Composing.Detach(picture.id))
+    fun detach(picture: Attached) = compose(ComposeAction.Detach(picture.id))
+
+    /** Goes on writing instead of waiting for pictures. */
+    fun unhold() = compose(ComposeAction.Unhold)
+
+    /** Nothing if it is gone meanwhile. */
+    suspend fun preview(picture: Attached): Bitmap? = try {
+        preview(core.attachment(id, picture.id))
+    } catch (_: CoreException) {
+        null
+    }
 
     fun delete(waiting: Queued) = act(ThreadAction.DeleteQueued(waiting.id))
 
@@ -105,7 +122,7 @@ class OpenThread(val id: String, private val core: CoreInterface) {
         if (!isSeen) bodies -= call
     }
 
-    private fun compose(action: Composing) = act(ThreadAction.Compose(action))
+    private fun compose(action: ComposeAction) = act(ThreadAction.Compose(action))
 
     private fun act(action: ThreadAction) = core.act(Action.Thread(id, action))
 }

@@ -8,7 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import net.ln4.ukai.core.Action
 import net.ln4.ukai.core.Agent
-import net.ln4.ukai.core.Composing
+import net.ln4.ukai.core.ComposeAction
 import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.CoreException
 import net.ln4.ukai.core.CoreInterface
@@ -59,6 +59,9 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
     override fun asleep() = Unit
 
     override suspend fun ticketProblem(text: String, needsRelay: Boolean): String? = null
+
+    override suspend fun attachment(thread: String, id: UInt): String =
+        throw CoreException.Failed("no picture is attached here")
 
     override suspend fun ask(method: String, params: String): String {
         delay(ANSWER_MS)
@@ -246,10 +249,10 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
             }
         }
 
-        private suspend fun compose(action: Composing) {
+        private suspend fun compose(action: ComposeAction) {
             when (action) {
-                is Composing.Write -> written = action.v1.run { Field(revision, text, caret) }
-                is Composing.Send -> send(written.text)
+                is ComposeAction.Write -> written = action.v1.run { Field(revision, text, caret) }
+                is ComposeAction.Send -> send(written.text)
                 else -> Unit
             }
         }

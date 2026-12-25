@@ -1,7 +1,5 @@
 //! What crosses to the app: the views and actions of the core, where their documentation is, and
 //! [`Core`]. The compiler checks that the types here are those of the core.
-//!
-//! Pictures cannot be attached yet, so [`Composing`] has no words for them.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,8 +11,8 @@ use flume::Sender;
 use serde_json::{from_str, json};
 use thiserror::Error;
 pub use ukai_core_host::{
-    Action, Key, NewThreadAction, PermissionChoice, QuestionId, Raw, RevokeAction, SourceAnswer,
-    ThreadAction, Time, View, Written,
+    Action, ComposeAction, Key, NewThreadAction, PermissionChoice, QuestionId, Raw, RevokeAction,
+    SourceAnswer, ThreadAction, Time, View, Written,
     view::{
         Agent, Ask, Attached, Choice, Contact, Copying, Draft, Fate, Field, Item, Live, Machine,
         MachineChoice, Model, NewThread, Notice, Place, Placement, Project, ProjectCopy, Question,
@@ -22,9 +20,9 @@ pub use ukai_core_host::{
         ThreadLink, ThreadPart, ThreadState, ToolState, Waiting,
     },
 };
-use ukai_core_host::{ComposeAction, Input, Screen, Start};
+use ukai_core_host::{Input, Screen, Start};
 
-use crate::shell::{self, NO_CORE, Order};
+use crate::shell::{self, Asking, NO_CORE, Order};
 
 const THREAD_NAME: &str = "ukai-phone";
 /// What a worker folds of a call's output, by kind of tool. A phone opens a call to see all of it.
@@ -130,15 +128,21 @@ impl Core {
 
     /// Asks the daemon, in the shape of `ukai_protocol::Request`.
     pub async fn ask(&self, method: String, params: Raw) -> Result<Raw, CoreError> {
-        let (reply, answer) = flume::bounded(1);
-        let _ = self.orders.send(Order::Ask {
+        let ask = |question| Action::Ask {
+            question: Some(question),
             method,
             params,
-            reply,
-        });
-        let answer = answer.into_recv_async().await;
-        let answer = answer.unwrap_or_else(|_| Err(NO_CORE.to_owned()));
-        answer.map_err(CoreError::Failed)
+        };
+        self.answer_to(Box::new(ask)).await
+    }
+
+    /// One of [`Draft::pictures`] of a thread, as its `type` and its `data` in base64.
+    pub async fn attachment(&self, thread: String, id: u32) -> Result<Raw, CoreError> {
+        let ask = move |question| Action::Thread {
+            thread,
+            act: ThreadAction::Attachment { question, id },
+        };
+        self.answer_to(Box::new(ask)).await
     }
 
     /// Why a text lets this phone in nowhere, or nothing if it has a code in it.
@@ -157,6 +161,14 @@ impl Core {
 impl Core {
     fn give(&self, input: Input) {
         let _ = self.orders.send(Order::Input(input));
+    }
+
+    async fn answer_to(&self, ask: Asking) -> Result<Raw, CoreError> {
+        let (reply, answer) = flume::bounded(1);
+        let _ = self.orders.send(Order::Ask { ask, reply });
+        let answer = answer.into_recv_async().await;
+        let answer = answer.unwrap_or_else(|_| Err(NO_CORE.to_owned()));
+        answer.map_err(CoreError::Failed)
     }
 }
 
@@ -193,40 +205,6 @@ uniffi::custom_type!(Raw, String, {
     lower: |raw| raw.text().to_owned(),
     try_lift: |text| Ok(from_str(&text)?),
 });
-// UniFFI has no word for the `Result` in `ComposeAction::Attached`.
-uniffi::custom_type!(ComposeAction, Composing, {
-    remote,
-    lower: |action| shown(action),
-    try_lift: |action| Ok(action.into()),
-});
-
-/// [`ComposeAction`], as far as the app can do it.
-#[derive(Clone, Debug, uniffi::Enum)]
-pub enum Composing {
-    Write(Written),
-    Take { choice: u32 },
-    Recall { is_older: bool },
-    Detach { id: u32 },
-    Send,
-    Unhold,
-}
-
-fn shown(_: ComposeAction) -> Composing {
-    unreachable!("the core gives no actions")
-}
-
-impl From<Composing> for ComposeAction {
-    fn from(action: Composing) -> Self {
-        match action {
-            Composing::Write(written) => Self::Write(written),
-            Composing::Take { choice } => Self::Take { choice },
-            Composing::Recall { is_older } => Self::Recall { is_older },
-            Composing::Detach { id } => Self::Detach { id },
-            Composing::Send => Self::Send,
-            Composing::Unhold => Self::Unhold,
-        }
-    }
-}
 
 #[uniffi::remote(Enum)]
 pub enum Action {
@@ -313,6 +291,10 @@ pub enum ThreadAction {
         item: u32,
         picture: u32,
     },
+    Attachment {
+        question: QuestionId,
+        id: u32,
+    },
     Compose(ComposeAction),
     Stop,
     Background,
@@ -339,6 +321,36 @@ pub enum ThreadAction {
         id: u64,
         event: Raw,
     },
+}
+
+#[uniffi::remote(Enum)]
+pub enum ComposeAction {
+    Write(Written),
+    Take {
+        choice: u32,
+    },
+    Recall {
+        is_older: bool,
+    },
+    Attach {
+        id: u32,
+        name: String,
+        media_type: String,
+        bytes: u64,
+    },
+    Attached {
+        id: u32,
+        data: String,
+    },
+    Unreadable {
+        id: u32,
+        reason: String,
+    },
+    Detach {
+        id: u32,
+    },
+    Send,
+    Unhold,
 }
 
 #[uniffi::remote(Enum)]

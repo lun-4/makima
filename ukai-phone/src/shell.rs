@@ -39,11 +39,13 @@ const QUEUED_NEWS: usize = 1;
 pub(crate) const NO_CORE: &str =
     "The core of the app does not run now. It is started again within a minute.";
 
+/// The action that asks it.
+pub(crate) type Asking = Box<dyn FnOnce(QuestionId) -> Action + Send>;
+
 pub(crate) enum Order {
     Input(Input),
     Ask {
-        method: String,
-        params: Raw,
+        ask: Asking,
         reply: Sender<Result<Raw, String>>,
     },
     /// Why a text has no ticket in it.
@@ -285,11 +287,7 @@ impl Shell<'_> {
                 }
                 self.give(input);
             }
-            Order::Ask {
-                method,
-                params,
-                reply,
-            } => {
+            Order::Ask { ask, reply } => {
                 self.last_question += 1;
                 let question = QuestionId(self.last_question);
                 let Some(session) = &mut self.session else {
@@ -297,11 +295,7 @@ impl Shell<'_> {
                     return;
                 };
                 session.questions.insert(question, reply);
-                self.give(Input::Act(Action::Ask {
-                    question: Some(question),
-                    method,
-                    params,
-                }));
+                self.give(Input::Act(ask(question)));
             }
             Order::Check {
                 text,

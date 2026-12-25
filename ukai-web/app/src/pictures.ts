@@ -29,8 +29,11 @@ export class Pictures {
   }
 
   /** To show it. A picture that came back with its message is only in the core. */
-  file(id: number): File | undefined {
-    return this.#added.get(id)?.file;
+  async blob(thread: string, id: number): Promise<Blob | undefined> {
+    const added = this.#added.get(id);
+    if (added) return added.file;
+    const { type, data } = await this.#shell.attachment(thread, id);
+    return pictureOf(type, data);
   }
 
   /** Reads what the core took, and lets go of what it does not have any more. */
@@ -46,9 +49,9 @@ export class Pictures {
   }
 
   async #read(id: number, { thread, file }: Added): Promise<void> {
-    const read = file.arrayBuffer().then((bytes) => ({ Ok: base64(new Uint8Array(bytes)) }));
-    const data = await read.catch((error) => ({ Err: String(error?.message ?? error) }));
-    this.#shell.tell(thread, { compose: { attached: { id, data } } });
+    const read = file.arrayBuffer().then((bytes) => ({ attached: { id, data: base64(new Uint8Array(bytes)) } }));
+    const compose = await read.catch((error) => ({ unreadable: { id, reason: String(error?.message ?? error) } }));
+    this.#shell.tell(thread, { compose });
   }
 }
 

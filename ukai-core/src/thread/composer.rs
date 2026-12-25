@@ -231,26 +231,36 @@ impl Composer {
         out.notice(problem, true);
     }
 
-    pub(crate) fn attached(&mut self, out: &mut Out, id: u32, data: Result<String, String>) {
+    pub(crate) fn attached(&mut self, out: &mut Out, id: u32, data: String) {
         let read = self.attachments.iter().map(|it| it.picture.data.len());
         let room = MOST_TOGETHER.saturating_sub(read.sum());
+        if data.len() > room {
+            return self.drops(out, id, &format!("does not fit: {TOO_LARGE}"));
+        }
         let mut attachments = self.attachments.iter_mut();
-        let Some(place) = attachments.position(|it| it.id == id && !it.is_read) else {
-            return;
-        };
-        let name = &self.attachments[place].picture.name;
-        let problem = match data {
-            Ok(data) if data.len() <= room => {
-                let attachment = &mut self.attachments[place];
-                attachment.picture.data = data;
-                attachment.is_read = true;
-                return;
-            }
-            Ok(_) => format!("{name} does not fit: {TOO_LARGE}"),
-            Err(reason) => format!("{name} cannot be read: {reason}"),
-        };
-        self.attachments.remove(place);
-        self.stays(out, &problem);
+        if let Some(attachment) = attachments.find(|it| it.id == id && !it.is_read) {
+            attachment.picture.data = data;
+            attachment.is_read = true;
+        }
+    }
+
+    pub(crate) fn unreadable(&mut self, out: &mut Out, id: u32, reason: &str) {
+        self.drops(out, id, &format!("cannot be read: {reason}"));
+    }
+
+    fn drops(&mut self, out: &mut Out, id: u32, problem: &str) {
+        let mut attachments = self.attachments.iter();
+        if let Some(place) = attachments.position(|it| it.id == id && !it.is_read) {
+            let Attachment { picture, .. } = self.attachments.remove(place);
+            self.stays(out, &format!("{} {problem}", picture.name));
+        }
+    }
+
+    /// Once it is read.
+    pub(crate) fn picture(&self, id: u32) -> Option<&Picture> {
+        let mut attachments = self.attachments.iter();
+        let attachment = attachments.find(|it| it.id == id && it.is_read);
+        attachment.map(|it| &it.picture)
     }
 
     pub(crate) fn detach(&mut self, id: u32) {
@@ -465,7 +475,7 @@ mod tests {
         }
         let sent = composer.send(&mut known, &mut out, AGENT, None);
         assert!(sent.is_none() && composer.is_held());
-        composer.attached(&mut out, 1, Ok(DATA.to_owned()));
+        composer.attached(&mut out, 1, DATA.to_owned());
         assert_eq!(composer.due(), None);
         composer.detach(2);
         assert_eq!(composer.due().as_deref(), Some(AGENT));

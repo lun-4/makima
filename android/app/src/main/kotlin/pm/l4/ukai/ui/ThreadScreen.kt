@@ -1,5 +1,10 @@
 package pm.l4.ukai.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
+import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +43,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -45,6 +51,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -56,6 +66,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import net.ln4.ukai.core.Attached
 import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.Item
 import net.ln4.ukai.core.Live
@@ -102,7 +113,7 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
             Agents(thread)
             Transcript(thread, Modifier.weight(1f))
             Waiting(thread, maxHeight = tallestWaiting)
-            Bottom(thread, info, tallestAsk)
+            Bottom(client, thread, info, tallestAsk)
         }
     }
 }
@@ -448,7 +459,7 @@ private fun LiveThought(live: Live) {
 }
 
 @Composable
-private fun Bottom(thread: OpenThread, info: Thread?, tallestAsk: Dp) {
+private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk: Dp) {
     val colors = Look.colors
     val asks = thread.asks
     val ask = asks.firstOrNull()
@@ -468,32 +479,52 @@ private fun Bottom(thread: OpenThread, info: Thread?, tallestAsk: Dp) {
             Text("The folder of this thread is gone, so it can only be read.", Modifier.padding(SIDE), style = Look.small, color = colors.dim)
         } else {
             if (copying != null) Banner("The project is on its way. Messages wait for it.", isLive = true)
-            Composer(thread)
+            Composer(client, thread)
         }
     }
 }
 
 @Composable
-private fun Composer(thread: OpenThread) {
+private fun AttachedPicture(picture: Attached, thread: OpenThread) {
+    val shown by produceState<ImageBitmap?>(null, thread, picture.id, picture.isRead) {
+        if (picture.isRead) value = thread.preview(picture)?.asImageBitmap()
+    }
+    val name = picture.name.ifBlank { "Image" }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        shown?.let { Image(it, null, Modifier.size(48.dp).clip(BLOCK), contentScale = ContentScale.Crop) }
+        Chip(if (picture.isRead) name else "Reading $name…", Icons.delete) { thread.detach(picture) }
+    }
+}
+
+@Composable
+private fun Composer(client: Client, thread: OpenThread) {
     val colors = Look.colors
-    val canSend = thread.writing.value.text.isNotBlank() || thread.pictures.isNotEmpty()
+    val files = LocalContext.current.contentResolver
+    val picker = rememberLauncherForActivityResult(PickMultipleVisualMedia()) { client.attach(thread, files, it) }
+    val canSend = !thread.isHeld && (thread.writing.value.text.isNotBlank() || thread.pictures.isNotEmpty())
     val isWorking = thread.status.isWorking
     if (thread.choices.isNotEmpty()) Choices(thread.choices, take = thread::choose)
     if (thread.pictures.isNotEmpty()) {
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = SIDE, end = SIDE, top = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            thread.pictures.forEach { picture -> Chip(picture.name.ifBlank { "Image" }, Icons.delete) { thread.detach(picture) } }
+            if (thread.isHeld) Chip("Go on writing", Icons.edit, onClick = thread::unhold)
+            thread.pictures.forEach { AttachedPicture(it, thread) }
         }
     }
-    Row(Modifier.padding(start = SIDE, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.Bottom) {
+    Row(Modifier.padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.Bottom) {
+        IconAction(Icons.plus, "Attach images", enabled = !thread.isHeld) {
+            picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
+        }
         Field(
             thread.writing.value,
             thread.writing::type,
             if (isWorking) "Say more" else "Message",
             Modifier.weight(1f),
             options = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+            readOnly = thread.isHeld,
         )
         if (isWorking) IconAction(Icons.stop, "Stop", Modifier.padding(start = 4.dp), fill = colors.high, onClick = thread::cancel)
         // While the agent works and nothing is written, stopping is all one can do.

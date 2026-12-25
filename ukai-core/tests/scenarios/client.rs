@@ -241,12 +241,12 @@ impl Client {
         let image = self.images.get(name);
         let image = image.ok_or_else(|| format!("{name} was not attached"))?;
         let (id, data) = (image.id, image.data.clone());
-        let data = if is_read {
-            Ok(data)
+        self.compose(if is_read {
+            ComposeAction::Attached { id, data }
         } else {
-            Err("gone".to_owned())
-        };
-        self.compose(ComposeAction::Attached { id, data })
+            let reason = "gone".to_owned();
+            ComposeAction::Unreadable { id, reason }
+        })
     }
 
     /// Another client of this device, such as a second tab, writes a slot.

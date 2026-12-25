@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::sync::PoisonError;
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use makima_protocol::queue::{FIELD_IN_USE, RAN_ALREADY};
 use smol::block_on;
 use ukai_daemon::REVOKED;
 use ukai_phone::api::{
-    Action, Ask as Asked, Composing, Contact, Core, Draft, Item, Key, Listener as Shows, Live,
+    Action, Ask as Asked, ComposeAction, Contact, Core, Draft, Item, Key, Listener as Shows, Live,
     Machine as Listed, NewThread as Form, NewThreadAction, Notice, PermissionChoice, Place,
     Placement, Project, SourceAnswer, StartQuestion, Status, Store as KeyStore,
     StoreError as Unsaved, Thread as InList, ThreadAction, ThreadLink, ThreadPart,
@@ -15,6 +16,7 @@ use ukai_phone::api::{
 };
 
 use super::waiting::{self, Screen};
+use super::web::PICTURE;
 use super::*;
 
 /// More than an agent takes while it works.
@@ -354,12 +356,12 @@ impl App {
     /// In place of what is in the field.
     fn write(&self, text: &str) {
         let written = written(self.open.revision(), text);
-        self.act(ThreadAction::Compose(Composing::Write(written).into()));
+        self.act(ThreadAction::Compose(ComposeAction::Write(written)));
     }
 
     fn try_to_send(&self, text: &str) {
         self.write(text);
-        self.act(ThreadAction::Compose(Composing::Send.into()));
+        self.act(ThreadAction::Compose(ComposeAction::Send));
     }
 
     /// Waits until the agent has it, or it waits there.
@@ -729,6 +731,51 @@ fn a_refused_message_comes_back() {
     app.leave();
     let turn = desk.home.provider.next_turn();
     assert!(turn.request.contains("the last one"));
+    turn.finish(ANSWER);
+    desk.stop();
+}
+
+/// A picture waits with its message, and comes back with it for the app to show.
+#[test]
+fn a_picture_comes_back_with_its_message() {
+    const LOOK: &str = "look at it";
+    const PNG: &str = "image/png";
+    const ATTACHED: u32 = 1;
+    let relay = TestRelay::start();
+    let mut desk = behind(&relay);
+    desk.home.let_it_see();
+    let mut app = App::enrolled(&Arc::default(), &mut desk);
+    let thread = app.start(PROMPT);
+    let turn = desk.home.provider.next_turn();
+    app.open(&thread);
+    app.wait_link(&ThreadLink::Ready);
+    let data = BASE64_STANDARD.encode(PICTURE);
+    app.act(ThreadAction::Compose(ComposeAction::Attach {
+        id: ATTACHED,
+        name: "pixel.png".to_owned(),
+        media_type: PNG.to_owned(),
+        bytes: PICTURE.len() as u64,
+    }));
+    app.act(ThreadAction::Compose(ComposeAction::Attached {
+        id: ATTACHED,
+        data: data.clone(),
+    }));
+    app.try_to_send(LOOK);
+    app.wait_queued(LOOK);
+    let id = app.queued(LOOK);
+    app.act(ThreadAction::EditQueued { id });
+    app.wait_written(LOOK);
+    let returned = app.open.draft.as_ref().unwrap().pictures[0].id;
+    assert_ne!(returned, ATTACHED);
+    let shown = block_on(app.core.attachment(thread.clone(), returned)).unwrap();
+    let shown: Value = serde_json::from_str(shown.text()).unwrap();
+    assert_eq!(shown, json!({ "type": PNG, "data": data }));
+    block_on(app.core.attachment(thread, ATTACHED)).unwrap_err();
+    app.act(ThreadAction::Compose(ComposeAction::Send));
+    app.wait_queued(LOOK);
+    turn.finish(ANSWER);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains(LOOK) && turn.request.contains(&data));
     turn.finish(ANSWER);
     desk.stop();
 }

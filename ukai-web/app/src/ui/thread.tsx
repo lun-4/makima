@@ -10,7 +10,7 @@ import { Composer } from "./composer.tsx";
 import { TextField } from "./field.tsx";
 import { Decide, Dialog, Pick, type Question, secondsSince, useSeconds } from "./parts.tsx";
 import { Markdown, Styled } from "./text.tsx";
-import { useNames, useShell, useView } from "./use.ts";
+import { useNames, usePicture, useShell, useView } from "./use.ts";
 import { Bar, Toasts, Windows, keyOf, nameOf } from "./windows.tsx";
 
 /** With Ctrl: the browser's own ways to copy, paste and undo. */
@@ -26,23 +26,11 @@ type Of<Kind extends string> = Extract<Item, Record<Kind, unknown>>[Kind];
 
 function Image({ thread, item, picture }: { thread: string; item: number; picture: number }) {
   const shell = useShell();
-  const [url, setUrl] = useState<string>();
-  useEffect(() => {
-    let made: string | undefined;
-    let isGone = false;
-    const show = async () => {
-      const { type, data } = await shell.picture(thread, item, picture);
-      const blob = pictureOf(type, data);
-      if (!blob || isGone) return;
-      made = URL.createObjectURL(blob);
-      setUrl(made);
-    };
-    show().catch(() => {});
-    return () => {
-      isGone = true;
-      if (made) URL.revokeObjectURL(made);
-    };
-  }, [shell, thread, item, picture]);
+  const load = async () => {
+    const { type, data } = await shell.picture(thread, item, picture);
+    return pictureOf(type, data);
+  };
+  const url = usePicture(load, [shell, thread, item, picture]);
   return url ? <img src={url} alt="attached" /> : <span className="dim">[image]</span>;
 }
 

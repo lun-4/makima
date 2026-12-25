@@ -6,12 +6,16 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import net.ln4.ukai.core.Action
+import net.ln4.ukai.core.Attached
+import net.ln4.ukai.core.ComposeAction
 import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.CoreInterface
+import net.ln4.ukai.core.Draft
 import net.ln4.ukai.core.Field
 import net.ln4.ukai.core.NewThreadAction
 import net.ln4.ukai.core.Place
 import net.ln4.ukai.core.Thread
+import net.ln4.ukai.core.ThreadAction
 import net.ln4.ukai.core.ThreadPart
 import net.ln4.ukai.core.ThreadState
 import net.ln4.ukai.core.View
@@ -37,6 +41,7 @@ private class ScriptedCore : CoreInterface {
 
     override fun asleep() = Unit
     override suspend fun ask(method: String, params: String) = "null"
+    override suspend fun attachment(thread: String, id: UInt) = "null"
     override suspend fun ticketProblem(text: String, needsRelay: Boolean): String? = null
 }
 
@@ -113,6 +118,30 @@ class ClientTest {
         assertEquals(TextRange(2), writing.value.selection)
         writing.type(writing.value.copy(selection = TextRange(3)))
         assertEquals(listOf(Written(1u, "ab", 2u), Written(2u, "\uD83D\uDE80 go", 2u)), written)
+    }
+
+    @Test
+    fun only_pictures_that_the_core_took_are_read_and_only_once() {
+        val opened = client.open(THREAD)
+        core.acts.clear()
+        val gone: suspend () -> String = { throw IllegalStateException("it is gone") }
+        client.pictures.attach(THREAD, Chosen("a.png", "image/png", 3, { "aW1n" }))
+        client.pictures.attach(THREAD, Chosen("b.svg", "image/svg+xml", 3, { error("nobody took it") }))
+        client.pictures.attach(THREAD, Chosen("c.png", "image/png", 3, gone))
+        val shown = listOf(Attached(1u, "a.png", false), Attached(3u, "c.png", false))
+        val draft = Draft(Field(1u, "", 0u), emptyList(), shown, true)
+        repeat(2) { show(View.Thread(THREAD, ThreadPart.Draft(draft))) }
+        assertEquals(shown, opened.pictures)
+        assertEquals(true, opened.isHeld)
+        val told = core.acts.map { ((it as Action.Thread).act as ThreadAction.Compose).v1 }
+        val expected = listOf(
+            ComposeAction.Attach(1u, "a.png", "image/png", 3uL),
+            ComposeAction.Attach(2u, "b.svg", "image/svg+xml", 3uL),
+            ComposeAction.Attach(3u, "c.png", "image/png", 3uL),
+            ComposeAction.Attached(1u, "aW1n"),
+            ComposeAction.Unreadable(3u, "it is gone"),
+        )
+        assertEquals(expected, told)
     }
 
     @Test
