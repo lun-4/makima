@@ -4,7 +4,7 @@
 use test_case::test_case;
 
 use super::super::rc::{ENTER, INTERRUPT, MODEL_ARG, open_attached};
-use super::super::terminal::Tui;
+use super::super::terminal::{Tui, wait_for};
 use super::waiting::{self, Screen};
 use super::*;
 
@@ -204,12 +204,14 @@ fn a_thread_has_all_that_a_session_has() {
     tui.wait_for_frame(" Log in ", false);
 
     // Back to before the shopping.
-    tui.type_keys(ESCAPE);
-    tui.wait_for_text("again to rewind");
-    tui.type_keys(ESCAPE);
-    tui.type_keys(ESCAPE);
-    // The prompts come after the dialog.
-    tui.wait_for_text("Current context");
+    // A key that comes too late counts as the first one again, and one more closes the dialog.
+    wait_for("the prompts to go back to", || {
+        tui.type_keys(ESCAPE);
+        tui.wait_for_text("again to rewind");
+        tui.type_keys(ESCAPE);
+        tui.wait_for_frame("again to rewind", false);
+        tui.next_frame_has("Current context")?.then_some(())
+    });
     tui.type_keys(ENTER);
     tui.wait_for_frame(LEARNED, false);
     tui.wait_for_text(&format!("{IN_FIELD}buy"));
