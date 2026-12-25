@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
+use makima_agent::mcp::wire_tool_name;
 use makima_agent::tools::hook::{Layers, OUTPUT_TEXT, stale_fields};
 use makima_agent::tools::{HookStage, fields_are_whole};
 use makima_lua_macro::{lua_fn, lua_table};
@@ -177,7 +178,7 @@ impl LayeredTools {
     pub fn layers(&self, tool: &str, stage: HookStage) -> Layers {
         let stages = self.0.load();
         stages[stage as usize]
-            .get(tool)
+            .get(&*wire_tool_name(tool))
             .cloned()
             .unwrap_or_default()
     }
@@ -679,8 +680,9 @@ async fn run_chain(
 }
 
 /// The slot a stage of a tool call fires: `("bash", Input)` -> `tool.bash.input`.
+/// An MCP tool has one slot, under the name without a dot.
 pub(crate) fn host_slot_name(tool: &str, stage: HookStage) -> String {
-    format!("{HOST_PREFIX}{tool}.{}", stage.as_str())
+    format!("{HOST_PREFIX}{}.{}", wire_tool_name(tool), stage.as_str())
 }
 
 /// The inverse of [`host_slot_name`]. `None` for any other name, including a
@@ -860,7 +862,8 @@ fn declare_slot(
 /// produced. Both take `function(prev, value, ctx)` and answer with a
 /// table to replace the value, nothing to leave it as the other layers have
 /// it, or `nil, reason` to stop the call. Wrapping one costs the capability the
-/// tool declares, and a tool declaring none costs every permission. See
+/// tool declares, and a tool declaring none costs every permission. An MCP tool
+/// is named as the model sees it, `tool.<server>__<tool>.output`. See
 /// [Hooks](/docs/hooks/).
 ///
 /// @param name string Slot name to wrap.
@@ -881,6 +884,10 @@ fn set_slot(
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
+    let name = match host_slot_target(&name) {
+        Some((tool, stage)) => host_slot_name(tool, stage),
+        None => name,
+    };
     let registered = || -> LuaResult<()> {
         with_slot_store(lua, &plugin, |store| {
             store.slots.entry(name).or_default().layers.push(SlotLayer {
@@ -982,7 +989,7 @@ mod tests {
     /// The two directions have to stay each other's inverse, since dispatch
     /// builds the name it fires and `publish` parses the names it was given.
     #[test_case("bash", HookStage::Input ; "input")]
-    #[test_case("srv.do", HookStage::Output ; "dotted_output")]
+    #[test_case("srv__do", HookStage::Output ; "mcp_output")]
     fn host_slot_names_round_trip(tool: &str, stage: HookStage) {
         let name = host_slot_name(tool, stage);
         assert_eq!(host_slot_target(&name), Some((tool, stage)));

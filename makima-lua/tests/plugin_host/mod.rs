@@ -3,6 +3,7 @@ use crate::support::BUNDLE;
 use crossterm::event::{KeyCode, KeyModifiers};
 use makima_agent::calls::ModelCall;
 use makima_agent::context::RootContext;
+use makima_agent::mcp::test_support::stub_session_with_result;
 use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
 use makima_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use makima_agent::session::AnswerRouter;

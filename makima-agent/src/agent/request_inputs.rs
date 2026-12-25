@@ -1,7 +1,7 @@
 //! What one model request is made of besides its messages, assembled in one
 //! place for every request, and what a fork starts from.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use makima_domain::conversation::{ConversationLink, ConversationRelation};
@@ -19,7 +19,7 @@ use super::history::{HistorySnapshot, close_dangling_tool_calls};
 use super::streaming::provider_messages;
 use super::{TurnAdmissionSnapshot, UNAVAILABLE_RESULT};
 use crate::actor::EffectiveAgentConfig;
-use crate::mcp::McpSession;
+use crate::mcp::{McpSession, wire_tool_name};
 use crate::tools::{
     LocalTools, TOOL_NAME_FIELD, ToolActivation, ToolFilter, TurnToolBindings, TurnToolRoute,
 };
@@ -144,16 +144,19 @@ impl RequestInputs {
     }
 }
 
-/// Keep only the tool definitions in `all` whose `name` is in `allowed`.
-/// Used for mode-scoped toolsets (`ModeDef.tools`).
+/// Keep only the tool definitions in `all` whose `name` is in `allowed`, where an
+/// MCP tool can be written as `server.tool` too. Used for mode-scoped toolsets
+/// (`ModeDef.tools`). Whose tool a name is decides `authorize_advertised`.
 pub(super) fn filter_tools(all: &Value, allowed: &[String]) -> Value {
     let Some(arr) = all.as_array() else {
         return all.clone();
     };
-    let wanted: HashSet<&str> = allowed.iter().map(String::as_str).collect();
     Value::Array(
         arr.iter()
-            .filter(|def| wanted.contains(schema_name(def)))
+            .filter(|def| {
+                let name = schema_name(def);
+                allowed.iter().any(|listed| wire_tool_name(listed) == name)
+            })
             .cloned()
             .collect(),
     )
@@ -618,6 +621,17 @@ mod tests {
             .filter_map(|d| d["name"].as_str())
             .collect();
         assert_eq!(names, ["read", "grep"]);
+    }
+
+    /// The request offers an MCP tool under the name without a dot.
+    #[test_case("srv__probe" ; "as_offered")]
+    #[test_case("srv.probe"  ; "with_a_dot")]
+    fn filter_tools_reads_either_spelling_of_an_mcp_tool(listed: &str) {
+        let all = serde_json::json!([{"name": "srv__probe"}, {"name": "srv__other"}]);
+        assert_eq!(
+            filter_tools(&all, &[listed.to_owned()]),
+            serde_json::json!([{"name": "srv__probe"}])
+        );
     }
 
     #[test]
