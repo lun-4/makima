@@ -9991,6 +9991,20 @@ end
 return M
 ```
 
+### `require("makima.retry_text")`
+
+```lua
+-- How a request that failed and is sent again reads, the same in the bar and in
+-- a window. A retry is `{ message, attempt, deadline_ms }`, from an agent view
+-- or from `AgentTurn:retry`.
+
+-- For a bar item: the host counts down.
+function M.bar_spans(retry)
+
+-- For a buffer row: the time left as of now, rounded as the bar does.
+function M.buf_spans(retry)
+```
+
 ### `require("makima.scroll")`
 
 ```lua

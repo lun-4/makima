@@ -3,6 +3,7 @@
 -- the end.
 
 local text_lines = require("makima.lines")
+local retry_text = require("makima.retry_text")
 local tool_text = require("makima.tool_text")
 
 local TITLE = " /btw "
@@ -67,7 +68,9 @@ function AnswerWindow:draw()
   end
   add({})
   if self.answer == "" then
-    add({ { "", "spinner" } })
+    local waiting = self.retry and retry_text.buf_spans(self.retry) or {}
+    table.insert(waiting, 1, { "", "spinner" })
+    add(waiting)
   else
     for _, spans in ipairs(tool_text.markdown_or_plain(self.answer, width)) do
       add(spans)
@@ -78,10 +81,11 @@ function AnswerWindow:draw()
   self:scroll_to(self.top or self.end_top)
 end
 
--- Shows {answer} in place of what the window holds; "" is still to come.
-function AnswerWindow:show(answer)
-  if answer ~= self.answer then
-    self.answer = answer
+-- Shows {answer} in place of what the window holds; "" is still to come, and
+-- the window then shows the {retry} it waits for, if any.
+function AnswerWindow:show(answer, retry)
+  if answer ~= self.answer or retry or self.retry then
+    self.answer, self.retry = answer, retry
     self:draw()
   end
 end

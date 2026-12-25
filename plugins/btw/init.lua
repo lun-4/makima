@@ -59,8 +59,8 @@ local function fork_agent(ctx)
 end
 
 -- Shows the answer as it streams, in a window that is there before the fork
--- and also shows what went wrong. Closing the window drops the question, and
--- the fork goes as soon as it is done, not with the window.
+-- and also shows a retry and what went wrong. Closing the window drops the
+-- question, and the fork goes as soon as it is done, not with the window.
 local function show_answer(ctx, opts)
   local window = AnswerWindow.open(opts.args)
   local fork
@@ -68,7 +68,7 @@ local function show_answer(ctx, opts)
     fork = fork_agent(ctx)
     return ask(fork, ctx, opts, function(turn)
       repeat
-        window:show(must(turn:text(ctx)))
+        window:show(must(turn:text(ctx)), turn:retry(ctx))
         local result = turn:result(ctx)
         if result then
           return result

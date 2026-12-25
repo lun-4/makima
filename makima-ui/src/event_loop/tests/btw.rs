@@ -7,6 +7,7 @@ use makima_agent::test_util::TINY_PNG;
 use makima_agent::{ImageMediaType, ImageSource};
 
 const BTW_PLUGIN: &str = "btw";
+const BARS_PLUGIN: &str = "bars";
 const PROMPT: &str = "fix the build";
 const COMMAND: &str = "/btw why does it fail?";
 const QUESTION: &str = "why does it fail?";
@@ -15,6 +16,9 @@ const ANSWER_START: &str = "a missing";
 const ANSWER_END: &str = " import";
 const ANSWER: &str = "a missing import";
 const TURN_REPLY: &str = "the build is fixed";
+const RETRY: &str = "Connection error · retrying in ";
+/// What a retry without a delay shows until its reply starts.
+const FIRST_RETRY: &str = "Connection error · retrying in 0s (#1)";
 const NO_AGENT: &str = "this chat has no agent to ask";
 const WIDTH: u16 = 100;
 const ITEM: &str = "item ";
@@ -24,13 +28,29 @@ const FLOAT: u32 = 0;
 const QUESTION_ROWS: u32 = 2;
 
 /// A request whose reply streams what the test sends as {text}, and ends when
-/// the test drops it.
+/// the test drops it, with {failure} if the test sent one.
 struct StreamedRequest {
+    conversation: String,
     messages: Vec<Message>,
     text: flume::Sender<String>,
+    failure: flume::Sender<AgentError>,
 }
 
-struct StreamingProvider(flume::Sender<StreamedRequest>);
+impl StreamedRequest {
+    fn never_connects(self) {
+        let failure = AgentError::Transport {
+            message: String::new(),
+            retry: Some(makima_providers::RetryKind::Connect),
+        };
+        self.failure.send(failure).unwrap();
+    }
+}
+
+struct StreamingProvider {
+    requests: flume::Sender<StreamedRequest>,
+    /// The conversations that will never send another request.
+    closed: flume::Sender<String>,
+}
 
 impl Provider for StreamingProvider {
     fn stream_message<'a>(
@@ -42,15 +62,19 @@ impl Provider for StreamingProvider {
         events: &'a flume::Sender<makima_providers::ProviderEvent>,
         _: ModelSettings,
         _: Option<&'a SessionRef>,
-        _: &'a Invocation,
-        _: RequestDelivery,
+        invocation: &'a Invocation,
+        delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        delivery.mark();
         Box::pin(async move {
             let (text, deltas) = flume::unbounded();
-            self.0
+            let (failure, failed) = flume::bounded(1);
+            self.requests
                 .send(StreamedRequest {
+                    conversation: invocation.conversation_id.to_string(),
                     messages: messages.to_vec(),
                     text,
+                    failure,
                 })
                 .unwrap();
             let mut reply = String::new();
@@ -60,12 +84,26 @@ impl Provider for StreamingProvider {
                     .send(makima_providers::ProviderEvent::TextDelta { text: delta })
                     .unwrap();
             }
+            if let Ok(failure) = failed.try_recv() {
+                return Err(failure);
+            }
             Ok(StreamResponse {
                 message: assistant_text(&reply),
                 usage: TokenUsage::default(),
                 stop_reason: Some(makima_providers::StopReason::EndTurn),
             })
         })
+    }
+
+    fn end_conversation(
+        &self,
+        id: &str,
+        reason: makima_providers::ConversationEnd,
+    ) -> BoxFuture<'_, ()> {
+        if reason == makima_providers::ConversationEnd::Closed {
+            let _ = self.closed.send(id.into());
+        }
+        Box::pin(async {})
     }
 }
 
@@ -77,23 +115,34 @@ fn assistant_text(text: &str) -> Message {
     }
 }
 
-/// The TUI with the bundled `/btw`, as its user sees and drives it.
+/// The TUI with the bundled `/btw` and bars, as its user sees and drives it.
 struct Tui<'a, 't> {
     event_loop: &'a mut EventLoop<'t>,
     keyboard: flume::Sender<Event>,
     requests: flume::Receiver<StreamedRequest>,
+    closed: flume::Receiver<String>,
 }
 
 fn with_tui(test: impl FnOnce(Tui<'_, '_>)) {
+    with_tui_retrying_after(Duration::ZERO, test);
+}
+
+fn with_tui_retrying_after(delay: Duration, test: impl FnOnce(Tui<'_, '_>)) {
     let (requests_tx, requests) = flume::unbounded();
+    let (closed_tx, closed) = flume::unbounded();
     let mut harness = RuntimeHarness::new();
-    load_builtins(&mut harness, &[BTW_PLUGIN]);
+    load_builtins(&mut harness, &[BTW_PLUGIN, BARS_PLUGIN]);
+    let retry = &mut harness.ctx.as_mut().unwrap().timeouts.retry;
+    (retry.base_delay, retry.max_delay) = (delay, delay);
     run_event_loop_with_host(
         harness,
         |harness| {
             let provider = PreparedProvider {
                 model: crate::components::test_model(),
-                provider: Arc::new(StreamingProvider(requests_tx)),
+                provider: Arc::new(StreamingProvider {
+                    requests: requests_tx,
+                    closed: closed_tx,
+                }),
             };
             harness
                 .ctx()
@@ -111,6 +160,7 @@ fn with_tui(test: impl FnOnce(Tui<'_, '_>)) {
                 event_loop,
                 keyboard,
                 requests,
+                closed,
             });
         },
     );
@@ -158,6 +208,7 @@ impl Tui<'_, '_> {
             while let Some(wake) = self.event_loop.next_wake(Duration::ZERO) {
                 self.event_loop.handle_wake(wake).unwrap();
             }
+            self.event_loop.settle_frame(true, false);
             let frame = draw(&mut self.event_loop.sessions[0].app, WIDTH);
             let rows: Vec<_> = (0..frame.area.height).map(|y| row(&frame, y)).collect();
             let screen = rows.join("\n");
@@ -235,6 +286,50 @@ fn btw_shows_its_answer_during_a_turn() {
         let conversation = tui.conversation();
         assert_eq!(conversation[1..], [assistant_text(TURN_REPLY)]);
         assert_eq!(conversation[0].user_text(), Some(PROMPT));
+    });
+}
+
+/// A server that cannot be reached shows in the window as it does in the bar of
+/// a turn that waits for the same server, until the answer starts.
+#[test]
+fn btw_tells_of_a_retry_as_the_bar_does() {
+    with_tui(|mut tui| {
+        let retries = |tui: &mut Tui<'_, '_>, places: usize| {
+            tui.run_until(FIRST_RETRY, |_, screen| {
+                (screen.matches(FIRST_RETRY).count() == places).then_some(())
+            });
+        };
+        tui.enter(PROMPT);
+        tui.request().never_connects();
+        let _turn = tui.request();
+        retries(&mut tui, 1);
+
+        tui.enter(COMMAND);
+        tui.request().never_connects();
+        let btw = tui.request();
+        retries(&mut tui, 2);
+        btw.text.send(ANSWER_START.into()).unwrap();
+        tui.shows(ANSWER_START);
+        retries(&mut tui, 1);
+    });
+}
+
+/// The retry is too far off to come by itself: only a question that is given up
+/// at once closes its conversation, after which it sends no request.
+#[test]
+fn esc_during_a_retry_stops_the_requests() {
+    const NEVER: Duration = Duration::from_secs(24 * 60 * 60);
+    with_tui_retrying_after(NEVER, |mut tui| {
+        tui.enter(COMMAND);
+        let btw = tui.request();
+        let conversation = btw.conversation.clone();
+        btw.never_connects();
+        tui.shows(RETRY);
+        tui.press(KeyCode::Esc);
+        tui.hides(QUESTION_ROW);
+        let closed = tui.run_until("the question to end", |tui, _| tui.closed.try_recv().ok());
+        assert_eq!(closed, conversation);
+        assert!(tui.requests.is_empty());
     });
 }
 

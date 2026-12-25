@@ -5,23 +5,29 @@ local WIDTH = 20
 local HEIGHT = 5
 local QUESTION = "why?"
 local FAILURE = "the provider is down"
+local NOW_SECS = 1000
+local RETRY = { message = "Connection error", attempt = 2, deadline_ms = 1004900 }
 
 -- Runs {fn} on a terminal whose windows play {events} in order. The screen it
 -- gets holds the rows of the window and, as the host does, scrolls just far
--- enough to keep the cursor in view.
+-- enough to keep the cursor in view and puts a space after a spinner.
 local function on_screen(events, fn)
   local originals = {
     buf = makima.ui.buf,
     open_win = makima.ui.open_win,
     session_views = makima.ui.session_views,
   }
-  local screen = { rows = {}, offset = 0 }
+  local time_now = makima.time.now
+  local screen = { rows = {}, offset = 0, now_secs = NOW_SECS }
+  makima.time.now = function()
+    return { secs = screen.now_secs, nanosecs = 0 }
+  end
   function screen.shown()
     local texts = {}
     for row = screen.offset + 1, math.min(screen.offset + HEIGHT, #screen.rows) do
       local text = ""
       for _, span in ipairs(screen.rows[row]) do
-        text = text .. (span[2] == "spinner" and "*" or span[1])
+        text = text .. (span[2] == "spinner" and "* " or span[1])
       end
       texts[#texts + 1] = text:match("^(.-)%s*$")
     end
@@ -61,6 +67,7 @@ local function on_screen(events, fn)
   for name, original in pairs(originals) do
     makima.ui[name] = original
   end
+  makima.time.now = time_now
   assert(ok, tostring(err))
 end
 
@@ -86,6 +93,28 @@ case("the_window_shows_the_question_over_a_spinner_then_the_answer", function()
     eq(screen.opened.content_rows, #screen.rows, "no other height shows first")
     window:show("because")
     eq(screen.shown(), "  Q: why?\n\n  because")
+  end)
+end)
+
+case("a_retry_shows_in_the_words_of_the_bar_until_the_answer_starts", function()
+  on_screen({}, function(screen)
+    local window = AnswerWindow.open(QUESTION)
+    local function shows(row, msg)
+      eq(screen.shown(), "  Q: why?\n\n  " .. row, msg)
+    end
+    window:show("", RETRY)
+    shows("* Connection error · retrying in 4s (#2)")
+    screen.now_secs = NOW_SECS + 1
+    window:show("", RETRY)
+    shows("* Connection error · retrying in 3s (#2)", "counts down")
+    screen.now_secs = NOW_SECS + 60
+    window:show("", RETRY)
+    shows("* Connection error · retrying in 0s (#2)", "while the next request runs")
+    window:show("", nil)
+    shows("*", "the model thinks")
+    window:show("", RETRY)
+    window:show("because", nil)
+    shows("because")
   end)
 end)
 
@@ -207,6 +236,7 @@ case("a_failed_question_shows_its_error", function()
     text = function()
       return "half an ans"
     end,
+    retry = function() end,
     result = function()
       return { error = { kind = "provider" }, user_message = FAILURE }
     end,
