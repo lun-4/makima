@@ -33,6 +33,7 @@ use makima_config::env::ClientEnv;
 use makima_lua::passed_on;
 use makima_storage::StateDir;
 use ratatui::DefaultTerminal;
+use ukai_core_host::check_built;
 
 use crate::color_compat;
 use crate::event_loop::EventLoop;
@@ -57,6 +58,8 @@ pub struct UkaiParams {
 /// Shows the threads until the user quits. They go on.
 pub fn run_ukai(params: UkaiParams) -> Result<()> {
     let UkaiParams { state, cwd } = params;
+    // On a screen of its own, it would be gone with the screen.
+    check_built()?;
     let (_guard, mut terminal) = TerminalGuard::init()?;
     let env = ClientEnv::of_global_file();
     color_compat::init(&env);

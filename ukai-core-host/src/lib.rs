@@ -71,6 +71,18 @@ struct Running {
     last_panic: TypedFunc<(), u32>,
 }
 
+/// Whether this makima has a core at all, without compiling it.
+///
+/// # Errors
+/// When it was built without the file.
+pub fn check_built() -> Result<(), Fault> {
+    built().map(drop)
+}
+
+fn built() -> Result<&'static [u8], Fault> {
+    CORE.ok_or(Fault::NotBuilt)
+}
+
 impl Host {
     /// The first one in a process compiles the file, which takes a while.
     ///
@@ -209,7 +221,7 @@ impl Running {
 
 fn compile() -> Result<Module, Fault> {
     let mut wasm = Vec::new();
-    GzDecoder::new(CORE.ok_or(Fault::NotBuilt)?)
+    GzDecoder::new(built()?)
         .read_to_end(&mut wasm)
         .map_err(unusable)?;
     let mut config = Config::new();

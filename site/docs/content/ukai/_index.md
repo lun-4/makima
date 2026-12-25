@@ -145,14 +145,25 @@ A thread that only has calls in the background shows `1 job running` instead of 
 
 Hints at the bottom show the keys of each list. `1` to `4` or `Tab` switch between them, and `q` quits.
 
-- **Threads**, newest first. `!` marks one that waits for you. Threads on a machine that is offline are grey, and open once it is back.
+- **Threads**, newest first. `!` marks one that waits for you. Threads on a machine that is offline are grey. You can open one: it says `desk is offline`, and what was said appears once the machine is back.
 - **Projects**, with their folders on each machine. If you moved the primary, press `l` and say where it is now. If the folder of a copy is gone, press `c` on it to copy it again. `x` on a copy shows the folder and asks before it deletes it. `p` on a copy makes it the primary, and the old primary becomes a copy. `x` on a project only forgets it.
 - **Machines**. `r` revokes one for good, for example a stolen laptop or a lost phone. It tells you first which others go with it: every machine that you only know through it. `Space` keeps one of them. It also lists what the revoked machines had revoked themselves, and `Space` lets one of those back in. The list changes with what you choose, and what it says is what happens. If the machine you sit at would be out itself by this, for example because you keep one that had revoked it, nothing is changed and makima says why. If another machine had revoked the one you sit at and you undo that, what yours had revoked before counts again, and the list does not name it.
 - **Plugins** of this machine's daemon, with what is wrong with them. See [ukai Plugins](/docs/ukai-plugins/).
 
-You can leave a thread right after you sent a message: it still goes out. If the connection breaks first, the message comes back into the input, and makima says that it may have arrived. What you typed but did not send is there again when you come back to the thread, also after you closed the TUI or the page, and in other tabs of the same browser. Images that you attached are there until you close the TUI or the page. A file that you edit in a thread while the connection breaks is saved once it is back. If it cannot be saved, makima shows you your text.
+You can leave a thread right after you sent a message: it still goes out. What you did not send is there again when you come back, as [below](#what-you-wrote-stays). A file that you edit in a thread while the connection breaks is saved once it is back. If it cannot be saved, makima shows you your text.
 
 If the folder of a thread is gone, you can still open the thread and read it, but nothing can run there. The thread says what helps: `l` if you moved the project, `c` to copy it again. After that it goes on where it stopped.
+
+## What you wrote stays
+
+You write half a message on the train, and then comes a tunnel. The TUI, the web client and the Android app all do the same:
+
+- **What you did not send stays.** Each thread keeps its text where you wrote it: in the TUI of that machine, in that browser with all its tabs, or in the app. It is there after you close them too. Your other devices do not have it. Images that you attached stay until you close the TUI, the page or the app.
+- **What did not arrive comes back.** If the connection breaks before the thread has your message, the message is in the field again, and a notice warns you that it may have arrived after all. Look before you send it again: nothing is ever sent twice by itself.
+- **What waits comes back when you stop.** A message that you send during a turn waits above the field, where you can edit or delete it. **Stop**, or `Esc` in the TUI, ends the turn and puts what still waits back into the field. **Edit** needs an empty field.
+- **What comes back goes first.** If you wrote something else meanwhile, the returned message goes before it, with an empty line between. Its images come back with it.
+
+Text that begins with `/` is a [command](/docs/commands/). If the thread does not know it, it is back in the field with the reason, and the model never sees it. To send such a text as a message, begin it with `//`.
 
 ## In a browser
 
@@ -167,19 +178,6 @@ The address works once and for two minutes. After that this browser stays logged
 `makima ukai web --log-out` ends all browser sessions of this machine at once.
 
 Only this machine can open the page. There is no way to serve it to your network: for that, make your phone one of your devices.
-
-### What you wrote stays
-
-You write half a message on the train, and then comes a tunnel. In the web client, on your machine and on your phone:
-
-- **What you did not send stays.** Each thread keeps its text in this browser, also after you close or reload the page, and other tabs of the browser have it too. Your other devices do not. Images that you attached stay until you close or reload the page.
-- **What did not arrive comes back.** If the connection breaks before the thread has your message, the message is in the field again, and a notice warns you that it may have arrived after all. Look before you send it again: nothing is ever sent twice by itself.
-- **What waits comes back when you stop.** A message that you send during a turn waits above the field, where you can edit or delete it. **Stop** ends the turn and puts what still waits back into the field. **Edit** needs an empty field.
-- **What comes back goes first.** If you wrote something else meanwhile, the returned message goes before it, with an empty line between. Its images come back with it.
-
-Text that begins with `/` is a [command](/docs/commands/), as in the TUI. If the thread does not know it, it is back in the field with the reason, and the model never sees it. To send such a text as a message, begin it with `//`.
-
-You can also open a thread on a machine that is off. It says `desk is offline`, and what was said appears once the machine is back.
 
 ## On your phone
 

@@ -1,6 +1,6 @@
 # The shared core of ukai
 
-The web client, the Android app and the TUI of `makima ukai` should do the same thing when a link breaks while you send a message. So that is decided once, in `ukai-core`, and built once, as `ukai-core.wasm`. The web client, the Android app and the TUI all run that file.
+The web client, the Android app and the TUI of `makima ukai` do the same thing when a link breaks while you send a message. That is decided once, in `ukai-core`, and built once, as `ukai-core.wasm`. The web client, the Android app and the TUI all run that file.
 
 ```text
           ukai-core            decides. No I/O, no clock, no random bytes
