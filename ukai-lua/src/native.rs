@@ -46,6 +46,7 @@ pub struct Caller {
     pub cancellation: Cancellation,
     /// `None` for the daemon itself.
     pub activation: Option<ActivationId>,
+    /// The path of the entry, also when a child of it calls.
     pub entry: String,
     pub narrowing: Narrowing,
 }

@@ -181,6 +181,7 @@ impl LuaRuntime {
             shutdown: Arc::clone(&shutdown),
             interrupt_check: InterruptCheck::new(interrupt_reason),
             explicit_type_instantiation: false,
+            introspection: true,
         })
         .map_err(|error| PluginError::Lua {
             plugin: "<init>".to_owned(),

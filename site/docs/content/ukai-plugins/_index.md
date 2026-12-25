@@ -156,7 +156,7 @@ run = function(_self: commands.Command, arguments: string, call: plugin.Call): s
 end
 ```
 
-To remember something over a restart of the daemon, use `ukai/state`. Every entry has its own keys, on this machine only, and a value is plain data:
+To remember something over a restart of the daemon, use `ukai/state`. Every entry has its own keys on this machine, and shares them with its children. A value is plain data:
 
 ```luau
 local kept = context:require(state)

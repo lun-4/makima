@@ -189,6 +189,8 @@ struct Registration {
     caller: ActivationId,
     fields: BTreeMap<String, String>,
     value: Value,
+    /// Why its last run failed.
+    failure: Option<String>,
 }
 
 #[derive(Clone)]
@@ -430,6 +432,7 @@ impl Host {
             shutdown: Arc::new(AtomicBool::new(false)),
             interrupt_check: InterruptCheck::new(slice_expired),
             explicit_type_instantiation: true,
+            introspection: false,
         })?;
         lua.set_app_data(SliceDeadline(Mutex::new(None)));
         let state = Arc::new(Mutex::new(State {
@@ -1051,7 +1054,20 @@ impl Host {
 
     #[must_use]
     pub fn entries(&self) -> Vec<EntryStatus<Package>> {
-        lock(&self.state).runtime.entries()
+        let state = lock(&self.state);
+        let mut entries = state.runtime.entries();
+        for entry in &mut entries {
+            let failure = || {
+                state.registrations.values().find_map(|registration| {
+                    let failure = registration.failure.as_ref()?;
+                    let (runtime, caller) = (&state.runtime, registration.caller);
+                    let is_its_own = runtime.belongs(caller, &entry.path);
+                    is_its_own.then(|| runtime.attribute(caller, failure))
+                })
+            };
+            entry.diagnostic = entry.diagnostic.take().or_else(failure);
+        }
+        entries
     }
 
     /// Removed entries that could not be cleaned up and hold on to their contracts.
@@ -1140,6 +1156,18 @@ impl Host {
             call.await.map(Some).map_err(|error| error.to_string())
         }
         .boxed_local()
+    }
+
+    /// Remembers how the last run of a handler ended, which [`Self::entries`] shows. Returns whether
+    /// that is news.
+    pub fn handled(&self, handler: &Handler, failure: Option<String>) -> bool {
+        let mut state = lock(&self.state);
+        let registration = state.registrations.get_mut(&handler.key);
+        registration.is_some_and(|registration| {
+            let is_news = registration.failure != failure;
+            registration.failure = failure;
+            is_news
+        })
     }
 
     pub fn force_release(&mut self, entry: &str) -> Result<(), RuntimeError> {
@@ -1461,7 +1489,11 @@ fn caller(shared: &Weak<Mutex<State>>, raw: u64, contract: &str) -> mlua::Result
         task: state.next_task(),
         cancellation,
         activation: Some(activation),
-        entry: state.runtime.entry_name(activation).unwrap_or_default(),
+        entry: state
+            .runtime
+            .owner(activation)
+            .unwrap_or_default()
+            .to_owned(),
         narrowing: state.runtime.narrowing(activation, contract),
     })
 }
@@ -1583,6 +1615,7 @@ fn register(
         caller,
         fields,
         value,
+        failure: None,
     };
     state.registrations.insert(key, registration);
     Ok(())
