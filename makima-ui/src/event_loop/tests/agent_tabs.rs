@@ -7,6 +7,7 @@ use makima_agent::AgentRef;
 use makima_lua::orchestration::OrchestrationServices;
 use makima_lua::session_snapshot::STATUS_NEEDS_INPUT;
 use makima_lua::test_support::PluginHostTestExt;
+use makima_lua::{FloatConfig, Split};
 use makima_providers::StopReason;
 use test_case::test_case;
 
@@ -228,6 +229,40 @@ fn questions_wait_in_the_tabs_of_the_agents_that_ask() {
     );
 }
 
+/// The user typed in the tab, and left it before the agent asked.
+#[test]
+fn a_question_held_back_by_typing_is_announced_from_the_background() {
+    with_tabs(
+        2,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            press(event_loop, KeyCode::Char('x'), KeyModifiers::NONE);
+            event_loop.set_focused(1);
+            let (event_tx, _events) = flume::unbounded();
+            let (_commands, cmd_rx) = flume::unbounded();
+            event_loop.render(UiAction::OpenWin {
+                target: Some(root(event_loop, 0)),
+                buf: Arc::new(makima_agent::SharedBuf::new()),
+                config: FloatConfig {
+                    split: Split::Below,
+                    needs_input: true,
+                    ..Default::default()
+                },
+                focus: true,
+                event_tx,
+                cmd_rx,
+            });
+            assert_eq!(status(event_loop, 0), STATUS_IDLE);
+
+            event_loop.sessions[0].app.forget_last_input();
+            let _ = event_loop.tick();
+
+            assert_eq!(status(event_loop, 0), STATUS_NEEDS_INPUT);
+        },
+    );
+}
+
 #[test]
 fn plan_submit_shows_the_plan_of_the_tab_of_its_agent() {
     const PLANS: [&str; 2] = ["plan of the first tab", "plan of the second tab"];
@@ -307,16 +342,24 @@ fn something_is_open(app: &mut App) -> bool {
     app.any_overlay_open()
 }
 
-#[test_case(WINDOW ; "window")]
-#[test_case(LIST ; "list_picker")]
-#[test_case(SEARCH ; "builtin_action")]
-fn a_command_opens_in_the_tab_it_ran_in(open: &str) {
+#[test_case(WINDOW, true ; "window")]
+#[test_case(LIST, true ; "list_picker")]
+#[test_case(SEARCH, false ; "builtin_action")]
+fn a_command_opens_in_the_tab_it_ran_in(open: &str, announced: bool) {
     open_late(
         open,
         |event_loop| event_loop.set_focused(1),
         |event_loop, action, _| {
             event_loop.render(action);
             assert_eq!(tabs_that(event_loop, something_is_open), [0]);
+            let expected = if announced {
+                STATUS_NEEDS_INPUT
+            } else {
+                STATUS_IDLE
+            };
+            assert_eq!(status(event_loop, 0), expected);
+            event_loop.set_focused(0);
+            assert_eq!(status(event_loop, 0), STATUS_IDLE);
         },
     );
 }

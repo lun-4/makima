@@ -4488,6 +4488,10 @@ impl App {
         self.permission_active() || !self.pending_auth.is_empty() || self.question_active()
     }
 
+    pub(crate) fn plugin_window_has_keys(&self) -> bool {
+        self.float_mgr.is_focused() || self.lua_picker.is_open()
+    }
+
     pub fn has_modal_overlay(&self) -> bool {
         self.overlays().iter().any(|o| o.is_open() && o.is_modal())
     }
