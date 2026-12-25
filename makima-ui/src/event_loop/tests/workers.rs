@@ -81,6 +81,8 @@ fn a_stop_waits_the_same_moment_for_what_was_sent() {
         let _reply = send_late(event_loop, 0);
         let until = Instant::now() + REST_OF_THE_MOMENT;
         event_loop.leaving_by = Some(until);
+        let (_keys, input) = flume::unbounded();
+        event_loop.input = InputReader::from_receiver(input);
         event_loop.stop.request_for_test();
         event_loop.run_until_exit().unwrap();
         assert!(Instant::now() >= until);
