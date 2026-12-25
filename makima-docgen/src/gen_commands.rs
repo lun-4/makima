@@ -290,6 +290,10 @@ pub fn generate() -> color_eyre::Result<String> {
     );
     doc_line!(
         out,
+        "- **`/resend`** (`Alt+R`): get a new answer to the last request, for example after a model change. See [Resend](/docs/agent-work/#resend)."
+    );
+    doc_line!(
+        out,
         "- **`/memory`**: open the memory file picker (view / edit / delete). See the `memory` tool under [Tools](/docs/tools/)."
     );
 
@@ -437,6 +441,7 @@ mod tests {
             "| `/memory` | View, edit, and delete memory files | none |  | TUI only |",
             "| `/plan` | Switch to plan mode (analyse and write only the plan file) | none |  | all |",
             "| `/rename` | Rename the current session | raw (required) |  | TUI only |",
+            "| `/resend` | Send the last request again with the current model and options | none |  | TUI only |",
             "| `/sessions` | Browse and switch sessions | typed | [query] | TUI only |",
             "| `/splash` | Preview and select a splash renderer | typed | [splash] | TUI only |",
             "| `/splash-fps` | Toggle the splash fps overlay: live fps and per-frame render time. | none |  | TUI only |",

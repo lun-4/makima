@@ -840,6 +840,23 @@ impl AgentManagerHandle {
         Ok(history.messages.as_ref().clone())
     }
 
+    /// The turn whose last request [`crate::SubmitWhen::Resend`] would send
+    /// again now, as its checkpoint has it when the agent is dormant.
+    pub fn resendable_turn(&self, agent_id: AgentId) -> Option<TurnId> {
+        if let Some(actor) = self.open_resident_actor(agent_id).ok()? {
+            return actor.resendable_turn();
+        }
+        if self.lock_graph().nodes.get(&agent_id)?.lifecycle != GraphLifecycle::Dormant {
+            return None;
+        }
+        let snapshot = self.0.journal.checkpoint_snapshot().ok()?;
+        let reduced = snapshot.reduced().ok()?;
+        let (turn, result) = reduced.last_result(agent_id)?;
+        let end = result.outcome.request_end?;
+        let history = snapshot.histories.get(&agent_id)?;
+        history.ids.contains(&end).then_some(*turn)
+    }
+
     fn open_resident_actor(
         &self,
         agent_id: AgentId,

@@ -331,6 +331,10 @@ impl MessagesPanel {
         }
     }
 
+    pub fn messages(&self) -> &[DisplayMessage] {
+        &self.messages
+    }
+
     pub fn load_messages(&mut self, mut msgs: Vec<DisplayMessage>) {
         for msg in &mut msgs {
             if matches!(msg.role, DisplayRole::Thinking) {

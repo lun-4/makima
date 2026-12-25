@@ -864,6 +864,7 @@ fn prepared_checkpoint_survives_cancel_and_close(close: bool, shutdown: bool) {
                 images: Vec::new(),
                 preamble: Vec::new(),
                 prompt: None,
+                resend: None,
             },
             event_sender: None,
             correlation: "prepared-close".into(),

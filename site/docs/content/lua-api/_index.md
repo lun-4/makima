@@ -592,6 +592,11 @@ browsing memory files or toggling settings.
     slash is added when missing).
   - `description` (`string`) Optional. Short description shown in the command palette.
   - `tui_only` (`boolean`) Required. If true, the command is available only in the interactive TUI.
+  - `wakes_agent` (`boolean`) Optional, false by default. If true, the TUI wakes a
+    dormant agent on screen first, so that `ctx`
+    targets it. Without it the handler gets no `ctx`
+    there. Waking can fail, and then the handler
+    does not run.
   - `arguments` (`array`) Optional. A dense typed positional schema. Each
     descriptor has a unique non-empty `name` and a
     `type` of `string`, `integer`, `enum`, `file`,
@@ -1445,7 +1450,7 @@ isolated turn. `purpose` is `compaction` for the requests of the temporary
 agents a compaction strategy runs, `isolated` for an isolated turn and
 `agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
 a conversation started from another: `relation` is `continues` (after a
-cancel or rewind) or `branches` (a fork, isolated turn or compaction
+cancel, rewind or resend) or `branches` (a fork, isolated turn or compaction
 summary), and the first `shared` messages equal those of the last request
 sent under `id`. `max_output_tokens` is what the model declares. `reason`
 is `cancelled`, `closed`, `compacted` or `rewound`; the host never uses an
@@ -2195,7 +2200,7 @@ Read lifecycle, active turn, queue size, and cumulative usage.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
-**Returns:** (`table?`, `string?`) Fields: id (string), live (boolean, whether an open resident actor exists), status ("idle", "working", or "closed", the vocabulary `makima.session` uses, which adds "needs_input"), queued (integer), active_turn (string or nil), input_tokens and output_tokens (cumulative integers). Dormant agents report live=false without reactivation. Authorized held managed handles retain a closed snapshot after graph removal.
+**Returns:** (`table?`, `string?`) Fields: id (string), live (boolean, whether an open resident actor exists), status ("idle", "working", or "closed", the vocabulary `makima.session` uses, which adds "needs_input"), queued (integer), active_turn (string or nil), resend_turn (string or nil, the turn `Agent:resend` accepts now), input_tokens and output_tokens (cumulative integers). Dormant agents report live=false without reactivation. Authorized held managed handles retain a closed snapshot after graph removal.
 
 ---
 
@@ -2388,6 +2393,34 @@ A failed reactivation admits no turn.
 - `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
+
+---
+
+### `Agent:resend()` {#Agent-resend}
+
+```lua
+Agent:resend({ctx}, {turn_id})
+```
+
+Send the last model request of a turn again, under the configuration the
+agent has now and without a new message. The new turn starts from the
+transcript as that request sent it: the answer it got leaves the context,
+with what a cancellation added after it. A turn sends a request after
+each round of tool calls, and only the last one is sent again, so tool
+calls that finished stay in the transcript and do not run again. A round
+that a cancellation cut short is dropped, and what its calls already did
+is not undone.
+If the request fails before it is answered, the old answer comes back and
+the turn can be sent again. A cancelled one takes its place.
+Only the last request of an idle agent can be sent again. A later turn, a
+rewind or a compaction takes that away.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{turn_id}` (`string`) The turn that sent the request, `resend_turn` of `Agent:status`.
+
+**Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Ticket of the new turn, or an admission error.
 
 ---
 
@@ -4810,7 +4843,7 @@ terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
   `ctx` is a trusted invocation-scoped LuaCtx, or nil if the host has no
 
 
-  agent target. Resolve the callback's agent with `ctx:agent()`.
+  agent target. A dormant agent on screen is none, see `wakes_agent`. Resolve the callback's agent with `ctx:agent()`.
 
 
   Later focus changes do not retarget an already resolved context. Retaining
@@ -4820,6 +4853,7 @@ terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
 
 - `{opts?}` (`table?`) Options:
   - `desc` (`string`) short description shown in the keymap list.
+  - `wakes_agent` (`boolean`) wake a dormant agent on screen before {rhs} runs, so that `ctx` targets it. If waking fails, {rhs} does not run.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 

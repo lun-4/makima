@@ -120,6 +120,7 @@ Built-in plugins register these themselves, and your own plugins can add more wi
 | Key | Action |
 |-----|--------|
 | `Ctrl+P` | Browse sessions |
+| `Alt+R` | Send the last request again |
 
 ## Context Inheritance
 

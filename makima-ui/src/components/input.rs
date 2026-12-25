@@ -385,7 +385,7 @@ impl InputBox {
         });
     }
 
-    fn current_submission(&self) -> Option<Submission> {
+    pub(crate) fn current_submission(&self) -> Option<Submission> {
         submission(&self.buffer, &self.pending_images)
     }
 

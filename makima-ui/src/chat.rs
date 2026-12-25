@@ -313,7 +313,8 @@ impl Chat {
                 }
             }
             AgentEvent::BackgroundDone(e) => self.messages_panel.tool_done(*e),
-            AgentEvent::SubagentHistory { .. }
+            AgentEvent::HistoryRewound { .. }
+            | AgentEvent::SubagentHistory { .. }
             | AgentEvent::SubagentClosed
             | AgentEvent::ToolMoved { .. }
             | AgentEvent::BackgroundLost { .. }
@@ -681,6 +682,10 @@ impl Chat {
 
     pub fn set_tool_turn_usage(&mut self, tool_id: &str, usage: String) {
         self.messages_panel.set_tool_turn_usage(tool_id, usage);
+    }
+
+    pub fn messages(&self) -> &[DisplayMessage] {
+        self.messages_panel.messages()
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {

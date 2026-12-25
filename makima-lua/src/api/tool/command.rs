@@ -90,6 +90,8 @@ struct CommandSpecFields {
     #[serde(default)]
     description: String,
     tui_only: Option<bool>,
+    #[serde(default)]
+    wakes_agent: bool,
 }
 
 /// The `register_command` spec: data fields, the handler, and the typed
@@ -432,6 +434,11 @@ impl CompletionSpec {
 ///                            slash is added when missing).
 ///   description (string)   Optional. Short description shown in the command palette.
 ///   tui_only    (boolean)   Required. If true, the command is available only in the interactive TUI.
+///   wakes_agent (boolean)   Optional, false by default. If true, the TUI wakes a
+///                            dormant agent on screen first, so that `ctx`
+///                            targets it. Without it the handler gets no `ctx`
+///                            there. Waking can fail, and then the handler
+///                            does not run.
 ///   arguments   (array)    Optional. A dense typed positional schema. Each
 ///                            descriptor has a unique non-empty `name` and a
 ///                            `type` of `string`, `integer`, `enum`, `file`,
@@ -760,6 +767,7 @@ pub(super) fn register_command_from_lua(
         description,
         arguments,
         tui_only,
+        wakes_agent: fields.wakes_agent,
         argument_completions,
     };
 
