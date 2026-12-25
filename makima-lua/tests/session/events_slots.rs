@@ -1439,6 +1439,29 @@ fn a_broken_output_layer_holds_the_output_back(breaks: &str) {
     }
 }
 
+/// A layer that holds an output back says why, and the model needs that more than
+/// the mistake of a layer around it. The first body is all right until the layer
+/// below denies.
+#[test_case("local left = prev(value, ctx); left.text = left.text .. '!'; return left" ; "reads_the_answer")]
+#[test_case("prev(value, ctx); error('boom')" ; "raises")]
+#[test_case("prev(value, ctx); return 42" ; "returns_no_answer")]
+fn a_layer_that_breaks_keeps_the_reason_of_the_one_below(outer: &str) {
+    const REASON: &str = "customer data, ask the user";
+    let (reg, host) = host();
+    slotted_tool(&host);
+    for (plugin, body) in [
+        (INNER_LAYER, format!("return nil, '{REASON}'").as_str()),
+        (OUTER_LAYER, outer),
+    ] {
+        load(&host, plugin, &layer(SLOT_TOOL, HookStage::Output, body));
+    }
+    let value = serde_json::json!({ hook::OUTPUT_TEXT: "a secret" });
+    match fire(&reg, SLOT_TOOL, CallOrigin::Model, HookStage::Output, value) {
+        Verdict::Denied(reason) => assert_eq!(reason, REASON),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A layer that may not run cannot take out what its plugin wants out. The
 /// message says what to grant.
 #[test_case(GUARDED_TOOL, PluginPermissions::denied, "the permission `run`" ; "without_the_one_it_needs")]

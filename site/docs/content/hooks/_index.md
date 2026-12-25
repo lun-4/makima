@@ -224,6 +224,11 @@ A call that was refused did not run, so its refusal stands: "Permission denied f
 `bash`", with what you typed for the model, but without the command. An input layer
 can have put a value into the command that only your output layer takes out.
 
+A layer that stops an output with `nil, reason` is not broken, and its reason stands
+also when a layer around it breaks. The reason goes to the model as you wrote it. So
+do not hand on the error of a `pcall` there, because that is the text that can quote
+the output.
+
 If a layer only looks on, its mistakes need not cost you the output. Let it catch
 them:
 

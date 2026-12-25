@@ -445,6 +445,14 @@ fn denial(lua: &Lua, reason: &str) -> LuaResult<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Nil, reason]))
 }
 
+/// Whether {values} hold an output back, or stop a call, with a reason.
+fn is_denial(values: &MultiValue) -> bool {
+    matches!(
+        (values.front(), values.get(1)),
+        (Some(Value::Nil), Some(Value::String(_)))
+    )
+}
+
 /// That {layer} raised {error}, without the text of the error: it can quote the
 /// output, whole or in part. Left are the line and the errors of Lua itself.
 fn raised(layer: &SlotLayer, error: &mlua::Error) -> String {
@@ -489,8 +497,9 @@ fn refusal(lua: &Lua, chain: &Chain, layer: &SlotLayer) -> LuaResult<MultiValue>
 /// caller's cancellation and deadline reach the layers producing its answer.
 ///
 /// On the output of a tool, a layer that breaks holds the output back
-/// ([`HostSlot::hold_back_broken`]). When a layer errors anywhere else, its `prev`
-/// state tells us how far it got:
+/// ([`HostSlot::hold_back_broken`]), unless a layer below already did and said
+/// why. When a layer errors anywhere else, its `prev` state tells us how far it
+/// got:
 /// - never called `prev`: skip the broken layer, run the rest with the
 ///   layer's own input
 /// - called `prev`: the rest already ran, so return the stored outcome
@@ -524,6 +533,17 @@ fn invoke_chain(
             Some(host) => {
                 let result = layer.func.call_async(layer_args).await;
                 if let Some(what) = host.breakage(&lua, &layer, &result) {
+                    if let PrevState::Done(Ok(values), _) = take_state(&state, PrevState::Expired)
+                        && is_denial(&values)
+                    {
+                        tracing::warn!(
+                            slot = &*chain.name,
+                            plugin = &*layer.plugin,
+                            what,
+                            "layer broke on an output that was held back already"
+                        );
+                        return Ok(values);
+                    }
                     let reason = host.hold_back_broken(&chain.name, &layer, &what);
                     return denial(&lua, reason);
                 }
