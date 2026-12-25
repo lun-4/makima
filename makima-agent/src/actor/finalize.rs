@@ -3,7 +3,7 @@ use super::test_support::ActorCheckpoint;
 use super::tickets::{TurnResult, TurnTicket};
 use super::types::{TerminalCheckpointSnapshot, TurnAdmission};
 use super::{ActorEvent, ActorInner, ActorWork, TERMINAL_CHECKPOINT_PANICKED, delivery};
-use crate::journal::{JournalError, TerminalGuard};
+use crate::journal::{JournalChange, JournalError, TerminalGuard};
 use crate::types::{
     ActorWorkIdentity, AgentEvent, AgentId, EventSender, TurnCancellationReason, TurnId,
     TurnOutcome,
@@ -163,23 +163,27 @@ pub(crate) fn settle_and_finalize_turn(
     );
 }
 
-/// Stages the turn's terminal record; `Err` when the journal refused it.
+/// Stages the turn's terminal record together with {changes}; `Err` when the
+/// journal refused it. A record that is still held is staged only once.
 pub(super) fn record_terminal(
     inner: &ActorInner,
     result: TurnResult,
+    changes: Vec<JournalChange>,
 ) -> Result<Option<TerminalGuard>, JournalError> {
     let Some(journal) = inner
         .journal
         .as_ref()
         .filter(|_| inner.persist_turn_results)
     else {
-        return Ok(None);
+        return inner.commit_changes(changes).map(|()| None);
     };
     journal
-        .record_terminal_for(
+        .stage_terminal(
             inner.journal_incarnation.clone(),
             result,
             inner.offload.clone(),
+            0,
+            changes,
         )
         .inspect_err(|error| {
             tracing::warn!(%error, agent_id = %inner.agent_id, "terminal result could not be staged");
@@ -231,7 +235,7 @@ pub(super) fn retire_and_publish(
                 ticket.seal(&outcome, inner.background_calls());
                 ticket.peek_result()
             })
-            .map(|result| record_terminal(inner, result));
+            .map(|result| record_terminal(inner, result, Vec::new()));
         let staged = matches!(terminal, Some(Ok(Some(_))));
         let registered_sender = ticket
             .as_ref()

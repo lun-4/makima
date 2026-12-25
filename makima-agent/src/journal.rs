@@ -1614,15 +1614,18 @@ impl SessionJournal {
         result: TurnResult,
         store: Option<Arc<OffloadStore>>,
     ) -> Result<Option<TerminalGuard>, JournalError> {
-        self.stage_terminal(incarnation, result, store, 0)
+        self.stage_terminal(incarnation, result, store, 0, Vec::new())
     }
 
+    /// Stages the record that ends a turn, with {changes} in the same commit.
+    /// While the record is held, a second call returns another guard for it.
     pub(crate) fn stage_terminal(
         self: &Arc<Self>,
         incarnation: Option<JournalIncarnation>,
         result: TurnResult,
         store: Option<Arc<OffloadStore>>,
         generation: u64,
+        changes: Vec<JournalChange>,
     ) -> Result<Option<TerminalGuard>, JournalError> {
         if !self.persistent {
             return Ok(None);
@@ -1630,13 +1633,18 @@ impl SessionJournal {
         let key = (result.outcome.agent_id(), result.outcome.turn_id());
         let mut state = self.lock();
         Self::validate_incarnations(&state, &incarnation.clone().into_iter().collect::<Vec<_>>())?;
-        if state.results.contains_key(&key) {
-            return Ok(None);
+        if let Some(staged) = state.results.get(&key) {
+            return Ok((!staged.released).then(|| TerminalGuard {
+                journal: Arc::clone(self),
+                key,
+                revision: staged.pending.revision,
+            }));
         }
         let history = state.snapshot.histories.get(&key.0).cloned();
         let pending = Self::stage_locked(
             &mut state,
             JournalCommit {
+                changes,
                 histories: history
                     .map(|history| (key.0, history))
                     .into_iter()

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use makima_domain::ModelId;
 use makima_providers::Message;
 use test_case::test_case;
 
@@ -18,6 +19,8 @@ use crate::actor::{
 };
 use crate::agent::TurnAdmissionSnapshot;
 use crate::modes::ModeRegistry;
+use crate::session::writer::StoredSession;
+use crate::test_util::{GateCall, gated_writer};
 use crate::tools::{RegisteredTool, ToolSource};
 use crate::{
     AgentInput, AgentManagerHandle, AgentMode, CancelToken, ModeDef, TurnCancellationReason,
@@ -643,6 +646,112 @@ fn returned_shell_output_keeps_its_order(removals: [&str; 2]) {
         let saved = compact_scope(&journal, actor.agent_id()).preambles;
         let saved: Vec<_> = saved.into_iter().map(|(_, text)| text).collect();
         assert_eq!(saved, OUTPUTS);
+        actor.shutdown();
+    });
+}
+
+/// A crash keeps or loses a record as a whole. Split over two, the output
+/// could wait for the next message and still be part of the removed one.
+#[test_case(false; "alone")]
+#[test_case(true; "with_a_joined_message")]
+fn one_record_returns_shell_output_and_takes_the_message_away(joined: bool) {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let session = StoredSession::new(ModelId::new("test", "test"), "/");
+        let (payloads_tx, payloads) = flume::unbounded();
+        let (writer, _) = gated_writer(directory.path(), &session, move |call| {
+            if let GateCall::Append(records) = call {
+                for record in records {
+                    payloads_tx.send(record.payload.clone()).unwrap();
+                }
+            }
+            Ok(())
+        });
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend::gated(Arc::clone(&gate)));
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        journal.bind_writer(writer).unwrap();
+        submit(&actor, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        actor.record_preamble(SHELL_OUTPUT.into()).unwrap();
+        let removed = submit_prepared(&actor, REMOVED).await;
+        if joined {
+            submit(&actor, NEXT);
+        }
+        journal.flush().await.unwrap();
+        payloads.drain();
+        assert!(remove(&actor, REMOVED).is_some());
+        journal.flush().await.unwrap();
+
+        let turn = removed.turn_id().to_string();
+        let written: Vec<_> = payloads
+            .drain()
+            .filter(|payload| payload.contains(SHELL_OUTPUT) || payload.contains(&turn))
+            .collect();
+        let [record] = &written[..] else {
+            panic!("the removal must write one record: {written:?}");
+        };
+        assert!(record.contains(SHELL_OUTPUT) && record.contains(&turn));
+        let scope = compact_scope(&journal, actor.agent_id());
+        assert_eq!(scope.turn_inputs.contains_key(&removed.turn_id()), joined);
+        assert_eq!(scope.preambles.len(), 1);
+        actor.shutdown();
+    });
+}
+
+#[test_case(false; "alone")]
+#[test_case(true; "with_a_joined_message")]
+fn a_removal_the_journal_refuses_changes_nothing(joined: bool) {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend::gated(Arc::clone(&gate)));
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        submit(&actor, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        actor.record_preamble(SHELL_OUTPUT.into()).unwrap();
+        let waiting = submit_prepared(&actor, REMOVED).await;
+        if joined {
+            submit(&actor, NEXT);
+        }
+        let messages = queued_texts(&actor);
+        let agent = actor.agent_id();
+        let reservation = journal.incarnation(agent).reservation;
+        journal.set_incarnation(agent, reservation.wrapping_add(1));
+        assert!(remove(&actor, REMOVED).is_none());
+        journal.set_incarnation(agent, reservation);
+
+        assert_eq!(queued_texts(&actor), messages);
+        assert!(waiting_outputs(&actor).is_empty());
+        gate.open();
+        assert!(matches!(
+            waiting.wait().await,
+            TurnOutcome::Completed { .. }
+        ));
+        let mut expected = vec![RUNNING, SHELL_OUTPUT];
+        expected.extend(messages.iter().map(String::as_str));
+        assert_eq!(history_texts(&actor), expected);
+        actor.shutdown();
+    });
+}
+
+#[test]
+fn a_removed_message_frees_its_place_in_the_queue() {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend::gated(Arc::clone(&gate)));
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, _) = journaled_root(backend).await;
+        submit(&actor, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        switch_to_plan(&actor).await;
+        submit(&actor, REMOVED);
+        let join = || try_submit(&actor, input(NEXT), TurnOrigin::User, SubmitWhen::Join);
+        while join().is_ok() {}
+        assert!(remove(&actor, REMOVED).is_some());
+        assert!(join().is_ok());
+        assert!(matches!(join(), Err(ActorError::InstructionOverflow)));
         actor.shutdown();
     });
 }

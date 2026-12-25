@@ -61,7 +61,7 @@ pub use types::{
 mod state;
 pub(crate) use cut::{ActiveCancel, ActorCloseCut};
 mod cut;
-use finalize::{cancelled_outcome, terminalize_work};
+use finalize::{cancelled_outcome, record_terminal, terminalize_work};
 pub(crate) use finalize::{finalize_turn, settle_and_finalize_turn};
 mod finalize;
 pub use history::{ActorHistory, HistoryBatch, HistoryMutationError};
@@ -1915,7 +1915,8 @@ impl AgentActorHandle {
     /// cancelled. Returns `None` once the turn has started, or when the
     /// removal cannot be journaled.
     pub fn remove_submission(&self, id: SubmissionId) -> Option<PendingSubmission> {
-        let mut state = self.inner.state.lock_unpoisoned();
+        let mut guard = self.inner.state.lock_unpoisoned();
+        let state = &mut *guard;
         let turn_id = state.instructions.iter().find_map(|(turn_id, inbox)| {
             (inbox.initial.as_ref().is_some_and(|entry| entry.id == id)
                 || inbox
@@ -1925,6 +1926,8 @@ impl AgentActorHandle {
             .then_some(*turn_id)
         })?;
         let generation = state.policy_generation;
+        let waits =
+            state.lifecycle == ActorLifecycle::Open && state.turn_waits(&self.inner.queue, turn_id);
         let inbox = state.instructions.get_mut(&turn_id)?;
         if let Some(index) = inbox
             .pending
@@ -1945,71 +1948,84 @@ impl AgentActorHandle {
             }
             return inbox.pending.remove(index).map(|entry| entry.presentation);
         }
-        if !state.turn_waits(&self.inner.queue, turn_id) {
-            return None;
-        }
-        let inbox = state.instructions.get(&turn_id)?;
-        let mut changes: Vec<_> = inbox
-            .preambles
+        let submission = inbox.initial.clone().filter(|_| waits)?;
+        let change = |change| JournalChange {
+            agent: Some(self.inner.agent_id),
+            generation,
+            change,
+        };
+        let preambles = inbox.preambles.clone();
+        let mut changes: Vec<_> = preambles
             .iter()
-            .map(|(id, message)| StateChange::Preamble {
-                id: *id,
-                message: message.clone(),
+            .map(|(id, message)| {
+                change(StateChange::Preamble {
+                    id: *id,
+                    message: message.clone(),
+                })
             })
             .collect();
-        if let Some(next) = inbox.pending.front()
-            && next.journal_id.is_some()
-        {
-            changes.push(StateChange::TurnInput {
-                turn: turn_id,
-                input: Some(serde_json::to_value(&next.input).ok()?),
-                promoted: next.journal_id,
-                preambles: Vec::new(),
-                after_message: None,
-                policy_generation: None,
-            });
-        }
-        let changes = changes
-            .into_iter()
-            .map(|change| JournalChange {
-                agent: Some(self.inner.agent_id),
-                generation,
-                change,
-            })
-            .collect();
-        self.inner
-            .commit_changes(changes)
-            .inspect_err(|error| {
-                warn!(agent_id = %self.inner.agent_id, %turn_id, %error, "queued submission removal could not be journaled");
-            })
-            .ok()?;
-        let inbox = state.instructions.get_mut(&turn_id)?;
-        let submission = inbox.initial.take()?;
-        let preambles = mem::take(&mut inbox.preambles);
-        let next = inbox.pending.pop_front().map(|entry| {
-            inbox.initial = Some(entry.presentation);
-            inbox.drained = vec![(entry.provenance, entry.bytes)];
-            entry.input
-        });
-        state.return_preambles(preambles);
-        let Some(next) = next else {
-            let cut = self
-                .capture_turn_cancel(&mut state, turn_id, TurnCancellationReason::User)
-                .ok()?;
-            drop(state);
-            self.settle_turn_cancel(cut, TurnCancellationReason::User);
+        let Some(mut next) = inbox.pending.pop_front() else {
+            let reason = TurnCancellationReason::User;
+            let result = TurnResult {
+                outcome: cancelled_outcome(self.inner.agent_id, turn_id, reason),
+                text: String::new(),
+                output: Vec::new(),
+                provenance: inbox.ticket.provenance().clone(),
+                duration_ms: 0,
+                background_calls: state.background_calls(),
+            };
+            // Settling the turn below releases the record. Staging it here
+            // ends the turn and returns the preambles in one commit.
+            let _terminal = record_terminal(&self.inner, result, changes).ok()?;
+            state.return_preambles(preambles);
+            let cut = self.cut_turn(state, turn_id, reason);
+            drop(guard);
+            self.settle_turn_cancel(cut, reason);
             return Some(submission);
         };
+        let journaled = serde_json::to_value(&next.input)
+            .map_err(|error| error.to_string())
+            .and_then(|input| {
+                changes.push(change(StateChange::TurnInput {
+                    turn: turn_id,
+                    input: Some(input),
+                    promoted: next.journal_id,
+                    preambles: Vec::new(),
+                    after_message: None,
+                    policy_generation: None,
+                }));
+                self.inner
+                    .commit_changes(changes)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = journaled {
+            warn!(agent_id = %self.inner.agent_id, %turn_id, %error, "queued submission removal could not be journaled");
+            inbox.pending.push_front(next);
+            return None;
+        }
         let deferred = state.operations.iter_mut().find_map(|work| match work {
             ActorOperation::Turn { input, ticket, .. } if ticket.turn_id() == turn_id => {
                 Some(input)
             }
             _ => None,
         });
-        match deferred {
-            Some(input) => **input = next,
-            None => self.inner.queue.replace_turn_input(turn_id, next).ok()?,
+        let replaced = match deferred {
+            Some(input) => {
+                **input = next.input;
+                Ok(())
+            }
+            None => self.inner.queue.replace_turn_input(turn_id, next.input),
+        };
+        if let Err(input) = replaced {
+            tracing::error!(agent_id = %self.inner.agent_id, %turn_id, "a waiting turn left the queue during a removal; its messages stay");
+            next.input = *input;
+            inbox.pending.push_front(next);
+            return None;
         }
+        inbox.initial = Some(next.presentation);
+        inbox.drained = vec![(next.provenance, next.bytes)];
+        inbox.preambles.clear();
+        state.return_preambles(preambles);
         Some(submission)
     }
 
