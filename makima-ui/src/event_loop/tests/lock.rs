@@ -363,7 +363,8 @@ fn shutdown_releases_the_lease_of_a_runtime_still_retiring() {
 }
 
 /// The plugin host keeps the orchestration beyond the shutdown. So the session
-/// only ends here if the task that stops it ran to its end.
+/// only ends here if the task that stops it ran to its end. The coordinator can
+/// hold it for a moment after it has answered.
 #[test]
 fn shutdown_waits_until_a_replaced_session_has_ended() {
     let (unstick, stuck) = flume::bounded::<()>(0);
@@ -390,9 +391,10 @@ fn shutdown_waits_until_a_replaced_session_has_ended() {
 
     event_loop.shutdown();
 
-    assert_eq!(journal.strong_count(), 0);
     assert!(session_lock::held(&storage, &id).is_none());
     assert!(unsticks.join().unwrap().is_some());
+    let ended = || (journal.strong_count() == 0).then_some(());
+    assert!(smol::block_on(poll_until(HANG_GUARD, ended)).is_some());
 }
 
 /// Shutdown keeps each held lease beating until the writers drained and the
