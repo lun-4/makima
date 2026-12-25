@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_lite::future::{or, pending};
-#[cfg(debug_assertions)]
 use makima_agent::EventSender;
 use makima_agent::{AgentEvent, AgentId, AgentRef, CallFeed, SessionMailbox};
 use makima_domain::LockExt;
