@@ -234,11 +234,12 @@ fn initial_workspace(
     cli: &Cli,
     launch_cwd: PathBuf,
     storage: &StateDir,
-) -> Result<(PathBuf, Option<AppSession>)> {
+) -> Result<(PathBuf, Option<StartupSessions>)> {
     if cli.print || cli.is_sdk_mode() || session_picker_requested(cli) {
         return Ok((launch_cwd, None));
     }
-    let session = if let Some(raw) = cli.continue_session.as_ref().and_then(|id| id.as_deref()) {
+    let by_id = cli.continue_session.as_ref().and_then(|id| id.as_deref());
+    let session = if let Some(raw) = by_id {
         let id: MakimaId = raw
             .parse()
             .map_err(|e| color_eyre::eyre::eyre!("invalid session id {raw:?}: {e}"))?;
@@ -254,7 +255,7 @@ fn initial_workspace(
     } else {
         None
     };
-    let Some(session) = session else {
+    let Some(session) = session.map(Box::new) else {
         return Ok((launch_cwd, None));
     };
     // The history loads once, when the UI opens the session under its lease.
@@ -266,13 +267,24 @@ fn initial_workspace(
             cwd.display()
         );
     }
-    Ok((cwd, Some(session)))
+    let sessions = match by_id {
+        Some(_) => StartupSessions::Open(session),
+        None => StartupSessions::Latest(session),
+    };
+    Ok((cwd, Some(sessions)))
 }
 
 fn latest_header(cwd: &Path, storage: &StateDir) -> Result<Option<AppSession>, SessionError> {
-    AppSession::latest_id(&cwd.to_string_lossy(), storage)?
-        .map(|id| AppSession::load_header(id, storage))
-        .transpose()
+    let Some(id) = AppSession::latest_id(&cwd.to_string_lossy(), storage)? else {
+        return Ok(None);
+    };
+    let header = AppSession::load_header(id, storage)?;
+    // A session that moved is still found where it was started. Startup enters
+    // its directory before the open can refuse the log.
+    if Path::new(&header.cwd) != cwd {
+        header.check(storage)?;
+    }
+    Ok(Some(header))
 }
 
 /// Piped stdin follows the `--prompt` text, or stands alone without it.
@@ -432,11 +444,9 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
 
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut session_picker = session_picker_requested(&cli);
-    let mut sessions = match resumed {
-        Some(session) if cli.last_session => StartupSessions::Latest(Box::new(session)),
-        Some(session) => StartupSessions::Open(Box::new(session)),
-        None => StartupSessions::Open(Box::new(AppSession::new(stack.model.id.clone(), &cwd_str))),
-    };
+    let mut sessions = resumed.unwrap_or_else(|| {
+        StartupSessions::Open(Box::new(AppSession::new(stack.model.id.clone(), &cwd_str)))
+    });
     let mut focused = 0;
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
@@ -573,7 +583,11 @@ mod tests {
     use makima_providers::login::AuthState;
     use makima_providers::test_util::{FakeAuth, unchecked_registry};
     use makima_providers::{Message, ModelId, ModelInfo, ModelTier};
-    use makima_storage::session_state::{StoredAgentConfig, StoredModeSnapshot};
+    use makima_storage::session_state::{
+        StateChange, StoredAgentConfig, StoredModeSnapshot, StoredStateRecord,
+    };
+    use makima_storage::sessions::journal_records;
+    use serde_json::json;
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
     use test_case::test_case;
@@ -585,6 +599,8 @@ mod tests {
     const FOLDED_MODEL: &str = "anthropic/claude-opus-4-6";
     const LOGGED_OUT_PROVIDER: &str = "logged-out";
     const PLACEHOLDER_ID: &str = "placeholder";
+    /// Stands for the id of the saved session in a test's arguments.
+    const SESSION_ID_ARG: &str = "<id>";
 
     fn combined() -> String {
         format!("{PROMPT}{PIPED_INPUT_SEPARATOR}{PIPED}")
@@ -954,7 +970,7 @@ mod tests {
         session.save(&storage).unwrap();
         let cli = Cli::parse_from(["makima", "-c", &session.id.to_string(), "-m", STARTUP_MODEL]);
         let (cwd, loaded) = initial_workspace(&cli, launch, &storage).unwrap();
-        assert_eq!(loaded.unwrap().id, session.id);
+        assert!(matches!(loaded, Some(StartupSessions::Open(loaded)) if loaded.id == session.id));
         assert_eq!(cwd, saved);
         let mut prompted = false;
         let (stack, trust, _, _) =
@@ -986,9 +1002,10 @@ mod tests {
 
     /// The load that counts is the one under the lease. Startup must not hold
     /// a copy of the history next to it.
-    #[test_case(true; "last_session")]
-    #[test_case(false; "session_by_id")]
-    fn startup_reads_no_history(last: bool) {
+    #[test_case(&["-l"], true; "last_session")]
+    #[test_case(&["-c", SESSION_ID_ARG], false; "session_by_id")]
+    #[test_case(&["-l", "-c", SESSION_ID_ARG], false; "id_wins_over_last")]
+    fn startup_reads_no_history(args: &[&str], last: bool) {
         use clap::Parser;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1001,15 +1018,67 @@ mod tests {
         session.push_message(Message::user(PROMPT.into()));
         session.save(&storage).unwrap();
         let id = session.id.to_string();
-        let args: &[&str] = if last {
-            &["makima", "-l"]
-        } else {
-            &["makima", "-c", &id]
+        let args = args
+            .iter()
+            .map(|arg| if *arg == SESSION_ID_ARG { &id } else { *arg });
+        let cli = Cli::parse_from(["makima"].into_iter().chain(args));
+        // Only `-l` may start a new session in place of an unreadable one.
+        let resumed = match initial_workspace(&cli, cwd, &storage).unwrap().1.unwrap() {
+            StartupSessions::Latest(session) if last => session,
+            StartupSessions::Open(session) if !last => session,
+            _ => panic!("opened the other way"),
         };
-        let (_, resumed) = initial_workspace(&Cli::parse_from(args), cwd, &storage).unwrap();
-        let resumed = resumed.unwrap();
         assert_eq!(resumed.id, session.id);
         assert!(resumed.messages().is_empty());
+    }
+
+    /// `/cd` moves a session, but `-l` finds it where it was started. Startup
+    /// may enter the other directory only for a session that will open there.
+    #[test_case(true, false, true; "readable")]
+    #[test_case(false, false, false; "unreadable")]
+    #[test_case(false, true, false; "unreadable_and_directory_deleted")]
+    fn last_session_that_moved(readable: bool, deleted: bool, resumes: bool) {
+        use clap::Parser;
+
+        const UNKNOWN_RECORD: &str = r#"{"t":"from_later"}"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().join("state"));
+        let launch = tmp.path().join("work");
+        let sub = launch.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let mut session = AppSession::new(
+            ModelId::parse(HEADER_MODEL).unwrap(),
+            &launch.to_string_lossy(),
+        );
+        session
+            .resolve_legacy_config(stored_config(HEADER_MODEL, &launch.to_string_lossy()))
+            .unwrap();
+        session.save(&storage).unwrap();
+        let moved = json!({"t": "state", "d": StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: session.root_agent_id(),
+            generation: 0,
+            change: StateChange::Config(stored_config(HEADER_MODEL, &sub.to_string_lossy())),
+        }});
+        let mut lines = moved.to_string();
+        if !readable {
+            lines = format!("{lines}\n{UNKNOWN_RECORD}");
+        }
+        let store = storage.store().unwrap();
+        let id = session.id.to_string();
+        let lease = store.claim(&id, std::process::id(), None).unwrap().unwrap();
+        let head = store.journal_head(&id).unwrap().unwrap();
+        let records = journal_records(lines.as_bytes()).unwrap();
+        store.append(&lease, &id, head.next_ord, records).unwrap();
+        store.release(&lease).unwrap();
+        if deleted {
+            fs::remove_dir(&sub).unwrap();
+        }
+
+        let cli = Cli::parse_from(["makima", "-l"]);
+        let (cwd, resumed) = initial_workspace(&cli, launch.clone(), &storage).unwrap();
+        assert_eq!(resumed.is_some(), resumes);
+        assert_eq!(cwd, if resumes { sub } else { launch });
     }
 
     #[test]
