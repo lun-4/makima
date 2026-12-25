@@ -158,7 +158,8 @@ pub(super) struct Open {
     draft: Draft,
     setup: Setup,
     field: TextField,
-    queue_focus: Option<usize>,
+    /// The message that waits and takes the keys. It may have gone in meanwhile.
+    queue_focus: Option<String>,
     surfaces: Surfaces,
     menu: Menu,
     is_plugins_menu: bool,
@@ -353,12 +354,7 @@ impl Open {
             }
             ThreadPart::Answers(answers) => self.answers = answers,
             ThreadPart::Status(status) => self.status = status,
-            ThreadPart::Waiting(waiting) => {
-                let last = waiting.queued.len().checked_sub(1);
-                let focus = self.queue_focus.zip(last);
-                self.queue_focus = focus.map(|(focus, last)| focus.min(last));
-                self.waiting = waiting;
-            }
+            ThreadPart::Waiting(waiting) => self.waiting = waiting,
             ThreadPart::Draft(draft) => {
                 self.field.show(&draft.field, &draft.choices);
                 self.draft = draft;
@@ -518,7 +514,18 @@ impl Open {
     }
 
     fn focus_queue(&mut self) {
-        self.queue_focus = (!self.waiting.queued.is_empty()).then_some(0);
+        self.focus_queued(0);
+    }
+
+    fn focus_queued(&mut self, row: usize) {
+        let queued = self.waiting.queued.get(row);
+        self.queue_focus = queued.map(|queued| queued.id.clone());
+    }
+
+    /// Absent for one that went in.
+    fn focused_row(&self) -> Option<usize> {
+        let id = self.queue_focus.as_ref()?;
+        self.waiting.queued.iter().position(|it| it.id == *id)
     }
 
     fn open_menu(&mut self, action: &str, anchor: Option<u32>, is_plugins: bool) {
@@ -867,8 +874,8 @@ impl Open {
         if let Some(act) = self.surfaces.keymap(key) {
             return self.act(act);
         }
-        if self.queue_focus.is_some() {
-            return self.queue_key(key);
+        if let Some(id) = self.queue_focus.clone() {
+            return self.queue_key(key, id);
         }
         self.own_key(key);
     }
@@ -949,22 +956,32 @@ impl Open {
         }
     }
 
-    fn queue_key(&mut self, key: KeyEvent) {
-        let focus = self.queue_focus.unwrap_or_default();
-        let entry = self.waiting.queued.get(focus);
-        let id = entry.map(|entry| entry.id.clone());
-        match (key.code, id) {
-            (KeyCode::Up, _) => self.queue_focus = Some(focus.saturating_sub(1)),
-            (KeyCode::Down, _) => {
-                let last = self.waiting.queued.len().saturating_sub(1);
-                self.queue_focus = Some((focus + 1).min(last));
+    fn queue_key(&mut self, key: KeyEvent, id: String) {
+        let row = self.focused_row();
+        let last = self.waiting.queued.len().saturating_sub(1);
+        let step = |next: fn(usize) -> usize| row.map_or(0, next).min(last);
+        match key.code {
+            KeyCode::Up => self.focus_queued(step(|row| row.saturating_sub(1))),
+            KeyCode::Down => self.focus_queued(step(|row| row + 1)),
+            // The core says so if it went in already.
+            KeyCode::Enter => {
+                match row {
+                    Some(row) if row < last => self.focus_queued(row + 1),
+                    Some(row) if row > 0 => self.focus_queued(row - 1),
+                    _ => self.queue_focus = None,
+                }
+                self.act(ThreadAction::DeleteQueued { id });
             }
-            (KeyCode::Enter, Some(id)) => self.act(ThreadAction::DeleteQueued { id }),
-            (KeyCode::Char('e'), Some(id)) => {
+            KeyCode::Char('e') => {
                 self.queue_focus = None;
                 self.act(ThreadAction::EditQueued { id });
             }
-            _ => self.queue_focus = None,
+            _ => {
+                self.queue_focus = None;
+                if self.waiting.queued.is_empty() {
+                    self.own_key(key);
+                }
+            }
         }
     }
 
@@ -1295,7 +1312,7 @@ impl Open {
                     &json!({ "type": "dismissed", "id": id }),
                 ));
             }
-            ClickTarget::QueueRow(row) => self.queue_focus = Some(row),
+            ClickTarget::QueueRow(row) => self.focus_queued(row),
             ClickTarget::PlanRow(row) => {
                 let is_early = self.is_plan_early();
                 let dialog = self.dialog.as_mut().filter(|_| !is_early);
@@ -1556,7 +1573,8 @@ impl Open {
             true => Style::new().fg(theme::current().mode_bash),
             false => theme::current().input_border,
         };
-        let has_focus = !is_covered && self.queue_focus.is_none();
+        let is_in_queue = self.queue_focus.is_some() && !self.waiting.queued.is_empty();
+        let has_focus = !is_covered && !is_in_queue;
         let input = areas[2 + panels.len()];
         self.field
             .input
@@ -1609,7 +1627,7 @@ impl Open {
             }
         });
         let entries: Vec<QueueEntry> = entries.collect();
-        let hits = queue_panel::view(frame, area, &entries, self.queue_focus);
+        let hits = queue_panel::view(frame, area, &entries, self.focused_row());
         self.absorb(hits);
     }
 

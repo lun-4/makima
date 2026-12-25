@@ -761,6 +761,62 @@ fn what_waits_can_be_deleted_and_edited() {
     assert!(!screen.text().contains("e to edit"));
 }
 
+fn waiting(texts: &[&str]) -> ThreadPart {
+    let queued = texts.iter().map(|text| Queued {
+        id: (*text).to_owned(),
+        text: (*text).to_owned(),
+        pictures: 0,
+        goes_in: None,
+    });
+    ThreadPart::Waiting(Waiting {
+        sending: Vec::new(),
+        queued: queued.collect(),
+    })
+}
+
+/// Messages go in while the user has one of them selected.
+#[test_case(&["second", "third"] ; "that_still_waits")]
+#[test_case(&["third"] ; "that_went_in")]
+#[test_case(&[] ; "that_went_in_last")]
+fn a_key_is_for_the_message_that_was_selected(left: &[&str]) {
+    let mut screen = opened();
+    screen.part(waiting(&["first", "second", "third"]));
+    screen.keys("/queue");
+    screen.key(KeyCode::Enter);
+    screen.key(KeyCode::Down);
+    screen.told();
+    screen.part(waiting(left));
+    screen.key(KeyCode::Enter);
+    let id = "second".to_owned();
+    assert_eq!(screen.told(), [ThreadAction::DeleteQueued { id }]);
+}
+
+#[test]
+fn deleting_goes_on_with_the_next_message() {
+    let mut screen = opened();
+    screen.part(waiting(&["first", "second", "third"]));
+    screen.keys("/queue");
+    screen.key(KeyCode::Enter);
+    screen.told();
+    screen.key(KeyCode::Down);
+    for (deleted, left) in [
+        ("second", &["first", "third"][..]),
+        ("third", &["first"]),
+        ("first", &[]),
+    ] {
+        screen.key(KeyCode::Enter);
+        let id = deleted.to_owned();
+        assert_eq!(screen.told(), [ThreadAction::DeleteQueued { id }]);
+        screen.part(waiting(left));
+    }
+    screen.keys("x");
+    assert!(screen.text().contains("x"));
+    assert!(matches!(
+        screen.told()[..],
+        [ThreadAction::Compose(ComposeAction::Write(_))]
+    ));
+}
+
 /// The first key would otherwise leave a thread that works.
 #[test_case(true, ThreadAction::Stop, 1 ; "that works")]
 #[test_case(false, ThreadAction::Stop, 0 ; "that rests")]
