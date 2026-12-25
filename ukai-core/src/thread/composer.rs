@@ -320,6 +320,11 @@ impl Composer {
         self.held_for = None;
     }
 
+    /// What waits for its pictures to go out to this agent stays in the field.
+    pub(crate) fn stops(&mut self, agent: &str) {
+        self.held_for.take_if(|of| of == agent);
+    }
+
     /// What was to go out stays in the field.
     pub(crate) fn stays(&mut self, out: &mut Out, reason: &str) {
         let text = if self.held_for.take().is_some() {

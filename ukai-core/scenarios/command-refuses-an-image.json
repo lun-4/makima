@@ -1,0 +1,18 @@
+{
+  "about": "a command that takes no pictures gives them back",
+  "behaviour": ["send-5"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/config", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "config": {"generation": 0, "model": {"id": {"provider": "mock", "id": "slow"}, "context_window": 128000, "thinking": "yes", "vision": true}, "settings": {"thinking": "off", "fast": false}, "workflow": false, "mode": {"id": "build", "label": "[BUILD]"}, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"on": "thread", "skip": true},
+    {"user": "attach", "image": {"name": "one.png", "type": "image/png", "data": "iVBORw0KGgo="}},
+    {"user": "send", "text": "/compact"},
+    {"on": "thread", "expect": {"method": "_makima/commands/run"}, "as": "run"},
+    {"on": "thread", "expect": {"method": "_makima/session/sync"}, "as": "sync"},
+    {"on": "thread", "answer": "sync", "result": null},
+    {"on": "thread", "answer": "run", "error": {"code": -32603, "message": "it takes no pictures"}},
+    {"see": {"notices": [{"text": {"has": "it takes no pictures"}, "is_error": true}]}},
+    {"see": {"thread": {"draft": {"text": "", "pictures": 1}}}}
+  ]
+}

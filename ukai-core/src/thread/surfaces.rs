@@ -74,6 +74,7 @@ use crate::{
     },
 };
 
+const NO_WINDOWS: &str = "This opened a window, which cannot be shown here. Look at it on another client of this thread.";
 const WINDOW: &str = "window";
 const PICKER: &str = "picker";
 const MENU: &str = "menu";
@@ -536,6 +537,12 @@ impl Surfaces {
             && let Some(toasts) = read(out, method, params)
         {
             self.tell_toasts(out, now, toasts);
+        }
+        if method == WIN_OPEN
+            && !self.is_rich
+            && let Some(WindowOpened { focus: true, .. }) = read(out, method, params)
+        {
+            out.notice(NO_WINDOWS.to_owned(), false);
         }
         if !is_known || !self.is_rich {
             return is_known;
@@ -2287,7 +2294,7 @@ mod tests {
         worker.says(UI_ACTION, &UiAction::MessageLabelChanged { label });
         let is_thinking = true;
         assert_eq!(worker.todos(), [Todo::NamesChanged { is_thinking }]);
-        assert_eq!(worker.notices(), [REFUSED]);
+        assert_eq!(worker.notices(), [NO_WINDOWS, REFUSED]);
         assert!(worker.names().is_empty());
     }
 

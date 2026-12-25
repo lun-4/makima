@@ -90,7 +90,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 ## Asks
 
-- **asks-1** A permission shows tool and scopes. Eight answers: once, this thread, this project, always, no, no with advice, never in this project, never.
+- **asks-1** A permission shows tool and scopes. Letters that take no room or turn the order around are written out, as `<U+202E>`. Eight answers: once, this thread, this project, always, no, no with advice, never in this project, never.
 - **asks-2** Questions are read whatever their shape. They can be dismissed.
 - **asks-3** A refused login waits until the user says that it was renewed.
 - **asks-4** Answered elsewhere: the ask goes, and a notice says `answered on laptop`. *W writes it under the thread until the next ask.*
@@ -105,13 +105,13 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 - **send-1** The text leaves the field when it is sent. The worker has it with `session/admitted`, and not with the answer, which comes when the turn ends.
 - **send-2** A refused message is back in the field with its pictures, and the reason is a notice. *W has the text in a notice that goes after 15 seconds, and loses the pictures.*
-- **send-3** A link that breaks before that gives it back with a warning that it may have arrived. After that it takes nothing back. Nothing is ever sent again by itself.
+- **send-3** A link that breaks before that gives it back with a warning that it may have arrived, unless it had not gone out yet. After that it takes nothing back. Nothing is ever sent again by itself.
 - **send-4** Without a worker (opening, lost, no folder) nothing is sent, and the text stays.
-- **send-5** What comes back goes before what was written since, with an empty line between. **ASK LUNA (1).** *A does this. T and W put it into a notice.*
+- **send-5** What comes back goes before what was written since, with an empty line between. **ASK LUNA (1).** *A does this. T and W put it into a notice.* Of a command that was refused, only the pictures come back: the history has its text.
 - **send-6** A turn that fails does not give the message back.
 - **send-7** Blanks at the ends go. Nothing is no message, but pictures alone are one.
 - **send-8** To leave a thread closes its stream once the worker has what was sent. If the link breaks before, it is the draft of that thread, and a notice says so. *W: notice only.*
-- **send-9** An app that goes to the background keeps the network until what was sent has arrived, for 30 seconds at most. After that it is as with a link that breaks. *A let go at once.*
+- **send-9** An app that goes to the background keeps the network until what was sent has arrived, and what the user wanted done (a revocation, a thread stopped or deleted) is done, for 30 seconds at most. After that it is as with a link that breaks. *A let go at once.*
 - **send-10** A message that the worker has and the agent does not is kept here until its request is answered. If somebody else stops the agent or goes back meanwhile, the answer says `dropped`: the text is in the field again, and a notice says why.
 - **send-11** A subagent that is dormant is woken before a message or a change of its setup goes to it. If that fails, the message is back in the field.
 
@@ -131,7 +131,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **stop-1** A stop takes the waiting messages out first, then cancels, without waiting for the answers. The worker throws away what waits. **ASK LUNA (5).** *A does this. W and T lose the messages.*
 - **stop-2** They come back in the order they waited. One that went in already is stopped with its turn, without a word. *A may turn the order around when the link breaks: it goes through a `HashMap`. New.*
 - **stop-3** Nothing is stopped without a link, and a notice says so.
-- **stop-4** A message whose references are still being replaced was not sent yet. A stop takes it back, behind those that waited. *New.*
+- **stop-4** A message whose references are still being replaced was not sent yet. A stop takes it back, behind those that waited. *New.* One that waits for its pictures stays in the field.
 - **stop-5** A message that a stop caught in the queue before anybody listed it comes back with the answer to its request, which says `dropped`. What came back out of the queue does not come a second time.
 - **stop-6** A stop that the worker did not confirm (`session/cancelled`) before the link broke may not have reached it, and a notice says so. What the stop took out of the queue is in the field, with the warning of send-3 for each message that nobody confirmed to be out. A thread that is left waits for the confirmation, for 30 seconds at most.
 
@@ -171,7 +171,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **dialog-2** Going back offers the newest prompt first. The one that was chosen is in the field again.
 - **dialog-3** With the link, all of them go but the plan.
 - **dialog-4** What `/btw` asks and hears is not in the conversation.
-- **dialog-5** A plan is offered when it is written and the agent rests. Closed, it stays away until the next such turn, or until the user wants it.
+- **dialog-5** A plan is offered when it is written and the agent rests. Closed, it stays away until the next such turn, or until the user wants it. While another dialog is open, it waits behind it.
 - **dialog-6** A login goes on in the background for 10 minutes, as the user goes to a browser for it. One that ends with the link is told.
 - **shell-1** `!make` runs in a shell of the machine, and the agent reads the output with the next message. It does not with `!!make`. Stop ends both.
 - **shell-2** They are in no journal, so they are on screen only while the thread is open. One that the link was lost for has failed.
@@ -200,7 +200,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **agents-2** Messages and stops are for the agent on screen.
 - **agents-3** One that has ended refuses, and the message is back.
 - **plugin-1** The worker asks its client to list, rename, start or read threads, and gets an answer. *A refuses, so `/rename` fails there. New.*
-- **plugin-2** Notices of plugins are told, errors as such. The plugin that is on by default makes toasts of them. A screen that has no toasts tells what each of them says, once.
+- **plugin-2** Notices of plugins are told, errors as such. The plugin that is on by default makes toasts of them. A screen that has no toasts tells what each of them says, once. One that has no windows says that there is one.
 - **plugin-3** `live` has the threads that run in this project on this machine and this one, `list` also those that rest there, and `list_all` those of all machines, which is what `/sessions` shows. A row has the names of its project and machine. `focused` is the one that the plugin runs in, and that one cannot be deleted from within. *Each was all threads of all machines.*
 - **plugin-4** The context and the cost that plugins see are those of the journal, so a thread that is opened again has them too.
 - **plugin-5** Each time a client opens a thread, or is back at it after a lost link, it tells its plugins that the thread is in front (`SessionFocusChanged`), after they have its views. *Only the makima TUI did.*

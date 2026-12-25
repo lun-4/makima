@@ -1140,10 +1140,18 @@ impl Thread {
                     self.ran(turn, composer, outcome);
                 }
             }
-            (About::Run { is_known }, Err(failure)) => match self.queue.answered(request) {
-                Some(message) if !is_known => self.give_back(turn, composer, message, failure),
-                _ => self.tell(turn, failure.message, true),
-            },
+            (About::Run { is_known }, Err(failure)) => {
+                if let Some(mut message) = self.queue.dropped(request) {
+                    if is_known {
+                        // The history has it, and only the pictures are nowhere else.
+                        message.text.clear();
+                    }
+                    if !(message.text.is_empty() && message.pictures.is_empty()) {
+                        composer.take_back(turn.known, vec![message]);
+                    }
+                }
+                self.tell(turn, failure.message, true);
+            }
             (About::Ran(command), _) => self.queue.confirmed(command),
             (about @ (About::Delete | About::Edit | About::Stop), answer) => {
                 let is_stop = matches!(about, About::Stop);
@@ -1328,7 +1336,12 @@ impl Thread {
             }
             ThreadAction::Background => {
                 if self.is_ready() {
-                    let call = Call::new(SESSION_BACKGROUND, &self.session());
+                    let agent = self.agent().unwrap_or_default();
+                    let of = AgentOf {
+                        session_id: &self.id,
+                        agent: &agent,
+                    };
+                    let call = Call::new(SESSION_BACKGROUND, &of);
                     self.ask(turn, &call, About::Told);
                 }
             }
@@ -1725,6 +1738,7 @@ impl Thread {
             let request = self.remove(turn, agent, &id, About::Stop);
             asked.extend(request.map(|request| (request, waits)));
         }
+        composer.stops(agent);
         let messages = self.queue.stops(agent, asked);
         composer.take_back(turn.known, messages);
         let cancel = CancelOf {
@@ -2422,6 +2436,15 @@ mod tests {
         let with_plan = steps.iter().find(|parts| dialog(parts).is_some());
         let with_plan = with_plan.expect("no plan comes up");
         assert!(with_plan.contains(&ThreadPart::Answers(Answers::Early)));
+    }
+
+    #[test]
+    fn the_call_of_the_agent_on_screen_goes_to_the_background() {
+        let mut replay = ready();
+        let effects = replay.give(act(ThreadAction::Background));
+        let calls = Replay::written(&effects, WORKER);
+        let call = calls.iter().find(|it| it["method"] == SESSION_BACKGROUND);
+        assert_eq!(call.unwrap()["params"]["agent"], ROOT);
     }
 
     /// Nobody would ever answer it, and the plan would wait for that.

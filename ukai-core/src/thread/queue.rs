@@ -295,7 +295,8 @@ impl Queue {
         let mut messages: Vec<Message> = removing.collect();
         let sent = mem::take(&mut self.sent).into_values();
         let unconfirmed: Vec<Sent> = sent.filter(|sent| !sent.is_confirmed).collect();
-        let may_have_arrived = may_still_wait || !unconfirmed.is_empty();
+        let was_sent = |sent: &Sent| sent.way != Way::Expanding;
+        let may_have_arrived = may_still_wait || unconfirmed.iter().any(was_sent);
         messages.extend(unconfirmed.into_iter().map(|sent| sent.message));
         Returned {
             messages,
@@ -423,6 +424,7 @@ mod tests {
     }
 
     #[test_case(Way::Sent, false, &[FIRST], true ; "a_message_on_its_way")]
+    #[test_case(Way::Expanding, false, &[FIRST], false ; "one_that_never_went_out")]
     #[test_case(Way::Sent, true, &[], false ; "one_that_arrived")]
     #[test_case(Way::Doubtful, true, &[], false ; "a_command_that_arrived")]
     fn a_lost_link_gives_back(

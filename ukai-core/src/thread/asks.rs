@@ -115,13 +115,39 @@ fn permission(PermissionAsk { call, meta }: PermissionAsk) -> Ask {
         id: key(&meta.ask),
         from: name(meta.subagent),
         tool: meta.tool,
-        scope: if meta.scopes.is_empty() {
+        scope: unhidden(&if meta.scopes.is_empty() {
             call.title
         } else {
             meta.scopes.join("\n")
-        },
+        }),
         choices: CHOICES.to_vec(),
     }
+}
+
+/// Writes out what takes no room on screen or turns the order of the letters around it, so that the
+/// user reads what will run.
+fn unhidden(text: &str) -> String {
+    let is_hidden = |letter: char| {
+        matches!(
+            letter,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+    };
+    let mut shown = String::with_capacity(text.len());
+    for letter in text.chars() {
+        if is_hidden(letter) {
+            shown += &format!("<U+{:04X}>", u32::from(letter));
+        } else {
+            shown.push(letter);
+        }
+    }
+    shown
 }
 
 fn question(asked: QuestionAsk) -> Ask {
@@ -379,6 +405,7 @@ mod tests {
     }
 
     #[test_case(&["echo one", "echo two"], "echo one\necho two" ; "its_scopes")]
+    #[test_case(&["rm \u{202e}a\u{200b}b"], "rm <U+202E>a<U+200B>b" ; "what_would_be_hidden")]
     #[test_case(&[], "bash echo" ; "its_title")]
     fn a_permission_shows_what_wants_to_run(scopes: &[&str], expected: &str) {
         let Ask::Permission {

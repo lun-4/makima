@@ -610,7 +610,10 @@ impl Dialogs {
             plan.is_asked = false;
             plan.is_shown = is_ready;
             plan.is_raised = is_ready;
-            self.id += 1;
+            // What the user does in another dialog goes on in it.
+            if self.open.is_none() {
+                self.id += 1;
+            }
         }
         if !has_mode {
             self.plan().is_shown = false;
@@ -650,10 +653,17 @@ impl Dialogs {
         self.read_plan();
     }
 
-    /// An agent submitted it.
+    /// An agent submitted it. It comes up once no other dialog is open.
     pub(crate) fn show_plan(&mut self, out: &mut Out) {
-        self.plan().is_shown = false;
-        self.toggle_plan(out);
+        if self.open.is_none() || self.scene.path.is_none() {
+            self.plan().is_shown = false;
+            return self.toggle_plan(out);
+        }
+        let plan = self.plan();
+        plan.is_shown = true;
+        plan.is_raised = true;
+        plan.is_asked = false;
+        self.read_plan();
     }
 
     pub(crate) fn edit_plan(&mut self, out: &mut Out) {
@@ -1464,6 +1474,19 @@ mod tests {
         user.answer(Asked::Edited(AGENT.to_owned()), Ok(Value::Null));
         user.dialogs.follow(scene(true, false));
         assert_eq!(user.told()[0].0, PLAN_READ);
+    }
+
+    #[test]
+    fn a_plan_waits_behind_another_dialog() {
+        let mut user = offered();
+        user.told();
+        let before = user.sees();
+        user.dialogs.follow(scene(true, false));
+        user.dialogs.show_plan(&mut user.out);
+        assert_eq!(user.sees(), before);
+        assert!(user.told().iter().all(|(method, _)| method == PLAN_READ));
+        user.does(DialogAction::Close);
+        assert_eq!(user.sees().unwrap().kind, DialogKind::Plan);
     }
 
     #[test]

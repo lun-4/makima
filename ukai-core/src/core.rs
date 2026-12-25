@@ -223,7 +223,9 @@ impl Core {
 
     fn sleeps_at(&self) -> Option<Time> {
         let since = self.hidden_since?;
-        let is_sending = self.threads.is_sending() || self.new_thread.is_starting();
+        let is_sending = self.threads.is_sending()
+            || self.new_thread.is_starting()
+            || self.questions.has_orders();
         Some(match self.threads.is_logging_in() {
             true => since.after(LOGIN_LIMIT),
             false if is_sending => since.after(SENDING_LIMIT),
