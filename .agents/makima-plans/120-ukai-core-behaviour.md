@@ -77,6 +77,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **items-10** Messages of old logs without an agent are of the main one. *W loses them.*
 - **items-12** A resend writes a `compaction` that begins with ids that are known. What follows the last of them takes the place of what was there, without a note, and a rewind finds the ids where they were.
 - **items-11** A lost background job failed.
+- **items-13** A call that runs on while the link is gone shows its lines again once that is back. The worker sends its buffer to each new subscription, as it is by then.
 
 ## Live text
 

@@ -1913,6 +1913,25 @@ fn handle_click_non_tool_segment_returns_nothing() {
     assert!(!panel.handle_click(area.y, area));
 }
 
+/// As after a lost connection, when the chat is drawn anew.
+#[test]
+fn a_call_that_still_draws_runs() {
+    let mut panel = MessagesPanel::new(
+        UiConfig::default(),
+        LuaPort::disconnected_for_test(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    );
+    let role = DisplayRole::Tool(Box::new(ToolRole {
+        id: "t1".into(),
+        status: ToolStatus::Success,
+        name: BASH_TOOL_NAME.into(),
+    }));
+    panel.load_messages(vec![DisplayMessage::new(role, "bash".into())]);
+    assert_eq!(panel.in_progress_count(), 0);
+    panel.register_live_buf("t1".into(), Arc::new(makima_agent::SharedBuf::new()));
+    assert_eq!(panel.in_progress_count(), 1);
+}
+
 #[test]
 fn tool_done_removes_live_buf_and_snapshots_dirty() {
     let buf = Arc::new(makima_agent::SharedBuf::new());

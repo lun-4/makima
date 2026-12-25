@@ -778,6 +778,10 @@ impl<T> CallBufs<T> {
         self.bufs.get_mut(key).map(|call| &mut call.buf)
     }
 
+    fn is_running(&self, key: &BufKey) -> bool {
+        self.bufs.contains_key(key) && !self.warm.contains(key)
+    }
+
     fn follow(&mut self, key: BufKey, buf: T) {
         self.warm.retain(|warm| *warm != key);
         self.bufs.insert(key, CallBuf { buf, moved: false });
@@ -1007,6 +1011,9 @@ struct Parted {
     answers: HashMap<AnswerKey, AskAnswer>,
     inputs: HashSet<AgentId>,
     configs: HashSet<AgentId>,
+    /// Of calls that run on. The client draws the session anew once it goes on,
+    /// and only then has a place for them.
+    bufs: Vec<(BufKey, Box<Envelope>)>,
 }
 
 impl SessionReceiver {
@@ -1078,6 +1085,7 @@ impl SessionReceiver {
             answers,
             inputs,
             configs,
+            bufs,
         }) = self.parted.take()
         else {
             return;
@@ -1094,6 +1102,11 @@ impl SessionReceiver {
             self.tell(AskNews::Withdrawn(ask));
         }
         let _ = self.events.send(SessionNews::Resumed);
+        for (key, news) in bufs {
+            if self.bufs.is_running(&key) {
+                let _ = self.events.send(SessionNews::Agent(news));
+            }
+        }
         self.wake();
     }
 
@@ -1269,11 +1282,19 @@ impl SessionReceiver {
             lines
         })?;
         bufs.observe(agent, &event);
-        let _ = self.events.send(SessionNews::Agent(Box::new(Envelope {
+        let news = Box::new(Envelope {
             event,
             subagent,
             identity: work.map(work_identity),
-        })));
+        });
+        match (&mut self.parted, &news.event) {
+            (Some(parted), AgentEvent::LiveToolBuf { id, .. }) => {
+                parted.bufs.push(((agent, id.clone()), news));
+            }
+            _ => {
+                let _ = self.events.send(SessionNews::Agent(news));
+            }
+        }
         Ok(())
     }
 

@@ -1736,6 +1736,12 @@ impl MessagesPanel {
     }
 
     pub fn register_live_buf(&mut self, id: String, body: Arc<SharedBuf>) {
+        // A chat that was loaded while the call ran shows it as done.
+        self.update_tool(&id, |msg| {
+            if let DisplayRole::Tool(tool) = &mut msg.role {
+                tool.status = ToolStatus::InProgress;
+            }
+        });
         self.live_bufs.insert(id, body);
     }
 

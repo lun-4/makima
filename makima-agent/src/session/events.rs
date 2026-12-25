@@ -5,6 +5,7 @@ use std::task::Poll;
 
 use flume::{Receiver, Sender};
 use makima_domain::LockExt;
+use makima_domain::id::AgentId;
 
 use crate::{AgentEvent, Envelope};
 
@@ -23,20 +24,67 @@ struct Subscriber {
 struct PumpState {
     observer: Option<Observer>,
     subscribers: Option<Vec<Subscriber>>,
+    drawing: Vec<Drawing>,
+}
+
+/// A running call and the event that gave its buffer. Whoever subscribes later
+/// needs that too, since only the buffer tells what the call prints.
+struct Drawing {
+    shown: Envelope,
+    call: String,
+    /// Goes on after its turn.
+    moved: bool,
+}
+
+fn agent_of(envelope: &Envelope) -> Option<AgentId> {
+    envelope.subagent.as_ref().map(|subagent| subagent.agent_id)
 }
 
 impl PumpState {
+    fn follow_calls(&mut self, envelope: &Envelope) {
+        let agent = agent_of(envelope);
+        let is_it =
+            |drawing: &Drawing, id: &str| drawing.call == *id && agent_of(&drawing.shown) == agent;
+        match &envelope.event {
+            AgentEvent::LiveToolBuf { id, .. } => {
+                self.drawing.retain(|drawing| !is_it(drawing, id));
+                self.drawing.push(Drawing {
+                    shown: envelope.clone(),
+                    call: id.clone(),
+                    moved: false,
+                });
+            }
+            AgentEvent::ToolDone(done) | AgentEvent::BackgroundDone(done) => {
+                self.drawing.retain(|drawing| !is_it(drawing, &done.id));
+            }
+            AgentEvent::BackgroundLost { id, .. } => {
+                self.drawing.retain(|drawing| !is_it(drawing, id));
+            }
+            AgentEvent::ToolMoved { id, .. } => {
+                for drawing in &mut self.drawing {
+                    drawing.moved |= is_it(drawing, id);
+                }
+            }
+            // A cancelled call ends with its turn, without a result.
+            AgentEvent::TurnOutcome(_) => self
+                .drawing
+                .retain(|drawing| drawing.moved || agent_of(&drawing.shown) != agent),
+            _ => {}
+        }
+    }
+
     fn publish(&mut self, envelope: Option<Envelope>) {
-        let Some(subscribers) = self.subscribers.as_mut() else {
-            return;
-        };
-        let Some(envelope) = envelope else {
+        let Some(envelope) = envelope.filter(|_| self.subscribers.is_some()) else {
             self.subscribers = None;
             return;
         };
         if let Some(observe) = &mut self.observer {
             observe(&envelope);
         }
+        self.follow_calls(&envelope);
+        let Some(subscribers) = self.subscribers.as_mut() else {
+            return;
+        };
         let closed = matches!(envelope.event, AgentEvent::StreamClosed);
         let is_ask = envelope.ask().is_some();
         subscribers.retain(|subscriber| !subscriber.tx.is_disconnected());
@@ -72,6 +120,7 @@ impl SessionEventPump {
             state: Mutex::new(PumpState {
                 observer: None,
                 subscribers: Some(Vec::new()),
+                drawing: Vec::new(),
             }),
         })
     }
@@ -80,6 +129,7 @@ impl SessionEventPump {
         self.state.lock_unpoisoned().observer = Some(Box::new(observe));
     }
 
+    /// Begins with the buffers of the calls that run already.
     pub fn subscribe(self: &Arc<Self>) -> SessionSubscription {
         self.add_subscriber(false)
     }
@@ -91,7 +141,11 @@ impl SessionEventPump {
 
     fn add_subscriber(self: &Arc<Self>, asks_only: bool) -> SessionSubscription {
         let (tx, rx) = flume::unbounded();
-        if let Some(subscribers) = &mut self.state.lock_unpoisoned().subscribers {
+        let state = &mut *self.state.lock_unpoisoned();
+        if let Some(subscribers) = &mut state.subscribers {
+            for drawing in state.drawing.iter().filter(|_| !asks_only) {
+                let _ = tx.send(SessionEvent::Agent(drawing.shown.clone()));
+            }
             subscribers.push(Subscriber { tx, asks_only });
         }
         SessionSubscription {

@@ -18,7 +18,7 @@ use makima_agent::test_util::MockBackend;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{
     AgentEvent, AgentId, AgentLimits, AgentManagerHandle, AgentRef, Envelope, Post, SharedBuf,
-    SnapshotLine,
+    SnapshotLine, ToolDoneEvent, ToolOutput,
 };
 use makima_config::ToolKey;
 use makima_domain::id::MakimaId;
@@ -694,6 +694,78 @@ fn an_answer_counts_although_the_connection_was_lost(on_its_way: bool) {
     assert!(matches!(resumed, SessionNews::Resumed));
     settle(&phone);
     assert!(client.is_empty(), "nothing is asked again");
+}
+
+/// The buffer that a call draws in comes with its start, which is long over by then.
+#[test_case(true ; "that_comes_back")]
+#[test_case(false ; "that_comes_later")]
+fn a_client_sees_what_a_running_call_prints(comes_back: bool) {
+    const OVER: &str = "over";
+    let (agents, served) = Agents::served();
+    let address = served.address();
+    let cable = Cable::to(address.port);
+    let phone = cable.connect(&address, PHONE);
+    let client = follow(&phone, SESSION);
+    let next_buffer = |client: &SessionClient| loop {
+        match block_on_bounded(client.next()).expect("the session goes on") {
+            SessionNews::Agent(envelope) => match envelope.event {
+                AgentEvent::LiveToolBuf { id, body } => return (id, body),
+                AgentEvent::ToolDone(_) => {}
+                _ => panic!("expected a buffer"),
+            },
+            SessionNews::Resumed => {}
+            _ => panic!("expected a buffer"),
+        }
+    };
+    let [running, _] = [CALL, OVER].map(|id| {
+        let body = Arc::new(SharedBuf::new());
+        body.append(line("first"));
+        let sent = Arc::clone(&body);
+        agents.send(AgentEvent::LiveToolBuf {
+            id: id.into(),
+            body: sent,
+        });
+        assert_eq!(next_buffer(&client).0, id);
+        body
+    });
+    agents.send(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+        id: OVER.into(),
+        tool: TOOL.into(),
+        output: ToolOutput::Plain(String::new().into()),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        run: None,
+    })));
+    let over = block_on_bounded(client.next()).unwrap();
+    assert!(
+        matches!(over, SessionNews::Agent(event) if matches!(event.event, AgentEvent::ToolDone(_)))
+    );
+
+    let laptop;
+    let client = if comes_back {
+        cable.cut();
+        running.append(line("second"));
+        cable.plug_in();
+        // What came before that is drawn over.
+        let resumed = block_on_bounded(client.next()).unwrap();
+        assert!(matches!(resumed, SessionNews::Resumed));
+        client
+    } else {
+        running.append(line("second"));
+        laptop = served.connect(LAPTOP);
+        follow(&laptop, SESSION)
+    };
+    let (id, shown) = next_buffer(&client);
+    assert_eq!(id, CALL);
+    wait_for_line(&shown, "second");
+    running.append(line("third"));
+    wait_for_line(&shown, "third");
+    client.sync().recv_timeout(HANG_GUARD).unwrap();
+    assert!(
+        client.is_empty(),
+        "a call that is over does not begin again"
+    );
 }
 
 /// A worker with real sessions.
