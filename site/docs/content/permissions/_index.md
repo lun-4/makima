@@ -172,7 +172,9 @@ When a gated tool needs permission, Makima asks you.
 
 Session and always-allow / always-deny choices need a second key (`Enter` or `y`) so a fat-finger does not rewrite your rules. Deny-once with `n` lets you type a short reason the agent will see.
 
-Each line of a command has a row of its own. A tab is shown as spaces, and any other character that takes no space as its code, like `\u{1b}`.
+Each line of a command starts a row of its own. When a line is too long, the rest of it goes on below, behind a `↳`. Nothing in a command can reach the column of that mark, so a row without it is always a new line.
+
+A tab is shown as `⇥`. A control character, or one that only looks like a space, is shown as its code, like `\u{1b}`. So is a space at the end of a line. When the command has such a code as text, the backslash is shown as `\u{5c}`.
 
 A request too long for the screen ends with the number of rows that are missing. Scroll it with `PageDown`, `PageUp` or the mouse wheel. The answer keys stay in place.
 
