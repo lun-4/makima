@@ -123,7 +123,6 @@ pub enum PermissionPrompt {
         /// The subagent that asks, `None` for the main agent.
         asker: Option<String>,
         allow_scopes: Vec<String>,
-        denies_for_good: bool,
         state: PromptState,
         buffer: TextBuffer,
     },
@@ -157,8 +156,7 @@ impl PermissionPrompt {
         self.open_request(ask, tool, scopes, asker);
     }
 
-    /// For a thread of ukai, whose core knows the ask by a name of its own and
-    /// has no answer that denies for good.
+    /// For a thread of ukai, whose core knows the ask by a name of its own.
     pub(crate) fn of_ukai(tool: ToolKey, scopes: Vec<String>, asker: Option<String>) -> Self {
         let ask = AnswerKey {
             agent_id: AgentId::generate(),
@@ -166,12 +164,6 @@ impl PermissionPrompt {
         };
         let mut prompt = Self::Closed;
         prompt.open_request(ask, tool, scopes, asker);
-        if let Self::Open {
-            denies_for_good, ..
-        } = &mut prompt
-        {
-            *denies_for_good = false;
-        }
         prompt
     }
 
@@ -194,7 +186,6 @@ impl PermissionPrompt {
             scopes,
             asker,
             allow_scopes,
-            denies_for_good: true,
             state: PromptState::Normal,
             buffer: TextBuffer::new(String::new()),
             guidance: None,
@@ -216,13 +207,7 @@ impl PermissionPrompt {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<PermissionAnswer> {
-        let Self::Open {
-            state,
-            buffer,
-            denies_for_good,
-            ..
-        } = self
-        else {
+        let Self::Open { state, buffer, .. } = self else {
             return None;
         };
         if is_ctrl(&key) && key.code == KeyCode::Char('c') {
@@ -286,11 +271,11 @@ impl PermissionPrompt {
                 *state = PromptState::ConfirmAllowAlwaysGlobal;
                 None
             }
-            KeyCode::Char('d') if *denies_for_good => {
+            KeyCode::Char('d') => {
                 *state = PromptState::ConfirmDenyAlwaysLocal;
                 None
             }
-            KeyCode::Char('D') if *denies_for_good => {
+            KeyCode::Char('D') => {
                 *state = PromptState::ConfirmDenyAlwaysGlobal;
                 None
             }
@@ -403,18 +388,8 @@ impl PermissionPrompt {
     }
 
     fn hint_rows(&self) -> Vec<Vec<HintCell>> {
-        let Self::Open {
-            state,
-            denies_for_good,
-            ..
-        } = self
-        else {
+        let Self::Open { state, .. } = self else {
             return vec![];
-        };
-        let denials = if *denies_for_good {
-            HINT_DENY_ROW
-        } else {
-            &HINT_DENY_ROW[..1]
         };
         match *state {
             PromptState::ConfirmAllowAlwaysLocal => {
@@ -446,7 +421,7 @@ impl PermissionPrompt {
             ]],
             PromptState::Normal => vec![
                 hint_cells(HINT_ALLOW_ROW),
-                hint_cells(denials),
+                hint_cells(HINT_DENY_ROW),
                 vec![HintCell::new(
                     HINT_DEFER_ROW[0].0,
                     HINT_DEFER_ROW[0].1,

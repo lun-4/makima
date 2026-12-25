@@ -7,6 +7,7 @@ import { type Followed, OPENED } from "../store.ts";
 import { type EditorState, ONLY, setupOf, styledOf, surface, surfaces, touch } from "../surfaces.ts";
 import { Asks } from "./asks.tsx";
 import { Composer } from "./composer.tsx";
+import { CoreDialog } from "./dialog.tsx";
 import { TextField } from "./field.tsx";
 import { Decide, Dialog, Pick, type Question, secondsSince, useSeconds } from "./parts.tsx";
 import { Markdown, Styled } from "./text.tsx";
@@ -607,6 +608,16 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
             {at > 0 ? agents[at]?.name || "Agent" : `${agents.length} agents`}
           </button>
         )}
+        {link === "ready" && (
+          <button type="button" className="quiet" onClick={() => tell("rewind")}>
+            Go back
+          </button>
+        )}
+        {link === "ready" && setupOf(thread).config?.mode.plan_path && (
+          <button type="button" className="quiet" onClick={() => tell("plan")}>
+            Plan
+          </button>
+        )}
         {surface(thread, "keymaps") && (
           <button type="button" className="quiet" onClick={() => setOwn("help")}>
             Keys
@@ -622,6 +633,7 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
       <Conversation key={shown} here={here} />
       <Asks here={here} />
       {!isReadOnly && <Queue here={here} />}
+      {thread.dialog && <CoreDialog key={thread.dialog.id} here={here} dialog={thread.dialog} />}
       <Hints thread={thread} />
       {!isReadOnly && <Composer here={here} />}
       <Bar here={here} row="bottom" />

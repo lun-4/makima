@@ -84,7 +84,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 ## Asks
 
-- **asks-1** A permission shows tool and scopes. Six answers: once, this thread, this project, always, no, no with advice.
+- **asks-1** A permission shows tool and scopes. Eight answers: once, this thread, this project, always, no, no with advice, never in this project, never.
 - **asks-2** Questions are read whatever their shape. They can be dismissed.
 - **asks-3** A refused login waits until the user says that it was renewed.
 - **asks-4** Answered elsewhere: the ask goes, and a notice says `answered on laptop`. *W writes it under the thread until the next ask.*
@@ -140,6 +140,16 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 **For the interface:** its plan refuses unknown commands in the core "until the worker decides". The worker decides already. Recorded: `commands/run` with `/compcat` answers `unknown command /compcat`, with `/ compact` it answers `unknown command /`, and with `//literal` it prompts with `/literal`. So everything that begins with `/` can go there, and an old or missing list of commands does no harm. The answer to the sync can come before that error, so "not confirmed yet" does not tell a refusal from a failure. That the name is not in the list does. The scenarios accept both ways.
 
+## Dialogs, shell commands
+
+- **dialog-1** One at a time: going back, a plan, a question beside the conversation, a login, MCP servers. Closing it ends what the worker still does for it.
+- **dialog-2** Going back offers the newest prompt first. The one that was chosen is in the field again.
+- **dialog-3** With the link, all of them go but the plan.
+- **dialog-4** What `/btw` asks and hears is not in the conversation.
+- **dialog-5** A plan is offered when it is written and the agent rests. Closed, it stays away until the next such turn, or until the user wants it.
+- **shell-1** `!make` runs in a shell of the machine, and the agent reads the output with the next message. It does not with `!!make`. Stop ends both.
+- **shell-2** They are in no journal, so they are on screen only while the thread is open. One that the link was lost for has failed.
+
 ## Failures
 
 - **fail-1** Why the last turn failed stays until the agent writes, calls or compacts, or the user sends something, a command too. *W keeps it after a command.*
@@ -179,7 +189,7 @@ Found bugs worth a fix in today's clients, if the core takes long: stop-1 and se
 
 ## The scenarios
 
-125 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
+132 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
 
 The messages are recordings of real daemons and workers (`tests/daemon_workers`), some with one field changed. Records, ids and order are as they came. The Rust types read all of them and write them back the same, but for the four that are unknown on purpose (`from_the_future`). That check was a throwaway test.
 

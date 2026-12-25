@@ -32,6 +32,13 @@ pub struct Screen {
     pub is_rich: bool,
     /// How tool output is drawn, in the shape of `makima_protocol::tool::Appearance`.
     pub appearance: Raw,
+    /// The names of its themes, if the user can choose one.
+    #[serde(default)]
+    pub themes: Vec<String>,
+    /// What it can do besides, by the names in `ukai-core/src/thread/surfaces.rs`. What is not in
+    /// here is refused for it.
+    #[serde(default)]
+    pub own_menus: Vec<String>,
 }
 
 /// Something that happened outside. Each comes with the [`Time`](crate::Time) it happened at.

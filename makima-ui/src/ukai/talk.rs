@@ -9,6 +9,7 @@ use makima_lua::{WinView, passed_on};
 use makima_providers::ImageSource;
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use serde_json::json;
 use ukai_core_host::ThreadAction;
 use ukai_core_host::view::{Item, Live, ToolState};
 
@@ -17,6 +18,8 @@ use crate::components::tool_display::{assistant_prefix, label_prefix, thinking_p
 use crate::components::{DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus};
 use crate::selection::Selection;
 use crate::theme::ThemesProvider;
+
+use super::surfaces::{ONLY, SPLASH, touch};
 
 pub(super) struct Talk {
     pub(super) panel: MessagesPanel,
@@ -35,6 +38,8 @@ pub(super) struct Talk {
     /// The names of calls that the model still writes.
     pub(super) coming: Vec<String>,
     pub(super) retry: Option<String>,
+    /// The size that the worker draws the splash of an empty conversation in.
+    splash: Option<(u16, u16)>,
 }
 
 impl Talk {
@@ -50,6 +55,7 @@ impl Talk {
             pictures: BTreeMap::new(),
             coming: Vec::new(),
             retry: None,
+            splash: None,
         }
     }
 
@@ -99,8 +105,12 @@ impl Talk {
                     *known = item;
                 }
                 _ => {
+                    // What is behind them stays as it is.
+                    let end = self.items.len().min(place + 1 + items.len());
+                    let behind = self.items.split_off(end);
                     self.items.truncate(place);
-                    self.write(place, [item].into_iter().chain(items).collect());
+                    let items = [item].into_iter().chain(items).chain(behind);
+                    self.write(place, items.collect());
                     return self.cut(total);
                 }
             }
@@ -170,6 +180,31 @@ impl Talk {
             Some(Err(error)) => tracing::warn!(%error, "a body cannot be read"),
             None => {}
         }
+    }
+
+    /// Has the worker draw the splash for as long as it is on screen.
+    pub(super) fn follow_splash(&mut self) -> Option<ThreadAction> {
+        let wanted = self.panel.wanted_splash();
+        let size = wanted.map(|(width, height, _)| (width, height));
+        if size == self.splash {
+            return None;
+        }
+        self.splash = size;
+        let event = match wanted {
+            Some((width, height, elapsed_secs)) => json!({
+                "type": "show",
+                "width": width,
+                "height": height,
+                "elapsed_secs": elapsed_secs,
+            }),
+            None => json!({ "type": "hide" }),
+        };
+        Some(touch(SPLASH, ONLY, &event))
+    }
+
+    /// The next worker knows nothing of it.
+    pub(super) fn forget_splash(&mut self) {
+        self.splash = None;
     }
 
     /// What the core has to hear of the last frame.
@@ -274,6 +309,8 @@ fn message_of(item: &Item) -> DisplayMessage {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use test_case::test_case;
 
     use super::*;
@@ -313,6 +350,7 @@ mod tests {
     #[test_case(12, 11, vec![call(ToolState::Done, "two")], &["ten", "true\ntwo"] ; "a call that ended")]
     #[test_case(12, 8, vec![user("eight"), user("nine")], &["eight", "nine", "ten", "true\none"] ; "earlier ones")]
     #[test_case(12, 9, vec![user("nine"), user("other")], &["nine", "other", "true\none"] ; "earlier ones and a change")]
+    #[test_case(12, 10, vec![user("other")], &["other", "true\none"] ; "a change before others")]
     #[test_case(11, 11, Vec::new(), &["ten"] ; "a fork")]
     #[test_case(12, 10, vec![user("other"), user("end")], &["other", "end"] ; "a fork that went on")]
     fn items_take_their_place(total: u32, at: u32, items: Vec<Item>, expected: &[&str]) {
@@ -320,6 +358,33 @@ mod tests {
         talk.show(total, at, items);
         assert_eq!(texts(&talk), expected);
         assert_eq!(talk.items.len(), expected.len());
+    }
+
+    /// Each item is drawn once, whatever changed since the last frame.
+    #[test]
+    fn a_command_of_the_user_is_drawn_once() {
+        let themes = Arc::new(InMemoryThemesProvider::bundled());
+        let mut talk = Talk::new(UiConfig::default(), themes);
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
+        let mut draw = |talk: &mut Talk| {
+            let area = Rect::new(0, 0, 60, 30);
+            terminal
+                .draw(|frame| talk.draw(frame, area, false, false))
+                .unwrap();
+            talk.drawn();
+            let cells = terminal.backend().buffer().content().iter();
+            cells.map(|cell| cell.symbol()).collect::<String>()
+        };
+        talk.show(2, 0, vec![user("one"), user("two")]);
+        draw(&mut talk);
+        talk.show(4, 2, vec![user("! true"), call(ToolState::Running, "")]);
+        draw(&mut talk);
+        for state in [ToolState::Running, ToolState::Done] {
+            talk.show(4, 3, vec![call(state, "printed")]);
+            let shown = draw(&mut talk);
+            assert_eq!(shown.matches("printed").count(), 1, "{shown}");
+            assert!(shown.contains("! true"), "{shown}");
+        }
     }
 
     #[test]

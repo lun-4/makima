@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crossterm::event::KeyEvent;
 use makima_agent::SharedBuf;
 use makima_lua::{
-    BarSnapshot, HintSnapshot, KeymapSnapshot, ToastSnapshot, WinCommand, WinEvent, WinView,
-    normalize_key, passed_on,
+    BarSnapshot, HintSnapshot, KeymapSnapshot, SplashLines, ToastSnapshot, WinCommand, WinEvent,
+    WinView, normalize_key, passed_on,
 };
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
@@ -31,6 +31,7 @@ pub(super) const BARS: &str = "bars";
 const HINTS: &str = "hints";
 pub(super) const KEYMAPS: &str = "keymaps";
 const TITLE: &str = "title";
+pub(super) const SPLASH: &str = "splash";
 /// Of what there is only one.
 pub(super) const ONLY: u64 = 0;
 /// Between two frames a user does no more than that in a window.
@@ -86,6 +87,8 @@ pub(super) struct MenuState {
     pub(super) action: String,
     /// The bar item that it hangs from.
     pub(super) anchor: Option<u32>,
+    /// Of a theme.
+    pub(super) name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -109,6 +112,7 @@ pub(super) enum News {
     Menu(Option<MenuState>),
     Editor(u64, EditorState),
     Title(String),
+    Splash(Option<SplashLines>),
 }
 
 pub(super) struct Surfaces {
@@ -193,6 +197,10 @@ impl Surfaces {
             (KEYMAPS, state) => {
                 let keymaps = state.map(passed_on::keymaps).transpose()?;
                 self.keymaps = keymaps.unwrap_or_default();
+            }
+            (SPLASH, state) => {
+                let lines = state.map(passed_on::splash).transpose()?;
+                return Ok(Some(News::Splash(lines)));
             }
             (TITLE, Some(state)) => {
                 return Ok(Some(News::Title(serde_json::from_str(state)?)));

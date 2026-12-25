@@ -46,7 +46,6 @@ use makima_agent::{
     AgentId, BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, SharedBuf,
     ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-#[cfg(test)]
 use makima_lua::SplashLines;
 use makima_lua::{
     BodySink, LuaPort, MessageLabel, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest,
@@ -1186,6 +1185,18 @@ impl MessagesPanel {
         self.last_splash_area = Rect::default();
     }
 
+    /// For whoever has the panel without a worker, and gets the splash in another way: how large it
+    /// is, and since when it is up.
+    pub(crate) fn wanted_splash(&self) -> Option<(u16, u16, f32)> {
+        let area = self.last_splash_area;
+        let is_drawn = self.show_idle_splash() && area.width > 0;
+        is_drawn.then(|| (area.width, area.height, self.idle_splash.elapsed_secs()))
+    }
+
+    pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
+        self.idle_splash.set_frame(frame);
+    }
+
     /// The app drains this each tick and fires the matching autocmd.
     pub fn take_splash_event(&mut self) -> Option<bool> {
         self.pending_splash_event.take()
@@ -1194,11 +1205,6 @@ impl MessagesPanel {
     #[cfg(test)]
     pub fn splash_frame(&self) -> Option<&SplashLines> {
         self.idle_splash.frame()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
-        self.idle_splash.set_frame(frame);
     }
 
     #[cfg(test)]

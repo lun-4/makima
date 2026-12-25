@@ -104,6 +104,14 @@ pub struct LoginPicker {
     input_area: Rect,
 }
 
+/// In the browser of the user, which may only be named in a `.env` file.
+pub(crate) fn browse(env: &ClientEnv, url: &str) -> io::Result<()> {
+    match env.unset_in_process(BROWSER_ENV) {
+        Some(browser) => open_in(browser, url),
+        None => open_in_browser(url),
+    }
+}
+
 fn open_in_browser(url: &str) -> io::Result<()> {
     open::that_detached(url)
 }

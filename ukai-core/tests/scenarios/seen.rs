@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, mem};
 use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
 use ukai_core::view::{
-    Agent, Contact, Field, Item, Machine, NewThread, Notice, Place, Project, StartQuestion, Status,
-    Thread, ThreadLink, ThreadPart, View, Waiting,
+    Agent, Contact, Dialog, Field, Item, Machine, NewThread, Notice, Place, Project, StartQuestion,
+    Status, Thread, ThreadLink, ThreadPart, View, Waiting,
 };
 
 /// What the user has typed. The core only knows it once it was told.
@@ -37,6 +37,7 @@ pub struct SeenThread {
     asks: Vec<Value>,
     status: Status,
     waiting: Waiting,
+    pub dialog: Option<Dialog>,
     pub typed: Typed,
     pictures: usize,
 }
@@ -54,6 +55,7 @@ impl SeenThread {
             asks: Vec::new(),
             status: Status::default(),
             waiting: Waiting::default(),
+            dialog: None,
             typed: Typed::default(),
             pictures: 0,
         }
@@ -100,6 +102,7 @@ impl SeenThread {
                 self.pictures = draft.pictures.len();
                 self.typed.show(draft.field);
             }
+            ThreadPart::Dialog(dialog) => self.dialog = dialog,
             ThreadPart::Setup(_) | ThreadPart::Surface(_) => {}
         }
     }
@@ -119,6 +122,7 @@ impl SeenThread {
             "asks": self.asks,
             "waiting": waiting.collect::<Vec<_>>(),
             "draft": { "text": self.typed.text, "pictures": self.pictures },
+            "dialog": self.dialog,
             "agents": agents.collect::<Vec<_>>(),
         })
     }

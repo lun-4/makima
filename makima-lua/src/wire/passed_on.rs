@@ -13,7 +13,7 @@ use serde_json::{Error, Value, from_str, from_value, json, to_string};
 use super::convert::{list_picker, snapshot_line, wire_appearance, wire_event};
 use crate::{
     BarSnapshot, FloatConfig, FloatConfigPatch, HintSnapshot, KeymapSnapshot, PickerConfig,
-    PickerItemSpec, ToastSnapshot, WinEvent, WinView,
+    PickerItemSpec, SplashLines, ToastSnapshot, WinEvent, WinView,
 };
 
 /// Of a list, which a frontend has only in its newest version.
@@ -124,6 +124,14 @@ pub fn body(styled: &str) -> Result<BufferSnapshot, Error> {
     let buffer::BufferSnapshot { lines, .. } = from_str(styled)?;
     let lines = lines.iter().map(|line| snapshot_line(line));
     Ok(BufferSnapshot::from_arc(Arc::new(lines.collect())))
+}
+
+/// A frame of the splash, which has a line for each row.
+pub fn splash(styled: &str) -> Result<SplashLines, Error> {
+    let buffer::BufferSnapshot { lines, .. } = from_str(styled)?;
+    Ok(Arc::new(
+        lines.iter().map(|line| snapshot_line(line)).collect(),
+    ))
 }
 
 pub fn view(view: WinView) -> Result<String, Error> {

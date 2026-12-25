@@ -108,7 +108,7 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
                     Text(place, style = Look.small, color = Look.colors.dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 },
                 back = back,
-            ) { info?.let { IconAction(Icons.more, "Stop or delete") { hold(it) } } }
+            ) { info?.let { IconAction(Icons.more, "Go back, stop or delete") { hold(it) } } }
             LinkLine(client, thread)
             Agents(thread)
             Transcript(thread, Modifier.weight(1f))
@@ -464,12 +464,13 @@ private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk
     val asks = thread.asks
     val ask = asks.firstOrNull()
     val inset = Modifier.navigationBarsPadding().imePadding()
-    if (ask != null) {
+    val dialog = thread.dialog
+    if (ask != null || dialog != null) {
         val shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
         // A border on the upper side only, along the round corners.
         val edge = Modifier.background(colors.needsLine, shape).padding(top = 1.5.dp)
         Column(edge.background(colors.raised, shape).then(inset).padding(top = 18.dp, bottom = 8.dp)) {
-            AskPanel(ask, asks.size - 1, thread, tallestAsk)
+            if (ask != null) AskPanel(ask, asks.size - 1, thread, tallestAsk) else dialog?.let { DialogPanel(it, thread, tallestAsk) }
         }
         return
     }

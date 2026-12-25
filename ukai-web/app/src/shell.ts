@@ -86,6 +86,8 @@ export class Shell {
         needs_relay: true,
         is_rich: true,
         appearance: look.appearance,
+        themes: [],
+        own_menus: [],
       },
     });
     return new Shell(core, isServed, text, ended);

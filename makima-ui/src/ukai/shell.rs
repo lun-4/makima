@@ -38,6 +38,29 @@ const ENDS_WITHIN: Duration = Duration::from_secs(60);
 /// The next chunk of a stream waits until the core had the last one.
 const QUEUED_NEWS: usize = 1;
 const CHUNK_BYTES: usize = 64 << 10;
+/// What the TUI does besides what every screen can: the names that a worker has for it.
+const OWN_MENUS: [&str; 10] = [
+    SEARCH,
+    EDIT_INPUT,
+    SHOW_THINKING,
+    HIDE_THINKING,
+    PICK_THEME,
+    SET_THEME,
+    FOCUS_QUEUE,
+    EXIT,
+    RELOAD,
+    TRUST,
+];
+pub(super) const SEARCH: &str = "search";
+pub(super) const EDIT_INPUT: &str = "edit_input";
+pub(super) const SHOW_THINKING: &str = "show_all_thinking";
+pub(super) const HIDE_THINKING: &str = "collapse_all_thinking";
+pub(super) const PICK_THEME: &str = "open_theme_picker";
+pub(super) const SET_THEME: &str = "set_theme";
+pub(super) const FOCUS_QUEUE: &str = "focus_queue";
+pub(super) const EXIT: &str = "exit";
+pub(super) const RELOAD: &str = "reload";
+pub(super) const TRUST: &str = "trust";
 const NOT_RUNNING: &str = "the core of ukai does not run";
 
 /// What happens once, in this order. All else is in the [`World`].
@@ -173,11 +196,12 @@ pub(super) struct Shell {
 impl Shell {
     /// Starts the core on a thread, and follows the daemon from then on.
     /// `appearance` is how tools are drawn here.
-    pub(super) fn start(state: StateDir, appearance: Raw) -> io::Result<Self> {
+    pub(super) fn start(state: StateDir, appearance: Raw, themes: Vec<String>) -> io::Result<Self> {
         let (begun, starting) = flume::bounded(1);
         let mut shell = Self::with(state.clone(), Core::Starting(starting));
         let mut start = shell.start.clone();
         start.screen.appearance = appearance;
+        start.screen.themes = themes;
         thread::Builder::new()
             .name(STARTER.to_owned())
             .spawn(move || {
@@ -210,6 +234,8 @@ impl Shell {
                     needs_relay: false,
                     is_rich: true,
                     appearance: Raw::default(),
+                    themes: Vec::new(),
+                    own_menus: OWN_MENUS.map(str::to_owned).into(),
                 },
             },
             token: None,
@@ -677,7 +703,7 @@ mod tests {
     }
 
     fn running(state: &StateDir) -> Shell {
-        let mut shell = Shell::start(state.clone(), Raw::default()).unwrap();
+        let mut shell = Shell::start(state.clone(), Raw::default(), Vec::new()).unwrap();
         hear_until(&mut shell, |shell| {
             matches!(shell.core, Core::Running(_)).then_some(())
         });

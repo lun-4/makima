@@ -13,6 +13,8 @@ const CHOICES: Record<Extract<PermissionChoice, string>, [label: string, look: s
   allow_project: ["Always in this project", ""],
   allow_always: ["Always", ""],
   deny: ["Deny", "bad"],
+  deny_project: ["Never in this project", ""],
+  deny_always: ["Never", ""],
 };
 
 function Permission({ here, ask }: { here: Here; ask: Of<"permission"> }) {

@@ -10,6 +10,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use futures_lite::future::{or, pending};
+use makima_config::env::ClientEnv;
+use makima_lua::passed_on;
 use makima_providers::{ImageMediaType, ImageSource};
 use makima_storage::now_millis;
 use ratatui::Frame;
@@ -35,6 +37,7 @@ use crate::animation::SPINNER_FRAME;
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::keybindings::key;
 use crate::components::list_picker::PickerAction;
+use crate::components::login_picker::browse;
 use crate::components::truncate::{ELLIPSIS, ellipsize_end};
 use crate::components::{hint_line, is_alt, is_ctrl};
 use crate::image::load_clipboard_image;
@@ -350,6 +353,24 @@ impl Home {
             Want::Title(title) => self.title = Some(title),
             Want::Edit { what, name, text } => self.editing = Some(Go::Edit { what, name, text }),
             Want::Copy(text) => self.copy_text(&text),
+            Want::Say(text) => self.say(text),
+            Want::Browse(url) => {
+                if let Err(error) = browse(&ClientEnv::of_global_file(), &url) {
+                    tracing::warn!(%error, url, "the browser did not open");
+                }
+            }
+            Want::Appear => {
+                let appearance = passed_on::appearance(ui_config().tool_output_lines);
+                let appearance = appearance.and_then(|text| serde_json::from_str(&text));
+                match appearance {
+                    Ok(appearance) => self.act(Action::Appear { appearance }),
+                    Err(error) => tracing::warn!(%error, "tools keep the colors that they had"),
+                }
+            }
+            Want::Reopen => {
+                self.leave();
+                self.awaited = Some(thread);
+            }
             Want::Keep { title, text } => {
                 let lines = text.lines().map(str::to_owned).collect();
                 self.show(Above::note(title, lines, Some(text)));
@@ -538,9 +559,11 @@ impl Home {
 
     /// Back to the list, where the thread is selected.
     fn leave(&mut self) {
-        let Some(Open { id: thread, .. }) = self.thread.take() else {
+        let Some(mut open) = self.thread.take() else {
             return;
         };
+        open.end();
+        let thread = open.id;
         self.title = Some(WINDOW_TITLE.to_owned());
         self.tab = Tab::Threads;
         let keys = views::keys(&self.world, self.plugins(), Tab::Threads);

@@ -38,6 +38,7 @@ export type Followed = {
   waiting: Part<"waiting">;
   draft: Part<"draft">;
   setup: Part<"setup">;
+  dialog: Part<"dialog">;
   /** By name and id. `surfaces.ts` knows their shapes. */
   surfaces: Record<string, Record<number, unknown>>;
 };
@@ -76,7 +77,8 @@ export const OPENED: Followed = {
   status: { is_working: false, failure: null },
   waiting: { sending: [], queued: [] },
   draft: { field: { revision: 0, text: "", caret: 0 }, choices: [], pictures: [], is_held: false },
-  setup: { config: null, allows_everything: false, modes: [], models: [] },
+  setup: { config: null, allows_everything: false, modes: [], models: [], tiers: [] },
+  dialog: null,
   surfaces: {},
 };
 

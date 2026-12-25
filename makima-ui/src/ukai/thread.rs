@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
@@ -13,6 +14,7 @@ use makima_providers::{ImageSource, ThinkingConfig};
 use makima_storage::now_millis;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::{Value, json};
@@ -25,20 +27,29 @@ use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::click::{ClickTarget, HitRegistry, HitTarget, Surface};
 use crate::components::bar;
 use crate::components::input::{InputAction, Placeholder};
-use crate::components::keybindings::{key, key_display};
+use crate::components::keybindings::{KEYBINDS, ResolvedLabel, key, key_display};
 use crate::components::list_picker::{ListPicker, PickerAction};
 use crate::components::menu::{Menu, MenuAction};
+use crate::components::model_picker::tier_for_shortcut;
 use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::picker::Picker;
 use crate::components::question_form::{QuestionAction, QuestionForm};
 use crate::components::queue_panel::{self, QueueEntry};
+use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, SplitReq, carve};
+use crate::components::theme_picker::ThemePicker;
 use crate::components::{hint_line, toasts};
 use crate::image::try_parse_image_path;
 use crate::selection::{Selection, SelectionZone, apply_highlight};
 use crate::theme::{self, ThemesProvider};
 
+use super::dialog::Shown;
 use super::field::{Picked, TextField};
 use super::parts::Choice;
+use super::shell::{
+    EDIT_INPUT, EXIT, FOCUS_QUEUE, HIDE_THINKING, PICK_THEME, RELOAD, SEARCH, SET_THEME,
+    SHOW_THINKING, TRUST,
+};
 use super::surfaces::{
     self, BARS, EDITOR, EditorState, MENU, MenuState, News, ONLY, Surfaces, TOASTS, Wish, close,
     run_keymap, touch,
@@ -57,6 +68,10 @@ const FAILED_ROWS: u16 = 6;
 /// Only this client can do these, and the worker would not know who asked.
 const QUEUE_COMMAND: &str = "/queue";
 const EXIT_COMMAND: &str = "/exit";
+const THEME_COMMAND: &str = "/theme ";
+const THEME_APPLIED: &str = "Theme applied";
+const AGAIN_TO_REWIND: &str = "Press esc again to rewind...";
+const NOTHING_TO_TRUST: &str = "There is nothing to trust here";
 const SLASH: char = '/';
 const MARK: char = '@';
 const CLIPBOARD_IMAGE: &str = "clipboard.png";
@@ -84,6 +99,9 @@ pub(super) enum Want {
         text: String,
     },
     Copy(String),
+    Say(String),
+    /// Open it in the browser of the user.
+    Browse(String),
     Title(String),
     /// Shown until the user has read it, since nobody else has the text.
     Keep {
@@ -91,6 +109,10 @@ pub(super) enum Want {
         text: String,
     },
     Leave,
+    /// Begin anew with it.
+    Reopen,
+    /// Tools are to be drawn in the colors of another theme.
+    Appear,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +158,18 @@ pub(super) struct Open {
     menu: Menu,
     is_plugins_menu: bool,
     list: Option<List>,
+    dialog: Option<Shown>,
+    /// The address that the browser has already.
+    browsed: Option<String>,
+    search: SearchModal,
+    themes: Arc<dyn ThemesProvider>,
+    theme_picker: ThemePicker,
+    /// The theme before one was looked at in the choices.
+    theme_before: Option<String>,
+    /// The theme that tools are drawn in, by its generation.
+    drawn_theme: u64,
+    last_esc: Option<Instant>,
+    flash: Duration,
     /// The file that the user had in `$EDITOR` last.
     edited: Option<u64>,
     last_picture: u32,
@@ -198,11 +232,11 @@ fn permitted(answer: PermissionAnswer) -> PermissionChoice {
         PermissionAnswer::DenyWithGuidance(guidance) => {
             PermissionChoice::DenyWithGuidance { guidance }
         }
-        // The prompt offers only the first for a thread of ukai.
-        PermissionAnswer::Deny
-        | PermissionAnswer::DenyAlwaysProject
-        | PermissionAnswer::DenyAlwaysLocal
-        | PermissionAnswer::DenyAlwaysGlobal => PermissionChoice::Deny,
+        PermissionAnswer::Deny => PermissionChoice::Deny,
+        PermissionAnswer::DenyAlwaysProject | PermissionAnswer::DenyAlwaysLocal => {
+            PermissionChoice::DenyProject
+        }
+        PermissionAnswer::DenyAlwaysGlobal => PermissionChoice::DenyAlways,
     }
 }
 
@@ -214,7 +248,8 @@ impl Open {
             title: String::new(),
             agents: Vec::new(),
             shown: None,
-            talk: Talk::new(config, themes),
+            flash: config.flash_duration(),
+            talk: Talk::new(config, Arc::clone(&themes)),
             asks: Vec::new(),
             asking: None,
             is_deferred: false,
@@ -228,6 +263,14 @@ impl Open {
             menu: Menu::default(),
             is_plugins_menu: false,
             list: None,
+            dialog: None,
+            browsed: None,
+            search: SearchModal::new(),
+            theme_picker: ThemePicker::new(Arc::clone(&themes)),
+            drawn_theme: themes.generation(),
+            themes,
+            theme_before: None,
+            last_esc: None,
             edited: None,
             last_picture: 0,
             hits: HitRegistry::default(),
@@ -271,7 +314,10 @@ impl Open {
 
     pub(super) fn take(&mut self, part: ThreadPart) {
         match part {
-            ThreadPart::Link(link) => self.link = link,
+            ThreadPart::Link(link) => {
+                self.link = link;
+                self.talk.forget_splash();
+            }
             ThreadPart::Title(title) => self.title = title,
             ThreadPart::Agents { agents, shown } => {
                 if self.shown.is_some() && self.shown != shown {
@@ -314,10 +360,22 @@ impl Open {
                 self.setup = setup;
                 self.refresh_list();
             }
+            ThreadPart::Dialog(dialog) => {
+                match (&mut self.dialog, dialog) {
+                    (Some(shown), Some(dialog)) => shown.update(dialog),
+                    (shown, dialog) => *shown = dialog.map(Shown::new),
+                }
+                let url = self.dialog.as_ref().and_then(Shown::url).map(str::to_owned);
+                if url != self.browsed {
+                    self.browsed.clone_from(&url);
+                    self.wants.extend(url.map(Want::Browse));
+                }
+            }
             ThreadPart::Surface(surface) => match self.surfaces.show(&surface) {
                 Some(News::Menu(menu)) => self.plugins_menu(menu),
                 Some(News::Editor(id, state)) => self.edit(id, state),
                 Some(News::Title(title)) => self.wants.push(Want::Title(title)),
+                Some(News::Splash(lines)) => self.talk.panel.set_splash_frame(lines),
                 None => {}
             },
         }
@@ -329,7 +387,14 @@ impl Open {
 
     fn plugins_menu(&mut self, menu: Option<MenuState>) {
         match menu {
-            Some(MenuState { action, anchor }) => {
+            Some(MenuState {
+                action,
+                anchor,
+                name,
+            }) => {
+                if self.own_menu(&action, name) {
+                    return self.act(close(MENU, ONLY));
+                }
                 self.open_menu(&action, anchor, true);
             }
             None => {
@@ -339,6 +404,111 @@ impl Open {
                 self.list.take_if(|list| list.is_plugins);
             }
         }
+    }
+
+    /// What only this client has. Whether it is one of those.
+    fn own_menu(&mut self, action: &str, name: Option<String>) -> bool {
+        match action {
+            SEARCH => self.open_search(),
+            EDIT_INPUT => self.edit_message(),
+            SHOW_THINKING => self.talk.panel.show_all_thinking(),
+            HIDE_THINKING => self.talk.panel.collapse_all_thinking(),
+            PICK_THEME => self.theme_picker.open(),
+            SET_THEME => self.set_theme(&name.unwrap_or_default()),
+            FOCUS_QUEUE => self.focus_queue(),
+            EXIT => self.wants.push(Want::Leave),
+            RELOAD => self.wants.push(Want::Reopen),
+            // The daemon started its worker, and asked nobody.
+            TRUST => self.wants.push(Want::Say(NOTHING_TO_TRUST.to_owned())),
+            _ => return false,
+        }
+        true
+    }
+
+    fn set_theme(&mut self, name: &str) {
+        self.theme_before = None;
+        let said = match self.themes.install(name) {
+            Ok(()) => {
+                self.themes.persist(name);
+                format!("{THEME_APPLIED}: {name}")
+            }
+            Err(error) => error,
+        };
+        self.wants.push(Want::Say(said));
+    }
+
+    /// Shows the theme that is highlighted in the choices of its command.
+    fn preview_theme(&mut self) {
+        let is_theme = self.field.text().starts_with(THEME_COMMAND);
+        let chosen = self.field.chosen().filter(|_| is_theme);
+        let shown = match (chosen, &self.theme_before) {
+            (Some(choice), before) => {
+                let name = choice.label.clone();
+                if before.is_none() {
+                    self.theme_before = Some(self.themes.current_theme_name());
+                }
+                name
+            }
+            (None, Some(_)) => self.theme_before.take().unwrap_or_default(),
+            (None, None) => return,
+        };
+        if let Err(error) = self.themes.install(&shown) {
+            tracing::warn!(%error, "a theme was not shown");
+        }
+    }
+
+    /// Before the thread goes.
+    pub(super) fn end(&mut self) {
+        if let Some(before) = self.theme_before.take() {
+            let _ = self.themes.install(&before);
+        }
+        self.theme_picker.handle_key(KeyEvent::from(KeyCode::Esc));
+    }
+
+    fn open_search(&mut self) {
+        let view = self.talk.win_view();
+        self.search.open(view.scroll_top, view.auto_scroll);
+    }
+
+    fn search_key(&mut self, key: KeyEvent) {
+        let panel = &mut self.talk.panel;
+        match self.search.handle_key(key) {
+            SearchAction::Consumed => {
+                self.search.update_matches(|| panel.segment_search_texts());
+            }
+            SearchAction::Navigate => {}
+            SearchAction::Select(segment) => {
+                panel.scroll_to_segment(segment);
+                panel.set_highlight_segment(None);
+                return self.search.close();
+            }
+            SearchAction::Close(saved) => {
+                panel.set_highlight_segment(None);
+                if let Some((top, auto)) = saved {
+                    panel.restore_scroll(top, auto);
+                }
+                return self.search.close();
+            }
+        }
+        self.show_match();
+    }
+
+    fn show_match(&mut self) {
+        let segment = self.search.current_segment_index();
+        self.talk.panel.set_highlight_segment(segment);
+        if let Some(segment) = segment {
+            self.talk.panel.scroll_to_segment(segment);
+        }
+    }
+
+    fn edit_message(&mut self) {
+        let (name, text) = ("message.md".to_owned(), self.field.text());
+        let what = Edited::Message;
+        self.wants.push(Want::Edit { what, name, text });
+    }
+
+    fn focus_queue(&mut self) {
+        self.queue_focus = (!self.waiting.queued.is_empty()).then_some(0);
     }
 
     fn open_menu(&mut self, action: &str, anchor: Option<u32>, is_plugins: bool) {
@@ -354,7 +524,7 @@ impl Open {
             (MODE_MENU, " Mode "),
             (THINKING_MENU, " Thinking "),
             (TASKS, " Agents "),
-            (HELP, " Keys of plugins "),
+            (HELP, " Keys "),
         ];
         let Some((of, title)) = known.into_iter().find(|(name, _)| *name == action) else {
             return;
@@ -399,14 +569,24 @@ impl Open {
         let (items, now): (Vec<Choice>, String) = match of {
             MODEL_PICKER => {
                 let models = read(self.setup.models.text());
+                let tiers = self.tiers();
                 let models = models.as_array().cloned().unwrap_or_default();
                 let models = models.iter().map(|entry| {
                     let (provider, id) = (
                         text(&entry["model"]["provider"]),
                         text(&entry["model"]["id"]),
                     );
+                    let value = format!("{provider}/{id}");
+                    let assigned = tiers.iter().filter(|(model, _)| *model == value);
+                    let assigned: Vec<&str> = assigned.map(|(_, tier)| tier.as_str()).collect();
+                    let tier = match assigned.is_empty() {
+                        true => text(&entry["tier"]),
+                        false => format!("{} (chosen)", assigned.join("/")),
+                    };
                     let name = text(&entry["provider_name"]);
-                    choice(id.clone(), Some(name), format!("{provider}/{id}"))
+                    let about = [name, tier].into_iter().filter(|part| !part.is_empty());
+                    let about = about.collect::<Vec<_>>().join(" · ");
+                    choice(id.clone(), Some(about), value)
                 });
                 let now = &config["model"]["id"];
                 let now = format!("{}/{}", text(&now["provider"]), text(&now["id"]));
@@ -446,13 +626,58 @@ impl Open {
                     };
                     choice(label, Some(name), entry.id.to_string())
                 });
-                (entries.collect(), String::new())
+                let own = KEYBINDS.iter().filter(|own| own.platform.is_visible());
+                let own = own.map(|own| {
+                    let keys = match own.label.resolve() {
+                        ResolvedLabel::Single(key) => key.to_owned(),
+                        ResolvedLabel::Alt(one, other) => format!("{one} / {other}"),
+                        ResolvedLabel::Multi(keys) => keys.join(" / "),
+                    };
+                    Choice {
+                        label: own.description.to_owned(),
+                        detail: Some(keys),
+                        value: None,
+                    }
+                });
+                (entries.chain(own).collect(), String::new())
             }
         };
         let now = items
             .iter()
             .position(|item| item.value.as_ref() == Some(&now));
         (items, now)
+    }
+
+    /// What the user chose for each tier: the model, as in `provider/model`, and the tier.
+    fn tiers(&self) -> Vec<(String, String)> {
+        let tiers: Value = serde_json::from_str(self.setup.tiers.text()).unwrap_or_default();
+        let tiers = tiers.as_array().into_iter().flatten();
+        let tiers = tiers.filter_map(|assigned| {
+            let model = &assigned["model"];
+            let (provider, id) = (model["provider"].as_str()?, model["id"].as_str()?);
+            Some((
+                format!("{provider}/{id}"),
+                assigned["tier"].as_str()?.to_owned(),
+            ))
+        });
+        tiers.collect()
+    }
+
+    /// Assigns the model at the cursor to the tier of the key, or takes that back.
+    fn tier_key(&mut self, key: KeyEvent) -> bool {
+        let list = self.list.as_ref().filter(|list| list.of == MODEL_PICKER);
+        let model = list.and_then(|list| list.picker.selected_item()?.value.clone());
+        let (Some(model), Some(tier)) = (model, tier_for_shortcut(key)) else {
+            return false;
+        };
+        let tier = tier.to_string();
+        let is_assigned = !self.tiers().contains(&(model.clone(), tier.clone()));
+        self.act(ThreadAction::Tier {
+            model,
+            tier,
+            is_assigned,
+        });
+        true
     }
 
     fn modes(&self) -> Vec<(String, String)> {
@@ -549,6 +774,9 @@ impl Open {
     fn is_covered(&self) -> bool {
         self.menu.is_open()
             || self.list.is_some()
+            || self.dialog.as_ref().is_some_and(|dialog| !dialog.is_plan())
+            || self.search.is_open()
+            || self.theme_picker.is_open()
             || !self.surfaces.pickers.is_empty()
             || self.surfaces.floats.is_focused()
     }
@@ -565,6 +793,13 @@ impl Open {
         if self.asks_now().is_some() {
             return self.answer_key(key);
         }
+        if self.theme_picker.is_open() {
+            self.theme_picker.handle_key(key);
+            return;
+        }
+        if self.search.is_open() {
+            return self.search_key(key);
+        }
         if self.menu.is_open() {
             return self.menu_key(key);
         }
@@ -573,6 +808,13 @@ impl Open {
         }
         if let Some(picker) = self.surfaces.pickers.last_mut() {
             let act = picker.handle_key(key);
+            return self.wants.extend(act.map(Want::Act));
+        }
+        if key::SEARCH.matches(key) {
+            return self.open_search();
+        }
+        if let Some(dialog) = &mut self.dialog {
+            let act = dialog.handle_key(key);
             return self.wants.extend(act.map(Want::Act));
         }
         if self.surfaces.floats.handle_key(key) {
@@ -648,11 +890,17 @@ impl Open {
     }
 
     fn list_key(&mut self, key: KeyEvent) {
+        if self.tier_key(key) {
+            return;
+        }
         let Some(mut list) = self.list.take() else {
             return;
         };
         match list.picker.handle_key(key) {
-            PickerAction::Select(choice) => self.chosen(list.of, choice.value.unwrap_or_default()),
+            PickerAction::Select(Choice {
+                value: Some(value), ..
+            }) => self.chosen(list.of, value),
+            PickerAction::Select(_) => {}
             PickerAction::Close => {}
             _ if key::QUIT.matches(key) => {}
             _ => {
@@ -716,10 +964,12 @@ impl Open {
         if !(key.code == KeyCode::Enter && self.is_whole_command())
             && let Some(picked) = self.field.pick(key)
         {
-            if let Picked::Take(choice) = picked {
-                self.compose(ComposeAction::Take { choice });
-            }
-            return;
+            self.compose(match picked {
+                Picked::Take(choice) => ComposeAction::Take { choice },
+                Picked::Moved(choice) => ComposeAction::Highlight { choice },
+                Picked::Hidden => return self.preview_theme(),
+            });
+            return self.preview_theme();
         }
         let is_working = self.status.is_working;
         if key::QUIT.matches(key) {
@@ -728,6 +978,12 @@ impl Open {
             } else {
                 self.wants.push(Want::Leave);
             };
+        }
+        if key::PLAN_TOGGLE.matches(key) {
+            return self.act(ThreadAction::Plan);
+        }
+        if key::OPEN_EDITOR.matches(key) {
+            return self.act(ThreadAction::EditPlan);
         }
         if key::BACKGROUND.matches(key) {
             return self.act(ThreadAction::Background);
@@ -757,9 +1013,7 @@ impl Open {
             return self.talk.panel.collapse_all_thinking();
         }
         if key::EDIT_INPUT.matches(key) {
-            let (name, text) = ("message.md".to_owned(), self.field.text());
-            let what = Edited::Message;
-            return self.wants.push(Want::Edit { what, name, text });
+            return self.edit_message();
         }
         if key::FILE_PICKER.matches(key) {
             self.field.input.handle_paste_with_spaces(&MARK.to_string());
@@ -775,6 +1029,7 @@ impl Open {
         match key.code {
             KeyCode::Tab => self.next_mode(),
             KeyCode::Esc if is_working => self.act(ThreadAction::Stop),
+            KeyCode::Esc => self.go_back(),
             KeyCode::Up if key.modifiers.is_empty() && buffer.y() == 0 => {
                 self.compose(ComposeAction::Recall { is_older: true });
             }
@@ -794,6 +1049,16 @@ impl Open {
         }
     }
 
+    /// The second time soon after the first one.
+    fn go_back(&mut self) {
+        let last = self.last_esc.take();
+        if last.is_some_and(|at| at.elapsed() < self.flash) {
+            return self.act(ThreadAction::Rewind);
+        }
+        self.last_esc = Some(Instant::now());
+        self.wants.push(Want::Say(AGAIN_TO_REWIND.to_owned()));
+    }
+
     /// Enter sends such a command, whatever its arguments could be.
     fn is_whole_command(&self) -> bool {
         let text = self.field.text();
@@ -808,6 +1073,7 @@ impl Open {
         if let Some(written) = self.field.typed() {
             self.compose(ComposeAction::Write(written));
         }
+        self.preview_theme();
     }
 
     fn rewrite(&mut self, text: &str) {
@@ -820,7 +1086,7 @@ impl Open {
         match self.field.text().trim() {
             QUEUE_COMMAND => {
                 self.rewrite("");
-                self.queue_focus = (!self.waiting.queued.is_empty()).then_some(0);
+                self.focus_queue();
             }
             EXIT_COMMAND => {
                 self.rewrite("");
@@ -857,7 +1123,16 @@ impl Open {
             Some(Asking::Other(_)) => return,
             None => {}
         }
-        if let Some(list) = &mut self.list {
+        if self.theme_picker.is_open() {
+            self.theme_picker.handle_paste(text);
+        } else if self.search.is_open() {
+            self.search.handle_paste(text);
+            let panel = &self.talk.panel;
+            self.search.update_matches(|| panel.segment_search_texts());
+            self.show_match();
+        } else if let Some(dialog) = &mut self.dialog {
+            dialog.paste(text);
+        } else if let Some(list) = &mut self.list {
             list.picker.handle_paste(text);
         } else if let Some(picker) = self.surfaces.pickers.last_mut() {
             picker.list.handle_paste(text);
@@ -939,7 +1214,13 @@ impl Open {
     }
 
     fn wheel(&mut self, at: Position, rows: i32) {
-        if let Some(list) = &mut self.list {
+        if self.search.is_open() {
+            self.search.scroll(rows);
+        } else if let Some(dialog) = &mut self.dialog
+            && !dialog.is_plan()
+        {
+            dialog.wheel(rows);
+        } else if let Some(list) = &mut self.list {
             list.picker.scroll(rows);
         } else if let Some(picker) = self.surfaces.pickers.last_mut() {
             picker.list.scroll(rows);
@@ -977,6 +1258,11 @@ impl Open {
                 ));
             }
             ClickTarget::QueueRow(row) => self.queue_focus = Some(row),
+            ClickTarget::PlanRow(row) => {
+                let dialog = self.dialog.as_mut();
+                let act = dialog.and_then(|dialog| dialog.click(usize::from(row)));
+                self.wants.extend(act.map(Want::Act));
+            }
             ClickTarget::DeferInput => self.is_deferred = !self.is_deferred,
             ClickTarget::MenuRow(row) => {
                 let action = self.menu.click_row(usize::from(row));
@@ -1018,7 +1304,18 @@ impl Open {
 
     /// What the core and the plugins have to hear of the last frame.
     pub(super) fn drawn(&mut self) {
+        let theme = self.themes.generation();
+        let is_tried = self.theme_picker.is_open() || self.theme_before.is_some();
+        if !is_tried && theme != self.drawn_theme {
+            self.drawn_theme = theme;
+            self.wants.push(Want::Appear);
+        }
         for act in self.talk.drawn() {
+            self.act(act);
+        }
+        if self.link == ThreadLink::Ready
+            && let Some(act) = self.talk.follow_splash()
+        {
             self.act(act);
         }
         self.tell_windows();
@@ -1150,6 +1447,8 @@ impl Open {
         let choice_rows = self.field.choices().len() as u16;
         let input_rows = self.field.input.height(area.width);
         let is_asked = self.asks_now().is_some();
+        let theme = self.themes.generation();
+        let mut plan = self.dialog.take_if(|dialog| dialog.is_plan() && !is_asked);
         let bottom_rows = match (&self.asking, &why) {
             (Some(Asking::Permission(prompt)), _) if is_asked => prompt.height(area.width),
             (Some(Asking::Question(form)), _) if is_asked => form.height(area.width, area.height),
@@ -1160,6 +1459,9 @@ impl Open {
                     + 1
             }
             (_, Some(why)) => why.line_count(area.width) as u16,
+            _ if plan.is_some() => plan
+                .as_mut()
+                .map_or(0, |plan| plan.height(area.width, theme)),
             _ => queue_rows + panel_rows + choice_rows + input_rows,
         };
         let [talk, note_area, bottom] = Layout::vertical([
@@ -1177,6 +1479,14 @@ impl Open {
         frame.render_widget(notes, note_area);
         if is_asked {
             return self.draw_ask(frame, bottom);
+        }
+        if let Some(plan) = &mut plan {
+            let hits = plan.draw_plan(frame, bottom, theme);
+            self.absorb(hits);
+        }
+        if plan.is_some() {
+            self.dialog = plan;
+            return;
         }
         if let Some(why) = why {
             return frame.render_widget(why, bottom);
@@ -1198,7 +1508,10 @@ impl Open {
             _ => Placeholder::Blank,
         };
         let hint = self.surfaces.hint_line();
-        let border = theme::current().input_border;
+        let border = match self.field.text().starts_with('!') {
+            true => Style::new().fg(theme::current().mode_bash),
+            false => theme::current().input_border,
+        };
         let has_focus = !is_covered && self.queue_focus.is_none();
         let input = areas[2 + panels.len()];
         self.field
@@ -1281,6 +1594,19 @@ impl Open {
         }
         if let Some(list) = &mut self.list {
             let rect = list.picker.view(frame, area);
+            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+        }
+        let theme = self.themes.generation();
+        if let Some(dialog) = self.dialog.as_mut().filter(|dialog| !dialog.is_plan()) {
+            let rect = dialog.draw(frame, area, theme);
+            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+        }
+        if self.search.is_open() {
+            let rect = self.search.view(frame, area);
+            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+        }
+        if self.theme_picker.is_open() {
+            let rect = self.theme_picker.view(frame, area);
             self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
         }
         if self.menu.is_open() {

@@ -9,13 +9,14 @@ use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 use test_case::test_case;
 use ukai_core_host::view::{
-    self, Ask, Contact, Copying, Draft, Fate, Item, Machine, MachineChoice, Model, NewThread,
-    Notice, Place, Placement, Project, ProjectCopy, Queued, Revocation, StartQuestion, Status,
-    Thread, ThreadLink, ThreadPart, ThreadState, Waiting,
+    self, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft, Fate, Item,
+    Machine, MachineChoice, Model, NewThread, Notice, Place, Placement, Project, ProjectCopy,
+    Queued, Revocation, StartQuestion, Status, Thread, ThreadLink, ThreadPart, ThreadState,
+    Waiting,
 };
 use ukai_core_host::{
-    Action, ComposeAction, NewThreadAction, PermissionChoice, QuestionId, RevokeAction,
-    SourceAnswer, ThreadAction, Time, View, Written,
+    Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, QuestionId,
+    RevokeAction, SourceAnswer, ThreadAction, Time, View, Written,
 };
 use ukai_protocol::{CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo};
 
@@ -39,6 +40,7 @@ const REASON: &str = "the disk is full";
 const MESSAGE: &str = "hello there";
 const PROMPT_THREAD: &str = "_ukai/threads/prompt";
 const PLAN_COPY: &str = "_ukai/transfer/plan";
+const DIALOG: u32 = 4;
 const SMALL: (u16, u16) = (80, 24);
 const BIG: (u16, u16) = (200, 60);
 
@@ -360,6 +362,8 @@ fn a_message_is_written_and_sent() {
 #[test_case("sy", PermissionChoice::AllowThread)]
 #[test_case("ay", PermissionChoice::AllowProject)]
 #[test_case("Ay", PermissionChoice::AllowAlways)]
+#[test_case("dy", PermissionChoice::DenyProject)]
+#[test_case("Dy", PermissionChoice::DenyAlways)]
 fn a_permission_is_given(keys: &str, choice: PermissionChoice) {
     let mut screen = opened();
     screen.part(ThreadPart::Asks(vec![Ask::Permission {
@@ -371,13 +375,149 @@ fn a_permission_is_given(keys: &str, choice: PermissionChoice) {
     }]));
     let shown = screen.text();
     assert!(shown.contains("Permission Required") && shown.contains("rm -r *"));
-    // The core has no answer that denies for good.
-    assert!(!shown.contains("Deny-always"), "{shown}");
-    screen.keys("d");
-    assert!(screen.told().is_empty());
     screen.keys(keys);
     let ask = "ask".to_owned();
     assert_eq!(screen.told(), [ThreadAction::Permit { ask, choice }]);
+}
+
+fn dialog(kind: DialogKind, options: &[&str]) -> Dialog {
+    let options = options.iter().map(|label| DialogOption {
+        label: (*label).to_owned(),
+        detail: None,
+        section: None,
+        is_on: None,
+    });
+    Dialog {
+        id: DIALOG,
+        kind,
+        title: "What now?".to_owned(),
+        text: "read this".to_owned(),
+        url: None,
+        field: None,
+        options: options.collect(),
+        is_waiting: false,
+    }
+}
+
+fn in_dialog(act: DialogAction) -> ThreadAction {
+    ThreadAction::Dialog { id: DIALOG, act }
+}
+
+#[test_case(DialogKind::Rewind ; "above_everything")]
+#[test_case(DialogKind::Plan ; "below_the_conversation")]
+fn a_dialog_is_read_and_chosen_from(kind: DialogKind) {
+    let mut screen = opened();
+    screen.part(ThreadPart::Dialog(Some(dialog(kind, &["one", "other"]))));
+    let shown = screen.draw(BIG).join("\n");
+    for text in ["What now?", "read this", "one", "other"] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    screen.told();
+    screen.key(KeyCode::Down);
+    screen.key(KeyCode::Enter);
+    let choose = in_dialog(DialogAction::Choose { option: 1 });
+    assert_eq!(screen.told(), [choose]);
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [in_dialog(DialogAction::Close)]);
+    screen.part(ThreadPart::Dialog(None));
+    assert!(!screen.text().contains("What now?"));
+}
+
+#[test]
+fn a_secret_is_not_seen_while_it_is_typed() {
+    let mut screen = opened();
+    let field = Some(DialogField {
+        prompt: "API key".to_owned(),
+        text: String::new(),
+        is_secret: true,
+    });
+    screen.part(ThreadPart::Dialog(Some(Dialog {
+        field,
+        ..dialog(DialogKind::Login, &[])
+    })));
+    screen.keys("hush");
+    let shown = screen.text();
+    assert!(shown.contains("API key") && shown.contains("****"));
+    assert!(!shown.contains("hush"), "{shown}");
+    screen.told();
+    screen.key(KeyCode::Enter);
+    let text = "hush".to_owned();
+    assert_eq!(screen.told(), [in_dialog(DialogAction::Write { text })]);
+}
+
+fn said(texts: &[&str]) -> ThreadPart {
+    let items = texts.iter().map(|text| Item::User {
+        text: (*text).to_owned(),
+        pictures: 0,
+    });
+    ThreadPart::Items {
+        total: texts.len() as u32,
+        at: 0,
+        items: items.collect(),
+    }
+}
+
+#[test]
+fn the_second_escape_goes_back() {
+    let mut screen = opened();
+    screen.part(said(&["a question"]));
+    screen.key(KeyCode::Esc);
+    assert!(screen.told().is_empty());
+    assert!(screen.text().contains("again to rewind"));
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [ThreadAction::Rewind]);
+}
+
+#[test]
+fn what_was_said_is_searched() {
+    let mut screen = opened();
+    screen.part(said(&["about apples", "about pears"]));
+    screen.text();
+    let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(search));
+    screen.keys("pears");
+    let rows = screen.draw(SMALL);
+    let found = rows
+        .iter()
+        .filter(|row| row.contains("about pears"))
+        .count();
+    let other = rows
+        .iter()
+        .filter(|row| row.contains("about apples"))
+        .count();
+    assert!(found > other, "{rows:#?}");
+    screen.key(KeyCode::Enter);
+    assert!(!screen.text().contains(" Search "));
+}
+
+/// The worker draws it, and says it again once something was said.
+#[test]
+fn an_empty_thread_has_a_splash() {
+    let mut screen = opened();
+    screen.draw(SMALL);
+    screen.home.drawn();
+    let events = |screen: &mut Screen| {
+        let acts = screen.told().into_iter().filter_map(|act| match act {
+            ThreadAction::Surface { name, event, .. } if name == "splash" => {
+                let event: Value = serde_json::from_str(event.text()).unwrap();
+                event["type"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        });
+        acts.collect::<Vec<_>>()
+    };
+    assert_eq!(events(&mut screen), ["show"]);
+    let state = json!({ "version": 1, "lines": [{ "spans": [{ "text": "welcome" }] }] });
+    screen.part(ThreadPart::Surface(view::Surface {
+        name: "splash".to_owned(),
+        id: 0,
+        state: serde_json::from_str(&state.to_string()).ok(),
+    }));
+    assert!(screen.text().contains("welcome"));
+    screen.part(said(&["a question"]));
+    screen.draw(SMALL);
+    screen.home.drawn();
+    assert_eq!(events(&mut screen), ["hide"]);
 }
 
 #[test]

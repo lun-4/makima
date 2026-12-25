@@ -47,7 +47,7 @@ fn footer_line() -> Line<'static> {
     ])
 }
 
-fn tier_for_shortcut(key: KeyEvent) -> Option<ModelTier> {
+pub(crate) fn tier_for_shortcut(key: KeyEvent) -> Option<ModelTier> {
     let digit = match (key.code, key.modifiers.contains(KeyModifiers::SHIFT)) {
         // Kitty protocol: Shift+digit reported with base key + SHIFT modifier
         (KeyCode::Char(c @ '1'..='4'), true) => c,

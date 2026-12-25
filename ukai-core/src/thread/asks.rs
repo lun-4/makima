@@ -36,12 +36,14 @@ use crate::{
     },
 };
 
-const CHOICES: [PermissionChoice; 5] = [
+const CHOICES: [PermissionChoice; 7] = [
     PermissionChoice::AllowOnce,
     PermissionChoice::AllowThread,
     PermissionChoice::AllowProject,
     PermissionChoice::AllowAlways,
     PermissionChoice::Deny,
+    PermissionChoice::DenyProject,
+    PermissionChoice::DenyAlways,
 ];
 
 /// An answer to a request of the worker.
@@ -175,6 +177,8 @@ fn permitted(choice: PermissionChoice) -> PermissionResult {
         PermissionChoice::DenyWithGuidance { guidance } => {
             (Kind::RejectOnce, Answer::DenyWithGuidance { guidance })
         }
+        PermissionChoice::DenyProject => (Kind::RejectAlways, Answer::DenyAlwaysProject),
+        PermissionChoice::DenyAlways => (Kind::RejectAlways, Answer::DenyAlwaysGlobal),
     };
     PermissionResult {
         outcome: PermissionOutcome::Selected { option_id },

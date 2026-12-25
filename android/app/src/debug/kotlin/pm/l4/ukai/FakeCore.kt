@@ -91,7 +91,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
                 is Action.Open -> threads[action.thread] = FakeThread(action.thread).also { it.begin() }
                 is Action.Leave -> threads.remove(action.thread)?.leave()
                 is Action.Thread -> threads[action.thread]?.act(action.act)
-                is Action.Rename, is Action.Ask, is Action.Revoke -> Unit
+                is Action.Rename, is Action.Ask, is Action.Revoke, is Action.Appear -> Unit
             }
         }
     }
@@ -239,8 +239,11 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
                     settle(action.ask)
                     delay(ANSWER_MS)
                     if (asks.isNotEmpty()) return
-                    val choice = action.choice
-                    if (choice !is PermissionChoice.Deny && choice !is PermissionChoice.DenyWithGuidance) runCall()
+                    when (action.choice) {
+                        PermissionChoice.AllowOnce, PermissionChoice.AllowThread,
+                        PermissionChoice.AllowProject, PermissionChoice.AllowAlways -> runCall()
+                        else -> Unit
+                    }
                     reply()
                 }
                 is ThreadAction.Answer -> settle(action.ask).also { reply() }

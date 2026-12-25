@@ -19,7 +19,7 @@ use crate::{
     view::Agent,
     wire::{
         AgentRecord, Block, Change as StateChange, JobCall, JobResult, Maybe, Message, ModeName,
-        ModelName, Picture, Record, Thinking, TurnOutcome,
+        ModelName, Picture, PlanEntry, Record, Thinking, TurnOutcome,
     },
 };
 
@@ -35,6 +35,9 @@ const NAMELESS: &str = "";
 const FINISHED: &str = "finished";
 const LOST: &str = "lost";
 const INTERRUPTED: &str = "interrupted";
+/// Of `makima_storage::plans`.
+const PLANS: &str = "plan/state";
+const SHELL: &str = "bash";
 
 /// What a conversation shows. A call is shown with what is known of it at the time.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -207,6 +210,8 @@ pub(crate) struct Journal {
     generations: BTreeMap<String, u64>,
     /// Until they are over and have their receipt, by the ids that the journal gives them.
     jobs: BTreeMap<String, Job>,
+    /// The plan of each agent, which is a [`PlanEntry`].
+    plans: BTreeMap<String, Raw>,
 }
 
 impl Journal {
@@ -340,6 +345,29 @@ impl Journal {
         ended.filter_map(|it| Some((it.agent.as_str(), it.outcome.as_ref()?)))
     }
 
+    pub(crate) fn plan(&self, agent: &str) -> Option<PlanEntry> {
+        from_str(self.plans.get(agent)?.text()).ok()
+    }
+
+    /// A command that the user runs beside the agent. It is in no record, and only here for as long
+    /// as the thread is open.
+    pub(crate) fn run_shell(&mut self, agent: &str, id: String, said: String, input: Raw) {
+        let said = Piece::User {
+            text: said,
+            pictures: Vec::new(),
+        };
+        let call = Piece::Call(ToolCall {
+            id,
+            name: SHELL.to_owned(),
+            input,
+        });
+        self.of(agent).add(None, vec![said, call]);
+    }
+
+    pub(crate) fn shell_ended(&mut self, id: &str, content: String, is_error: bool) {
+        self.settle(id.to_owned(), Outcome { content, is_error });
+    }
+
     fn settle(&mut self, call: String, outcome: Outcome) {
         self.ended.insert(call.clone());
         self.outcomes.insert(call, outcome);
@@ -407,11 +435,14 @@ impl Journal {
                 let note = note(posted.post.text, is_error);
                 self.of(&agent).add(None, vec![note]);
             }
-            Record::State { state } => {
-                if let Some(agent) = state.agent {
-                    self.stand(agent, state.generation, state.change, change);
+            Record::State { state } => match (state.agent, state.change) {
+                (_, StateChange::Plugin { key, value }) if key == PLANS => {
+                    let plans = value.and_then(|plans| from_str(plans.text()).ok());
+                    self.plans = plans.unwrap_or_default();
                 }
-            }
+                (Some(agent), now) => self.stand(agent, state.generation, now, change),
+                (None, _) => {}
+            },
             Record::Out { call } => {
                 self.ended.insert(call.clone());
                 change.calls.push(call);
@@ -460,7 +491,7 @@ impl Journal {
                 let configs = self.configs.entry(agent).or_default();
                 configs.push((generation, config));
             }
-            StateChange::Unknown => {}
+            StateChange::Plugin { .. } | StateChange::Unknown => {}
         }
     }
 

@@ -62,6 +62,8 @@ pub(crate) struct Calls {
     is_rich: bool,
     seen: BTreeMap<String, Seen>,
     looked: BTreeMap<String, Looked>,
+    /// Commands of the user, of which the worker draws nothing.
+    shells: BTreeSet<String>,
     /// Since they were [taken](Self::take_changed).
     changed: BTreeSet<String>,
 }
@@ -116,8 +118,24 @@ impl Calls {
             is_rich,
             seen: BTreeMap::new(),
             looked: BTreeMap::new(),
+            shells: BTreeSet::new(),
             changed: BTreeSet::new(),
         }
+    }
+
+    /// The user runs a command beside the agent.
+    pub(crate) fn shell_started(&mut self, id: &str, command: &str) {
+        self.shells.insert(id.to_owned());
+        self.seen(id.to_owned()).header = Some(command.to_owned());
+    }
+
+    pub(crate) fn shell_printed(&mut self, id: String, content: String) {
+        self.seen(id).output = Some(content);
+    }
+
+    /// Its outcome is in the journal.
+    pub(crate) fn shell_ended(&mut self, id: &str) {
+        self.mark(id);
     }
 
     fn mark(&mut self, call: &str) {
@@ -264,7 +282,10 @@ impl Calls {
     }
 
     fn ask_body(&self, journal: &Journal, call: &str) -> Option<Call> {
-        let looked = self.looked.get(call)?;
+        let looked = self
+            .looked
+            .get(call)
+            .filter(|_| !self.shells.contains(call))?;
         let is_drawn = !self.is_over(journal, call) && self.buffer(call).is_some();
         let params = BodyParams {
             id: call,
@@ -283,7 +304,8 @@ impl Calls {
         line: Option<u32>,
     ) -> Option<Call> {
         let is_over = self.is_over(journal, call);
-        let looked = self.looked.get_mut(call)?;
+        let is_shell = self.shells.contains(call);
+        let looked = self.looked.get_mut(call).filter(|_| !is_shell)?;
         let target = line.map_or(Clicked::Header, Clicked::Body);
         if is_over {
             looked.clicks.push(target);

@@ -30,6 +30,8 @@ pub enum Action {
     Revoke(RevokeAction),
     /// In the form for a new thread.
     NewThread(NewThreadAction),
+    /// How tool output is drawn from now on, as [`Screen::appearance`](crate::Screen::appearance).
+    Appear { appearance: Raw },
     /// Follow a thread, over lost links too, until it is left.
     Open { thread: String },
     /// Nobody looks at it any more. What was sent still goes out.
@@ -167,6 +169,25 @@ pub enum ThreadAction {
     /// Change the model, mode, thinking or permissions, in the shape of
     /// `makima_protocol::config::ConfigureChange`.
     Configure(Raw),
+    /// Let the user choose an earlier prompt to go back to, in a
+    /// [`Dialog`](crate::view::Dialog).
+    Rewind,
+    /// Show the plan of the agent and what to do with it, or hide it again.
+    Plan,
+    /// Edit the plan, on a screen that is [rich](crate::Screen::is_rich).
+    EditPlan,
+    /// In [`ThreadPart::Dialog`](crate::view::ThreadPart::Dialog), as long as that has this `id`.
+    Dialog {
+        id: u32,
+        act: DialogAction,
+    },
+    /// Whether the model counts as one of this tier, as `strong` or `weak`. `model` is as in
+    /// `provider/model`.
+    Tier {
+        model: String,
+        tier: String,
+        is_assigned: bool,
+    },
     /// What the user did with a [`Surface`](crate::view::Surface). The shape of `event` depends on
     /// its name.
     Surface {
@@ -174,6 +195,20 @@ pub enum ThreadAction {
         id: u64,
         event: Raw,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogAction {
+    /// One of [`Dialog::options`](crate::view::Dialog::options).
+    Choose {
+        option: u32,
+    },
+    /// What is in [`Dialog::field`](crate::view::Dialog::field), once the user is done.
+    Write {
+        text: String,
+    },
+    Close,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -188,6 +223,8 @@ pub enum PermissionChoice {
     DenyWithGuidance {
         guidance: String,
     },
+    DenyProject,
+    DenyAlways,
 }
 
 /// Where the user writes to a thread.
@@ -197,6 +234,10 @@ pub enum ComposeAction {
     Write(Written),
     /// One of [`Draft::choices`](crate::view::Draft::choices).
     Take {
+        choice: u32,
+    },
+    /// The user looks at one of them. Some commands show what it would do.
+    Highlight {
         choice: u32,
     },
     /// Go through earlier messages.

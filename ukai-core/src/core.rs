@@ -245,6 +245,10 @@ impl Core {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 self.threads.open(&mut turn, thread);
             }
+            Action::Appear { appearance } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.threads.appear(&mut turn, appearance);
+            }
             Action::Leave { thread } => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 self.threads.leave(&mut turn, &thread);

@@ -10,7 +10,8 @@
 //! |---|---|---|---|
 //! | `window` | its own | `config`, `focus`, `buffer`, `size`, `cursor`, the first four as in `WindowOpen` | a `WindowEvent` |
 //! | `picker` | its own | a `ListPicker` | `change`, `choice`, `delete` with an `index`, and `close` |
-//! | `menu` | 0 | `action`, a `BuiltinAction`, and its `anchor` | `close` |
+//! | `menu` | 0 | `action`, a `BuiltinAction` or one of [`Screen::own_menus`](crate::Screen::own_menus), its `anchor`, and the `name` of a theme | `close` |
+//! | `splash` | 0 | a `BufferSnapshot`, while there is one | `show` with `width`, `height` and `elapsed_secs`, and `hide` |
 //! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close` |
 //! | `view` | another one for each wish | `type`: `save`, `restore` with `scroll_top`, or `follow` | once it is done: the `WinView` for `save`, else anything |
 //! | `toasts` | 0 | a list of `ToastEntry` | `dismissed` with an `id` |
@@ -18,6 +19,10 @@
 //! | `hints` | 0 | a list of `HintEntry` | |
 //! | `keymaps` | 0 | a list of `KeymapEntry` | `press` with a `key`, a `KeyEvent`, or `run` with an `id` |
 //! | `title` | 0 | what a plugin calls the window of the app | |
+//!
+//! A screen may have menus of its own. The worker names them with a `BuiltinAction`, such as
+//! `search`, `edit_input` and `show_all_thinking`, or in a `FrontendRequest`: `open_theme_picker`,
+//! `set_theme`, `focus_queue`, `exit`, `reload` and `trust`.
 //!
 //! With the link, windows, pickers, menus and wishes are gone: the worker opens them again. What the
 //! user wrote into the editor stays until it is saved or given up:
@@ -37,8 +42,8 @@ use std::{
 use makima_protocol::{
     method::{
         BAR, BAR_CLICK, COMMANDS_FRONTEND, EDITOR_SAVE, HINTS, KEYMAP_PRESS, KEYMAPS,
-        MODELS_REFRESH, PICKER_EVENT, TOAST, TOAST_EVENT, UI_ACTION, WIN_COMMAND, WIN_EVENT,
-        WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+        MODELS_REFRESH, PICKER_EVENT, SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SPLASH_UPDATE, TOAST,
+        TOAST_EVENT, UI_ACTION, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
     },
     rpc::{METHOD_NOT_FOUND, NO_CLIENT_ATTACHED_CODE},
 };
@@ -49,6 +54,7 @@ use crate::{
     action::Written,
     connection::{Call, NOT_HERE},
     field::Writing,
+    input::Screen,
     out::Out,
     part::{json, read},
     thread::{asks::Reply, buffer::Followed},
@@ -56,8 +62,9 @@ use crate::{
     values::Raw,
     view::{Field, Surface, ThreadPart},
     wire::{
-        Bars, CommandWants, Entries, Failure, Key, Keymap, Maybe, Scope, Scoped, ScreenAct,
-        ThreadsAsk, Toast, Toasts, WindowChanged, WindowCommand, WindowOpened, WindowTold,
+        Bars, CommandWants, CommandWish, Entries, Failure, Key, Keymap, Maybe, Scope, Scoped,
+        ScreenAct, SplashFrame, ThreadsAsk, Toast, Toasts, WindowChanged, WindowCommand,
+        WindowOpened, WindowTold,
     },
 };
 
@@ -71,6 +78,7 @@ const BAR_LIST: &str = "bars";
 const HINT_LIST: &str = "hints";
 const KEYMAP_LIST: &str = "keymaps";
 const TITLE: &str = "title";
+const SPLASH: &str = "splash";
 /// Of what there is only one.
 const ONLY: u64 = 0;
 
@@ -89,7 +97,6 @@ const MENUS: [&str; 6] = [
 const VISIBLE: &str = "visible";
 const NULL: &str = "null";
 const NOTHING: &str = "{}";
-const NO_NAMES: &str = r#"{"names":[]}"#;
 const IS_OVER: &str = r#"{"exit_code":0}"#;
 const ERROR_LEVEL: &str = "error";
 const THINKING: &str = "thinking";
@@ -124,10 +131,29 @@ pub(crate) enum Todo {
     DeleteNewest,
     /// Let the user choose a file for the message.
     Mention,
+    /// Something that the core shows by itself.
+    Dialog(Wanted),
     /// For [`Items::names_changed`](super::items::Items::names_changed).
     NamesChanged {
         is_thinking: bool,
     },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Wanted {
+    Login,
+    Servers,
+    /// Beside the conversation.
+    Question(Raw),
+    PlanToggled,
+    PlanSubmitted,
+    PlanEdited,
+}
+
+/// What an empty conversation shows, as the worker draws it.
+struct Splash {
+    show: u64,
+    buffer: Followed,
 }
 
 struct Window {
@@ -204,6 +230,10 @@ struct Shown {
 pub(crate) struct Surfaces {
     session: String,
     is_rich: bool,
+    themes: Vec<String>,
+    own_menus: Vec<String>,
+    splash: Option<Splash>,
+    last_splash: u64,
     /// Whether there is a worker that hears what is told.
     is_linked: bool,
     windows: BTreeMap<u64, Window>,
@@ -253,6 +283,30 @@ struct EditorState<'a> {
 struct MenuState<'a> {
     action: &'a str,
     anchor: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Names<'a> {
+    names: &'a [String],
+}
+
+#[derive(Serialize)]
+struct SplashSize<'a> {
+    show: u64,
+    width: u32,
+    height: u32,
+    elapsed_secs: &'a Raw,
+    /// Every frame of it would cross the network.
+    animate: bool,
+}
+
+#[derive(Serialize)]
+struct SplashOf {
+    show: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -354,6 +408,13 @@ tagged! {
     }
 }
 
+tagged! {
+    enum Splashed by "type" {
+        "show" => Show { width: u32, height: u32, elapsed_secs: Raw },
+        "hide" => Hide,
+    }
+}
+
 record! {
     struct Dismissed {
         id: u32,
@@ -374,11 +435,14 @@ record! {
 }
 
 impl Surfaces {
-    /// `is_rich` as in [`Screen`](crate::Screen).
-    pub(crate) fn new(session: &str, is_rich: bool) -> Self {
+    pub(crate) fn new(session: &str, screen: &Screen) -> Self {
         Self {
             session: session.to_owned(),
-            is_rich,
+            is_rich: screen.is_rich,
+            themes: screen.themes.clone(),
+            own_menus: screen.own_menus.clone(),
+            splash: None,
+            last_splash: 0,
             is_linked: false,
             windows: BTreeMap::new(),
             pickers: BTreeMap::new(),
@@ -437,7 +501,7 @@ impl Surfaces {
         }
         let is_known = matches!(
             method,
-            WIN_OPEN | WIN_UPDATE | WIN_COMMAND | TOAST | BAR | HINTS | KEYMAPS
+            WIN_OPEN | WIN_UPDATE | WIN_COMMAND | TOAST | BAR | HINTS | KEYMAPS | SPLASH_UPDATE
         );
         if !is_known || !self.is_rich {
             return is_known;
@@ -467,6 +531,11 @@ impl Surfaces {
                     self.toast(now, toasts);
                 }
             }
+            SPLASH_UPDATE => {
+                if let Some(frame) = read(out, method, params) {
+                    self.draw_splash(frame);
+                }
+            }
             BAR => self.bars = read(out, method, params).or(self.bars.take()),
             _ => {
                 if let Some(Entries { entries }) = read(out, method, params) {
@@ -480,6 +549,53 @@ impl Surfaces {
             }
         }
         true
+    }
+
+    fn draw_splash(&mut self, SplashFrame { show, update }: SplashFrame) {
+        let Some(splash) = self.splash.as_mut().filter(|splash| splash.show == show) else {
+            return;
+        };
+        // Without a version, the next frame is a whole one.
+        let does_fit = !splash.buffer.update(update);
+        let buffer = splash.buffer.get().filter(|_| does_fit);
+        let version = buffer.map(|buffer| buffer.version);
+        if !does_fit {
+            splash.buffer = Followed::default();
+        }
+        self.tell(SPLASH_TAKEN, &SplashOf { show, version });
+    }
+
+    fn splash(&mut self, wish: &Splashed) {
+        let shown = self.splash.take().map(|splash| splash.show);
+        self.is_changed = true;
+        match wish {
+            Splashed::Show {
+                width,
+                height,
+                elapsed_secs,
+            } => {
+                self.last_splash += 1;
+                let show = self.last_splash;
+                self.splash = Some(Splash {
+                    show,
+                    buffer: Followed::default(),
+                });
+                let params = SplashSize {
+                    show,
+                    width: *width,
+                    height: *height,
+                    elapsed_secs,
+                    animate: false,
+                };
+                self.tell(SPLASH_SHOW, &params);
+            }
+            Splashed::Hide | Splashed::Unknown => {
+                if let Some(show) = shown {
+                    let version = None;
+                    self.tell(SPLASH_HIDE, &SplashOf { show, version });
+                }
+            }
+        }
     }
 
     fn open(&mut self, opened: WindowOpened) {
@@ -567,7 +683,7 @@ impl Surfaces {
                 None => self.refuse(request, METHOD_NOT_FOUND, NOT_HERE.to_owned()),
             },
             COMMANDS_FRONTEND => match read(out, method, params) {
-                Some(CommandWants { request: wish }) => self.wish(request, &wish.kind),
+                Some(CommandWants { request: wish }) => self.wish(request, wish),
                 None => self.refuse(request, METHOD_NOT_FOUND, NOT_HERE.to_owned()),
             },
             _ => return false,
@@ -660,7 +776,12 @@ impl Surfaces {
     fn builtin(&mut self, out: &mut Out, action: &str, anchor: Option<u32>) {
         let turn = |is_next| Todo::Turn { is_next };
         match action {
-            _ if MENUS.contains(&action) => self.open_menu(action, anchor),
+            _ if MENUS.contains(&action) || self.has_own(action) => {
+                self.open_menu(action, anchor, None);
+            }
+            "plan_toggle" => self.todos.push(Todo::Dialog(Wanted::PlanToggled)),
+            "plan_submit" => self.todos.push(Todo::Dialog(Wanted::PlanSubmitted)),
+            "plan_editor" => self.todos.push(Todo::Dialog(Wanted::PlanEdited)),
             "resume_auto_scroll" => self.want(&WishState::Follow, None),
             "file_picker" => self.todos.push(Todo::Mention),
             "pop_queue" => self.todos.push(Todo::DeleteNewest),
@@ -670,7 +791,11 @@ impl Surfaces {
         }
     }
 
-    fn open_menu(&mut self, action: &str, anchor: Option<u32>) {
+    fn has_own(&self, menu: &str) -> bool {
+        self.own_menus.iter().any(|own| own == menu)
+    }
+
+    fn open_menu(&mut self, action: &str, anchor: Option<u32>, name: Option<&str>) {
         if action == MODEL_PICKER {
             let session_id = self.session.clone();
             let params = SessionParams {
@@ -678,23 +803,43 @@ impl Surfaces {
             };
             self.tell(MODELS_REFRESH, &params);
         }
-        self.menu = Some(json(&MenuState { action, anchor }));
+        let state = MenuState {
+            action,
+            anchor,
+            name,
+        };
+        self.menu = Some(json(&state));
         self.is_changed = true;
     }
 
     /// What a command of the worker wants of the client that ran it.
-    fn wish(&mut self, request: Raw, wish: &str) {
-        let menu = match wish {
+    fn wish(&mut self, request: Raw, wish: CommandWish) {
+        let CommandWish {
+            kind,
+            name,
+            question,
+        } = wish;
+        let menu = match kind.as_str() {
             "open_model_picker" => Some(MODEL_PICKER),
             "open_tasks" => Some(TASKS),
             "toggle_help" => Some(HELP),
+            own if self.has_own(own) => Some(own),
             _ => None,
         };
-        match (wish, menu.filter(|_| self.is_rich)) {
-            (_, Some(menu)) => self.open_menu(menu, None),
-            ("reset_session", _) => self.todos.push(Todo::NewThread),
-            ("theme_names", _) => return self.reply(request, NO_NAMES),
-            _ => return self.refuse(request, NO_CLIENT_ATTACHED_CODE, cannot(wish)),
+        let mut show = |wanted| self.todos.push(Todo::Dialog(wanted));
+        match (kind.as_str(), menu.filter(|_| self.is_rich), question) {
+            (_, Some(menu), _) => self.open_menu(menu, None, name.as_deref()),
+            ("reset_session", ..) => self.todos.push(Todo::NewThread),
+            ("open_login_picker", ..) => show(Wanted::Login),
+            ("open_mcp_picker", ..) => show(Wanted::Servers),
+            ("quick_question", _, Some(question)) => show(Wanted::Question(question)),
+            ("theme_names", ..) => {
+                let names = json(&Names {
+                    names: &self.themes,
+                });
+                return self.reply(request, &names);
+            }
+            _ => return self.refuse(request, NO_CLIENT_ATTACHED_CODE, cannot(&kind)),
         }
         self.reply(request, NOTHING);
     }
@@ -732,6 +877,11 @@ impl Surfaces {
             }
             MENU => {
                 self.is_changed |= self.menu.take().is_some();
+            }
+            SPLASH => {
+                if let Some(wish) = read(out, name, event) {
+                    self.splash(&wish);
+                }
             }
             EDITOR if id == self.last_editor => {
                 if let Some(edited) = read(out, name, event) {
@@ -971,6 +1121,7 @@ impl Surfaces {
         self.windows.clear();
         self.pickers.clear();
         self.menu = None;
+        self.splash = None;
         self.wishes.clear();
         self.next_files.clear();
         self.todos.clear();
@@ -1073,6 +1224,9 @@ impl Surfaces {
             ((EDITOR, self.last_editor), json(&state))
         });
         let menu = self.menu.clone().map(|menu| ((MENU, ONLY), menu));
+        let splash = self.splash.as_ref();
+        let splash = splash.and_then(|splash| splash.buffer.get()?.styled());
+        let splash = splash.map(|splash| ((SPLASH, ONLY), splash.text().to_owned()));
         let title = self.title.as_ref();
         let title = title.map(|title| ((TITLE, ONLY), title.text().to_owned()));
         let bars = self.bars.as_ref().and_then(|bars| {
@@ -1093,7 +1247,12 @@ impl Surfaces {
         let lists = lists.into_iter().filter(|(_, list)| !list.is_empty());
         let lists = lists.map(|(name, list)| ((name, ONLY), json(&list)));
         let states = windows.chain(pickers).chain(wishes).chain(editor);
-        let states = states.chain(menu).chain(title).chain(bars).chain(lists);
+        let states = states
+            .chain(menu)
+            .chain(splash)
+            .chain(title)
+            .chain(bars)
+            .chain(lists);
         let named = states.map(|((name, id), state)| ((name.to_owned(), id), state));
         named.collect()
     }
@@ -1120,6 +1279,7 @@ mod tests {
         command::{FrontendParams, FrontendRequest},
         hello::ClientId,
         key::{KeyCode, KeyEvent, KeymapEntry, KeymapPress, KeymapSnapshot, KeymapTarget},
+        splash::{SplashShow, SplashTaken, SplashUpdate},
         status::{
             BarClick, BarEntry, BarItem, BarRow, BarScope, BarSide, BarSnapshot, HintEntry,
             HintSnapshot, ToastEntry, ToastEvent, ToastEventParams, ToastScope, ToastSnapshot,
@@ -1139,6 +1299,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::replay::Replay;
 
     const SESSION: &str = "session";
     const AGENT: &str = "CiM7WjYTqWDzhkpJRaNin";
@@ -1147,6 +1308,7 @@ mod tests {
     const NEXT_EDIT: &str = "CiM7Wjmrbk8ZCWNJAB3wB";
     const NOTE: &str = "/tmp/note.txt";
     const REFUSED: &str = "the file changed";
+    const THEME: &str = "dark";
     const WIN: u64 = 3;
     const PICKED: u64 = 7;
     const TIMEOUT: u64 = 500;
@@ -1166,7 +1328,13 @@ mod tests {
 
     impl Worker {
         fn new(is_rich: bool) -> Self {
-            let mut surfaces = Surfaces::new(SESSION, is_rich);
+            let screen = Screen {
+                is_rich,
+                themes: vec![THEME.to_owned()],
+                own_menus: vec!["set_theme".to_owned(), "search".to_owned()],
+                ..Replay::start("").screen
+            };
+            let mut surfaces = Surfaces::new(SESSION, &screen);
             surfaces.ready();
             Self {
                 surfaces,
@@ -1807,6 +1975,8 @@ mod tests {
     #[test_case(BuiltinAction::NextChat, &[Todo::Turn { is_next: true }], None ; "the_next_agent")]
     #[test_case(BuiltinAction::PopQueue, &[Todo::DeleteNewest], None ; "what_waits")]
     #[test_case(BuiltinAction::FilePicker, &[Todo::Mention], None ; "a_file")]
+    #[test_case(BuiltinAction::PlanSubmit, &[Todo::Dialog(Wanted::PlanSubmitted)], None ; "the_plan")]
+    #[test_case(BuiltinAction::Search, &[], Some("search") ; "a_menu_of_the_screen")]
     fn a_plugin_uses_what_the_client_has(
         action: BuiltinAction,
         todos: &[Todo],
@@ -1825,15 +1995,48 @@ mod tests {
     #[test]
     fn what_the_client_does_not_have_is_told() {
         let mut worker = Worker::new(true);
-        let action = BuiltinAction::PlanSubmit;
+        let action = BuiltinAction::EditInput;
         let anchor = None;
         worker.says(UI_ACTION, &UiAction::Builtin { action, anchor });
-        assert_eq!(worker.notices(), [cannot("plan_submit")]);
+        assert_eq!(worker.notices(), [cannot("edit_input")]);
+    }
+
+    #[test]
+    fn an_empty_conversation_shows_what_the_worker_draws() {
+        let mut worker = Worker::new(true);
+        let show = json!({ "type": "show", "width": 80, "height": 20, "elapsed_secs": 0.5 });
+        worker.user(SPLASH, ONLY, &show);
+        let size = SplashShow {
+            show: 1,
+            width: 80,
+            height: 20,
+            elapsed_secs: 0.5,
+            animate: false,
+        };
+        assert_eq!(worker.todos(), [Todo::Tell(Call::new(SPLASH_SHOW, &size))]);
+        let snapshot = BufferSnapshot {
+            version: 4,
+            lines: Vec::new(),
+        };
+        let update = BufferUpdate::Snapshot(snapshot);
+        worker.says(SPLASH_UPDATE, &SplashUpdate { show: 1, update });
+        let taken = SplashTaken {
+            show: 1,
+            version: Some(4),
+        };
+        assert_eq!(
+            worker.todos(),
+            [Todo::Tell(Call::new(SPLASH_TAKEN, &taken))]
+        );
+        assert_eq!(worker.sees(SPLASH, ONLY)["version"], 4);
+        worker.user(SPLASH, ONLY, &json!({ "type": "hide" }));
+        assert!(worker.names().is_empty());
     }
 
     #[test_case(FrontendRequest::OpenTasks, Some(json!({})), Some(TASKS) ; "a_menu")]
     #[test_case(FrontendRequest::ResetSession, Some(json!({})), None ; "a_new_thread")]
-    #[test_case(FrontendRequest::ThemeNames, Some(json!({ "names": [] })), None ; "themes")]
+    #[test_case(FrontendRequest::ThemeNames, Some(json!({ "names": [THEME] })), None ; "themes")]
+    #[test_case(FrontendRequest::SetTheme { name: THEME.to_owned() }, Some(json!({})), Some("set_theme") ; "a_menu_of_the_screen")]
     #[test_case(FrontendRequest::Reload, None, None ; "something_else")]
     fn a_command_gets_what_it_wants_of_the_client(
         request: FrontendRequest,

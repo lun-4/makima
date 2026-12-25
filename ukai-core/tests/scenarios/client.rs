@@ -9,8 +9,9 @@ use std::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_str, from_value, json, to_string};
 use ukai_core::{
-    Action, ComposeAction, Effect, Input, Key, LinkId, NewThreadAction, PermissionChoice, Raw,
-    SourceAnswer, Start, StreamId, ThreadAction, Time, Via, Written, replay::Replay,
+    Action, ComposeAction, DialogAction, Effect, Input, Key, LinkId, NewThreadAction,
+    PermissionChoice, Raw, SourceAnswer, Start, StreamId, ThreadAction, Time, Via, Written,
+    replay::Replay,
 };
 
 use crate::{
@@ -310,6 +311,24 @@ impl Client {
         self.in_thread(ThreadAction::Compose(act))
     }
 
+    fn in_dialog(&mut self, act: DialogAction) -> Played {
+        let thread = self.seen.thread.as_ref();
+        let dialog = thread.and_then(|thread| thread.dialog.as_ref());
+        let id = dialog.ok_or("no dialog is open")?.id;
+        self.in_thread(ThreadAction::Dialog { id, act })
+    }
+
+    fn choose(&mut self, label: &str) -> Played {
+        let thread = self.seen.thread.as_ref();
+        let dialog = thread.and_then(|thread| thread.dialog.as_ref());
+        let mut options = dialog.iter().flat_map(|dialog| &dialog.options);
+        let option = options.position(|option| option.label == label);
+        let option = option.ok_or_else(|| format!("{label} is not offered"))?;
+        self.in_dialog(DialogAction::Choose {
+            option: u32::try_from(option).map_err(|error| error.to_string())?,
+        })
+    }
+
     fn open_thread(&mut self, thread: &str) {
         self.leave_thread();
         self.seen.thread = Some(SeenThread::new(thread));
@@ -393,6 +412,9 @@ impl Client {
             }
             "look" => self.look_at(text(&step["call"])),
             "answer" => self.answer(step),
+            "rewind" => self.in_thread(ThreadAction::Rewind),
+            "choose" => self.choose(text(&step["option"])),
+            "close_dialog" => self.in_dialog(DialogAction::Close),
             "write_new" => {
                 let named = |key: &str| step[key].as_str().map(str::to_owned);
                 let project = named("project");

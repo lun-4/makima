@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, mem};
 
-use makima_protocol::method::{SESSION_CONFIGURE, VIEWS};
+use makima_protocol::method::{MODELS_ASSIGN, SESSION_CONFIGURE, VIEWS};
 use serde::Serialize;
 use ukai_json::from_str;
 
@@ -17,7 +17,7 @@ use crate::{
     thread::journal::Journal,
     values::Raw,
     view::{Setup, ThreadPart},
-    wire::{AgentSetup, ConfigNews, Happening, Models, Modes, SessionNews, Thinking},
+    wire::{AgentSetup, ConfigNews, Happening, ModelName, Models, Modes, SessionNews, Thinking},
 };
 
 const NOTHING_LISTED: &str = "[]";
@@ -51,6 +51,25 @@ struct ConfigureParams<'a> {
     session_id: &'a str,
     agent: &'a str,
     change: &'a Raw,
+}
+
+#[derive(Serialize)]
+struct AssignParams<'a> {
+    session_id: &'a str,
+    assignment: Assignment<'a>,
+    assigned: bool,
+}
+
+#[derive(Serialize)]
+struct Assignment<'a> {
+    tier: &'a str,
+    model: NamedModel<'a>,
+}
+
+#[derive(Serialize)]
+struct NamedModel<'a> {
+    provider: &'a str,
+    id: &'a str,
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -140,6 +159,7 @@ impl Setups {
             models: Models {
                 models: Vec::new(),
                 limits: Vec::new(),
+                tiers: None,
             },
             usable: BTreeMap::new(),
             context: Context::default(),
@@ -208,6 +228,20 @@ impl Setups {
         }
     }
 
+    /// The models that `agent` may use.
+    pub(crate) fn models(&self, agent: &str) -> impl Iterator<Item = &ModelName> {
+        let Models { models, limits, .. } = &self.models;
+        let limit = limits.iter().find(|limit| limit.agent == agent);
+        let models = models.iter().map(|listed| &listed.known.model);
+        models.filter(move |model| limit.is_none_or(|limit| limit.models.contains(model)))
+    }
+
+    /// As in `provider/model`.
+    pub(crate) fn model(&self, agent: &str) -> Option<String> {
+        let ModelName { provider, id } = self.setup(agent)?.model.id;
+        Some(format!("{provider}/{id}"))
+    }
+
     fn setup(&self, agent: &str) -> Option<AgentSetup> {
         from_str(self.configs.get(agent)?.text()).ok()
     }
@@ -225,6 +259,25 @@ impl Setups {
             change,
         };
         Call::new(SESSION_CONFIGURE, &params)
+    }
+
+    /// Whether `model`, as in `provider/model`, is one of the tier.
+    pub(crate) fn assign(
+        session: &str,
+        model: &str,
+        tier: &str,
+        is_assigned: bool,
+    ) -> Option<Call> {
+        let (provider, id) = model.split_once('/')?;
+        let params = AssignParams {
+            session_id: session,
+            assignment: Assignment {
+                tier,
+                model: NamedModel { provider, id },
+            },
+            assigned: is_assigned,
+        };
+        Some(Call::new(MODELS_ASSIGN, &params))
     }
 
     /// A notice to the worker if plugins would see something else than before. For after every
@@ -304,7 +357,11 @@ impl Setups {
         }
         self.is_changed = false;
         agent.clone_into(&mut self.told_agent);
-        let Models { models, limits } = &self.models;
+        let Models {
+            models,
+            limits,
+            tiers,
+        } = &self.models;
         let usable = self.usable.entry(agent.to_owned()).or_insert_with(|| {
             let limit = limits.iter().find(|limit| limit.agent == agent);
             let models = models.iter().filter(|listed| {
@@ -318,6 +375,10 @@ impl Setups {
             allows_everything: self.allows_everything,
             modes: self.modes.clone(),
             models: usable.clone(),
+            tiers: tiers
+                .clone()
+                .or_else(|| from_str(NOTHING_LISTED).ok())
+                .unwrap_or_default(),
         };
         parts.push(ThreadPart::Setup(setup));
     }

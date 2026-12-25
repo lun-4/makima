@@ -290,6 +290,8 @@ pub enum ThreadPart {
     Waiting(Waiting),
     Draft(Draft),
     Setup(Setup),
+    /// What the core itself has open, if anything.
+    Dialog(Option<Dialog>),
     /// Something that a plugin shows. Only for a rich screen.
     Surface(Surface),
 }
@@ -465,6 +467,61 @@ pub struct Setup {
     pub modes: Raw,
     /// A list of `ModelEntry`.
     pub models: Raw,
+    /// What the user chose for a tier, as a list of `TierAssignment`.
+    pub tiers: Raw,
+}
+
+/// Something that the user reads, writes or chooses, one step after the other: a prompt to go back
+/// to, a plan, a login. A client that draws all fields that are there can show each of them, also
+/// those of a kind that is new to it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Dialog {
+    /// Another one for each step, so that nothing is done in a step that the user did not see.
+    /// [`DialogAction`](crate::DialogAction) is for this one.
+    pub id: u32,
+    pub kind: DialogKind,
+    pub title: String,
+    /// In Markdown. It may still grow while the dialog [waits](Self::is_waiting).
+    pub text: String,
+    /// To be opened in a browser, once.
+    pub url: Option<String>,
+    pub field: Option<DialogField>,
+    pub options: Vec<DialogOption>,
+    /// For the machine. It can be closed meanwhile.
+    pub is_waiting: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogKind {
+    Rewind,
+    Plan,
+    /// The model that implements the plan.
+    Model,
+    /// A question beside the conversation. The title is what was asked, and the text the answer.
+    Aside,
+    Login,
+    /// MCP servers, which are switched on and off.
+    Servers,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DialogField {
+    pub prompt: String,
+    /// What is in it at first.
+    pub text: String,
+    /// Not to be seen while it is typed.
+    pub is_secret: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DialogOption {
+    pub label: String,
+    pub detail: Option<String>,
+    /// Options of the same one follow each other.
+    pub section: Option<String>,
+    /// For what is switched on and off. The dialog stays open then.
+    pub is_on: Option<bool>,
 }
 
 /// Something that a plugin shows. A client that does not know its name leaves it out.
@@ -543,6 +600,25 @@ mod tests {
                 config: styled(),
                 ..Setup::default()
             }),
+            ThreadPart::Dialog(Some(Dialog {
+                id: 1,
+                kind: DialogKind::Login,
+                title: text(),
+                text: text(),
+                url: None,
+                field: Some(DialogField {
+                    prompt: text(),
+                    text: text(),
+                    is_secret: true,
+                }),
+                options: vec![DialogOption {
+                    label: text(),
+                    detail: None,
+                    section: None,
+                    is_on: Some(false),
+                }],
+                is_waiting: false,
+            })),
             ThreadPart::Surface(Surface {
                 name: text(),
                 id: 1,

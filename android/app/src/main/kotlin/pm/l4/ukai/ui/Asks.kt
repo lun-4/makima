@@ -52,12 +52,14 @@ import pm.l4.ukai.key
 private const val DEAF_MS = 450L
 
 /** The machine widens the rule, and does not say to what. */
-private const val WIDER = "These also allow what is alike: after \"git log\", every git command."
+private const val WIDER = "These also count for what is alike: after \"git log\", for every git command."
 
 private val LONGER = listOf(
     PermissionChoice.AllowThread to "Allow in this thread",
     PermissionChoice.AllowProject to "Always allow in this project",
     PermissionChoice.AllowAlways to "Always allow",
+    PermissionChoice.DenyProject to "Never allow in this project",
+    PermissionChoice.DenyAlways to "Never allow",
 )
 
 /** The oldest ask. The buttons stay in sight whatever its length is. */
@@ -186,7 +188,7 @@ private fun toggled(question: Question, before: List<String>, label: String): Li
 }
 
 @Composable
-private fun Option(label: String, detail: String?, isOn: Boolean, many: Boolean, enabled: Boolean, tap: () -> Unit) {
+internal fun Option(label: String, detail: String?, isOn: Boolean, many: Boolean, enabled: Boolean, tap: () -> Unit) {
     val colors = Look.colors
     val picks = if (many) {
         Modifier.toggleable(isOn, enabled, Role.Checkbox) { tap() }

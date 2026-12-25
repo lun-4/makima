@@ -143,7 +143,7 @@ impl Compose {
             && let Some(picked) = self.text.pick(key)
         {
             return match picked {
-                Picked::Moved => None,
+                Picked::Moved(_) | Picked::Hidden => None,
                 Picked::Take(choice) => Some(Wish::Act(NewThreadAction::Take { choice })),
             };
         }

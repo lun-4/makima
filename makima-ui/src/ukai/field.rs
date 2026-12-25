@@ -18,8 +18,10 @@ const MAX_CHOICES: usize = 6;
 
 /// What a key did to the choices.
 pub(super) enum Picked {
-    Moved,
+    /// To this one.
+    Moved(u32),
     Take(u32),
+    Hidden,
 }
 
 pub(super) struct TextField {
@@ -103,10 +105,13 @@ impl TextField {
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = (self.selected + 1).min(last),
             KeyCode::Tab | KeyCode::Enter => return Some(Picked::Take(self.selected as u32)),
-            KeyCode::Esc => self.is_hidden = true,
+            KeyCode::Esc => {
+                self.is_hidden = true;
+                return Some(Picked::Hidden);
+            }
             _ => return None,
         }
-        Some(Picked::Moved)
+        Some(Picked::Moved(self.selected as u32))
     }
 
     pub(super) fn draw_choices(&self, frame: &mut Frame, area: Rect) {

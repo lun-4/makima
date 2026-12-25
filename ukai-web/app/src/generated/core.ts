@@ -5,7 +5,7 @@ export type Raw = unknown;
 
 export type Start = { stored: Record<string, string>; text: string; is_served: boolean; screen: Screen };
 
-export type Screen = { name: string; needs_relay: boolean; is_rich: boolean; appearance: Raw };
+export type Screen = { name: string; needs_relay: boolean; is_rich: boolean; appearance: Raw; themes: Array<string>; own_menus: Array<string> };
 
 export type Input =
   | "awake"
@@ -30,6 +30,7 @@ export type Action =
   | { ask: { question: QuestionId | null; method: string; params: Raw } }
   | { revoke: RevokeAction }
   | { new_thread: NewThreadAction }
+  | { appear: { appearance: Raw } }
   | { open: { thread: string } }
   | { leave: { thread: string } }
   | { thread: { thread: string; act: ThreadAction } };
@@ -75,7 +76,17 @@ export type ThreadAction =
   | { answer: { ask: string; answers: Array<Array<string>> | null } }
   | { done: { ask: string } }
   | { configure: Raw }
+  | "rewind"
+  | "plan"
+  | "edit_plan"
+  | { dialog: { id: number; act: DialogAction } }
+  | { tier: { model: string; tier: string; is_assigned: boolean } }
   | { surface: { name: string; id: number; event: Raw } };
+
+export type DialogAction =
+  | { choose: { option: number } }
+  | { write: { text: string } }
+  | "close";
 
 export type PermissionChoice =
   | "allow_once"
@@ -83,11 +94,14 @@ export type PermissionChoice =
   | "allow_project"
   | "allow_always"
   | "deny"
-  | { deny_with_guidance: { guidance: string } };
+  | { deny_with_guidance: { guidance: string } }
+  | "deny_project"
+  | "deny_always";
 
 export type ComposeAction =
   | { write: Written }
   | { take: { choice: number } }
+  | { highlight: { choice: number } }
   | { recall: { is_older: boolean } }
   | { attach: { id: number; name: string; media_type: string; bytes: number } }
   | { attached: { id: number; data: string } }
@@ -197,6 +211,7 @@ export type ThreadPart =
   | { waiting: Waiting }
   | { draft: Draft }
   | { setup: Setup }
+  | { dialog: Dialog | null }
   | { surface: Surface };
 
 export type ThreadLink =
@@ -240,7 +255,21 @@ export type Draft = { field: Field; choices: Array<Choice>; pictures: Array<Atta
 
 export type Attached = { id: number; name: string; is_read: boolean };
 
-export type Setup = { config: Raw | null; allows_everything: boolean; modes: Raw; models: Raw };
+export type Setup = { config: Raw | null; allows_everything: boolean; modes: Raw; models: Raw; tiers: Raw };
+
+export type Dialog = { id: number; kind: DialogKind; title: string; text: string; url: string | null; field: DialogField | null; options: Array<DialogOption>; is_waiting: boolean };
+
+export type DialogKind =
+  | "rewind"
+  | "plan"
+  | "model"
+  | "aside"
+  | "login"
+  | "servers";
+
+export type DialogField = { prompt: string; text: string; is_secret: boolean };
+
+export type DialogOption = { label: string; detail: string | null; section: string | null; is_on: boolean | null };
 
 export type Surface = { name: string; id: number; state: Raw | null };
 

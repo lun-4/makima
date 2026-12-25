@@ -8,6 +8,7 @@
 
 mod compose;
 mod daemon;
+mod dialog;
 mod field;
 mod home;
 mod local;
@@ -37,7 +38,7 @@ use crate::color_compat;
 use crate::event_loop::EventLoop;
 use crate::input::InputReader;
 use crate::terminal::{self, TerminalGuard};
-use crate::theme;
+use crate::theme::{self, ThemesProvider};
 
 use home::{Go, Home, WINDOW_TITLE, Wake};
 pub use local::{DaemonThread, LocalDaemon};
@@ -63,8 +64,10 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
     let input = InputReader::spawn();
     let appearance = passed_on::appearance(daemon::ui_config().tool_output_lines)?;
     let appearance = serde_json::from_str(&appearance)?;
-    let shell = Shell::start(state, appearance).context("start the core of ukai")?;
-    let mut home = Home::new(shell, theme::default_provider().clone(), cwd);
+    let themes = theme::default_provider().clone();
+    let shell = Shell::start(state, appearance, themes.names());
+    let shell = shell.context("start the core of ukai")?;
+    let mut home = Home::new(shell, themes, cwd);
     name_window(WINDOW_TITLE);
     loop {
         match show(&mut home, &mut terminal, &input)? {

@@ -24,6 +24,7 @@ mod buffer;
 mod calls;
 mod commands;
 mod composer;
+mod dialogs;
 mod errands;
 mod items;
 mod journal;
@@ -43,12 +44,13 @@ use std::{collections::BTreeMap, mem, time::Duration};
 use makima_protocol::{
     acp::{SESSION_CANCEL, SESSION_PROMPT},
     method::{
-        ANSWERED, APPEARANCE, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
+        ANSWERED, APPEARANCE, ASIDE_NEWS, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
         COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
-        JOURNAL_START, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE, REFERENCES_EXPAND,
-        SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT,
-        SESSION_INPUT, SESSION_STATE, SESSION_SYNC, STATE_GET, STATE_SET, SUBSCRIBE, TOOL_BUF,
-        TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
+        JOURNAL_START, LOGIN_NEWS, MCP_LIST, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE,
+        REFERENCES_EXPAND, REFERENCES_LIST, SESSION_ADMITTED, SESSION_BACKGROUND,
+        SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT, SESSION_STATE,
+        SESSION_SYNC, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, STATE_GET, STATE_SET, SUBSCRIBE,
+        TOOL_BUF, TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
     },
     queue::{FIELD_IN_USE, RAN_ALREADY},
     reference::ExpandParams,
@@ -61,21 +63,22 @@ use ukai_protocol::REFUSED_CODE;
 use self::{
     asks::Asks,
     calls::Calls,
-    commands::{Commands, Search, Wish},
+    commands::{BLANK, Commands, ModelOf, Search, Wish},
     composer::{Composer, MOST_RECALLED, Message, Picture, refuse_pictures},
+    dialogs::{Asked, Dialogs, Do, Scene},
     errands::{Errand, Reading, Reply, Step as ErrandStep},
     items::Items,
     journal::{Cursor, Journal},
     live::Lives,
     queue::Queue,
     setup::Setups,
-    surfaces::{Surfaces, Todo},
+    surfaces::{Surfaces, Todo, Wanted},
     writers::Writer,
 };
 use crate::{
     action::{ComposeAction, ThreadAction},
     connection::{Call, Connection, Heard, NOT_HERE, Question},
-    input::Start,
+    input::{Screen, Start},
     known::{Known, NOT_CONNECTED},
     part::{Part, Turn, json, read},
     questions::{Asker, BROKEN},
@@ -86,9 +89,9 @@ use crate::{
         Admission, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf, CommandList,
         CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content, Entry,
         Expansion, Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, Page,
-        PathCompletion, PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, ReplayStart, RunOf,
-        START, SavedUpTo, Standing, Started, Stopped, Subscribed, ThreadOf, ThreadsAsk, UnqueueOf,
-        Unqueued, Walked, Workplace, WriterName,
+        PathCompletion, PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, References,
+        ReplayStart, RunOf, START, SavedUpTo, ShellNews, ShellReport, Standing, Started, Stopped,
+        Subscribed, ThreadOf, ThreadsAsk, UnqueueOf, Unqueued, Walked, Workplace, WriterName,
     },
 };
 
@@ -109,6 +112,10 @@ const MAY_HAVE_ARRIVED: &str =
 const LACKS_PICTURES: &str =
     "The link broke while a message was taken back, and its pictures did not come back with it";
 const NO_PICTURE: &str = "this picture is not there";
+const NO_AGENT: &str = "The agent is not there yet";
+const SHELL_LOST: &str = "The link broke while this ran";
+const SHELL_STOPPED: &str = "Stopped";
+const ONLY_CD: &str = "Only /cd can change the working directory";
 
 /// What an answer of the worker is about.
 enum About {
@@ -142,6 +149,8 @@ enum About {
     Name(Writer),
     /// What the user wrote into a file.
     Saved,
+    /// For what the core itself has open.
+    Dialog(Asked),
     /// Only a failure is told.
     Told,
 }
@@ -203,14 +212,19 @@ struct Thread {
     readings: BTreeMap<AskId, (Raw, Box<Reading>)>,
     setups: Setups,
     surfaces: Surfaces,
+    dialogs: Dialogs,
+    /// Commands of the user that run, each with the agent that they are beside.
+    shells: BTreeMap<String, String>,
+    last_shell: u32,
     /// To be on screen next.
     wanted: Option<Place>,
     told: Told,
 }
 
 impl Thread {
-    fn new(id: String, screen: &Look) -> Self {
-        let surfaces = Surfaces::new(&id, screen.is_rich);
+    fn new(id: String, screen: &Screen) -> Self {
+        let surfaces = Surfaces::new(&id, screen);
+        let dialogs = Dialogs::new(&id, screen.is_rich);
         Self {
             id,
             appearance: screen.appearance.clone(),
@@ -228,12 +242,15 @@ impl Thread {
             items: Items::default(),
             asks: Asks::default(),
             queue: Queue::default(),
-            commands: Commands::default(),
+            commands: Commands::new(screen.themes.clone()),
             workplaces: BTreeMap::new(),
             errands: BTreeMap::new(),
             readings: BTreeMap::new(),
             setups: Setups::new(screen.is_rich),
             surfaces,
+            dialogs,
+            shells: BTreeMap::new(),
+            last_shell: 0,
             wanted: None,
             told: Told::default(),
         }
@@ -288,7 +305,7 @@ impl Thread {
     // The link
 
     /// Follows what is known of the thread, for as long as nothing is on its way.
-    fn look_around(&mut self, turn: &mut Turn<'_>) {
+    fn look_around(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
         match self.step {
             Step::Unreachable | Step::Unlisted { .. } => self.reach(turn),
             Step::ReadOnly if turn.known.has_threads => {
@@ -318,6 +335,7 @@ impl Thread {
                 if let Some(views) = views {
                     self.notify(turn, &views);
                 }
+                self.follow_plan(turn, composer);
             }
             _ => {}
         }
@@ -367,6 +385,10 @@ impl Thread {
         self.readings.clear();
         self.setups.lost();
         self.surfaces.lost();
+        self.dialogs.lost();
+        for (id, _) in mem::take(&mut self.shells) {
+            self.end_shell(&id, SHELL_LOST.to_owned(), true);
+        }
         self.lives.lost();
         self.calls.lost();
         self.items.lost();
@@ -506,6 +528,7 @@ impl Thread {
         self.asks.rest();
         self.queue.rests();
         self.surfaces.rest();
+        self.dialogs.rest();
         self.step = Step::ReadOnly;
         self.lost = None;
         self.pauses.worked();
@@ -712,7 +735,7 @@ impl Thread {
             }
             COMMANDS_NEWS => {
                 match read::<CommandReport>(out, method, params).map(|report| report.news) {
-                    Some(CommandNews::Ran { outcome }) => self.ran(turn, outcome),
+                    Some(CommandNews::Ran { outcome }) => self.ran(turn, composer, outcome),
                     Some(CommandNews::Failed { message }) => out.notice(message, true),
                     Some(CommandNews::Unknown) | None => {}
                 }
@@ -722,6 +745,33 @@ impl Thread {
                     self.commands.completed(composer.writing(), completion);
                 }
             }
+            MCP_LIST => {
+                if let Some(servers) = read(out, method, params) {
+                    self.dialogs.have_servers(servers);
+                }
+            }
+            ASIDE_NEWS => {
+                if let Some(report) = read(out, method, params) {
+                    self.dialogs.hear_aside(report);
+                }
+            }
+            LOGIN_NEWS => {
+                if let Some(report) = read(out, method, params) {
+                    self.dialogs.hear_login(out, report);
+                    self.do_dialogs(turn, composer);
+                }
+            }
+            SHELL_NEWS => match read(out, method, params) {
+                Some(ShellReport { id, news }) if self.shells.contains_key(&id) => match news {
+                    ShellNews::Output { content } => self.calls.shell_printed(id, content),
+                    ShellNews::Done { output, is_error } => {
+                        self.shells.remove(&id);
+                        self.end_shell(&id, output, is_error);
+                    }
+                    ShellNews::Unknown => {}
+                },
+                _ => {}
+            },
             UNSUBSCRIBED => self.lost(turn, composer, CLOSED_THERE.to_owned()),
             _ => {
                 if self.surfaces.hear(out, turn.now, method, params) {
@@ -759,8 +809,64 @@ impl Thread {
                     self.look_for(turn, composer);
                 }
                 Todo::NamesChanged { is_thinking } => self.items.names_changed(is_thinking),
+                Todo::Dialog(wanted) => {
+                    let (out, dialogs) = (&mut *turn.out, &mut self.dialogs);
+                    match wanted {
+                        Wanted::Login => dialogs.log_in(),
+                        Wanted::Servers => dialogs.show_servers(),
+                        Wanted::Question(question) => {
+                            let agent = self.journal.root().unwrap_or_default();
+                            dialogs.aside(agent, None, &question);
+                        }
+                        Wanted::PlanToggled => dialogs.toggle_plan(out),
+                        Wanted::PlanSubmitted => dialogs.show_plan(out),
+                        Wanted::PlanEdited => dialogs.edit_plan(out),
+                    }
+                    self.do_dialogs(turn, composer);
+                }
             }
         }
+    }
+
+    fn do_dialogs(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        for todo in self.dialogs.take_todos() {
+            match todo {
+                Do::Ask(call, about) => {
+                    self.ask(turn, &call, About::Dialog(about));
+                }
+                Do::Tell(call) => self.notify(turn, &call),
+                Do::Draft(text) => {
+                    let pictures = Vec::new();
+                    composer.take_back(turn.known, vec![Message { text, pictures }]);
+                }
+                Do::Go(place) => self.wanted = Some(place),
+            }
+        }
+    }
+
+    /// Offers the plan of the agent on screen once it is written.
+    fn follow_plan(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        let Some(agent) = self.agent() else {
+            return;
+        };
+        let workplace = self.workplaces.get(&agent);
+        let models = if self.dialogs.wants_models() {
+            let models = self.setups.models(&agent);
+            let models = models.map(|model| format!("{}/{}", model.provider, model.id));
+            models.collect()
+        } else {
+            Vec::new()
+        };
+        self.dialogs.follow(Scene {
+            is_main: self.journal.root() == Some(&agent),
+            is_working: self.lives.is_working(&agent),
+            path: workplace.and_then(|it| it.mode.plan_path.clone()),
+            plan: self.journal.plan(&agent).unwrap_or_default(),
+            model: self.setups.model(&agent).unwrap_or_default(),
+            models,
+            agent,
+        });
+        self.do_dialogs(turn, composer);
     }
 
     /// Shows the agent after or before the one on screen.
@@ -816,10 +922,17 @@ impl Thread {
     }
 
     /// What came of a command.
-    fn ran(&self, turn: &mut Turn<'_>, outcome: CommandOutcome) {
+    fn ran(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, outcome: CommandOutcome) {
         match outcome {
             CommandOutcome::Text { text } => self.tell(turn, text, false),
-            CommandOutcome::Aside => self.tell(turn, NOT_HERE.to_owned(), true),
+            CommandOutcome::Aside {
+                agent,
+                incarnation,
+                question,
+            } => {
+                self.dialogs.aside(&agent, incarnation.as_ref(), &question);
+                self.do_dialogs(turn, composer);
+            }
             CommandOutcome::Unknown => {}
         }
     }
@@ -908,7 +1021,7 @@ impl Thread {
             (About::Run { .. }, Ok(outcome)) => {
                 self.queue.answered(request);
                 if let Some(outcome) = read(turn.out, COMMANDS_RUN, &outcome) {
-                    self.ran(turn, outcome);
+                    self.ran(turn, composer, outcome);
                 }
             }
             (About::Run { is_known }, Err(failure)) => match self.queue.answered(request) {
@@ -943,6 +1056,12 @@ impl Thread {
             (About::Saved, answer) => {
                 self.surfaces.saved(turn.out, answer.as_ref().map(drop));
                 self.do_todos(turn, composer);
+            }
+            (About::Dialog(about), answer) => {
+                if let Some(notice) = self.dialogs.answered(turn.out, about, answer) {
+                    self.tell(turn, notice.text, notice.is_error);
+                }
+                self.do_dialogs(turn, composer);
             }
             (About::Told, Err(failure)) => self.tell(turn, failure.message, true),
             (
@@ -1010,6 +1129,11 @@ impl Thread {
                 let found = answer.and_then(|it| read::<Walked>(turn.out, FILES_LIST, &it));
                 let wish = self.commands.walked(composer.writing(), walk, found);
                 self.wish(turn, wish);
+            }
+            Search::References => {
+                let found =
+                    answer.and_then(|it| read::<References>(turn.out, REFERENCES_LIST, &it));
+                self.commands.referenced(composer.writing(), found);
             }
             Search::Paths(question) => {
                 let found =
@@ -1102,6 +1226,31 @@ impl Thread {
                 let call = Setups::configure(&self.id, &agent, &change);
                 self.ask(turn, &call, About::Told);
             }
+            ThreadAction::Rewind | ThreadAction::Plan | ThreadAction::EditPlan => {
+                if let Some(reason) = self.barred() {
+                    return turn.out.notice(reason.to_owned(), true);
+                }
+                match act {
+                    ThreadAction::Rewind => self.dialogs.rewind(),
+                    ThreadAction::Plan => self.dialogs.toggle_plan(turn.out),
+                    _ => self.dialogs.edit_plan(turn.out),
+                }
+                self.do_dialogs(turn, composer);
+            }
+            ThreadAction::Dialog { id, act } => {
+                self.dialogs.act(turn.out, id, act);
+                self.do_dialogs(turn, composer);
+            }
+            ThreadAction::Tier {
+                model,
+                tier,
+                is_assigned,
+            } => {
+                let call = Setups::assign(&self.id, &model, &tier, is_assigned);
+                if let Some(call) = call.filter(|_| self.is_ready()) {
+                    self.notify(turn, &call);
+                }
+            }
             ThreadAction::Surface { name, id, event } => {
                 let agent = self.items.agent(&self.journal);
                 let (out, now) = (&mut *turn.out, turn.now);
@@ -1125,8 +1274,16 @@ impl Thread {
                     self.look_for(turn, composer);
                 }
             }
+            ComposeAction::Highlight { choice } => {
+                if let Some(call) = self.commands.highlight(&self.id, choice, false) {
+                    self.notify(turn, &call);
+                }
+            }
             ComposeAction::Take { choice } => {
                 if composer.choose(known, choice) {
+                    if let Some(call) = self.commands.highlight(&self.id, choice, true) {
+                        self.notify(turn, &call);
+                    }
                     self.look_for(turn, composer);
                 }
             }
@@ -1171,16 +1328,30 @@ impl Thread {
             Some(workplace) => &workplace.cwd,
             None => turn.known.thread(&self.id).map_or("", |info| &info.cwd),
         };
+        let models = self.setups.models(agent).map(|model| ModelOf {
+            provider: &model.provider,
+            id: &model.id,
+        });
         let place = commands::Place {
             session: &self.id,
             agent: Some(agent).filter(|agent| !agent.is_empty()),
             cwd,
             mode: workplace.map_or("", |workplace| &workplace.mode.id),
+            models: models.collect(),
         };
         let is_linked = matches!(self.step, Step::Ready);
         let wishes = self.commands.look(composer.writing(), &place, is_linked);
+        if !composer.writing().before().contains(BLANK) {
+            self.leave_completion(turn);
+        }
         for wish in wishes {
             self.wish(turn, Some(wish));
+        }
+    }
+
+    fn leave_completion(&mut self, turn: &mut Turn<'_>) {
+        if let Some(call) = self.commands.leave(&self.id) {
+            self.notify(turn, &call);
         }
     }
 
@@ -1202,9 +1373,12 @@ impl Thread {
         agent: String,
         message: Message,
     ) {
+        self.leave_completion(turn);
         self.lives.sent(&agent);
         let text = message.text.clone();
-        if Commands::is_command(&text) {
+        if let Some((command, is_visible)) = shell(&text) {
+            self.run_shell(turn, composer, agent, message, (command, is_visible));
+        } else if Commands::is_command(&text) {
             self.run_command(turn, agent, message);
         } else if has_references(&text) {
             let about = About::Expand {
@@ -1227,6 +1401,56 @@ impl Thread {
             // Other clients add to it too.
             self.ask_history(turn);
         }
+    }
+
+    /// The worker runs it beside the agent, which reads the output with the next message if it is
+    /// `is_visible`.
+    fn run_shell(
+        &mut self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        agent: String,
+        message: Message,
+        (command, is_visible): (&str, bool),
+    ) {
+        if agent.is_empty() {
+            composer.take_back(turn.known, vec![message]);
+            return turn.out.notice(NO_AGENT.to_owned(), true);
+        }
+        // They are for the next message.
+        if !message.pictures.is_empty() {
+            let text = String::new();
+            let pictures = message.pictures;
+            composer.take_back(turn.known, vec![Message { text, pictures }]);
+        }
+        if command == "cd" || command.starts_with("cd ") {
+            turn.out.notice(ONLY_CD.to_owned(), false);
+        }
+        self.last_shell += 1;
+        let id = format!("shell-{}", self.last_shell);
+        let run = ShellOf {
+            session_id: &self.id,
+            agent: &agent,
+            id: &id,
+            command,
+            visible: is_visible,
+        };
+        self.notify(turn, &Call::new(SHELL_RUN, &run));
+        let said = format!("{} {command}", if is_visible { "!" } else { "!!" });
+        let input = format!("{{\"command\":{}}}", json(&command));
+        let input = from_str(&input).unwrap_or_default();
+        self.journal.run_shell(&agent, id.clone(), said, input);
+        self.calls.shell_started(&id, command);
+        self.shells.insert(id, agent);
+        self.lives
+            .has_shells(self.shells.values().cloned().collect());
+    }
+
+    fn end_shell(&mut self, id: &str, output: String, is_error: bool) {
+        self.journal.shell_ended(id, output, is_error);
+        self.calls.shell_ended(id);
+        self.lives
+            .has_shells(self.shells.values().cloned().collect());
     }
 
     fn run_command(&mut self, turn: &mut Turn<'_>, agent: String, message: Message) {
@@ -1304,6 +1528,22 @@ impl Thread {
         let Some(agent) = self.agent().filter(|_| self.is_ready()) else {
             return;
         };
+        let is_beside = |of: &String| *of == agent;
+        let shells = self.shells.iter().filter(|(_, of)| is_beside(of));
+        let shells: Vec<String> = shells.map(|(id, _)| id.clone()).collect();
+        for id in shells {
+            let session_id = &self.id;
+            let cancel = Call::new(
+                SHELL_CANCEL,
+                &OfShell {
+                    session_id,
+                    id: &id,
+                },
+            );
+            self.notify(turn, &cancel);
+            self.shells.remove(&id);
+            self.end_shell(&id, SHELL_STOPPED.to_owned(), true);
+        }
         let mut asked = Vec::new();
         for (id, waits) in self.queue.messages(&agent) {
             let request = self.remove(turn, &agent, &id, About::Stop);
@@ -1395,6 +1635,7 @@ impl Thread {
             self.lives.show(&agent, parts);
             self.setups.show(&agent, parts);
             self.surfaces.show(&agent, parts);
+            self.dialogs.show(parts);
             self.calls.show(&self.journal, parts);
             self.queue.show(&agent, parts);
         }
@@ -1415,6 +1656,30 @@ fn answer_picture(turn: &mut Turn<'_>, question: QuestionId, picture: Option<Sho
     let picture = picture.and_then(|picture| from_str(&json(&picture)).ok());
     let answer = picture.ok_or_else(|| NO_PICTURE.to_owned());
     turn.out.answer(question, answer);
+}
+
+#[derive(Serialize)]
+struct ShellOf<'a> {
+    session_id: &'a str,
+    agent: &'a str,
+    id: &'a str,
+    command: &'a str,
+    visible: bool,
+}
+
+#[derive(Serialize)]
+struct OfShell<'a> {
+    session_id: &'a str,
+    id: &'a str,
+}
+
+/// `!command` runs in a shell, and the agent hears of it. It does not with `!!command`.
+fn shell(text: &str) -> Option<(&str, bool)> {
+    let (command, is_visible) = match text.strip_prefix("!!") {
+        Some(hidden) => (hidden, false),
+        None => (text.strip_prefix('!')?, true),
+    };
+    Some((command.trim(), is_visible)).filter(|(command, _)| !command.is_empty())
 }
 
 /// Whether a plugin may have something for a part of the message: `@prefix:value`.
@@ -1448,15 +1713,9 @@ fn pictures(images: Vec<Attachment>) -> Vec<Picture> {
     pictures.collect()
 }
 
-/// Of the [`Screen`](crate::Screen).
-struct Look {
-    is_rich: bool,
-    appearance: Raw,
-}
-
 /// Every thread that somebody looks at, or that still has something to send.
 pub(crate) struct Threads {
-    look: Look,
+    screen: Screen,
     is_awake: bool,
     open: BTreeMap<String, Thread>,
     /// Nobody looks at them any more. They go once the worker has what was sent.
@@ -1468,10 +1727,7 @@ pub(crate) struct Threads {
 impl Threads {
     pub(crate) fn new(start: &Start) -> Self {
         Self {
-            look: Look {
-                is_rich: start.screen.is_rich,
-                appearance: start.screen.appearance.clone(),
-            },
+            screen: start.screen.clone(),
             is_awake: false,
             open: BTreeMap::new(),
             leaving: Vec::new(),
@@ -1487,8 +1743,22 @@ impl Threads {
         let composer = composer.or_insert_with(|| Composer::new(id.clone(), turn.known));
         composer.opens();
         turn.known.open_threads.insert(id.clone());
-        let thread = Thread::new(id.clone(), &self.look);
+        let thread = Thread::new(id.clone(), &self.screen);
         self.open.insert(id, thread);
+    }
+
+    /// Tool output is drawn in another way, also what is on screen already.
+    pub(crate) fn appear(&mut self, turn: &mut Turn<'_>, appearance: Raw) {
+        for thread in self.open.values_mut() {
+            thread.appearance.clone_from(&appearance);
+            if thread.is_ready() {
+                thread.notify(turn, &Call::new(APPEARANCE, &appearance));
+                for (call, asked) in thread.calls.ask_again(&thread.journal) {
+                    thread.ask(turn, &asked, About::Body(call));
+                }
+            }
+        }
+        self.screen.appearance = appearance;
     }
 
     pub(crate) fn leave(&mut self, turn: &mut Turn<'_>, id: &str) {
@@ -1583,8 +1853,10 @@ impl Threads {
     /// Follows the lists, for the threads that wait for something there.
     pub(crate) fn look_around(&mut self, turn: &mut Turn<'_>) {
         if self.is_awake {
-            for thread in self.open.values_mut() {
-                thread.look_around(turn);
+            for (id, thread) in &mut self.open {
+                if let Some(composer) = self.composers.get_mut(id) {
+                    thread.look_around(turn, composer);
+                }
             }
         }
     }
@@ -1736,18 +2008,19 @@ impl Part for Threads {
 #[cfg(test)]
 mod tests {
     use makima_protocol::method::{
-        EDITOR_SAVE, SESSION_CONFIG, SESSION_CONFIGURE, SESSION_INPUT, UI_ACTION, VIEWS, WIN_EVENT,
-        WIN_OPEN,
+        EDITOR_SAVE, REWIND_COMMIT, SESSION_CONFIG, SESSION_CONFIGURE, SESSION_INPUT, UI_ACTION,
+        VIEWS, WIN_EVENT, WIN_OPEN,
     };
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::*;
     use crate::{
-        action::{Action, Written},
+        action::{Action, DialogAction, Written},
         effect::Effect,
         input::Input,
         replay::Replay,
+        view::{Item, ToolState},
     };
 
     const MAIN: StreamId = StreamId(1);
@@ -2193,6 +2466,138 @@ mod tests {
             (&prompt["method"], &prompt["params"]["prompt"][0]["text"]),
             (&json!(SESSION_PROMPT), &json!(EXPANDED))
         );
+    }
+
+    #[test_case("!ls", Some(("ls", true)) ; "for_the_agent")]
+    #[test_case("!! cargo build", Some(("cargo build", false)) ; "for_the_user")]
+    #[test_case("!! ", None ; "nothing")]
+    #[test_case("hello! world", None ; "a_message")]
+    fn what_begins_with_a_mark_runs_in_a_shell(text: &str, expected: Option<(&str, bool)>) {
+        assert_eq!(shell(text), expected);
+    }
+
+    fn tool(effects: &[Effect]) -> Option<(ToolState, Vec<String>)> {
+        let views = Replay::views(effects).into_iter();
+        let items = views.filter_map(|view| match view {
+            View::Thread {
+                part: ThreadPart::Items { items, .. },
+                ..
+            } => Some(items.clone()),
+            _ => None,
+        });
+        let mut tools = items.flatten().filter_map(|item| match item {
+            Item::Tool { state, lines, .. } => Some((state, lines)),
+            _ => None,
+        });
+        tools.next()
+    }
+
+    #[test]
+    fn a_command_of_the_user_stays_where_it_is() {
+        let mut replay = ready();
+        let message = |id: &str, role: &str| {
+            let content = json!([{ "type": "text", "text": id }]);
+            let message = json!({ "role": role, "content": content });
+            json!({ "t": "msg", "id": id, "agent": ROOT, "d": message })
+        };
+        let records = [message("one", "user"), message("two", "assistant")];
+        let say = |replay: &mut Replay, method: &str, params: Value| {
+            let effects = replay.says(WORKER, &json!({ "method": method, "params": params }));
+            let effects = drawn(replay, effects);
+            let views = Replay::views(&effects).into_iter();
+            let parts = views.filter_map(|view| match view {
+                View::Thread {
+                    part: ThreadPart::Items { total, at, items },
+                    ..
+                } => Some((total, at, items.len())),
+                _ => None,
+            });
+            parts.collect::<Vec<_>>()
+        };
+        for (ord, record) in (1..).zip(records) {
+            say(
+                &mut replay,
+                JOURNAL,
+                json!({ "ord": ord, "record": record }),
+            );
+        }
+        write(&mut replay, "!make");
+        let effects = compose(&mut replay, ComposeAction::Send);
+        let run = Replay::written(&effects, WORKER).remove(0);
+        drawn(&mut replay, effects);
+        let id = &run["params"]["id"];
+        let news = |news: Value| json!({ "session_id": THREAD, "id": id, "news": news });
+        let output = news(json!({ "type": "output", "content": "one" }));
+        assert_eq!(say(&mut replay, SHELL_NEWS, output), [(4, 3, 1)]);
+        let done = news(json!({ "type": "done", "output": "one", "is_error": false }));
+        assert_eq!(say(&mut replay, SHELL_NEWS, done), [(4, 3, 1)]);
+    }
+
+    #[test_case(false ; "until_it_ends")]
+    #[test_case(true ; "until_it_is_stopped")]
+    fn a_command_of_the_user_runs_beside_the_agent(is_stopped: bool) {
+        let mut replay = ready();
+        write(&mut replay, "! make");
+        let effects = compose(&mut replay, ComposeAction::Send);
+        let run = Replay::written(&effects, WORKER).remove(0);
+        assert_eq!(run["method"], SHELL_RUN);
+        assert_eq!(
+            (&run["params"]["command"], &run["params"]["visible"]),
+            (&json!("make"), &json!(true))
+        );
+        let effects = drawn(&mut replay, effects);
+        assert_eq!(tool(&effects), Some((ToolState::Running, Vec::new())));
+        let mut says = |news: Value| {
+            let params = json!({ "session_id": THREAD, "id": run["params"]["id"], "news": news });
+            let effects = replay.says(WORKER, &json!({ "method": SHELL_NEWS, "params": params }));
+            tool(&drawn(&mut replay, effects))
+        };
+        let printed = says(json!({ "type": "output", "content": "one" }));
+        assert_eq!(printed, Some((ToolState::Running, vec!["one".to_owned()])));
+        if is_stopped {
+            let effects = replay.give(act(ThreadAction::Stop));
+            assert_eq!(methods(&effects, WORKER)[0], SHELL_CANCEL);
+            let shown = tool(&drawn(&mut replay, effects)).unwrap();
+            assert_eq!(shown.0, ToolState::Failed);
+        } else {
+            let ended = says(json!({ "type": "done", "output": "two", "is_error": false }));
+            assert_eq!(ended, Some((ToolState::Done, vec!["two".to_owned()])));
+        }
+    }
+
+    #[test]
+    fn whoever_goes_back_has_the_prompt_in_the_field_again() {
+        let mut replay = ready();
+        let effects = replay.give(act(ThreadAction::Rewind));
+        let mut last = effects;
+        let offer = json!({ "rewind": 1, "targets": [{ "type": "prompt", "text": TEXT }] });
+        for answered in [Value::Null, offer] {
+            let asked = Replay::written(&last, WORKER).remove(0);
+            last = replay.says(WORKER, &answer(asked["id"].as_u64().unwrap(), &answered));
+        }
+        let effects = drawn(&mut replay, last);
+        let id = Replay::views(&effects).iter().find_map(|view| match view {
+            View::Thread {
+                part: ThreadPart::Dialog(Some(dialog)),
+                ..
+            } => Some(dialog.id),
+            _ => None,
+        });
+        let choose = ThreadAction::Dialog {
+            id: id.unwrap(),
+            act: DialogAction::Choose { option: 0 },
+        };
+        let effects = replay.give(act(choose));
+        let commit = Replay::written(&effects, WORKER).remove(0);
+        assert_eq!(commit["method"], REWIND_COMMIT);
+        let forked = json!({ "type": "forked", "draft": TEXT });
+        let effects = replay.says(WORKER, &answer(commit["id"].as_u64().unwrap(), &forked));
+        let effects = drawn(&mut replay, effects);
+        let is_back = |view: &View| {
+            matches!(view, View::Thread { part: ThreadPart::Draft(draft), .. }
+                if draft.field.text == TEXT)
+        };
+        assert!(Replay::views(&effects).iter().any(is_back));
     }
 
     #[test]
