@@ -5,6 +5,7 @@ use std::mem;
 use std::sync::Arc;
 
 use makima_agent::{AgentId, AgentManagerHandle, AgentRef};
+use makima_protocol::session::Handover;
 use makima_protocol::view;
 use serde::Serialize;
 use serde_json::Value;
@@ -13,12 +14,12 @@ use super::branches::Branches;
 use super::convert::{session_view, wire_agent_view, wire_session_view};
 use crate::tool_calls::ToolCalls;
 use crate::{
-    AGENT_VIEW_CHANGED, AgentView, AgentViewEntry, EventHandle, SESSION_VIEW_CHANGED, SessionView,
-    ViewSnapshot,
+    AGENT_VIEW_CHANGED, AgentView, AgentViewEntry, DaemonStatus, DaemonView, EventHandle,
+    SESSION_VIEW_CHANGED, SessionView, ViewSnapshot,
 };
 
 /// One session as the frontend shows it, with its chats. The worker fills in
-/// the git branch.
+/// the git branch, and whether a daemon has its session.
 #[derive(Clone)]
 pub struct FrontendSession {
     pub view: Arc<SessionView>,
@@ -57,6 +58,34 @@ pub(super) fn decode_views(views: view::ViewSnapshot) -> Vec<FrontendSession> {
         .collect()
 }
 
+/// What the worker knows by itself, whichever client the views are from.
+pub(super) struct OwnFacts<'a> {
+    pub(super) branches: &'a Branches,
+    /// Of the worker's own sessions. The others are as the client says.
+    pub(super) handover: Option<Arc<Handover>>,
+}
+
+impl OwnFacts<'_> {
+    fn fill(&self, view: &mut SessionView, is_own: bool) {
+        view.branch = self.branches.of(&view.cwd).map(str::to_owned);
+        if let Some(handover) = self.handover.as_deref().filter(|_| is_own) {
+            view.daemon = daemon_view(handover);
+        }
+    }
+}
+
+fn daemon_view(handover: &Handover) -> Option<DaemonView> {
+    let (status, waiting_for) = match handover {
+        Handover::None => return None,
+        Handover::Pending { waiting_for } => (DaemonStatus::Pending, waiting_for.clone()),
+        Handover::Done => (DaemonStatus::Attached, Vec::new()),
+    };
+    Some(DaemonView {
+        status,
+        waiting_for,
+    })
+}
+
 /// The views plugins see now, to tell which of the next ones changed.
 #[derive(Default)]
 pub(super) struct ViewPublisher {
@@ -82,7 +111,7 @@ impl ViewPublisher {
         host: &EventHandle,
         sessions: Vec<FrontendSession>,
         calls: &ToolCalls,
-        branches: &Branches,
+        facts: &OwnFacts<'_>,
     ) {
         let mut events = Vec::new();
         for gone in self.sessions.extract_if(.., |published| {
@@ -103,22 +132,22 @@ impl ViewPublisher {
                 previous,
                 session,
                 manager,
-                branches,
+                facts,
                 &mut events,
             ));
         }
         self.announce(host, events);
     }
 
-    /// Publishes the sessions again whose branch is another now.
-    pub(super) fn update_branches(&mut self, host: &EventHandle, branches: &Branches) {
+    /// Publishes the sessions again of which {facts} say something else now.
+    pub(super) fn update_facts(&mut self, host: &EventHandle, facts: &OwnFacts<'_>) {
         let mut events = Vec::new();
-        for PublishedSession { view, .. } in &mut self.sessions {
-            let branch = branches.of(&view.cwd);
-            if view.branch.as_deref() == branch {
+        for PublishedSession { view, manager, .. } in &mut self.sessions {
+            let before = Arc::clone(view);
+            facts.fill(Arc::make_mut(view), manager.is_some());
+            if *view == before {
                 continue;
             }
-            Arc::make_mut(view).branch = branch.map(str::to_owned);
             events.extend(view_event(SESSION_VIEW_CHANGED, None, &**view));
         }
         if !events.is_empty() {
@@ -176,14 +205,14 @@ impl PublishedSession {
         previous: Option<Self>,
         next: FrontendSession,
         manager: Option<AgentManagerHandle>,
-        branches: &Branches,
+        facts: &OwnFacts<'_>,
         events: &mut Vec<ViewEvent>,
     ) -> Self {
         let FrontendSession {
             mut view,
             agents: shown,
         } = next;
-        Arc::make_mut(&mut view).branch = branches.of(&view.cwd).map(str::to_owned);
+        facts.fill(Arc::make_mut(&mut view), manager.is_some());
         if previous
             .as_ref()
             .is_none_or(|previous| previous.view != view)

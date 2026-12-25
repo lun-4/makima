@@ -257,7 +257,7 @@ enum Wake {
     Client(usize, ClientWake),
     Fed(Fed),
     Usage(UsageNews),
-    BranchRead,
+    FactsChanged,
     Disk(DiskNews),
     Notice(WorkerNotice),
 }
@@ -461,7 +461,7 @@ impl Worker {
                 Wake::Fed(Fed::Done) => {}
                 Wake::Fed(Fed::Closed { session_id, by }) => self.end_followers(&session_id, by),
                 Wake::Usage(news) => self.usage.handle(news),
-                Wake::BranchRead => self.bridge.show_branches(),
+                Wake::FactsChanged => self.bridge.show_facts(),
                 Wake::Disk(news) => logged(self.on_disk(news), "an edit did not encode"),
                 Wake::Notice(notice) => {
                     logged(
@@ -580,8 +580,8 @@ impl Worker {
                         }),
                         or(
                             async {
-                                bridge.branch_read().await;
-                                Wake::BranchRead
+                                bridge.facts_changed().await;
+                                Wake::FactsChanged
                             },
                             async { Wake::Notice(sessions.notice().await) },
                         ),

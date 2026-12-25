@@ -429,7 +429,7 @@ pub(super) fn pushed_by_host(sessions: &SessionHost) -> Vec<Box<dyn Pushed>> {
 }
 
 /// Resolves once {published} holds another value than {seen}.
-async fn changed_since<T>(published: &Published<T>, seen: Option<&Arc<T>>) {
+pub(super) async fn changed_since<T>(published: &Published<T>, seen: Option<&Arc<T>>) {
     loop {
         let changed = published.changed();
         let current = published.load_full();

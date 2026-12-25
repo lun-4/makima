@@ -27,6 +27,7 @@ use super::call::HostBridge;
 use super::*;
 use crate::bundle::BUNDLE;
 use crate::runtime::Request;
+use crate::session_host::{Custody, DaemonDoor, DaemonLink, Successor};
 use crate::test_support::{HANG_GUARD, hostless_handle, poll_until};
 use crate::{
     AGENT_VIEW_CHANGED, AgentView, CompletionCtx, HostNotice, ItemSpec, KeymapTarget, MessageLabel,
@@ -36,6 +37,7 @@ use crate::{
 
 const SESSION: &str = "session";
 const EVENT: &str = "Custom";
+const ELSEWHERE: &str = "elsewhere";
 const LAST_EVENT: &str = "Last";
 const TITLE: &str = "title";
 const BRANCH: &str = "main";
@@ -75,12 +77,17 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(SessionHost::default())
+    }
+
+    fn with(sessions: SessionHost) -> Self {
         let (tx, requests) = flume::unbounded();
         let (host, actions) = flume::unbounded();
         let end = HostEnd {
             events: hostless_handle(tx.clone(), tx),
             ..HostEnd::from(actions)
-        };
+        }
+        .with_sessions(sessions);
         let loopback = Loopback::spawn(end).unwrap();
         Self {
             port: loopback.port(),
@@ -628,6 +635,63 @@ fn a_session_view_follows_its_branch() {
         "the branch of the directory before is not this one's"
     );
     assert_eq!(fixture.next_session_view(), on_branch(&moved.view, BRANCH));
+}
+
+struct NoDaemon;
+
+impl DaemonDoor for NoDaemon {
+    fn knock(&self, _: &str) -> Result<Box<dyn Successor>, String> {
+        Err(REFUSAL.into())
+    }
+}
+
+/// Only a makima whose own tab this is knows of the daemon, and another client
+/// may be the last one that did something.
+#[test]
+fn the_daemon_shows_whichever_client_the_views_are_from() {
+    let custody = Arc::<Custody>::default();
+    let sessions = SessionHost::default();
+    sessions.link_daemon(DaemonLink {
+        custody: Arc::clone(&custody),
+        door: Arc::new(NoDaemon),
+        leave: Box::new(|_| {}),
+        leave_with: Box::new(|_| {}),
+    });
+    let fixture = Fixture::with(sessions);
+    let (_manager, root) = root();
+    fixture.open(&root);
+    let another = FrontendSession {
+        view: Arc::new(SessionView {
+            session_id: ELSEWHERE.into(),
+            focused: false,
+            ..SessionView::default()
+        }),
+        agents: Vec::new(),
+    };
+    fixture
+        .port
+        .publish_views(vec![session(TITLE, &[]), another.clone()]);
+    for _ in 0..2 {
+        assert_eq!(fixture.next_session_view()["daemon"], Value::Null);
+    }
+
+    custody.owner_came();
+    let shown = fixture.next_session_view();
+    assert_eq!(shown["session_id"], json!(SESSION));
+    assert_eq!(shown["daemon"]["status"], json!("attached"));
+
+    fixture
+        .port
+        .publish_views(vec![session(EXPANDED, &[]), another]);
+    let shown = fixture.next_session_view();
+    assert_eq!(shown["title"], json!(EXPANDED));
+    assert_eq!(shown["daemon"]["status"], json!("attached"));
+    fixture.port.fire_autocmd(LAST_EVENT, Value::Null);
+    assert_eq!(
+        fixture.next_autocmd().0,
+        LAST_EVENT,
+        "the other one is of another worker"
+    );
 }
 
 /// A repository whose `HEAD` is a pipe, so that reading it hangs.
