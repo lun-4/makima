@@ -1,12 +1,20 @@
+use std::time::{Duration, Instant};
+
 use crossterm::event::{
-    Event, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
+use makima_domain::id::MakimaId;
 
 use crate::app::{App, Msg};
 
 use crate::terminal;
 
 use super::EventLoop;
+
+/// How long a tab and its chat must have been in front before an Enter answers
+/// a question there. An Enter before that was likely a second press of the one
+/// that switched.
+pub(super) const ENTER_PAUSE: Duration = Duration::from_millis(500);
 
 pub(super) fn assign_session_focus(outgoing: &mut App, focused: &mut usize, next: usize) {
     if *focused != next {
@@ -82,7 +90,9 @@ impl EventLoop<'_> {
         while let Some(ev) = pending.take() {
             self.sync_orchestration();
             let (msg, leftover) = self.translate(ev);
-            if let Some(msg) = msg {
+            if let Some(msg) = msg
+                && !self.ignores_early_enter(&msg)
+            {
                 let actions = self.sessions[self.focused].update(msg);
                 self.dispatch(self.focused, actions);
                 if self.sessions[self.focused].app.take_pending_bell() {
@@ -91,6 +101,43 @@ impl EventLoop<'_> {
             }
             pending = leftover;
         }
+    }
+
+    fn front_chat(&self) -> (MakimaId, usize) {
+        let runtime = &self.sessions[self.focused];
+        (runtime.id(), runtime.app.active_chat)
+    }
+
+    /// Called after each frame, which is the one place that every way to
+    /// another tab or chat leads to. A slow first frame does not use up the
+    /// pause this way.
+    pub(super) fn note_drawn_chat(&mut self) {
+        let front = self.front_chat();
+        if self.drawn_chat.is_none_or(|(drawn, _)| drawn != front) {
+            self.drawn_chat = Some((front, Instant::now()));
+        }
+    }
+
+    /// Whether {msg} is an Enter for a question less than [`ENTER_PAUSE`] after
+    /// a switch to another tab or chat. Such an Enter starts the pause again,
+    /// or the repeats of a held key would answer as soon as it is over. A key
+    /// whose first repeat comes later than that looks like a new press.
+    fn ignores_early_enter(&mut self, msg: &Msg) -> bool {
+        let is_enter = matches!(
+            msg,
+            Msg::Key(key) if key.code == KeyCode::Enter && key.modifiers.is_empty()
+        );
+        if !is_enter || !self.focused_app().question_has_keys() {
+            return false;
+        }
+        let front = self.front_chat();
+        let ignored = self
+            .drawn_chat
+            .is_none_or(|(drawn, since)| drawn != front || since.elapsed() < ENTER_PAUSE);
+        if ignored {
+            self.drawn_chat = None;
+        }
+        ignored
     }
 
     pub(super) fn translate(&mut self, raw: Event) -> (Option<Msg>, Option<Event>) {
