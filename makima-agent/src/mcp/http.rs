@@ -22,6 +22,7 @@ use tracing::{info, warn};
 pub(super) const MAX_REDIRECTS: u32 = 10;
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+const BEARER: &str = "Bearer ";
 const INITIALIZE_METHOD: &str = "initialize";
 const PROTOCOL_VERSION_KEY: &str = "protocolVersion";
 const CT_JSON: &str = "application/json";
@@ -72,7 +73,7 @@ impl HttpTransport {
             .and_then(|k| headers.remove(&k))
             .or_else(|| {
                 let tokens = load_mcp_auth(storage.as_ref()?, name, url)?.tokens?;
-                Some(format!("Bearer {}", tokens.access))
+                Some(format!("{BEARER}{}", tokens.access))
             });
 
         Ok(Self {
@@ -189,9 +190,11 @@ impl HttpTransport {
             return guard.clone();
         }
 
-        match oauth::silent_refresh(storage, &self.name, &self.url).await {
+        let refused = used.and_then(|header| header.strip_prefix(BEARER));
+        let refused = refused.unwrap_or_default();
+        match oauth::silent_refresh(storage, &self.name, &self.url, refused).await {
             Ok(Some(data)) => {
-                let header = format!("Bearer {}", data.tokens?.access);
+                let header = format!("{BEARER}{}", data.tokens?.access);
                 *guard = Some(header.clone());
 
                 info!(server = %self.name, "MCP OAuth token refreshed after 401");
@@ -737,6 +740,43 @@ mod tests {
         let tokens = saved.tokens.unwrap();
         assert_eq!(tokens.access, "new-token");
         assert_eq!(tokens.refresh, "r1");
+    }
+
+    /// Every tab and thread is a process with a transport of its own, and the
+    /// server takes a refresh token once.
+    #[test]
+    fn processes_do_not_spend_the_same_refresh_token() {
+        const PROCESSES: usize = 2;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let refreshed = Arc::new(AtomicUsize::new(0));
+        let spent = Arc::clone(&refreshed);
+        let base = spawn_server(|base| {
+            move |req: &Req| {
+                if req.path == "/token" && spent.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return (400, r#"{"error":"invalid_grant"}"#.into());
+                }
+                if let Some(resp) = oauth_routes(&base, req) {
+                    return resp;
+                }
+                match req.auth.as_deref() {
+                    Some(NEW_BEARER) => (200, rpc_ok(1)),
+                    _ => (401, String::new()),
+                }
+            }
+        });
+        let url = format!("{base}/mcp");
+        save_mcp_auth(&storage, "srv", &stored_auth(&url, "old-token", "r1")).unwrap();
+        let transports: Vec<_> = (0..PROCESSES)
+            .map(|_| transport_with(&url, HashMap::new(), Some(storage.clone())))
+            .collect();
+
+        for transport in &transports {
+            let result = smol::block_on(transport.send_request("tools/list", None));
+            assert_eq!(result.unwrap(), json!({"ok": true}));
+        }
+
+        assert_eq!(refreshed.load(Ordering::SeqCst), 1);
     }
 
     #[test]
