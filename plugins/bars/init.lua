@@ -1,7 +1,7 @@
 -- Fills makima's top and bottom bars from the frontend's views: the model,
 -- settings, figures and mode of the chat on screen at the bottom, and the
--- badge, tasks hint, notices, permission and working directory of its
--- session on top.
+-- agent breadcrumb, active agents, notices, permission and working directory
+-- of its session on top.
 --
 -- It keeps items for every chat and session, scoped to them, so the bars
 -- follow focus without a round trip. Each view event publishes its changes
@@ -10,11 +10,13 @@
 local items = require("bars_items")
 
 local ID_SEPARATOR = "/"
+local CHAT_GONE = "Agent chat is unavailable"
 
 local home = makima.uv.os_homedir()
--- Views by session id, and `{ view, ref }` by agent id.
+-- Views by session id and by agent id, and each agent's `AgentRef`.
 local sessions = {}
 local agents = {}
+local refs = {}
 -- The item ids shown for each session or agent id.
 local shown = {}
 local clicks = {}
@@ -23,6 +25,25 @@ local function click(id, action)
   clicks[id] = clicks[id] or function()
     makima.ui.action(action, { anchor = id })
   end
+  return clicks[id]
+end
+
+-- A click on a breadcrumb segment switches to its {agent}'s chat, as a click
+-- on a row of the task switcher does. The chat already open has nowhere to
+-- go, so its segment toggles the switcher. The agent or the session can have
+-- closed since the frame that was clicked.
+local function click_segment(id, session_id)
+  clicks[id] = clicks[id]
+    or function(agent)
+      local session, ref = sessions[session_id], refs[agent]
+      if not session or not ref then
+        makima.notify(CHAT_GONE, "warn")
+      elseif agent == session.active_agent then
+        makima.ui.action("tasks", { anchor = id })
+      else
+        makima.ui.focus_agent(ref)
+      end
+    end
   return clicks[id]
 end
 
@@ -36,6 +57,8 @@ local function stage(batch, owner, built, scope)
     local action = items.ACTIONS[name]
     if action then
       item.on_click = click(id, action)
+    elseif items.BREADCRUMB[name] then
+      item.on_click = click_segment(id, owner)
     end
     batch[id] = item
     now[id] = true
@@ -49,17 +72,15 @@ local function stage(batch, owner, built, scope)
   shown[owner] = next(now) and now or nil
 end
 
-local function stage_agent(batch, agent)
-  if agent.ref then
-    local view = agent.view
-    stage(batch, view.agent, items.agent_items(view, sessions[view.session_id]), { agent = agent.ref })
+local function stage_agent(batch, view)
+  local ref = refs[view.agent]
+  if ref then
+    stage(batch, view.agent, items.agent_items(view, sessions[view.session_id]), { agent = ref })
   end
 end
 
 local function stage_session(batch, session)
-  local active = agents[session.active_agent]
-  local built = items.session_items(session, active and active.view, home)
-  stage(batch, session.session_id, built, { session = session.session_id })
+  stage(batch, session.session_id, items.session_items(session, agents, home), { session = session.session_id })
 end
 
 local function publish(batch)
@@ -79,8 +100,9 @@ local function on_session(view)
     sessions[id] = nil
     stage(batch, id, {})
     for agent_id, agent in pairs(agents) do
-      if agent.view.session_id == id then
+      if agent.session_id == id then
         agents[agent_id] = nil
+        refs[agent_id] = nil
         stage(batch, agent_id, {})
       end
     end
@@ -91,7 +113,7 @@ local function on_session(view)
   stage_session(batch, view)
   if not old or old.input_prefix ~= view.input_prefix or old.restoring ~= view.restoring then
     for _, agent in pairs(agents) do
-      if agent.view.session_id == id then
+      if agent.session_id == id then
         stage_agent(batch, agent)
       end
     end
@@ -102,18 +124,24 @@ end
 local function on_agent(view, handle)
   local id = view.agent
   local batch = {}
+  local old = agents[id]
   if view.closed then
     agents[id] = nil
+    refs[id] = nil
     stage(batch, id, {})
-    return publish(batch)
+  else
+    agents[id] = view
+    refs[id] = handle and handle:ref() or refs[id]
+    stage_agent(batch, view)
   end
-  local agent = agents[id] or {}
-  agent.view = view
-  agent.ref = handle and handle:ref() or agent.ref
-  agents[id] = agent
-  stage_agent(batch, agent)
   local session = sessions[view.session_id]
-  if session and session.active_agent == id then
+  -- What the breadcrumb and the count read of an agent.
+  local seen = old
+    and not view.closed
+    and old.name == view.name
+    and old.status == view.status
+    and old.parent == view.parent
+  if session and not seen then
     stage_session(batch, session)
   end
   publish(batch)
@@ -123,7 +151,8 @@ for _, view in ipairs(makima.ui.session_views() or {}) do
   sessions[view.session_id] = view
 end
 for _, entry in ipairs(makima.ui.agent_views() or {}) do
-  agents[entry.view.agent] = { view = entry.view, ref = entry.agent }
+  agents[entry.view.agent] = entry.view
+  refs[entry.view.agent] = entry.agent
 end
 local seed = {}
 for _, agent in pairs(agents) do

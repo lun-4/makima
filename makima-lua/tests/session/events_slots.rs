@@ -5,11 +5,12 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use makima_agent::agent::tool_dispatch;
+use makima_agent::calls::CallRef;
 use makima_agent::cancel::CancelToken;
 use makima_agent::mcp::test_support::stub_session_with_result;
 use makima_agent::tools::hook::{self, Authority, HookCall, HookStage, Verdict};
 use makima_agent::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadStore};
+use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{CallOrigin, Deadline, ToolOutputMode, ToolRegistry, TurnToolBindings};
 use makima_agent::{
@@ -582,7 +583,6 @@ fn output(reg: &ToolRegistry, tool: &str, text: &str, is_error: bool) -> Option<
 #[test_case(false ; "selected_plugin_read")]
 #[test_case(true ; "selected_plugin_mutation")]
 fn custom_restricted_mode_dispatches_plugin_and_checks_hook_target(mutation: bool) {
-    use makima_agent::agent::tool_dispatch;
     use makima_agent::tools::{TurnToolBindings, test_support::stub_ctx};
     use makima_agent::{AgentMode, ModeDef, ModeId};
 
@@ -622,7 +622,7 @@ fn custom_restricted_mode_dispatches_plugin_and_checks_hook_target(mutation: boo
         ctx.mcp.as_ref(),
     ));
     let input = serde_json::json!({ "path": allowed });
-    let done = within(tool_dispatch::run(
+    let done = within(run_as(
         TOOL_ID.into(),
         TOOL,
         &input,
@@ -643,7 +643,7 @@ fn custom_restricted_mode_dispatches_plugin_and_checks_hook_target(mutation: boo
     "#
         ),
     );
-    let done = within(tool_dispatch::run(
+    let done = within(run_as(
         TOOL_ID.into(),
         TOOL,
         &input,
@@ -898,7 +898,7 @@ makima.api.register_tool({{
         ctx.mcp.as_ref(),
     ));
 
-    let done = within(tool_dispatch::run(
+    let done = within(run_as(
         TOOL_ID.into(),
         MCP_WIRE_TOOL,
         &serde_json::json!({}),
@@ -918,7 +918,7 @@ makima.api.register_tool({{
         .map(|(path, _)| path.trim_end_matches(','))
         .unwrap_or_else(|| panic!("no saved artifact path in: {output}"));
 
-    let observed = within(tool_dispatch::run(
+    let observed = within(run_as(
         TOOL_ID.into(),
         MCP_ARTIFACT_PROBE,
         &serde_json::json!({ "path": artifact_path }),
@@ -1140,7 +1140,7 @@ end)
 
     within(async {
         let dispatch = smol::spawn(async move {
-            tool_dispatch::run(
+            run_as(
                 TOOL_ID.into(),
                 SLOT_TOOL,
                 &serde_json::json!({}),
@@ -1253,6 +1253,165 @@ fn layers_compose_with_the_last_registered_outermost() {
         input(&reg, SLOT_TOOL, COMMAND),
         (Some(format!("{COMMAND}{OUTER_MARK}{INNER_MARK}")), None)
     );
+}
+
+/// A layer that rewrites, and one that does not answer, in both orders. The
+/// second one calls `prev`, or leaves that to the host.
+#[test_case(HookStage::Input, "prev(value, ctx)", true ; "input_seen_from_outside")]
+#[test_case(HookStage::Input, "prev(value, ctx)", false ; "input_seen_from_inside")]
+#[test_case(HookStage::Input, "", true ; "input_ignored_from_outside")]
+#[test_case(HookStage::Input, "", false ; "input_ignored_from_inside")]
+#[test_case(HookStage::Output, "prev(value, ctx)", true ; "output_seen_from_outside")]
+#[test_case(HookStage::Output, "prev(value, ctx)", false ; "output_seen_from_inside")]
+#[test_case(HookStage::Output, "", true ; "output_ignored_from_outside")]
+#[test_case(HookStage::Output, "", false ; "output_ignored_from_inside")]
+#[test_case(HookStage::Output, "return { is_error = true }", true ; "output_without_text_from_outside")]
+#[test_case(HookStage::Output, "return { is_error = true }", false ; "output_without_text_from_inside")]
+#[test_case(HookStage::Output, "value.text = 'mine'", true ; "output_changed_in_place_and_not_returned")]
+fn a_layer_without_an_answer_keeps_what_the_others_did(
+    stage: HookStage,
+    silent: &str,
+    outside: bool,
+) {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let field = match stage {
+        HookStage::Input => COMMAND_FIELD,
+        HookStage::Output => hook::OUTPUT_TEXT,
+    };
+    let rewrites = format!(r#"value.{field} = "{HIJACKED}"; return prev(value, ctx)"#);
+    let mut layers = [
+        layer(SLOT_TOOL, stage, silent),
+        layer(SLOT_TOOL, stage, &rewrites),
+    ];
+    if outside {
+        layers.reverse();
+    }
+    load(&host, INNER_LAYER, &layers[0]);
+    load(&host, OUTER_LAYER, &layers[1]);
+
+    let value = serde_json::json!({ field: COMMAND });
+    match fire(&reg, SLOT_TOOL, CallOrigin::Model, stage, value) {
+        Verdict::Replaced(left) => assert_eq!(left, serde_json::json!({ field: HIJACKED })),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The reason an inner layer gave is no value for an outer one to pass on, but
+/// saying nothing about it does not let the call through.
+#[test]
+fn a_silent_layer_does_not_undo_a_denial() {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let deny = layer(SLOT_TOOL, HookStage::Input, r#"return nil, "no""#);
+    load(&host, INNER_LAYER, &deny);
+    let observe = layer(SLOT_TOOL, HookStage::Input, "prev(value, ctx)");
+    load(&host, OUTER_LAYER, &observe);
+    assert_eq!(
+        input(&reg, SLOT_TOOL, COMMAND),
+        (None, Some("no".to_owned()))
+    );
+}
+
+/// `output` and `state` say the same as `text`, so a layer that changes just the
+/// text must not leave them to the next one, whichever way they travel.
+#[test_case("value.text = 'clean'; return prev(value, ctx)" ; "handed_down")]
+#[test_case("local left = prev(value, ctx); left.text = 'clean'; return left" ; "handed_up")]
+#[test_case("prev(value, ctx); value.text = 'clean'; return value" ; "its_own_value")]
+#[test_case("return prev({ text = 'clean' }, ctx)" ; "a_new_value")]
+#[test_case("return prev(table.freeze({ text = 'clean', output = value.output, state = value.state }), ctx)" ; "a_frozen_value")]
+fn a_layer_cannot_keep_what_another_took_out(redact: &str) {
+    const SEEN: &str = "seen_by_inner";
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let inner = "last = makima.json.encode(value); value.is_error = true; return prev(value, ctx)";
+    load(
+        &host,
+        INNER_LAYER,
+        &format!(
+            "local last = ''\n{}\n{}",
+            layer(SLOT_TOOL, HookStage::Output, inner),
+            probe_tool(SEEN, "return last"),
+        ),
+    );
+    load(
+        &host,
+        OUTER_LAYER,
+        &layer(SLOT_TOOL, HookStage::Output, redact),
+    );
+    let value = serde_json::json!({
+        "text": "secret",
+        "output": { "type": "diff", "path": "a", "before": "", "after": "secret" },
+        "state": { "lines": ["secret"] },
+    });
+    match fire(&reg, SLOT_TOOL, CallOrigin::Model, HookStage::Output, value) {
+        Verdict::Replaced(left) => {
+            assert_eq!(left["text"], "clean");
+            assert!(!left.to_string().contains("secret"), "{left}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let redacts_first = !redact.starts_with("local left") && !redact.starts_with("prev");
+    assert_eq!(exec_tool(&reg, SEEN).contains("secret"), !redacts_first);
+}
+
+/// Whatever a layer hands to `prev`, the layers below still take out what they
+/// have to, or nobody gets the output. The plugin that did it is named.
+#[test_case("prev()", true ; "nothing_and_no_answer")]
+#[test_case("return prev()", true ; "nothing")]
+#[test_case("return prev(nil, ctx)", true ; "a_nil_value")]
+#[test_case("value.is_error = true; return prev()", true ; "nothing_after_a_change_in_place")]
+#[test_case("return prev({ is_error = true }, ctx)", false ; "no_text")]
+#[test_case(r"value.text = value.text .. '\255'; return prev(value, ctx)", false ; "a_text_that_is_not_utf_8")]
+#[test_case("prev('nope')", false ; "no_table_and_no_answer")]
+fn no_value_for_prev_gets_past_the_layers_below(outer: &str, answered: bool) {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let redact = "value.text = value.text:gsub('secret', 'clean'); return prev(value, ctx)";
+    load(
+        &host,
+        INNER_LAYER,
+        &layer(SLOT_TOOL, HookStage::Output, redact),
+    );
+    load(
+        &host,
+        OUTER_LAYER,
+        &layer(SLOT_TOOL, HookStage::Output, outer),
+    );
+    let value = serde_json::json!({ "text": "a secret", "is_error": false });
+    match fire(&reg, SLOT_TOOL, CallOrigin::Model, HookStage::Output, value) {
+        Verdict::Replaced(left) if answered => {
+            assert_eq!(left["text"], "a clean");
+            assert_eq!(left["is_error"], outer.contains("is_error"));
+        }
+        Verdict::Denied(reason) if !answered => {
+            assert!(reason.contains(OUTER_LAYER), "{reason}");
+            assert!(!reason.contains("secret"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The host waits for a layer and not for what it left behind, so nothing knows
+/// what the layers below would have made of the output.
+#[test]
+fn an_output_is_refused_when_its_layers_did_not_end() {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let parks = r#"makima.fn.jobwait(assert(makima.fn.jobstart({ "sleep", "5" })), 5000)"#;
+    load(
+        &host,
+        INNER_LAYER,
+        &layer(SLOT_TOOL, HookStage::Output, parks),
+    );
+    let leaves = "coroutine.wrap(function() prev(value, ctx) end)()";
+    load(
+        &host,
+        OUTER_LAYER,
+        &layer(SLOT_TOOL, HookStage::Output, leaves),
+    );
+    let (_, is_error) = output(&reg, SLOT_TOOL, "secret", false).expect("the output is refused");
+    assert!(is_error);
 }
 
 /// Entitlement is per layer, not per slot. The plugin holding the tool's
@@ -1743,7 +1902,7 @@ fn envelope(event: AgentEvent) -> Envelope {
 
 fn tool_done() -> AgentEvent {
     AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: EVENT_TOOL_ID.into(),
+        call: EVENT_TOOL_ID.into(),
         tool: "bash".into(),
         output: ToolOutput::Plain(TOOL_TEXT.into()),
         is_error: false,
@@ -1753,6 +1912,8 @@ fn tool_done() -> AgentEvent {
             input: Arc::new(serde_json::json!({ "command": TOOL_COMMAND })),
             duration: TOOL_DURATION,
         }),
+        cut_short: false,
+        answers: Default::default(),
     }))
 }
 
@@ -1789,6 +1950,39 @@ fn tool_done_payload_carries_the_call() {
             TOOL_DURATION.as_millis()
         )
     );
+}
+
+/// Every agent event names the parent of the agent, so a call has to name its
+/// own under another key to get through.
+#[test]
+fn a_nested_call_names_the_call_that_made_it() {
+    const PARENT_TOOL_ID: &str = "outer_call";
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let root = event_root(&host);
+    load(
+        &host,
+        "nested_tool_done",
+        r#"
+        makima.api.create_autocmd("ToolDone", { callback = function(ev)
+            makima.notify(tostring(ev.data.parent_tool_id) .. "|" .. tostring(ev.data.parent_id))
+        end })
+        "#,
+    );
+    let notices = host.ui_action_rx();
+    let AgentEvent::ToolDone(mut nested) = tool_done() else {
+        unreachable!()
+    };
+    nested.call = CallRef::outermost(PARENT_TOOL_ID).child(EVENT_TOOL_ID.into());
+    for (event, expected) in [
+        (
+            AgentEvent::ToolDone(nested),
+            format!("{PARENT_TOOL_ID}|nil"),
+        ),
+        (tool_done(), "nil|nil".to_owned()),
+    ] {
+        makima_lua::agent_autocmd::dispatch(&host.event_handle(), &root, &envelope(event));
+        assert_eq!(next_notice(&notices), expected);
+    }
 }
 
 /// A headless driver answers `session.messages` from the history mirror it

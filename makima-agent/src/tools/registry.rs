@@ -14,6 +14,7 @@ use makima_config::Permission;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use makima_domain::calls::ChildCalls;
 use makima_domain::id::SessionRef;
 
 use crate::template::Vars;
@@ -283,6 +284,10 @@ pub trait Tool: Send + Sync + 'static {
     /// Stateless calls may be executed again after a process restart.
     fn resumable(&self) -> bool {
         false
+    }
+    /// What the calls are that this tool makes.
+    fn children(&self) -> Option<ChildCalls> {
+        None
     }
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError>;
 }

@@ -13,7 +13,7 @@ use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, Trus
 
 use crate::agent::shared_queue::QueueItem;
 use crate::app::shell::ShellEvent;
-use crate::app::{NO_SUBAGENT_ERR, Notice, RESTORE_IN_PROGRESS, is_dormant};
+use crate::app::{CLOSED_AGENT_ERR, Notice, RESTORE_IN_PROGRESS, is_dormant};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::Action;
 use crate::components::input::Submission;
@@ -355,7 +355,7 @@ impl EventLoop<'_> {
                 let rt = &mut self.sessions[idx];
                 let Some(target) = agent.and_then(|agent| rt.live_agent(agent)) else {
                     match agent {
-                        Some(agent) => rt.app.notify_not_sent(agent, NO_SUBAGENT_ERR),
+                        Some(agent) => rt.app.notify_not_sent(agent, CLOSED_AGENT_ERR),
                         None => rt.app.notify(Notice::error(CLOSED_TARGET_ERR)),
                     }
                     return;
@@ -459,7 +459,7 @@ impl EventLoop<'_> {
     fn trusted_target(&self, idx: usize, agent: AgentId) -> Result<TrustedTarget, String> {
         let target = self.sessions[idx]
             .live_agent(agent)
-            .ok_or(NO_SUBAGENT_ERR)?;
+            .ok_or(CLOSED_AGENT_ERR)?;
         let template = OrchestrationServices::template(&*self.orchestration, &target)?;
         Ok(TrustedTarget { target, template })
     }

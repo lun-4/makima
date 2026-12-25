@@ -141,6 +141,7 @@ impl UiSink for EventLoop<'_> {
             UiAction::WinRestView { scroll_top } => {
                 self.focused_app().set_scroll_top(scroll_top);
             }
+            UiAction::FocusAgent(agent) => self.focused_app().open_agent_chat(agent),
             UiAction::ListInputHistory { reply_tx } => self.list_prompts(reply_tx),
             UiAction::RecallInputHistory {
                 target,

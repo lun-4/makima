@@ -50,10 +50,12 @@ pub(super) enum WireInner {
     System(SystemPayload),
     Assistant(AssistantPayload),
     User(UserPayload),
+    ToolCall(ToolCallPayload),
     Result(ResultPayload),
     StreamEvent(StreamEventPayload),
     ControlResponse(ControlResponsePayload),
     ControlRequest(ControlRequestPayload),
+    ControlCancelRequest(ControlCancelRequestPayload),
 }
 
 #[derive(Serialize)]
@@ -91,6 +93,42 @@ pub(super) struct UserPayload {
 pub(super) struct UserMessage {
     pub(super) role: &'static str,
     pub(super) content: Value,
+}
+
+/// How far a tool call got. Sent for every call, those that another call made
+/// included, next to the messages of Claude Code, which know nothing of those.
+#[derive(Serialize)]
+pub(super) struct ToolCallPayload {
+    pub(super) id: String,
+    /// The call that made this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) parent_id: Option<String>,
+    /// The name it is registered under.
+    pub(super) tool: String,
+    /// What sort of tool it says it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) kind: Option<String>,
+    pub(super) status: ToolCallStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) input: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) output: Option<String>,
+    /// Missing for a call that never ran, such as a denied one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) duration_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) parent_tool_use_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ToolCallStatus {
+    /// The input is still to come.
+    Pending,
+    /// It can still wait for a permission.
+    Started,
+    Completed,
+    Failed,
 }
 
 #[derive(Serialize)]
@@ -131,6 +169,12 @@ pub(super) struct ControlResponseInner {
 pub(super) struct ControlRequestPayload {
     pub(super) request_id: String,
     pub(super) request: ControlRequestInner,
+}
+
+/// The answer to the request {request_id} is not needed anymore.
+#[derive(Serialize)]
+pub(super) struct ControlCancelRequestPayload {
+    pub(super) request_id: String,
 }
 
 #[derive(Serialize)]

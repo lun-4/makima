@@ -899,7 +899,7 @@ register({{
             loop {
                 let envelope = host.events.recv_async().await.unwrap();
                 if let AgentEvent::ToolDone(done) = envelope.event
-                    && done.id == COMPLETED_NON_RESUMABLE
+                    && done.call.id == COMPLETED_NON_RESUMABLE
                 {
                     break done;
                 }
