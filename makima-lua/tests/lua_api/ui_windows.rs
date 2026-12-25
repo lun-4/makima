@@ -1,6 +1,9 @@
 use crate::support::BUNDLE;
-use makima_lua::UiAction;
 use makima_lua::test_support::spawn_host_for_tests;
+use makima_lua::{FloatConfig, UiAction, WinCommand};
+use test_case::test_case;
+
+const PLUGIN: &str = "test_win";
 
 #[test]
 fn test_opt_bool_truthiness_visible_window() {
@@ -50,4 +53,27 @@ fn test_opt_bool_truthiness_visible_window() {
         !config.visible,
         "explicit visible = false must set visible to false"
     );
+}
+
+#[test_case("reserved_bottom = 3", |config| config.reserved_bottom => 3 ; "pinned_bottom")]
+fn set_config_changes_a_row_count(option: &str, rows: fn(&FloatConfig) -> usize) -> usize {
+    let (_handle, guard) = spawn_host_for_tests(BUNDLE, &[]);
+    let actions = guard.host().ui_action_rx();
+    let source = format!(
+        "local win = makima.ui.open_win(makima.ui.buf(), {{}})
+        win:set_config({{ {option} }})"
+    );
+    guard.host().load_source(PLUGIN, &source).unwrap();
+
+    let UiAction::OpenWin {
+        mut config, cmd_rx, ..
+    } = actions.recv().unwrap()
+    else {
+        panic!("expected OpenWin action");
+    };
+    let WinCommand::SetConfig(patch) = cmd_rx.recv().unwrap() else {
+        panic!("expected SetConfig command");
+    };
+    config.apply_patch(patch);
+    rows(&config)
 }

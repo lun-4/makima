@@ -8775,6 +8775,7 @@ Updates the window layout on the fly. Only the fields you include in
   - `zindex` (`integer`) stacking order.
   - `cursor_line` (`boolean`) highlight the focused row.
   - `reserved_top` (`integer`) rows reserved at the top of the content area.
+  - `reserved_bottom` (`integer`) rows reserved at the bottom of the content area.
   - `split` (`string`) edge docking, "above", "below", "left", "right", "panel", or "".
   - `order` (`integer`) paint order among split windows.
   - `needs_input` (`boolean`) whether the window means the session needs user input.

@@ -204,6 +204,7 @@ impl WinOpts {
             footer: self.footer.filter(|footer| !footer.is_empty()),
             zindex: self.zindex,
             cursor_line: self.cursor_line,
+            reserved_bottom: self.reserved_bottom,
             reserved_top: self.reserved_top,
             split: self.split.as_deref().map(Split::parse),
             order: self.order,
