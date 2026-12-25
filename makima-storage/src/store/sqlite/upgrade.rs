@@ -354,20 +354,31 @@ mod migration_space {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_clone_leaves_the_locks_of_sqlite_alone() {
+        use std::collections::BTreeSet;
         use std::os::unix::fs::MetadataExt;
 
         const LOOKS: usize = 20;
         let (dir, _conn) = old_database();
         let database = dir.path().join(DB_FILE);
         let inode = format!(":{} ", fs::metadata(&database).unwrap().ino());
-        let look = || {
-            let all = fs::read_to_string("/proc/locks").unwrap();
-            all.lines().filter(|lock| lock.contains(&inode)).count()
+        let pid = std::process::id().to_string();
+        // `1: POSIX  ADVISORY  READ 4711 08:02:55 128 128`. While other processes lock files, a
+        // look can leave out a line or have it twice.
+        let locks = || -> BTreeSet<String> {
+            (0..LOOKS)
+                .flat_map(|_| {
+                    let all = fs::read_to_string("/proc/locks").unwrap();
+                    let ours = all.lines().filter(|lock| {
+                        lock.contains(&inode) && lock.split_whitespace().any(|part| part == pid)
+                    });
+                    let without_number = ours.filter_map(|lock| lock.split_once(": "));
+                    let locks: Vec<_> = without_number.map(|(_, lock)| lock.to_owned()).collect();
+                    locks
+                })
+                .collect()
         };
-        // While other processes lock files, a look can miss a lock that is there.
-        let locks = || (0..LOOKS).map(|_| look()).max().unwrap();
         let before = locks();
-        assert!(before > 0);
+        assert!(!before.is_empty());
         // It may say no, which must not cost the locks either.
         let _ = clone_file(&database, &dir.path().join("clone"));
         assert_eq!(locks(), before);
