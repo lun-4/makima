@@ -1618,6 +1618,50 @@ impl Sessions {
     }
 }
 
+/// A line that tells the lines of a worker on, with {news} after the first.
+fn with_news(worker: u16, news: Vec<Value>) -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        let mut worker = TcpStream::connect((Ipv4Addr::LOCALHOST, worker)).unwrap();
+        let mut told = BufReader::new(worker.try_clone().unwrap()).lines();
+        let mut sent = client.try_clone().unwrap();
+        thread::spawn(move || std::io::copy(&mut sent, &mut worker));
+        let hello = told.next().unwrap().unwrap();
+        let news = news.into_iter().map(|line| line.to_string());
+        for line in [hello]
+            .into_iter()
+            .chain(news)
+            .chain(told.map_while(Result::ok))
+        {
+            if client.write_all((line + "\n").as_bytes()).is_err() {
+                return;
+            }
+        }
+    });
+    port
+}
+
+#[test]
+fn a_client_goes_on_without_what_it_does_not_know() {
+    let served = Served::new();
+    let unknown = json!({ "type": "from_tomorrow" });
+    let tomorrow = |id: Option<u64>| {
+        let mut line = json!({ "jsonrpc": "2.0", "method": UI_ACTION, "params": unknown });
+        if let Some(id) = id {
+            line["id"] = id.into();
+        }
+        line
+    };
+    let WorkerAddress { port, token } = served.address();
+    let port = with_news(port, vec![tomorrow(None), tomorrow(Some(7))]);
+    let laptop = Frontend::connect(WorkerAddress { port, token }, LAPTOP, None).unwrap();
+    settle(&laptop);
+    served.notice(PROMPT.into());
+    assert_eq!(next_notice(&laptop), PROMPT);
+}
+
 /// A client whose process lives, but that does not come back.
 #[test]
 fn a_worker_that_is_left_alone_releases_its_sessions() {

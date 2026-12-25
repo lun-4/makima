@@ -13,14 +13,15 @@ use std::time::{Duration, Instant};
 use makima_agent::journal::Cursor;
 use makima_domain::id::MakimaId;
 use makima_protocol::method::{
-    self, BAR, COMMANDS_LIST, EDITOR_SAVE, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, Mark,
-    Route, SESSION_ACTIVATE, SESSION_SYNC, SPLASH_UPDATE, STORAGE, SUBSCRIBE, SYNC, TOAST,
-    TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT,
-    WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, notice, read,
+    self, BAR, COMMANDS_LIST, EDITOR_SAVE, HANDOVER, HINTS, JOURNAL_START, KEYMAPS, MCP_LIST,
+    MODES_LIST, Mark, Route, SESSION_ACTIVATE, SESSION_SYNC, SPLASH_UPDATE, STORAGE, SUBSCRIBE,
+    SYNC, TOAST, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND,
+    WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, notice, read,
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
-    CodecError, INTERNAL_ERROR, Message, Notification, Request, RequestId, Response, RpcError,
+    CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, Notification, Request, RequestId,
+    Response, RpcError,
 };
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
 use makima_protocol::subscribe::{SessionParams, SubscribeParams, SubscribeResult};
@@ -740,8 +741,29 @@ impl Client {
 
     async fn on_line(&mut self, line: &str) -> Result<(), CodecError> {
         match Message::decode(line)? {
-            Message::Notification(notification) => self.on_notification(notification),
-            Message::Request(request) => self.on_request(request).await,
+            Message::Notification(notification) => {
+                let method = notification.method.clone();
+                match self.on_notification(notification) {
+                    // Without its beginning nothing of a session can be read.
+                    Err(error) if method != JOURNAL_START => {
+                        tracing::warn!(%error, method, "skipped what the worker told");
+                        Ok(())
+                    }
+                    handled => handled,
+                }
+            }
+            Message::Request(request) => {
+                let id = request.id.clone();
+                match self.on_request(request).await {
+                    Err(error) => {
+                        tracing::warn!(%error, "refused what the worker asked");
+                        let error = RpcError::new(INVALID_PARAMS, error.to_string());
+                        self.send(encode_error(id, error)?);
+                        Ok(())
+                    }
+                    Ok(()) => Ok(()),
+                }
+            }
             Message::Response(response) => {
                 self.on_response(response);
                 Ok(())

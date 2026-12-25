@@ -8,6 +8,17 @@ use thiserror::Error;
 
 use crate::rpc::RpcError;
 
+/// Both ends have to have the same one, or no thread of a daemon that was not
+/// restarted opens any more. So it is raised only for what the other end would
+/// misunderstand:
+///
+/// - Raise it when a method or a field goes, or means something else, and when an
+///   end relies on a new one that the other does not know.
+/// - Leave it for a new method, a new field with a default, and a new variant of
+///   what a worker tells: a client skips the message that it cannot read. The
+///   client must be right without it, then.
+///
+/// A new record of the journal needs neither: clients read records as they are.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 pub const WRONG_TOKEN: &str = "wrong worker token";
