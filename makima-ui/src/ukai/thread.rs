@@ -39,7 +39,7 @@ use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, SplitReq, carve};
 use crate::components::theme_picker::ThemePicker;
 use crate::components::{hint_line, toasts};
-use crate::image::try_parse_image_path;
+use crate::image::listed_images;
 use crate::selection::{Selection, SelectionZone, apply_highlight};
 use crate::theme::{self, ThemesProvider};
 
@@ -1206,16 +1206,17 @@ impl Open {
             if text.is_empty() {
                 return self.paste_clipboard();
             }
-            let pictures: Vec<_> = text.lines().filter_map(try_parse_image_path).collect();
-            for (path, media_type) in &pictures {
+            let are_there = |all: &Vec<(PathBuf, _)>| all.iter().all(|(path, _)| path.is_file());
+            let Some(pictures) = listed_images(text).filter(are_there) else {
+                self.field.input.handle_paste(text);
+                self.typed();
+                return;
+            };
+            for (path, media_type) in pictures {
                 let bytes = path.metadata().map_or(0, |about| about.len());
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let id = self.attach(name.into_owned(), media_type.mime(), bytes);
-                self.wants.push(Want::Read(id, path.clone()));
-            }
-            if pictures.is_empty() {
-                self.field.input.handle_paste(text);
-                self.typed();
+                self.wants.push(Want::Read(id, path));
             }
         }
     }
@@ -1226,8 +1227,10 @@ impl Open {
     }
 
     fn attach(&mut self, name: String, media_type: &str, bytes: u64) -> u32 {
-        self.last_picture += 1;
-        let id = self.last_picture;
+        // The draft may have some from before the thread was opened again.
+        let known = self.draft.pictures.iter().map(|picture| picture.id);
+        let id = known.fold(self.last_picture, u32::max) + 1;
+        self.last_picture = id;
         self.compose(ComposeAction::Attach {
             id,
             name,

@@ -452,9 +452,7 @@ impl<'t> EventLoop<'t> {
             }
             self.expire_toasts();
 
-            let leaving = self.sessions.iter().position(|rt| {
-                rt.app.exit_request != ExitRequest::None && !rt.notifications.waiting_for_drain()
-            });
+            let leaving = self.leaving();
             if leaving.is_none() {
                 self.leaving_by = None;
             }
@@ -577,6 +575,20 @@ impl<'t> EventLoop<'t> {
             }
             Err(error) => self.refuse_reload(asked, format!("{RELOAD_FAILED}: {error}")),
         }
+    }
+
+    /// The tab that wants to leave. A quit goes before a reload, which may wait
+    /// a long time for its workers.
+    fn leaving(&self) -> Option<usize> {
+        let wants = |reloads: bool| {
+            self.sessions.iter().position(|rt| {
+                let request = &rt.app.exit_request;
+                *request != ExitRequest::None
+                    && (*request == ExitRequest::Reload) == reloads
+                    && !rt.notifications.waiting_for_drain()
+            })
+        };
+        wants(false).or_else(|| wants(true))
     }
 
     /// Lets the new workers go when nobody waits for them any more, as when a turn

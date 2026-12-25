@@ -1110,6 +1110,59 @@ fn plugins(entries: Vec<EntryInfo>) -> Answer {
 }
 
 #[test]
+fn a_prompt_of_one_line_takes_all_that_is_pasted() {
+    let mut screen = Screen::of(world());
+    screen.key(KeyCode::Char('m'));
+    screen
+        .home
+        .handle(Event::Paste("fix it\nand test it\n".to_owned()));
+    assert!(screen.text().contains("fix it and test it"));
+}
+
+#[test]
+fn plugins_that_are_not_known_are_not_none() {
+    let mut screen = Screen::of(world());
+    screen
+        .home
+        .take(Answer::Plugins(Err("no answer".to_owned())));
+    screen.key(KeyCode::Char('4'));
+    assert!(screen.text().contains("no answer"));
+    screen.home.take(plugins(Vec::new()));
+    assert!(!screen.text().contains("no answer"));
+}
+
+/// The core keeps the pictures of a draft while the thread is left.
+#[test]
+fn a_picture_gets_a_number_that_no_other_one_has() {
+    let mut screen = opened();
+    let picture = view::Attached {
+        id: 1,
+        name: "before.png".to_owned(),
+        is_read: true,
+    };
+    screen.part(ThreadPart::Draft(Draft {
+        pictures: vec![picture],
+        ..Draft::default()
+    }));
+    screen.acted();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one.png");
+    std::fs::write(&path, "").unwrap();
+    let path = path.display().to_string();
+    screen.home.handle(Event::Paste(format!("look at\n{path}")));
+    let attached = |screen: &mut Screen| {
+        let ids = screen.told().into_iter().filter_map(|act| match act {
+            ThreadAction::Compose(ComposeAction::Attach { id, .. }) => Some(id),
+            _ => None,
+        });
+        ids.collect::<Vec<_>>()
+    };
+    assert!(attached(&mut screen).is_empty(), "words are no picture");
+    screen.home.handle(Event::Paste(path));
+    assert_eq!(attached(&mut screen), [2]);
+}
+
+#[test]
 fn a_plugin_shows_what_is_wrong_with_it() {
     let mut screen = Screen::of(world());
     let entries = vec![EntryInfo {

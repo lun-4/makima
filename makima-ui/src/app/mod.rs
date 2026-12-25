@@ -4426,14 +4426,13 @@ impl App {
             }
             return true;
         }
-        let mut any_image = false;
-        for line in text.lines() {
-            if let Some((path, media_type)) = image::try_parse_image_path(line) {
-                self.start_file_image_paste(path, media_type);
-                any_image = true;
-            }
+        let Some(images) = image::listed_images(text) else {
+            return false;
+        };
+        for (path, media_type) in images {
+            self.start_file_image_paste(path, media_type);
         }
-        any_image
+        true
     }
 
     fn handle_plan_form_action(&mut self, action: PlanFormAction) -> Vec<Action> {

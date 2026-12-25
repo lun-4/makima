@@ -94,6 +94,8 @@ const NO_COPIES: &str = "no other machine has a copy to start from";
 const REMOVE_PRIMARY: &str =
     "the primary is the project itself: make a copy primary first, or remove the project";
 
+const PLUGINS_UNKNOWN: &str = "the daemon does not say which plugins run";
+
 static NO_PLUGINS: PluginsInfo = PluginsInfo {
     entries: Vec::new(),
     problem: None,
@@ -179,6 +181,7 @@ pub(super) struct Home {
     lists: [Rows; Tab::ALL.len()],
     /// The core does not follow them, so they are asked for while they are on screen.
     plugins: Option<PluginsInfo>,
+    plugins_problem: Option<String>,
     plugins_asked: Option<Instant>,
     above: Option<Above>,
     /// Boxes of late answers, which wait until the user is done typing.
@@ -227,6 +230,7 @@ impl Home {
             tab: Tab::default(),
             lists: Default::default(),
             plugins: None,
+            plugins_problem: None,
             plugins_asked: None,
             above: None,
             held: VecDeque::new(),
@@ -815,8 +819,12 @@ impl Home {
                 let before = views::keys(&self.world, known, Tab::Plugins);
                 list.follow(&before, &views::keys(&self.world, &plugins, Tab::Plugins));
                 self.plugins = Some(plugins);
+                self.plugins_problem = None;
             }
-            Answer::Plugins(Err(error)) => tracing::warn!(error, "the plugins are not known"),
+            Answer::Plugins(Err(error)) => {
+                tracing::warn!(error, "the plugins are not known");
+                self.plugins_problem = Some(error);
+            }
             Answer::Commands(commands) => {
                 let choices = commands.into_iter().map(|command| Choice {
                     detail: Some(command.description),
@@ -1214,7 +1222,8 @@ impl Home {
             Event::Key(key) if key.kind == KeyEventKind::Press => return self.handle_key(key),
             Event::Paste(text) => match (&mut self.above, &mut self.form) {
                 (Some(Above::Prompt { text: input, .. }), _) => {
-                    input.insert_text(text.lines().next().unwrap_or_default());
+                    // It has one line, and nothing that was pasted is to be missing from it.
+                    input.insert_text(&text.lines().collect::<Vec<_>>().join(" "));
                 }
                 (Some(Above::Pick { picker, .. }), _) => {
                     picker.handle_paste(&text);
@@ -1679,6 +1688,15 @@ impl Home {
         let mut notes: Vec<Line> = Vec::new();
         if let Some(warning) = &world.warning {
             notes.push(Line::styled(format!("! {warning}"), t.todo_in_progress));
+        }
+        if self.tab == Tab::Plugins
+            && let Some(problem) = &self.plugins_problem
+        {
+            let problem = problem.lines().next().unwrap_or_default();
+            notes.push(Line::styled(
+                format!("! {PLUGINS_UNKNOWN}: {problem}"),
+                t.error,
+            ));
         }
         if self.tab == Tab::Plugins
             && let Some(problem) = &self.plugins().problem

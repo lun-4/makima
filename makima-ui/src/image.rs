@@ -24,6 +24,13 @@ pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaTyp
         .or_else(|| image_path(&text.trim_matches('\'').replace("\\ ", " ")))
 }
 
+/// The images whose paths `text` lists. `None` if it says anything else.
+pub(crate) fn listed_images(text: &str) -> Option<Vec<(PathBuf, ImageMediaType)>> {
+    let lines = text.lines().filter(|line| !line.trim().is_empty());
+    let images: Vec<_> = lines.map(try_parse_image_path).collect::<Option<_>>()?;
+    (!images.is_empty()).then_some(images)
+}
+
 fn shell_word(text: &str) -> Option<String> {
     // Backslash is the path separator on Windows, not an escape.
     if cfg!(windows) {
@@ -138,6 +145,13 @@ mod tests {
         fs::write(&file, b"").unwrap();
         let text = format!("{} # comment", file.display());
         assert!(try_parse_image_path(&text).is_none());
+    }
+
+    #[test_case("/a/one.png\n\n/a/two.jpg\n", Some(2) ; "paths")]
+    #[test_case("/a/one.png\nis what I mean", None ; "a_path_and_words")]
+    #[test_case("\n", None ; "nothing")]
+    fn only_paths_are_taken_for_images(text: &str, expected: Option<usize>) {
+        assert_eq!(listed_images(text).map(|images| images.len()), expected);
     }
 
     #[test_case("~/Pictures/photo.jpg", "Pictures/photo.jpg" ; "plain")]

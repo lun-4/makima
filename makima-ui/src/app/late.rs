@@ -202,8 +202,8 @@ impl App {
         }
     }
 
-    /// Puts what was sent and then refused back into the input, or shows it
-    /// when the user writes something else by now.
+    /// Puts what was sent and then refused back into the input, before what the
+    /// user writes by now.
     pub(crate) fn give_back(&mut self, text: String, images: Vec<ImageSource>, error: &str) {
         if error == WORKER_GONE {
             let mut told = format!("{error}. {MAYBE_SENT}");
@@ -214,14 +214,9 @@ impl App {
             }
             return self.tell_in_chat(self.loaded_chat, told);
         }
-        if !self.input_box.is_empty() {
-            let images = with_images(images.len());
-            return self.notify(Notice::error(format!(
-                "{error}. {NOT_SENT}{images}:\n{text}"
-            )));
-        }
-        self.show_typed(Submission { text, images });
-        self.notify(Notice::error(error.to_owned()));
+        let typed = self.input_box.typed();
+        self.show_typed(before(text, images, typed));
+        self.notify(Notice::error(format!("{error}. {NOT_SENT}")));
     }
 
     /// Puts what {agent} dropped before it took it behind what is typed in its
@@ -400,10 +395,11 @@ mod tests {
         app.input_box.set_input("something new".into());
         let image = ImageSource::new(ImageMediaType::Png, "aW1n".into());
         app.give_back(TEXT.to_owned(), vec![image], REFUSED);
-        assert_eq!(app.input_box.buffer.value(), "something new");
+        let typed = app.input_box.typed();
+        assert_eq!(typed.text, format!("{TEXT}\nsomething new"));
+        assert_eq!(typed.images.len(), 1);
         let notice = app.last_notice().unwrap();
-        assert!(notice.contains(REFUSED) && notice.contains(TEXT));
-        assert!(notice.contains(NOT_SENT) && notice.contains("images: 1"));
+        assert!(notice.contains(REFUSED) && notice.contains(NOT_SENT));
     }
 
     /// It ended between taking the message and saying so, or before.

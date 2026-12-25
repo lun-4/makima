@@ -324,6 +324,25 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
     });
 }
 
+/// A plugin that hangs while it loads holds a reload up for a minute.
+#[test]
+fn a_quit_goes_before_a_reload() {
+    with_event_loop(|event_loop| {
+        event_loop
+            .sessions
+            .push(test_runtime(model_named("other-model")));
+        for (reloads, quits) in [(0, 1), (1, 0)] {
+            event_loop.sessions[reloads].app.exit_request = ExitRequest::Reload;
+            assert_eq!(event_loop.leaving(), Some(reloads));
+            event_loop.sessions[quits].app.exit_request = ExitRequest::Success;
+            assert_eq!(event_loop.leaving(), Some(quits));
+            for tab in &mut event_loop.sessions {
+                tab.app.exit_request = ExitRequest::None;
+            }
+        }
+    });
+}
+
 #[test_case(false ; "working_directory")]
 #[test_case(true ; "fast_support")]
 fn delayed_agent_context_request_keeps_admitted_target(fast_support: bool) {
