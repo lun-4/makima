@@ -29,8 +29,8 @@ use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
-    StoredDelivery, StoredDeliveryOp, StoredModeCeiling, StoredOffloadRef, StoredPayload,
-    StoredTurnOrigin,
+    StoredDelivery, StoredDeliveryOp, StoredJoinedInput, StoredModeCeiling, StoredOffloadRef,
+    StoredPayload, StoredTurnOrigin,
 };
 use makima_storage::sessions::Session;
 use makima_storage::test_util::test_record;
@@ -766,6 +766,49 @@ fn commit_changes<const N: usize>(
             ..Default::default()
         })
         .unwrap();
+}
+
+/// The log does not say who sent a message that joined a turn, so it counts
+/// as one of the parent.
+#[test_case(TurnOrigin::Plugin, false, true; "of_the_parent")]
+#[test_case(TurnOrigin::User, true, true; "that_joined_one_of_the_user")]
+#[test_case(TurnOrigin::User, false, false; "but_not_one_of_the_user")]
+fn a_parent_hears_of_a_message_removed_after_a_restart(
+    origin: TurnOrigin,
+    joined: bool,
+    reported: bool,
+) {
+    smol::block_on(async {
+        let records = records();
+        let [parent, id] = [0, 1].map(|index: usize| records[index].id);
+        let journal = journal(&records);
+        let turn = TurnId::generate();
+        let input = serde_json::to_value(AgentInput::new(String::new(), Vec::new())).unwrap();
+        let admitted = StateChange::Admitted {
+            turn,
+            origin: origin.into(),
+        };
+        let saved = turn_input(turn, Some(input.clone()), None);
+        commit_changes(&journal, id, [admitted, saved]);
+        if joined {
+            let joined = StateChange::JoinedInput {
+                turn,
+                id: MakimaId::generate(),
+                input: Some(StoredJoinedInput { input }),
+            };
+            commit_changes(&journal, id, [joined]);
+        }
+        let (manager, actor, _start) = wake_with_waiting_turns(&journal, id).await;
+        let ticket = actor.turn_ticket(turn).unwrap();
+        for submission in actor.pending_submissions() {
+            assert!(actor.remove_submission(submission.id).is_some());
+        }
+        assert!(matches!(ticket.wait().await, TurnOutcome::Cancelled { .. }));
+        let view = journal.snapshot().fold().unwrap();
+        let deliveries = &view.scopes[&Some(parent)].deliveries;
+        assert_eq!(deliveries.contains_key(&(id, turn)), reported);
+        manager.shutdown(HANG_GUARD).await;
+    });
 }
 
 /// The history has its messages, which a resend of the turn before it would

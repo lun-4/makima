@@ -416,6 +416,43 @@ fn a_message_held_after_a_failure_can_be_removed() {
     });
 }
 
+/// The user has to see that a turn could not start, also when a failed run
+/// still waits to be named.
+#[test]
+fn idle_names_a_turn_that_could_not_start_before_older_work() {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend {
+            hold_input: true,
+            outcomes: vec![BackendResult::SetupFailed(None)].into(),
+            ..ScriptedBackend::gated(Arc::clone(&gate))
+        });
+        let prepare = backend.preparation.clone().unwrap();
+        let backend = ScriptedBackend {
+            preparation: Some(Arc::new(move |input, config| {
+                assert_ne!(input.message, NEXT);
+                prepare(input, config)
+            })),
+            ..backend
+        };
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, _) = journaled_root(backend).await;
+        let events = actor.subscribe_events();
+        let failed = submit(&actor, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        switch_to_plan(&actor).await;
+        submit_prepared(&actor, REMOVED).await;
+        gate.open();
+        failed.wait().await;
+        let unstarted = submit_from_parent(&actor, NEXT);
+        assert!(matches!(unstarted.wait().await, TurnOutcome::Failed { .. }));
+
+        assert!(remove(&actor, REMOVED).is_some());
+        assert_eq!(next_idle(&events).await, Some(unstarted.turn_id()));
+        actor.shutdown();
+    });
+}
+
 /// `!` output waits for the user's next message. Removing the message that
 /// took it lets it wait again.
 #[test_case(false; "alone")]
@@ -756,6 +793,30 @@ fn a_removal_the_journal_refuses_changes_nothing(joined: bool) {
         let mut expected = vec![RUNNING, SHELL_OUTPUT];
         expected.extend(messages.iter().map(String::as_str));
         assert_eq!(history_texts(&actor), expected);
+        actor.shutdown();
+    });
+}
+
+#[test]
+fn a_removed_message_takes_its_admission_error_away() {
+    const ADMISSION_ERROR: &str = "admission was not journaled";
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let session = StoredSession::new(ModelId::new("test", "test"), "/");
+        let (writer, _) = gated_writer(directory.path(), &session, |_| Ok(()));
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend::gated(Arc::clone(&gate)));
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        journal.bind_writer(writer).unwrap();
+        submit(&actor, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        switch_to_plan(&actor).await;
+        let removed = submit(&actor, REMOVED);
+        journal.set_admission_error(actor.agent_id(), removed.turn_id(), ADMISSION_ERROR.into());
+        assert!(remove(&actor, REMOVED).is_some());
+        removed.wait().await;
+        assert_eq!(journal.persistence_error(), None);
         actor.shutdown();
     });
 }
