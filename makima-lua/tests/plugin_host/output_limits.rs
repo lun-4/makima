@@ -419,6 +419,7 @@ const OFFLOAD_DENIED: &str = "output denied";
 
 const OFFLOAD_HOOK_ID: &str = "offload-hook-test";
 const HOOK_PLUGIN: &str = "output_hook";
+#[cfg(unix)]
 const SMALL_OUTPUT_LINES: usize = 5;
 
 struct OffloadOutputHook {
