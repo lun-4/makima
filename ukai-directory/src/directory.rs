@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ed25519_dalek::SigningKey;
 
 use crate::{
-    clock::{Clock, Stamp},
+    clock::{Now, Stamp},
     entry::{Body, Entry, EntryError, Key, Node, NodeId, SignedEntry},
     revocation::{Edge, Revocations, Ways, counting, revoked},
 };
@@ -85,7 +85,6 @@ pub struct Directory {
     held: BTreeMap<(Key, NodeId), Held>,
     revoked: BTreeSet<NodeId>,
     members: BTreeSet<NodeId>,
-    clock: Clock,
 }
 
 impl Directory {
@@ -96,14 +95,12 @@ impl Directory {
             held: BTreeMap::new(),
             revoked: BTreeSet::new(),
             members: [owner].into(),
-            clock: Clock::default(),
         }
     }
 
     /// Takes an entry from storage or a peer. Returns whether it was news.
     pub fn accept(&mut self, signed: SignedEntry) -> Result<bool, EntryError> {
         let entry = signed.verify()?;
-        self.clock.observe(entry.stamp);
         let slot = (entry.key.clone(), entry.author);
         let newer = self.held.get(&slot).is_none_or(|held| {
             (held.entry.stamp, held.signed.payload()) < (entry.stamp, signed.payload())
@@ -254,8 +251,11 @@ impl Directory {
         missing.into_iter().collect()
     }
 
-    /// Writes an entry as the owner of `key`, newer than anything seen. The caller stores and
-    /// spreads the result.
+    /// Writes an entry as the owner of `key`. The caller stores and spreads the result.
+    ///
+    /// Fails when somebody trusted wrote a project or a copy with a stamp that is out of reach, as
+    /// the new entry would not count. Whom the owner lets in, came in through or revokes counts
+    /// whatever others wrote, so that never fails for a stamp.
     pub fn write(
         &mut self,
         key: Key,
@@ -263,11 +263,48 @@ impl Directory {
         author: &SigningKey,
         now_ms: u64,
     ) -> Result<SignedEntry, EntryError> {
+        if matches!(key, Key::Project { .. } | Key::Copy { .. })
+            && let Some(by) = self.out_of_reach(&key, Now::new(now_ms))
+        {
+            return Err(EntryError::OutOfReach(by));
+        }
+        self.put(key, body, author, now_ms)
+    }
+
+    /// Who wrote about `key` with a stamp that the owner cannot go past.
+    fn out_of_reach(&self, key: &Key, now: Now) -> Option<NodeId> {
+        let own = self.held.get(&(key.clone(), self.owner));
+        let own = own.map(|held| held.entry.stamp);
+        let entries = self.held.values().map(|held| &held.entry);
+        entries
+            .filter(|entry| entry.key == *key && self.trusts(entry.author))
+            .filter(|entry| !now.reaches(entry.stamp) && Some(entry.stamp) > own)
+            .max_by_key(|entry| entry.stamp)
+            .map(|entry| entry.author)
+    }
+
+    /// Writes an entry that is newer than what the owner wrote about `key`, and than anything seen
+    /// that is in reach.
+    fn put(
+        &mut self,
+        key: Key,
+        body: Body,
+        author: &SigningKey,
+        now_ms: u64,
+    ) -> Result<SignedEntry, EntryError> {
+        let now = Now::new(now_ms);
+        let author_id = NodeId::of(author);
+        let seen = self.held.values().map(|held| &held.entry);
+        let seen = seen.filter(|entry| {
+            let is_replaced = entry.author == author_id && entry.key == key;
+            is_replaced || now.reaches(entry.stamp)
+        });
+        let stamp = now.after(seen.map(|entry| entry.stamp));
         let entry = Entry {
             key,
             body,
-            stamp: self.clock.tick(now_ms),
-            author: NodeId::of(author),
+            stamp,
+            author: author_id,
         };
         let signed = SignedEntry::sign(&entry, author)?;
         self.accept(signed.clone())?;
@@ -665,7 +702,7 @@ impl Directory {
         let mut next = self.clone();
         let written = entries
             .into_iter()
-            .map(|(key, body)| next.write(key, body, author, now_ms))
+            .map(|(key, body)| next.put(key, body, author, now_ms))
             .collect::<Result<_, _>>()?;
         if next.is_revoked(self.owner) && !self.is_revoked(self.owner) {
             return Err(EntryError::OwnerOut);

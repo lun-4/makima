@@ -10,7 +10,7 @@ mod entry;
 mod revocation;
 
 pub use self::{
-    clock::{Clock, Stamp},
+    clock::Stamp,
     directory::{Choices, Digest, Directory, Impact},
     entry::{Body, Copy, Entry, EntryError, Key, Location, Node, NodeId, Project, SignedEntry},
 };
