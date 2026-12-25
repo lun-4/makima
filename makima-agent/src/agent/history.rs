@@ -11,7 +11,7 @@ use makima_domain::conversation::ConversationState;
 use makima_domain::id::MakimaId;
 use makima_providers::{
     ContentBlock, ConversationLink, ConversationRelation, EMPTY_RESPONSE_MARKER, Message,
-    MessageKind, Role, TokenUsage, json_len,
+    MessageKind, Role, TokenUsage,
 };
 use makima_storage::session_state::{HistoryTip, StateChange, StoredDeliveryOp};
 use makima_storage::sessions::{RetainedMessage, SessionRecord, next_epoch};
@@ -24,6 +24,7 @@ use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
     take_history_changes,
 };
+use crate::session::writer::payload_len;
 use crate::{AgentId, TurnId};
 
 pub const CANCEL_MARKER: &str = "[Cancelled by user]";
@@ -636,8 +637,9 @@ impl History {
         self.replaced.is_some()
     }
 
-    /// The bytes of text in the record that will save the cut. The images are
-    /// left out, as the writer shrinks them until they fit.
+    /// The bytes of text in the record that will save the cut, counted as the
+    /// session writer does. The images are left out, as it shrinks them until
+    /// they fit.
     pub(crate) fn replacement_text_bytes(&self) -> usize {
         let Some((agent, _)) = self
             .journal
@@ -662,7 +664,7 @@ impl History {
             covered: self.snapshot.covered,
             retained: self.snapshot.retained.to_vec(),
         };
-        json_len(&record).saturating_sub(images)
+        payload_len(&record).saturating_sub(images)
     }
 
     /// Takes back a cut that no message followed. The conversation the cut
