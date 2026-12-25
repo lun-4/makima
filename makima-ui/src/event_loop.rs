@@ -219,6 +219,8 @@ impl ShutdownReport {
 
 pub enum StartupSessions {
     Open(Box<AppSession>),
+    /// The last session, or a new one when its log cannot be read.
+    Latest(Box<AppSession>),
     Reload(Vec<Arc<SessionJournalSnapshot>>),
 }
 

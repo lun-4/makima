@@ -46,6 +46,7 @@ const READABLE_LOG_FORMAT_VERSIONS: [u32; 3] = [
 ];
 const LEGACY_CHILD_UNRESTORABLE: &str = "legacy child has no stored spawn specification";
 const LEGACY_PLAN_SLOT: &str = "makima.plan";
+const HEADER_ONLY: &str = "the history of this session was not loaded";
 pub const SESSIONS_DIR: &str = "sessions";
 pub const DEFAULT_TITLE: &str = "New session";
 /// How a store journal is named where a log path used to be.
@@ -293,6 +294,7 @@ pub struct Session<M, U, T> {
     epoch: u64,
     rewrites: u64,
     checkpoint_required: Arc<AtomicBool>,
+    header_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -815,6 +817,9 @@ where
     U: Serialize,
     T: Serialize,
 {
+    if session.header_only {
+        return Err(StorageError::Io(io::Error::other(HEADER_ONLY)).into());
+    }
     if let Some(error) = &session.history_error {
         return Err(StorageError::Io(io::Error::other(error.clone())).into());
     }
@@ -1537,6 +1542,7 @@ where
         epoch: next_epoch(),
         rewrites: 0,
         checkpoint_required: Arc::new(AtomicBool::new(true)),
+        header_only: false,
     };
     if version == LEGACY_LOG_FORMAT_VERSION {
         session.legacy_config = Some(LegacyConfig::from_meta(&session.meta));
@@ -2049,6 +2055,7 @@ where
             epoch: next_epoch(),
             rewrites: 0,
             checkpoint_required: Arc::new(AtomicBool::new(false)),
+            header_only: false,
         }
     }
 
@@ -2830,6 +2837,26 @@ where
         Ok(session)
     }
 
+    /// Stands for the stored session where only its id, model and working
+    /// directory matter, with those three as a full load sets them and
+    /// nothing else. Opening it loads the session under its lease; it is
+    /// never written. Blocks on the store.
+    pub fn load_header(id: MakimaId, dir: &StateDir) -> Result<Self, SessionError> {
+        let Some(header) = header::read(&*dir.store()?, &id.to_string())? else {
+            return Self::load(id, dir);
+        };
+        let mut session = Self::new(header.model, &header.cwd);
+        session.id = id;
+        session.header_only = true;
+        session.checkpoint_required.store(true, Ordering::Release);
+        Ok(session)
+    }
+
+    /// Whether this came from [`Self::load_header`], without its history.
+    pub fn is_header_only(&self) -> bool {
+        self.header_only
+    }
+
     /// Newest first. Blocks on the store.
     pub fn list(cwd: &str, dir: &StateDir) -> Result<Vec<SessionSummary>, SessionError> {
         Self::list_where(Some(CwdKey::new(cwd)), dir)
@@ -2852,14 +2879,13 @@ where
     }
 
     /// Blocks on the store.
-    pub fn latest(cwd: &str, dir: &StateDir) -> Result<Option<Self>, SessionError> {
+    pub fn latest_id(cwd: &str, dir: &StateDir) -> Result<Option<MakimaId>, SessionError> {
         let Some(id) = dir.store()?.latest(&CwdKey::new(cwd))? else {
             return Ok(None);
         };
-        let id = id
-            .parse::<MakimaId>()
-            .map_err(|error| StorageError::NotFound(format!("{id}: {error}")))?;
-        Self::load(id, dir).map(Some)
+        Ok(Some(id.parse().map_err(|error| {
+            StorageError::NotFound(format!("{id}: {error}"))
+        })?))
     }
 
     /// Refused while another owner holds the session. Blocks on the store.
@@ -2917,6 +2943,7 @@ mod usage_entries {
     }
 }
 
+mod header;
 pub(crate) mod legacy_models;
 #[cfg(test)]
 mod tests;

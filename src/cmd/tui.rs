@@ -22,6 +22,7 @@ use makima_lua::ui_sink::{HeadlessUi, HostUi};
 use makima_providers::model::Model;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
+use makima_storage::sessions::SessionError;
 use makima_ui::{AppSession, RunOutcome, StartupSessions};
 
 use super::load_config;
@@ -241,9 +242,9 @@ fn initial_workspace(
         let id: MakimaId = raw
             .parse()
             .map_err(|e| color_eyre::eyre::eyre!("invalid session id {raw:?}: {e}"))?;
-        Some(AppSession::load(id, storage)?)
+        Some(AppSession::load_header(id, storage)?)
     } else if cli.last_session {
-        match AppSession::latest(&launch_cwd.to_string_lossy(), storage) {
+        match latest_header(&launch_cwd, storage) {
             Ok(session) => session,
             Err(error) => {
                 tracing::warn!(%error, "failed to load latest session, starting new");
@@ -256,7 +257,7 @@ fn initial_workspace(
     let Some(session) = session else {
         return Ok((launch_cwd, None));
     };
-    // Loading folds the durable root config into `cwd`; the UI reopens under a lock.
+    // The history loads once, when the UI opens the session under its lease.
     let cwd = PathBuf::from(&session.cwd);
     if !cwd.is_absolute() {
         bail!(
@@ -266,6 +267,12 @@ fn initial_workspace(
         );
     }
     Ok((cwd, Some(session)))
+}
+
+fn latest_header(cwd: &Path, storage: &StateDir) -> Result<Option<AppSession>, SessionError> {
+    AppSession::latest_id(&cwd.to_string_lossy(), storage)?
+        .map(|id| AppSession::load_header(id, storage))
+        .transpose()
 }
 
 /// Piped stdin follows the `--prompt` text, or stands alone without it.
@@ -425,9 +432,11 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
 
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut session_picker = session_picker_requested(&cli);
-    let mut sessions = StartupSessions::Open(Box::new(
-        resumed.unwrap_or_else(|| AppSession::new(stack.model.id.clone(), &cwd_str)),
-    ));
+    let mut sessions = match resumed {
+        Some(session) if cli.last_session => StartupSessions::Latest(Box::new(session)),
+        Some(session) => StartupSessions::Open(Box::new(session)),
+        None => StartupSessions::Open(Box::new(AppSession::new(stack.model.id.clone(), &cwd_str))),
+    };
     let mut focused = 0;
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
@@ -563,7 +572,7 @@ mod tests {
     use makima_config::{ProviderConfig, RawConfig};
     use makima_providers::login::AuthState;
     use makima_providers::test_util::{FakeAuth, unchecked_registry};
-    use makima_providers::{ModelId, ModelInfo, ModelTier};
+    use makima_providers::{Message, ModelId, ModelInfo, ModelTier};
     use makima_storage::session_state::{StoredAgentConfig, StoredModeSnapshot};
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -973,6 +982,34 @@ mod tests {
             stack.plugin_host.plugin_rules(),
         );
         assert_eq!(permissions.project_is_trusted(), trusted);
+    }
+
+    /// The load that counts is the one under the lease. Startup must not hold
+    /// a copy of the history next to it.
+    #[test_case(true; "last_session")]
+    #[test_case(false; "session_by_id")]
+    fn startup_reads_no_history(last: bool) {
+        use clap::Parser;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().join("state"));
+        let cwd = tmp.path().to_path_buf();
+        let mut session = AppSession::new(
+            ModelId::parse(HEADER_MODEL).unwrap(),
+            &cwd.to_string_lossy(),
+        );
+        session.push_message(Message::user(PROMPT.into()));
+        session.save(&storage).unwrap();
+        let id = session.id.to_string();
+        let args: &[&str] = if last {
+            &["makima", "-l"]
+        } else {
+            &["makima", "-c", &id]
+        };
+        let (_, resumed) = initial_workspace(&Cli::parse_from(args), cwd, &storage).unwrap();
+        let resumed = resumed.unwrap();
+        assert_eq!(resumed.id, session.id);
+        assert!(resumed.messages().is_empty());
     }
 
     #[test]

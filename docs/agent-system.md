@@ -107,7 +107,7 @@ Compaction and rewind leave prior records intact. The reader ignores a torn fina
 
 ### Opening and continuing a session
 
-TUI, SDK, ACP, and print use `makima_agent::session::{open, prepare}`. `prepare` builds a private runtime with one manager and root. For saved sessions, it claims the lease, loads under that lease, and selects the model. An explicit model wins. Otherwise it uses the saved model if available and allowed, or warns and uses the startup model. Print uses an in-memory journal.
+TUI, SDK, ACP, and print use `makima_agent::session::{open, prepare}`. `prepare` builds a private runtime with one manager and root. For saved sessions, it claims the lease, loads under that lease, and selects the model. That is the only full load: whoever needs the working directory or the model of a stored session before it reads them with `Session::load_header`, which keeps no history and cannot be written or handed over. An explicit model wins. Otherwise it uses the saved model if available and allowed, or warns and uses the startup model. Print uses an in-memory journal.
 
 A session the store does not have is not saved before `SessionJournalSnapshot::has_content` holds. Until then its lease is held but its journal keeps the records, and the writer publishes the session with the first ones it gets. `/reload` hands such a tab over as its journal snapshot. ACP remembers the ids it gave to clients (`makima_storage::client_sessions`), so `session/load` answers with an empty session for one that was never prompted, and still with an error for an id that is unknown or deleted. SDK mode has no such list: `-c` fails for a session that was never prompted, and `--session-id` starts it.
 

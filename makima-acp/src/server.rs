@@ -739,7 +739,7 @@ async fn load_session(
             Some(session) => session,
             None => {
                 let storage = params.storage.clone();
-                smol::unblock(move || StoredSession::load(id, &storage))
+                smol::unblock(move || StoredSession::load_header(id, &storage))
                     .await
                     .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?
             }

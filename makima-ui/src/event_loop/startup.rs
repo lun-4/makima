@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Once};
 
-use color_eyre::Result;
 use color_eyre::eyre::eyre;
+use color_eyre::{Report, Result};
 use makima_agent::McpConfigErrors;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::mcp::{UNKNOWN_TOOL_WARNING, unknown_tools_warning};
 use makima_agent::session::PrepareOptions;
+use makima_agent::session::recovery::OpenSessionError;
 use makima_providers::{Model, PreparedProvider};
 use makima_storage::StateDir;
 use tracing::warn;
@@ -67,8 +68,12 @@ pub(super) fn apply_config_theme(theme: Option<&str>, warnings: &mut Vec<String>
 fn reload_tab(tab: &SessionJournalSnapshot, storage: &StateDir) -> Result<AppSession> {
     match tab.unsaved_session()? {
         Some(session) => Ok(session),
-        None => Ok(AppSession::load(tab.id, storage)?),
+        None => Ok(AppSession::load_header(tab.id, storage)?),
     }
+}
+
+fn is_unreadable(error: &Report) -> bool {
+    matches!(error.downcast_ref(), Some(OpenSessionError::Load(error)) if !session_store_disconnected(error))
 }
 
 /// Opens a runtime per startup session and plans the provider prepares they
@@ -80,8 +85,11 @@ pub(super) fn open_runtimes(
     model: &Model,
     startup_pending: Option<Arc<PendingProvider>>,
 ) -> Result<(Vec<SessionRuntime>, Vec<StartupPrepare>)> {
+    let latest = matches!(sessions, StartupSessions::Latest(_));
     let (sessions, reloading) = match sessions {
-        StartupSessions::Open(session) => (vec![*session], false),
+        StartupSessions::Open(session) | StartupSessions::Latest(session) => {
+            (vec![*session], false)
+        }
         StartupSessions::Reload(tabs) => {
             let storage = ctx.storage.clone();
             let loaded = smol::block_on(smol::unblock(move || {
@@ -104,8 +112,8 @@ pub(super) fn open_runtimes(
     let mut prepares = Vec::new();
     for session in sessions {
         let pending = Arc::new(PendingProvider::default());
-        let runtime = ctx
-            .prepare_runtime_with_options(
+        let open = |session| {
+            ctx.prepare_runtime_with_options(
                 session,
                 None,
                 PrepareOptions {
@@ -114,7 +122,15 @@ pub(super) fn open_runtimes(
                 },
                 Some(Arc::clone(&pending)),
             )
-            .and_then(|prepared| prepared.activate(&ctx.model_slot, None));
+            .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
+        };
+        let runtime = open(session).or_else(|error| {
+            if !latest || !is_unreadable(&error) {
+                return Err(error);
+            }
+            warn!(%error, "failed to load latest session, starting new");
+            open(AppSession::new(model.id.clone(), &ctx.workspace_cwd))
+        });
         let runtime = match runtime {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -211,7 +227,9 @@ pub(super) fn notice_unknown_blocked_tools(
 mod tests {
     use std::path::PathBuf;
 
+    use makima_agent::journal::SessionJournal;
     use makima_lua::NoticeLevel;
+    use makima_providers::Message;
 
     use super::*;
 
@@ -253,6 +271,19 @@ mod tests {
                 format!("{UNKNOWN_TOOL_WARNING}: '{tool}'")
             ))
         );
+    }
+
+    #[test]
+    fn reload_reads_no_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session = AppSession::new(crate::components::test_model().id, "/project");
+        session.push_message(Message::user(STARTUP_NOTICE.into()));
+        session.save(&storage).unwrap();
+        let tab = SessionJournal::from_session(&session).unwrap().projection();
+        let reloaded = reload_tab(&tab, &storage).unwrap();
+        assert_eq!(reloaded.id, session.id);
+        assert!(reloaded.messages().is_empty());
     }
 
     #[test]

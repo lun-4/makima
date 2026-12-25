@@ -827,7 +827,7 @@ impl EventLoop<'_> {
         let storage = self.ctx.storage.clone();
         let internal_tx = self.internal_tx.clone();
         smol::unblock(move || {
-            let result = AppSession::load(id, &storage).map(Box::new);
+            let result = AppSession::load_header(id, &storage).map(Box::new);
             let _ = internal_tx.send(InternalEvent::PlanningLoaded {
                 runtime,
                 id,
@@ -1058,7 +1058,7 @@ fn load_for_focus(
     storage: &StateDir,
     id: MakimaId,
 ) -> Result<(Box<AppSession>, bool), StoreFailure> {
-    let session = AppSession::load(id, storage).map_err(|error| {
+    let session = AppSession::load_header(id, storage).map_err(|error| {
         StoreFailure::new(
             session_store_disconnected(&error),
             LOAD_FOCUS_ACTION,

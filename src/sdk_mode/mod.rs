@@ -1330,13 +1330,12 @@ fn sdk_session_source(
         })
         .transpose()?;
     let latest = if explicit.is_none() && cli.last_session {
-        StoredSession::latest(cwd, storage)?
+        StoredSession::latest_id(cwd, storage)?
     } else {
         None
     };
-    let selected = explicit.or_else(|| latest.as_ref().map(|session| session.id));
     if !cli.fork_session
-        && let Some(id) = selected
+        && let Some(id) = explicit.or(latest)
     {
         if pinned.is_some_and(|pinned| pinned != id) {
             return Err(eyre!(SESSION_ID_CONFLICT));
@@ -1353,7 +1352,8 @@ fn sdk_session_source(
             let source = StoredSession::load(id, storage)
                 .map_err(|error| eyre!("load session {id}: {error}"))?;
             seed_fork(&mut seed, &source, cwd)?;
-        } else if let Some(source) = latest {
+        } else if let Some(id) = latest {
+            let source = StoredSession::load(id, storage)?;
             if let Some(block) = session_lock::resume_block(
                 &source.cwd,
                 cwd,

@@ -192,7 +192,7 @@ impl SessionHandle {
         let checkpoint = self
             .checkpoint
             .as_ref()
-            .filter(|writer| writer.session_id() == seed.id)
+            .filter(|writer| writer.session_id() == seed.id && !seed.is_header_only())
             .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
         Ok(SessionReuse {
             guard,

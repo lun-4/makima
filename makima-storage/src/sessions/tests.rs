@@ -2250,6 +2250,118 @@ fn save_with_time(session: &mut TestSession, dir: &StateDir, time: u64) {
     session.save(dir).unwrap();
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum HeaderLog {
+    NoConfig,
+    RootMoved,
+    ChildMovedLast,
+    MovedInGroup,
+    ConfigAsText,
+    Legacy,
+}
+
+/// The header is read apart from the full load, so whatever a log holds, both
+/// have to agree on where the session belongs.
+#[test_case(HeaderLog::NoConfig; "no_config")]
+#[test_case(HeaderLog::RootMoved; "root_moved")]
+#[test_case(HeaderLog::ChildMovedLast; "child_moved_last")]
+#[test_case(HeaderLog::MovedInGroup; "moved_in_group")]
+#[test_case(HeaderLog::ConfigAsText; "config_as_text")]
+#[test_case(HeaderLog::Legacy; "legacy_log")]
+fn header_agrees_with_a_full_load(log: HeaderLog) {
+    const MOVED: &str = "/moved";
+    const ELSEWHERE: &str = "/elsewhere";
+    let (_tmp, dir) = state_dir();
+    let mut session = TestSession::new(model_id("first"), "/project");
+    let root = AgentId::generate();
+    session.bind_root_id(root).unwrap();
+    // The config lies on a later page than the first record.
+    session.push_message(user_message(&"x".repeat(store::LOAD_PAGE_BYTES)));
+    let config = |seq, agent, cwd: &str| StoredStateRecord {
+        seq,
+        agent: Some(agent),
+        generation: 0,
+        change: StateChange::Config(StoredAgentConfig {
+            cwd: cwd.into(),
+            model: model_id(cwd.trim_start_matches('/')),
+            thinking: None,
+            fast: false,
+            workflow: false,
+            compaction: None,
+            mode: resolved_mode(),
+            options: StoredOptions::default(),
+        }),
+    };
+    if log != HeaderLog::NoConfig {
+        session.push_state(config(session.next_state_seq(), root, "/before"));
+        session.push_state(config(session.next_state_seq(), root, MOVED));
+    }
+    if log == HeaderLog::ChildMovedLast {
+        let child = AgentId::generate();
+        let seq = session.next_state_seq();
+        let mut record = root_record(child, seq);
+        record.parent = Some(root);
+        record.transcript_key = child.to_string();
+        session.push_agent_revision(seq, record);
+        session.push_state(config(session.next_state_seq(), child, ELSEWHERE));
+    }
+    let seq = session.next_state_seq();
+    session.save(&dir).unwrap();
+    let message = |text: &str| serde_json::json!({"t":"msg", "id":MakimaId::generate(), "agent":root, "d":user_message(text)});
+    let quoted = serde_json::to_string(&config(seq, root, ELSEWHERE)).unwrap();
+    let appended = match log {
+        HeaderLog::MovedInGroup => Some(serde_json::json!({"t":"group", "records":[
+            message("moving"), {"t":"state", "d":config(seq, root, ELSEWHERE)}]})),
+        HeaderLog::ConfigAsText => Some(message(&quoted)),
+        _ => None,
+    };
+    if let Some(record) = appended {
+        append_jsonl(&dir, session.id, &encode_records(&[record]).unwrap());
+    }
+    if log == HeaderLog::Legacy {
+        let header = serde_json::json!({"t":"header", "v":3, "id":session.id, "model":"p/old", "cwd":"/old", "created_at":1});
+        publish_jsonl(&dir, &encode_records(&[header]).unwrap());
+    }
+
+    let header = TestSession::load_header(session.id, &dir).unwrap();
+    let full = TestSession::load(session.id, &dir).unwrap();
+    assert_eq!(
+        (header.id, &header.model, &header.cwd),
+        (full.id, &full.model, &full.cwd)
+    );
+    let cwd = match log {
+        HeaderLog::NoConfig => "/project",
+        HeaderLog::MovedInGroup => ELSEWHERE,
+        HeaderLog::Legacy => "/old",
+        _ => MOVED,
+    };
+    assert_eq!(full.cwd, cwd);
+    assert!(header.checkpoint_required());
+    assert!(header.messages().is_empty());
+    assert_eq!(header.is_header_only(), log != HeaderLog::Legacy);
+}
+
+#[test]
+fn header_without_its_history_is_never_written() {
+    let (_tmp, dir) = state_dir();
+    let mut session = TestSession::new(model_id("model"), "/project");
+    session.push_message(user_message("kept"));
+    session.save(&dir).unwrap();
+    let payloads = stored_payloads(&dir, session.id);
+    let mut header = TestSession::load_header(session.id, &dir).unwrap();
+    assert!(header.save(&dir).is_err());
+    assert_eq!(stored_payloads(&dir, session.id), payloads);
+}
+
+#[test]
+fn header_of_a_missing_session_is_not_found() {
+    let (_tmp, dir) = state_dir();
+    assert!(matches!(
+        TestSession::load_header(MakimaId::generate(), &dir),
+        Err(SessionError::Storage(StorageError::NotFound(_)))
+    ));
+}
+
 #[test]
 fn latest_returns_most_recent_for_cwd() {
     let (_tmp, dir) = state_dir();
@@ -2264,8 +2376,8 @@ fn latest_returns_most_recent_for_cwd() {
     s3.title = "latest".into();
     save_with_time(&mut s3, &dir, 3000);
 
-    let latest = TestSession::latest("/project", &dir).unwrap().unwrap();
-    assert_eq!(latest.title, "latest");
+    let latest = TestSession::latest_id("/project", &dir).unwrap();
+    assert_eq!(latest, Some(s3.id));
 }
 
 #[test]
@@ -2277,9 +2389,9 @@ fn latest_in_without_cwd_index() {
     save_with_time(&mut newer, &dir, 2000);
 
     assert!(!sessions_dir(&dir).join(CWD_INDEX_FILE).exists());
-    let latest = TestSession::latest("/project", &dir).unwrap().unwrap();
-    assert_eq!(latest.id, newer.id);
-    assert!(TestSession::latest("/other", &dir).unwrap().is_none());
+    let latest = TestSession::latest_id("/project", &dir).unwrap();
+    assert_eq!(latest, Some(newer.id));
+    assert!(TestSession::latest_id("/other", &dir).unwrap().is_none());
 }
 
 /// Files the JSONL layout kept beside the logs are not read anymore: a
@@ -2327,8 +2439,8 @@ fn listing_ignores_stray_jsonl_and_scan_cache() {
         assert_ne!(list[0].title, TAMPERED_TITLE);
     }
     assert_eq!(
-        TestSession::latest("/project", &dir).unwrap().unwrap().id,
-        stored.id
+        TestSession::latest_id("/project", &dir).unwrap(),
+        Some(stored.id)
     );
     for (name, bytes) in &planted {
         assert_eq!(&fs::read(sessions.join(name)).unwrap(), bytes, "{name}");
@@ -2348,7 +2460,7 @@ fn delete_removes_session_from_listing_and_latest() {
         TestSession::load(s1.id, &dir),
         Err(SessionError::Storage(StorageError::NotFound(_)))
     ));
-    assert!(TestSession::latest("/project", &dir).unwrap().is_none());
+    assert!(TestSession::latest_id("/project", &dir).unwrap().is_none());
     let list = TestSession::list_all(&dir).unwrap();
     assert_eq!(
         list.iter().map(|summary| summary.id).collect::<Vec<_>>(),
