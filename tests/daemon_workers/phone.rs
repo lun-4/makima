@@ -505,17 +505,15 @@ fn a_phone_works_with_a_thread() {
     let Asked::Permission {
         id: ask,
         tool,
-        scope,
+        scopes,
         choices,
         ..
     } = app.wait_ask()
     else {
         panic!("{:?}", app.open.asks);
     };
-    assert_eq!(
-        (tool.as_str(), scope.contains("echo printed there")),
-        ("bash", true)
-    );
+    assert_eq!(tool, "bash");
+    assert_eq!(scopes, ["echo printed there"]);
     assert!(choices.contains(&PermissionChoice::AllowOnce));
     app.wait_state(&id, &Shown::WaitsForPermission);
     app.wait_call("printed there", ToolState::Running);
