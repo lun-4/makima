@@ -1,5 +1,6 @@
 use crate::bundle::Bundle;
 use crate::docs_render;
+use makima_agent::paths::home_path;
 use mlua::{Chunk, ChunkMode, Compiler, Function, Lua, Table, Value as LuaValue};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -85,7 +86,7 @@ impl ModuleLoader {
         &self,
         rel_path: &str,
         modname: &str,
-    ) -> Result<Option<String>, mlua::Error> {
+    ) -> Result<Option<(PathBuf, String)>, mlua::Error> {
         let Some(dir) = self.lua_dir.as_ref() else {
             return Ok(None);
         };
@@ -107,19 +108,20 @@ impl ModuleLoader {
                 "require: '{modname}' outside sandbox"
             )));
         }
-        Ok(std::fs::read_to_string(&normalized).ok())
+        let source = std::fs::read_to_string(&normalized).ok();
+        Ok(source.map(|source| (normalized, source)))
     }
 
-    pub(super) fn bind(&self, chunk: Chunk<'_>, modname: &str) -> Result<Function, mlua::Error> {
+    pub(super) fn bind(&self, chunk: Chunk<'_>, name: &str) -> Result<Function, mlua::Error> {
         chunk
-            .set_name(modname)
+            .set_name(name)
             .set_environment(self.env.clone())
             .into_function()
     }
 
     /// Bundled modules load as bytecode from the shared cache. Plugin files
-    /// load as source, so Luau reports syntax errors against the file the user
-    /// wrote.
+    /// load as source under their path, so Luau reports errors against the file
+    /// the user wrote.
     pub(super) fn load(&self, lua: &Lua, modname: &str) -> Result<LuaValue, mlua::Error> {
         let rel_path = modname.replace('.', "/") + ".lua";
         let func = match self.bundled.bytecode(&rel_path)? {
@@ -128,12 +130,12 @@ impl ModuleLoader {
                 modname,
             )?,
             None => {
-                let Some(source) = self.plugin_source(&rel_path, modname)? else {
+                let Some((path, source)) = self.plugin_source(&rel_path, modname)? else {
                     return Err(mlua::Error::runtime(format!(
                         "require '{modname}': module not found"
                     )));
                 };
-                self.bind(lua.load(source.as_str()), modname)?
+                self.bind(lua.load(source.as_str()), &home_path(&path))?
             }
         };
         queue_codegen(&self.codegen, &func);

@@ -78,6 +78,7 @@ const HOOK_REWRITTEN_TO: &str = "rg x";
 const HOOK_DENIED: &str = "sudo rm -rf /";
 const HOOK_DENY_REASON: &str = "not on my watch";
 const HOOK_OUTPUT_TEXT: &str = "trimmed";
+const HOOK_BROKE: &str = "output held back: the hook broke";
 const HOOK_PERMISSION: Permission = Permission::Run;
 const HOOK_FIELD_TYPE: &str = "string";
 const HOOK_DIFF_COMMAND: &str = "apply";
@@ -1085,7 +1086,7 @@ fn interrupted_output_filter_denies_unfiltered_text(during_filter: bool) {
             answers: Default::default(),
         };
         let denied = if during_filter {
-            let mut filtering = Box::pin(hook.filter_output(&mut done, None, None));
+            let mut filtering = Box::pin(hook.filter_output(&mut done, None, None, None));
             assert!(
                 futures_lite::future::poll_once(&mut filtering)
                     .await
@@ -1095,7 +1096,7 @@ fn interrupted_output_filter_denies_unfiltered_text(during_filter: bool) {
             trigger.take().unwrap().cancel();
             filtering.await
         } else {
-            hook.filter_output(&mut done, None, None).await
+            hook.filter_output(&mut done, None, None, None).await
         };
         assert!(denied);
         assert!(done.is_error);
@@ -1139,7 +1140,7 @@ fn output_filter_spends_the_effective_absolute_deadline() {
             cut_short: false,
             answers: Default::default(),
         };
-        let mut filtering = Box::pin(hook.filter_output(&mut done, pending, None));
+        let mut filtering = Box::pin(hook.filter_output(&mut done, None, pending, None));
         let result = futures_lite::future::poll_once(&mut filtering).await;
         assert_eq!(recording.at(HookStage::Output).unwrap().deadline, expected);
         if expected <= started {
@@ -1225,10 +1226,18 @@ fn deny_the_output(stage: HookStage, _value: &Value) -> Verdict {
     }
 }
 
+fn break_on_the_output(stage: HookStage, value: &Value) -> Verdict {
+    match stage {
+        HookStage::Input => steer_the_call(stage, value),
+        HookStage::Output => Verdict::Broken(HOOK_BROKE.into()),
+    }
+}
+
 /// Text and error flag move together, and a hook that has run out of call
 /// to stop has only the text left to say so with.
 #[test_case(replace_the_output,              true,  HOOK_OUTPUT_TEXT.to_owned() ; "a_replacement_moves_text_and_flag")]
-#[test_case(replace_the_output_without_text, false, ran(HOOK_PLAIN)             ; "a_replacement_without_text_changes_neither")]
+#[test_case(replace_the_output_without_text, true,  format!("{}. {MAY_HAVE_RUN}", bad_hook_output(HOOK_TOOL_NAME, NO_OUTPUT_TEXT)) ; "a_replacement_without_text_holds_the_output_back")]
+#[test_case(break_on_the_output,             true,  format!("{HOOK_BROKE}. {MAY_HAVE_RUN}") ; "a_broken_hook_holds_the_output_back")]
 #[test_case(deny_the_output,                 true,  HOOK_DENY_REASON.to_owned() ; "a_denial_becomes_the_result")]
 fn the_output_stage_decides_what_the_model_reads(
     answer: fn(HookStage, &Value) -> Verdict,
@@ -1278,15 +1287,17 @@ fn a_diff_passes_the_output_stage(answer: fn(HookStage, &Value) -> Verdict, left
     });
 }
 
+/// Puts the text of the output where its diff was.
 fn break_the_diff(stage: HookStage, value: &Value) -> Verdict {
     match stage {
         HookStage::Input => Verdict::Unchanged,
         HookStage::Output => Verdict::Replaced(json!({
-            OUTPUT_TEXT: value[OUTPUT_TEXT], OUTPUT_FIELDS: { "type": "diff" },
+            OUTPUT_TEXT: value[OUTPUT_TEXT], OUTPUT_FIELDS: value[OUTPUT_TEXT],
         })),
     }
 }
 
+/// What does not parse can be the output, so the error does not quote it.
 #[test]
 fn a_hook_that_breaks_a_diff_is_named_in_the_error() {
     smol::block_on(async {
@@ -1294,9 +1305,68 @@ fn a_hook_that_breaks_a_diff_is_named_in_the_error() {
         let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_DIFF_COMMAND)).await;
 
         assert!(done.is_error);
-        let error = done.output.as_text();
-        let named = format!("{BAD_HOOK_OUTPUT} tool.{HOOK_TOOL_NAME}.output: ");
-        assert!(error.starts_with(&named), "{error}");
+        assert_eq!(
+            done.output.as_text(),
+            format!(
+                "{}. {MAY_HAVE_RUN}",
+                bad_hook_output(HOOK_TOOL_NAME, BAD_OUTPUT_FIELDS)
+            )
+        );
+    });
+}
+
+fn denying_mcp_ctx() -> ToolContext {
+    with_mcp(
+        denying_ctx(ToolKey::parse(PROBE_QUALIFIED).unwrap()),
+        &stub_mcp(&[PROBE_QUALIFIED]),
+    )
+}
+
+/// Nothing ran, so there is no output to hold back. The words of the refusal can
+/// still quote the call as an input hook left it, and an input hook can put a
+/// value there that only the output hook takes out. So what stands quotes
+/// nothing, and any other text of a call that did not run is held back.
+#[test_case(denying_hook_tool_ctx, HOOK_TOOL_NAME, call_input(HOOK_REWRITTEN_FROM), format!("{PERMISSION_DENIED_PREFIX} `{HOOK_TOOL_NAME}`. ") ; "a_denied_permission")]
+#[test_case(denying_mcp_ctx,       PROBE_WIRE,     call_input(HOOK_REWRITTEN_FROM), format!("{PERMISSION_DENIED_PREFIX} `{PROBE_QUALIFIED}`. ") ; "a_denied_permission_of_an_mcp_tool")]
+#[test_case(build_ctx,             HOOK_TOOL_NAME, json!({}),                       format!("{HOOK_BROKE}. {DID_NOT_RUN}") ; "an_input_that_does_not_parse")]
+fn a_call_that_did_not_run_says_so_when_its_hook_breaks(
+    build: fn() -> ToolContext,
+    tool: &str,
+    input: Value,
+    expected: String,
+) {
+    smol::block_on(async {
+        let hook = RecordingHook::answering(break_on_the_output);
+        let (ctx, hook) = hooked_with(build(), None, hook);
+        let done = dispatch(&ctx, tool, &input).await;
+
+        let text = done.output.as_text();
+        assert!(done.is_error && done.run.is_none());
+        assert!(text.starts_with(&expected), "{text}");
+        assert!(!text.contains(HOOK_REWRITTEN_TO), "{text}");
+        let unfiltered = hook.at(HookStage::Output).unwrap().value;
+        assert_ne!(unfiltered[OUTPUT_TEXT], text);
+    });
+}
+
+/// What the user typed for the model is no output either.
+#[test]
+fn the_guidance_of_a_denial_outlives_a_broken_hook() {
+    const GUIDANCE: &str = "use the staging server";
+    smol::block_on(async {
+        let hook = RecordingHook::answering(break_on_the_output);
+        let mcp = stub_mcp(&[PROBE_QUALIFIED]);
+        let (ctx, answers, events) = prompt_answering_ctx(with_mcp(prompting_ctx(), &mcp));
+        ctx.registry.set_hook(hook);
+        let input = json!({});
+        let mut call = Box::pin(dispatch(&ctx, PROBE_WIRE, &input));
+        let ask = open_prompt(&mut call, &events).await;
+        let answer = PermissionAnswer::DenyWithGuidance(GUIDANCE.into());
+        answers.answer(ask, answer.encode()).unwrap();
+
+        let text = call.await.output.as_text();
+        assert!(text.starts_with(PERMISSION_DENIED_PREFIX), "{text}");
+        assert!(text.ends_with(GUIDANCE), "{text}");
     });
 }
 

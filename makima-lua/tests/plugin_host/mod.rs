@@ -42,7 +42,8 @@ use makima_lua::test_support::{
     RESERVED_STRATEGY_ERROR,
 };
 use makima_lua::{
-    PluginError, PluginHost, SessionRequest, UiAction, WARM_TOOL_CAP, WinCommand, WinEvent,
+    PluginError, PluginHost, PluginPermissions, SessionRequest, UiAction, WARM_TOOL_CAP,
+    WinCommand, WinEvent,
 };
 use makima_providers::{Model, ModelId};
 #[cfg(unix)]

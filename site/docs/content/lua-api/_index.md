@@ -1249,7 +1249,8 @@ is queued and attached when the slot is declared.
 
 A layer may park, and one that throws is skipped: the chain continues
 as if it had returned `prev(...)` untouched, so a broken layer never
-takes the seam down with it.
+takes the seam down with it. Only on the output of a tool a broken layer
+[holds the output back](/docs/hooks/#broken-output-layers).
 
 Layers wrap in registration order, so the last one registered runs
 first and sees the value before the others do.

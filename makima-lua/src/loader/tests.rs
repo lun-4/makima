@@ -7,6 +7,7 @@ use crate::orchestration::{OrchestrationServices, TrustedTarget};
 use crate::runtime::bind_plugin_owner;
 use crate::test_support::{PluginHostTestExt, on_worker, run_command};
 use futures_lite::future::poll_once;
+use makima_agent::paths::home_path;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots, Slot};
 use makima_agent::session::coordinator::{
@@ -15,8 +16,9 @@ use makima_agent::session::coordinator::{
 };
 use makima_agent::session::options::{ENABLED_VALUE, YOLO_OPTION_ID};
 use makima_agent::test_util::MockBackend;
+use makima_agent::tools::hook::{Authority, HookCall, HookStage, OUTPUT_TEXT, Verdict};
 use makima_agent::tools::test_support::stub_ctx_with_session;
-use makima_agent::tools::{ToolContext, ToolRegistry};
+use makima_agent::tools::{CallOrigin, ToolContext, ToolOutputMode, ToolRegistry};
 use makima_agent::{
     ActorBackend, AgentId, AgentManagerHandle, AgentMode, EffectiveAgentConfig, RunSettings,
     SessionMailbox,
@@ -32,6 +34,7 @@ use makima_storage::session_state::{StateChange, StoredOptions};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::thread;
+use std::time::Instant;
 use test_case::test_case;
 
 use crate::test_support::HANG_GUARD;
@@ -2042,6 +2045,61 @@ fn expansion_asks_the_lua_thread_only_for_references(text: &str, asks: bool) {
     });
     let expected = if asks { LUA_ANSWER } else { text };
     assert_eq!(handle.expand_references(text).unwrap(), expected);
+}
+
+/// The message is all that a user has to find the mistake, so it names files that
+/// can be opened.
+#[test_case(
+    "\n\nmakima.api.set_slot('tool.bash.output', function(prev, out)\n  local stats\n  stats.lines = #out.text\nend)",
+    "({init}:3) raised an error on line 5: attempt to index nil"
+    ; "in_init_lua"
+)]
+#[test_case(
+    "local redact = require('redact')\nmakima.api.set_slot('tool.bash.output', function(prev, out)\n  out.text = redact.clean(out.text)\n  return prev(out)\nend)",
+    "({init}:2) raised an error on line 4 of {module}: attempt to index nil"
+    ; "in_a_helper_of_a_module"
+)]
+#[test_case(
+    "makima.api.set_slot('tool.bash.output', require('redact').layer)",
+    "({module}:6) raised an error on line 7"
+    ; "in_a_layer_of_a_module"
+)]
+fn a_held_back_output_names_the_files_of_the_user(init: &str, expected: &str) {
+    const MODULE: &str = "local M = {}\nfunction M.clean(text)\n  local none\n  return none[text]\nend\nfunction M.layer(prev, out)\n  error(out.text)\nend\nreturn M";
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    fs::create_dir(dir.join("lua")).unwrap();
+    fs::write(dir.join("lua/redact.lua"), MODULE).unwrap();
+    fs::write(dir.join(PLUGIN_INIT), init).unwrap();
+    let registry = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
+    host.load_init_files_from_dirs(InitFiles::Global, [dir.clone()], &mut Vec::new())
+        .unwrap();
+    let hook = registry.hook().unwrap();
+    let call = HookCall {
+        tool: "bash",
+        tool_id: "t1",
+        session_id: None,
+        agent: None,
+        origin: CallOrigin::Model,
+        output_mode: ToolOutputMode::Compact,
+        authority: Authority::Unbounded,
+        cancel: &CancelToken::none(),
+        deadline: Instant::now() + HANG_GUARD,
+        promised: &[],
+    };
+    let output = json!({ OUTPUT_TEXT: "hunter2" });
+
+    let verdict = smol::block_on(hook.run(HookStage::Output, output, &call));
+
+    let Verdict::Broken(reason) = verdict else {
+        panic!("{verdict:?}");
+    };
+    let expected = expected
+        .replace("{init}", &home_path(&dir.join(PLUGIN_INIT)))
+        .replace("{module}", &home_path(&dir.join("lua/redact.lua")));
+    assert!(reason.contains(&expected), "{reason}\n{expected}");
+    assert!(!reason.contains("hunter2"), "{reason}");
 }
 
 /// `load_init_files_or_skip` is the single seam every entry point

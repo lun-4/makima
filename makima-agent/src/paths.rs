@@ -40,12 +40,15 @@ pub fn relative_path(path: &str, cwd: &Path) -> String {
     if let Ok(rel) = path_ref.strip_prefix(cwd) {
         return format_rel("", ".", rel);
     }
-    if let Some(home) = paths::home()
-        && let Ok(rel) = path_ref.strip_prefix(&home)
-    {
-        return format_rel("~/", "~", rel);
+    home_path(path_ref)
+}
+
+/// {path} as anyone can open it from anywhere: `~/`-relative, else unchanged.
+pub fn home_path(path: &Path) -> String {
+    match paths::home() {
+        Some(home) if let Ok(rel) = path.strip_prefix(&home) => format_rel("~/", "~", rel),
+        _ => path.to_string_lossy().into_owned(),
     }
-    path.to_string()
 }
 
 fn format_rel(prefix: &str, fallback: &str, rel: &Path) -> String {
