@@ -13,6 +13,7 @@ const TAB: &[u8] = b"\t";
 const ESCAPE_TWICE: &[u8] = b"\x1b[27u\x1b[27u";
 const DOWN: &[u8] = b"\x1b[B";
 const LEAVE: &[u8] = b"\x1bq";
+const AGENTS: &[u8] = b"\x18";
 /// On the row above a thread, while it is connected.
 const BACK: &str = "Alt+Q";
 const NOT_CONNECTED: &str = "not connected";
@@ -213,6 +214,62 @@ fn a_thread_has_all_that_a_session_has() {
     tui.type_keys(ENTER);
     tui.wait_for_frame(LEARNED, false);
     tui.wait_for_text(&format!("{IN_FIELD}buy"));
+    tui.type_keys(LEAVE);
+    quit(tui);
+    desk.stop();
+}
+
+/// What the bars get to know comes from the core, and what a batch does from its records.
+#[test]
+fn a_subagent_has_its_path_and_a_batch_lists_its_calls() {
+    const TASK: &str = "look around";
+    const PATH: &str = "Main \u{203a} a scout";
+    let mut desk = Machine::new();
+    let go = desk.home.place.0.join("go");
+    desk.home.set_init(YOLO);
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    let turn = desk.home.provider.next_turn();
+    turn.call(
+        "task_spawn",
+        &json!({ "description": "a scout", "prompt": TASK }),
+    );
+    let [scout, main] = [(); 2].map(|()| desk.home.provider.next_turn());
+    let (scout, main) = match scout.request.contains(PROMPT) {
+        true => (main, scout),
+        false => (scout, main),
+    };
+    main.finish(ANSWER);
+    let command = until_there(&go.display().to_string());
+    scout.call(
+        "batch",
+        &json!({ "tool_calls": [
+            { "tool": "bash", "parameters": { "command": "true" } },
+            { "tool": "bash", "parameters": { "command": command } },
+        ] }),
+    );
+    let shows = |tui: &mut Tui, text: &str| {
+        let is_there =
+            |frame: &[u8]| without_colors(&String::from_utf8_lossy(frame)).contains(text);
+        tui.wait_until(text, is_there);
+    };
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(ANSWER);
+    tui.type_keys(AGENTS);
+    tui.wait_for_text(" Agents ");
+    tui.type_keys(DOWN);
+    tui.type_keys(ENTER);
+    shows(&mut tui, PATH);
+    shows(&mut tui, "bash true: done");
+    shows(&mut tui, "bash for i in");
+    fs::write(&go, "").unwrap();
+    desk.home.provider.next_turn().finish("nothing there");
+    tui.wait_for_text("nothing there");
     tui.type_keys(LEAVE);
     quit(tui);
     desk.stop();
