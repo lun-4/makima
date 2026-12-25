@@ -2,7 +2,7 @@ use makima_agent::SubmitWhen;
 use makima_agent::actor::TurnAdmissionOptions;
 use makima_agent::{AgentInput, AgentRef, TurnOrigin, TurnProvenance};
 use makima_lua::ui_sink::UiSink;
-use makima_lua::{NoticeLevel, UiAction, WinEvent};
+use makima_lua::{BuiltinAction, NoticeLevel, UiAction, WinEvent};
 
 use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
@@ -169,7 +169,10 @@ impl UiSink for EventLoop<'_> {
             } => {
                 if let Some(index) = self.action_tab(target.as_ref()) {
                     let app = &mut self.sessions[index].app;
-                    let actions = app.run_anchored_builtin(action, anchor);
+                    let actions = match action {
+                        BuiltinAction::PlanSubmit => app.submit_plan(target.as_ref()),
+                        _ => app.run_anchored_builtin(action, anchor),
+                    };
                     self.dispatch(index, actions);
                 }
             }

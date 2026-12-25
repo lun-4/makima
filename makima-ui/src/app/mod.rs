@@ -2509,8 +2509,22 @@ impl App {
             && self.lua_event_handle.has_native_tool(PLAN_SUBMIT_TOOL)
     }
 
-    fn submit_plan(&mut self) -> Vec<Action> {
-        let Some(path) = self.focused_plan_path() else {
+    /// Shows the plan of {agent} in its chat for review, or without one, that
+    /// of the chat in front.
+    pub(crate) fn submit_plan(&mut self, agent: Option<&AgentRef>) -> Vec<Action> {
+        let chat = match agent {
+            Some(agent) => self.chat_of(agent.id()),
+            None => Some(self.active_chat),
+        };
+        let path = match (chat, agent) {
+            (Some(0), _) => self.state.plan.path().map(Path::to_path_buf),
+            (_, None) => self.focused_plan_path(),
+            (_, Some(agent)) => {
+                let config = agent.effective_config().ok().flatten();
+                config.and_then(|config| config.mode.plan_path().map(Path::to_path_buf))
+            }
+        };
+        let (Some(chat), Some(path)) = (chat, path) else {
             self.notify(Notice::warn(FLASH_NO_PLAN));
             return vec![];
         };
@@ -2521,12 +2535,16 @@ impl App {
                 return vec![];
             }
         };
-        if self.is_main_chat() {
+        let key = if chat == 0 {
             self.state.plan.mark_ready();
+            None
+        } else {
+            self.chats[chat].agent_id
+        };
+        if let Some((form, _)) = self.plan_form_entry(key) {
+            form.on_plan_ready();
         }
-        self.plan_form.on_plan_ready();
-        self.active_chat()
-            .push(DisplayMessage::plan(content, path.display().to_string()));
+        self.chats[chat].push(DisplayMessage::plan(content, path.display().to_string()));
         vec![]
     }
 
@@ -2575,7 +2593,7 @@ impl App {
                     }
                 };
             }
-            BuiltinAction::PlanSubmit => return self.submit_plan(),
+            BuiltinAction::PlanSubmit => return self.submit_plan(None),
             BuiltinAction::EditInput => return vec![Action::EditInputInEditor],
             BuiltinAction::PopQueue => {
                 self.queue.pop_newest();

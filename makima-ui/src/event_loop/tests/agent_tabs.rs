@@ -13,8 +13,9 @@ use test_case::test_case;
 
 use super::bars::{draw_sized, load_builtins, row};
 use super::input_history::send_elsewhere;
+use super::views::spawn_child_chat;
 use super::*;
-use crate::app::{App, Mode, RESTORE_IN_PROGRESS};
+use crate::app::{App, RESTORE_IN_PROGRESS};
 use crate::components::key;
 use crate::input::InputReader;
 
@@ -27,6 +28,7 @@ const LATE_COMMAND: &str = "/open-late";
 const LATE_EVENT: &str = "OpenLate";
 const LATE_PLUGIN: &str = "opens_late";
 const CLOSED: &str = "closed";
+const SUBMITTED: &str = "Plan submitted for review.";
 const SCREEN: (u16, u16) = (80, 24);
 
 /// Calls {tool} on its first request, with the input {input} makes of the
@@ -303,6 +305,98 @@ fn a_question_held_back_by_typing_is_announced_from_the_background() {
     );
 }
 
+/// Puts the agent of the chat in front in {tab} in plan mode, with {plan} in its
+/// plan file.
+fn write_plan(event_loop: &mut EventLoop<'_>, tab: usize, plan: &str) {
+    let app = &event_loop.sessions[tab].app;
+    let (manager, root) = event_loop.sessions[tab].handles.manager_and_root();
+    let agent = manager.reference(app.selected_agent_id().unwrap_or(root));
+    let plan_path = || {
+        let config = agent.effective_config().unwrap().unwrap();
+        config.mode.plan_path().map(Path::to_path_buf)
+    };
+    let change = Action::ChangeMode(ModeId::Plan.key().into());
+    event_loop.dispatch(tab, vec![change]);
+    pump_until(event_loop, |_| plan_path().is_some());
+    let path = plan_path().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, plan).unwrap();
+}
+
+#[test]
+fn plan_submit_shows_the_plan_of_its_agent_behind_another_chat() {
+    const PLAN: &str = "plan of the main agent";
+    with_agents(
+        1,
+        &["plan_submit_tool"],
+        "plan_submit",
+        no_input,
+        |event_loop, _, actions, answered| {
+            write_plan(event_loop, 0, PLAN);
+            spawn_child_chat(event_loop);
+            assert!(!event_loop.sessions[0].app.is_main_chat());
+            event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
+            serve_until(event_loop, actions, |_| !answered.is_empty());
+
+            assert!(answered.recv().unwrap().contains(SUBMITTED));
+            let app = &mut event_loop.sessions[0].app;
+            assert_eq!(app.last_notice(), None);
+            assert!(!shows(app, PLAN));
+            app.run_builtin(BuiltinAction::PrevChat);
+            assert!(shows(app, PLAN));
+        },
+    );
+}
+
+#[test]
+fn plan_submit_of_a_subagent_shows_its_plan_in_its_chat() {
+    const PLAN: &str = "plan of the subagent";
+    with_tabs(
+        1,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            let subagent = spawn_child_chat(event_loop);
+            write_plan(event_loop, 0, PLAN);
+            event_loop.sessions[0]
+                .app
+                .run_builtin(BuiltinAction::PrevChat);
+
+            let agent = root(event_loop, 0).manager().reference(subagent);
+            event_loop.render(UiAction::Builtin {
+                target: Some(agent),
+                action: BuiltinAction::PlanSubmit,
+                anchor: None,
+            });
+
+            let app = &mut event_loop.sessions[0].app;
+            assert_eq!(app.last_notice(), None);
+            assert!(!shows(app, PLAN));
+            app.run_builtin(BuiltinAction::NextChat);
+            assert!(shows(app, PLAN));
+        },
+    );
+}
+
+#[test]
+fn plan_submit_tells_the_model_that_there_is_no_plan() {
+    const BLANK: &str = " \n";
+    with_agents(
+        1,
+        &["plan_submit_tool"],
+        "plan_submit",
+        no_input,
+        |event_loop, _, actions, answered| {
+            write_plan(event_loop, 0, BLANK);
+            event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
+            serve_until(event_loop, actions, |_| !answered.is_empty());
+            let told = answered.recv().unwrap();
+            assert!(!told.contains(SUBMITTED), "{told}");
+            assert!(told.contains("\"is_error\":true"), "{told}");
+        },
+    );
+}
+
 #[test]
 fn plan_submit_shows_the_plan_of_the_tab_of_its_agent() {
     const PLANS: [&str; 2] = ["plan of the first tab", "plan of the second tab"];
@@ -310,18 +404,10 @@ fn plan_submit_shows_the_plan_of_the_tab_of_its_agent() {
         2,
         &["plan_submit_tool"],
         "plan_submit",
-        |_| json!({}),
+        no_input,
         |event_loop, _, actions, _| {
             for (tab, plan) in PLANS.into_iter().enumerate() {
-                let change = Action::ChangeMode(ModeId::Plan.key().into());
-                event_loop.dispatch(tab, vec![change]);
-                pump_until(event_loop, |event_loop| {
-                    event_loop.sessions[tab].app.root_mode() == Mode::Plan
-                });
-                let config = event_loop.sessions[tab].config().unwrap();
-                let path = config.mode.plan_path().unwrap();
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, plan).unwrap();
+                write_plan(event_loop, tab, plan);
             }
             event_loop.set_focused(1);
             event_loop.submit_text(0, PROMPTS[0].into()).unwrap();

@@ -1,6 +1,7 @@
 use makima_domain::LockExt;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +19,7 @@ use strum::VariantNames;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use makima_agent::types::InlineStyle;
-use makima_agent::{POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_agent::{AgentRef, POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
 
 use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, LuaAgentRef, focused_agent_ref, send_post};
@@ -46,8 +47,8 @@ pub(crate) mod view;
 pub(crate) mod win;
 
 use crate::runtime::{
-    calling_agent, current_managed_turn, in_delegated_tool, pinned_target, validate_plugin_effect,
-    with_task_bufs,
+    calling_agent, current_managed_turn, in_delegated_tool, pinned_target, tool_call_agent,
+    validate_plugin_effect, with_task_bufs,
 };
 use buf::lines_to_lua;
 use label::{set_assistant_label__doc, set_thinking_label__doc};
@@ -60,6 +61,8 @@ use win::WinHandle;
 
 const POST_OPTIONS: &[&str] = &[POST_AGENT_KEY, "level"];
 const POST_AGENT_KEY: &str = "agent";
+const NO_PLAN_FILE_ERR: &str = "this agent has no plan file";
+const NO_PLAN_ERR: &str = "write the plan first, this file is missing or empty";
 const POST_OPTS_TYPE: &str = "post options";
 const DIMENSION_EXPECTED: &str = "a cell count or a \"N%\" string";
 const PERCENT_SUFFIX: char = '%';
@@ -616,8 +619,8 @@ fn set_window_title(
 /// closes the menu.
 ///
 /// The action runs in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
-/// `plan_submit` from a tool submits the plan of that tab, also when another
-/// tab is on screen.
+/// `plan_submit` submits the plan of that agent, also when another chat is in
+/// front. From a tool, it returns an error when the agent has no plan yet.
 ///
 /// For slash commands rather than keybound actions, see
 /// `makima.api.run_command`.
@@ -659,6 +662,11 @@ fn action(
         )),
         None => None,
     };
+    if action == BuiltinAction::PlanSubmit
+        && let Some(agent) = tool_call_agent(lua)
+    {
+        try_pair!(require_plan(&agent));
+    }
     try_pair!(ui_send(
         Some(&tx),
         UiAction::Builtin {
@@ -668,6 +676,22 @@ fn action(
         }
     ));
     Ok((Some(true), None))
+}
+
+/// The frontend warns the user when there is no plan to show, but it does not
+/// answer, so a tool would tell the model that its plan was submitted.
+fn require_plan(agent: &AgentRef) -> Result<(), String> {
+    let config = agent
+        .effective_config()
+        .map_err(|error| error.to_string())?;
+    let path = config
+        .as_ref()
+        .and_then(|config| config.mode.plan_path())
+        .ok_or(NO_PLAN_FILE_ERR)?;
+    match fs::read_to_string(path) {
+        Ok(plan) if !plan.trim().is_empty() => Ok(()),
+        _ => Err(format!("{NO_PLAN_ERR}: {}", path.display())),
+    }
 }
 
 /// Opens {path} in the user's `$EDITOR` (e.g. vim, nano) and waits for
