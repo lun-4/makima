@@ -698,7 +698,6 @@ pub(crate) fn send_post(lua: &Lua, target: &TrustedContext, post: Post) -> Resul
                 prompt: None,
                 model: None,
                 opts: None,
-                cancel: None,
             });
         (target.template.event_tx.clone(), subagent)
     };

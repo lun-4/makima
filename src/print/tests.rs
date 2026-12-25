@@ -132,7 +132,6 @@ fn subagent_outcomes_preserve_print_state_until_root_outcome(status: &str) {
             prompt: None,
             model: None,
             opts: None,
-            cancel: None,
         }),
         identity: None,
     };

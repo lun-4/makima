@@ -19,10 +19,9 @@ use makima_agent::template::env_vars_for;
 use makima_agent::tools::offload::OffloadStore;
 use makima_agent::tools::{LocalTools, RequestTools, ToolContext};
 use makima_agent::{
-    Agent, AgentActorHandle, AgentError, AgentEvent, AgentId, AgentInput, AgentMode, AgentParams,
-    AgentRunParams, Envelope, EventSender, History, HistorySnapshot, McpSession, ModeDef,
-    SubagentCancel, SubagentInfo, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
-    TurnOutcome,
+    Agent, AgentError, AgentEvent, AgentId, AgentInput, AgentMode, AgentParams, AgentRunParams,
+    Envelope, EventSender, History, HistorySnapshot, McpSession, ModeDef, SubagentInfo,
+    TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
 };
 use makima_providers::{ModelSettings, TokenUsage, estimate_message_tokens};
 use mlua::Lua;
@@ -35,7 +34,8 @@ use tracing::{info, warn};
 /// Shared backend state, owned by the adapter and cloned into the actor's
 /// backend. Runs are transient: the [`actor::Runner`](makima_agent::actor) owns
 /// the [`History`], while every per-session capability that must outlive a
-/// run (MCP, answer routing, UI identity, cancel wiring) lives here.
+/// run (MCP, answer routing, UI identity) lives here. The actor holds this
+/// state, so nothing here may hold the actor.
 ///
 /// Writes happen inside [the `ActorBackend::run_turn` future]
 /// (`LuaActorBackend`), which can only borrow `&mut self`, so every field is
@@ -54,7 +54,6 @@ pub(super) struct LuaActorState {
     pub(super) chip_event_tx: EventSender,
     pub(super) ui_id: String,
     pub(super) parent_event_tx: EventSender,
-    pub(super) cancel: SubagentCancel,
     pub(super) parent_agent_id: Option<AgentId>,
     pub(super) auto_deliver: bool,
     pub(super) silent: bool,
@@ -94,25 +93,6 @@ pub(super) struct RestoredSession {
     pub(super) history: HistorySnapshot,
 }
 
-/// The actor a session's `cancel` reaches, bound once the actor exists.
-#[derive(Clone, Default)]
-pub(super) struct CancelSlot(pub(super) Arc<Mutex<Option<AgentActorHandle>>>);
-
-impl CancelSlot {
-    pub(super) fn bind(&self, actor: &AgentActorHandle) {
-        *self.0.lock().unwrap() = Some(actor.clone());
-    }
-
-    pub(super) fn cancel(&self) -> SubagentCancel {
-        let slot = self.clone();
-        SubagentCancel::new(move || {
-            if let Some(actor) = slot.0.lock().unwrap().as_ref() {
-                actor.cancel_existing();
-            }
-        })
-    }
-}
-
 /// Collects prompt slots on the Lua thread, where hint callbacks run.
 pub(super) fn prompt_slot_source(lua: &Lua) -> PromptSlotSource {
     lua.app_data_ref::<RequestTx>()
@@ -128,15 +108,13 @@ pub(super) fn prompt_slot_source(lua: &Lua) -> PromptSlotSource {
 }
 
 impl SessionBlueprint {
-    /// Also returns the slot `cancel` reaches and the receiver of the
-    /// session's chip events.
+    /// Also returns the receiver of the session's chip events.
     pub(super) fn into_state(
         mut self,
         lua: &Lua,
         restored: Option<RestoredSession>,
-    ) -> (Arc<LuaActorState>, CancelSlot, flume::Receiver<Envelope>) {
+    ) -> (Arc<LuaActorState>, flume::Receiver<Envelope>) {
         let (sub_tx, sub_rx) = flume::unbounded();
-        let cancel_slot = CancelSlot::default();
         let (template, params, history) = match restored {
             Some(restored) => (
                 OnceLock::from(restored.template),
@@ -157,7 +135,6 @@ impl SessionBlueprint {
             chip_event_tx: EventSender::with_identity(sub_tx, self.parent_event_tx.identity()),
             ui_id: self.ui_id,
             parent_event_tx: self.parent_event_tx,
-            cancel: cancel_slot.cancel(),
             parent_agent_id: self.parent_agent_id,
             auto_deliver: self.options.auto_deliver,
             silent: self.options.silent,
@@ -174,7 +151,7 @@ impl SessionBlueprint {
             detached: AtomicBool::new(false),
             frozen: self.frozen,
         });
-        (state, cancel_slot, sub_rx)
+        (state, sub_rx)
     }
 }
 
@@ -295,7 +272,6 @@ impl LuaActorState {
                         .clone(),
                 ),
                 opts: Some(self.opts),
-                cancel: Some(self.cancel.clone()),
             });
         }
     }

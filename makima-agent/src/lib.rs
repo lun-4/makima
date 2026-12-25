@@ -90,9 +90,9 @@ pub use types::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, BufferSnapshot, DoneReason, Envelope,
     EventSender, EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock,
     NO_FILES_FOUND, RunLedger, RunTotals, SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan,
-    SpanStyle, SubagentCancel, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput,
-    ToolRun, ToolStartEvent, TurnCancellationReason, TurnCompleteEvent, TurnFailure,
-    TurnFailureKind, TurnId, TurnOutcome, event_stream,
+    SpanStyle, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput, ToolRun,
+    ToolStartEvent, TurnCancellationReason, TurnCompleteEvent, TurnFailure, TurnFailureKind,
+    TurnId, TurnOutcome, event_stream,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

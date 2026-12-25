@@ -49,7 +49,7 @@ use makima_agent::cancel::CancelMap;
 use makima_agent::tools::{Deadline, FileReadTracker, LocalTools, RequestTools, ToolAudience};
 use makima_agent::{
     Agent, AgentActorHandle, AgentEvent, AgentInput, AgentMode, AgentRunParams, CallFeed, Envelope,
-    EventSender, History, RunSettings, SubagentCancel, SubagentInfo, TurnCancellationReason,
+    EventSender, History, RunSettings, SubagentInfo, TurnCancellationReason,
 };
 use mlua::{Function, Lua, Table, Value as LuaValue};
 use serde_json::Value as JsonValue;
@@ -554,7 +554,6 @@ fn session_fixture(
                 RUN_ID,
             )),
         ),
-        cancel: SubagentCancel::new(|| {}),
         parent_agent_id: None,
         auto_deliver: true,
         silent: false,
@@ -1560,7 +1559,6 @@ fn relay_session_events_count_the_usage_of_an_agent_on_its_call() {
             prompt: None,
             model: None,
             opts: None,
-            cancel: None,
         })
         .unwrap();
     let call = Arc::new(CallFeed::of_ended(
@@ -1688,7 +1686,6 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
             prompt: None,
             model: None,
             opts: None,
-            cancel: None,
         })
         .unwrap();
     let grandchild_id = AgentId::generate();
@@ -1700,7 +1697,6 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
         prompt: None,
         model: None,
         opts: None,
-        cancel: None,
     };
     sub_tx
         .send(Envelope {

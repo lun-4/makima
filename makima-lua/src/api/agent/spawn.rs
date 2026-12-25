@@ -1119,7 +1119,7 @@ pub(super) async fn open_session(
             || format!("session-{}", MakimaId::generate()),
             str::to_owned,
         );
-    let (state, cancel_slot, sub_rx) = SessionBlueprint {
+    let (state, sub_rx) = SessionBlueprint {
         options,
         tools,
         opts: child.opts,
@@ -1168,8 +1168,6 @@ pub(super) async fn open_session(
         Some(Arc::downgrade(&state)),
     ))
     .detach();
-
-    cancel_slot.bind(&actor);
 
     let sess = LuaSession {
         agent_id: actor.agent_id(),

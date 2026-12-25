@@ -4397,7 +4397,6 @@ fn subagent_info() -> SubagentInfo {
         prompt: None,
         model: None,
         opts: None,
-        cancel: None,
     }
 }
 
