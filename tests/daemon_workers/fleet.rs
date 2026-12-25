@@ -1541,12 +1541,31 @@ fn a_thread_deleted_during_its_copy_never_starts() {
 
 /// A daemon that stops before the copy is there finds the thread and its messages again, and goes
 /// on by itself.
-#[test]
-fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
+#[test_case(false ; "from_the_primary")]
+#[test_case(true ; "from_another_copy")]
+fn a_thread_that_waits_for_its_copy_outlives_the_daemon(is_from_a_copy: bool) {
     let (mut desk, mut laptop) = pair();
     let project = desk.add_project("app");
+    let mut tablet = is_from_a_copy.then(|| {
+        let mut tablet = Machine::new();
+        join(&mut laptop, &mut tablet);
+        tablet.host.daemon.learn(desk.host.daemon.address());
+        tablet.wait_for("the desk", |tablet| {
+            online(tablet, &desk.node).then_some(())
+        });
+        tablet.wait_for("the project", |tablet| {
+            (!tablet.projects().is_empty()).then_some(())
+        });
+        let mut copy = on(&tablet.node);
+        copy.project = Some(project.id.clone());
+        tablet.start(copy).unwrap();
+        tablet
+    });
+    let copies = usize::from(is_from_a_copy);
     laptop.wait_for("the project", |laptop| {
-        (!laptop.projects().is_empty()).then_some(())
+        let projects = laptop.projects();
+        let known = projects.first()?;
+        (known.copies.len() == copies).then_some(())
     });
     let root = laptop.home.place.0.join("projects");
     let _ = fs::remove_dir_all(&root);
@@ -1555,6 +1574,7 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
     let new = New {
         project: Some(project.id),
         prompt: Some(FIRST.to_owned()),
+        from: tablet.as_ref().map(|tablet| tablet.node.clone()),
         ..on(&laptop.node)
     };
     let started = laptop.start(new).unwrap();
@@ -1581,7 +1601,8 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
         "the other machine",
         |thread| matches!(&thread.state, State::Failed { reason } if reason == INTERRUPTED),
     );
-    laptop.host.daemon.learn(desk.host.daemon.address());
+    let source = tablet.as_ref().unwrap_or(&desk);
+    laptop.host.daemon.learn(source.host.daemon.address());
     let turn = laptop.home.provider.next_turn();
     assert!(turn.request.contains(FIRST));
     // It may have come in time for the first request.
@@ -1593,7 +1614,68 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
         turn.finish(ANSWER);
     }
     let ids = laptop.threads().into_iter().map(|thread| thread.id);
-    assert_eq!(ids.collect::<Vec<_>>(), [started.thread]);
+    let ids: Vec<String> = ids.collect();
+    assert!(ids.contains(&started.thread) && ids.len() == 1 + copies);
+    if let Some(tablet) = tablet.take() {
+        tablet.stop();
+    }
+    desk.stop();
+    laptop.stop();
+}
+
+const DELEGATE: &str = "--!strict
+local plugin = require '@ukai-plugin'
+local commands = require '@ukai-contracts/commands'
+local threads = require '@ukai-contracts/threads'
+
+return plugin.consumer<<unknown>> {
+  name = 'delegate',
+  requires = { commands, threads },
+  init = function(context, _settings)
+    local known = context:require(threads)
+    context:require(commands):register(context.owner, {
+      name = 'delegate',
+      description = 'Has another machine do something',
+      run = function(_self: commands.Command, arguments: string): string?
+        local words = string.split(arguments, ' ')
+        local id = known:start { machine = words[1], project = words[2] }
+        known:prompt(id, 'from a plugin')
+        return id
+      end,
+    })
+  end,
+}
+";
+
+/// The task of a thread can only come after its start.
+#[test]
+fn a_plugin_prompts_what_it_just_started_on_another_machine() {
+    let home = Home::new();
+    let scripts = home.place.config().join("ukai");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(scripts.join("delegate.luau"), DELEGATE).unwrap();
+    plugins::compose(
+        &home,
+        "return { add = { { id = 'delegate', package = 'delegate' } }, grants = { delegate = { 'ukai/commands', 'ukai/threads' } } }",
+    );
+    let (mut desk, mut laptop) = (Machine::with(home), Machine::new());
+    join(&mut desk, &mut laptop);
+    let project = desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let run = Request::RunCommand {
+        name: "delegate".to_owned(),
+        arguments: format!("{} {}", laptop.node, project.id),
+    };
+    // The first one has to be copied, and the others are there at once.
+    for _ in 0..5 {
+        let started: Option<String> = desk.ask(&run);
+        let turn = laptop.home.provider.next_turn();
+        assert!(turn.request.contains("from a plugin"));
+        turn.finish(ANSWER);
+        laptop.host.wait_idle(&started.unwrap());
+    }
     desk.stop();
     laptop.stop();
 }

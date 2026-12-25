@@ -42,6 +42,8 @@ use crate::{
 
 /// Before a node that is there and does not tell of its threads is asked again.
 const RETRY: Duration = Duration::from_secs(1);
+/// How long the answer to a start waits for news of the thread.
+const KNOWN_LIMIT: Duration = Duration::from_secs(5);
 /// What happened that a slow node has not heard yet.
 const QUEUED_HAPPENINGS: usize = 256;
 /// Of a journal, per answer.
@@ -66,6 +68,8 @@ pub(crate) struct Fleet {
     told: Event,
     watchers: Mutex<Vec<flume::Sender<Told>>>,
     remote: Mutex<BTreeMap<NodeId, Snapshot>>,
+    /// Notified when `remote` changes.
+    heard: Event,
     followed: Mutex<BTreeSet<NodeId>>,
     happened: flume::Receiver<(String, Happening)>,
 }
@@ -165,6 +169,7 @@ impl Fleet {
             told: Event::new(),
             watchers: Mutex::default(),
             remote: Mutex::new(remote),
+            heard: Event::new(),
             followed: Mutex::default(),
             happened,
         }
@@ -285,6 +290,7 @@ impl Fleet {
                         .collect();
                     let now = Snapshot { threads, missing };
                     let before = self.remote.lock_unpoisoned().insert(node, now.clone());
+                    self.heard.notify(usize::MAX);
                     let before = before.unwrap_or_default();
                     self.keep(node, &before, &now).await;
                     for thread in changed(&before, &now) {
@@ -499,8 +505,32 @@ impl Fleet {
             }
         };
         let thread = Box::new(new);
-        let thread = self.ask(&machine, Errand::Start { thread }).await?;
+        let thread: String = self.ask(&machine, Errand::Start { thread }).await?;
+        self.wait_known(&thread).await;
         Ok(StartedThread { machine, thread })
+    }
+
+    /// Another machine tells of its threads on a stream of their own, so news of one can come after
+    /// the answer that has its id. Whoever has the id may use it at once.
+    async fn wait_known(&self, thread: &str) {
+        let is_known = async {
+            loop {
+                let heard = self.heard.listen();
+                if self.known().iter().any(|known| known.id == thread) {
+                    return;
+                }
+                heard.await;
+            }
+        };
+        is_known
+            .or(async {
+                Timer::after(KNOWN_LIMIT).await;
+                tracing::warn!(
+                    thread,
+                    "a thread started, and its machine does not tell of it"
+                );
+            })
+            .await;
     }
 
     async fn delete(&self, thread: String) -> Answer<()> {

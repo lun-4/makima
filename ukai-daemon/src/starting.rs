@@ -27,6 +27,7 @@ use crate::{
     projects,
     state::{State, StateError},
     threads::{self, ThreadError, Threads},
+    mesh::MeshError,
 };
 
 /// Messages that wait for a copy.
@@ -230,7 +231,11 @@ impl Starter {
         for (id, pending) in all {
             if pending.resumes.load(Ordering::Acquire) && self.tries_again(&id, &pending) {
                 let copied = self.go_on(&id, &pending).await;
-                let waits = matches!(copied, Err(StartError::Offline { .. }));
+                let waits = matches!(
+                    copied,
+                    Err(StartError::Offline { .. }
+                        | StartError::Copy(CopyError::Mesh(MeshError::Offline(_))))
+                );
                 pending.resumes.store(waits, Ordering::Release);
                 if waits {
                     *pending.state.lock_unpoisoned() = ThreadState::Failed {
