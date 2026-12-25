@@ -1,10 +1,10 @@
+use super::limiter::{AcquirePermit, TurnLimiter, TurnPermit};
 use super::manager_error::ManagerError;
 #[cfg(debug_assertions)]
 use super::test_support::ManagerCheckpoint;
 use super::types::{CurrentManagedTurn, GraphLifecycle, PromptWaitError, TurnPermitLease};
 use super::{AgentManagerHandle, ManagerInner, NEXT_TURN_NONCE, types};
 use crate::{ActorLifecycle, ActorStatus, AgentId, ReasonedCancelTrigger, TurnId};
-use async_lock::{Semaphore, SemaphoreGuardArc};
 use event_listener::Event;
 use makima_domain::LockExt;
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 pub(super) struct LeaseState {
-    pub(super) permit: Option<SemaphoreGuardArc>,
+    pub(super) permit: Option<TurnPermit>,
     pub(super) owns_permit: bool,
     pub(super) suspensions: usize,
     pub(super) suspensions_sealed: bool,
@@ -27,7 +27,8 @@ pub(super) struct LeaseState {
 pub(crate) struct LeaseInner {
     pub(super) agent_id: AgentId,
     pub(super) turn_id: TurnId,
-    pub(super) limiter: Arc<Semaphore>,
+    pub(super) depth: usize,
+    pub(super) limiter: Arc<TurnLimiter>,
     pub(super) state: Mutex<LeaseState>,
     pub(super) owned: Event,
 }
@@ -206,7 +207,7 @@ pub(crate) struct ManagedExecutionFuture<'a> {
     pub(super) backend: Pin<Box<dyn Future<Output = crate::BackendResult> + Send + 'a>>,
     pub(super) guard: Option<ManagedTurnGuard>,
     pub(super) lease: Arc<LeaseInner>,
-    pub(super) acquire: Option<Pin<Box<dyn Future<Output = SemaphoreGuardArc> + Send + 'static>>>,
+    pub(super) acquire: Option<AcquirePermit>,
     pub(super) cancellation:
         Pin<Box<dyn Future<Output = crate::TurnCancellationReason> + Send + 'static>>,
     pub(super) cancellation_observed: bool,
@@ -276,11 +277,11 @@ impl Future for ManagedExecutionFuture<'_> {
             state.wake = Some(context.waker().clone());
             drop(state);
 
-            let limiter = Arc::clone(&self.lease.limiter);
+            let lease = Arc::clone(&self.lease);
             let acquire = self
                 .acquire
-                .get_or_insert_with(|| Box::pin(limiter.acquire_arc()));
-            let Poll::Ready(permit) = acquire.as_mut().poll(context) else {
+                .get_or_insert_with(|| lease.limiter.acquire(lease.depth));
+            let Poll::Ready(permit) = Pin::new(acquire).poll(context) else {
                 return Poll::Pending;
             };
             self.acquire = None;
@@ -365,7 +366,14 @@ pub(super) async fn enter_managed(
     };
     #[cfg(debug_assertions)]
     inner.checkpoints.hit(ManagerCheckpoint::ManagedAcquire);
-    let permit = cancel.race(inner.limiter.acquire_arc()).await?;
+    let depth = inner
+        .graph
+        .lock_unpoisoned()
+        .nodes
+        .get(&agent_id)
+        .ok_or(crate::TurnCancellationReason::Closed)?
+        .depth;
+    let permit = cancel.race(inner.limiter.acquire(depth)).await?;
     if inner.shutdown.load(Ordering::Acquire) {
         return Err(crate::TurnCancellationReason::Shutdown);
     }
@@ -419,6 +427,7 @@ pub(super) async fn enter_managed(
     let lease = Arc::new(LeaseInner {
         agent_id,
         turn_id,
+        depth,
         limiter: Arc::clone(&inner.limiter),
         state: Mutex::new(LeaseState {
             permit: Some(permit),
