@@ -98,6 +98,8 @@ pub(crate) struct Scene {
 struct Plan {
     was_ready: bool,
     is_shown: bool,
+    /// By itself, since the agent is done with it.
+    is_raised: bool,
     is_parallel: bool,
     text: Option<String>,
     is_asked: bool,
@@ -605,6 +607,7 @@ impl Dialogs {
             plan.text = None;
             plan.is_asked = false;
             plan.is_shown = is_ready;
+            plan.is_raised = is_ready;
             self.id += 1;
         }
         if !has_mode {
@@ -614,6 +617,13 @@ impl Dialogs {
             }
         }
         self.read_plan();
+    }
+
+    /// Whether there is a plan on screen that the user did not call for.
+    pub(crate) fn has_raised_plan(&self) -> bool {
+        let mut plans = self.plans.iter();
+        let plan = plans.find(|(of, _)| *of == self.scene.agent);
+        self.open.is_none() && plan.is_some_and(|(_, plan)| plan.is_shown && plan.is_raised)
     }
 
     fn read_plan(&mut self) {
@@ -633,6 +643,7 @@ impl Dialogs {
         self.close();
         let plan = self.plan();
         plan.is_shown = !is_shown;
+        plan.is_raised = false;
         plan.is_asked = false;
         self.read_plan();
     }
@@ -1252,11 +1263,14 @@ mod tests {
         let about = Asked::Plan(AGENT.to_owned());
         user.answer(about, Ok(json!({ "path": PATH, "content": PLAN })));
         assert_eq!(user.sees().unwrap().text, PLAN);
+        assert!(user.dialogs.has_raised_plan());
         user.chooses("Refine");
         user.dialogs.follow(scene(true, false));
         assert_eq!(user.sees(), None);
+        assert!(!user.dialogs.has_raised_plan());
         user.dialogs.toggle_plan(&mut user.out);
         assert!(user.sees().is_some());
+        assert!(!user.dialogs.has_raised_plan(), "the user called for it");
         user.does(DialogAction::Close);
         user.dialogs.follow(scene(true, true));
         user.dialogs.follow(scene(true, false));

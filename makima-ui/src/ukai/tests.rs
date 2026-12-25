@@ -11,10 +11,10 @@ use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 use test_case::test_case;
 use ukai_core_host::view::{
-    self, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft, Fate, Item,
-    Machine, MachineChoice, Model, NewThread, Notice, Place, Placement, Project, ProjectCopy,
-    Queued, Revocation, StartQuestion, Status, Thread, ThreadLink, ThreadPart, ThreadState,
-    Waiting,
+    self, Answers, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft,
+    Fate, Item, Machine, MachineChoice, Model, NewThread, Notice, Place, Placement, Project,
+    ProjectCopy, Queued, Revocation, StartQuestion, Status, Thread, ThreadLink, ThreadPart,
+    ThreadState, Waiting,
 };
 use ukai_core_host::{
     Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, QuestionId,
@@ -173,7 +173,13 @@ impl Screen {
         asked.unwrap_or_else(|| panic!("{method} was not asked"))
     }
 
+    /// The user takes note of what comes of it.
     fn answer(&mut self, question: QuestionId, answer: Result<Value, &str>) {
+        self.answer_at_once(question, answer);
+        self.home.pass_a_moment();
+    }
+
+    fn answer_at_once(&mut self, question: QuestionId, answer: Result<Value, &str>) {
         let answer = answer.map(|answer| serde_json::from_str(&answer.to_string()).unwrap());
         let shell = self.home.shell();
         shell.answer(question, answer.map_err(str::to_owned));
@@ -495,6 +501,16 @@ fn nothing_stays_on_screen_of_a_core_that_ended() {
     );
 }
 
+fn permission() -> Ask {
+    Ask::Permission {
+        id: "ask".to_owned(),
+        from: None,
+        tool: "bash".to_owned(),
+        scope: "rm -r *".to_owned(),
+        choices: Vec::new(),
+    }
+}
+
 #[test_case("y", PermissionChoice::AllowOnce)]
 #[test_case("sy", PermissionChoice::AllowThread)]
 #[test_case("ay", PermissionChoice::AllowProject)]
@@ -503,17 +519,36 @@ fn nothing_stays_on_screen_of_a_core_that_ended() {
 #[test_case("Dy", PermissionChoice::DenyAlways)]
 fn a_permission_is_given(keys: &str, choice: PermissionChoice) {
     let mut screen = opened();
-    screen.part(ThreadPart::Asks(vec![Ask::Permission {
-        id: "ask".to_owned(),
-        from: None,
-        tool: "bash".to_owned(),
-        scope: "rm -r *".to_owned(),
-        choices: Vec::new(),
-    }]));
+    screen.part(ThreadPart::Asks(vec![permission()]));
     let shown = screen.text();
     assert!(shown.contains("Permission Required") && shown.contains("rm -r *"));
     screen.keys(keys);
     let ask = "ask".to_owned();
+    assert_eq!(screen.told(), [ThreadAction::Permit { ask, choice }]);
+}
+
+/// The letter was meant for the word.
+#[test_case(Answers::Writing, false ; "in_the_middle_of_it")]
+#[test_case(Answers::Early, true ; "at_its_beginning")]
+fn an_ask_that_comes_up_takes_no_letter(answers: Answers, is_on_screen: bool) {
+    const TITLE: &str = "Permission Required";
+    let mut screen = opened();
+    screen.keys("hell");
+    screen.told();
+    screen.part(ThreadPart::Asks(vec![permission()]));
+    screen.part(ThreadPart::Answers(answers));
+    let shown = screen.text();
+    assert_eq!(shown.contains(TITLE), is_on_screen, "{shown}");
+    assert_eq!(shown.contains("Pause, and you can answer"), !is_on_screen);
+    screen.keys("y");
+    let told = screen.told();
+    let [ThreadAction::Compose(ComposeAction::Write(written))] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    assert_eq!(written.text, "helly");
+    screen.part(ThreadPart::Answers(Answers::Taken));
+    screen.keys("y");
+    let (ask, choice) = ("ask".to_owned(), PermissionChoice::AllowOnce);
     assert_eq!(screen.told(), [ThreadAction::Permit { ask, choice }]);
 }
 
@@ -1200,6 +1235,32 @@ fn a_copy_that_needs_no_yes_still_shows_its_warnings() {
     assert_eq!(asked["to"], LAPTOP);
     screen.answer(question, Ok(plan(None)));
     assert!(screen.text().contains(WARNING));
+}
+
+/// As the one below, for somebody who writes in a thread or begins to.
+#[test_case(true ; "in_a_word")]
+#[test_case(false ; "of_which_it_is_the_first")]
+fn a_late_question_does_not_take_a_letter_from_a_thread(writes: bool) {
+    let mut screen = copying(without_a_copy());
+    let (question, _) = screen.asked(PLAN_COPY);
+    screen.keys("1");
+    screen.key(KeyCode::Enter);
+    screen.part(ThreadPart::Link(ThreadLink::Ready));
+    if writes {
+        screen.keys("hell");
+    }
+    screen.told();
+    screen.answer_at_once(question, Ok(plan(Some(QUESTION))));
+    assert_eq!(screen.text().contains(QUESTION), !writes);
+    screen.keys("y");
+    assert!(!screen.text().contains(QUESTION));
+    let told = screen.told();
+    let Some(ThreadAction::Compose(ComposeAction::Write(written))) = told.last() else {
+        panic!("{told:?}");
+    };
+    assert_eq!(written.text, if writes { "helly" } else { "y" });
+    screen.home.pass_a_moment();
+    assert!(screen.text().contains(QUESTION));
 }
 
 /// The next key would answer a question that the user has not even seen.

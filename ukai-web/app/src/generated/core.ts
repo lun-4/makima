@@ -200,6 +200,11 @@ export type StartQuestion =
   | { copy: { from: string; files: number; bytes: number; warnings: Array<string>; question: string | null } }
   | { choose_source: { reason: string; copies: Array<ProjectCopy> } };
 
+export type Answers =
+  | "taken"
+  | "early"
+  | "writing";
+
 export type ThreadPart =
   | { link: ThreadLink }
   | { title: string }
@@ -208,6 +213,7 @@ export type ThreadPart =
   | { live: Live }
   | { body: { call: string; text: string; styled: Raw | null } }
   | { asks: Array<Ask> }
+  | { answers: Answers }
   | { status: Status }
   | { waiting: Waiting }
   | { draft: Draft }

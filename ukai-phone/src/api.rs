@@ -14,7 +14,7 @@ pub use ukai_core_host::{
     Action, ComposeAction, DialogAction, Key, NewThreadAction, PermissionChoice, QuestionId, Raw,
     RevokeAction, SourceAnswer, ThreadAction, Time, View, Written,
     view::{
-        Agent, Ask, Attached, Choice, Contact, Copying, Dialog, DialogField, DialogKind,
+        Agent, Answers, Ask, Attached, Choice, Contact, Copying, Dialog, DialogField, DialogKind,
         DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, Model, NewThread,
         Notice, Place, Placement, Project, ProjectCopy, Question, QuestionOption, Queued,
         Revocation, Setup, StartQuestion, Status, Surface, Thread, ThreadLink, ThreadPart,
@@ -617,6 +617,7 @@ pub enum ThreadPart {
         styled: Option<Raw>,
     },
     Asks(Vec<Ask>),
+    Answers(Answers),
     Status(Status),
     Waiting(Waiting),
     Draft(Draft),
@@ -682,6 +683,13 @@ pub struct Live {
     pub writer: Option<String>,
     pub coming: Vec<String>,
     pub retry: Option<String>,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Answers {
+    Taken,
+    Early,
+    Writing,
 }
 
 #[uniffi::remote(Enum)]

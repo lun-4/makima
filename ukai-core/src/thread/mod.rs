@@ -20,6 +20,7 @@
 //!   nothing else.
 
 mod asks;
+mod attention;
 mod buffer;
 mod calls;
 mod commands;
@@ -63,6 +64,7 @@ use ukai_protocol::REFUSED_CODE;
 
 use self::{
     asks::Asks,
+    attention::{Attention, Raised},
     calls::Calls,
     commands::{BLANK, Commands, ModelOf, Search, Wish},
     composer::{Composer, MOST_RECALLED, Message, Picture, refuse_pictures},
@@ -77,7 +79,7 @@ use self::{
     writers::Writer,
 };
 use crate::{
-    action::{ComposeAction, ThreadAction},
+    action::{ComposeAction, DialogAction, ThreadAction},
     connection::{Call, Connection, Heard, NOT_HERE, Pushes, Question},
     input::{Screen, Start},
     known::{Known, NOT_CONNECTED},
@@ -204,6 +206,7 @@ struct Thread {
     calls: Calls,
     items: Items,
     asks: Asks,
+    attention: Attention,
     queue: Queue,
     commands: Commands,
     workplaces: BTreeMap<String, Workplace>,
@@ -242,6 +245,7 @@ impl Thread {
             calls: Calls::new(screen.is_rich),
             items: Items::default(),
             asks: Asks::default(),
+            attention: Attention::default(),
             queue: Queue::default(),
             commands: Commands::new(screen.themes.clone()),
             workplaces: BTreeMap::new(),
@@ -1204,6 +1208,15 @@ impl Thread {
                     self.stop(turn, composer, &agent);
                 }
             }
+            ThreadAction::Permit { .. }
+            | ThreadAction::Answer { .. }
+            | ThreadAction::Done { .. }
+            | ThreadAction::StopAsker { .. }
+                if !self.attention.takes_answers(turn.now) => {}
+            ThreadAction::Dialog {
+                act: DialogAction::Choose { .. },
+                ..
+            } if self.dialogs.has_raised_plan() && !self.attention.takes_answers(turn.now) => {}
             ThreadAction::StopAsker { ask } => {
                 if let Some(agent) = self.asks.asker(&ask).map(str::to_owned) {
                     self.stop(turn, composer, &agent);
@@ -1284,6 +1297,14 @@ impl Thread {
     }
 
     fn compose(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, act: ComposeAction) {
+        match act {
+            ComposeAction::Write(_)
+            | ComposeAction::Take { .. }
+            | ComposeAction::Highlight { .. }
+            | ComposeAction::Recall { .. } => self.attention.wrote(turn.now),
+            ComposeAction::Send => self.attention.sent(turn.now),
+            _ => {}
+        }
         let known = &mut *turn.known;
         match act {
             ComposeAction::Write(written) => {
@@ -1587,10 +1608,13 @@ impl Thread {
             _ => None,
         };
         let of_link = of_step.into_iter().chain(self.alive_by);
-        of_link.chain(self.surfaces.deadline()).min()
+        let of_screen = self.surfaces.deadline().into_iter();
+        let of_screen = of_screen.chain(self.attention.deadline());
+        of_link.chain(of_screen).min()
     }
 
     fn late(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        self.attention.late(turn.now);
         let is_over = |at: Time| at <= turn.now;
         if self.alive_by.is_some_and(is_over) {
             let info = turn.known.thread(&self.id);
@@ -1608,6 +1632,15 @@ impl Thread {
         }
         self.surfaces.late(turn.now);
         self.do_todos(turn, composer);
+    }
+
+    /// After everything that may have put something on screen.
+    fn look_up(&mut self, now: Time) {
+        let raised = Raised {
+            ask: self.asks.first().map(str::to_owned),
+            has_plan: self.dialogs.has_raised_plan(),
+        };
+        self.attention.raise(now, raised);
     }
 
     fn link(&self) -> ThreadLink {
@@ -1657,6 +1690,7 @@ impl Thread {
             self.queue.show(&agent, parts);
         }
         self.asks.show(parts);
+        self.attention.show(parts);
         composer.show(parts);
     }
 }
@@ -1794,6 +1828,7 @@ impl Threads {
         match (thread, self.composers.get_mut(id), act) {
             (Some(thread), Some(composer), act) => {
                 thread.act(turn, composer, act);
+                thread.look_up(turn.now);
                 self.deliver(turn, id);
                 self.sweep(turn);
             }
@@ -1953,6 +1988,7 @@ impl Part for Threads {
                 break;
             }
         }
+        thread.look_up(turn.now);
         self.sweep(turn);
         true
     }
@@ -2036,11 +2072,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        action::{Action, DialogAction, Written},
+        action::{Action, Written},
         effect::Effect,
         input::Input,
         replay::Replay,
-        view::{Item, ToolState},
+        view::{Item, MOMENT, ToolState},
     };
 
     const MAIN: StreamId = StreamId(1);
@@ -2175,6 +2211,7 @@ mod tests {
             WORKER,
             &json!({ "id": "x", "method": AUTH_REQUIRED, "params": params }),
         );
+        replay.wait(MOMENT.as_millis() as u64);
         let stop = |ask: String| act(ThreadAction::StopAsker { ask });
         assert!(methods(&replay.give(stop(format!("{agent} b"))), WORKER).is_empty());
         let effects = replay.give(stop(format!("{agent} a")));

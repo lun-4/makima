@@ -8,11 +8,11 @@ use makima_protocol::queue::{FIELD_IN_USE, RAN_ALREADY};
 use smol::block_on;
 use ukai_daemon::REVOKED;
 use ukai_phone::api::{
-    Action, Ask as Asked, ComposeAction, Contact, Core, Draft, Item, Key, Listener as Shows, Live,
-    Machine as Listed, NewThread as Form, NewThreadAction, Notice, PermissionChoice, Place,
-    Placement, Project, SourceAnswer, StartQuestion, Status, Store as KeyStore,
-    StoreError as Unsaved, Thread as InList, ThreadAction, ThreadLink, ThreadPart,
-    ThreadState as Shown, ToolState, View, Waiting, Written,
+    Action, Answers, Ask as Asked, ComposeAction, Contact, Core, Draft, Item, Key,
+    Listener as Shows, Live, Machine as Listed, NewThread as Form, NewThreadAction, Notice,
+    PermissionChoice, Place, Placement, Project, SourceAnswer, StartQuestion, Status,
+    Store as KeyStore, StoreError as Unsaved, Thread as InList, ThreadAction, ThreadLink,
+    ThreadPart, ThreadState as Shown, ToolState, View, Waiting, Written,
 };
 
 use super::waiting::{self, Screen};
@@ -80,6 +80,7 @@ struct Open {
     live: Live,
     bodies: BTreeMap<String, String>,
     asks: Vec<Asked>,
+    answers: Answers,
     status: Status,
     waiting: Waiting,
     draft: Option<Draft>,
@@ -124,6 +125,7 @@ impl Open {
                 self.bodies.insert(call, text);
             }
             ThreadPart::Asks(asks) => self.asks = asks,
+            ThreadPart::Answers(answers) => self.answers = answers,
             ThreadPart::Status(status) => self.status = status,
             ThreadPart::Waiting(waiting) => self.waiting = waiting,
             ThreadPart::Draft(draft) => self.draft = Some(draft),
@@ -407,7 +409,10 @@ impl App {
     }
 
     fn wait_ask(&mut self) -> Asked {
-        self.wait_for("an ask", |app| app.open.asks.first().cloned())
+        self.wait_for("an ask that takes an answer", |app| {
+            let is_taken = app.open.answers == Answers::Taken;
+            app.open.asks.first().filter(|_| is_taken).cloned()
+        })
     }
 
     fn wait_no_ask(&mut self) {

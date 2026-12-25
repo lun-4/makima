@@ -14,6 +14,7 @@ const LEAVE: &[u8] = b"\x1bq";
 /// On the row above a thread, while it is connected.
 const BACK: &str = "Alt+Q";
 const NOT_CONNECTED: &str = "not connected";
+const TOO_EARLY: &str = "one moment...";
 const PERMISSION_TITLE: &str = " Permission Required ";
 /// Only below the list of threads.
 const LIST: &str = " delete";
@@ -54,6 +55,7 @@ fn pm_tui_remote() {
     assert!(turn.request.contains("and now?"));
     turn.call("bash", &json!({ "command": "true" }));
     tui.wait_for_text(PERMISSION_TITLE);
+    tui.wait_for_frame(TOO_EARLY, false);
     tui.type_keys(b"y");
     let turn = desk.home.provider.next_turn();
     turn.call("bash", &json!({ "command": "echo again" }));
@@ -244,6 +246,7 @@ fn a_plan_is_implemented_from_the_tui() {
     desk.home.provider.next_turn().finish("it is written");
     tui.wait_for_text("Implement the plan");
     tui.wait_for_text("First the tests");
+    tui.wait_for_frame(TOO_EARLY, false);
     tui.type_keys(DOWN);
     tui.type_keys(ENTER);
     let turn = desk.home.provider.next_turn();
@@ -284,6 +287,7 @@ fn a_question_is_answered_in_the_tui() {
     let turn = desk.home.provider.next_turn();
     turn.call("question", &a_question());
     tui.wait_for_text(QUESTION_TEXT);
+    tui.wait_for_frame(TOO_EARLY, false);
     tui.type_keys(ENTER);
     let turn = desk.home.provider.next_turn();
     assert!(turn.request.contains("left"));

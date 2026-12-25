@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smol::Timer;
-use ukai_core_host::view::{Contact, Project, ProjectCopy, StartQuestion, ThreadState};
+use ukai_core_host::view::{Contact, MOMENT, Project, ProjectCopy, StartQuestion, ThreadState};
 use ukai_core_host::{
     Action, ComposeAction, NewThreadAction, QuestionId, Raw, RevokeAction, SourceAnswer,
     ThreadAction,
@@ -34,6 +34,7 @@ use ukai_protocol::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::animation::SPINNER_FRAME;
+use crate::app::INPUT_DEFER;
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::keybindings::key;
 use crate::components::list_picker::PickerAction;
@@ -179,6 +180,10 @@ pub(super) struct Home {
     above: Option<Above>,
     /// Boxes of late answers, which wait until the user is done typing.
     held: VecDeque<Above>,
+    /// When one of them opened by itself.
+    came_up: Option<Instant>,
+    /// When the user last wrote in the thread on screen.
+    wrote: Option<Instant>,
     form: Option<Compose>,
     thread: Option<Open>,
     /// What the window of the terminal is to be called.
@@ -222,6 +227,8 @@ impl Home {
             plugins_asked: None,
             above: None,
             held: VecDeque::new(),
+            came_up: None,
+            wrote: None,
             form: None,
             thread: None,
             title: None,
@@ -267,6 +274,7 @@ impl Home {
                 Some(thread) => thread.is_moving(),
                 None => views::is_moving(&self.world) || self.awaited.is_some(),
             };
+            let moving = moving || !self.held.is_empty();
             Timer::after(if moving { SPINNER_FRAME } else { REFRESH }).await;
             Wake::Look
         };
@@ -461,8 +469,8 @@ impl Home {
         self.above = Some(Above::note(title, text, copies));
     }
 
-    /// Opens {above} once no other box and no form is open, as a key may be
-    /// meant for those.
+    /// Opens {above} once no other box and no form is open and nobody writes in
+    /// a thread, as a key may be meant for those.
     fn show(&mut self, above: Above) {
         self.held.push_back(above);
         self.show_held();
@@ -481,9 +489,35 @@ impl Home {
             }
             None => match &self.world.revocation {
                 Some(revocation) => Some(Above::Revoke(Revoking::new(revocation.clone()))),
-                None => self.held.pop_front(),
+                None if self.is_writing() => None,
+                None => {
+                    let held = self.held.pop_front();
+                    self.came_up = held.as_ref().map(|_| Instant::now());
+                    held
+                }
             },
         };
+    }
+
+    fn is_writing(&self) -> bool {
+        let thread = self.thread.as_ref();
+        thread.is_some_and(|thread| !thread.is_read_only())
+            && self.wrote.is_some_and(|at| at.elapsed() < INPUT_DEFER)
+    }
+
+    /// Takes a box back that came up under this very key.
+    fn duck(&mut self) {
+        if self.came_up.take().is_some_and(|at| at.elapsed() < MOMENT)
+            && let Some(above) = self.above.take()
+        {
+            self.held.push_front(above);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pass_a_moment(&mut self) {
+        (self.came_up, self.wrote) = (None, None);
+        self.catch_up();
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -1147,6 +1181,16 @@ impl Home {
     }
 
     pub(super) fn handle(&mut self, event: Event) -> Option<Go> {
+        if matches!(event, Event::Key(_) | Event::Paste(_)) {
+            self.duck();
+        }
+        let go = self.handle_event(event);
+        // What opened just now is what the user asked for.
+        self.came_up = None;
+        go
+    }
+
+    fn handle_event(&mut self, event: Event) -> Option<Go> {
         if self.above.is_none() && self.thread.is_some() {
             return self.handle_in_thread(event);
         }
@@ -1185,6 +1229,9 @@ impl Home {
             if self.remedy_key(key) {
                 return None;
             }
+        }
+        if matches!(event, Event::Key(_) | Event::Paste(_)) {
+            self.wrote = Some(Instant::now());
         }
         if let Some(thread) = &mut self.thread {
             thread.handle(event);

@@ -20,7 +20,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
@@ -41,15 +40,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
+import net.ln4.ukai.core.Answers
 import net.ln4.ukai.core.Ask
 import net.ln4.ukai.core.PermissionChoice
 import net.ln4.ukai.core.Question
 import pm.l4.ukai.OpenThread
 import pm.l4.ukai.key
-
-/** An ask can take the place of another one under the finger, so it takes no answer at first. */
-private const val DEAF_MS = 450L
 
 /** The machine widens the rule, and does not say to what. */
 private const val WIDER = "These also count for what is alike: after \"git log\", for every git command."
@@ -66,11 +62,7 @@ private val LONGER = listOf(
 @Composable
 fun AskPanel(ask: Ask, more: Int, thread: OpenThread, tallest: Dp, modifier: Modifier = Modifier) {
     key(ask.key) {
-        var listens by remember { mutableStateOf(false) }
-        LaunchedEffect(Unit) {
-            delay(DEAF_MS)
-            listens = true
-        }
+        val listens = thread.answers == Answers.TAKEN
         Column(
             modifier.padding(horizontal = SIDE).semantics { liveRegion = LiveRegionMode.Polite },
             verticalArrangement = Arrangement.spacedBy(12.dp),

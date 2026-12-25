@@ -129,6 +129,8 @@ A few things are different from a session:
 
 Several of your machines can look at one thread. A permission or a question shows up on all of them, and the first answer counts. The others see who gave it, as in `answered on laptop`.
 
+It takes no answer in the moment it appears, so that a tap or a key that was meant for something else allows nothing. While you write a message, it waits until you pause for two seconds. The same goes for a plan that comes up when the agent is done with it.
+
 When the connection breaks, the row at the top says so, and for how long. What you see is how it was before. The thread goes on meanwhile, and once the connection is back you get everything you missed. Until then you cannot send anything. A permission or a question stays on screen, and you can answer it: your answer goes out once the connection is back, if the thread still waits for it.
 
 ## Jobs in the background

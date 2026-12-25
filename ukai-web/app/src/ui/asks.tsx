@@ -166,15 +166,19 @@ function Head({ title, from, more }: { title: string; from?: string | null; more
 }
 
 export function Asks({ here }: { here: Here }) {
-  const { asks } = here.thread;
+  const { asks, answers } = here.thread;
   const [ask] = asks;
   if (!ask) return null;
   const more = asks.length - 1;
+  // Its buttons came up under the mouse, or beside a message that is still being written.
+  const isEarly = answers !== "taken";
   if ("permission" in ask) {
     return (
       <section className="ask" aria-label="Permission" key={ask.permission.id}>
         <Head title="Permission" more={more} />
-        <Permission here={here} ask={ask.permission} />
+        <fieldset disabled={isEarly}>
+          <Permission here={here} ask={ask.permission} />
+        </fieldset>
       </section>
     );
   }
@@ -182,14 +186,18 @@ export function Asks({ here }: { here: Here }) {
     return (
       <section className="ask" aria-label="Question" key={ask.question.id}>
         <Head title="Question" from={ask.question.from} more={more} />
-        <Questions here={here} ask={ask.question} />
+        <fieldset disabled={isEarly}>
+          <Questions here={here} ask={ask.question} />
+        </fieldset>
       </section>
     );
   }
   return (
     <section className="ask" aria-label="Needs you" key={ask.other.id}>
       <Head title="Needs you" from={ask.other.from} more={more} />
-      <Elsewhere here={here} ask={ask.other} />
+      <fieldset disabled={isEarly}>
+        <Elsewhere here={here} ask={ask.other} />
+      </fieldset>
     </section>
   );
 }

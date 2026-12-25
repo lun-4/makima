@@ -34,6 +34,7 @@ export type Followed = {
   /** Of calls that were on screen. */
   bodies: Record<string, Body>;
   asks: Part<"asks">;
+  answers: Part<"answers">;
   status: Part<"status">;
   waiting: Part<"waiting">;
   draft: Part<"draft">;
@@ -74,6 +75,7 @@ export const OPENED: Followed = {
   live: SILENCE,
   bodies: {},
   asks: [],
+  answers: "taken",
   status: { is_working: false, failure: null },
   waiting: { sending: [], queued: [] },
   draft: { field: { revision: 0, text: "", caret: 0 }, choices: [], pictures: [], is_held: false },

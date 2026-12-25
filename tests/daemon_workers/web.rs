@@ -384,6 +384,50 @@ fn a_dialog_of_the_core_is_used_in_the_page() {
     desk.stop();
 }
 
+/// A click that was meant for what was there a moment before allows nothing.
+#[test]
+fn what_comes_up_under_the_mouse_is_not_answered() {
+    const ALLOW: &str =
+        "[...document.querySelectorAll('.ask button')].find((it) => it.innerText === 'Allow')";
+    let mut desk = Machine::new();
+    desk.home.set_init(PLUGIN);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Phone);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+
+    // Enter chooses what has the focus, and not what the arrow keys were at.
+    send(&page, "/menu");
+    page.wait_until("document.activeElement?.getAttribute('aria-label') === 'Filter'");
+    page.press("ArrowDown");
+    page.eval("document.querySelectorAll('[role=dialog] .option')[0].focus()");
+    assert_eq!(
+        page.eval("document.activeElement.innerText.includes('Ask before')"),
+        true
+    );
+    page.press("Enter");
+    page.wait_until_gone("Ask before a tool runs");
+
+    page.eval(&format!(
+        "new MutationObserver(() => {{
+            const allow = {ALLOW};
+            if (allow && !window.clicked) {{ window.clicked = true; allow.click(); }}
+        }}).observe(document.body, {{ childList: true, subtree: true }})"
+    ));
+    send(&page, "go on");
+    let turn = desk.home.provider.next_turn();
+    turn.call("bash", &json!({ "command": "echo it ran" }));
+    page.wait_until("window.clicked === true");
+    page.wait_until(&format!("{ALLOW}?.matches(':disabled') === false"));
+    page.click("Allow");
+    desk.home.provider.next_turn().finish("done");
+    page.wait_for_text("done");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 const PLUGIN: &str = r##"
 makima.setup({ always_yolo = true })
 makima.api.register_command({

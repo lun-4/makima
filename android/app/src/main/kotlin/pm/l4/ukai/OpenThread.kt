@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import net.ln4.ukai.core.Action
 import net.ln4.ukai.core.Agent
+import net.ln4.ukai.core.Answers
 import net.ln4.ukai.core.Ask
 import net.ln4.ukai.core.Attached
 import net.ln4.ukai.core.Choice
@@ -45,6 +46,10 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
     val bodies = mutableStateMapOf<String, String>()
     var asks by mutableStateOf(emptyList<Ask>())
         private set
+
+    /** Whether the first of them takes an answer by now. */
+    var answers by mutableStateOf(Answers.TAKEN)
+        private set
     var status by mutableStateOf(Status(false, null))
         private set
     var waiting by mutableStateOf(Waiting(emptyList(), emptyList()))
@@ -78,6 +83,7 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
             is ThreadPart.Live -> live = live.with(part.v1)
             is ThreadPart.Body -> bodies[part.call] = part.text
             is ThreadPart.Asks -> asks = part.v1
+            is ThreadPart.Answers -> answers = part.v1
             is ThreadPart.Status -> status = part.v1
             is ThreadPart.Waiting -> waiting = part.v1
             is ThreadPart.Draft -> {
@@ -101,6 +107,7 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
         live = NOTHING_LIVE
         bodies.clear()
         asks = emptyList()
+        answers = Answers.TAKEN
         status = Status(false, null)
         waiting = Waiting(emptyList(), emptyList())
         dialog = null

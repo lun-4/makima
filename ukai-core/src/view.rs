@@ -2,9 +2,14 @@
 //! texts, lists, and enums with named fields. What comes from a protocol and only a rich
 //! [`Screen`](crate::Screen) draws is [`Raw`].
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{action::PermissionChoice, time::Time, values::Raw};
+
+/// How long something has to be on screen before the user can mean an answer to it.
+pub const MOMENT: Duration = Duration::from_millis(450);
 
 /// A part of what is on screen. Most take the place of the same part before. [`Self::Notice`] and
 /// [`Self::Go`] happen once.
@@ -256,6 +261,17 @@ pub enum StartQuestion {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answers {
+    #[default]
+    Taken,
+    /// It came up just now. The next key or tap may have been meant for something else.
+    Early,
+    /// The user writes a message. A screen on which both need the keys shows the message.
+    Writing,
+}
+
 /// A part of a thread that is open. All of them are of the agent on screen.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -286,6 +302,8 @@ pub enum ThreadPart {
     },
     /// Everything that waits for an answer, the oldest first.
     Asks(Vec<Ask>),
+    /// Whether an answer to the first of them, or to a plan that came up by itself, counts by now.
+    Answers(Answers),
     Status(Status),
     Waiting(Waiting),
     Draft(Draft),
@@ -594,6 +612,7 @@ mod tests {
                 scope: text(),
                 choices: vec![PermissionChoice::DenyWithGuidance { guidance: text() }],
             }]),
+            ThreadPart::Answers(Answers::Early),
             ThreadPart::Status(Status::default()),
             ThreadPart::Waiting(Waiting::default()),
             ThreadPart::Draft(Draft::default()),

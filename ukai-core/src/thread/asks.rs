@@ -235,6 +235,12 @@ impl Asks {
             .map(|(agent, _)| agent)
     }
 
+    /// The one that is on screen.
+    pub(crate) fn first(&self) -> Option<&str> {
+        let first = self.waiting.iter().find(|it| it.answer.is_none())?;
+        Some(id(&first.ask))
+    }
+
     /// The user did what it says.
     pub(crate) fn done(&mut self, ask: &str) -> Option<Reply> {
         let is_it = |ask: &Ask| matches!(ask, Ask::Other { .. });

@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, mem};
 use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
 use ukai_core::view::{
-    Agent, Contact, Dialog, Field, Item, Machine, NewThread, Notice, Place, Project, StartQuestion,
-    Status, Thread, ThreadLink, ThreadPart, View, Waiting,
+    Agent, Answers, Contact, Dialog, Field, Item, Machine, NewThread, Notice, Place, Project,
+    StartQuestion, Status, Thread, ThreadLink, ThreadPart, View, Waiting,
 };
 
 /// What the user has typed. The core only knows it once it was told.
@@ -35,6 +35,7 @@ pub struct SeenThread {
     live: Map<String, Value>,
     bodies: BTreeMap<String, String>,
     asks: Vec<Value>,
+    pub answers: Answers,
     status: Status,
     waiting: Waiting,
     pub dialog: Option<Dialog>,
@@ -53,6 +54,7 @@ impl SeenThread {
             live: Map::new(),
             bodies: BTreeMap::new(),
             asks: Vec::new(),
+            answers: Answers::Taken,
             status: Status::default(),
             waiting: Waiting::default(),
             dialog: None,
@@ -96,6 +98,7 @@ impl SeenThread {
             ThreadPart::Asks(asks) => {
                 self.asks = asks.iter().map(|ask| named("kind", ask)).collect();
             }
+            ThreadPart::Answers(answers) => self.answers = answers,
             ThreadPart::Status(status) => self.status = status,
             ThreadPart::Waiting(waiting) => self.waiting = waiting,
             ThreadPart::Draft(draft) => {
@@ -120,6 +123,7 @@ impl SeenThread {
             "is_working": self.status.is_working,
             "failure": self.status.failure,
             "asks": self.asks,
+            "answers": self.answers,
             "waiting": waiting.collect::<Vec<_>>(),
             "draft": { "text": self.typed.text, "pictures": self.pictures },
             "dialog": self.dialog,

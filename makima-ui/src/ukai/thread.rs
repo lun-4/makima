@@ -16,10 +16,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use ukai_core_host::view::{
-    Agent, Ask, Draft, Field, Setup, Status, ThreadLink, ThreadPart, Waiting,
+    Agent, Answers, Ask, Draft, Field, Setup, Status, ThreadLink, ThreadPart, Waiting,
 };
 use ukai_core_host::{ComposeAction, PermissionChoice, ThreadAction};
 
@@ -62,6 +62,8 @@ const BACK_HINT: &str = "threads";
 const NOT_CONNECTED: &str = "not connected for";
 const GOES_ON: &str = "Goes on by itself.";
 const OPENING: &str = "opening...";
+const SOON: &str = "one moment...";
+const PAUSE_TO_ANSWER: &str = " The agent waits for you. Pause, and you can answer.";
 const TRY_AGAIN: &[(&str, &str)] = &[("Enter", "try again"), ("Esc", "stop the turn")];
 const DEFERRED: &str = " answer what the agent asks";
 const FAILED_ROWS: u16 = 6;
@@ -148,6 +150,7 @@ pub(super) struct Open {
     talk: Talk,
     asks: Vec<Ask>,
     asking: Option<Asking>,
+    answers: Answers,
     /// The user writes first.
     is_deferred: bool,
     status: Status,
@@ -254,6 +257,7 @@ impl Open {
             talk: Talk::new(config, Arc::clone(&themes)),
             asks: Vec::new(),
             asking: None,
+            answers: Answers::default(),
             is_deferred: false,
             status: Status::default(),
             waiting: Waiting::default(),
@@ -347,6 +351,7 @@ impl Open {
                 }
                 self.asks = asks;
             }
+            ThreadPart::Answers(answers) => self.answers = answers,
             ThreadPart::Status(status) => self.status = status,
             ThreadPart::Waiting(waiting) => {
                 let last = waiting.queued.len().checked_sub(1);
@@ -784,8 +789,21 @@ impl Open {
         }
     }
 
+    /// The ask that is on screen, in place of the field.
     fn asks_now(&mut self) -> Option<&mut Asking> {
-        self.asking.as_mut().filter(|_| !self.is_deferred)
+        let is_hidden = self.is_deferred || self.answers == Answers::Writing;
+        self.asking.as_mut().filter(|_| !is_hidden)
+    }
+
+    /// The same, once it takes keys and clicks. Until then they go where they would have gone.
+    fn answers_now(&mut self) -> Option<&mut Asking> {
+        let is_taken = self.answers == Answers::Taken;
+        self.asks_now().filter(|_| is_taken)
+    }
+
+    /// Whether the dialog is a plan that has to wait for keys like that.
+    fn is_plan_early(&self) -> bool {
+        self.answers != Answers::Taken && self.dialog.as_ref().is_some_and(Shown::is_plan)
     }
 
     fn is_covered(&self) -> bool {
@@ -807,7 +825,7 @@ impl Open {
             self.is_deferred = !self.is_deferred;
             return;
         }
-        if self.asks_now().is_some() {
+        if self.answers_now().is_some() {
             return self.answer_key(key);
         }
         if self.theme_picker.is_open() {
@@ -830,7 +848,8 @@ impl Open {
         if key::SEARCH.matches(key) {
             return self.open_search();
         }
-        if let Some(dialog) = &mut self.dialog {
+        let is_early = self.is_plan_early();
+        if let Some(dialog) = self.dialog.as_mut().filter(|_| !is_early) {
             let act = dialog.handle_key(key);
             return self.wants.extend(act.map(Want::Act));
         }
@@ -863,7 +882,7 @@ impl Open {
         let Some(ask) = self.asks.first().map(|ask| id_of(ask).to_owned()) else {
             return;
         };
-        let act = match self.asks_now() {
+        let act = match self.answers_now() {
             Some(Asking::Permission(prompt)) => prompt.handle_key(key).map(|answer| {
                 let choice = permitted(answer);
                 ThreadAction::Permit { ask, choice }
@@ -1129,7 +1148,8 @@ impl Open {
     // Pictures and text from elsewhere
 
     fn paste(&mut self, text: &str) {
-        match self.asks_now() {
+        let is_early = self.is_plan_early();
+        match self.answers_now() {
             Some(Asking::Permission(prompt)) => {
                 prompt.handle_paste(text);
                 return;
@@ -1148,7 +1168,7 @@ impl Open {
             let panel = &self.talk.panel;
             self.search.update_matches(|| panel.segment_search_texts());
             self.show_match();
-        } else if let Some(dialog) = &mut self.dialog {
+        } else if let Some(dialog) = self.dialog.as_mut().filter(|_| !is_early) {
             dialog.paste(text);
         } else if let Some(list) = &mut self.list {
             list.picker.handle_paste(text);
@@ -1277,7 +1297,8 @@ impl Open {
             }
             ClickTarget::QueueRow(row) => self.queue_focus = Some(row),
             ClickTarget::PlanRow(row) => {
-                let dialog = self.dialog.as_mut();
+                let is_early = self.is_plan_early();
+                let dialog = self.dialog.as_mut().filter(|_| !is_early);
                 let act = dialog.and_then(|dialog| dialog.click(usize::from(row)));
                 self.wants.extend(act.map(Want::Act));
             }
@@ -1288,7 +1309,7 @@ impl Open {
                 self.close_menu();
             }
             ClickTarget::PermissionHint { row, cell } => {
-                if let (Some(Asking::Permission(prompt)), Some(ask)) = (&mut self.asking, ask)
+                if let (Some(Asking::Permission(prompt)), Some(ask)) = (self.answers_now(), ask)
                     && let Some(answer) = prompt.click_hint(row, cell)
                 {
                     let choice = permitted(answer);
@@ -1296,7 +1317,7 @@ impl Open {
                 }
             }
             ClickTarget::Question => {
-                if let (Some(Asking::Question(form)), Some(ask)) = (&mut self.asking, ask) {
+                if let (Some(Asking::Question(form)), Some(ask)) = (self.answers_now(), ask) {
                     let act = answered(ask, form.click(at));
                     self.wants.extend(act.map(Want::Act));
                 }
@@ -1405,11 +1426,14 @@ impl Open {
             let text = text.replace('\n', " ");
             Line::styled(format!("on its way: {text}"), t.tool_dim)
         }));
+        let has_plan = self.dialog.as_ref().is_some_and(Shown::is_plan);
         if self.is_deferred {
             notes.push(Line::from(vec![
                 Span::styled(key::DEFER_INPUT.label, t.keybind_key),
                 Span::styled(DEFERRED, t.tool_dim),
             ]));
+        } else if self.answers == Answers::Writing && (self.asking.is_some() || has_plan) {
+            notes.push(Line::styled(PAUSE_TO_ANSWER, t.todo_in_progress));
         }
         notes
     }
@@ -1447,8 +1471,8 @@ impl Open {
         self.draw_selection(frame);
     }
 
-    fn split(&self, content: Rect) -> SplitLayout {
-        let asks = self.asking.is_some() && !self.is_deferred;
+    fn split(&mut self, content: Rect) -> SplitLayout {
+        let asks = self.asks_now().is_some();
         let splits = self.surfaces.floats.split_reqs(content).into_iter();
         let splits = splits.filter(|req| !(asks && req.split == makima_lua::Split::Below));
         carve(content, &splits.collect::<Vec<SplitReq>>())
@@ -1466,7 +1490,8 @@ impl Open {
         let input_rows = self.field.input.height(area.width);
         let is_asked = self.asks_now().is_some();
         let theme = self.themes.generation();
-        let mut plan = self.dialog.take_if(|dialog| dialog.is_plan() && !is_asked);
+        let is_hidden = is_asked || self.answers == Answers::Writing;
+        let mut plan = self.dialog.take_if(|dialog| dialog.is_plan() && !is_hidden);
         let bottom_rows = match (&self.asking, &why) {
             (Some(Asking::Permission(prompt)), _) if is_asked => prompt.height(area.width),
             (Some(Asking::Question(form)), _) if is_asked => form.height(area.width, area.height),
@@ -1501,6 +1526,7 @@ impl Open {
         if let Some(plan) = &mut plan {
             let hits = plan.draw_plan(frame, bottom, theme);
             self.absorb(hits);
+            self.draw_soon(frame, bottom);
         }
         if plan.is_some() {
             self.dialog = plan;
@@ -1557,6 +1583,16 @@ impl Open {
             None => Vec::new(),
         };
         self.absorb(hits);
+        self.draw_soon(frame, area);
+    }
+
+    /// In place of the keys that count in a moment.
+    fn draw_soon(&self, frame: &mut Frame, area: Rect) {
+        if self.answers == Answers::Early && !area.is_empty() {
+            let last = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            frame.render_widget(Clear, last);
+            frame.render_widget(Span::styled(SOON, theme::current().tool_dim), last);
+        }
     }
 
     fn draw_queue(&mut self, frame: &mut Frame, area: Rect) {

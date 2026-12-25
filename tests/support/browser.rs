@@ -285,7 +285,7 @@ impl Page {
                 const name = {};
                 const all = [...document.querySelectorAll('button, input, textarea, a, summary, [data-row]')];
                 const called = (it) => it.getAttribute('aria-label') ?? it.innerText ?? '';
-                const seen = all.filter((it) => !it.disabled && it.getClientRects().length);
+                const seen = all.filter((it) => !it.matches(':disabled') && it.getClientRects().length);
                 const it = seen.findLast((it) => called(it).trim() === name)
                     ?? seen.findLast((it) => called(it).trim().startsWith(name));
                 if (!it) return null;

@@ -12,6 +12,7 @@ use ukai_core::{
     Action, ComposeAction, DialogAction, Effect, Input, Key, LinkId, NewThreadAction,
     PermissionChoice, Raw, SourceAnswer, Start, StreamId, ThreadAction, Time, Via, Written,
     replay::Replay,
+    view::{Answers, MOMENT},
 };
 
 use crate::{
@@ -25,6 +26,7 @@ const SLOT: &str = "ukai.core";
 const DEVICE: &str = "phone";
 const NODE: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
 /// More steps than any scenario takes without a new one from outside.
+const MOST_WAITS: usize = 10;
 const MOST_INPUTS: usize = 1_000;
 const MOST_HISTORY: usize = 100;
 const KEY_BYTES: usize = 32;
@@ -475,8 +477,22 @@ impl Client {
         }
     }
 
-    /// Always to the oldest ask.
+    fn wait_for_answers(&mut self) -> Played {
+        for _ in 0..MOST_WAITS {
+            let thread = self.seen.thread.as_ref();
+            if thread.is_none_or(|thread| thread.answers == Answers::Taken) {
+                return Ok(());
+            }
+            self.wait(MOMENT.as_millis() as u64)?;
+        }
+        Err("no answer is ever taken".to_owned())
+    }
+
+    /// Always to the oldest ask, and unless it says `at_once`, when that takes an answer.
     fn answer(&mut self, step: &Value) -> Played {
+        if step["at_once"] != true {
+            self.wait_for_answers()?;
+        }
         let thread = self.seen.thread.as_ref();
         let ask = thread.and_then(SeenThread::first_ask);
         let ask = ask.ok_or("nothing is asked")?.to_owned();

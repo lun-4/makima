@@ -190,7 +190,7 @@ const NOTIFICATION_PREVIEW_CHARS: usize = 120;
 
 /// A tool-call demand that needs the user's input is held this long after the
 /// last keystroke before it steals focus, so it does not interrupt mid-typing.
-const INPUT_DEFER: Duration = Duration::from_secs(2);
+pub(crate) const INPUT_DEFER: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Notification {
