@@ -356,13 +356,16 @@ mod migration_space {
     fn a_clone_leaves_the_locks_of_sqlite_alone() {
         use std::os::unix::fs::MetadataExt;
 
+        const LOOKS: usize = 20;
         let (dir, _conn) = old_database();
         let database = dir.path().join(DB_FILE);
         let inode = format!(":{} ", fs::metadata(&database).unwrap().ino());
-        let locks = || {
+        let look = || {
             let all = fs::read_to_string("/proc/locks").unwrap();
             all.lines().filter(|lock| lock.contains(&inode)).count()
         };
+        // While other processes lock files, a look can miss a lock that is there.
+        let locks = || (0..LOOKS).map(|_| look()).max().unwrap();
         let before = locks();
         assert!(before > 0);
         // It may say no, which must not cost the locks either.
