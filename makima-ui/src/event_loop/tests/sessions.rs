@@ -10,7 +10,7 @@ use makima_storage::store::install;
 use test_case::test_case;
 
 use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION};
-use super::super::runtime::disconnected_flash;
+use super::super::runtime::{disconnected_flash, session_store_disconnected};
 use crate::app::Mode;
 use crate::model_id;
 
@@ -1242,6 +1242,72 @@ fn looking_up_a_stored_session_reads_no_history(planning: bool) {
         assert_eq!(found.id, session.id);
         assert!(found.messages().is_empty());
     });
+}
+
+/// A header has no history, so taking it over would empty the live session.
+#[test]
+fn header_cannot_replace_its_live_session() {
+    let harness = RuntimeHarness::new();
+    let session = harness.session_with_message();
+    let id = session.id;
+    let runtime = harness.runtime(session);
+    smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
+    let header = AppSession::load_header(id, &harness.ctx().storage).unwrap();
+    let replacement = harness
+        .ctx()
+        .prepare_replacement_runtime(header, None, &runtime);
+    assert!(replacement.is_err());
+    release_runtime(runtime);
+}
+
+#[derive(Clone, Copy)]
+enum Refused {
+    OpenElsewhere,
+    StoreGone,
+}
+
+/// Only a log that cannot be read is worth a new session. For any other
+/// reason the last one is still there, and the user has to know why it did
+/// not open.
+#[test_case(Refused::OpenElsewhere; "open_elsewhere")]
+#[test_case(Refused::StoreGone; "store_gone")]
+fn last_session_that_is_refused_starts_no_other(refused: Refused) {
+    let mut harness = RuntimeHarness::new();
+    let ctx = harness.ctx();
+    let storage = ctx.storage.clone();
+    let mut session = harness.session_with_message();
+    session.save(&storage).unwrap();
+    let header = Box::new(AppSession::load_header(session.id, &storage).unwrap());
+    let inner = storage.store().unwrap();
+    let fault = Arc::new(FaultStore::new(Arc::clone(&inner)));
+    match refused {
+        Refused::OpenElsewhere => drop(claim_as_another_process(&storage, &session.id)),
+        Refused::StoreGone => fault.fail_reads(Some(StoreError::Disconnected)),
+    }
+    let claimed = Arc::new(Mutex::new(Vec::new()));
+    let claims = Arc::clone(&claimed);
+    let gate = GateStore::new(fault, move |call| {
+        if let GateCall::Claim(id) = call {
+            claims.lock().unwrap().push(id.to_owned());
+        }
+        Ok(())
+    });
+    install(&storage, Arc::new(gate));
+    let model = ctx.model_slot.load().model.clone();
+    let opened = startup::open_runtimes(ctx, StartupSessions::Latest(header), &model, None);
+    install(&storage, inner);
+    let error = opened.err().unwrap();
+    let expected = match refused {
+        Refused::OpenElsewhere => {
+            matches!(error.downcast_ref(), Some(OpenSessionError::Busy(_)))
+        }
+        Refused::StoreGone => {
+            matches!(error.downcast_ref(), Some(OpenSessionError::Load(error)) if session_store_disconnected(error))
+        }
+    };
+    assert!(expected, "{error}");
+    assert_eq!(*claimed.lock().unwrap(), [session.id.to_string()]);
+    harness.shutdown_writer();
 }
 
 /// `-l` must not lock the user out when this build cannot read the last

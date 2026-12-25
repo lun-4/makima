@@ -471,6 +471,14 @@ fn opening_a_long_session_releases_its_load_memory(fork: bool) {
     let mut args = vec!["makima", "-l"];
     args.extend(fork.then_some("--fork-session"));
     params.cli = Cli::parse_from(args);
+    if fork {
+        let cwd = directory.path().to_string_lossy();
+        let source = sdk_session_source(&params.cli, &cwd, &storage, saved.model.clone());
+        assert!(matches!(
+            source.unwrap(),
+            SessionSource::New(seed) if seed.loaded_bytes >= LONG_SESSION_BYTES
+        ));
+    }
     let (out_tx, _out_rx) = flume::unbounded();
     let session = SdkSession::new(params, storage, out_tx).unwrap();
     let opened = session.current();

@@ -13,8 +13,8 @@ use crate::StateDir;
 use crate::plans::{PLAN_STATE_KEY, PlanSlot};
 use crate::session_lock;
 use crate::session_state::{
-    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredOptions,
-    StoredStateRecord,
+    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredModeSnapshot,
+    StoredOptions, StoredStateRecord,
 };
 use crate::store::{self, CwdKey, LeaseToken, NewSession, RecordIn, Store, StoreError};
 use makima_domain::conversation::ConversationState;
@@ -56,6 +56,8 @@ const POST_DESCENDANT: &str = "post-descendant";
 const MESSAGE_DESCENDANT: &str = "message-descendant";
 const LIVE_CHILD: &str = "live-child";
 const ORPHAN_CHILD: &str = "orphan-child";
+const MOVED: &str = "/moved";
+const ELSEWHERE: &str = "/elsewhere";
 /// A pid no live process on this machine has.
 const FAKE_LOCK_PID: u32 = u32::MAX - 1;
 /// Files the JSONL layout kept in the sessions directory.
@@ -2255,6 +2257,7 @@ enum HeaderLog {
     NoConfig,
     RootMoved,
     ChildMovedLast,
+    ChildInGroup,
     MovedInGroup,
     ConfigAsText,
     Legacy,
@@ -2262,22 +2265,73 @@ enum HeaderLog {
 
 /// The header is read apart from the full load, so whatever a log holds, both
 /// have to agree on where the session belongs.
-#[test_case(HeaderLog::NoConfig; "no_config")]
-#[test_case(HeaderLog::RootMoved; "root_moved")]
-#[test_case(HeaderLog::ChildMovedLast; "child_moved_last")]
-#[test_case(HeaderLog::MovedInGroup; "moved_in_group")]
-#[test_case(HeaderLog::ConfigAsText; "config_as_text")]
-#[test_case(HeaderLog::Legacy; "legacy_log")]
-fn header_agrees_with_a_full_load(log: HeaderLog) {
-    const MOVED: &str = "/moved";
-    const ELSEWHERE: &str = "/elsewhere";
+#[test_case(HeaderLog::NoConfig, "/project"; "no_config")]
+#[test_case(HeaderLog::RootMoved, MOVED; "root_moved")]
+#[test_case(HeaderLog::ChildMovedLast, MOVED; "child_moved_last")]
+#[test_case(HeaderLog::ChildInGroup, MOVED; "child_in_group")]
+#[test_case(HeaderLog::MovedInGroup, ELSEWHERE; "moved_in_group")]
+#[test_case(HeaderLog::ConfigAsText, MOVED; "config_as_text")]
+#[test_case(HeaderLog::Legacy, "/old"; "legacy_log")]
+fn header_agrees_with_a_full_load(log: HeaderLog, cwd: &str) {
     let (_tmp, dir) = state_dir();
+    let (session, root) = session_over_one_page(&dir);
+    let seq = session.next_state_seq();
+    let config = |seq, agent, cwd| serde_json::json!({"t":"state", "d":moved(seq, agent, cwd)});
+    let child = AgentId::generate();
+    let spawned = StoredAgentRecord {
+        parent: Some(root),
+        transcript_key: child.to_string(),
+        ..root_record(child, seq + 2)
+    };
+    let spawned = serde_json::json!({"t":"agent", "seq":seq + 2, "d":spawned});
+    let child_moved = config(seq + 3, child, ELSEWHERE);
+    let message = |text: &str| serde_json::json!({"t":"msg", "id":MakimaId::generate(), "agent":root, "d":user_message(text)});
+    // Appended, since a save writes the directory into the header record too.
+    let mut records = vec![config(seq, root, "/before"), config(seq + 1, root, MOVED)];
+    match log {
+        HeaderLog::NoConfig => records.clear(),
+        HeaderLog::RootMoved => {}
+        HeaderLog::ChildMovedLast => records.extend([spawned, child_moved]),
+        HeaderLog::ChildInGroup => {
+            records.push(serde_json::json!({"t":"group", "records":[spawned, child_moved]}));
+        }
+        HeaderLog::MovedInGroup => records.push(serde_json::json!({"t":"group", "records":[
+            message("moving"), config(seq + 2, root, ELSEWHERE)]})),
+        HeaderLog::ConfigAsText => {
+            records.push(message(&config(seq + 2, root, ELSEWHERE).to_string()));
+        }
+        HeaderLog::Legacy => {
+            let header = serde_json::json!({"t":"header", "v":3, "id":session.id, "model":"p/old", "cwd":"/old", "created_at":1});
+            publish_jsonl(&dir, &encode_records(&[header]).unwrap());
+            records.clear();
+        }
+    }
+    append_jsonl(&dir, session.id, &encode_records(&records).unwrap());
+
+    let header = TestSession::load_header(session.id, &dir).unwrap();
+    let full = TestSession::load(session.id, &dir).unwrap();
+    assert_eq!(
+        (header.id, &header.model, &header.cwd),
+        (full.id, &full.model, &full.cwd)
+    );
+    assert_eq!(full.cwd, cwd);
+    assert!(header.checkpoint_required());
+    assert!(header.messages().is_empty());
+    assert_eq!(header.is_header_only(), log != HeaderLog::Legacy);
+}
+
+/// A saved session whose next records lie on the second page of its log.
+fn session_over_one_page(dir: &StateDir) -> (TestSession, AgentId) {
     let mut session = TestSession::new(model_id("first"), "/project");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
-    // The config lies on a later page than the first record.
     session.push_message(user_message(&"x".repeat(store::LOAD_PAGE_BYTES)));
-    let config = |seq, agent, cwd: &str| StoredStateRecord {
+    session.save(dir).unwrap();
+    (session, root)
+}
+
+fn moved(seq: u64, agent: AgentId, cwd: &str) -> StoredStateRecord {
+    StoredStateRecord {
         seq,
         agent: Some(agent),
         generation: 0,
@@ -2291,54 +2345,7 @@ fn header_agrees_with_a_full_load(log: HeaderLog) {
             mode: resolved_mode(),
             options: StoredOptions::default(),
         }),
-    };
-    if log != HeaderLog::NoConfig {
-        session.push_state(config(session.next_state_seq(), root, "/before"));
-        session.push_state(config(session.next_state_seq(), root, MOVED));
     }
-    if log == HeaderLog::ChildMovedLast {
-        let child = AgentId::generate();
-        let seq = session.next_state_seq();
-        let mut record = root_record(child, seq);
-        record.parent = Some(root);
-        record.transcript_key = child.to_string();
-        session.push_agent_revision(seq, record);
-        session.push_state(config(session.next_state_seq(), child, ELSEWHERE));
-    }
-    let seq = session.next_state_seq();
-    session.save(&dir).unwrap();
-    let message = |text: &str| serde_json::json!({"t":"msg", "id":MakimaId::generate(), "agent":root, "d":user_message(text)});
-    let quoted = serde_json::to_string(&config(seq, root, ELSEWHERE)).unwrap();
-    let appended = match log {
-        HeaderLog::MovedInGroup => Some(serde_json::json!({"t":"group", "records":[
-            message("moving"), {"t":"state", "d":config(seq, root, ELSEWHERE)}]})),
-        HeaderLog::ConfigAsText => Some(message(&quoted)),
-        _ => None,
-    };
-    if let Some(record) = appended {
-        append_jsonl(&dir, session.id, &encode_records(&[record]).unwrap());
-    }
-    if log == HeaderLog::Legacy {
-        let header = serde_json::json!({"t":"header", "v":3, "id":session.id, "model":"p/old", "cwd":"/old", "created_at":1});
-        publish_jsonl(&dir, &encode_records(&[header]).unwrap());
-    }
-
-    let header = TestSession::load_header(session.id, &dir).unwrap();
-    let full = TestSession::load(session.id, &dir).unwrap();
-    assert_eq!(
-        (header.id, &header.model, &header.cwd),
-        (full.id, &full.model, &full.cwd)
-    );
-    let cwd = match log {
-        HeaderLog::NoConfig => "/project",
-        HeaderLog::MovedInGroup => ELSEWHERE,
-        HeaderLog::Legacy => "/old",
-        _ => MOVED,
-    };
-    assert_eq!(full.cwd, cwd);
-    assert!(header.checkpoint_required());
-    assert!(header.messages().is_empty());
-    assert_eq!(header.is_header_only(), log != HeaderLog::Legacy);
 }
 
 #[test]
