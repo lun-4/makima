@@ -5,10 +5,11 @@ use crate::CompactionOutcome;
 use crate::test_util::HANG_GUARD;
 use crate::{
     ActorBackend, AgentActorHandle, AgentId, AgentInput, AgentMode, BackendResult, DoneReason,
-    History, ModeDef, ModeId, RunSettings, ToolOutput, TurnContext, TurnId, TurnOutcome, WorkKind,
+    History, ModeDef, ModeId, RunSettings, SubmitWhen, ToolOutput, TurnAdmissionOptions,
+    TurnContext, TurnId, TurnOutcome, WorkKind,
     actor::{
         ActorHistory, ChildDelivery, EffectiveAgentConfig, MAX_DELIVERY_PREVIEW_BYTES,
-        MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, TurnProvenance, TurnResult,
+        MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, TurnOrigin, TurnProvenance, TurnResult,
         calls::change,
     },
     journal::{JournalChange, JournalCommit, SessionJournal},
@@ -813,6 +814,152 @@ fn a_crash_keeps_a_report_and_the_message_that_joined_its_turn(took: bool) {
     smol::block_on(or(scenario, async {
         smol::Timer::after(HANG_GUARD).await;
         panic!("the joined continuation did not settle after the crash");
+    }));
+}
+
+/// What a restart with continuation off does to a turn that messages joined
+/// and that had not taken them yet.
+#[derive(Clone, Copy, PartialEq)]
+enum Off {
+    /// `MAKIMA_CONTINUE_ALL_AGENTS=0`
+    Setting,
+    /// The saved mode is gone, so the root falls back to read-only.
+    ReadOnlyFallback,
+}
+
+#[test_case(Off::Setting, true; "setting_turn_of_a_report")]
+#[test_case(Off::Setting, false; "setting_turn_of_a_user")]
+#[test_case(Off::ReadOnlyFallback, true; "fallback_turn_of_a_report")]
+#[test_case(Off::ReadOnlyFallback, false; "fallback_turn_of_a_user")]
+fn a_restart_with_continuation_off_holds_the_messages_that_joined(off: Off, report: bool) {
+    const FIRST: &str = "message that started the turn";
+    const LAST: &str = "message behind the turn";
+    let scenario = async {
+        let directory = TempDir::new().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let (mut session, journal, delivery) = seed();
+        let parent = session.root_agent_id().unwrap();
+        let (entered, running) = flume::unbounded();
+        let hanging = MockBackend::STRICT.with_turn(move |mut history, context, input, _| {
+            let entered = entered.clone();
+            Box::pin(async move {
+                let turn = context.turn_id.unwrap();
+                let taken = vec![Message::user(input.message)];
+                history.input_batch().await.append_turn_input(turn, taken);
+                entered.send(turn).unwrap();
+                std::future::pending::<BackendResult>().await
+            })
+        });
+        let manager = restore(&journal);
+        let agent = manager
+            .ensure_resident_with(parent, |_| async { Ok(resident_agent(hanging, None)) })
+            .await
+            .unwrap();
+        let actor = agent.actor().unwrap();
+        let say = |text: &str, when| {
+            let options = TurnAdmissionOptions {
+                when,
+                provenance: TurnProvenance {
+                    origin: TurnOrigin::User,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let input = AgentInput::new(text.into(), Vec::new());
+            actor.submit(input, None, text.into(), options).unwrap()
+        };
+        if report {
+            manager.deliver(parent, delivery).unwrap();
+        } else {
+            say(FIRST, SubmitWhen::Join);
+        }
+        let turn = running.recv_async().await.unwrap();
+        assert_eq!(say(JOINED, SubmitWhen::Join).turn_id(), turn);
+        assert_eq!(say(REPORT, SubmitWhen::Join).turn_id(), turn);
+        say(LAST, SubmitWhen::Queue);
+        let session = publish(&journal, &mut session, &state).await;
+        drop((actor, agent));
+        crash(manager, &flume::unbounded().1, false).await;
+
+        let journal = if off == Off::Setting {
+            recover(&state, session, false).await.journal()
+        } else {
+            Arc::new(SessionJournal::from_session(&session).unwrap())
+        };
+        let manager = restore(&journal);
+        if off == Off::ReadOnlyFallback {
+            manager.suppress_root_continuations().unwrap();
+        }
+        let view = journal.snapshot().fold().unwrap();
+        let scope = &view.scopes[&Some(parent)];
+        assert!(scope.input_held);
+        assert!(!scope.admitted.contains_key(&turn));
+        assert!(
+            scope
+                .admitted
+                .values()
+                .all(|origin| scope.holds_input(origin))
+        );
+
+        let (seen, messages) = flume::unbounded();
+        let resumed = MockBackend::STRICT.with_turn(move |_, context, input, _| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                let inbox = context.inbox.unwrap();
+                inbox.take_initial_submission();
+                let joined = inbox.drain_instructions().into_iter();
+                for message in [input].into_iter().chain(joined).map(|input| input.message) {
+                    seen.send(message).unwrap();
+                }
+                inbox.drain_completions();
+                inbox.instructions_submitted();
+                inbox.close();
+                BackendResult::EnteredRun(TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    0,
+                    DoneReason::EndTurn,
+                ))
+            })
+        });
+        let agent = manager
+            .ensure_resident_with(parent, |_| async { Ok(resident_agent(resumed, None)) })
+            .await
+            .unwrap();
+        let actor = agent.actor().unwrap();
+        let waiting: Vec<_> = actor
+            .pending_submissions()
+            .into_iter()
+            .filter(|entry| !entry.already_displayed)
+            .map(|entry| entry.text)
+            .collect();
+        assert_eq!(waiting, [JOINED, REPORT, LAST]);
+        let release = actor
+            .submit(
+                AgentInput::new(FIRST.into(), Vec::new()),
+                None,
+                FIRST.into(),
+                TurnAdmissionOptions {
+                    provenance: TurnProvenance {
+                        origin: TurnOrigin::User,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        release.wait().await;
+        let said: Vec<_> = messages
+            .try_iter()
+            .filter(|message| !message.is_empty())
+            .collect();
+        assert_eq!(said, [JOINED, REPORT, LAST, FIRST]);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    };
+    smol::block_on(or(scenario, async {
+        smol::Timer::after(HANG_GUARD).await;
+        panic!("the held messages did not run");
     }));
 }
 

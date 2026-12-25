@@ -714,17 +714,23 @@ impl RecoveryCandidate {
                     }
                 }
 
-                seq = seq
-                    .checked_add(1)
-                    .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
-                let record = StoredStateRecord {
-                    seq,
-                    agent: Some(agent),
-                    generation: scope.generation,
-                    change: StateChange::Turn { turn, result },
-                };
-                session.push_state(record.clone());
-                commit.push(SessionRecord::State { d: record });
+                let messages = scope.hold_joined_input(&turn, child.is_some());
+                for change in [StateChange::Turn { turn, result }]
+                    .into_iter()
+                    .chain(messages)
+                {
+                    seq = seq
+                        .checked_add(1)
+                        .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+                    let record = StoredStateRecord {
+                        seq,
+                        agent: Some(agent),
+                        generation: scope.generation,
+                        change,
+                    };
+                    session.push_state(record.clone());
+                    commit.push(SessionRecord::State { d: record });
+                }
                 records.extend(SessionRecord::group(commit));
             }
             if hold {

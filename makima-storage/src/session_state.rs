@@ -643,6 +643,41 @@ impl StoredScopeState {
         self.input_held && (self.hold_every_origin || *origin == StoredTurnOrigin::User)
     }
 
+    /// Admits the messages again that joined {turn}, which ends before it took
+    /// them. They become a turn that is held for the user. The log does not
+    /// say who sent them.
+    pub fn hold_joined_input(&self, turn: &TurnId, child: bool) -> Vec<StateChange> {
+        let mut messages = self.joined_inputs.get(turn).into_iter().flatten();
+        let Some((&first, input)) = messages.next() else {
+            return Vec::new();
+        };
+        let turn = TurnId::of_message(first);
+        let start = [
+            StateChange::Admitted {
+                turn,
+                origin: StoredTurnOrigin::User,
+            },
+            StateChange::TurnInput {
+                turn,
+                input: Some(input.input.clone()),
+                promoted: None,
+                preambles: Vec::new(),
+                after_message: None,
+                policy_generation: None,
+            },
+        ];
+        let joined = messages.map(|(&id, input)| StateChange::JoinedInput {
+            turn,
+            id,
+            input: Some(input.clone()),
+        });
+        let hold = StateChange::InputHold {
+            held: true,
+            every_origin: child,
+        };
+        start.into_iter().chain(joined).chain([hold]).collect()
+    }
+
     /// Whether a restored agent has any queued work, including input held
     /// for the user, which a live actor must own so it can be cancelled.
     pub fn has_restorable_work(&self) -> bool {
