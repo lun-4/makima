@@ -3799,8 +3799,9 @@ Requires the `run` [plugin permission](#plugin-permissions).
     for each stderr line.
   - `on_exit` (`function?`) called with `(job_id, code)` when the process finishes.
   - `owner` (`string?`) job lifetime. `"task"` (default) ends the job with
-    the current call. When that is cancelled and other Lua code runs on
-    for half a second without a pause, the job is killed right away.
+    the current call. When a tool call is cancelled and other Lua code
+    runs on for half a second without a pause, its jobs are killed right
+    away. A job that starts after the cancel, to clean up, is not.
     `"plugin"` keeps it alive until the plugin unloads or reloads.
   - `max_line_bytes` (`integer?`) longest line delivered, in bytes. A longer
     line is cut at a UTF-8 boundary and ends in `...`, and its rest is

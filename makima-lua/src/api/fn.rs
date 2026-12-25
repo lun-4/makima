@@ -9,6 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use event_listener::{Event, Listener};
+use makima_agent::CallFeed;
+use makima_agent::calls::CallStatus;
 use makima_agent::cancel::CancelToken;
 use makima_agent::shell::{ResolvedShell, command};
 #[cfg(test)]
@@ -30,8 +32,8 @@ use crate::api::util::lua_serde::{
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{
-    LUA_MEMORY_LIMIT, active_task, active_task_id, job_task_id, loading_plugin_generation,
-    lock_cell, with_jobs,
+    LUA_MEMORY_LIMIT, TaskCell, active_task, active_task_id, job_task_id,
+    loading_plugin_generation, lock_cell, with_jobs,
 };
 
 const READER_BUF_SIZE: usize = 8 * 1024;
@@ -107,8 +109,29 @@ struct JobMeta {
     _queue: QueueOwner,
     /// Stdout and stderr lines a timed-out `jobwait` read, for the next one.
     waited_lines: (Vec<String>, Vec<String>),
-    /// Of the task that started the job, until the job is killed for it.
-    cancel: Option<CancelToken>,
+    /// Until the job is killed for it.
+    call: Option<JobCall>,
+}
+
+/// The tool call that a job runs for.
+pub(crate) struct JobCall {
+    cancel: CancelToken,
+    feed: Arc<CallFeed>,
+}
+
+impl JobCall {
+    /// `None` for other tasks, whose token says nothing about a cancel, and for
+    /// what a call starts after its cancel, to clean up.
+    fn of(task: &TaskCell) -> Option<Self> {
+        let feed = task.live.clone()?;
+        let cancel = task.cancel.clone();
+        (!cancel.is_cancelled()).then_some(Self { cancel, feed })
+    }
+
+    /// The end of a call fires its token too, and what it left behind goes on.
+    fn is_cut_off(&self) -> bool {
+        self.cancel.is_cancelled() && self.feed.status() != CallStatus::Ended
+    }
 }
 
 /// A child no thread waits for yet. Dropping it kills and reaps the child, so
@@ -137,7 +160,7 @@ pub(crate) struct JobSpawn {
     /// Longest line a reader hands on; the rest of a longer line is skipped
     /// unread. `None` is [`DEFAULT_MAX_LINE_BYTES`].
     pub max_line_bytes: Option<usize>,
-    pub cancel: Option<CancelToken>,
+    pub call: Option<JobCall>,
 }
 
 #[derive(Default)]
@@ -456,7 +479,7 @@ impl JobStore {
                 event_rx: Some(events),
                 _queue: queue,
                 waited_lines: Default::default(),
-                cancel: spawn.cancel,
+                call: spawn.call,
             },
         );
 
@@ -614,11 +637,11 @@ impl JobStore {
         }
     }
 
-    /// Kills the jobs of cancelled tasks, which cannot do it themselves while
+    /// Kills the jobs of cancelled calls, which cannot do it themselves while
     /// something else holds the Lua thread.
     pub(crate) fn kill_cancelled(&mut self) {
         for job in self.jobs.values_mut() {
-            if job.cancel.take_if(|cancel| cancel.is_cancelled()).is_some() {
+            if job.call.take_if(|call| call.is_cut_off()).is_some() {
                 kill_job(job);
             }
         }
@@ -907,8 +930,9 @@ pub(crate) fn kill_process_group(pid: u32) {
 ///     for each stderr line.
 ///   `on_exit` (function?) called with `(job_id, code)` when the process finishes.
 ///   `owner` (string?) job lifetime. `"task"` (default) ends the job with
-///     the current call. When that is cancelled and other Lua code runs on
-///     for half a second without a pause, the job is killed right away.
+///     the current call. When a tool call is cancelled and other Lua code
+///     runs on for half a second without a pause, its jobs are killed right
+///     away. A job that starts after the cancel, to clean up, is not.
 ///     `"plugin"` keeps it alive until the plugin unloads or reloads.
 ///   `max_line_bytes` (integer?) longest line delivered, in bytes. A longer
 ///     line is cut at a UTF-8 boundary and ends in `...`, and its rest is
@@ -943,8 +967,9 @@ fn jobstart(
         cwd,
         env: env.unwrap_or_default(),
         max_line_bytes: max_line_bytes.filter(|max| *max > 0),
-        cancel: matches!(owner, JobOwner::Task(_))
-            .then(|| lock_cell(&active_task(lua)).cancel.clone()),
+        call: matches!(owner, JobOwner::Task(_))
+            .then(|| JobCall::of(&lock_cell(&active_task(lua))))
+            .flatten(),
         ..JobSpawn::default()
     };
     let register = |callback: Option<Function>| {
@@ -1352,7 +1377,7 @@ mod tests {
                     event_rx: Some(events),
                     _queue: queue,
                     waited_lines: Default::default(),
-                    cancel: None,
+                    call: None,
                 },
             );
         });
@@ -1800,7 +1825,7 @@ mod tests {
                     event_rx: None,
                     _queue: QueueOwner(Arc::default()),
                     waited_lines: Default::default(),
-                    cancel: None,
+                    call: None,
                 },
             );
         });
@@ -1834,7 +1859,7 @@ mod tests {
                 event_rx: None,
                 _queue: QueueOwner(Arc::default()),
                 waited_lines: Default::default(),
-                cancel: None,
+                call: None,
             },
         );
         assert_eq!(Arc::strong_count(&capture), 2);
