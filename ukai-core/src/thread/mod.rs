@@ -128,6 +128,8 @@ const LACKS_PICTURES: &str =
     "The link broke while a message was taken back, and its pictures did not come back with it";
 const NO_PICTURE: &str = "this picture is not there";
 const NO_AGENT: &str = "The agent is not there yet";
+const LOGIN_LOST: &str =
+    "The connection broke, and the login ended with it. Begin it again with /login.";
 const SHELL_LOST: &str = "The link broke while this ran";
 const SHELL_STOPPED: &str = "Stopped";
 const ONLY_CD: &str = "Only /cd can change the working directory";
@@ -440,6 +442,9 @@ impl Thread {
         self.readings.clear();
         self.setups.lost();
         self.surfaces.lost();
+        if self.dialogs.is_logging_in() && !self.is_left {
+            self.tell(turn, LOGIN_LOST.to_owned(), true);
+        }
         self.dialogs.lost();
         for (id, _) in mem::take(&mut self.shells) {
             self.end_shell(&id, SHELL_LOST.to_owned(), true);
@@ -2070,6 +2075,12 @@ impl Threads {
     pub(crate) fn is_sending(&self) -> bool {
         let mut threads = self.open.values().chain(&self.leaving);
         threads.any(|thread| thread.is_busy(self.composers.get(&thread.id)))
+    }
+
+    /// Whether somebody is in a browser because of a login here.
+    pub(crate) fn is_logging_in(&self) -> bool {
+        let mut threads = self.open.values();
+        threads.any(|thread| thread.dialogs.is_logging_in())
     }
 
     pub(crate) fn asleep(&mut self, turn: &mut Turn<'_>) {

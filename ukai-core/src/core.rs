@@ -22,6 +22,8 @@ use crate::{
 
 /// How long what is being sent keeps the network once the app is in the background.
 const SENDING_LIMIT: Duration = Duration::from_secs(30);
+/// The same for a login, which the user goes on with in a browser.
+const LOGIN_LIMIT: Duration = Duration::from_mins(10);
 
 /// A client of ukai. See the [crate] for what whoever holds it has to do.
 pub struct Core {
@@ -44,8 +46,8 @@ pub struct Core {
     network_save: Option<SaveId>,
     /// The screen has not drawn what it was shown last.
     is_drawing: bool,
-    /// The app is in the background, and what is being sent has until then.
-    sleeps_by: Option<Time>,
+    /// Since then the app is in the background. What the user began may go on for a while.
+    hidden_since: Option<Time>,
     wake_at: Option<Time>,
 }
 
@@ -77,7 +79,7 @@ impl Core {
             moving: None,
             network_save: None,
             is_drawing: false,
-            sleeps_by: None,
+            hidden_since: None,
             wake_at: None,
         }
     }
@@ -86,10 +88,7 @@ impl Core {
     pub fn handle(&mut self, now: Time, input: Input) -> Vec<Effect> {
         self.known.drafts.now = now;
         self.take(now, input);
-        if self
-            .sleeps_by
-            .is_some_and(|by| by <= now || !self.is_sending())
-        {
+        if self.sleeps_at().is_some_and(|at| at <= now) {
             self.fall_asleep(now);
         }
         if self.network.deadline().is_some_and(|at| at <= now) {
@@ -175,7 +174,7 @@ impl Core {
                 }
             }
             Input::Awake => {
-                self.sleeps_by = None;
+                self.hidden_since = None;
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 self.network.awake(&mut turn);
                 self.daemon.awake(&mut turn);
@@ -189,7 +188,7 @@ impl Core {
             Input::Asleep => {
                 // The app may be killed any time from here on.
                 self.known.drafts.hurry();
-                self.sleeps_by.get_or_insert(now.after(SENDING_LIMIT));
+                self.hidden_since.get_or_insert(now);
             }
             Input::Joined { node } => self.known.node = Some(node),
             Input::Saved { save, problem } => self.was_saved(now, save, problem),
@@ -222,13 +221,18 @@ impl Core {
         }
     }
 
-    /// Whether something of the user is on its way.
-    fn is_sending(&self) -> bool {
-        self.threads.is_sending() || self.new_thread.is_starting()
+    fn sleeps_at(&self) -> Option<Time> {
+        let since = self.hidden_since?;
+        let is_sending = self.threads.is_sending() || self.new_thread.is_starting();
+        Some(match self.threads.is_logging_in() {
+            true => since.after(LOGIN_LIMIT),
+            false if is_sending => since.after(SENDING_LIMIT),
+            false => since,
+        })
     }
 
     fn fall_asleep(&mut self, now: Time) {
-        self.sleeps_by = None;
+        self.hidden_since = None;
         let mut turn = turn_of(now, &mut self.known, &mut self.out);
         turn.known.drafts.hurry();
         self.network.asleep(&mut turn);
@@ -392,8 +396,7 @@ impl Core {
     }
 
     fn tell_deadline(&mut self, now: Time) {
-        let is_sending = self.is_sending();
-        let sleeps_at = self.sleeps_by.map(|by| if is_sending { by } else { now });
+        let sleeps_at = self.sleeps_at().map(|at| at.max(now));
         let (turn, parts) = self.split(now);
         let of_drafts = turn.known.drafts.deadline();
         let of_parts = parts.into_iter().filter_map(|part| part.deadline());

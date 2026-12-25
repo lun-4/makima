@@ -860,6 +860,10 @@ impl Dialogs {
         None
     }
 
+    pub(crate) fn is_logging_in(&self) -> bool {
+        matches!(self.open, Some(Open::Login { .. }))
+    }
+
     /// The link is gone, and the worker does nothing for this client any more.
     pub(crate) fn lost(&mut self) {
         self.open = None;

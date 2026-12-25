@@ -165,6 +165,8 @@ You write half a message on the train, and then comes a tunnel. The TUI, the web
 - **What waits comes back when you stop.** A message that you send during a turn waits above the field, where you can edit or delete it. **Stop**, or `Esc` in the TUI, ends the turn and puts what still waits back into the field. **Edit** needs an empty field.
 - **What comes back goes first.** If you wrote something else meanwhile, the returned message goes before it, with an empty line between. Its images come back with it.
 
+`/login` in the app waits up to 10 minutes while you are in the browser. If the connection breaks meanwhile, the login ends, and a notice says so.
+
 Text that begins with `/` is a [command](/docs/commands/). If the thread does not know it, it is back in the field with the reason, and the model never sees it. To send such a text as a message, begin it with `//`.
 
 ## In a browser
