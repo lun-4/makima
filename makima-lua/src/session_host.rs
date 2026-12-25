@@ -404,21 +404,22 @@ impl SessionHost {
         source: SessionSource,
         session: Option<Arc<SessionHandle>>,
     ) {
-        let mut sessions = self.0.served.lock_unpoisoned();
-        let serial = self.0.served_changes.fetch_add(1, Ordering::Release) + 1;
-        sessions.insert(
-            id,
-            Served {
+        let _replaced = {
+            let mut sessions = self.0.served.lock_unpoisoned();
+            let serial = self.0.served_changes.fetch_add(1, Ordering::Release) + 1;
+            let served = Served {
                 source,
                 session,
                 serial,
-            },
-        );
+            };
+            // Dropped after the lock, as it may be the last to hold its session.
+            sessions.insert(id, served)
+        };
     }
 
     fn forget_served(&self, id: MakimaId) {
-        let mut sessions = self.0.served.lock_unpoisoned();
-        if sessions.remove(&id.to_string()).is_some() {
+        let forgotten = self.0.served.lock_unpoisoned().remove(&id.to_string());
+        if forgotten.is_some() {
             self.0.served_changes.fetch_add(1, Ordering::Release);
         }
     }
