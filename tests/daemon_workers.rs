@@ -819,14 +819,20 @@ fn poll_until(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
+/// The letter that Linux has for what a process or a thread does. `None` when it is gone.
+fn state_of(process: &Path) -> Option<char> {
+    let stat = fs::read_to_string(process.join("stat")).ok()?;
+    stat.rsplit(") ").next()?.chars().next()
+}
+
 fn is_running(pid: u32) -> bool {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     // A zombie is over: its parent only did not look yet.
-    let state = stat
-        .rsplit(") ")
-        .next()
-        .and_then(|rest| rest.chars().next());
-    state.is_some_and(|state| state != 'Z')
+    state_of(Path::new(&format!("/proc/{pid}"))).is_some_and(|state| state != 'Z')
+}
+
+fn is_paused(pid: u32) -> bool {
+    let mut threads = fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+    threads.all(|thread| state_of(&thread.unwrap().path()).is_none_or(|state| state == 'T'))
 }
 
 fn signal(pid: u32, signal: i32) {
@@ -1417,6 +1423,8 @@ fn a_stuck_worker_does_not_hold_up_the_others(is_used: bool) {
     }
     let pid = host.pid(stuck);
     signal(pid, libc::SIGSTOP);
+    // Until then it may still take the prompt.
+    poll_until("every thread of it to stop", || is_paused(pid));
     if is_used {
         let refused = smol::block_on(host.threads.prompt(stuck, PROMPT.to_owned())).unwrap_err();
         assert!(refused.to_string().contains(STUCK), "{refused}");
