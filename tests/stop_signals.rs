@@ -352,7 +352,9 @@ fn a_shutdown_that_hangs_is_cut_short(stuck: Stuck, insist: bool) {
     if insist {
         let deadline = Instant::now() + HANG_GUARD;
         while !makima.exits_within(INSIST_INTERVAL) && Instant::now() < deadline {
-            makima.signal(libc::SIGTERM);
+            // It may be over by now, so the answer does not count.
+            // SAFETY: only sends a signal.
+            unsafe { libc::kill(makima.pid, libc::SIGTERM) };
         }
     }
 
