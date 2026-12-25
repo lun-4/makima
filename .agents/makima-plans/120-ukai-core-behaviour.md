@@ -159,6 +159,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **slash-3** `//x` reaches the model as `/x`. *W and A send both slashes.*
 - **slash-4** What a command answers is a notice, also of commands that plugins ran.
 - **slash-5** One that ran and failed gives a notice, and does not come back.
+- **slash-7** The worker offers all that an argument can be, and the core finds in it what is typed, before it cuts the list off. Within `model{`, it is the option behind the last `{` or `,`.
 - **slash-6** It is confirmed by a `session/sync` behind it, since its own answer comes when it ends.
 
 **For the interface:** its plan refuses unknown commands in the core "until the worker decides". The worker decides already. Recorded: `commands/run` with `/compcat` answers `unknown command /compcat`, with `/ compact` it answers `unknown command /`, and with `//literal` it prompts with `/literal`. So everything that begins with `/` can go there, and an old or missing list of commands does no harm. The answer to the sync can come before that error, so "not confirmed yet" does not tell a refusal from a failure. That the name is not in the list does. The scenarios accept both ways.

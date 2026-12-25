@@ -27,7 +27,8 @@ use crate::{
     values::Raw,
     view::Choice,
     wire::{
-        CommandInfo, CompleteOf, Completion, PathCompletion, Reference, References, Scoped, Walked,
+        CommandInfo, CompleteOf, Completion, CompletionItem, PathCompletion, Reference, References,
+        Scoped, Walked,
     },
 };
 
@@ -313,16 +314,23 @@ impl Commands {
         if completion.question != self.question {
             return;
         }
-        let offered = completion.items.iter().take(MOST_CHOICES);
-        self.offered = offered.map(|item| item.raw.clone()).collect();
-        let from = self.typed.len() - last_word(&self.typed).len();
-        let items = completion.items.into_iter().take(MOST_CHOICES);
-        let candidates = items.map(|Scoped { known: item, .. }| Candidate {
+        let word = last_word(&self.typed);
+        let mut items = narrowed(&completion.items, word);
+        let option = option_in(word).filter(|_| items.is_empty());
+        if let Some(option) = option {
+            items = narrowed(&completion.items, option);
+        }
+        self.offered = items.iter().map(|item| item.raw.clone()).collect();
+        let from = self.typed.len() - option.unwrap_or(word).len();
+        let candidates = items.iter().map(|Scoped { known: item, .. }| Candidate {
             shown: Choice {
-                label: item.label,
-                detail: item.description.unwrap_or_default(),
+                label: item.label.clone(),
+                detail: item.description.clone().unwrap_or_default(),
             },
-            insert: closed(item.insertion, item.goes_on),
+            insert: match option {
+                Some(_) => item.insertion.clone(),
+                None => closed(item.insertion.clone(), item.goes_on),
+            },
         });
         self.offer(writing, from, candidates.collect());
     }
@@ -417,6 +425,30 @@ fn walk_on(walk: u64, dir: &str) -> Wish {
 
 fn last_word(text: &str) -> &str {
     text.rsplit(BLANK).next().unwrap_or_default()
+}
+
+/// What is typed of an option in `model{option,option`.
+fn option_in(word: &str) -> Option<&str> {
+    let (_, options) = word.rsplit_once('{')?;
+    (!options.contains('}')).then(|| options.rsplit(',').next().unwrap_or_default())
+}
+
+/// Some sources say all that there is, and leave it to the client to find in it. Before anything is
+/// typed, their order counts.
+fn narrowed<'a>(
+    items: &'a [Scoped<CompletionItem>],
+    word: &str,
+) -> Vec<&'a Scoped<CompletionItem>> {
+    let wanted = word.to_lowercase();
+    let found = items
+        .iter()
+        .filter_map(|item| Some((distance(&item.known.label, &wanted)?, item)));
+    let mut found: Vec<_> = found.collect();
+    if !wanted.is_empty() {
+        found.sort_by_key(|(distance, _)| *distance);
+    }
+    let closest = found.into_iter().take(MOST_CHOICES);
+    closest.map(|(_, item)| item).collect()
 }
 
 /// With a blank behind it, unless more of it is to come.
@@ -643,6 +675,32 @@ mod tests {
         assert_eq!(commands.leave(PLACE.session), None);
         assert!(writing.take(0));
         assert_eq!(writing.field().text, "/rename é blue ");
+    }
+
+    /// The worker says all that there is, and the client finds in it.
+    #[test_case("/rename be", &["beta"], "/rename beta " ; "a_word")]
+    #[test_case("/rename ", &["zeta", "beta"], "/rename zeta " ; "nothing_yet_in_the_order_of_the_worker")]
+    #[test_case("/rename mock/beta{ze", &["zeta"], "/rename mock/beta{zeta" ; "in_a_brace")]
+    #[test_case("/rename beta{zeta,", &["zeta", "beta"], "/rename beta{zeta,zeta" ; "after_another_one_in_a_brace")]
+    #[test_case("/rename x", &[], "/rename x" ; "nothing_like_it")]
+    fn arguments_are_found_by_what_is_typed(text: &str, expected: &[&str], taken: &str) {
+        let mut commands = commands();
+        let mut writing = typed(text);
+        commands.look(&mut writing, &PLACE, true);
+        let others = (0..MOST_CHOICES).map(|number| format!("{number}"));
+        let names = ["zeta".to_owned()].into_iter().chain(others);
+        let names = names.chain(["beta".to_owned()]);
+        let items = names.map(|name| json!({ "label": name, "insertion": name }));
+        let answer = json!({ "question": 1, "items": items.collect::<Vec<_>>() });
+        commands.completed(&mut writing, from_str(&answer.to_string()).unwrap());
+        let labels = labels(&writing);
+        let found = labels.iter().filter(|label| label.ends_with("eta"));
+        let found: Vec<&String> = found.collect();
+        let is_all = text.ends_with([' ', ',']);
+        assert_eq!(found, expected[..if is_all { 1 } else { expected.len() }]);
+        assert!(is_all || labels.len() == expected.len());
+        writing.take(0);
+        assert_eq!(writing.field().text, taken);
     }
 
     #[test]
