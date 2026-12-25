@@ -105,7 +105,10 @@ pub fn find(dir: &StateDir) -> Result<DaemonFile, NoDaemon> {
         Err(error) => return Err(error.into()),
     };
     let file: DaemonFile = serde_json::from_slice(&text).map_err(io::Error::from)?;
-    if file.host_id.hostname != HostId::current()?.hostname {
+    let here = HostId::current()?;
+    // The name may change while the daemon runs.
+    let is_same_boot = !here.boot_id.is_empty() && file.host_id.boot_id == here.boot_id;
+    if file.host_id.hostname != here.hostname && !is_same_boot {
         return Err(NoDaemon::OtherHost(file.host_id.hostname));
     }
     let running = matches!(

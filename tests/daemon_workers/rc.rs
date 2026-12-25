@@ -322,7 +322,10 @@ fn rc_no_daemon(foreign: Option<bool>, reason: &NoDaemon) {
     if let Some(foreign) = foreign {
         let mut host_id = HostId::current().unwrap();
         if foreign {
-            host_id.hostname = ELSEWHERE.to_owned();
+            host_id = HostId {
+                hostname: ELSEWHERE.to_owned(),
+                boot_id: ELSEWHERE.to_owned(),
+            };
         }
         let file = DaemonFile {
             port: 1,

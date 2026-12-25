@@ -281,13 +281,22 @@ fn a_file_left_by_a_dead_daemon_or_another_machine_is_no_daemon() {
     let running = machine.start().unwrap();
     let path = machine.state().path().join("daemon.json");
     let left_behind = fs::read(&path).unwrap();
-    let mut foreign: DaemonFile = serde_json::from_slice(&left_behind).unwrap();
-    foreign.host_id = HostId {
-        hostname: ELSEWHERE.to_owned(),
-        ..foreign.host_id
+    let own = HostId::current().unwrap().boot_id;
+    let renamed = |boot_id: &str| {
+        let mut file: DaemonFile = serde_json::from_slice(&left_behind).unwrap();
+        file.host_id = HostId {
+            hostname: ELSEWHERE.to_owned(),
+            boot_id: boot_id.to_owned(),
+        };
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
     };
-    fs::write(&path, serde_json::to_vec(&foreign).unwrap()).unwrap();
-    assert!(matches!(refused(&machine), NoDaemon::OtherHost(host) if host == ELSEWHERE));
+    for boot_id in ["", ELSEWHERE] {
+        renamed(boot_id);
+        assert!(matches!(refused(&machine), NoDaemon::OtherHost(host) if host == ELSEWHERE));
+    }
+    // This machine got another name.
+    renamed(&own);
+    drop(machine.client());
     running.stop();
     fs::write(&path, left_behind).unwrap();
     assert!(matches!(refused(&machine), NoDaemon::Stale));
