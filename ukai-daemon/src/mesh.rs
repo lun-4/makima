@@ -203,6 +203,9 @@ struct Ticketed {
     asked_by: Option<NodeId>,
 }
 
+/// A stream that a node opened, and which node that was.
+type AskOf = (NodeId, ByteStream);
+
 pub(crate) struct Mesh {
     state: Arc<State>,
     clients: Arc<Clients>,
@@ -211,11 +214,8 @@ pub(crate) struct Mesh {
     /// Unused tickets by their secrets.
     tickets: Arc<Mutex<BTreeMap<String, Ticketed>>>,
     arrivals: (flume::Sender<Arrival>, flume::Receiver<Arrival>),
-    /// Streams that welcomed nodes opened, and who did.
-    asks: (
-        flume::Sender<(NodeId, ByteStream)>,
-        flume::Receiver<(NodeId, ByteStream)>,
-    ),
+    /// Streams that welcomed nodes opened.
+    asks: (flume::Sender<AskOf>, flume::Receiver<AskOf>),
     /// Nodes that a link was just made to.
     joined: (flume::Sender<NodeId>, flume::Receiver<NodeId>),
     redial: Duration,
@@ -270,7 +270,7 @@ impl Mesh {
     }
 
     /// Streams that other nodes open once they are welcome.
-    pub(crate) fn asks(&self) -> flume::Receiver<(NodeId, ByteStream)> {
+    pub(crate) fn asks(&self) -> flume::Receiver<AskOf> {
         self.asks.1.clone()
     }
 

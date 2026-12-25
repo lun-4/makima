@@ -424,6 +424,7 @@ mod tests {
             name: "phone".to_owned(),
             introduced_by: state.node,
             client_only: true,
+            asked_by: None,
         };
         let let_in = vec![(Key::Node { node: phone }, Body::Node(entry))];
         state.write(let_in).unwrap();

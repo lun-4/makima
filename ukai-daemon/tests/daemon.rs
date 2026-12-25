@@ -873,6 +873,7 @@ fn only_the_owner_hands_a_session_over() {
         protocol_version: PROTOCOL_VERSION,
         token,
         client: CLIENT.to_owned(),
+        ignores_pushes: true,
     };
     let port = find(&desk.state()).unwrap().port;
     let mut with_device_token = Client::connect_with(port, &hello(device_token)).unwrap();
@@ -1104,6 +1105,7 @@ fn hello_with(token: &str) -> Hello {
         protocol_version: PROTOCOL_VERSION,
         token: token.to_owned(),
         client: "phone".to_owned(),
+        ignores_pushes: true,
     }
 }
 

@@ -648,7 +648,7 @@ mod tests {
         shell.unread = Some(Arc::new(Stored(Mutex::new(answers))));
         shell.begin();
         assert!(shell.session.is_some());
-        let views = mem::take(&mut *shown.0.lock_unpoisoned());
+        let views = mem::take(&mut *shown.views.lock_unpoisoned());
         assert!(matches!(views.as_slice(), [View::Notice(it)] if it.text.contains(REASON)));
     }
 

@@ -92,7 +92,7 @@ use crate::{
         Expansion, Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, OpenOf, Page,
         PathCompletion, PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, References,
         ReplayStart, RunOf, START, SavedUpTo, ShellNews, ShellReport, Standing, Started, Stopped,
-        Subscribed, ThreadOf, ThreadsAsk, UnqueueOf, Unqueued, Walked, Workplace, WriterName,
+        Subscribed, ThreadsAsk, UnqueueOf, Unqueued, Walked, Workplace, WriterName,
     },
 };
 
@@ -2028,8 +2028,8 @@ impl Part for Threads {
 #[cfg(test)]
 mod tests {
     use makima_protocol::method::{
-        AUTH_REQUIRED, EDITOR_SAVE, REWIND_COMMIT, SESSION_CANCEL, SESSION_CONFIG,
-        SESSION_CONFIGURE, SESSION_INPUT, UI_ACTION, VIEWS, WIN_EVENT, WIN_OPEN,
+        AUTH_REQUIRED, EDITOR_SAVE, REWIND_COMMIT, SESSION_CONFIG, SESSION_CONFIGURE,
+        SESSION_INPUT, UI_ACTION, VIEWS, WIN_EVENT, WIN_OPEN,
     };
     use serde_json::{Value, json};
     use test_case::test_case;

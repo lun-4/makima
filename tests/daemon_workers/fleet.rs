@@ -1146,12 +1146,14 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
         protocol_version: UKAI_VERSION,
         token,
         client: TABLET.to_owned(),
+        ignores_pushes: true,
     };
     let port = ukai_client::find(&home.place.state()).unwrap().port;
     let mut device = Ukai::connect_with(port, &hello).unwrap();
     let open = Request::OpenThread {
         machine: node.clone(),
         thread: thread.clone(),
+        worker_protocol: PROTOCOL_VERSION,
     };
     device.send_request(&open).unwrap();
     device.wait_at_most(HANG_GUARD).unwrap();

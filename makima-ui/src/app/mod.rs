@@ -1485,7 +1485,8 @@ impl App {
             }
             PickerId::File => {
                 let action = self.file_picker.handle_key(key);
-                self.pending_dirty |= self.finish_file_picker(action);
+                let dirty = self.finish_file_picker(action);
+                self.pending_dirty |= dirty;
                 vec![]
             }
             PickerId::Task => {
