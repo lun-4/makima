@@ -567,6 +567,43 @@ fn a_click_answers_a_question_right_after_a_switch() {
     );
 }
 
+fn open_a_window(event_loop: &mut EventLoop<'_>) {
+    event_loop.render(UiAction::OpenWin {
+        target: Some(root(event_loop, 0)),
+        buf: Arc::new(makima_agent::SharedBuf::new()),
+        config: FloatConfig::default(),
+        focus: true,
+        event_tx: flume::unbounded().0,
+        cmd_rx: flume::unbounded().1,
+    });
+}
+
+#[test_case(open_a_window ; "window_of_a_plugin")]
+#[test_case(|event_loop| event_loop.sessions[0].app.help_modal.toggle() ; "help")]
+#[test_case(|event_loop| {
+    event_loop.sessions[0].app.btw_modal.open(ANSWER, flume::unbounded().1);
+} ; "btw")]
+#[test_case(|event_loop| {
+    event_loop.sessions[0].app.rewind_picker.open(Vec::new(), ANSWER);
+} ; "rewind_list")]
+fn an_enter_for_a_window_above_the_question_is_not_dropped(open: fn(&mut EventLoop<'_>)) {
+    with_tabs(
+        2,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            let question = ask_behind_another_tab(event_loop);
+            open(event_loop);
+            event_loop.set_focused(0);
+            draw_and_stop_the_clock(event_loop);
+            assert!(event_loop.sessions[0].app.question_active());
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(question.keys().is_empty());
+            assert!(event_loop.drawn_chat.is_some(), "the Enter was dropped");
+        },
+    );
+}
+
 #[test]
 fn an_enter_answers_a_question_that_came_up_in_front() {
     with_tabs(

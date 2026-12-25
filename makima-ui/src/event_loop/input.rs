@@ -11,9 +11,9 @@ use crate::terminal;
 
 use super::EventLoop;
 
-/// How long a chat must have been in front before an Enter answers its
-/// question. An Enter before that was likely a second press of the one that
-/// switched to the chat.
+/// How long a tab and its chat must have been in front before an Enter answers
+/// a question there. An Enter before that was likely a second press of the one
+/// that switched.
 pub(super) const ENTER_PAUSE: Duration = Duration::from_millis(500);
 
 pub(super) fn assign_session_focus(outgoing: &mut App, focused: &mut usize, next: usize) {
@@ -118,8 +118,8 @@ impl EventLoop<'_> {
         }
     }
 
-    /// Whether {msg} is an Enter for a question that came to the front less
-    /// than [`ENTER_PAUSE`] ago. Such an Enter starts the pause again, or the
+    /// Whether {msg} is an Enter for a question less than [`ENTER_PAUSE`] after
+    /// a switch to another tab or chat. Such an Enter starts the pause again, or the
     /// repeats of a held key would answer as soon as it is over. A key whose
     /// first repeat comes later than that looks like a new press.
     fn ignores_early_enter(&mut self, msg: &Msg) -> bool {
