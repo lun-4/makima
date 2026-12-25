@@ -128,6 +128,9 @@ pub enum Mark {
     Slow,
     /// Every client hears [`Event::DirectoryChanged`] once it is done.
     ChangesDirectory,
+    /// Carries secrets that never leave this machine. Only a client that showed the daemon's own
+    /// token gets an answer: no other node, no phone and no browser.
+    OwnerOnly,
 }
 
 // `"method" => Name { params } -> Answer, Mark;`
@@ -191,8 +194,8 @@ requests! {
     "_ukai/models/list" => ListModels { machine: Option<String>, refresh: bool }
         -> Vec<ModelInfo>, Slow;
     // Whether the daemon would take a session over.
-    "_ukai/threads/offer" => OfferThread { session: String } -> Takeover;
-    "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> } -> ();
+    "_ukai/threads/offer" => OfferThread { session: String } -> Takeover, OwnerOnly;
+    "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> } -> (), OwnerOnly;
     // Answered with an address that opens the web client in a browser of this machine. It works
     // once, and not for long.
     "_ukai/web/login" => LogInBrowser {} -> String;

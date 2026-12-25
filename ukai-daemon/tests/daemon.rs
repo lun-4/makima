@@ -6,7 +6,7 @@ mod plugins;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Seek, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     net::Ipv4Addr,
     path::PathBuf,
     slice,
@@ -29,14 +29,14 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     Address, BAD_SECRET, Client, ClientError, Daemon, DaemonFile, NOT_ENROLLED, NativeSpawner,
-    Network, NoDaemon, Options, PluginLimits, PluginOptions, REVOKED, Relay, StartError,
-    TICKET_LIFETIME, Web, WorkerOptions, find,
+    Network, NoDaemon, OWNER_ONLY, Options, PluginLimits, PluginOptions, REVOKED, Relay,
+    StartError, TICKET_LIFETIME, Web, WorkerOptions, find,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
 use ukai_protocol::{
-    Event, Hello, Invitation, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request,
-    RevocationImpact,
+    Event, HELLO, Hello, Invitation, NodeInfo, OfferedThread, PROTOCOL_VERSION, ProjectInfo,
+    Refusal, Request, RevocationImpact, Takeover,
 };
 
 const ELSEWHERE: &str = "elsewhere";
@@ -45,6 +45,7 @@ const CLIENT: &str = "test";
 const PEER_VERSION: u32 = 2;
 const VERSION: &str = "1.2.3";
 const ACTOR_SECRET: &str = "5ec2e75ec2e75ec2e75ec2e75ec2e75e";
+const STORE_TOKEN: &str = "70c3e70c3e70c3e7";
 const NEVER: Duration = Duration::from_secs(3600);
 const OFTEN: Duration = Duration::from_millis(50);
 /// A dial to a node that is gone hangs for 15 seconds, so more of them would pile up.
@@ -168,7 +169,7 @@ impl Machine {
             program: "makima".into(),
             store: Endpoint {
                 url: String::new(),
-                token: String::new(),
+                token: STORE_TOKEN.to_owned(),
             },
             state: self.state().path().to_owned(),
             paths: Vec::new(),
@@ -655,6 +656,69 @@ fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
     drop((phone, other, at_desk, at_laptop));
     desk_up.stop();
     laptop_up.stop();
+}
+
+/// An offer is answered with the token of the store, and an adoption has that of a worker.
+#[test]
+fn only_the_owner_hands_a_session_over() {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let ticket = ticket(&mut at_desk);
+    let phone = Actor::new(9);
+    let link = phone.dial(&desk_up);
+    let mut greeting = hello(Some(copies::secret_of(&ticket)));
+    greeting["client_only"] = json!(true);
+    say(&link, &greeting);
+    assert_eq!(hear(&link)["type"], "hello");
+    let device_token = hear(&link)["device_token"].as_str().unwrap().to_owned();
+    say(&link, &json!({ "type": "welcome" }));
+
+    let offer = Request::OfferThread {
+        session: "s".to_owned(),
+    };
+    let adoption = Request::AdoptThread {
+        thread: Box::new(OfferedThread {
+            session: "s".to_owned(),
+            cwd: desk.folder("app"),
+            pid: 0,
+            port: 0,
+            token: String::new(),
+            lease_token: String::new(),
+            lease_pid: 0,
+        }),
+    };
+    let hello = |token: String| Hello {
+        protocol_version: PROTOCOL_VERSION,
+        token,
+        client: CLIENT.to_owned(),
+    };
+    let port = find(&desk.state()).unwrap().port;
+    let mut with_device_token = Client::connect_with(port, &hello(device_token)).unwrap();
+    let mut stream = link.streams.open().recv().unwrap().unwrap();
+    let hello = json!({ "method": HELLO, "params": hello(String::new()) });
+    let asked = [&offer, &adoption].map(|request| json!(request));
+    writeln!(stream.writer, "{}", json!({ "type": "client" })).unwrap();
+    for (id, mut request) in [hello].into_iter().chain(asked).enumerate() {
+        request["jsonrpc"] = json!("2.0");
+        request["id"] = json!(id);
+        writeln!(stream.writer, "{request}").unwrap();
+    }
+    let mut answers = BufReader::new(stream.reader)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .filter(|message| message.get("id").is_some());
+    assert!(answers.next().unwrap()["result"].is_object());
+    for request in [&offer, &adoption] {
+        let over_iroh = answers.next().unwrap();
+        assert_eq!(over_iroh["error"]["message"], OWNER_ONLY, "{over_iroh}");
+        let refused = with_device_token.request::<Value>(request).unwrap_err();
+        assert_eq!(refused.to_string(), OWNER_ONLY);
+    }
+
+    let takeover: Takeover = at_desk.request(&offer).unwrap();
+    assert_eq!(takeover.store_token, STORE_TOKEN);
+    drop((answers, with_device_token, link, phone, at_desk));
+    desk_up.stop();
 }
 
 /// Wherever the newcomer is cut off, it gets in with the ticket that it has.
