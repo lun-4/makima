@@ -1,9 +1,12 @@
+use std::borrow::Cow;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
+use unicode_segmentation::UnicodeSegmentation;
 
 use makima_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
 use makima_agent::session::AnswerKey;
@@ -17,12 +20,15 @@ use crate::components::is_ctrl;
 use crate::components::keybindings::key;
 use crate::components::scrollbar::saturating_u16;
 use crate::components::truncate::{self, drawn_width};
+use crate::highlight::TAB_SPACES;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crate::wrap::{Measure, index_at};
 
 const GUIDANCE_PREFIX: &str = "  guide ";
 const INDENT: &str = "  ";
+/// Goes before the further lines of a value, below the label of the first.
+const NEXT_LINE_LABEL: &str = "      ";
 const MAIN_ASKER_LABEL: &str = "agent ";
 /// Goes before the name, as whatever comes after may be the model's.
 const MODEL_ASKER_LABEL: &str = "agent named by the model: ";
@@ -33,7 +39,9 @@ const BLANKS: [char; 3] = ['\u{115f}', '\u{2800}', '\u{1d159}'];
 /// One row of the request and the mark that says how much is missing.
 const MIN_BODY_ROWS: u16 = 2;
 /// The body starts and ends with a blank row.
-const BLANK_ROWS: u16 = 2;
+const BLANK_ROWS: usize = 2;
+/// The rows a paragraph can skip, less the blank row the body starts with.
+const MAX_SCROLL: u16 = u16::MAX - 1;
 
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
@@ -371,13 +379,13 @@ impl PermissionPrompt {
         lines.push(request_row("tool  ", &tool.to_string()));
         for (i, s) in scopes.iter().enumerate() {
             let label = if i == 0 { "scope " } else { "    + " };
-            lines.push(request_row(label, s));
+            lines.extend(request_rows(label, s));
         }
 
         if !allow_scopes.is_empty() {
             for (i, g) in allow_scopes.iter().enumerate() {
                 let label = if i == 0 { "allow " } else { "    + " };
-                lines.push(request_row(label, g));
+                lines.extend(request_rows(label, g));
             }
         }
 
@@ -513,7 +521,7 @@ impl PermissionPrompt {
             .saturating_sub(hints_height(&hints))
             .max(MIN_BODY_ROWS)
             .min(inner.height);
-        let fitted = self.fit_body(saturating_u16(body_rows), room);
+        let fitted = self.fit_body(body_rows, room);
         let body_area = Rect {
             height: fitted.shown,
             ..inner
@@ -646,18 +654,19 @@ impl PermissionPrompt {
     /// that is not enough, a mark takes the last row: it counts the rows that
     /// are missing, and those above once the end is on screen. The guidance is
     /// the last row, so the end shows while it is edited.
-    fn fit_body(&mut self, rows: u16, room: u16) -> FittedBody {
+    fn fit_body(&mut self, rows: usize, room: u16) -> FittedBody {
         let content = rows.saturating_sub(BLANK_ROWS);
-        if content <= room {
-            let blank = rows > room;
+        if content <= usize::from(room) {
+            let blank = rows > usize::from(room);
             return FittedBody {
                 above: u16::from(blank),
-                shown: if blank { content } else { rows },
+                shown: saturating_u16(if blank { content } else { rows }),
                 mark: None,
             };
         }
         let shown = room.saturating_sub(1);
-        let missing = content - shown;
+        let missing = content - usize::from(shown);
+        let last = saturating_u16(missing).min(MAX_SCROLL);
         let Self::Open {
             state,
             scroll,
@@ -668,14 +677,13 @@ impl PermissionPrompt {
             unreachable!("only an open prompt is drawn");
         };
         *page = shown;
-        *scroll = (*scroll).min(missing);
-        let (above, mark) = if *state == PromptState::DenyEditing {
-            (missing, format!("… {missing} rows above"))
-        } else if *scroll == missing {
-            (missing, format!("… {missing} rows above (PageUp)"))
-        } else {
-            let below = missing - *scroll;
-            (*scroll, format!("… {below} more rows (PageDown)"))
+        *scroll = (*scroll).min(last);
+        let editing = *state == PromptState::DenyEditing;
+        let above = if editing { last } else { *scroll };
+        let mark = match missing - usize::from(above) {
+            0 if editing => format!("… {missing} rows above"),
+            0 => format!("… {missing} rows above (PageUp)"),
+            below => format!("… {below} more rows (PageDown)"),
         };
         FittedBody {
             above: above + 1,
@@ -690,6 +698,26 @@ struct FittedBody {
     above: u16,
     shown: u16,
     mark: Option<String>,
+}
+
+/// One row for each line of {value}, so that it reads as it runs.
+fn request_rows(label: &'static str, value: &str) -> impl Iterator<Item = Line<'static>> {
+    value.split('\n').enumerate().map(move |(index, line)| {
+        let label = if index == 0 { label } else { NEXT_LINE_LABEL };
+        request_row(label, &visible(line))
+    })
+}
+
+/// {line} with nothing in it that would not be drawn: a tab becomes spaces,
+/// and a character that takes no column its code, like `\u{1b}`.
+fn visible(line: &str) -> String {
+    line.graphemes(true)
+        .map(|grapheme| match grapheme {
+            "\t" => Cow::Borrowed(TAB_SPACES),
+            _ if drawn_width(grapheme) == 0 => Cow::Owned(grapheme.escape_unicode().to_string()),
+            _ => Cow::Borrowed(grapheme),
+        })
+        .collect()
 }
 
 fn request_row(label: &str, value: &str) -> Line<'static> {
@@ -781,7 +809,7 @@ mod tests {
     use crate::click::ClickTarget;
     use crate::text_buffer::TextBuffer;
 
-    use super::{PermissionPrompt, PromptState};
+    use super::{MAX_SCROLL, PermissionPrompt, PromptState};
 
     fn open_prompt() -> PermissionPrompt {
         let mut prompt = PermissionPrompt::new();
@@ -969,9 +997,22 @@ mod tests {
     /// Asks for `SCOPES` numbered urls, one row each, which stay as they are in
     /// an always-allow rule and so add no rows of their own.
     fn long_prompt() -> PermissionPrompt {
+        asking("webfetch", (0..SCOPES).map(numbered_url).collect())
+    }
+
+    /// The same rows as [`long_prompt`], as the lines of one scope.
+    fn many_lines_prompt() -> PermissionPrompt {
+        let lines: Vec<String> = (0..SCOPES).map(numbered_url).collect();
+        asking("webfetch", vec![lines.join("\n")])
+    }
+
+    fn numbered_url(index: usize) -> String {
+        format!("url-{index:02}")
+    }
+
+    fn asking(tool: &str, scopes: Vec<String>) -> PermissionPrompt {
         let mut prompt = PermissionPrompt::new();
-        let scopes = (0..SCOPES).map(|index| format!("url-{index:02}"));
-        prompt.open(ToolKey::native("webfetch"), scopes.collect());
+        prompt.open(ToolKey::native(tool), scopes);
         prompt
     }
 
@@ -994,7 +1035,7 @@ mod tests {
 
     fn visible_scopes(rows: &[String]) -> Vec<usize> {
         (0..SCOPES)
-            .filter(|index| rows.concat().contains(&format!("url-{index:02}")))
+            .filter(|index| rows.concat().contains(&numbered_url(*index)))
             .collect()
     }
 
@@ -1017,7 +1058,7 @@ mod tests {
     #[test_case(Some('n'), EDITING_HINTS ; "editing")]
     fn answer_keys_show_at_every_size(press: Option<char>, hints: &[&str]) {
         for (width, height) in [(120, 30), (80, 20), (80, 8), (60, 9), (40, 12)] {
-            for mut prompt in [open_prompt(), long_prompt()] {
+            for mut prompt in [open_prompt(), long_prompt(), many_lines_prompt()] {
                 press.map(|char| prompt.handle_key(key(KeyCode::Char(char))));
                 let rows = panel(&mut prompt, width, height);
                 for hint in hints {
@@ -1032,11 +1073,17 @@ mod tests {
 
     /// A request that does not fit says how many rows are missing, and
     /// PageDown shows all of them before the count turns around.
-    #[test_case(80, 20 ; "usual")]
-    #[test_case(80, 8 ; "short")]
-    #[test_case(40, 9 ; "narrow_and_short")]
-    fn cut_request_counts_what_is_missing_and_scrolls(width: u16, height: u16) {
-        let mut prompt = long_prompt();
+    #[test_case(long_prompt, 80, 20 ; "usual")]
+    #[test_case(long_prompt, 80, 8 ; "short")]
+    #[test_case(long_prompt, 40, 9 ; "narrow_and_short")]
+    #[test_case(many_lines_prompt, 80, 20 ; "many_lines")]
+    #[test_case(many_lines_prompt, 40, 9 ; "many_lines_narrow_and_short")]
+    fn cut_request_counts_what_is_missing_and_scrolls(
+        prompt: fn() -> PermissionPrompt,
+        width: u16,
+        height: u16,
+    ) {
+        let mut prompt = prompt();
         let mut rows = panel(&mut prompt, width, height);
         let mut seen = visible_scopes(&rows);
         loop {
@@ -1062,6 +1109,70 @@ mod tests {
             rows = panel(&mut prompt, width, height);
         }
         assert!(rows.concat().contains("tool  webfetch"), "{rows:#?}");
+    }
+
+    /// More rows than a paragraph can scroll past. The end cannot come on screen
+    /// then, so the mark keeps saying that there is more.
+    #[test]
+    fn end_out_of_reach_stays_marked() {
+        const LINES: usize = 70_000;
+        const MARK: &str = "more rows (PageDown)";
+        let mut prompt = asking("webfetch", vec!["\n".repeat(LINES)]);
+        let mut rows_below = || -> usize {
+            let rows = panel(&mut prompt, 80, 20);
+            let mark = rows.iter().find(|row| row.contains(MARK)).unwrap();
+            prompt.scroll(-i32::MAX);
+            mark.split(' ').find_map(|word| word.parse().ok()).unwrap()
+        };
+        let from_the_top = rows_below();
+        assert_eq!(rows_below(), from_the_top - usize::from(MAX_SCROLL));
+    }
+
+    const SCRIPT: &str = "if true; then # keep\n\trm -r build\n\nfi";
+
+    /// A script reads line by line, and so does the rule that would allow it.
+    #[test_case("bash", &[SCRIPT, "ls -l"], &[
+        "  tool  bash",
+        "  scope if true; then # keep",
+        "          rm -r build",
+        "",
+        "        fi",
+        "      + ls -l",
+        "  allow if true; then # keep",
+        "          rm -r build",
+        "",
+        "        fi",
+        "      + ls *",
+    ] ; "script")]
+    #[test_case("write", &["/a\nb/c"], &[
+        "  tool  write",
+        "  scope /a",
+        "        b/c",
+        "  allow /a",
+        "        b/**",
+    ] ; "path")]
+    fn each_line_of_a_scope_has_its_own_row(tool: &str, scopes: &[&str], expected: &[&str]) {
+        let mut prompt = asking(tool, scopes.iter().map(|&scope| scope.into()).collect());
+        let rows = panel(&mut prompt, 80, 40);
+        let shown: Vec<&str> = rows
+            .iter()
+            .map(|row| row.trim_matches('│').trim_end())
+            .skip_while(|row| !row.starts_with("  tool"))
+            .take(expected.len())
+            .collect();
+        assert_eq!(shown, expected);
+    }
+
+    #[test_case("true # list\nrm -r build", "true # listrm -r build" ; "line_break")]
+    #[test_case("rm -r build\t/srv", "rm -r build/srv" ; "tab")]
+    #[test_case("rm -r build\r", "rm -r build" ; "carriage_return")]
+    #[test_case("rm -r \u{1b}[8mbuild", "rm -r [8mbuild" ; "escape")]
+    #[test_case("rm -r \u{202e}build", "rm -r build" ; "text_direction")]
+    #[test_case("rm -r bu\u{200b}ild", "rm -r build" ; "zero_width_space")]
+    #[test_case("rm -r \u{1}build", "rm -r \u{2}build" ; "two_control_characters")]
+    fn different_commands_look_different(command: &str, other: &str) {
+        let shown = |command: &str| panel(&mut asking("bash", vec![command.into()]), 80, 40);
+        assert_ne!(shown(command), shown(other));
     }
 
     /// The blank rows around a request go before any of it does.
