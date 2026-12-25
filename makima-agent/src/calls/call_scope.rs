@@ -599,7 +599,7 @@ impl CallGuard {
 
 impl Drop for CallGuard {
     fn drop(&mut self) {
-        self.0.end();
+        self.0.end_now();
     }
 }
 

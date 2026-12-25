@@ -462,9 +462,9 @@ impl CancelToken {
     /// here instead, so it never escapes a cancel the parent has not drained.
     pub fn unlink(&self, parent: &CancelToken) {
         let mut state = parent.0.state.lock_unpoisoned();
-        if parent.is_cancelled() {
+        if let Some(at) = parent.cancelled_at() {
             drop(state);
-            self.0.fire(Instant::now());
+            self.0.fire(at);
             return;
         }
         self.0.parent_linked.store(false, Ordering::Release);

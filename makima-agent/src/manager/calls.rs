@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use makima_domain::LockExt;
 use makima_storage::session_state::StoredCall;
 
 use super::AgentManagerHandle;
@@ -46,9 +45,10 @@ impl AgentManagerHandle {
     /// Ends the output hooks that still filter what cancelled calls did, for who
     /// does not want to wait for them, nor for the Lua thread that they can hold.
     pub fn end_cancelled_calls(&self) {
-        for actor in self.actors() {
-            actor.inner.state.lock_unpoisoned().end_cancelled_calls();
-        }
+        let calls = self.actors().into_iter().flat_map(|actor| actor.calls());
+        calls
+            .filter(|call| call.cancel().is_cancelled())
+            .for_each(|call| call.end_now());
     }
 
     /// The background calls that did not end yet, in the order they started.

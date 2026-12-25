@@ -142,8 +142,8 @@ impl ActorInner {
 
 impl ActorState {
     /// Ends the output hooks of a turn that was cancelled before, for somebody
-    /// who does not want to wait for them.
-    pub(crate) fn end_cancelled_calls(&self) {
+    /// who does not want to wait for it. A call in the background has left it.
+    pub(super) fn end_cancelled_calls(&self) {
         let scopes = self.calls.iter().map(|call| &call.scope);
         scopes
             .filter(|scope| !scope.is_moved() && scope.cancel().is_cancelled())

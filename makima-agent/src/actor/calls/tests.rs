@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::{AgentCall, RegisteredCall, change};
-use crate::agent::RESTART_TOOL_INTERRUPTION;
 use crate::agent::test_support::{Captured, MockProvider};
 use crate::agent::tool_dispatch::{HOOK_CUT_OFF, NOT_FINISHED, USER_BACKGROUND_RECEIPT};
+use crate::agent::{RESTART_TOOL_INTERRUPTION, UNAVAILABLE_RESULT};
 use crate::calls::{CallScope, ModelCall, MovedBy};
 use crate::headless::tests::interactive_params;
 use crate::headless::{InteractiveHandle, spawn_interactive_with_binding};
@@ -966,7 +966,8 @@ fn an_output_hook_ends_for_who_does_not_wait(by: CutBy) {
         let agent = manager.root().unwrap();
         match by {
             CutBy::Cancel => drop(root.actor.cancel_local(1)),
-            CutBy::Rewind => assert!(agent.begin_rewind().is_err(), "the turn still winds down"),
+            // It fails while the turn winds down, and that can be over by now.
+            CutBy::Rewind => drop(agent.begin_rewind()),
             CutBy::Close => root.actor.close(),
             CutBy::Suspend => {
                 let report = manager.suspend(HANG_GUARD).await;
@@ -1005,13 +1006,91 @@ fn a_stopped_background_call_answers_with_what_its_output_hook_left() {
 
         let manager = &root.handle.manager;
         manager.stop_call(root.actor.agent_id(), "0").unwrap();
-        next_hook(&hooks).await.leaves(FILTERED);
+        let hook = next_hook(&hooks).await;
+        root.actor.cancel_local(1);
+        assert!(!hook.cancel.is_cancelled(), "the call has left the turn");
+        hook.leaves(FILTERED);
 
         let request = root.next_request().await;
         let [result] = results(&request)[..] else {
             panic!("{request:?}");
         };
         assert!(result.ends_with(FILTERED), "{result}");
+        root.finish().await;
+    });
+}
+
+/// Nobody hears of the result of a background call any more when the user leaves
+/// the session, or when the limit of a headless run is over.
+#[test_case(false ; "the_user_leaves")]
+#[test_case(true ; "the_wait_limit")]
+fn the_output_hook_of_a_stopped_background_call_ends_with_the_session(limit: bool) {
+    smol::block_on(async {
+        let root = Root::new(vec![calls([moves(0)])], 1).await;
+        let hooks = AskingHook::install(&root.registry);
+        root.run_turn(1).await;
+        root.settled().await;
+        let manager = &root.handle.manager;
+        manager.stop_call(root.actor.agent_id(), "0").unwrap();
+        let hook = next_hook(&hooks).await;
+
+        if limit {
+            bounded(manager.wait_finished(Some(Duration::ZERO))).await;
+        } else {
+            manager.end_cancelled_calls();
+        }
+
+        assert!(hook.cancel.is_cancelled());
+        root.finish().await;
+    });
+}
+
+/// Makima dies while the turn that the user cancelled waits for an output hook.
+/// The turn does not go on after that, and no call of it runs again. A message
+/// that was sent after the cancel does go on.
+#[test_case(false ; "nothing_else_waits")]
+#[test_case(true ; "a_message_waits")]
+fn a_crash_after_a_cancel_does_not_bring_the_turn_back(message: bool) {
+    smol::block_on(async {
+        let root = Root::new(vec![calls([stays(0)])], 1).await;
+        let hooks = AskingHook::install(&root.registry);
+        let turn = root.submit().await;
+        root.wait_started(1).await;
+        root.actor.cancel_local(0);
+        let hangs = next_hook(&hooks).await;
+        if message {
+            root.submit().await;
+        }
+        let log = root.log().await;
+
+        let again = Root::open(root.session, &log, Vec::new(), 1).await;
+        let next = if message {
+            again.actor.latest_ticket().unwrap()
+        } else {
+            again.settled().await;
+            assert!(again.requests.is_empty(), "nobody asked for more");
+            again.submit().await
+        };
+        assert_eq!(answers(&again.next_request().await), [UNAVAILABLE_RESULT]);
+        bounded(next.wait()).await;
+        assert!(again.started.is_empty(), "the call ran again");
+        again.finish().await;
+
+        // What the turn saves at its end takes the place of the first record.
+        hangs.leaves(FILTERED);
+        bounded(turn.wait()).await;
+        root.settled().await;
+        root.log().await;
+        let view = root.view();
+        let results = &view.scopes[&Some(root.actor.agent_id())].results;
+        let [saved] = &results
+            .iter()
+            .filter(|(id, _)| *id == turn.turn_id())
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("{results:?}");
+        };
+        assert_eq!(saved.1.outcome.num_turns, 1);
         root.finish().await;
     });
 }

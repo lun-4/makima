@@ -316,17 +316,20 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         if ctx.output_mode == ToolOutputMode::Full {
             *text = opts.apply_trailer(mem::take(text));
         } else {
-            // A partial output still gets the time to be saved, as without a hook.
-            let cancel = (!ctx.cancel.is_cancelled()).then_some(&ctx.cancel);
+            // A partial output still gets the time to be saved, as without a hook,
+            // while somebody waits for it.
+            let cancelled = ctx.cancel.is_cancelled();
+            let cancel = match &ctx.call {
+                Some(call) if cancelled => call.output_hooks(),
+                _ => &ctx.cancel,
+            };
             opts.deadline = match (deadline, opts.deadline) {
-                _ if cancel.is_none() => {
-                    Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT)
-                }
+                _ if cancelled => Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT),
                 (Some(left), Some(right)) => Some(left.min(right)),
                 (left, right) => left.or(right),
             };
             *text = opts
-                .apply(mem::take(text), ctx.offload.clone(), cancel)
+                .apply(mem::take(text), ctx.offload.clone(), Some(cancel))
                 .await;
         }
     }
