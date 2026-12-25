@@ -156,6 +156,7 @@ pub struct SubmissionPresentation {
 /// What became of a submission.
 pub struct Admission {
     pub ticket: TurnTicket,
+    pub message: SubmissionId,
     /// The open turn's it joined, or the new turn's.
     pub presentation: u64,
     /// See [`SubmissionPresentation::after`].
@@ -2030,6 +2031,7 @@ impl AgentActorHandle {
                     )
                     .ok()?;
             }
+            inbox.ticket.take_out(id);
             return inbox.pending.remove(index).map(|entry| entry.presentation);
         }
         let removable = waits && !inbox.ticket.has_started();
@@ -2107,6 +2109,7 @@ impl AgentActorHandle {
             inbox.pending.push_front(next);
             return None;
         }
+        inbox.ticket.take_out(id);
         inbox.initial = Some(next.presentation);
         inbox.drained = vec![(next.provenance, next.bytes)];
         inbox.preambles.clear();
@@ -2395,6 +2398,7 @@ impl AgentActorHandle {
                     inbox.correlations.push(correlation.clone());
                 }
                 inbox.ticket.note_joined(&options.provenance.origin);
+                let message = presentation.id;
                 inbox.pending.push_back(inbox::InstructionEntry {
                     journal_id,
                     presentation,
@@ -2404,6 +2408,7 @@ impl AgentActorHandle {
                 });
                 return Ok(Admission {
                     ticket: inbox.ticket.clone(),
+                    message,
                     presentation: inbox.presentation,
                     starting,
                 });
@@ -2442,7 +2447,9 @@ impl AgentActorHandle {
             inbox.operation = id;
             inbox.batchable = batchable;
             inbox.preambles = preambles;
-            inbox.initial = Some(state.pending_submission(turn_id, &input, shown));
+            let presentation = state.pending_submission(turn_id, &input, shown);
+            let message = presentation.id;
+            inbox.initial = Some(presentation);
             state.delivery_suspended = false;
             state.instructions.insert(turn_id, inbox);
             let work = ActorOperation::Turn {
@@ -2464,6 +2471,7 @@ impl AgentActorHandle {
             }
             return Ok(Admission {
                 ticket,
+                message,
                 presentation: presentation_id,
                 starting,
             });
@@ -2537,6 +2545,7 @@ impl AgentActorHandle {
             presentation_id,
         );
         let presentation = state.pending_submission(turn_id, &input, shown);
+        let message = presentation.id;
         if let Some(inbox) = state.instructions.get_mut(&turn_id) {
             inbox.batchable = input.resend.is_some();
             inbox.initial = Some(presentation);
@@ -2562,6 +2571,7 @@ impl AgentActorHandle {
         }
         Ok(Admission {
             ticket,
+            message,
             presentation: presentation_id,
             starting,
         })

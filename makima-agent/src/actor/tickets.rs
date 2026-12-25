@@ -16,6 +16,7 @@ use makima_storage::session_state::{StoredCall, turn_ran};
 use serde::{Deserialize, Serialize};
 
 use super::ActorIdentity;
+use super::inbox::SubmissionId;
 use crate::agent::compaction::CompactionOutcome;
 use crate::types::{TurnId, TurnOutcome};
 
@@ -131,6 +132,8 @@ pub struct TurnTicket {
 struct Shared {
     outcome: Mutex<Option<TurnOutcome>>,
     dropped: AtomicBool,
+    /// Messages of this turn that were taken out of the queue.
+    taken_out: Mutex<Vec<SubmissionId>>,
     /// Input that did not come from the user joined this turn.
     joined_by_others: AtomicBool,
     event: Event,
@@ -209,6 +212,16 @@ impl TurnTicket {
     /// input is nowhere in the conversation.
     pub fn was_dropped(&self) -> bool {
         self.shared.dropped.load(Ordering::Acquire)
+    }
+
+    pub(super) fn take_out(&self, message: SubmissionId) {
+        self.shared.taken_out.lock_unpoisoned().push(message);
+    }
+
+    /// Whether [`Self::was_dropped`] holds for {message}. One that was taken
+    /// out before belongs to whoever did that.
+    pub fn has_dropped(&self, message: SubmissionId) -> bool {
+        self.was_dropped() && !self.shared.taken_out.lock_unpoisoned().contains(&message)
     }
 
     pub(crate) fn mark_started(&self) {

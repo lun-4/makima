@@ -1063,12 +1063,13 @@ impl SessionInput {
         let (outcome, refused) = match admitted {
             Ok(Admission {
                 ticket,
+                message,
                 presentation,
                 starting,
             }) => {
                 let id = id.clone();
                 self.answer_later(async move {
-                    match prompt_result(&ticket).await {
+                    match prompt_result(&ticket, message).await {
                         Ok(result) => encode_result(id, &result),
                         Err(error) => encode_error(id, error),
                     }

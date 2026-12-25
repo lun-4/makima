@@ -30,9 +30,10 @@ use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
 use makima_protocol::method::{
-    HELLO, METHODS, Route, SESSION_ADMITTED, SESSION_EVENT, SESSION_INPUT, SUBSCRIBE,
+    HELLO, METHODS, QUEUE_REMOVE, Route, SESSION_ADMITTED, SESSION_EVENT, SESSION_INPUT, SUBSCRIBE,
     TOOL_BUF_RESYNC,
 };
+use makima_protocol::queue::{QueueEntryId, QueueRemoveParams};
 use makima_protocol::rpc::{METHOD_NOT_FOUND, Notification, Outcome, RequestId};
 use makima_providers::provider::{BoxFuture, unconfigured};
 use makima_providers::{Model, TokenUsage};
@@ -1323,6 +1324,53 @@ fn a_prompt_that_a_stop_drops_from_the_queue_says_so() {
             (3, cancelled(json!({ "dropped": true })))
         ]
     );
+}
+
+/// Two messages wait for one turn. Whoever took one of them out has it, so its
+/// sender does not get it too when a stop drops the other one.
+#[test_case(0 ; "the_first")]
+#[test_case(1 ; "one_that_joined")]
+fn a_message_that_was_taken_out_is_not_dropped_with_the_rest(taken: usize) {
+    const WAITING: [i64; 2] = [3, 4];
+    const REMOVAL: i64 = 5;
+    let fixture = Fixture::new(false);
+    let (_stream, raw) = flume::unbounded();
+    let lines = Lines::follow(source(&fixture.root, raw));
+    let prompt = |id: i64| {
+        let content = json!([{ "type": "text", "text": FIRST }]);
+        let params = json!({ "sessionId": SESSION, "prompt": content });
+        let line = request(id, SESSION_PROMPT, params);
+        lines.client.send(line).unwrap();
+        lines.notified(SESSION_ADMITTED);
+    };
+    prompt(2);
+    fixture.running(FIRST);
+    let actor = fixture.root.actor().unwrap();
+    actor.push_compact(1, None).unwrap();
+    WAITING.map(prompt);
+    let waiting = actor.pending_submissions();
+    let turns: Vec<_> = waiting.iter().map(|message| message.turn_id).collect();
+    assert_eq!(turns, [waiting[0].turn_id; 2]);
+    let remove = QueueRemoveParams {
+        session_id: SESSION.into(),
+        agent: fixture.root.id(),
+        id: QueueEntryId::Submission(waiting[taken].id.0),
+    };
+    let line = request(REMOVAL, QUEUE_REMOVE, json!(remove));
+    lines.client.send(line).unwrap();
+    assert_eq!(lines.response().0, REMOVAL);
+
+    let params = json!({ "sessionId": SESSION });
+    let cancel = json!({ "jsonrpc": "2.0", "method": SESSION_CANCEL, "params": params });
+    lines.client.send(cancel.to_string()).unwrap();
+    let mut dropped = Vec::new();
+    for _ in 0..3 {
+        let (id, answer) = lines.response();
+        if answer["_meta"]["dropped"] == true {
+            dropped.push(id);
+        }
+    }
+    assert_eq!(dropped, [WAITING[1 - taken]]);
 }
 
 #[test]

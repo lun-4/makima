@@ -257,7 +257,10 @@ pub(in crate::wire) fn turn_origin(origin: PromptOrigin) -> TurnOrigin {
     }
 }
 
-pub(in crate::wire) async fn prompt_result(ticket: &TurnTicket) -> Result<PromptResult, RpcError> {
+pub(in crate::wire) async fn prompt_result(
+    ticket: &TurnTicket,
+    message: SubmissionId,
+) -> Result<PromptResult, RpcError> {
     let outcome = ticket.wait().await;
     let stop_reason = match outcome {
         TurnOutcome::Completed { reason, .. } => match reason {
@@ -271,7 +274,7 @@ pub(in crate::wire) async fn prompt_result(ticket: &TurnTicket) -> Result<Prompt
         }
     };
     let meta = ticket
-        .was_dropped()
+        .has_dropped(message)
         .then_some(PromptResultMeta { dropped: true });
     Ok(PromptResult { stop_reason, meta })
 }
