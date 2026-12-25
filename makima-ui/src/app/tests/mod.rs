@@ -857,7 +857,6 @@ fn subagent_info_for_agent(agent_id: AgentId, parent_id: &str, name: &str) -> Su
         prompt: None,
         model: None,
         opts: None,
-        cancel: None,
     }
 }
 

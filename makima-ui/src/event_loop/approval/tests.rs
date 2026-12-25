@@ -706,7 +706,6 @@ fn managed_child_approval(
             prompt: None,
             model: None,
             opts: None,
-            cancel: None,
         };
         event_loop.handle_agent(
             index,

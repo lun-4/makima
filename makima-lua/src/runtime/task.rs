@@ -305,6 +305,20 @@ impl TaskCell {
         self.forgiven.take();
     }
 
+    /// Takes what leads from the task to its agent, and so to the history of
+    /// the whole session. The cell can outlive the task by far: the last tool
+    /// calls keep theirs to answer clicks, and an overlapping task can put it
+    /// back as the running one.
+    fn take_agent(&mut self) -> impl Sized + use<> {
+        (
+            self.managed_turn.take(),
+            self.command_invocation.take(),
+            self.pinned_target.take(),
+            self.caller.take(),
+            self.call.take(),
+        )
+    }
+
     /// Hooks of a task that ended without a cancel never fire, so this is
     /// the only thing that unpins their closures and captures.
     fn clear_cancel_hooks(&mut self, lua: &Lua) {
@@ -622,12 +636,16 @@ pub(crate) async fn run_scoped<F: Future>(lua: &Lua, scope: TaskScope, fut: F) -
 
 impl Drop for TaskScope {
     fn drop(&mut self) {
-        let (task_id, cleanup) = {
+        let (task_id, cleanup, _agent) = {
             let mut cell = lock_cell(&self.handle);
             cell.scope_alive = false;
             cell.publication_trigger.take();
             cell.clear_cancel_hooks(&self.lua);
-            (cell.id, std::mem::take(&mut cell.defer_close))
+            (
+                cell.id,
+                std::mem::take(&mut cell.defer_close),
+                cell.take_agent(),
+            )
         };
         for cleanup in cleanup.into_iter().rev() {
             if catch_unwind(std::panic::AssertUnwindSafe(cleanup.close)).is_err() {

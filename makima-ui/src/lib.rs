@@ -41,6 +41,8 @@ mod agent;
 mod event_loop;
 mod input;
 mod plan_approval;
+mod stop;
+pub use stop::{Deferral, StopRequest};
 mod terminal;
 mod terminal_da;
 
@@ -69,6 +71,7 @@ pub(crate) fn model_id(text: &str) -> ModelId {
     ModelId::parse(text).expect("test model id is provider/model")
 }
 
+use event_loop::ShutdownReport;
 pub use event_loop::{EventLoopParams, StartupSessions};
 
 pub enum RunOutcome {
@@ -82,18 +85,27 @@ pub enum RunOutcome {
     },
 }
 
+fn show(params: EventLoopParams, initial_prompt: Option<String>) -> Result<ShutdownReport> {
+    let stop = params.stop.clone();
+    // The terminal prints when it is dropped, so a closed one must be known
+    // before that.
+    let (_guard, mut terminal) =
+        terminal::TerminalGuard::init().inspect_err(|_| stop.check_terminal())?;
+    color_compat::init();
+    event_loop::EventLoop::new(&mut terminal, params)
+        .and_then(|event_loop| event_loop.run(initial_prompt))
+        .inspect_err(|_| stop.check_terminal())
+}
+
 pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<RunOutcome> {
-    let report = {
-        let (_guard, mut terminal) = terminal::TerminalGuard::init()?;
-        color_compat::init();
-        let el = event_loop::EventLoop::new(&mut terminal, params)?;
-        el.run(initial_prompt)?
-    };
+    let stop = params.stop.clone();
+    let report = show(params, initial_prompt)?;
     for notice in &report.unsaved {
         eprintln!("Warning: {notice}");
     }
+    let stopped = stop.exit_code();
     Ok(match report.exit {
-        components::ExitRequest::Reload => RunOutcome::Reload {
+        components::ExitRequest::Reload if stopped.is_none() => RunOutcome::Reload {
             tabs: report.tabs,
             focused: report.focused,
         },
@@ -107,7 +119,7 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
             );
             RunOutcome::Exit {
                 session,
-                code: exit.code(),
+                code: stopped.unwrap_or(exit.code()),
             }
         }
     })

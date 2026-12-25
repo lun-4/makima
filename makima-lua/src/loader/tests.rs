@@ -5,7 +5,7 @@ use crate::api::util::ctx::LuaCtx;
 use crate::bundle::BUNDLE;
 use crate::orchestration::{OrchestrationServices, TrustedTarget};
 use crate::runtime::bind_plugin_owner;
-use crate::test_support::{PluginHostTestExt, run_command};
+use crate::test_support::{PluginHostTestExt, on_worker, run_command};
 use futures_lite::future::poll_once;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots, Slot};
@@ -17,7 +17,10 @@ use makima_agent::session::options::{ENABLED_VALUE, YOLO_OPTION_ID};
 use makima_agent::test_util::MockBackend;
 use makima_agent::tools::test_support::stub_ctx_with_session;
 use makima_agent::tools::{ToolContext, ToolRegistry};
-use makima_agent::{ActorBackend, AgentMode, EffectiveAgentConfig, RunSettings, SessionMailbox};
+use makima_agent::{
+    ActorBackend, AgentId, AgentManagerHandle, AgentMode, EffectiveAgentConfig, RunSettings,
+    SessionMailbox,
+};
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_providers::PreparedProvider;
@@ -2660,4 +2663,34 @@ fn set_prompt_with_callback() {
         contents(&slots, PromptId::System, Slot::Identity),
         ["Dyn identity"]
     );
+}
+
+/// Sends an event of its agent when the VM closes, which is after the host
+/// has drained its queues.
+struct SendsLate(EventHandle, AgentRef);
+
+impl Drop for SendsLate {
+    fn drop(&mut self) {
+        self.0
+            .fire_agent_autocmd("SentLate", self.1.clone(), serde_json::json!({}));
+    }
+}
+
+#[test]
+fn an_event_sent_while_the_host_stops_does_not_keep_its_agent() {
+    let manager = AgentManagerHandle::new(Default::default()).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let handle = host.event_handle();
+    let late = SendsLate(handle.clone(), manager.reference(AgentId::generate()));
+    on_worker(&host.inner.lanes.tx, |lua, _| {
+        lua.set_app_data(late);
+        Box::pin(std::future::ready(()))
+    })
+    .unwrap();
+    drop(host);
+
+    let session = manager.downgrade();
+    drop(manager);
+    assert!(session.upgrade().is_none());
+    assert!(handle.is_disconnected());
 }

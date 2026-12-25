@@ -232,7 +232,7 @@ pub(super) async fn activate_agent_with_guard(
                 child.provider,
                 options.audience,
             );
-            let (state, cancel_slot, sub_rx) = SessionBlueprint {
+            let (state, sub_rx) = SessionBlueprint {
                 options,
                 tools,
                 opts: child.opts,
@@ -322,7 +322,6 @@ pub(super) async fn activate_agent_with_guard(
                         let actor = session.actor.as_ref().clone();
                         let target = session.agent.clone();
                         let incarnation = session.incarnation.clone();
-                        cancel_slot.bind(&actor);
                         let retirement = super::handles::session_retirement(&lua, &session);
                         let retain = || {
                             super::handles::retain_session(&lua, session, owner);

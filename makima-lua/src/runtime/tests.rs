@@ -41,6 +41,7 @@ use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::Bundle;
 use crate::coalesced_latest::CoalescedLatest;
+use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
 use crate::splash::SplashPull;
 #[cfg(unix)]
@@ -52,10 +53,11 @@ use futures_lite::future::{pending, poll_once};
 use include_dir::Dir;
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
+use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{Deadline, ToolRegistry};
 use makima_agent::{
-    AgentId, CallFeed, CallOrigin, CallScope, EventSender, SharedBuf, SnapshotLine, SnapshotSpan,
-    SpanStyle, ToolDoneEvent,
+    AgentId, AgentManagerHandle, AgentMode, CallFeed, CallOrigin, CallScope, EventSender,
+    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, ToolDoneEvent,
 };
 use makima_commands::{
     CommandArguments, CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture,
@@ -1004,6 +1006,30 @@ fn task_scope_clears_bufs_on_drop() {
     assert!(lock_cell(&handle).bufs.live_buf().is_none());
 }
 
+/// Tasks overlap, so one that ended can be put back as the running task, and
+/// stay that between all later ones.
+#[test]
+fn an_ended_task_does_not_keep_its_agent() {
+    let lua = Lua::new();
+    let manager = AgentManagerHandle::new(Default::default()).unwrap();
+    let agent = manager.reference(AgentId::generate());
+    let mut cell = task_cell(None);
+    cell.pinned_target = Some(TrustedTarget {
+        target: agent.clone(),
+        template: stub_ctx(&AgentMode::Build),
+    });
+    cell.caller = Some(agent);
+    let ended = TaskScope::new(&lua, cell);
+    let later = TaskScope::new(&lua, task_cell(None));
+    drop(ended);
+    drop(later);
+    assert!(lua.app_data_ref::<TaskHandle>().is_some());
+
+    let session = manager.downgrade();
+    drop(manager);
+    assert!(session.upgrade().is_none());
+}
+
 #[test]
 fn task_scope_clears_only_its_jobs_on_drop() {
     let lua = Lua::new();
@@ -1051,9 +1077,9 @@ fn task_scope_drop_clears_click_handlers() {
     lua.load(r#"buf:on("click", function() end)"#)
         .exec()
         .unwrap();
-    assert!(click_fn(&handle.buf).is_some());
+    assert!(click_fn(&lua, &handle.buf).is_some());
     drop(scope);
-    assert!(click_fn(&handle.buf).is_none());
+    assert!(click_fn(&lua, &handle.buf).is_none());
 }
 
 fn task_cell(live: Option<Arc<CallFeed>>) -> TaskCell {

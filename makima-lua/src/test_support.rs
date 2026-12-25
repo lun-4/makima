@@ -43,7 +43,7 @@ use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
 use crate::api::ui::bar::{BarEntry, BarReader, BarWriter};
 use crate::api::ui::toast::{ToastEntry, ToastEvent, ToastReader, ToastWriter};
-use crate::api::ui::view::FrontendViewStore;
+use crate::api::ui::view::ViewPublisher;
 use crate::api::util::command::{HintEntries, HintReader, HintWriter};
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
@@ -667,14 +667,14 @@ pub(crate) fn hostless_handle(
         modes: Arc::new(ModeRegistry::builtin()),
         tools: Arc::new(ToolRegistry::new()),
         session_options: SessionOptionCatalog::default(),
-        views: FrontendViewStore::default(),
+        views: ViewPublisher::default(),
         command_generations: Arc::default(),
     }
 }
 
 /// Runs {hook} on the Lua worker and waits for its result, so a reply
 /// proves the worker got that far.
-fn on_worker<T: Send + 'static>(
+pub(crate) fn on_worker<T: Send + 'static>(
     tx: &flume::Sender<Request>,
     hook: impl for<'a> FnOnce(&'a Lua, LocalBoxFuture<'a, ()>) -> LocalBoxFuture<'a, T> + Send + 'static,
 ) -> Result<T, PluginError> {

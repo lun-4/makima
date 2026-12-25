@@ -1,7 +1,7 @@
 use super::structured_output::StructuredOutput;
 use super::{
-    LOCAL_TOOLS_NOT_RESTORABLE, LuaSession, SessionProviderPreparer, UNNAMED_AGENT_LABEL,
-    build_session_provider, call_local_tool, dispatch_ctx, request_tools_json, send_post,
+    LOCAL_TOOLS_NOT_RESTORABLE, LuaLocalTool, LuaSession, SessionProviderPreparer,
+    UNNAMED_AGENT_LABEL, build_session_provider, dispatch_ctx, request_tools_json, send_post,
 };
 use super::{LuaActorBackend, LuaActorState, SessionBlueprint, relay_session_events_scoped};
 use crate::agent_errors::AgentApiError;
@@ -643,7 +643,6 @@ pub(super) fn add_lua_local_tools(
         let Some(handler) = spec.handler.clone() else {
             return Ok(Err(format!("local_tools.{name}: 'handler' is required")));
         };
-        let capture_input = spec.fields.capture_input;
         definitions.push(serde_json::json!({
             "name": name,
             "description": description,
@@ -653,25 +652,17 @@ pub(super) fn add_lua_local_tools(
             .fields
             .audiences
             .map_or(ToolAudience::MODEL, |ToolAudiences(audience)| audience);
-        let weak = lua.weak();
-        let owner = crate::runtime::current_plugin(lua)
-            .map(|(plugin, _)| crate::orchestration::plugin_authority(lua, plugin));
-        let handler = lua.create_function(move |_, input: LuaValue| {
-            if owner.as_ref().is_some_and(|owner| !owner.is_alive()) {
-                return Err(mlua::Error::runtime(AgentApiError::InvocationExpired));
-            }
-            handler.call::<mlua::MultiValue>(input)
-        })?;
+        let tool = LuaLocalTool {
+            lua: lua.weak(),
+            handler: lua.create_registry_value(handler)?,
+            owner: crate::runtime::current_plugin(lua)
+                .map(|(plugin, _)| crate::orchestration::plugin_authority(lua, plugin)),
+            capture_input: spec.fields.capture_input,
+        };
         local.insert(
             name.clone(),
             makima_agent::tools::local_tool(audience, move |input, ctx| {
-                let result = call_local_tool(
-                    &weak,
-                    &handler,
-                    &input,
-                    ctx.local_tool_capture.as_ref(),
-                    capture_input,
-                );
+                let result = tool.call(&input, ctx.local_tool_capture.as_ref());
                 Box::pin(async move { result })
             }),
         );
@@ -1119,7 +1110,7 @@ pub(super) async fn open_session(
             || format!("session-{}", MakimaId::generate()),
             str::to_owned,
         );
-    let (state, cancel_slot, sub_rx) = SessionBlueprint {
+    let (state, sub_rx) = SessionBlueprint {
         options,
         tools,
         opts: child.opts,
@@ -1168,8 +1159,6 @@ pub(super) async fn open_session(
         Some(Arc::downgrade(&state)),
     ))
     .detach();
-
-    cancel_slot.bind(&actor);
 
     let sess = LuaSession {
         agent_id: actor.agent_id(),
