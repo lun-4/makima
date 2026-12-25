@@ -42,7 +42,7 @@ use crate::session::coordinator::{
 use crate::session::options::MODEL_OPTION_ID;
 use crate::session::recovery::{
     OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, adopt_legacy_queue,
-    claim_source, continuation_notice, resolve_legacy_mode,
+    claim_source, continuation_notice, continue_all_agents, resolve_legacy_mode,
 };
 use crate::session::writer::{SessionWriter, StoredSession, WriterStatus};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
@@ -287,6 +287,8 @@ pub struct PrepareOptions {
     pub startup: Option<PreparedProvider>,
     /// The lease to take over, of a session that a dead process had open.
     pub previous: Option<LeaseToken>,
+    /// The user stopped the session, so turns that were cut off are over.
+    pub is_stopped: bool,
 }
 
 #[derive(Clone)]
@@ -450,6 +452,7 @@ pub async fn prepare(
         offload,
         startup,
         previous,
+        is_stopped,
     } = settings;
     let mut warnings = Vec::new();
     let mut was_existing = false;
@@ -587,7 +590,10 @@ pub async fn prepare(
             manager.set_cwd(params.initial_wd.clone());
             permissions = Some(manager);
         }
-        let candidate = RecoveryCandidate::prepare(stored.clone())?;
+        let candidate = RecoveryCandidate::prepare_with_continuation(
+            stored.clone(),
+            continue_all_agents() && !is_stopped,
+        )?;
         let state = candidate.session().latest_state()?;
         continuation_count = state
             .scopes

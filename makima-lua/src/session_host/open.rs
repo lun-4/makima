@@ -135,7 +135,7 @@ pub(super) fn load_failure(
 ) -> Refusal {
     let action = match reason {
         OpenReason::Planning => LOAD_PLANNING_ACTION,
-        OpenReason::Reload | OpenReason::Restart => RELOAD_ACTION,
+        OpenReason::Reload | OpenReason::Restart | OpenReason::Stopped => RELOAD_ACTION,
         OpenReason::Tab | OpenReason::Startup | OpenReason::Reset => LOAD_ACTION,
     };
     if is_outage(&error) {
@@ -416,9 +416,13 @@ impl SessionHost {
             supplied,
             pending: Some(Arc::clone(&pending)),
         };
-        let options = if matches!(reason, OpenReason::Reload | OpenReason::Restart) {
+        let options = if matches!(
+            reason,
+            OpenReason::Reload | OpenReason::Restart | OpenReason::Stopped
+        ) {
             PrepareOptions {
                 previous,
+                is_stopped: reason == OpenReason::Stopped,
                 ..Default::default()
             }
         } else {
@@ -446,13 +450,16 @@ impl SessionHost {
         if let Some(open) = open {
             return Ok(open.describe(Vec::new()));
         }
-        if reason == OpenReason::Restart {
+        if matches!(
+            reason,
+            OpenReason::Reload | OpenReason::Restart | OpenReason::Stopped
+        ) {
             session_lock::await_stale(&ctx.storage, &id, previous.as_ref())
                 .map_err(|error| error.to_string())?;
         }
         if matches!(
             reason,
-            OpenReason::Startup | OpenReason::Reload | OpenReason::Restart
+            OpenReason::Startup | OpenReason::Reload | OpenReason::Restart | OpenReason::Stopped
         ) {
             return self.open_pending(ctx, source, None, reason, previous);
         }

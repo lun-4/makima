@@ -72,12 +72,15 @@ struct Doing {
     asks: Vec<(String, Ask)>,
     /// A worker ended in the middle of a turn, and nobody looked into it yet.
     cut_off: bool,
+    /// The worker has records that it could not save, and nobody else has them.
+    has_unsaved: bool,
 }
 
 impl Doing {
     /// A makima that handed its session over is connected to the worker without the daemon.
     fn is_idle(&self) -> bool {
         self.work.is_empty()
+            && !self.has_unsaved
             && self.attached == 0
             && self.clients.iter().all(|client| self.ours.contains(client))
     }
@@ -97,6 +100,7 @@ impl Activity {
             idle_since_ms: now(),
             asks: Vec::new(),
             cut_off: false,
+            has_unsaved: false,
         };
         Self {
             now,
@@ -160,8 +164,13 @@ impl Activity {
         }
     }
 
+    pub(crate) fn saves(&self, is_saved: bool) {
+        self.change(|doing| doing.has_unsaved = !is_saved);
+    }
+
     pub(crate) fn worker_ended(&self) {
         self.change(|doing| {
+            doing.has_unsaved = false;
             doing.cut_off |= doing.has_turn();
             doing.work.clear();
             doing.asks.clear();

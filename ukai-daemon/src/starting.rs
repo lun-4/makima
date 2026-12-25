@@ -479,7 +479,24 @@ impl Starter {
     }
 
     /// Tries again what failed: the copy, the start, or only the messages if the thread is there.
+    /// Goes on to its end also when the caller stops waiting for it, as a client that leaves does:
+    /// until then the thread takes messages that nobody else would deliver.
     async fn go_on(self: &Arc<Self>, id: &str, pending: &Arc<Pending>) -> Result<(), StartError> {
+        let (done, gone_on) = flume::bounded(1);
+        let (starter, id, pending) = (Arc::clone(self), id.to_owned(), Arc::clone(pending));
+        smol::spawn(async move {
+            let _ = done.send(starter.try_to_go_on(&id, &pending).await);
+        })
+        .detach();
+        let gone_on = gone_on.recv_async().await;
+        gone_on.unwrap_or_else(|_| Err(ThreadError::ShuttingDown.into()))
+    }
+
+    async fn try_to_go_on(
+        self: &Arc<Self>,
+        id: &str,
+        pending: &Arc<Pending>,
+    ) -> Result<(), StartError> {
         self.changed.notify(usize::MAX);
         let gone_on = match &pending.cwd {
             _ if self.has_begun(id) => self.deliver(id, pending).await,

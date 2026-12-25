@@ -28,15 +28,15 @@ use makima_domain::{LockExt, id::AgentId};
 use makima_protocol::{
     acp::{ContentBlock, PromptMeta, PromptParams, SESSION_PROMPT, SESSION_REQUEST_PERMISSION},
     config::{ConfigureChange, ConfigureParams},
-    frontend::ClientNotice,
+    frontend::{ClientNotice, SessionRestored},
     hello::{ClientId, ClientsParams, HelloParams, HelloResult, PROTOCOL_VERSION, WorkerToken},
     input::{AdmissionOutcome, TitleParams},
     launch::{Launched, Listening},
     method::{
         ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, Method, NOTIFY, QUESTION, RequestMethod,
         SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_CONFIGURE, SESSION_FLUSH, SESSION_INPUT,
-        SESSION_OPEN, SESSION_STATE, SESSION_SYNC, SESSION_TITLE, SHUTDOWN, SUBSCRIBE, notice,
-        read,
+        SESSION_OPEN, SESSION_RESTORED, SESSION_STATE, SESSION_SYNC, SESSION_TITLE, SHUTDOWN,
+        SUBSCRIBE, notice, read,
     },
     rpc::{CodecError, Message, Notification, Request, RequestId, RpcError},
     session::{OpenParams, OpenedSession, ShutdownResult},
@@ -222,6 +222,15 @@ impl Worker {
         self.control.request::<SESSION_OPEN>(params).await
     }
 
+    /// The session came out of the store, and what was cut off in it goes on: the worker wakes the
+    /// subagents that were in a turn. The main agent goes on by itself once it is followed.
+    pub(crate) fn restored(&self, session_id: &str) -> Result<(), WorkerError> {
+        let restored = SessionRestored {
+            session_id: session_id.to_owned(),
+        };
+        self.control.notify::<SESSION_RESTORED>(&restored)
+    }
+
     /// Follows the session, and lets its agents run.
     pub(crate) async fn follow(&self, session_id: &str) -> Result<(), WorkerError> {
         let subscribe = SubscribeParams {
@@ -325,18 +334,20 @@ impl Worker {
     }
 
     /// Has the worker save its sessions and exit, and kills it when it does not.
-    pub(crate) async fn stop(&self) {
+    pub(crate) async fn stop(&self) -> Vec<String> {
         self.stopping.store(true, Ordering::Release);
         let saved = within(EXIT_TIMEOUT, async {
             self.control.request::<SHUTDOWN>(&()).await
         });
-        match saved.await {
-            Ok(ShutdownResult { unsaved, .. }) => {
-                for notice in unsaved {
-                    tracing::error!(pid = self.pid, notice, "a session worker lost records");
-                }
+        let unsaved = match saved.await {
+            Ok(ShutdownResult { unsaved, .. }) => unsaved,
+            Err(error) => {
+                tracing::warn!(pid = self.pid, %error, "session worker not saved");
+                Vec::new()
             }
-            Err(error) => tracing::warn!(pid = self.pid, %error, "session worker not saved"),
+        };
+        for notice in &unsaved {
+            tracing::error!(pid = self.pid, notice, "a session worker lost records");
         }
         self.control.waiting.hang_up();
         let over = async {
@@ -344,7 +355,7 @@ impl Worker {
             true
         };
         if over.or(after(EXIT_TIMEOUT)).await {
-            return;
+            return unsaved;
         }
         tracing::error!(pid = self.pid, "a session worker was stuck and is killed");
         let _ = self.kill.try_send(());
@@ -353,6 +364,7 @@ impl Worker {
                 after(KILL_TIMEOUT).await;
             })
             .await;
+        unsaved
     }
 }
 
@@ -722,6 +734,7 @@ impl Waiting {
                 }
                 SESSION_STATE => {
                     let state = read::<SESSION_STATE>(params)?;
+                    activity.saves(state.save_error.is_none());
                     if let Some(end) = state.ended {
                         tracing::warn!(session = state.session_id, ?end, "a thread was stopped");
                         // The worker saves nothing any more, so it goes.

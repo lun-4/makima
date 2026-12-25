@@ -17,7 +17,7 @@ use ukai_protocol::{
     ThreadState as State,
 };
 
-use ukai_daemon::INTERRUPTED;
+use ukai_daemon::{INTERRUPTED, RECOVERY_PAUSE};
 
 use super::follower::{LocalDoor, News, Thread};
 use super::rc::{DaemonProcess, Halt};
@@ -805,6 +805,114 @@ fn models_of_another_machine() {
     assert!(nobody.to_string().contains("nobody"));
     desk.stop();
     laptop.stop();
+}
+
+/// Its user meant it to stop. A worker that starts later, for whoever looks, does not go on with it.
+#[test_case(false ; "that_runs")]
+#[test_case(true ; "that_a_crash_cut_off")]
+fn a_stopped_turn_does_not_go_on(is_crashed: bool) {
+    let mut desk = Machine::new();
+    let (id, turn) = desk.host.asking(&desk.home);
+    if is_crashed {
+        // It goes on by itself once, and not a second time so soon.
+        desk.host.crash(&id, &turn);
+        let again = desk.home.provider.next_turn();
+        desk.host.crash(&id, &again);
+    }
+    desk.ask::<Value>(&Request::StopThread {
+        machine: desk.node.clone(),
+        thread: id.clone(),
+    });
+    let near = desk.follow(&desk.node, &id, "desk");
+    desk.host.wait_idle(&id);
+    desk.host.prompt(&id, "and now?");
+    let next = desk.home.provider.next_turn();
+    assert!(next.request.contains("and now?"), "it went on by itself");
+    assert!(next.request.contains(PROMPT), "it is still known");
+    next.finish(ANSWER);
+    desk.host.wait_idle(&id);
+    drop(near);
+    // Only that one was stopped.
+    desk.host.prompt(&id, "one more");
+    let turn = desk.home.provider.next_turn();
+    desk.host.pass(RECOVERY_PAUSE);
+    desk.host.crash(&id, &turn);
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.host.wait_idle(&id);
+    desk.stop();
+}
+
+#[test]
+fn a_subagent_goes_on_too_after_a_crash() {
+    const LOOK: &str = "look into it";
+    let home = Home::new();
+    home.set_init(YOLO);
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    turn.call(
+        "task_spawn",
+        &json!({ "description": "a look", "prompt": LOOK }),
+    );
+    let both = || [home.provider.next_turn(), home.provider.next_turn()];
+    let before = both();
+    host.crash(&session, &before[0]);
+    let after = both();
+    // The main agent knows the prompt too, from its call.
+    let is_main = |turn: &Turn| turn.request.contains(PROMPT);
+    assert_eq!(after.iter().filter(|turn| is_main(turn)).count(), 1);
+    for turn in after {
+        turn.finish(ANSWER);
+    }
+    // The main agent hears of what the other one found.
+    host.wait_for(&session, "the end of all turns", |state| {
+        while home.provider.has_turn() {
+            home.provider.next_turn().finish(ANSWER);
+        }
+        matches!(state, ThreadState::Running { working: false, .. })
+    });
+    host.stop();
+}
+
+/// The end of the conversation is in the worker alone.
+#[test]
+fn a_thread_that_is_not_saved_keeps_its_worker_and_says_so_when_it_is_stopped() {
+    let home = Home::new();
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let kept = Arc::clone(&store);
+    let host = Host::start_on(kept, &home.place, NetworkAccess::Host, Relay::Off, None);
+    let (session, turn) = host.asking(&home);
+    let phone = host.attach(&session);
+    phone.wait_for_record(PROMPT);
+    store.fail_saving(ANSWER, true).unwrap();
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
+    let pid = host.pid(&session);
+    phone.wait_for("why it is not saved", |message| {
+        message["params"]["save_error"].is_string()
+    });
+    drop(phone);
+    for _ in 0..5 {
+        host.pass(IDLE_LIMIT);
+        let looked = host.threads.changed();
+        let _ = looked.wait_timeout(OFTEN * 4);
+    }
+    assert_eq!(host.pid(&session), pid, "what it did not save is gone");
+
+    let mut stop = home.command();
+    stop.args(["ukai", "thread", "stop", &session]);
+    let stopped = stop.output().unwrap();
+    let told = String::from_utf8(stopped.stderr).unwrap();
+    assert!(
+        !stopped.status.success() && told.contains("not saved"),
+        "{told}"
+    );
+    host.wait_for(
+        &session,
+        "why its end is missing",
+        |state| matches!(state, ThreadState::Failed { reason } if reason.contains("not saved")),
+    );
+    store.fail_saving(ANSWER, false).unwrap();
+    host.stop();
 }
 
 /// A question or a permission reaches clients of both machines, and is waited for without any.

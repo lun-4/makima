@@ -29,6 +29,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(threads_of_the_fleet),
     Migration::new(what_outlives_a_crash),
     Migration::new(flags_of_threads),
+    Migration::new(stopped_threads),
 ];
 const NODE_KEY: &str = "node_key";
 /// The user's composition has a say in what is allowed, or may have.
@@ -106,6 +107,10 @@ fn flags_of_threads(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch("ALTER TABLE owned_sessions ADD COLUMN flags TEXT NOT NULL DEFAULT '[]';")
 }
 
+fn stopped_threads(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch("ALTER TABLE owned_sessions ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;")
+}
+
 /// A session whose worker belongs to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedSession {
@@ -118,6 +123,9 @@ pub struct OwnedSession {
     pub lease: Option<LeaseToken>,
     /// What the user started the session with, for every worker of it.
     pub flags: Vec<String>,
+    /// The user stopped it, and no worker started since. What was cut off is
+    /// not to go on.
+    pub is_stopped: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -249,8 +257,8 @@ impl UkaiStore {
         self.write(|tx| {
             tx.execute(
                 "INSERT OR REPLACE INTO owned_sessions
-                   (session_id, project, cwd, lease_token, lease_pid, flags)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                   (session_id, project, cwd, lease_token, lease_pid, flags, stopped)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     session.session_id,
                     session.project,
@@ -258,6 +266,7 @@ impl UkaiStore {
                     lease.map(|lease| &lease.token),
                     lease.map(|lease| lease.pid),
                     flags,
+                    session.is_stopped,
                 ],
             )
             .map(drop)
@@ -291,7 +300,7 @@ impl UkaiStore {
 
     pub fn owned_sessions(&self) -> Result<Vec<OwnedSession>, StoreError> {
         self.rows(
-            "SELECT session_id, project, cwd, lease_token, lease_pid, flags FROM owned_sessions
+            "SELECT session_id, project, cwd, lease_token, lease_pid, flags, stopped FROM owned_sessions
              ORDER BY session_id",
             |row| {
                 let session_id: String = row.get(0)?;
@@ -314,6 +323,7 @@ impl UkaiStore {
                     cwd: row.get(2)?,
                     lease,
                     flags,
+                    is_stopped: row.get(6)?,
                 })
             },
         )
@@ -582,6 +592,7 @@ mod tests {
                 pid: 7,
             }),
             flags: vec!["--append-system-prompt=\"a, b\"\n".into()],
+            is_stopped: true,
         }
     }
 
@@ -602,6 +613,7 @@ mod tests {
         let expected = OwnedSession {
             project: None,
             flags: Vec::new(),
+            is_stopped: false,
             ..owned(None)
         };
         assert_eq!(known, [expected]);

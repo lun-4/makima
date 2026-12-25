@@ -768,6 +768,7 @@ fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
         cwd: cwd.clone(),
         lease: None,
         flags: Vec::new(),
+        is_stopped: false,
     };
     let ukai = UkaiStore::open(&desk.root.path().join("ukai")).unwrap();
     ukai.own_session(&known).unwrap();
@@ -802,6 +803,70 @@ fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
     assert_eq!(refused.code, NOT_ADOPTED_CODE);
     assert_eq!(refused.message, BUSY);
     drop((end, worker, at_desk));
+    desk_up.stop();
+}
+
+/// The client that looked is gone, and nobody would ever try the message again.
+#[test]
+fn a_client_that_leaves_does_not_end_a_try_to_deliver() {
+    let mut desk = Machine::new();
+    let (asked, starting) = flume::unbounded();
+    let (end, over) = flume::bounded(0);
+    desk.spawner = Arc::new(Stuck { asked, over });
+    let cwd = desk.folder("app");
+    let known = OwnedSession {
+        session_id: SESSION.to_owned(),
+        project: None,
+        cwd: cwd.clone(),
+        lease: None,
+        flags: Vec::new(),
+        is_stopped: false,
+    };
+    let waits = json!({ "project": null, "cwd": cwd, "model": null, "from": null, "since": 0, "prompts": ["hi"] });
+    let ukai = UkaiStore::open(&desk.root.path().join("ukai")).unwrap();
+    ukai.own_session(&known).unwrap();
+    ukai.set_waiting_thread(SESSION, Some(&waits.to_string()))
+        .unwrap();
+    drop(ukai);
+    let next_try = |by: &str| {
+        let limit = Duration::from_secs(20);
+        starting
+            .recv_timeout(limit)
+            .unwrap_or_else(|_| panic!("no try by {by}"));
+    };
+    let (desk_up, mut at_desk) = desk.up();
+    // By itself, as the daemon begins.
+    next_try("the daemon");
+    end.send(()).unwrap();
+    let open = Request::OpenThread {
+        machine: at_desk.welcome.node.clone(),
+        thread: SESSION.to_owned(),
+        worker_protocol: makima_protocol::hello::PROTOCOL_VERSION,
+    };
+    let mut looks = desk.client();
+    looks.send_request(&open).unwrap();
+    next_try("whoever looks");
+    drop(looks);
+    for name in ["one", "two", "three"] {
+        let path = desk.folder(name);
+        at_desk
+            .request::<Value>(&Request::AddProject { path, name: None })
+            .unwrap();
+    }
+    end.send(()).unwrap();
+
+    let prompt = Request::PromptThread {
+        machine: at_desk.welcome.node.clone(),
+        thread: SESSION.to_owned(),
+        text: "still there?".to_owned(),
+    };
+    // The last try may not be over when the first of them comes.
+    let tries_again = (0..50).any(|_| {
+        at_desk.request::<Value>(&prompt).unwrap();
+        starting.recv_timeout(Duration::from_millis(100)).is_ok()
+    });
+    assert!(tries_again, "nobody delivers what the thread takes");
+    drop((end, at_desk));
     desk_up.stop();
 }
 

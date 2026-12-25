@@ -71,7 +71,8 @@ pub enum OpenReason {
     /// and prompts wait for that.
     Startup,
     /// Like `Startup`, for a session the client had before. It may belong to
-    /// another directory.
+    /// another directory. Its last worker may have been killed, so this waits
+    /// until its lease is stale.
     Reload,
     /// Starts over from the session it replaces, with its permissions.
     Reset,
@@ -80,6 +81,9 @@ pub enum OpenReason {
     /// Like `Reload`, for a session whose worker died. That could not release
     /// it, so this waits until its lease is stale.
     Restart,
+    /// Like `Restart`, for a session that its user stopped: turns that were cut
+    /// off are over, and what waited for them goes in with the next message.
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

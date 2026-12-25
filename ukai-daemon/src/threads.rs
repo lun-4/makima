@@ -81,6 +81,8 @@ pub enum ThreadError {
     MissingFolder(PathBuf),
     #[error("{SHUTTING_DOWN}")]
     ShuttingDown,
+    #[error("the thread was stopped, but its end was not saved: {0}")]
+    NotSaved(String),
     #[error("the ukai daemon runs this session already")]
     RunsAlready,
     #[error("{BUSY}")]
@@ -268,6 +270,7 @@ impl Thread {
             cwd,
             lease: _,
             flags: _,
+            is_stopped: _,
         } = self.owned.lock_unpoisoned().clone();
         let worker = self.worker.lock_unpoisoned().clone();
         let failed = |reason| ThreadState::Failed { reason };
@@ -403,6 +406,7 @@ impl Threads {
             project,
             cwd: cwd.to_string_lossy().into_owned(),
             flags: Vec::new(),
+            is_stopped: false,
         };
         // On disk before anything runs, so that a daemon that dies finds it again.
         if let Err(error) = self.store(owned.clone()).await {
@@ -562,6 +566,7 @@ impl Threads {
             cwd,
             lease: None,
             flags,
+            is_stopped: false,
         };
         let (thread, is_new) = {
             let mut threads = self.0.threads.lock_unpoisoned();
@@ -736,14 +741,23 @@ impl Threads {
         if running.is_none() && thread.owned.lock_unpoisoned().lease.is_none() {
             return Ok(());
         }
-        if let Some(worker) = running {
-            worker.stop().await;
-        }
+        // On record before the worker is gone: it leaves its turns to be continued.
+        let owned = OwnedSession {
+            is_stopped: true,
+            ..thread.owned.lock_unpoisoned().clone()
+        };
+        self.store(owned).await?;
+        thread.owned.lock_unpoisoned().is_stopped = true;
+        let unsaved = match running {
+            Some(worker) => worker.stop().await,
+            None => Vec::new(),
+        };
         self.rest(&thread).await;
         thread.worker.lock_unpoisoned().take();
-        thread.failure.lock_unpoisoned().take();
+        let lost = (!unsaved.is_empty()).then(|| ThreadError::NotSaved(unsaved.join("; ")));
+        *thread.failure.lock_unpoisoned() = lost.as_ref().map(ToString::to_string);
         self.0.changed.notify(usize::MAX);
-        Ok(())
+        lost.map_or(Ok(()), Err)
     }
 
     /// Starts a worker in `cwd`, for a stored session or a new one.
@@ -835,16 +849,21 @@ impl Threads {
             });
             let params = OpenParams {
                 session: OpenSession::Stored { id },
-                reason: OpenReason::Restart,
+                reason: match owned.is_stopped {
+                    true => OpenReason::Stopped,
+                    false => OpenReason::Restart,
+                },
                 in_place_of: None,
                 beside: None,
                 previous,
             };
             let opened = worker.open(&params).await?;
             owned.lease = opened.lease.map(|lease| token(&session_id, lease));
+            owned.is_stopped = false;
             self.store(owned.clone()).await?;
             *thread.owned.lock_unpoisoned() = owned;
             thread.activity.touch();
+            worker.restored(&session_id)?;
             worker.follow(&session_id).await?;
             if moved {
                 worker.work_in(&session_id, opened.root, &folder).await?;
