@@ -170,6 +170,7 @@ impl ActorState {
         self.input_held = held;
         inner.queue.set_holds_every_turn(false);
         inner.queue.notify();
+        inner.policy_changed.notify(usize::MAX);
     }
 
     pub(super) fn hold_queued_input(&mut self, inner: &ActorInner, failed: Option<TurnId>) {
@@ -448,6 +449,13 @@ impl ActorState {
             || self.operations.iter().any(|work| {
                 matches!(work, ActorOperation::Turn { ticket, .. } if ticket.turn_id() == turn)
             })
+    }
+
+    /// Whether the input hold keeps the turn of {ticket} waiting for the user.
+    pub(super) fn holds_turn(&self, queue: &ActorQueue, ticket: &TurnTicket) -> bool {
+        self.input_held
+            && queue.holds(&ticket.provenance().origin)
+            && self.turn_waits(queue, ticket.turn_id())
     }
 
     pub(super) fn drain_work(&mut self) -> Vec<ActorOperation> {
