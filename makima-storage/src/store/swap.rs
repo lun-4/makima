@@ -149,6 +149,10 @@ macro_rules! pass_on {
 impl Store for SwapStore {
     crate::store_methods!(pass_on);
 
+    fn max_write_bytes(&self) -> usize {
+        self.current().max_write_bytes()
+    }
+
     fn status(&self) -> StoreStatus {
         self.current().status()
     }

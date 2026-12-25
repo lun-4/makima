@@ -92,7 +92,7 @@ fn wait_until_free(storage: &StateDir, id: MakimaId) {
 fn shutdown_reports_unsaved_records_for_after_the_tui(retiring: bool) {
     let (_unstick, stuck) = flume::bounded::<()>(0);
     let mut harness = RuntimeHarness::new();
-    let runtime = harness.runtime(harness.session());
+    let runtime = harness.runtime(harness.session_with_message());
     let old = runtime.id();
     harness.ctx().host().stick_writer_for_test(old, stuck);
     let notice = format!("of session {old} were not saved");
@@ -220,7 +220,13 @@ fn open_held_implementation(
 ) -> (MakimaId, flume::Sender<()>, flume::Receiver<UiReply>) {
     let (entered, release) = hold_next_claim(&event_loop.ctx.storage);
     let mut session = blank(event_loop);
-    session.meta.input_draft = draft.map(str::to_owned);
+    if let Some(draft) = draft {
+        session.meta.input_draft = Some(draft.into());
+        session.set_parent(Some(ParentLink {
+            session: event_loop.sessions[idx].id(),
+            message: None,
+        }));
+    }
     let id = session.id;
     let provider = PreparedProvider {
         model: event_loop.ctx.model_slot.load().model.clone(),
@@ -395,15 +401,14 @@ fn refused_open_releases_its_session_and_tab() {
     });
 }
 
-/// A second reset while the first one opens is refused, so no empty
-/// session is published and left behind.
+/// A second reset while the first one opens is refused, and no empty session
+/// is left behind.
 #[test]
 fn double_reset_leaves_no_orphan_session() {
     with_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
         let cwd = event_loop.ctx.workspace_cwd.clone();
         let ended = event_loop.sessions[0].id();
-        let before = AppSession::list(&cwd, &storage).unwrap().len();
         let (entered, release) = hold_next_claim(&storage);
         event_loop.request_replacement(0, SessionReplacementKind::Reset);
         event_loop.request_replacement(0, SessionReplacementKind::Reset);
@@ -417,7 +422,7 @@ fn double_reset_leaves_no_orphan_session() {
             event_loop.sessions[0].id() != ended
         });
         wait_until_free(&storage, ended);
-        assert_eq!(AppSession::list(&cwd, &storage).unwrap().len(), before + 1);
+        assert!(AppSession::list(&cwd, &storage).unwrap().is_empty());
     });
 }
 

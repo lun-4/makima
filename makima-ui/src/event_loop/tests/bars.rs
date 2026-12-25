@@ -286,7 +286,7 @@ pub(super) fn draw(app: &mut App, width: u16) -> Buffer {
     draw_sized(app, width, HEIGHT)
 }
 
-fn draw_sized(app: &mut App, width: u16, height: u16) -> Buffer {
+pub(super) fn draw_sized(app: &mut App, width: u16, height: u16) -> Buffer {
     let _ = app.reconcile_bar();
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| app.view(frame)).unwrap();

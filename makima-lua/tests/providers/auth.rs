@@ -11,6 +11,7 @@ use makima_agent::login::{LoginOutcome, LoginRequest, auth_status, drive_login, 
 use makima_agent::tools::ToolRegistry;
 use makima_config::locations::PROVIDERS_FILE;
 use makima_config::providers::ProvidersConfig;
+use makima_domain::ModelPolicy;
 use makima_lua::PluginHost;
 use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::InMemoryFs;
@@ -33,6 +34,7 @@ const PLUGIN: &str = "fake_plugin";
 const PROVIDER: &str = "fake";
 const DISPLAY_NAME: &str = "Fake";
 const OTHER: &str = "other";
+const OPEN: &str = "open";
 const SWALLOW_ALIAS: &str = "fake-swallow";
 const KEY_METHOD: &str = "api_key";
 const KEY_PROMPT: &str = "API key";
@@ -105,6 +107,21 @@ const SOURCE: &str = r#"
             return { state = "configured", detail = config.base_url or "none" }
         end,
     })
+"#;
+
+/// Two providers without an `auth_status`: only one has a login.
+const NO_CHECK_SOURCE: &str = r#"
+    local function register(id, auth)
+        makima.api.register_provider({
+            id = id,
+            display_name = id,
+            models = { { id = "model" } },
+            prepare = function() return {} end,
+            auth = auth,
+        })
+    end
+    register("open")
+    register("fake", { { id = "api_key", label = "API key", login = function() return true end } })
 "#;
 
 /// Asks go to `asked`; answers come from `answers`, and a closed answer
@@ -195,7 +212,7 @@ impl Fixture {
                 ui,
                 &storage,
                 &providers_file,
-                &makima_domain::ModelPolicy::default(),
+                &ModelPolicy::default(),
                 request,
             )))
         });
@@ -203,20 +220,30 @@ impl Fixture {
     }
 
     fn states(&self) -> Vec<(String, AuthState, Option<String>)> {
-        smol::block_on(bounded(auth_status(
-            &self.registry,
-            &self.storage,
-            &self.providers_file,
-        )))
-        .into_iter()
-        .map(|provider| {
-            (
-                provider.id.to_string(),
-                provider.status.state,
-                provider.status.detail,
-            )
-        })
-        .collect()
+        smol::block_on(bounded(auth_status(&self.registry)))
+            .into_iter()
+            .map(|provider| {
+                (
+                    provider.id.to_string(),
+                    provider.status.state,
+                    provider.status.detail,
+                )
+            })
+            .collect()
+    }
+
+    /// The providers with listed models, once every provider has answered.
+    fn refreshed(&self) -> Vec<String> {
+        smol::block_on(bounded(self.registry.fetch_all(false, |_| {})));
+        self.listed()
+    }
+
+    fn listed(&self) -> Vec<String> {
+        self.registry
+            .listed_models(&ModelPolicy::default())
+            .iter()
+            .map(|id| id.provider.to_string())
+            .collect()
     }
 
     fn saved_config(&self) -> ProvidersConfig {
@@ -330,6 +357,43 @@ fn default_auth_status_and_logout_use_credentials_file() {
     assert_eq!(name.unwrap().as_deref(), Some(DISPLAY_NAME));
     assert!(load_credentials(&fixture.storage, PROVIDER).is_none());
     assert_eq!(state_of(PROVIDER), Some(AuthState::Missing));
+}
+
+#[test]
+fn status_without_a_check_follows_login_methods() {
+    let fixture = Fixture::with_plugin(PLUGIN, NO_CHECK_SOURCE);
+    assert_eq!(
+        fixture.states(),
+        [
+            (OPEN.into(), AuthState::Configured, None),
+            (PROVIDER.into(), AuthState::Missing, None),
+        ]
+    );
+    assert_eq!(fixture.listed(), [OPEN]);
+
+    save_credentials(&fixture.storage, PROVIDER, &json!({ "api_key": KEY })).unwrap();
+    assert_eq!(fixture.refreshed(), [OPEN, PROVIDER]);
+}
+
+#[test]
+fn login_and_logout_move_a_lua_provider_in_and_out() {
+    let fixture = Fixture::new();
+    assert!(fixture.refreshed().is_empty());
+
+    let (_answers, answers_rx) = scripted(&[ANSWERED_URL, KEY_METHOD, KEY]);
+    let (_asked, login) = fixture.start_login(PROVIDER, answers_rx);
+    login.join().unwrap().unwrap();
+    assert_eq!(fixture.listed(), [PROVIDER]);
+    assert_eq!(fixture.refreshed(), [PROVIDER]);
+
+    smol::block_on(bounded(logout(
+        &fixture.registry,
+        &fixture.storage,
+        &fixture.providers_file,
+        PROVIDER,
+    )))
+    .unwrap();
+    assert!(fixture.refreshed().is_empty());
 }
 
 #[test]

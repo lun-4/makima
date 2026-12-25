@@ -46,6 +46,9 @@ pub struct KeymapEntry {
     pub key: KeyEvent,
     pub desc: String,
     pub plugin: String,
+    /// Wakes a dormant agent on screen before the key runs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wakes_agent: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

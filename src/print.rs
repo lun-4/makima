@@ -39,8 +39,8 @@ use makima_commands::{
 use makima_domain::id::{MakimaId, SessionRef, TurnId};
 use makima_lua::EventHandle;
 use makima_lua::orchestration::{
-    ACTIVE_DISCOVERY_BOUND, Discovery, HeadlessServices, ModelCatalog, PinnedCommandTarget,
-    TrustedTarget,
+    ACTIVE_DISCOVERY_BOUND, AUTH_CHECK_BOUND, Discovery, HeadlessServices, ModelCatalog,
+    PinnedCommandTarget, TrustedTarget,
 };
 use makima_providers::TokenUsage;
 use makima_providers::image_file::{load_file_image, media_type_for};
@@ -328,7 +328,11 @@ fn start_print_session(
     registry: &CommandRegistry,
     discover: impl FnOnce(&ModelCatalog, String) -> Discovery,
 ) -> Result<PrintSession> {
-    let catalog = ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy);
+    let catalog = ModelCatalog::new(
+        Arc::clone(&params.providers),
+        Arc::clone(&params.model_policy),
+    );
+    smol::block_on(catalog.check_auth(AUTH_CHECK_BOUND));
     let active_provider = params.model.id.provider.to_string();
     let mut services =
         HeadlessServices::new("print", &catalog, lua_handle.clone()).ignore_stream_closed();
@@ -336,7 +340,7 @@ fn start_print_session(
         params,
         durability: Durability::Ephemeral,
         options: session_options,
-        model_options: catalog.snapshot(),
+        model_options: catalog.listed(),
         prepare,
         services: &mut services,
     }))?;
@@ -675,7 +679,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
                 ..InteractiveParams::new(
                     model,
                     Arc::clone(&providers),
-                    Arc::clone(&model_policy),
+                    model_policy,
                     lua_handle.mode_registry(),
                     project_config,
                     cwd,
@@ -685,7 +689,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
             session_options,
             &lua_handle,
             &command_registry,
-            |catalog, active| catalog.discover(Arc::clone(&model_policy), active, |_| {}),
+            |catalog, active| catalog.discover(active, |_| {}),
         )?;
 
         with_print_session(session, |session| {

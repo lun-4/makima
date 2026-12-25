@@ -1,5 +1,6 @@
 //! What the focused agent has yet to take, and how input reaches an agent.
 
+use makima_commands::{SlashClass, classify_input};
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -10,7 +11,7 @@ use makima_lua::{
 };
 
 use super::late::Sent;
-use super::{Action, App, Notice, Status};
+use super::{Action, App, Notice, Status, shell};
 
 use crate::components::input::Submission;
 use crate::components::queue_panel::QueueEntry;
@@ -23,7 +24,6 @@ pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
     "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 const TAKEN_BACK: &str = "You wrote something else meanwhile";
-const ANOTHER_CHAT: &str = "You went to another agent meanwhile";
 pub(crate) const NO_SUBAGENT_ERR: &str = "subagent is no longer accepting messages";
 
 pub(crate) struct QueuedMessage {
@@ -249,9 +249,14 @@ impl App {
         }
     }
 
-    /// Submits raw keyboard input to the focused actor after reference expansion.
-    /// The caller handles slash commands, `exit`, and shell prefixes.
+    #[cfg(test)]
     pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
+        self.submit_prompt_to(self.selected_agent_id(), msg)
+    }
+
+    /// Submits raw keyboard input to `agent` after reference expansion. The
+    /// caller handles slash commands, `exit`, and shell prefixes.
+    fn submit_prompt_to(&mut self, agent: Option<AgentId>, msg: QueuedMessage) -> SubmitOutcome {
         if let Some(reason) = self.phase.refusal() {
             return SubmitOutcome::Rejected(reason.into());
         }
@@ -264,26 +269,24 @@ impl App {
         // re-expanding.
         let QueuedMessage { text, images } = msg;
         match self.lua_event_handle.expand_references(&text) {
-            Ok(text) => self.submit_to_focused_actor(QueuedMessage { text, images }),
+            Ok(text) => self.submit_to_actor(agent, QueuedMessage { text, images }),
             Err(Unanswered::Refused(error)) => SubmitOutcome::Rejected(error),
             late => {
-                let target = self.selected_agent_id();
+                let chat = agent.and_then(|agent| self.chat_key(agent));
                 let sent = Sent {
                     text: text.clone(),
                     images: images.clone(),
                     is_delivered: false,
+                    chat,
                 };
                 self.once_taken(late, sent, move |app, expanded| {
                     let sent = images.clone();
                     let outcome = match expanded {
-                        Ok(_) if app.selected_agent_id() != target => {
-                            SubmitOutcome::Rejected(ANOTHER_CHAT.into())
-                        }
-                        Ok(text) => app.submit_to_focused_actor(QueuedMessage { text, images }),
+                        Ok(text) => app.submit_to_actor(agent, QueuedMessage { text, images }),
                         Err(error) => SubmitOutcome::Rejected(error),
                     };
                     if let SubmitOutcome::Rejected(error) = outcome {
-                        app.give_back(text, sent, &error);
+                        app.give_back_to(chat, text, sent, &error);
                     }
                 });
                 SubmitOutcome::Queued
@@ -291,23 +294,39 @@ impl App {
         }
     }
 
-    pub(super) fn submit_or_queue(&mut self, sub: &Submission, text: String) -> Vec<Action> {
-        match self.submit_prompt(QueuedMessage {
-            text,
-            images: sub.images.clone(),
-        }) {
-            SubmitOutcome::Started | SubmitOutcome::Queued => self.accept_submission(sub),
-            SubmitOutcome::Rejected(error) => self.notify(Notice::error(error)),
+    /// Sends `sub`, which is no slash command, to `agent` and clears it from
+    /// the input of that agent's chat, which need not be in front.
+    pub(super) fn send_submission(
+        &mut self,
+        agent: Option<AgentId>,
+        sub: Submission,
+    ) -> Result<Vec<Action>, String> {
+        if let Some(prefix) = shell::parse_shell_prefix(&sub.text) {
+            return Ok(vec![Action::ShellCommand {
+                agent,
+                submission: sub,
+                command: prefix.command,
+                visible: prefix.visible,
+            }]);
         }
-        vec![]
+        let text = match classify_input(&sub.text) {
+            SlashClass::EscapedLiteral(literal) => literal,
+            SlashClass::Plain | SlashClass::Command(_) => &sub.text,
+        };
+        let msg = QueuedMessage {
+            text: text.to_owned(),
+            images: sub.images.clone(),
+        };
+        if let SubmitOutcome::Rejected(error) = self.submit_prompt_to(agent, msg) {
+            return Err(error);
+        }
+        self.accept_submission_in(agent.and_then(|agent| self.chat_key(agent)), &sub);
+        Ok(vec![])
     }
 
-    fn submit_to_focused_actor(&mut self, msg: QueuedMessage) -> SubmitOutcome {
-        if self.active_subagent_closed() {
-            return SubmitOutcome::Rejected(NO_SUBAGENT_ERR.into());
-        }
-        let Some(agent) = self
-            .selected_agent_id()
+    fn submit_to_actor(&mut self, agent: Option<AgentId>, msg: QueuedMessage) -> SubmitOutcome {
+        let Some(agent) = agent
+            .filter(|agent| self.chat_key(*agent).is_none() || !self.agent_closed(*agent))
             .filter(|agent| self.queue.input(*agent).is_some())
         else {
             return SubmitOutcome::Rejected(NO_SUBAGENT_ERR.into());
@@ -342,6 +361,7 @@ impl App {
             images: sent_images,
             preamble: _,
             prompt,
+            resend: _,
         } = input;
         let admission = session.prompt(Prompt {
             agent,
@@ -360,14 +380,16 @@ impl App {
             }
             Err(Unanswered::Refused(error)) => Err(error),
             late => {
+                let chat = self.chat_key(agent);
                 let waiting = Sent {
                     text: sent.clone(),
                     images: images.clone(),
                     is_delivered: true,
+                    chat,
                 };
                 self.once_taken(late, waiting, move |app, admission| match admission {
                     Ok(admission) => app.admitted(admission, display, images),
-                    Err(error) => app.give_back(sent, images, &error),
+                    Err(error) => app.give_back_to(chat, sent, images, &error),
                 });
                 Ok(false)
             }

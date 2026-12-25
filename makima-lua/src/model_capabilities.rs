@@ -46,7 +46,7 @@ impl ModelCapabilityCache {
         let epoch = {
             let state = self.state.lock_unpoisoned();
             if let Some(capabilities) = state.resolved.get(model) {
-                return *capabilities;
+                return capabilities.clone();
             }
             state.epoch
         };
@@ -56,7 +56,7 @@ impl ModelCapabilityCache {
             let capabilities = (cache.resolve)(&model);
             let mut state = cache.state.lock_unpoisoned();
             if state.epoch == epoch {
-                state.resolved.insert(model, capabilities);
+                state.resolved.insert(model, capabilities.clone());
             }
             capabilities
         })
@@ -92,25 +92,36 @@ fn provider_adjusted(id: &ModelId, providers: &ProviderRegistry) -> ModelCapabil
 pub mod test_support {
     use std::sync::Arc;
 
-    use makima_domain::LockExt;
+    use makima_domain::{Effort, LockExt, ThinkingConfig, ThinkingLevels};
     use makima_providers::{ModelCapabilities, ModelId, ThinkingSupport};
 
     use super::ModelCapabilityCache;
 
     pub const THINKING_ONLY: ModelCapabilities = ModelCapabilities {
         thinking: ThinkingSupport::Yes,
-        fast: false,
+        ..ModelCapabilities::NONE
     };
     pub const ALL_OPTIONS: ModelCapabilities = ModelCapabilities {
-        thinking: ThinkingSupport::Yes,
         fast: true,
+        ..THINKING_ONLY
     };
+
+    /// Thinks at high or not at all.
+    pub fn high_only() -> ModelCapabilities {
+        ModelCapabilities {
+            thinking_levels: Some(ThinkingLevels {
+                high: ThinkingConfig::Effort(Effort::High),
+                ..ThinkingLevels::default()
+            }),
+            ..THINKING_ONLY
+        }
+    }
 
     pub fn seeded(resolved: &[(&str, ModelCapabilities)]) -> Arc<ModelCapabilityCache> {
         let cache = ModelCapabilityCache::default();
         cache.state.lock_unpoisoned().resolved = resolved
             .iter()
-            .map(|(spec, capabilities)| (ModelId::parse(spec).unwrap(), *capabilities))
+            .map(|(spec, capabilities)| (ModelId::parse(spec).unwrap(), capabilities.clone()))
             .collect();
         Arc::new(cache)
     }
@@ -123,7 +134,7 @@ mod tests {
     use makima_providers::{ModelCapabilities, ModelId, ThinkingSupport};
 
     use super::ModelCapabilityCache;
-    use super::test_support::THINKING_ONLY;
+    use super::test_support::{ALL_OPTIONS, THINKING_ONLY};
     use crate::test_support::HANG_GUARD;
 
     struct Gate {
@@ -179,10 +190,10 @@ mod tests {
         smol::block_on(resolving);
         let fresh = ModelCapabilities {
             thinking: ThinkingSupport::Required,
-            fast: true,
+            ..ALL_OPTIONS
         };
         let resolving = gate.resolve();
-        gate.next_resolution().send(fresh).unwrap();
+        gate.next_resolution().send(fresh.clone()).unwrap();
         assert_eq!(smol::block_on(resolving), fresh);
         assert_eq!(smol::block_on(gate.resolve()), fresh);
     }

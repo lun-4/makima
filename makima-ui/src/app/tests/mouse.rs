@@ -474,10 +474,23 @@ fn wheel_scrolls_exposed_transcript_without_changing_modal(surface: u8) {
 fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: ScrollbarFixture) {
     let (mut app, owner) = scrollbar_fixture(fixture);
     app.scroll_owner_to(owner, 0);
-    app.help_modal.toggle();
+    let (event_tx, _event_rx) = flume::bounded(8);
+    let (_cmd_tx, cmd_rx) = flume::bounded(8);
+    app.float_mgr.open(
+        Arc::new(makima_agent::SharedBuf::new()),
+        makima_lua::FloatConfig {
+            kind: Some(makima_lua::WindowKind::Dialog),
+            ..makima_lua::FloatConfig::default()
+        },
+        true,
+        event_tx,
+        cmd_rx,
+    );
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
-    let help = app.hits.modal().unwrap();
-    assert_eq!(help.0, Surface::Help);
+    let dialog = app.hits.modal().unwrap();
+    let Surface::Float(dialog_id) = dialog.0 else {
+        panic!("the dialog is in front, not {:?}", dialog.0);
+    };
     let pos = if owner == ScrollOwner::Input {
         let area = app.zones.find(SelectionZone::Input).unwrap().area;
         (area.y..area.bottom())
@@ -493,8 +506,8 @@ fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: Scrollb
             .flat_map(|y| (0..RENDER_AREA.width).map(move |x| ratatui::layout::Position::new(x, y)))
             .find(|&pos| app.hits.scroll_surface_at(pos) == Some(lower))
     }
-    .expect("lower surface remains exposed beside help");
-    let help_offset = app.help_modal.scroll_line();
+    .expect("lower surface remains exposed around the dialog");
+    let dialog_offset = app.scroll_line(ScrollOwner::Float(dialog_id));
     let before = app.scroll_line(owner);
     let selection = scrollbar_selection(&app);
     assert!(app.hits.target_at(pos).is_none());
@@ -508,8 +521,11 @@ fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: Scrollb
     );
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     assert!(app.scroll_line(owner) > before);
-    assert_eq!(app.help_modal.scroll_line(), help_offset);
-    assert_eq!(app.hits.modal(), Some(help));
+    assert_eq!(
+        app.scroll_line(ScrollOwner::Float(dialog_id)),
+        dialog_offset
+    );
+    assert_eq!(app.hits.modal(), Some(dialog));
     assert_eq!(scrollbar_selection(&app), selection);
 }
 

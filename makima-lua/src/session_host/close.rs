@@ -175,7 +175,7 @@ impl SessionRuntime {
             move || match settle_lock_state(lease, AGENT_SHUTDOWN_TIMEOUT) {
                 LockSettlement::Held(lease) => {
                     let lease = renew_during_deletion(lease);
-                    delete_stored_session(&storage, id, &lease.publication_guard())
+                    delete_stored_session(&storage, id, &lease.publication_guard(), true)
                 }
                 LockSettlement::Lost | LockSettlement::TimedOut | LockSettlement::None => {
                     Err(LOCK_UNAVAILABLE_REPLACEMENT_ERR.into())
@@ -188,7 +188,8 @@ impl SessionRuntime {
     /// Whether deleting the session loses nothing: it was made here, and holds
     /// neither a message nor a prompt, such as an approved plan's.
     fn is_disposable(&self) -> bool {
-        !self.session.was_existing() && !session_has_content(&self.projection())
+        let shown = self.projection();
+        !self.session.was_existing() && !session_has_content(&shown) && !shown.has_content()
     }
 
     async fn close(self) {
@@ -245,6 +246,7 @@ async fn delete_session(
             return Err(error);
         }
     };
+    let was_open = runtime.is_some();
     if let Some(runtime) = runtime {
         runtime.close().await;
     }
@@ -252,7 +254,7 @@ async fn delete_session(
         if let Some(store) = &store {
             store.close_and_drain();
         }
-        delete_stored_session(&storage, id, &lease.publication_guard())
+        delete_stored_session(&storage, id, &lease.publication_guard(), was_open)
     })
     .await
 }
@@ -267,16 +269,21 @@ fn renew_during_deletion(mut lease: ClaimedSessionLock) -> LockHeartbeat {
 }
 
 /// Forgets session {id} and deletes it from the store, as long as {guard}'s
-/// lease still owns the session. Blocks on the store.
+/// lease still owns the session. One that {was_open} here need not be saved
+/// yet. Blocks on the store.
 fn delete_stored_session(
     storage: &StateDir,
     id: MakimaId,
     guard: &SessionPublicationGuard,
+    was_open: bool,
 ) -> Result<(), String> {
     if !guard.owned().map_err(|error| error.to_string())? {
         return Err(LOCK_LOST_REPLACEMENT_ERR.to_owned());
     }
-    writer::delete(storage, id).map_err(|error| error.to_string())
+    match writer::delete(storage, id) {
+        Err(error) if was_open && error.is_not_found() => Ok(()),
+        deleted => deleted.map_err(|error| error.to_string()),
+    }
 }
 
 impl SessionHost {

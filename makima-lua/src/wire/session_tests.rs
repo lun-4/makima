@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use futures_lite::future::or;
 use makima_agent::actor::CompactionStatus;
-use makima_agent::journal::JournalMessage;
+use makima_agent::journal::{JournalCommit, JournalMessage};
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
 use makima_agent::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, AgentLimits, AgentManagerHandle,
-    AgentRef, BufferSnapshot, DoneReason, Envelope, ImageMediaType, ImageSource, Post, SharedBuf,
-    SnapshotLine, SubagentInfo, ToolDoneEvent, ToolOutput, ToolRun, ToolStartEvent,
-    TurnCompleteEvent, TurnId, TurnOutcome,
+    AgentRef, BufferSnapshot, DoneReason, Envelope, HistorySnapshot, ImageMediaType, ImageSource,
+    Post, SharedBuf, SnapshotLine, SubagentInfo, ToolDoneEvent, ToolOutput, ToolRun,
+    ToolStartEvent, TurnCompleteEvent, TurnId, TurnOutcome,
 };
 use makima_domain::id::MakimaId;
 use makima_domain::{ModelId, ModelSettings};
@@ -362,6 +362,44 @@ fn events_arrive_as_they_were_sent(wire: bool) {
     }
 }
 
+/// A resend drops the old answer before anything of the new one is saved, so
+/// the journal still has it. The event says where the history ends for now.
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_rewound_history_ends_where_the_event_says(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let open = fixture.open(SESSION);
+    let journal = open.root.manager().journal();
+    let whole = HistorySnapshot::new(
+        [TEXT, "old answer"]
+            .map(|text| ModelMessage::user(text.into()))
+            .into(),
+    );
+    let commit = JournalCommit {
+        histories: [(open.root.id(), whole.clone())].into(),
+        ..Default::default()
+    };
+    journal.commit(commit).unwrap();
+    for kept in [1, 0, 2] {
+        let mut cut = whole.clone();
+        Arc::make_mut(&mut cut.messages).truncate(kept);
+        Arc::make_mut(&mut cut.ids).truncate(kept);
+        open.send(AgentEvent::HistoryRewound {
+            history: cut.clone(),
+            context_size: 7,
+        });
+        let AgentEvent::HistoryRewound {
+            history,
+            context_size,
+        } = open.next().event
+        else {
+            panic!("expected the rewound history");
+        };
+        assert_eq!((&history.ids, context_size), (&cut.ids, 7));
+        assert_eq!(history.messages.len(), kept);
+    }
+}
+
 #[test_case(false; "direct")]
 #[test_case(true; "loopback")]
 fn a_record_is_applied_before_a_later_event(wire: bool) {
@@ -499,7 +537,7 @@ fn records_without_an_event_wake_the_frontend_once() {
     let _ = open.client.sync().recv();
     assert!(open.client.take_changed());
     assert!(!open.client.take_changed());
-    journal.set_draft(MakimaId::generate(), Some(TEXT.into()), None);
+    journal.set_draft(MakimaId::generate(), None, Some(TEXT.into()), None);
     let _ = open.client.sync().recv();
     assert!(!open.client.take_changed(), "the frontend typed it");
 }

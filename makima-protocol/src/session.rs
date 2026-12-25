@@ -49,6 +49,13 @@ pub enum OpenSession {
     Stored {
         id: MakimaId,
     },
+    /// One that a client had open before it was worth saving. It goes on from
+    /// `records`, unless the store has it by now.
+    Unsaved {
+        id: MakimaId,
+        /// Its whole journal, one JSON text each.
+        records: Vec<String>,
+    },
     /// The session of an [`Approved::Linked`](crate::plan::Approved) plan.
     Linked {
         id: MakimaId,

@@ -36,9 +36,9 @@ pub(in crate::wire) fn clock_format(format: frontend::ClockFormat) -> ClockForma
     }
 }
 
-mirror_struct!(MessageLabelAgent, frontend::LabelAgent { id, name, parent; into });
-mirror_struct!(ItemSpec, reference::ReferenceItem { label, kind, insertion, description; into });
-mirror_struct!(CompletionCtx, reference::ReferenceListParams { mode, models; into });
+mirror_struct!(MessageLabelAgent, frontend::LabelAgent { id, name, parent; into; maybe});
+mirror_struct!(ItemSpec, reference::ReferenceItem { label, kind, insertion, description; into; maybe});
+mirror_struct!(CompletionCtx, reference::ReferenceListParams { mode, models; into; maybe});
 
 impl From<PickerEvent> for ui::PickerEvent {
     fn from(event: PickerEvent) -> Self {
@@ -258,7 +258,8 @@ pub(in crate::wire) fn wire_label(
         label: label.into(),
         agent: agent.into(),
         model: match model {
-            ModelReport::Resolved(ModelSelection { model, settings }) => {
+            ModelReport::Resolved(selection) => {
+                let ModelSelection { model, settings } = *selection;
                 ModelSelection::new(model.id, settings)
             }
             ModelReport::Unresolved(selection) => selection,

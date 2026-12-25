@@ -1,7 +1,7 @@
 //! What each agent of a session runs with.
 
 use makima_domain::id::AgentId;
-use makima_domain::{ModelId, ModelSelectionPatch, ModelSettings};
+use makima_domain::{ModelId, ModelSelectionPatch, ModelSettings, ThinkingLevels};
 use serde::{Deserialize, Serialize};
 
 use crate::input::Incarnation;
@@ -35,6 +35,9 @@ pub struct ConfiguredModel {
     pub context_window: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingSupport>,
+    /// What goes out for each setting. Absent when the provider does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_levels: Option<ThinkingLevels>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<FastSupport>,
     pub vision: bool,

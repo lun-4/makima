@@ -38,6 +38,7 @@ const OPTION_OWNER: &str = "option_invocation";
 const USAGE_PROVIDER: &str = "provider:1:0";
 const TOP_LEVEL_ONLY_ERR: &str = "may only be called at the top level during plugin load";
 const OLD_REFERENCE: &str = "@old:x";
+const LUA_ANSWER: &str = "answered by the Lua thread";
 const CONTENT_REQUIRED_ERR: &str = "'content' is required";
 const CONTENT_EMPTY_ERR: &str = "'content' must not be empty";
 const UNKNOWN_PROMPT_ERR: &str = "prompt: unknown variant `nope`";
@@ -2073,6 +2074,25 @@ fn options_and_completion_replacement_is_transactional() {
             .unwrap()
             .contains(OLD_REFERENCE)
     );
+}
+
+/// The Lua thread may be busy with the request of another agent, so a prompt
+/// waits for it only when an expander can have something to say.
+#[test_case("fix the loader", false; "plain_text")]
+#[test_case("mail a@b.c, then @", false; "no_complete_reference")]
+#[test_case(OLD_REFERENCE, true; "reference")]
+fn expansion_asks_the_lua_thread_only_for_references(text: &str, asks: bool) {
+    let (tx, rx) = flume::unbounded();
+    let handle = crate::test_support::hostless_handle(tx.clone(), tx);
+    thread::spawn(move || {
+        for request in rx.iter() {
+            if let Request::ExpandReferences { reply, .. } = request {
+                reply(Ok(LUA_ANSWER.into()));
+            }
+        }
+    });
+    let expected = if asks { LUA_ANSWER } else { text };
+    assert_eq!(handle.expand_references(text).unwrap(), expected);
 }
 
 /// `load_init_files_or_skip` is the single seam every entry point

@@ -16,10 +16,12 @@ use makima_agent::{
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
 use makima_domain::id::SessionRef;
+use makima_providers::login::AuthState;
 use makima_providers::provider::{BoxFuture, Provider};
+use makima_providers::test_util::{FakeAuth, unchecked_registry};
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ModelSettings, ProviderEvent,
-    RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelInfo, ModelSettings, ModelTiers,
+    ProviderEvent, RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
 use makima_storage::session_state::StoredCall;
 use mlua::UserDataRef;
@@ -622,6 +624,7 @@ fn admit(actor: &AgentActorHandle, message: &str) -> TurnTicket {
                 images: Vec::new(),
                 preamble: Vec::new(),
                 prompt: None,
+                resend: None,
             },
             None,
             String::new(),
@@ -817,6 +820,7 @@ fn close_rejects_new_admission_and_closes_actor() {
                     images: Vec::new(),
                     preamble: Vec::new(),
                     prompt: None,
+                    resend: None,
                 },
                 None,
                 String::new(),
@@ -955,6 +959,7 @@ fn normal_close_follows_completed_child_events_through_relay() {
                         images: Vec::new(),
                         preamble: Vec::new(),
                         prompt: None,
+                        resend: None,
                     },
                     None,
                     String::new(),
@@ -1668,4 +1673,33 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
         AgentEvent::SubagentHistory { .. }
     ));
     assert_eq!(forwarded.subagent.unwrap().agent_id, grandchild_id);
+}
+
+/// Two providers whose checks failed have a model for every tier the search
+/// climbs through, and the notice names each of them once.
+#[test]
+fn tier_notice_names_a_passed_over_provider_once() {
+    let tiered = |tier: ModelTier| ModelInfo {
+        tier: Some(tier),
+        ..ModelInfo::id_only(tier.to_string())
+    };
+    let both = || vec![tiered(ModelTier::Weak), tiered(ModelTier::Medium)];
+    let failed = || FakeAuth::new(AuthState::Failed);
+    let providers = unchecked_registry(
+        vec![
+            ("own", failed(), vec![tiered(ModelTier::Strong)]),
+            ("first", failed(), both()),
+            ("second", failed(), both()),
+        ],
+        ModelTiers::default(),
+    );
+    let own = providers.model(&ModelId::new("own", "strong")).unwrap();
+    let policy = ModelPolicy::default();
+    let (model, notice) =
+        smol::block_on(model_for_tier(&providers, &policy, &own, ModelTier::Weak));
+    assert_eq!(model.id, own.id);
+    let notice = notice.unwrap();
+    for provider in ["first:", "second:"] {
+        assert_eq!(notice.matches(provider).count(), 1, "{notice}");
+    }
 }

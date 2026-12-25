@@ -56,6 +56,9 @@ pub struct JournalEvent<R = Value> {
 pub struct JournalSaved {
     pub session_id: String,
     pub ord: u64,
+    /// Live records sent after `ord`. The next one has the ord
+    /// `ord + 1 + later`.
+    pub later: u64,
 }
 
 /// Names a session in [`UNSUBSCRIBE`](crate::method::UNSUBSCRIBE) and

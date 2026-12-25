@@ -5,12 +5,13 @@ use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
 use crate::components::list_view::{ListViewport, SearchLine, match_row, no_matches_line};
-use crate::components::modal::{Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::components::picker::{Picker, PickerList};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent};
+use makima_lua::{WindowKind, WindowSize};
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::Frame;
@@ -40,6 +41,7 @@ pub struct SearchModal {
     search: TextBuffer,
     publication: Published<String, Vec<SearchMatch>>,
     viewport: ListViewport,
+    size: WindowSize,
     open: bool,
     saved_scroll: Option<(u16, bool)>,
     scrollbar_hit: Option<ScrollbarHit>,
@@ -55,6 +57,7 @@ impl SearchModal {
             search: TextBuffer::new(String::new()),
             publication: Published::default(),
             viewport: ListViewport::default(),
+            size: WindowSize::new(WindowKind::List),
             open: false,
             saved_scroll: None,
             scrollbar_hit: None,
@@ -84,6 +87,7 @@ impl SearchModal {
         self.search.clear();
         self.publication.commit_sync(String::new(), Vec::new());
         self.viewport.reset();
+        self.size = WindowSize::new(WindowKind::List);
         self.saved_scroll = None;
         self.input_area = Rect::default();
         self.row_hits.clear();
@@ -262,10 +266,9 @@ impl SearchModal {
 
         let modal = Modal {
             title: MODAL_TITLE,
-            size: ModalSize::SEARCH,
+            size: &mut self.size,
         };
-        let content_rows = content_rows.min(area.height.saturating_sub(SEARCH_ROW + 2));
-        let (popup, inner) = modal.render(frame, area, content_rows + SEARCH_ROW);
+        let (popup, inner) = modal.render(frame, area, content_rows.saturating_add(SEARCH_ROW));
         self.popup = popup;
         let viewport_h = inner.height.saturating_sub(SEARCH_ROW) as usize;
         self.viewport.height = viewport_h;
@@ -448,6 +451,27 @@ mod tests {
             usize::from(u16::MAX).min(count - modal.viewport.height)
         );
         assert_eq!(modal.matches().len(), count);
+    }
+
+    #[test]
+    fn the_height_of_one_search_does_not_reach_the_next() {
+        let mut modal = modal_with_query("hit", &["hit"; 100]);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+        let mut height = |modal: &mut SearchModal| {
+            let mut popup = Rect::default();
+            terminal
+                .draw(|frame| popup = modal.view(frame, frame.area()))
+                .unwrap();
+            popup.height
+        };
+        assert_eq!(height(&mut modal), 35);
+        modal.search.clear();
+        modal.update_matches(Vec::new);
+        assert_eq!(height(&mut modal), 35);
+        modal.close();
+        modal.open(0, true);
+        assert_eq!(height(&mut modal), 20);
     }
 
     #[test_case(0, 0; "prefix")]

@@ -271,7 +271,7 @@ impl MessagesPanel {
     /// Puts {agent}'s labels on its assistant and thinking messages and on
     /// the streaming reply, asking {labels} for any it has not cached.
     pub(crate) fn sync_labels(&mut self, agent: AgentId, labels: &mut MessageLabels) -> Dirty {
-        let state = (agent, labels.version(), self.messages.len());
+        let state = (agent, labels.version(agent), self.messages.len());
         if self.label_sync == Some(state) {
             return Dirty::NO;
         }
@@ -377,6 +377,10 @@ impl MessagesPanel {
         let line = segment.source_line_at(rel, width);
         let line = line.map_or(0, |line| segment.buf_row(line));
         Some((call, (line > 0).then_some(line)))
+    }
+
+    pub fn messages(&self) -> &[DisplayMessage] {
+        &self.messages
     }
 
     pub fn load_messages(&mut self, mut msgs: Vec<DisplayMessage>) {
@@ -1887,6 +1891,12 @@ impl MessagesPanel {
     }
 
     fn rebuild_thinking_segment(&mut self, msg_idx: usize, width: u16) {
+        let seg_idx = self
+            .cache
+            .segments()
+            .iter()
+            .position(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none());
+        let Some(seg_idx) = seg_idx else { return };
         let Some((text, collapsed, prefix)) = self.messages.get(msg_idx).map(|m| {
             (
                 m.text.clone(),
@@ -1909,12 +1919,6 @@ impl MessagesPanel {
                 None,
             )
         };
-        let seg_idx = self
-            .cache
-            .segments()
-            .iter()
-            .position(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none());
-        let Some(seg_idx) = seg_idx else { return };
         if let Some(seg) = self.cache.get_mut(seg_idx) {
             seg.set_message_lines(lines, width);
         }

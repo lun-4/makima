@@ -43,6 +43,7 @@ M.def = {
     row("gemini-2.5-flash", "medium", 0.15, 0.60, 0.04),
     row("gemini-2.0-flash-lite", "weak", 0.075, 0.30, 0.01),
   },
+  thinking = gemini.dialect,
   key_headers = function(key)
     return { [API_KEY_HEADER] = key }
   end,

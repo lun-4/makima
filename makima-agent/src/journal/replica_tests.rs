@@ -107,7 +107,17 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The store has the session already if it is {persistent}.
     fn new(persistent: bool) -> Self {
+        Self::with(persistent, persistent)
+    }
+
+    /// The store gets the session with its first record.
+    fn unsaved() -> Self {
+        Self::with(true, false)
+    }
+
+    fn with(persistent: bool, stored: bool) -> Self {
         let agents: Vec<_> = (0..=CHILDREN).map(|_| AgentId::generate()).collect();
         let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), "/seed");
         session.bind_root_id(agents[0]).unwrap();
@@ -127,6 +137,9 @@ impl Fixture {
         if persistent {
             let dir = tempfile::tempdir().unwrap();
             let storage = StateDir::from_path(dir.path().to_path_buf());
+            if stored {
+                session.save(&storage).unwrap();
+            }
             let writer = SessionWriter::open_session(&storage, &session).unwrap();
             journal.bind_writer(writer.clone()).unwrap();
             fixture.writer = Some(writer);
@@ -238,6 +251,7 @@ impl Fixture {
                 let images = (number % 3 == 0).then(|| vec![json!(number)]);
                 self.journal.set_draft(
                     self.writers[number % 2],
+                    None,
                     draft.map(|draft| format!("draft {draft}")),
                     images,
                 );
@@ -323,9 +337,9 @@ impl Fixture {
             input_draft: Some("again".into()),
             cleared_turns: cleared_turns.clone(),
         };
-        let event = serde_json::to_value(&record).unwrap();
-        let mut events = self.journal.projection().context_events().to_vec();
-        events.push(event.clone());
+        let event = Arc::new(serde_json::to_value(&record).unwrap());
+        let mut events = self.journal.projection().context_events().clone();
+        events.push_back(Arc::clone(&event));
         let history = HistorySnapshot::forked(&events, agent, conversation).unwrap();
         let prepared = self
             .journal
@@ -411,7 +425,7 @@ fn crossed(message: JournalMessage) -> JournalMessage<Value, Value> {
         JournalMessage::Live(record) => {
             JournalMessage::Live(serde_json::to_value(&*record).unwrap())
         }
-        JournalMessage::Saved { ord } => JournalMessage::Saved { ord },
+        JournalMessage::Saved { ord, later } => JournalMessage::Saved { ord, later },
     }
 }
 
@@ -468,7 +482,7 @@ fn assert_same(live: &SessionJournalSnapshot, replica: &SessionJournalSnapshot) 
     assert_eq!(live.model(), replica.model());
     assert_eq!(live.parent(), replica.parent());
     assert_eq!(live.root_agent_id(), replica.root_agent_id());
-    assert_eq!(live.draft(), replica.draft());
+    assert_eq!(live.drafts, replica.drafts);
     assert_eq!(live.usage(), replica.usage());
     assert_eq!(live.posts, replica.posts);
     assert_eq!(live.state, replica.state);
@@ -608,6 +622,30 @@ fn a_saved_cursor_replays_only_what_it_missed() {
     });
 }
 
+/// The first client of a new session begins before the store has it, and has
+/// to learn its place from the first save.
+#[test]
+fn a_subscriber_of_an_unsaved_session_gets_a_cursor_with_the_first_save() {
+    smol::block_on(async {
+        let mut fixture = Fixture::unsaved();
+        let mut subscriber = Subscriber::new();
+        subscriber.attach(&fixture.journal).await;
+        assert!(subscriber.replica.cursor().is_none());
+        for title in [1, 2] {
+            fixture.run(Op::Title(title)).await;
+        }
+        fixture.journal.flush().await.unwrap();
+        while subscriber.replica.cursor().is_none() {
+            subscriber.until_saved().await;
+        }
+        subscriber.live = None;
+        fixture.run(Op::Title(3)).await;
+
+        assert_eq!(subscriber.attach(&fixture.journal).await, 1);
+        subscriber.assert_shows(&fixture.journal);
+    });
+}
+
 #[test_case(|cursor| cursor.log_version = Some(OTHER_VERSION) ; "rewritten_journal")]
 #[test_case(|cursor| cursor.after_ord = u64::MAX - 1 ; "ord_beyond_the_head")]
 fn a_void_cursor_starts_over(spoil: fn(&mut super::Cursor)) {
@@ -658,7 +696,8 @@ fn gated() -> Gated {
         let _ = held.recv();
         Ok(())
     });
-    let session = fixture.journal.projection().to_session();
+    let storage = StateDir::from_path(fixture.dir.as_ref().unwrap().path().to_path_buf());
+    let session = StoredSession::load(fixture.journal.projection().id, &storage).unwrap();
     let writer = SessionWriter::with_store(Arc::new(store), &session);
     fixture.journal.replace_writer_for_test(writer.clone());
     fixture.writer = Some(writer);

@@ -1,12 +1,17 @@
 use std::path::Path;
+use std::time::Duration;
+
+use futures::future::join_all;
+use futures_lite::future::or;
 
 use makima_agent::AgentId;
 use makima_lua::{
     AgentLifecycle, ConfigureChange, KeymapTarget, RewindResult, SaveDefaults, Unanswered,
 };
+use tracing::warn;
 
 use crate::app::shell::ShellEvent;
-use crate::app::{App, Notice};
+use crate::app::{App, NO_SUBAGENT_ERR, Notice};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::input::Submission;
 use crate::components::{Action, SessionReplacementKind};
@@ -21,16 +26,19 @@ use super::{
 
 /// What an editor shows for the text of the input.
 const INPUT_FILE: &str = "input.md";
+const SUSPEND_SAVE_TIMEOUT: Duration = Duration::from_millis(500);
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 
 pub(super) enum WakeOperation {
     Input(Submission),
     Rewind,
+    Keybind(u64),
 }
 
 impl EventLoop<'_> {
-    /// The agent behind a deferred input or rewind is awake: carry on with
-    /// that operation, unless the user has moved to another agent meanwhile.
+    /// The agent behind a deferred operation is awake: carry on with it. A
+    /// message, a command or a key goes to its agent whichever chat is in
+    /// front, but a rewind is dropped once the user has moved to another agent.
     pub(super) fn complete_agent_wake(
         &mut self,
         runtime: u64,
@@ -44,21 +52,24 @@ impl EventLoop<'_> {
         self.sync_plan_forms();
         let app = &mut self.sessions[idx].app;
         match operation {
-            WakeOperation::Input(_) => app.input_wake_pending = false,
-            WakeOperation::Rewind => app.phase.end_rewind(),
-        }
-        if let Err(error) = result {
-            app.notify(Notice::error(error));
-        } else if app.selected_agent_id() != Some(agent) {
-            app.notify(Notice::error(CLOSED_TARGET_ERR));
-        } else {
-            match operation {
-                WakeOperation::Input(submission) => {
-                    let actions = app.handle_submit(submission);
-                    self.dispatch(idx, actions);
-                }
-                WakeOperation::Rewind => self.handle_action(idx, Action::BeginRewind),
+            WakeOperation::Input(submission) => {
+                let actions = app.finish_input_wake(agent, submission, result);
+                self.dispatch(idx, actions);
             }
+            WakeOperation::Rewind => {
+                app.phase.end_rewind();
+                if let Err(error) = result {
+                    app.notify(Notice::error(error));
+                } else if app.selected_agent_id() != Some(agent) {
+                    app.notify(Notice::error(CLOSED_TARGET_ERR));
+                } else {
+                    self.handle_action(idx, Action::BeginRewind);
+                }
+            }
+            WakeOperation::Keybind(id) => match result {
+                Ok(()) => self.run_keybind_on(idx, id, Some(agent)),
+                Err(error) => app.notify(Notice::error(error)),
+            },
         }
     }
 
@@ -94,6 +105,7 @@ impl EventLoop<'_> {
     /// Lends the terminal to {run} (an editor, a suspend) with input paused;
     /// the terminal's focus is unknown until the next event proves it.
     fn hand_off_terminal<T>(&mut self, run: impl FnOnce(&mut DefaultTerminal) -> T) -> T {
+        self.save_drafts();
         prepare_terminal_handoff(
             self.sessions.iter_mut().map(|rt| &mut rt.app),
             &mut self.terminal_focused,
@@ -104,6 +116,29 @@ impl EventLoop<'_> {
         };
         self.terminal_focused = false;
         result
+    }
+
+    /// Saves the drafts and waits, for a moment at most, until the workers have
+    /// them: a suspend stops this process with whatever it did not send yet.
+    pub(super) fn store_drafts(&mut self) {
+        self.save_drafts();
+        let heard = self.sessions.iter().map(|runtime| {
+            let heard = runtime.handles.events.sync();
+            async move { heard.recv_async().await }
+        });
+        let stored = smol::block_on(or(
+            async {
+                join_all(heard).await;
+                true
+            },
+            async {
+                smol::Timer::after(SUSPEND_SAVE_TIMEOUT).await;
+                false
+            },
+        ));
+        if !stored {
+            warn!("drafts were not stored before the suspend");
+        }
     }
 
     /// Exits with the editor's status code; `-1` (flashed on the session's
@@ -265,22 +300,33 @@ impl EventLoop<'_> {
                 let port = &self.sessions[idx].app.lua_event_handle;
                 port.toggle_mcp(server_name, enabled);
             }
+            Action::AgentCommand { agent, submission } => {
+                let Some(target) = self.sessions[idx].live_activation(agent) else {
+                    let app = &mut self.sessions[idx].app;
+                    return app.notify_not_sent(agent, NO_SUBAGENT_ERR);
+                };
+                let Submission { text, images } = submission.clone();
+                self.run_command(idx, Some(target), text, images);
+                let app = &mut self.sessions[idx].app;
+                app.accept_submission_in(app.chat_key(agent), &submission);
+            }
             Action::ShellCommand {
+                agent,
                 submission,
                 command,
                 visible,
             } => {
                 let rt = &mut self.sessions[idx];
-                let Some(target) = rt
-                    .selected_input()
-                    .filter(|input| input.lifecycle == AgentLifecycle::Live)
-                    .map(|input| input.agent)
-                else {
-                    rt.app.notify(Notice::error(CLOSED_TARGET_ERR));
+                let Some(target) = agent.filter(|agent| rt.is_live(*agent)) else {
+                    match agent {
+                        Some(agent) => rt.app.notify_not_sent(agent, NO_SUBAGENT_ERR),
+                        None => rt.app.notify(Notice::error(CLOSED_TARGET_ERR)),
+                    }
                     return;
                 };
                 let id = rt.app.shell.reserve_for(target);
-                rt.app.accept_shell_command(&submission, &command, visible);
+                rt.app
+                    .accept_shell_command(target, &submission, &command, visible);
                 rt.app.handle_shell_event(ShellEvent::Start {
                     id: id.clone(),
                     command: command.clone(),
@@ -288,7 +334,10 @@ impl EventLoop<'_> {
                 rt.handles.events.run_shell(target, id, command, visible);
             }
             Action::ReadPlan(agent) => self.read_plan(idx, agent),
-            Action::RunCommand { text, images } => self.run_command(idx, text, images),
+            Action::RunCommand { text, images } => {
+                let target = self.sessions[idx].app.selected_activation();
+                self.run_command(idx, target, text, images);
+            }
             Action::EditPlan(agent) => {
                 let rt = &mut self.sessions[idx];
                 if !rt.app.plan_edit_runs() {
@@ -312,7 +361,10 @@ impl EventLoop<'_> {
             Action::Btw(question, images) => {
                 self.sessions[idx].app.start_btw(question, images);
             }
-            Action::Suspend => self.hand_off_terminal(terminal::suspend),
+            Action::Suspend => {
+                self.store_drafts();
+                self.hand_off_terminal(terminal::suspend);
+            }
             Action::Bell => terminal::ring_bell(),
             Action::RefreshModels => {
                 let runtime = &self.sessions[idx];
@@ -337,11 +389,25 @@ impl EventLoop<'_> {
     }
 
     /// Runs keymap callback {id} pinned to the agent selected when the key was
-    /// pressed, so later focus changes do not retarget it.
+    /// pressed, so later focus changes do not retarget it. A dormant agent is
+    /// woken first when the callback asked for that.
     pub(super) fn run_keybind(&mut self, idx: usize, id: u64) {
+        let runtime = &self.sessions[idx];
+        let sleeping = runtime
+            .selected_input()
+            .filter(|input| input.lifecycle == AgentLifecycle::Dormant);
+        if let Some(input) = sleeping
+            && runtime.app.keybind_wakes_agent(id)
+        {
+            return self.wake_agent(idx, input.agent, WakeOperation::Keybind(id));
+        }
+        self.run_keybind_on(idx, id, runtime.app.selected_agent_id());
+    }
+
+    fn run_keybind_on(&mut self, idx: usize, id: u64, agent: Option<AgentId>) {
         self.sync_plan_forms();
         let runtime = &self.sessions[idx];
-        let target = runtime.app.selected_agent_id().map(|agent| KeymapTarget {
+        let target = agent.map(|agent| KeymapTarget {
             session_id: runtime.id().to_string(),
             agent,
         });

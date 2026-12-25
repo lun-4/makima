@@ -4,14 +4,12 @@
 //! until the reply lands.
 
 use std::collections::HashMap;
-use std::mem;
 use std::sync::Arc;
 
 use flume::TryRecvError;
 use makima_agent::AgentId;
 use makima_agent::journal::SessionJournalSnapshot;
-use makima_agent::message_labels::{ConfigSeq, MessageConfigs, RecordedConfig};
-use makima_domain::id::MakimaId;
+use makima_agent::message_labels::{ConfigSeq, JournalMark, MessageConfigs, RecordedConfig};
 use makima_domain::{ModelSelection, ModelSettings};
 use makima_lua::{LuaPort, MessageLabel, MessageLabelAgent, MessageLabelContext};
 use makima_providers::ModelReport;
@@ -28,14 +26,16 @@ struct PendingLabel {
 pub(crate) struct MessageLabels {
     lua: LuaPort,
     projection: Option<Arc<SessionJournalSnapshot>>,
-    /// The session and revision that `configs` are of.
-    observed: Option<(MakimaId, u64)>,
+    /// How far `configs` have read the journal.
+    observed: Option<JournalMark>,
     configs: MessageConfigs,
     /// `None` keeps the default: no policy, or it errored or returned nil.
     resolved: HashMap<LabelKey, Option<Arc<str>>>,
     pending: Vec<PendingLabel>,
-    /// Moves whenever a label on screen may have changed.
+    /// Moves whenever a label of any agent may have changed.
     version: u64,
+    /// Moves whenever a label of one agent may have changed.
+    agent_versions: HashMap<AgentId, u64>,
 }
 
 impl MessageLabels {
@@ -48,11 +48,13 @@ impl MessageLabels {
             resolved: HashMap::new(),
             pending: Vec::new(),
             version: 0,
+            agent_versions: HashMap::new(),
         }
     }
 
-    pub(crate) fn version(&self) -> u64 {
-        self.version
+    /// Moves whenever a label of {agent} may have changed.
+    pub(crate) fn version(&self, agent: AgentId) -> u64 {
+        self.version + self.agent_versions.get(&agent).copied().unwrap_or_default()
     }
 
     pub(crate) fn is_pending(&self) -> bool {
@@ -63,16 +65,27 @@ impl MessageLabels {
         &self.configs
     }
 
-    /// Re-projects message configs when the journal moved since the
-    /// last look.
+    /// Moves the message configs on when the journal moved since the last
+    /// look.
     pub(crate) fn observe(&mut self, projection: &Arc<SessionJournalSnapshot>) {
         self.hold(projection);
-        let moved = Some((projection.id, projection.revision));
-        if mem::replace(&mut self.observed, moved) == moved {
-            return;
+        let mark = JournalMark::from(&**projection);
+        let changed = match self.observed.replace(mark) {
+            Some(seen) if seen == mark => return,
+            Some(seen) => self.configs.update(seen, projection),
+            None => {
+                self.configs = MessageConfigs::project(projection);
+                None
+            }
+        };
+        match changed {
+            Some(agents) => {
+                for agent in agents {
+                    *self.agent_versions.entry(agent).or_default() += 1;
+                }
+            }
+            None => self.version += 1,
         }
-        self.configs = MessageConfigs::project(projection);
-        self.version += 1;
     }
 
     /// Lets go of the projection, so that whoever holds it can change it in

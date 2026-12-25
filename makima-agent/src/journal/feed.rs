@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use event_listener::EventListener;
 use futures_lite::future::{block_on, or, poll_once};
-use makima_storage::sessions::{SessionError, full_records};
+use makima_storage::sessions::{SessionError, SessionRecord, full_records};
 use makima_storage::store::{RecordPage, StoreError, WRITE_BATCH_BYTES};
 use serde_json::Value;
 use thiserror::Error;
@@ -35,9 +35,12 @@ pub enum JournalMessage<S = String, L = Arc<Record>> {
     },
     CaughtUp(Head),
     Live(L),
-    /// Everything up to this ord was sent, and is saved.
+    /// Everything up to this ord was sent, and is saved. `later` live records
+    /// were sent after it, so a subscriber that began before the session was
+    /// stored learns its place too.
     Saved {
         ord: u64,
+        later: u64,
     },
 }
 
@@ -87,22 +90,25 @@ struct JournalFeed {
 /// Where the records of a feed begin.
 struct FeedStart {
     snapshot: Arc<SessionJournalSnapshot>,
+    persistent: bool,
     /// With the ord of the first live record. Every record before it is
-    /// saved.
+    /// saved. `None` also while the store does not have the session yet.
     stored: Option<(SessionWriter, u64)>,
 }
 
 impl JournalFeed {
     /// Answers the ord after the last saved record once all records installed
     /// before this call are saved. `None` while an atomic write is under way:
-    /// its record may be stored already without being installed.
-    fn mark(&self) -> Option<Receipt> {
+    /// its record may be stored already without being installed. With the
+    /// number of those records that still wait here.
+    fn mark(&self) -> Option<(Receipt, u64)> {
         let _publication = self.journal.try_publication_read()?;
         let state = self.journal.lock();
         if SessionJournal::revision_pending(&state) {
             return None;
         }
-        state.writer.as_ref().map(SessionWriter::mark)
+        let waiting = self.records.len() as u64;
+        Some((state.writer.as_ref()?.mark(), waiting))
     }
 
     /// Pends for good once the journal is gone.
@@ -121,6 +127,9 @@ pub struct JournalSubscription {
     /// Records were sent that no mark covers yet.
     unmarked: bool,
     saving: Option<Receipt>,
+    /// Live records sent so far, and how many of them the last mark covers.
+    sent: u64,
+    covered: u64,
     /// Held back until every record installed before its mark was sent.
     saved: Option<u64>,
 }
@@ -178,18 +187,26 @@ impl JournalSubscription {
         if let Ok(record) = self.feed.records.try_recv() {
             return Some(self.live(record));
         }
-        self.saved.take().map(|ord| JournalMessage::Saved { ord })
+        let later = self.sent.saturating_sub(self.covered);
+        self.saved
+            .take()
+            .map(|ord| JournalMessage::Saved { ord, later })
     }
 
     fn live(&mut self, record: Arc<Record>) -> JournalMessage {
         self.unmarked = self.persistent;
+        self.sent += 1;
         JournalMessage::Live(record)
     }
 
     fn start_marking(&mut self) {
         if self.unmarked && self.saving.is_none() {
-            self.saving = self.feed.mark();
-            self.unmarked = self.saving.is_none();
+            let Some((saving, waiting)) = self.feed.mark() else {
+                return;
+            };
+            self.saving = Some(saving);
+            self.covered = self.sent + waiting;
+            self.unmarked = false;
         }
     }
 
@@ -221,8 +238,11 @@ impl SessionJournal {
         mut send: impl FnMut(JournalMessage),
     ) -> Result<JournalSubscription, SubscribeError> {
         let (feed, start) = self.watch().await?;
-        let FeedStart { snapshot, stored } = start;
-        let persistent = stored.is_some();
+        let FeedStart {
+            snapshot,
+            persistent,
+            stored,
+        } = start;
         let head = match stored {
             Some((writer, next_ord)) => replay(&writer, cursor, next_ord, pace, &mut send).await?,
             None => {
@@ -243,6 +263,8 @@ impl SessionJournal {
             persistent,
             unmarked: false,
             saving: None,
+            sent: 0,
+            covered: 0,
             saved: None,
         })
     }
@@ -267,15 +289,22 @@ impl SessionJournal {
             progress.await;
         };
         drop(publication);
+        let persistent = marked.is_some();
         let stored = match marked {
             Some((writer, mark)) => Some((writer, mark.await?.next_ord)),
             None => None,
-        };
+        }
+        .filter(|(_, next_ord)| *next_ord > 0);
         let feed = JournalFeed {
             journal: Arc::clone(self),
             records,
         };
-        Ok((feed, FeedStart { snapshot, stored }))
+        let start = FeedStart {
+            snapshot,
+            persistent,
+            stored,
+        };
+        Ok((feed, start))
     }
 
     /// Whether an agent revision waits for its write. Other entries without
@@ -295,6 +324,21 @@ impl SessionJournal {
         if self.persistent {
             state.unwritten.push(record);
             Self::emit_unwritten(state);
+        } else if !state.feeds.is_empty() {
+            Self::feed(state, record);
+        }
+    }
+
+    /// As [`Self::push_record`]. Every key changes the draft, so one that
+    /// still waits here for the writer is rewritten by the next of its chat.
+    pub(super) fn push_draft(&self, state: &mut JournalState, record: JournalSessionRecord) {
+        let rewritten = state.captured_unwritten == state.unwritten.len()
+            && state
+                .unwritten
+                .last_mut()
+                .is_some_and(|last| replace_draft(last, &record));
+        if !rewritten {
+            self.push_record(state, record);
         } else if !state.feeds.is_empty() {
             Self::feed(state, record);
         }
@@ -329,6 +373,37 @@ impl SessionJournal {
             .feeds
             .retain(|feed| feed.send(Arc::clone(&record)).is_ok());
     }
+}
+
+/// Makes {last} say what it and {next} say together, if both are of the draft
+/// of one chat.
+fn replace_draft(last: &mut JournalSessionRecord, next: &JournalSessionRecord) -> bool {
+    let (
+        SessionRecord::Draft {
+            agent: last_agent,
+            text: last_text,
+            images: last_images,
+            keeps_images: last_keeps,
+        },
+        SessionRecord::Draft {
+            agent,
+            text,
+            images,
+            keeps_images,
+        },
+    ) = (last, next)
+    else {
+        return false;
+    };
+    if last_agent != agent {
+        return false;
+    }
+    last_text.clone_from(text);
+    if !keeps_images {
+        last_images.clone_from(images);
+        *last_keeps = false;
+    }
+    true
 }
 
 /// Sends the stored records from {cursor} to {next_ord}. Starts over when the

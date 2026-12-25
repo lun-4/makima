@@ -487,15 +487,16 @@ fn a_draft_of_nothing_but_an_image_comes_back_every_time() {
     let harness = RuntimeHarness::new();
     let mut runtime = harness
         .ctx()
-        .spawn_runtime(harness.session(), None)
+        .spawn_runtime(harness.session_with_message(), None)
         .unwrap();
+    runtime.activate_deferred();
     let image = ImageSource::new(ImageMediaType::Png, "aW1n".into());
     runtime.app.input_box.attach_image(image);
     let id = runtime.id();
     for visit in 0..3 {
         assert!(runtime.app.leave_input().is_empty());
         runtime.app.refresh_session_projection();
-        assert!(runtime.app.has_content(), "visit {visit}");
+        assert!(runtime.app.state.projection.has_drafts(), "visit {visit}");
         smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
         let stored = AppSession::load(id, &harness.ctx().storage).unwrap();
         assert_eq!(stored.meta.draft_images.len(), 1, "visit {visit}");
@@ -513,7 +514,10 @@ fn a_draft_of_nothing_but_an_image_comes_back_every_time() {
     runtime.app.input_box.take_pending_images();
     runtime.app.persist_input();
     runtime.app.refresh_session_projection();
-    assert!(!runtime.app.has_content(), "the user took it back");
+    assert!(
+        !runtime.app.state.projection.has_drafts(),
+        "the user took it back"
+    );
 }
 
 #[test]
@@ -523,16 +527,18 @@ fn empty_history_replacement_restores_and_checkpoints_draft() {
     let harness = RuntimeHarness::new();
     let mut session = harness.session();
     session.meta.input_draft = Some(DRAFT.into());
+    session.set_parent(Some(ParentLink {
+        session: MakimaId::generate(),
+        message: None,
+    }));
     let mut runtime = harness.ctx().spawn_runtime(session, None).unwrap();
 
     assert!(!runtime.app.is_shown());
     runtime.activate_deferred();
     assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
 
-    assert_eq!(
-        runtime.app.state.projection.draft().map(Draft::text),
-        Some(DRAFT)
-    );
+    let draft = runtime.app.state.projection.draft(None);
+    assert_eq!(draft.map(Draft::text), Some(DRAFT));
     smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
     let stored = AppSession::load(runtime.id(), &harness.ctx().storage).unwrap();
     assert_eq!(stored.meta.input_draft.as_deref(), Some(DRAFT));
@@ -563,12 +569,27 @@ fn replacement_preserves_unsaved_input_history(reset: bool) {
     release_runtime(runtime);
 }
 
-#[test_case(false, false; "lua_send")]
-#[test_case(true, false; "typed_input")]
-#[test_case(true, true; "typed_input_cleared_while_waking")]
+/// What brings a dormant subagent back.
+#[derive(Clone, Copy, PartialEq)]
+enum Reactivation {
+    LuaSend,
+    TypedInput,
+    InputClearedWhileWaking,
+    WakingCommand,
+    WakingKey,
+}
+
+#[test_case(Reactivation::LuaSend, false; "lua_send")]
+#[test_case(Reactivation::TypedInput, false; "typed_input")]
+#[test_case(Reactivation::TypedInput, true; "typed_input_with_another_chat_in_front")]
+#[test_case(Reactivation::InputClearedWhileWaking, false; "typed_input_cleared_while_waking")]
+#[test_case(Reactivation::WakingCommand, false; "command_that_wakes_its_agent")]
+#[test_case(Reactivation::WakingCommand, true; "command_that_wakes_its_agent_with_another_chat_in_front")]
+#[test_case(Reactivation::WakingKey, false; "key_that_wakes_its_agent")]
+#[test_case(Reactivation::WakingKey, true; "key_that_wakes_its_agent_with_another_chat_in_front")]
 fn reactivation_persists_plan_fallback_before_first_provider_call(
-    typed: bool,
-    cleared_while_waking: bool,
+    by: Reactivation,
+    switched_while_waking: bool,
 ) {
     use makima_agent::manager::{AgentResidency, GraphLifecycle};
     use makima_agent::tools::ToolAudience;
@@ -578,11 +599,13 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
 
     const PLUGIN: &str = "tui-reactivation-fallback";
     const COMMAND: &str = "/reactivate-plan-child";
+    const ROOT_DRAFT: &str = "typed for the root meanwhile";
     const CHILD: &str = "saved-plan-child";
     const OBSERVED: &str = "reactivated child exposes read-only";
     const READ_ONLY: &str = "recovery_read_only";
     const PLAN: &str = "plan";
     const INPUT: &str = "continue the saved child";
+    const WAKING_COMMAND: &str = "/continue-this-agent";
 
     struct DiskConfigProvider {
         storage: StateDir,
@@ -735,24 +758,52 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                                 makima.notify("{OBSERVED}")
                             end,
                         }})
+                        local function continue(_, ctx)
+                            local agent = assert(ctx:agent())
+                            assert(agent:id() == "{child}" and agent:is_live())
+                            assert(agent:send(ctx, "{INPUT}", {{ when = "idle" }}))
+                        end
+                        makima.api.register_command({{
+                            name = "{WAKING_COMMAND}", tui_only = true, wakes_agent = true,
+                            handler = continue,
+                        }})
+                        makima.keymap.set("n", "<C-y>", continue, {{ wakes_agent = true }})
                         "#
                 ),
             )
             .unwrap();
             event_loop.sync_orchestration();
             assert!(received.is_empty());
-            if typed {
+            if by != Reactivation::LuaSend {
+                let port = port_on(&event_loop.ctx, host.event_handle());
                 let app = &mut event_loop.sessions[0].app;
                 app.active_chat = app.agent_chat_index[&child];
-                event_loop.handle_input(Event::Paste(INPUT.into()));
-                event_loop.handle_input(Event::Key(KeyEvent::new(
-                    KeyCode::Enter,
-                    KeyModifiers::NONE,
-                )));
-                assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), INPUT);
-                if cleared_while_waking {
+                app.lua_event_handle = port;
+                app.keymap_reader = host.keymap_reader();
+                if by == Reactivation::WakingKey {
+                    event_loop.handle_input(Event::Key(KeyEvent::new(
+                        KeyCode::Char('y'),
+                        KeyModifiers::CONTROL,
+                    )));
+                } else {
+                    let typed = match by {
+                        Reactivation::WakingCommand => WAKING_COMMAND,
+                        _ => INPUT,
+                    };
+                    event_loop.handle_input(Event::Paste(typed.into()));
+                    event_loop.handle_input(Event::Key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    )));
+                    assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), typed);
+                }
+                if by == Reactivation::InputClearedWhileWaking {
                     event_loop.handle_input(Event::Key(key::QUIT.to_key_event()));
                     assert!(event_loop.sessions[0].app.input_box.is_empty());
+                }
+                if switched_while_waking {
+                    event_loop.sessions[0].app.active_chat = 0;
+                    event_loop.handle_input(Event::Paste(ROOT_DRAFT.into()));
                 }
                 loop {
                     let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
@@ -768,6 +819,12 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                     if woke {
                         break;
                     }
+                }
+                if switched_while_waking {
+                    let app = &mut event_loop.sessions[0].app;
+                    assert_eq!(app.selected_agent_id(), Some(root));
+                    assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
+                    app.active_chat = app.agent_chat_index[&child];
                 }
                 event_loop.handle_input(Event::Key(key::UNDO.to_key_event()));
                 let app = &event_loop.sessions[0].app;
@@ -801,6 +858,8 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                 ));
             }
             let saved = received.recv_timeout(PUMP_TIMEOUT).unwrap().unwrap();
+            let sent = manager.full_history(child, true).unwrap();
+            assert_eq!(sent.last().unwrap().user_text(), Some(INPUT));
             let child_config = saved.scopes[&Some(child)].config.as_ref().unwrap();
             assert_eq!(child_config.mode.id, READ_ONLY);
             assert!(child_config.mode.restrict_write_to.is_none());
@@ -824,7 +883,10 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
             ));
             assert_eq!(
                 event_loop.sessions[0].app.selected_agent_id(),
-                Some(if typed { child } else { root })
+                Some(match by {
+                    Reactivation::LuaSend => root,
+                    _ => child,
+                })
             );
             manager.close_subtree(child).unwrap();
         },

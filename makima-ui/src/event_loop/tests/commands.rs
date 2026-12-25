@@ -2,7 +2,7 @@
 
 use makima_domain::{ModelSelectionPatch, ModelSettingsPatch, ThinkingConfig};
 use makima_providers::login::{
-    AuthMethod, AuthSpec, AuthStatus, InteractionRequest, InteractionService,
+    AuthMethod, AuthSpec, AuthState, AuthStatus, InteractionRequest, InteractionService,
 };
 use makima_providers::provider::{BoxFuture, unconfigured};
 use makima_providers::{
@@ -291,9 +291,14 @@ impl ProviderBackend for AskingBackend {
 
     fn auth_status(
         &self,
-        _: serde_json::Value,
-    ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-        None
+        _: Option<serde_json::Value>,
+    ) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        Box::pin(async {
+            Ok(AuthStatus {
+                state: AuthState::Configured,
+                detail: None,
+            })
+        })
     }
 
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {

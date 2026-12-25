@@ -2,7 +2,7 @@
 //! [`ask`](crate::ask), which is a request. Messages, outcomes and tool
 //! outputs travel in the JSON form the journal stores them in.
 
-use makima_domain::id::{AgentId, TurnId};
+use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::{ModelId, ModelSettings, Post};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -201,6 +201,14 @@ pub enum SessionEvent {
         messages: Vec<Value>,
     },
     SubagentClosed,
+    /// A turn repeats an earlier request, or gave that up: the history ends
+    /// after `last` for now, without that being saved. Absent when nothing is
+    /// left of it.
+    HistoryRewound {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last: Option<MakimaId>,
+        context_size: u32,
+    },
     Post(Post),
     ToolSnapshot {
         id: String,

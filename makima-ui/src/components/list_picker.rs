@@ -1,7 +1,7 @@
 use std::mem;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use makima_lua::normalize_key;
+use makima_lua::{WindowKind, WindowSize, normalize_key};
 use makima_match::{
     CompletionMatch, CompletionMatchOptions, CompletionRanking, compare_completion_matches,
     completion_match,
@@ -14,7 +14,7 @@ use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
 use crate::components::list_view::{SearchLine, highlighted_spans, no_matches_line};
-use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::components::picker::{Picker, PickerList};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::components::truncate::{self, ELLIPSIS};
@@ -31,6 +31,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+/// A held key repeats faster than this, and a hand is slower.
+const REPEAT_GAP: Duration = Duration::from_millis(120);
 const SEARCH_ROW: u16 = 1;
 const DETAIL_RIGHT_PAD: u16 = 1;
 const LABEL_PREFIX_WIDTH: usize = 2;
@@ -108,12 +110,15 @@ pub struct ListPicker<T> {
     scrollbar_hit: Option<ScrollbarHit>,
     row_hits: Vec<(Rect, usize)>,
     title: String,
-    max_visible: Option<u16>,
     footer: Option<Line<'static>>,
+    footer_room: u16,
     error_text: Option<String>,
     submit_keys: Vec<KeyEvent>,
     delete_key: Option<KeyEvent>,
     confirming_delete: Option<usize>,
+    /// The last press of the delete key since it deleted an item, until
+    /// another key comes.
+    last_delete_press: Option<Instant>,
 }
 
 struct FilteredItems {
@@ -130,6 +135,7 @@ struct State<T> {
     search: TextBuffer,
     scroll_offset: usize,
     viewport_height: usize,
+    size: WindowSize,
     inner_area: Rect,
     input_area: Rect,
     enabled: Option<Vec<bool>>,
@@ -154,6 +160,7 @@ impl<T: PickerItem> State<T> {
             search: TextBuffer::new(String::new()),
             scroll_offset: 0,
             viewport_height: 20,
+            size: WindowSize::new(WindowKind::List),
             inner_area: Rect::default(),
             input_area: Rect::default(),
             enabled: None,
@@ -450,22 +457,25 @@ impl<T: PickerItem> ListPicker<T> {
             scrollbar_hit: None,
             row_hits: Vec::new(),
             title: String::new(),
-            max_visible: None,
             footer: None,
+            footer_room: 0,
             error_text: None,
             submit_keys: Vec::new(),
             delete_key: None,
             confirming_delete: None,
+            last_delete_press: None,
         }
-    }
-
-    pub fn with_max_visible(mut self, max: u16) -> Self {
-        self.max_visible = Some(max);
-        self
     }
 
     pub fn with_footer_line(mut self, line: Line<'static>) -> Self {
         self.footer = Some(line);
+        self
+    }
+
+    /// Sizes the window for a footer of {rows} lines, for one that changes with
+    /// the selection.
+    pub fn with_footer_room(mut self, rows: u16) -> Self {
+        self.footer_room = rows;
         self
     }
 
@@ -476,6 +486,13 @@ impl<T: PickerItem> ListPicker<T> {
 
     pub fn with_delete_key(mut self, key: KeyEvent) -> Self {
         self.delete_key = Some(key);
+        self
+    }
+
+    /// For a picker that replaces `previous`, which may have closed on a
+    /// delete whose key is still held.
+    pub fn after(mut self, previous: &Self) -> Self {
+        self.last_delete_press = previous.last_delete_press;
         self
     }
 
@@ -613,13 +630,17 @@ impl<T: PickerItem> ListPicker<T> {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction<T> {
+        self.handle_key_at(key, Instant::now())
+    }
+
+    pub(super) fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> PickerAction<T> {
         if self.state.is_none() {
             return PickerAction::Close;
         }
-        self.handle_ready_key(key)
+        self.handle_ready_key(key, now)
     }
 
-    fn handle_ready_key(&mut self, key: KeyEvent) -> PickerAction<T> {
+    fn handle_ready_key(&mut self, key: KeyEvent, now: Instant) -> PickerAction<T> {
         let s = self
             .state
             .as_mut()
@@ -634,9 +655,16 @@ impl<T: PickerItem> ListPicker<T> {
             .as_ref()
             .is_some_and(|k| key_matches(key, k))
         {
-            if let Some(sel) = s.selected_item_index() {
+            // The first repeat of a held key comes after a pause, so it looks
+            // like a new press. The one after it takes the arming back.
+            if let Some(last) = &mut self.last_delete_press
+                && now.duration_since(mem::replace(last, now)) < REPEAT_GAP
+            {
+                self.confirming_delete = None;
+            } else if let Some(sel) = s.selected_item_index() {
                 if self.confirming_delete == Some(sel) {
                     self.confirming_delete = None;
+                    self.last_delete_press = Some(now);
                     return PickerAction::Delete(sel);
                 }
                 self.confirming_delete = Some(sel);
@@ -644,6 +672,7 @@ impl<T: PickerItem> ListPicker<T> {
             return PickerAction::Consumed;
         }
         self.confirming_delete = None;
+        self.last_delete_press = None;
         if key::DELETE_WORD.matches(key) {
             s.search.remove_word_before_cursor();
             s.update_search_and_clamp();
@@ -848,8 +877,8 @@ impl<T: PickerItem> ListPicker<T> {
                 area,
                 s,
                 &self.title,
-                self.max_visible,
                 footer,
+                self.footer_room,
                 self.error_text.as_deref(),
                 now,
             ),
@@ -1006,8 +1035,8 @@ fn render_ready<T: PickerItem>(
     area: Rect,
     s: &mut State<T>,
     title: &str,
-    max_visible: Option<u16>,
     footer: Vec<Line<'static>>,
+    footer_room: u16,
     error_text: Option<&str>,
     now: &ClockSample,
 ) -> (Rect, Option<ScrollbarHit>, Vec<(Rect, usize)>) {
@@ -1015,30 +1044,25 @@ fn render_ready<T: PickerItem>(
     let content_rows = if s.filtered().is_empty() {
         1
     } else {
-        let rows = saturating_u16(visual_rows_in_range(
+        saturating_u16(visual_rows_in_range(
             s.filtered(),
             &s.items,
             0,
             s.filtered().len(),
-        ));
-        match max_visible {
-            Some(max) => rows.min(max),
-            None => rows,
-        }
+        ))
     };
     let error_rows = error_text.is_some() as u16;
     let modal = Modal {
         title,
-        size: ModalSize::PICKER,
+        size: &mut s.size,
     };
     let (popup, inner) = modal.render(
         frame,
         area,
         content_rows
             .saturating_add(SEARCH_ROW)
-            .saturating_add(footer_rows)
-            .saturating_add(error_rows)
-            .min(area.height.saturating_sub(CHROME_LINES)),
+            .saturating_add(footer_rows.max(footer_room))
+            .saturating_add(error_rows),
     );
     let footer_rows = footer_rows.min(inner.height.saturating_sub(SEARCH_ROW + error_rows));
     let viewport_h = inner
@@ -1488,6 +1512,33 @@ mod tests {
         assert_eq!(picker.content_len(), Some(u16::MAX));
         assert!(picker.scrollbar_hit.is_some());
         assert_eq!(ready_state(&picker).items.len(), count);
+    }
+
+    #[test]
+    fn a_list_grows_but_never_shrinks_until_it_opens_again() {
+        const TITLE: &str = " Test ";
+        let entries = |count: usize| vec!["entry".to_owned(); count];
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).unwrap();
+        let mut height = |picker: &mut ListPicker<String>| {
+            let mut popup = Rect::default();
+            terminal
+                .draw(|frame| popup = picker.view(frame, frame.area()))
+                .unwrap();
+            popup.height
+        };
+        let mut picker = ListPicker::new();
+        picker.open(entries(2), TITLE);
+        assert_eq!(height(&mut picker), 20);
+        picker.replace_items(entries(25));
+        assert_eq!(height(&mut picker), 28);
+        picker.handle_paste("no such entry");
+        assert_eq!(height(&mut picker), 28);
+        picker.replace_items(entries(1));
+        assert_eq!(height(&mut picker), 28);
+        picker.open(entries(200), TITLE);
+        assert_eq!(height(&mut picker), 35);
+        picker.open(entries(2), TITLE);
+        assert_eq!(height(&mut picker), 20);
     }
 
     #[test_case(false; "wheel")]

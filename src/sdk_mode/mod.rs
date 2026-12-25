@@ -8,6 +8,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, BufRead, Write};
+use std::iter;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -55,8 +56,8 @@ use makima_commands::{
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{
-    BoundHeadless, Discovery, HeadlessServices, ModelCatalog, PinnedCommandHost,
-    PinnedCommandTarget, TrustedTarget,
+    ACTIVE_DISCOVERY_BOUND, AUTH_CHECK_BOUND, BoundHeadless, Discovery, HeadlessServices,
+    ModelCatalog, PinnedCommandHost, PinnedCommandTarget, TrustedTarget,
 };
 #[cfg(test)]
 use makima_lua::session_snapshot::HeadlessObserver;
@@ -480,7 +481,8 @@ impl SdkRuntime {
         // An explicit mode supersedes ambient YOLO but must not seed the policy checked on resume.
         permissions_config.yolo = cli.permission_mode.is_none() && yolo;
         let providers = &params.providers;
-        let catalog = ModelCatalog::offline(Arc::clone(providers), &params.model_policy);
+        let catalog = ModelCatalog::new(Arc::clone(providers), Arc::clone(&params.model_policy));
+        catalog.check_auth(AUTH_CHECK_BOUND).await;
         let mut services = SdkServices {
             lua: HeadlessServices::new("SDK", &catalog, params.lua_handle.clone())
                 .ignore_stream_closed(),
@@ -522,7 +524,7 @@ impl SdkRuntime {
                     skip_startup_if_children_continue: false,
                 },
                 options: params.session_options.clone(),
-                model_options: catalog.snapshot(),
+                model_options: catalog.listed(),
                 prepare: headless::default_preparation(Arc::clone(providers)),
                 services: &mut services,
             },
@@ -656,11 +658,10 @@ impl SdkRuntime {
                 self.commands.target.clone(),
             ),
         ]);
-        *self.discovery.lock_unpoisoned() = Some(self.catalog.discover(
-            Arc::clone(&params.model_policy),
-            params.model.id.provider.to_string(),
-            |_| {},
-        ));
+        *self.discovery.lock_unpoisoned() = Some(
+            self.catalog
+                .discover(params.model.id.provider.to_string(), |_| {}),
+        );
         self.bound.start(&self.handle);
     }
 
@@ -1674,8 +1675,9 @@ fn handle_control_request(
             }
         }
         InboundControlRequestType::SetModel => {
+            let requested = cr.request.extra.get("model");
             let current = coordinator.read().model();
-            match resolve_set_model(cr.request.extra.get("model"), current, &catalog.snapshot()) {
+            match smol::block_on(requested_model(requested, current, catalog)) {
                 Some(model) => match smol::block_on(coordinator.set_model(model.into())) {
                     Ok(_) => writer.emit_control_response(&cr.request_id, ok, None),
                     Err(error) => {
@@ -1692,6 +1694,36 @@ fn handle_control_request(
             None,
             Some(format!("unsupported: {subtype}")),
         ),
+    }
+}
+
+/// The model a `set_model` request names. A bare id is looked up on the
+/// provider in use first, whatever its auth check says, then in the list. One
+/// nobody lists may belong to a provider whose auth check is still running,
+/// so it is looked up again once that lands. The wait holds the input loop,
+/// hence only then.
+async fn requested_model(
+    model_val: Option<&Value>,
+    current: Option<ModelId>,
+    catalog: &ModelCatalog,
+) -> Option<ModelId> {
+    // Taken before the first lookup, or a check landing in between is missed.
+    let pending = catalog.pending_checks(ACTIVE_DISCOVERY_BOUND);
+    let in_use: Vec<_> = current
+        .iter()
+        .flat_map(|model| iter::once(model.clone()).chain(catalog.models_of(&model.provider)))
+        .collect();
+    let resolve = || {
+        let named_in = |known: &[ModelId]| resolve_set_model(model_val, current.clone(), known);
+        named_in(&in_use).or_else(|| named_in(&catalog.listed()))
+    };
+    let resolved = resolve();
+    match pending {
+        Some(landed) if resolved.is_none() && model_val.is_some_and(Value::is_string) => {
+            landed.await;
+            resolve()
+        }
+        _ => resolved,
     }
 }
 

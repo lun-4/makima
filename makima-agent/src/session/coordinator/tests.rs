@@ -12,7 +12,7 @@ use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::{LocalTools, NullProvider, ToolRegistry};
 use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
-use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
+use makima_domain::{ModelSelectionPatch, ModelSettingsPatch, ThinkingLevels};
 use makima_providers::Effort;
 use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
@@ -50,6 +50,7 @@ fn test_model(spec: &str) -> Model {
     }
     if spec != CAPABLE_MODEL && spec != FAST_TIER_TARGET {
         model.thinking_support = Some(ThinkingSupport::No);
+        model.thinking_levels = Some(ThinkingLevels::default());
     }
     model
 }
@@ -3065,6 +3066,13 @@ fn model_change_clamps_unsupported_settings(
             assert!(!settings.fast);
         } else {
             assert_eq!(settings.thinking, ThinkingConfig::Off);
+            assert!(
+                value(id)
+                    .definition
+                    .values
+                    .iter()
+                    .all(|value| value.value.as_ref() == THINKING_OFF)
+            );
         }
         coordinator.close().await.unwrap();
     });
@@ -3242,10 +3250,16 @@ fn discovered_models_wait_for_a_held_change_instead_of_being_dropped() {
         let lease = coordinator
             .reserve_transaction(CheckpointPublication::default())
             .unwrap();
-        let mut update = Box::pin(
-            coordinator.update_model_values(vec![ModelId::parse(DISCOVERED_MODEL).unwrap()]),
-        );
+        let read = AtomicBool::new(false);
+        let mut update = Box::pin(coordinator.update_model_values(|| {
+            read.store(true, Ordering::SeqCst);
+            vec![ModelId::parse(DISCOVERED_MODEL).unwrap()]
+        }));
         assert!(futures_lite::future::poll_once(&mut update).await.is_none());
+        assert!(
+            !read.load(Ordering::SeqCst),
+            "a list read before its turn can be stale by then"
+        );
         drop(lease);
         let snapshot = update.await.unwrap();
         let definition = snapshot
@@ -3266,7 +3280,7 @@ fn model_discovery_checkpoint_failure_preserves_definition() {
         let before = coordinator.read().options();
         assert!(
             coordinator
-                .update_model_values(vec![ModelId::new("ollama", "discovered")])
+                .update_model_values(|| vec![ModelId::new("ollama", "discovered")])
                 .await
                 .is_err()
         );

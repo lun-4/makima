@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use makima_config::UiConfig;
 use makima_domain::id::MakimaId;
-use makima_lua::session_host::Refusal;
+use makima_lua::session_host::{Refusal, reopen};
 use makima_lua::{
     CloseReason, Closed, OpenParams, OpenReason, OpenSession, SessionRequest, SessionRow, UiReply,
 };
@@ -76,9 +76,10 @@ impl SessionReplacementKind {
             ),
             Self::Linked { id, .. } => (OpenSession::Linked { id: *id }, OpenReason::Tab),
             Self::Planning { id } => (OpenSession::Stored { id: *id }, OpenReason::Planning),
-            // Also one that looks blank: a session is stored once it is open, and
-            // the worker may have saved what this client never heard of.
-            Self::Restarted => (OpenSession::Stored { id: current }, OpenReason::Restart),
+            Self::Restarted => (
+                reopen(&runtime.app.session_projection()),
+                OpenReason::Restart,
+            ),
         };
         OpenParams {
             session,
@@ -240,7 +241,9 @@ impl EventLoop<'_> {
         let internal_tx = self.internal_tx.clone();
         let start = Arc::clone(&self.start_worker);
         let stored = match params.session {
-            OpenSession::Stored { id } => self.daemon.clone().zip(Some(id)),
+            OpenSession::Stored { id } | OpenSession::Unsaved { id, .. } => {
+                self.daemon.clone().zip(Some(id))
+            }
             OpenSession::New { .. } | OpenSession::Linked { .. } => None,
         };
         let ui_config = self.sessions[self.focused].ctx.ui_config.clone();
@@ -277,7 +280,9 @@ impl EventLoop<'_> {
     pub(super) fn open_at(&mut self, target: RuntimeTarget, mut params: OpenParams) {
         let session = match &params.session {
             OpenSession::New { .. } => None,
-            OpenSession::Stored { id } | OpenSession::Linked { id } => Some(*id),
+            OpenSession::Stored { id }
+            | OpenSession::Unsaved { id, .. }
+            | OpenSession::Linked { id } => Some(*id),
         };
         let restarts = matches!(
             target.place,
@@ -448,8 +453,7 @@ impl EventLoop<'_> {
     pub(super) fn blank_and_idle(&self, idx: usize) -> bool {
         let session = &self.sessions[idx];
         session.quiescent()
-            && !session.app.has_content()
-            && session.app.state.projection.posts.is_empty()
+            && session.app.is_blank()
             && session.app.input_box.buffer.value().is_empty()
             && !session.app.has_images()
             && !session.app.is_sending()
@@ -514,6 +518,7 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn set_focused(&mut self, next: usize) {
+        self.sessions[self.focused].app.persist_input();
         if next != self.focused
             && let Some(title) = &self.sessions[next].window_title
         {

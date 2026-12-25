@@ -614,7 +614,7 @@ impl JobStore {
         }
     }
 
-    fn kill_all(&mut self) {
+    pub(crate) fn kill_all(&mut self) {
         for job in self.jobs.values_mut() {
             kill_job(job);
         }

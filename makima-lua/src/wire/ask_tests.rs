@@ -271,6 +271,7 @@ fn every_permission_answer_crosses(wire: bool) {
 #[test_case(json!({ "answers": [["a"]] }); "single")]
 #[test_case(json!({ "answers": [["a", "b"], []] }); "multi_and_skipped")]
 #[test_case(json!({ "answers": [["typed\nby hand"]] }); "own_answer")]
+#[test_case(json!({ "answers": [["a"]], "feedback": "not yet\nplan first" }); "feedback")]
 #[test_case(json!({ "dismissed": true }); "dismissed")]
 fn a_question_gets_the_answer_as_it_was_given(answer: Value) {
     let (host, session) = (Host::new(true), Session::new());

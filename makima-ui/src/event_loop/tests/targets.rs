@@ -3,6 +3,7 @@ use crate::BUNDLE;
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::model_id;
 use makima_lua::{CompleteParams, Loopback};
+use makima_providers::test_util::offline_models;
 use makima_providers::{ModelSelectionPatch, ModelSettingsPatch, PreparedProvider};
 use test_case::test_case;
 
@@ -474,12 +475,8 @@ fn session_prompt_rejects_empty_input_without_admission() {
 fn model_spec_requests_follow_the_pinned_target_policy() {
     const ALLOWED: &str = "anthropic/claude-opus-4-6";
     const EXCLUDED: &str = "openai/gpt-5";
-    with_event_loop(|event_loop| {
-        event_loop
-            .ctx
-            .catalog
-            .models()
-            .store(Some(Arc::new(vec![model_id(ALLOWED), model_id(EXCLUDED)])));
+    let providers = Arc::new(offline_models(&[ALLOWED, EXCLUDED]));
+    with_event_loop_providers(providers, |event_loop| {
         limit_models(
             event_loop,
             0,
@@ -897,7 +894,9 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                 .run_builtin(BuiltinAction::ModelPicker);
         }
     };
-    with_event_loop(|event_loop| {
+    let root_model = crate::components::test_model().id.to_string();
+    let providers = Arc::new(offline_models(&[&root_model, CHILD_MODEL, NEXT_MODEL]));
+    with_event_loop_providers(providers, |event_loop| {
         let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
         set_preparer(
             &event_loop.ctx,
@@ -971,11 +970,6 @@ fn model_picker_keeps_admitted_child_through_confirmation(
         select_child_chat(event_loop, child, CHILD_CHAT);
         let root_model = event_loop.sessions[0].app.root_config().model.id.clone();
         assert_ne!(root_model, model_id(CHILD_MODEL));
-        event_loop.ctx.catalog.models().store(Some(Arc::new(vec![
-            root_model.clone(),
-            model_id(CHILD_MODEL),
-            model_id(NEXT_MODEL),
-        ])));
         event_loop.sync_orchestration();
         open_picker(event_loop);
         if close_before_open {

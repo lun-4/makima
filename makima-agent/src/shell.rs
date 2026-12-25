@@ -143,6 +143,11 @@ pub struct ShellOutput {
     pub is_error: bool,
 }
 
+/// How the message starts that tells the model about a `!` {command}.
+pub fn shell_message_start(command: &str) -> String {
+    format!("I ran: $ {command}\n")
+}
+
 impl AgentRef {
     /// Runs an explicit user command. Both forms report output to the caller;
     /// only `visible` commands add their result to the next user turn.
@@ -173,7 +178,8 @@ impl AgentRef {
             };
         if visible {
             let label = if is_error { "Error" } else { "Output" };
-            actor.record_preamble(format!("I ran: $ {command}\n\n{label}:\n{output}"))?;
+            let start = shell_message_start(command);
+            actor.record_preamble(format!("{start}\n{label}:\n{output}"))?;
             let journal = self.manager().journal();
             if journal.has_writer() {
                 journal.flush().await.map_err(ShellError::Persistence)?;

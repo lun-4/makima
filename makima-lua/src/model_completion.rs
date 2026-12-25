@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
 use makima_agent::command::resolve_model;
 use makima_commands::{
     ArgumentValue, CancellationToken, CommandCompletion, CommandFuture, CompletionContext,
@@ -10,14 +9,12 @@ use makima_commands::{
 };
 use makima_providers::{ModelCapabilities, ModelId, ModelOption};
 
-use crate::model_capabilities::ModelCapabilityCache;
-use crate::orchestration::PinnedCommandTarget;
+use crate::orchestration::{ModelCatalog, PinnedCommandTarget};
 
 /// Completes model specs, then `key=value` options the named model supports,
 /// or the agent's current model when none is named.
 pub struct ModelArgSource {
-    models: Arc<ArcSwapOption<Vec<ModelId>>>,
-    capabilities: Arc<ModelCapabilityCache>,
+    catalog: ModelCatalog,
     scope: Scope,
 }
 
@@ -29,13 +26,9 @@ enum Scope {
 }
 
 impl ModelArgSource {
-    pub fn new(
-        models: Arc<ArcSwapOption<Vec<ModelId>>>,
-        capabilities: Arc<ModelCapabilityCache>,
-    ) -> Self {
+    pub fn new(catalog: ModelCatalog) -> Self {
         Self {
-            models,
-            capabilities,
+            catalog,
             scope: Scope::Any,
         }
     }
@@ -57,18 +50,11 @@ impl CommandCompletion for ModelArgSource {
             Scope::Agent(agent) => agent.clone().filter(|agent| agent.validate().is_ok()),
         };
         let unconstrained = matches!(self.scope, Scope::Any);
-        let allowed: Vec<ModelId> = self.models.load_full().map_or_else(Vec::new, |models| {
-            models
-                .iter()
-                .filter(|model| {
-                    unconstrained
-                        || target
-                            .as_ref()
-                            .is_some_and(|target| target.template.model_policy.allows(model))
-                })
-                .cloned()
-                .collect()
-        });
+        let allowed: Vec<ModelId> = match &target {
+            Some(target) => target.template.listed_models(),
+            None if unconstrained => self.catalog.listed(),
+            None => Vec::new(),
+        };
         let own_argument = context.preceding_arguments.iter().find(|argument| {
             context
                 .argument_name
@@ -147,13 +133,15 @@ impl CommandCompletion for ModelArgSource {
             .as_ref()
             .and_then(|target| target.actor().ok()?.effective_config())
             .map(|config| ModelCapabilities::from(&config.model));
-        let cache = Arc::clone(&self.capabilities);
+        let cache = self.catalog.capabilities();
         Box::pin(async move {
             let capabilities = match named_model {
                 Some(name) => {
                     let model = match name {
                         ModelName::Id(model) => allowed.contains(&model).then_some(model),
-                        ModelName::Query { query } => resolve_model(&query, &allowed, &[]).ok(),
+                        ModelName::Query { query } => {
+                            resolve_model(&query, &allowed, &[], &[]).ok()
+                        }
                     };
                     match model {
                         Some(model)
@@ -169,14 +157,14 @@ impl CommandCompletion for ModelArgSource {
                 None => current,
             };
             for option in candidates {
-                let supported = match capabilities {
-                    Some(capabilities) => capabilities.supports(option),
-                    None => unconstrained,
+                let presets = match &capabilities {
+                    Some(capabilities) if capabilities.supports(option) => {
+                        capabilities.presets(option)
+                    }
+                    None if unconstrained => option.presets().to_vec(),
+                    _ => continue,
                 };
-                if !supported {
-                    continue;
-                }
-                items.extend(option.presets().iter().map(|value| {
+                items.extend(presets.into_iter().map(|value| {
                     let insertion: Arc<str> = Arc::from(format!("{}={value}", option.key()));
                     CompletionItem {
                         label: Arc::clone(&insertion),
@@ -208,17 +196,19 @@ mod tests {
         TargetCapabilities, TargetHandle,
     };
     use makima_domain::ModelPolicy;
+    use makima_providers::test_util::offline_models;
     use makima_providers::{MODEL_FAST_KEY, MODEL_THINKING_KEY};
     use test_case::test_case;
 
     use super::*;
-    use crate::model_capabilities::test_support::{ALL_OPTIONS, THINKING_ONLY, seeded};
+    use crate::model_capabilities::test_support::{ALL_OPTIONS, THINKING_ONLY, high_only, seeded};
     use crate::orchestration::TrustedTarget;
 
     const THINKING_ONLY_MODEL: &str = "zai/glm-5";
 
-    fn model_id(spec: &str) -> ModelId {
-        ModelId::parse(spec).unwrap()
+    fn catalog(models: &[&str], resolved: &[(&str, ModelCapabilities)]) -> ModelCatalog {
+        ModelCatalog::new(Arc::new(offline_models(models)), Arc::default())
+            .with_capabilities_for_test(seeded(resolved))
     }
 
     struct NoBehavior;
@@ -300,16 +290,13 @@ mod tests {
         thinking: bool,
         fast: bool,
     ) {
-        let source = ModelArgSource::new(
-            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![
-                model_id("openai/gpt-5"),
-                model_id(THINKING_ONLY_MODEL),
-            ])))),
-            seeded(&[
+        let source = ModelArgSource::new(catalog(
+            &["openai/gpt-5", THINKING_ONLY_MODEL],
+            &[
                 ("openai/gpt-5", ALL_OPTIONS),
                 (THINKING_ONLY_MODEL, THINKING_ONLY),
-            ]),
-        );
+            ],
+        ));
         let session = session(model_command(), source);
         let CompletionResult::Items(items) = smol::block_on(session.complete(
             Arc::from(input),
@@ -372,6 +359,11 @@ mod tests {
         let root =
             smol::block_on(manager.create_root(Vec::new(), None, Box::new(IdleBackend))).unwrap();
         let mut template = makima_agent::tools::cli_tool_ctx(std::env::current_dir().unwrap());
+        template.providers = Arc::new(offline_models(&[
+            "openai/gpt-5",
+            THINKING_ONLY_MODEL,
+            "disallowed/model",
+        ]));
         template.model_policy = Arc::new(
             ModelPolicy::new(&["openai/gpt-5".into(), THINKING_ONLY_MODEL.into()], &[]).unwrap(),
         );
@@ -380,17 +372,13 @@ mod tests {
             template,
         })
         .unwrap();
-        ModelArgSource::new(
-            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![
-                model_id("openai/gpt-5"),
-                model_id(THINKING_ONLY_MODEL),
-                model_id("disallowed/model"),
-            ])))),
-            seeded(&[
+        ModelArgSource::new(catalog(
+            &[],
+            &[
                 ("openai/gpt-5", ALL_OPTIONS),
-                (THINKING_ONLY_MODEL, THINKING_ONLY),
-            ]),
-        )
+                (THINKING_ONLY_MODEL, high_only()),
+            ],
+        ))
         .for_agent(Some(agent))
     }
 
@@ -458,16 +446,9 @@ mod tests {
                 "policy-filtered spec leaked for {arguments:?}"
             );
         }
-        // Named thinking-only model must not offer fast presets.
+        // A named thinking-only model offers its own levels and no fast presets.
         let named = complete_insertions(&session_b, "zai/glm-5 ", "", 0);
-        assert!(
-            !named.iter().any(|item| item.starts_with("fast=")),
-            "{named:?}"
-        );
-        assert!(
-            named.iter().any(|item| item.starts_with("thinking=")),
-            "{named:?}"
-        );
+        assert_eq!(named, ["thinking=high", "thinking=off"]);
     }
 
     #[test]

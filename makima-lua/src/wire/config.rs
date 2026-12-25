@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use makima_agent::{AgentMode, EffectiveAgentConfig, ModeId};
+use makima_domain::ThinkingLevels;
 use makima_protocol::config;
 use makima_protocol::model::{FastSupport as WireFast, ThinkingSupport as WireThinking};
 use makima_providers::model::FastSupport;
@@ -30,6 +31,7 @@ pub struct ShownModel {
     pub id: ModelId,
     pub context_window: u32,
     pub thinking: Option<ThinkingSupport>,
+    pub thinking_levels: Option<ThinkingLevels>,
     pub fast: Option<FastSupport>,
     pub vision: bool,
     pub image_limits: ImageLimits,
@@ -54,6 +56,7 @@ impl ShownModel {
     pub fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             thinking: self.thinking.unwrap_or(ThinkingSupport::No),
+            thinking_levels: self.thinking_levels.clone(),
             fast: self.supports_fast(),
         }
     }
@@ -92,6 +95,7 @@ impl From<&Model> for ShownModel {
             id: model.id.clone(),
             context_window: model.context_window,
             thinking: model.thinking_support,
+            thinking_levels: model.thinking_levels.clone(),
             fast: model.fast_support,
             vision: model.supports_vision(),
             image_limits: model.image_limits.clone(),
@@ -138,6 +142,7 @@ impl From<ShownConfig> for config::AgentConfig {
                     id,
                     context_window,
                     thinking,
+                    thinking_levels,
                     fast,
                     vision,
                     image_limits,
@@ -159,6 +164,7 @@ impl From<ShownConfig> for config::AgentConfig {
                     ThinkingSupport::Yes => WireThinking::Yes,
                     ThinkingSupport::Required => WireThinking::Required,
                 }),
+                thinking_levels,
                 fast: fast.map(|fast| match fast {
                     FastSupport::Pending => WireFast::Pending,
                     FastSupport::Supported => WireFast::Supported,
@@ -192,6 +198,7 @@ impl From<config::AgentConfig> for ShownConfig {
                     id,
                     context_window,
                     thinking,
+                    thinking_levels,
                     fast,
                     vision,
                     image_limits,
@@ -217,6 +224,7 @@ impl From<config::AgentConfig> for ShownConfig {
                     WireThinking::Yes => ThinkingSupport::Yes,
                     WireThinking::Required => ThinkingSupport::Required,
                 }),
+                thinking_levels,
                 fast: fast.map(|fast| match fast {
                     WireFast::Pending => FastSupport::Pending,
                     WireFast::Supported => FastSupport::Supported,
@@ -245,6 +253,7 @@ mod tests {
     use std::sync::Arc;
 
     use makima_agent::{AgentMode, ModeId};
+    use makima_domain::ThinkingLevels;
     use makima_protocol::config::AgentConfig;
     use makima_providers::model::FastSupport;
     use makima_providers::{
@@ -268,6 +277,11 @@ mod tests {
                 id: ModelId::new("test", "model"),
                 context_window: 1000,
                 thinking: Some(ThinkingSupport::Required),
+                thinking_levels: Some(ThinkingLevels {
+                    high: ThinkingConfig::Budget(6_400),
+                    max_budget: Some(32_000),
+                    ..ThinkingLevels::default()
+                }),
                 fast: Some(FastSupport::Pending),
                 vision: true,
                 image_limits: ImageLimits {

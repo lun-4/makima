@@ -68,7 +68,7 @@ use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::ModelSettings;
 use makima_providers::provider::Provider;
 use makima_providers::{
-    Invocation, Model, ModelInfo, ModelTiers, ProviderRegistry, RequestDelivery,
+    Invocation, Model, ModelId, ModelInfo, ModelTiers, ProviderRegistry, RequestDelivery,
 };
 
 pub struct DescriptionContext<'a> {
@@ -679,6 +679,11 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// The models this agent may switch to now.
+    pub fn listed_models(&self) -> Vec<ModelId> {
+        self.providers.listed_models(&self.model_policy)
+    }
+
     /// Removes handler-only provenance while preserving the answering request's
     /// dispatch allowlist for nested calls within that request.
     pub fn clear_tool_claim(&mut self) {

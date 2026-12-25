@@ -16,12 +16,13 @@ use unicode_width::UnicodeWidthStr;
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::list_view::{ListViewport, SearchLine};
-use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
+use crate::components::modal::{CHROME_LINES, Modal};
 use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16};
 use crate::components::truncate::{ELLIPSIS, ellipsize_end};
 use crate::components::{hint_line, is_ctrl};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
+use makima_lua::{WindowKind, WindowSize};
 
 use super::compose::Field;
 use super::qr;
@@ -446,7 +447,7 @@ impl Above {
             } => {
                 let modal = Modal {
                     title,
-                    size: ModalSize::PICKER,
+                    size: &mut WindowSize::new(WindowKind::Dialog),
                 };
                 let (_, inner) = modal.render(frame, area, 3);
                 let t = theme::current();
@@ -478,11 +479,11 @@ impl Above {
 fn boxed(frame: &mut Frame, area: Rect, title: &str, text: &[String], hint: &[(&str, &str)]) {
     let modal = Modal {
         title,
-        size: ModalSize::PICKER,
+        size: &mut WindowSize::new(WindowKind::Dialog),
     };
     let lines: Vec<Line> = text.iter().map(|line| Line::raw(line.clone())).collect();
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let wrapped = saturating_u16(text.line_count(modal.inner_width(area)));
+    let wrapped = saturating_u16(text.line_count(Modal::inner_width(area)));
     let (_, inner) = modal.render(frame, area, wrapped + CHROME_LINES);
     let foot = Rect {
         y: inner.bottom().saturating_sub(1),

@@ -1,12 +1,12 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
-use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::components::streaming_content::StreamingContent;
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use makima_lua::AsideNews;
+use makima_lua::{AsideNews, WindowKind, WindowSize};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -16,7 +16,6 @@ use crate::repaint::{Cadence, Dirty};
 
 const TITLE: &str = " /btw ";
 const H_PAD: u16 = 2;
-const SIZE: ModalSize = ModalSize::PICKER;
 
 pub struct BtwModal {
     open: bool,
@@ -134,8 +133,7 @@ impl BtwModal {
         }
 
         let theme = theme::current();
-        let padded_width = (area.width as u32 * SIZE.width_percent as u32 / 100)
-            .saturating_sub((CHROME_LINES + H_PAD * 2) as u32) as u16;
+        let padded_width = Modal::inner_width(area).saturating_sub(H_PAD * 2);
 
         let mut lines: Vec<Line> = Vec::new();
         lines.push(Line::from(Span::styled(
@@ -154,13 +152,9 @@ impl BtwModal {
         );
         let modal = Modal {
             title: TITLE,
-            size: SIZE,
+            size: &mut WindowSize::new(WindowKind::Dialog),
         };
-        let (popup, inner) = modal.render(
-            frame,
-            area,
-            total.min(area.height.saturating_sub(CHROME_LINES)),
-        );
+        let (popup, inner) = modal.render(frame, area, total);
         let padded = Rect {
             x: inner.x + H_PAD,
             width: inner.width.saturating_sub(H_PAD * 2),
@@ -207,6 +201,8 @@ mod tests {
     use super::*;
     use crate::components::key as key_ev;
     use crossterm::event::KeyCode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use test_case::test_case;
 
     fn open_modal(m: &mut BtwModal, question: &str) -> flume::Sender<AsideNews> {
@@ -321,6 +317,31 @@ mod tests {
         let _tx = open_modal(&mut m, "q");
         m.handle_key(key_ev(KeyCode::Char('a')));
         assert!(m.is_open());
+    }
+
+    /// The answer needs a second row, and would need only one without the
+    /// padding of the window.
+    #[test]
+    fn a_wrapped_answer_is_shown_to_its_end() {
+        const COLS: u16 = 80;
+        const LAST_WORD: &str = "end";
+        let area = Rect::new(0, 0, COLS, 24);
+        let padded = usize::from(Modal::inner_width(area) - H_PAD * 2);
+        let mut m = BtwModal::new(0);
+        let tx = open_modal(&mut m, "why?");
+        let answer = format!("{} {LAST_WORD}", "x".repeat(padded - LAST_WORD.len()));
+        tx.send(AsideNews::Text { text: answer }).unwrap();
+        let _ = m.poll();
+        let mut terminal = Terminal::new(TestBackend::new(COLS, area.height)).unwrap();
+
+        terminal
+            .draw(|frame| {
+                m.view(frame, area, 0);
+            })
+            .unwrap();
+
+        let rows = terminal.backend().to_string();
+        assert!(rows.contains(LAST_WORD), "{rows}");
     }
 
     #[test]

@@ -126,7 +126,10 @@ impl JournalReplica {
                 self.next_ord = self.next_ord.map(|ord| ord + 1);
                 self.pending.push(ReplicaRecord::decode(record)?);
             }
-            JournalMessage::Saved { ord } => self.saved = Some(ord),
+            JournalMessage::Saved { ord, later } => {
+                self.saved = Some(ord);
+                self.next_ord = Some(ord + 1 + later);
+            }
         }
         Ok(())
     }
@@ -195,9 +198,9 @@ impl SessionJournalSnapshot {
         if let Some(history) = self.root_history() {
             session.adopt_history(history);
         }
-        session.replace_context_events(self.context_events.to_vec());
+        session.replace_context_events(self.context_events.clone());
         self.apply_session_fields(&mut session);
-        self.draft.write_to(&mut session.meta);
+        self.write_drafts(&mut session.meta);
         session
     }
 
@@ -290,7 +293,8 @@ impl SessionJournalSnapshot {
                 self.edit_history(agent, |before| *before = history);
                 self.clear_turns(agent, &cleared_turns)?;
                 if let Some(draft) = input_draft {
-                    self.update_draft(Some(&draft), Some(Arc::default()));
+                    let chat = self.chat_id(agent);
+                    self.update_draft(chat, Some(&draft), Some(Arc::default()));
                 }
             }
             SessionRecord::Out { id, d } => {
@@ -298,12 +302,14 @@ impl SessionJournalSnapshot {
             }
             SessionRecord::Post { d } => Arc::make_mut(&mut self.posts).push(d),
             SessionRecord::Draft {
+                agent,
                 text,
                 images,
                 keeps_images,
             } => {
                 let changed = (!keeps_images).then(|| images.into());
-                self.update_draft(text.as_deref(), changed);
+                let chat = agent.and_then(|agent| self.chat_id(agent));
+                self.update_draft(chat, text.as_deref(), changed);
             }
             SessionRecord::Title { title } => self.title = Some(Arc::from(title)),
             SessionRecord::Usage {
@@ -337,7 +343,7 @@ impl SessionJournalSnapshot {
     }
 
     fn append_event(&mut self, event: Value) {
-        append_context_events(Arc::make_mut(&mut self.context_events), event);
+        append_context_events(&mut self.context_events, event);
     }
 
     fn append_messages(

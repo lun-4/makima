@@ -37,7 +37,7 @@ use smol::future::{or, pending};
 use super::asks::is_ask;
 use super::call::{Answer, ClickedChats, HostRequest};
 use super::convert::command::menu;
-use super::convert::{list_picker, win_command, wire_event};
+use super::convert::{list_picker, stored_prompts, win_command, wire_event};
 use super::editor_copy::EditorCopy;
 use super::link::{Outbound, Peer};
 use super::port::{CallInbox, LuaPort, PortMessage};
@@ -806,6 +806,7 @@ impl Client {
                 ui::UiAction::SetWindowTitle { title } => {
                     self.show(UiAction::SetWindowTitle(title));
                 }
+                ui::UiAction::PromptRemoved { id } => self.show(UiAction::PromptRemoved(id)),
                 ui::UiAction::MessageLabelChanged { label } => {
                     self.show(UiAction::MessageLabelChanged(label.into()));
                 }
@@ -817,6 +818,7 @@ impl Client {
                 | ui::UiAction::WinSaveView
                 | ui::UiAction::OpenListPicker(_)
                 | ui::UiAction::OpenEditor(_)
+                | ui::UiAction::RecallPrompt { .. }
                 | ui::UiAction::Session { .. }) => {
                     tracing::warn!(?action, "action needs a request to answer");
                 }
@@ -844,6 +846,24 @@ impl Client {
             ui::UiAction::WinRestView { scroll_top } => {
                 self.show(UiAction::WinRestView { scroll_top });
                 self.send(encode_result(id, &())?);
+            }
+            ui::UiAction::RecallPrompt {
+                session_id,
+                agent,
+                id: prompt,
+                listed,
+            } => {
+                let (reply_tx, reply) = flume::bounded(1);
+                self.show(UiAction::RecallPrompt {
+                    session_id,
+                    agent,
+                    id: prompt,
+                    listed: stored_prompts(listed),
+                    reply_tx,
+                });
+                self.answer(id, reply, |recalled| {
+                    recalled.map_err(|error| RpcError::new(INTERNAL_ERROR, error))
+                });
             }
             ui::UiAction::WinSaveView => {
                 let (reply_tx, reply) = flume::bounded(1);
@@ -876,6 +896,7 @@ impl Client {
             ui::UiAction::OpenEditor(editor) => self.open_editor(id, editor).await?,
             action @ (ui::UiAction::Notice { .. }
             | ui::UiAction::SetWindowTitle { .. }
+            | ui::UiAction::PromptRemoved { .. }
             | ui::UiAction::MessageLabelChanged { .. }
             | ui::UiAction::Builtin { .. }) => {
                 tracing::warn!(?action, "action has no answer");

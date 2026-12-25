@@ -2,6 +2,7 @@
 
 use std::mem;
 
+use makima_domain::id::AgentId;
 use makima_lua::{Unanswered, WORKER_GONE};
 use makima_providers::ImageSource;
 
@@ -20,6 +21,8 @@ pub(crate) struct Sent {
     /// The worker has it, and may have taken it. Else only this client knows of
     /// it.
     pub(crate) is_delivered: bool,
+    /// Where it was typed, `None` for the main chat.
+    pub(crate) chat: Option<AgentId>,
 }
 
 struct Waiting {
@@ -32,11 +35,25 @@ struct Waiting {
 pub(super) struct LateAnswers(Vec<Waiting>);
 
 impl LateAnswers {
-    /// What only this client knows of.
-    pub(super) fn unsent(&self) -> impl Iterator<Item = &Sent> + Clone {
+    /// What only this client knows of, of the chat {chat}.
+    pub(super) fn unsent(&self, chat: Option<AgentId>) -> impl Iterator<Item = &Sent> + Clone {
+        self.every_unsent().filter(move |sent| sent.chat == chat)
+    }
+
+    pub(super) fn every_unsent(&self) -> impl Iterator<Item = &Sent> + Clone {
         let sent = self.0.iter().filter_map(|waiting| waiting.sent.as_ref());
         sent.filter(|sent| !sent.is_delivered)
     }
+}
+
+/// What is typed, behind a message that was not sent.
+fn before(text: String, mut images: Vec<ImageSource>, typed: Submission) -> Submission {
+    images.extend(typed.images);
+    let text = match typed.text.is_empty() {
+        true => text,
+        false => format!("{text}\n{}", typed.text),
+    };
+    Submission { text, images }
 }
 
 impl App {
@@ -100,6 +117,15 @@ impl App {
         let (delivered, unsent): (Vec<Sent>, Vec<Sent>) = sent
             .filter_map(|waiting| waiting.sent)
             .partition(|sent| sent.is_delivered);
+        let (unsent, elsewhere): (Vec<Sent>, Vec<Sent>) = unsent
+            .into_iter()
+            .partition(|sent| sent.chat == self.loaded_chat);
+        for sent in elsewhere.into_iter().rev() {
+            self.change_parked(sent.chat, |input| {
+                let typed = input.typed();
+                input.replace(before(sent.text, sent.images, typed));
+            });
+        }
         if unsent.is_empty() {
             return delivered;
         }
@@ -141,6 +167,28 @@ impl App {
 
     /// Puts what was sent and then refused back into the input, or shows it
     /// when the user writes something else by now.
+    /// As [`Self::give_back`], for a message that was typed in {chat}, which
+    /// need not be in front any more.
+    pub(super) fn give_back_to(
+        &mut self,
+        chat: Option<AgentId>,
+        text: String,
+        images: Vec<ImageSource>,
+        error: &str,
+    ) {
+        if chat == self.loaded_chat {
+            return self.give_back(text, images, error);
+        }
+        self.change_parked(chat, |input| {
+            let typed = input.typed();
+            input.replace(before(text, images, typed));
+        });
+        match chat.or_else(|| self.chats[0].agent_id) {
+            Some(agent) => self.notify_not_sent(agent, error),
+            None => self.notify(Notice::error(error.to_owned())),
+        }
+    }
+
     pub(crate) fn give_back(&mut self, text: String, images: Vec<ImageSource>, error: &str) {
         let is_gone = error == WORKER_GONE;
         if !self.input_box.is_empty() {
@@ -175,6 +223,7 @@ mod tests {
             text: text.to_owned(),
             images: vec![ImageSource::new(ImageMediaType::Png, "aW1n".into())],
             is_delivered,
+            chat: None,
         };
         app.once_taken(Err(late), sent, |_, _: Result<(), String>| {
             panic!("it is a draft, and was sent nevertheless")
@@ -195,7 +244,7 @@ mod tests {
         app.persist_input();
         app.refresh_session_projection();
         let kept = app.session_projection();
-        assert_eq!(kept.draft().map(Draft::text), Some(draft.as_str()));
+        assert_eq!(kept.draft(None).map(Draft::text), Some(draft.as_str()));
 
         let told = app.leave_input();
         assert!(!app.is_sending());
@@ -209,13 +258,14 @@ mod tests {
         assert!(!app.take_late_answers());
         app.refresh_session_projection();
         let left = app.session_projection();
-        let kept = left.draft().unwrap();
+        let kept = left.draft(None).unwrap();
         assert_eq!((kept.text(), kept.images().len()), (draft.as_str(), 1));
 
         let mut again = test_app();
         let journal = again.journal().unwrap();
         journal.set_draft(
             MakimaId::generate(),
+            None,
             Some(draft.clone()),
             Some(kept.images().to_vec()),
         );

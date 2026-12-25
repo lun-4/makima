@@ -11,14 +11,17 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Wrap;
 
-use makima_lua::{LoginNews, LoginNotice, LoginOption, LoginPrompt, LoginTalk, SessionClient};
+use makima_lua::{
+    LoginNews, LoginNotice, LoginOption, LoginPrompt, LoginTalk, SessionClient, WindowKind,
+    WindowSize,
+};
 use makima_providers::ModelId;
 
 use crate::click::{ClickTarget, HitTarget, PickerId};
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::list_view::SearchLine;
-use crate::components::modal::{Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::components::picker::{Picker, PickerList};
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
@@ -278,6 +281,11 @@ impl LoginPicker {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_for_test(&mut self) {
+        self.step = Step::Waiting;
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> LoginPickerAction {
         let (action, answer) = self.step_key(key);
         if let Some((question, answer)) = answer {
@@ -467,9 +475,9 @@ fn placeholder_line(text: &str) -> Line<'static> {
 fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect, u16) {
     let modal = Modal {
         title: TITLE,
-        size: ModalSize::PICKER,
+        size: &mut WindowSize::new(WindowKind::Dialog),
     };
-    let rows = crate::wrap::total_rows(&lines, modal.inner_width(area));
+    let rows = crate::wrap::total_rows(&lines, Modal::inner_width(area));
     let (popup, inner) = modal.render(frame, area, rows);
     let scroll = rows.saturating_sub(inner.height);
     frame.render_widget(
@@ -716,6 +724,41 @@ mod tests {
         picker.close();
         assert!(!picker.click_input(Position::new(rect.x, rect.y)));
         assert!(picker.hits().is_empty());
+    }
+
+    #[test]
+    fn every_login_step_is_a_new_window() {
+        let mut picker = LoginPicker::new();
+        let choice = |options: usize| LoginNews::Asked {
+            question: 1,
+            prompt: LoginPrompt::Choice {
+                prompt: KEY_PROMPT.into(),
+                options: vec![
+                    LoginOption {
+                        id: KEY.into(),
+                        label: KEY.into(),
+                        section: None,
+                        detail: None,
+                    };
+                    options
+                ],
+            },
+        };
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+        let mut height = |picker: &mut LoginPicker| {
+            let mut popup = Rect::default();
+            terminal
+                .draw(|frame| popup = picker.view(frame, frame.area()))
+                .unwrap();
+            popup.height
+        };
+        picker.hear_for_test(choice(100));
+        assert_eq!(height(&mut picker), 35);
+        picker.wait_for_test();
+        assert_eq!(height(&mut picker), 3);
+        picker.hear_for_test(choice(2));
+        assert_eq!(height(&mut picker), 20);
     }
 
     #[test_case(80, 24 ; "wide")]

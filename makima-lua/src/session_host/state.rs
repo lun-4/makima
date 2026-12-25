@@ -1,10 +1,11 @@
 //! What the worker remembers for its clients, in its own store.
 
 use makima_config::project;
-use makima_protocol::state::{StateGetParams, StateSetParams, StateValue};
+use makima_protocol::state::{StateGetParams, StateSetParams, StateStored, StateValue};
 use makima_storage::{StateDir, input_history, model};
 
 use super::{Refusal, SessionHost};
+use crate::wire::wire_prompts;
 
 const NOT_DONE: &str = "the worker failed at what it keeps for its clients";
 
@@ -21,13 +22,13 @@ impl SessionHost {
         &self,
         params: StateGetParams,
     ) -> impl Future<Output = Result<StateValue, Refusal>> + Send + 'static + use<> {
-        self.on_state(move |state| Ok(read(state, params)))
+        self.on_state(move |state| read(state, params))
     }
 
     pub(crate) fn state_set(
         &self,
         params: StateSetParams,
-    ) -> impl Future<Output = Result<(), Refusal>> + Send + 'static + use<> {
+    ) -> impl Future<Output = Result<StateStored, Refusal>> + Send + 'static + use<> {
         self.on_state(move |state| write(state, params))
     }
 
@@ -69,25 +70,38 @@ impl SessionHost {
     }
 }
 
-fn read(state: &StateDir, params: StateGetParams) -> StateValue {
-    match params {
+fn read(state: &StateDir, params: StateGetParams) -> Result<StateValue, String> {
+    Ok(match params {
         StateGetParams::InputHistory { limit } => StateValue::InputHistory {
-            entries: input_history::read(state, limit),
+            // An empty answer would look like a history without prompts.
+            entries: wire_prompts(
+                state
+                    .store()
+                    .and_then(|store| store.input_history(limit))
+                    .map_err(|error| error.to_string())?,
+            ),
         },
         StateGetParams::RecentModels => StateValue::RecentModels {
             models: model::read_recents(state),
         },
-    }
+    })
 }
 
-fn write(state: &StateDir, params: StateSetParams) -> Result<(), String> {
-    match params {
+fn write(state: &StateDir, params: StateSetParams) -> Result<StateStored, String> {
+    let stored = match params {
         StateSetParams::PushInputHistory { entry, limit } => {
-            input_history::store(state, &entry, limit).map_err(|error| error.to_string())
+            input_history::store(state, &entry, limit).map(|id| StateStored::Prompt { id })
+        }
+        StateSetParams::RemoveInputHistory { id } => {
+            input_history::remove(state, id).map(|found| StateStored::Removed { found })
         }
         StateSetParams::PushRecentModel { model } => {
-            model::push_recent(state, &model).map_err(|error| error.to_string())
+            model::push_recent(state, &model).map(|()| StateStored::Done)
         }
-        StateSetParams::Trust { folder, files } => project::grant_named(state, &folder, &files),
-    }
+        StateSetParams::Trust { folder, files } => {
+            project::grant_named(state, &folder, &files)?;
+            return Ok(StateStored::Done);
+        }
+    };
+    stored.map_err(|error| error.to_string())
 }

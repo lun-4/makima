@@ -13,8 +13,7 @@ use crate::prompt::{PromptId, Slot, SlotEntry};
 use crate::session::coordinator::tests::bind_initializing_actor;
 use crate::session::coordinator::{SessionCoordinatorParams, builtin_option_definitions};
 use crate::session::{SessionEvent, SessionSubscription};
-use crate::test_util::HANG_GUARD;
-use crate::test_util::MockBackend;
+use crate::test_util::{GateStore, HANG_GUARD, MockBackend};
 use crate::tools::QUESTION_TOOL_NAME;
 use crate::tools::offload::{OffloadBackend, OffloadError};
 use crate::{
@@ -24,9 +23,10 @@ use crate::{
 use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
+use makima_providers::test_util::noise_image;
 use makima_providers::{
     ContentBlock, Invocation, InvocationPurpose, ProviderEvent, RequestDelivery, Role, StopReason,
-    StreamResponse, TokenUsage,
+    StreamResponse, TokenUsage, compress_image,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{
@@ -35,8 +35,10 @@ use makima_storage::checkpoint::{
 };
 use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, StoredDelivery, StoredDeliveryOp, StoredPayload,
+    StoredStateRecord, StoredTurnOrigin,
 };
 use makima_storage::sessions::{SESSIONS_DIR, Session, offload_dir};
+use makima_storage::store::{MAX_RECORD_BYTES, install};
 use makima_storage::test_util::test_record;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -54,6 +56,7 @@ const MCP_WIRE_TOOL: &str = "stub__tool";
 const FIRST_MESSAGE: &str = "hello";
 const JOINED_MESSAGE: &str = "and this";
 const OUTPUT_LINES: usize = 12;
+const IMAGE_SIDE: u32 = 64;
 const CHANGED_CWD: &str = "/tmp/changed";
 const PRESENTATION: u64 = 1;
 const HEADLESS_PROVIDER_ERROR: &str = "headless provider failed";
@@ -63,6 +66,7 @@ const SAVED_STRATEGY: &str = "auto";
 const SAVE_ERROR: &str = "save failed";
 const FLUSH_FAULT: &str = "injected flush fault";
 const NEXT_PROMPT: &str = "next prompt after a failed compaction";
+const TYPED_DURING_RESEND: &str = "message typed while a resend waits for its model";
 const FIRST: &str = "first provider";
 const SECOND: &str = "second provider";
 const TEST_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
@@ -1121,6 +1125,71 @@ fn owned_session_stops_waiting_for_mcp(close: bool) {
         assert!(requests.is_empty());
         ack.send(()).unwrap();
         bounded(task).await;
+    });
+}
+
+/// A cancelled wait leaves the prompt, and the one that joined it, without a
+/// request. A resend sends that request, waits for the servers like any other
+/// turn, and can be cancelled in its own wait too.
+#[test]
+fn a_prompt_cancelled_while_mcp_servers_connect_can_be_sent_again() {
+    smol::block_on(async {
+        let (mcp, publish, _commands) = gated_session(&[(MCP_TOOL, MCP_TOOL)]);
+        let (provider, requests) = recording();
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.mcp_handle = Some(McpHandle::clone(&mcp));
+        params.profile = FrontendProfile::tui(ToolOutputLines::default(), CancelToken::none());
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let actor = resident_root(&handle).await;
+        let events = handle.events.subscribe();
+        let waiting = || until_model_switched(&events);
+        let cancelled = |ticket: TurnTicket| {
+            let handle = &handle;
+            async move {
+                handle
+                    .cancellation
+                    .cancel(CancelScope::Turn(ticket.clone()))
+                    .unwrap();
+                bounded(ticket.wait()).await;
+                ticket.turn_id()
+            }
+        };
+
+        let first = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        waiting().await;
+        let joined = AgentInput::new(JOINED_MESSAGE.into(), Vec::new());
+        bounded(handle.input_tx.admit(joined)).await.unwrap();
+        let first = cancelled(first).await;
+        assert_eq!(actor.resendable_turn(), Some(first));
+
+        let resent = resend_request(&actor, first).unwrap();
+        waiting().await;
+        let resent = cancelled(resent).await;
+        assert_eq!(actor.resendable_turn(), Some(resent));
+        assert!(requests.is_empty());
+
+        let resent = resend_request(&actor, resent).unwrap();
+        waiting().await;
+        publish();
+        assert!(matches!(
+            bounded(resent.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        let request = requests.try_recv().unwrap();
+        assert_eq!(
+            shown_texts(&request.messages),
+            [FIRST_MESSAGE, JOINED_MESSAGE]
+        );
+        let tools = extract_tool_names(&request.tools);
+        assert!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), "{tools:?}");
+        assert!(requests.is_empty());
+        bounded(handle.task.cancel()).await;
     });
 }
 
@@ -3163,6 +3232,19 @@ async fn reopen(
     session: Session<Message, makima_providers::TokenUsage, ToolOutput>,
     registry: Arc<ToolRegistry>,
 ) -> (InteractiveHandle, Arc<SessionJournal>, Receiver<Captured>) {
+    let recorder = MockProvider::repeating(|| response(SAVED_OUTPUT));
+    let requests = recorder.requests.clone();
+    let (handle, journal) = reopen_on(storage, session, registry, recorder, false).await;
+    (handle, journal, requests)
+}
+
+async fn reopen_on(
+    storage: &StateDir,
+    session: Session<Message, TokenUsage, ToolOutput>,
+    registry: Arc<ToolRegistry>,
+    provider: Arc<dyn Provider>,
+    continue_turns: bool,
+) -> (InteractiveHandle, Arc<SessionJournal>) {
     let session_id = session.id;
     let root_id = session.root_agent_id().unwrap();
     let writer = SessionWriter::open_session(storage, &session).unwrap();
@@ -3170,31 +3252,494 @@ async fn reopen(
         assert!(publication.try_publish());
         Ok(())
     });
-    let recovered =
-        crate::session::recovery::RecoveryCandidate::prepare_with_continuation(session, false)
-            .unwrap()
-            .publish(
-                &writer,
-                makima_storage::checkpoint::CheckpointPublication::default(),
-                claim,
-            )
-            .await
-            .unwrap();
+    let recovered = crate::session::recovery::RecoveryCandidate::prepare_with_continuation(
+        session,
+        continue_turns,
+    )
+    .unwrap()
+    .publish(
+        &writer,
+        makima_storage::checkpoint::CheckpointPublication::default(),
+        claim,
+    )
+    .await
+    .unwrap();
     let journal = recovered.journal();
     let mut params = interactive_params(session_id, Vec::new());
     params.root_id = Some(root_id);
     params.journal = Some(Arc::clone(&journal));
     params.registry = registry;
-    let recorder = MockProvider::repeating(|| response(SAVED_OUTPUT));
-    let requests = recorder.requests.clone();
-    let provider: Arc<dyn Provider> = recorder;
     let handle = spawn_interactive_with_binding(
         params,
         Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
         Some(recovered.session().history_snapshot()),
         None,
     );
-    (handle, journal, requests)
+    (handle, journal)
+}
+
+const RESENT_PROMPT: &str = "prompt whose request goes out again";
+
+/// A session with one answered prompt, saved under {storage}.
+fn answered_session(storage: &StateDir) -> Session<Message, TokenUsage, ToolOutput> {
+    let mut session = Session::new(ModelId::parse(TEST_MODEL).unwrap(), &TEST_CWD);
+    session.bind_root_id(AgentId::generate()).unwrap();
+    session.push_message(Message::user(FIRST.into()));
+    session.push_message(response(SECOND).message);
+    session.save(storage).unwrap();
+    session
+}
+
+async fn resident_root(handle: &InteractiveHandle) -> AgentActorHandle {
+    let root = bounded(handle.initialized_root()).await.unwrap();
+    root.actor().unwrap()
+}
+
+fn resend_request(actor: &AgentActorHandle, turn: TurnId) -> Result<TurnTicket, ActorError> {
+    actor.submit(
+        AgentInput::new(String::new(), Vec::new()),
+        None,
+        String::new(),
+        SubmitWhen::Resend { turn }.into(),
+    )
+}
+
+/// The last request of a saved session can be sent again after a restart.
+/// The saved history then holds the new answer in place of what followed
+/// that request, and the next restart offers the resend itself. A rewind
+/// still lists each typed prompt once.
+#[test_case(false ; "completed")]
+#[test_case(true ; "cancelled")]
+fn a_resend_replaces_the_saved_answer_across_restarts(cancelled: bool) {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let session = answered_session(&storage);
+        let session_id = session.id;
+        let load =
+            || Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+
+        let (entered, started) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        let gated = Arc::new(GatedHeadlessProvider {
+            entered,
+            release: released,
+            exit: ProviderExit::Success,
+        });
+        let (handle, journal) =
+            reopen_on(&storage, session, scripted_registry(), gated, false).await;
+        let actor = resident_root(&handle).await;
+        let input = AgentInput::new(RESENT_PROMPT.into(), Vec::new());
+        let turn = bounded(handle.input_tx.admit(input)).await.unwrap();
+        bounded(started.recv_async()).await.unwrap();
+        if cancelled {
+            actor.cancel_existing();
+        } else {
+            release.send(()).unwrap();
+        }
+        bounded(turn.wait()).await;
+        bounded(journal.flush()).await.unwrap();
+        bounded(handle.task.cancel()).await;
+
+        let answered = load();
+        let (sent, _) = answered.messages().split_at(3);
+        assert_eq!(sent[2].first_text_content(), Some(RESENT_PROMPT));
+        let (handle, journal, requests) = reopen(&storage, load(), scripted_registry()).await;
+        let actor = resident_root(&handle).await;
+        assert_eq!(actor.resendable_turn(), Some(turn.turn_id()));
+        let resent = resend_request(&actor, turn.turn_id()).unwrap();
+        assert!(matches!(
+            bounded(resent.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(requests.try_recv().unwrap().messages, sent);
+        bounded(journal.flush()).await.unwrap();
+        bounded(handle.task.cancel()).await;
+
+        let replaced = load();
+        assert_eq!(
+            replaced.messages(),
+            [sent, &[response(SAVED_OUTPUT).message]].concat()
+        );
+        let (handle, ..) = reopen(&storage, replaced, scripted_registry()).await;
+        let actor = resident_root(&handle).await;
+        assert_eq!(actor.resendable_turn(), Some(resent.turn_id()));
+        let rewind = handle.manager.root().unwrap().begin_rewind().unwrap();
+        let prompts: Vec<_> = rewind
+            .targets()
+            .iter()
+            .filter_map(|target| Some((target.prompt.as_ref()?.user_text()?, target.cut_off)))
+            .collect();
+        assert_eq!(prompts, [(FIRST, false), (RESENT_PROMPT, false)]);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+#[derive(Clone, Copy)]
+enum HistoryCut {
+    Rewind,
+    Compaction,
+}
+
+/// Only the last request of an idle agent can be sent again: a turn that
+/// runs refuses it, and a later turn, a rewind or a compaction takes it
+/// away.
+#[test_case(HistoryCut::Rewind ; "rewind")]
+#[test_case(HistoryCut::Compaction ; "compaction")]
+fn a_resend_needs_an_idle_agent_and_its_last_request(cut: HistoryCut) {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (entered, started) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        let gated = Arc::new(GatedHeadlessProvider {
+            entered,
+            release: released,
+            exit: ProviderExit::Success,
+        });
+        let session = answered_session(&storage);
+        let coordinator = coordinator(session.id, checkpoint());
+        let (handle, _) = reopen_on(&storage, session, scripted_registry(), gated, false).await;
+        let actor = resident_root(&handle).await;
+        assert_eq!(actor.resendable_turn(), None);
+        let start = async || {
+            let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            bounded(started.recv_async()).await.unwrap();
+            turn
+        };
+        let finish = async |turn: &TurnTicket| {
+            release.send(()).unwrap();
+            bounded(turn.wait()).await;
+            assert_eq!(actor.resendable_turn(), Some(turn.turn_id()));
+        };
+
+        let first = start().await;
+        assert_eq!(actor.resendable_turn(), None);
+        assert!(matches!(
+            resend_request(&actor, first.turn_id()),
+            Err(ActorError::Busy)
+        ));
+        finish(&first).await;
+
+        let second = start().await;
+        finish(&second).await;
+        assert!(matches!(
+            resend_request(&actor, first.turn_id()),
+            Err(ActorError::RequestGone)
+        ));
+
+        match cut {
+            HistoryCut::Rewind => {
+                let guard = handle.manager.root().unwrap().begin_rewind().unwrap();
+                let prompt = guard.targets()[0].id.clone();
+                bounded(guard.commit(prompt)).await.unwrap();
+            }
+            HistoryCut::Compaction => {
+                let compaction =
+                    handle
+                        .control_tx
+                        .compact_to(actor.clone(), None, CancelToken::none());
+                bounded(compaction).await.result.unwrap();
+            }
+        }
+        assert_eq!(actor.resendable_turn(), None);
+        assert!(matches!(
+            resend_request(&actor, second.turn_id()),
+            Err(ActorError::RequestGone)
+        ));
+        bounded(handle.task.cancel()).await;
+        coordinator.close().await.unwrap();
+    });
+}
+
+/// A crash between the admission of a resend and its request changes
+/// nothing: the turn sends the same request when the session opens again.
+#[test]
+fn a_resend_cut_off_by_a_crash_sends_the_same_request() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let mut session = answered_session(&storage);
+        let root_id = session.root_agent_id().unwrap();
+        let turn = TurnId::generate();
+        let input = AgentInput {
+            resend: session.message_id(0),
+            ..AgentInput::new(String::new(), Vec::new())
+        };
+        for change in [
+            StateChange::Admitted {
+                turn,
+                origin: StoredTurnOrigin::Plugin,
+            },
+            StateChange::TurnInput {
+                turn,
+                input: Some(serde_json::to_value(input).unwrap()),
+                promoted: None,
+                preambles: Vec::new(),
+                after_message: None,
+                policy_generation: None,
+            },
+        ] {
+            session.push_state(StoredStateRecord {
+                seq: session.next_state_seq(),
+                agent: Some(root_id),
+                generation: 0,
+                change,
+            });
+        }
+        session.save(&storage).unwrap();
+
+        let recorder = MockProvider::repeating(|| response(SAVED_OUTPUT));
+        let requests = recorder.requests.clone();
+        let (handle, journal) =
+            reopen_on(&storage, session, scripted_registry(), recorder, true).await;
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let outcome = bounded(root.turn_ticket(turn).unwrap().wait()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let answered = [Message::user(FIRST.into()), response(SAVED_OUTPUT).message];
+        assert_eq!(requests.try_recv().unwrap().messages, answered[..1]);
+        assert_eq!(
+            journal.snapshot().histories[&root_id].messages[..],
+            answered
+        );
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// A crash while the repeated request is under way leaves the old answer in
+/// the saved session. The turn repeats the request when the session opens
+/// again, and still gives the answer back when that fails.
+#[test]
+fn a_crash_during_a_resend_keeps_the_answer_until_there_is_a_new_one() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (session_id, turn) = resendable_session(&storage).await;
+        let load =
+            || Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        let answered = load().messages().to_vec();
+
+        let (entered, started) = flume::unbounded();
+        let (_release, released) = flume::unbounded();
+        let gated = Arc::new(GatedHeadlessProvider {
+            entered,
+            release: released,
+            exit: ProviderExit::Success,
+        });
+        let (handle, journal) =
+            reopen_on(&storage, load(), scripted_registry(), gated, false).await;
+        let actor = resident_root(&handle).await;
+        let resent = resend_request(&actor, turn).unwrap().turn_id();
+        bounded(started.recv_async()).await.unwrap();
+        bounded(journal.flush()).await.unwrap();
+        let crashed = load();
+        assert_eq!(crashed.messages(), answered);
+        bounded(handle.task.cancel()).await;
+
+        let refusing = MockProvider::new(vec![Err(crate::AgentError::api(400, "refused"))]);
+        let requests = refusing.requests.clone();
+        let (handle, journal) =
+            reopen_on(&storage, crashed, scripted_registry(), refusing, true).await;
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let outcome = bounded(root.turn_ticket(resent).unwrap().wait()).await;
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        assert_eq!(
+            requests.try_recv().unwrap().messages,
+            answered[..answered.len() - 1]
+        );
+        assert_eq!(resident_root(&handle).await.resendable_turn(), Some(resent));
+        bounded(journal.flush()).await.unwrap();
+        assert_eq!(load().messages(), answered);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// A turn that goes on after a restart took its prompt before it, so there is
+/// no new message to show for it.
+#[test]
+fn a_turn_continued_after_a_restart_shows_no_empty_message() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let session = answered_session(&storage);
+        let session_id = session.id;
+        let (entered, started) = flume::unbounded();
+        let (_release, released) = flume::unbounded();
+        let gated = Arc::new(GatedHeadlessProvider {
+            entered,
+            release: released,
+            exit: ProviderExit::Success,
+        });
+        let (handle, journal) =
+            reopen_on(&storage, session, scripted_registry(), gated, false).await;
+        let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        bounded(started.recv_async()).await.unwrap();
+        bounded(journal.flush()).await.unwrap();
+        let crashed =
+            Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        bounded(handle.task.cancel()).await;
+
+        let recorder = MockProvider::repeating(|| response(SAVED_OUTPUT));
+        let (handle, _) = reopen_on(&storage, crashed, scripted_registry(), recorder, true).await;
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        bounded(root.turn_ticket(turn.turn_id()).unwrap().wait()).await;
+        let shown = sent(&handle.events).any(|envelope| {
+            matches!(
+                envelope.event,
+                AgentEvent::QueueItemConsumed {
+                    already_displayed: false,
+                    ..
+                }
+            )
+        });
+        assert!(!shown);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// A resend saves the transcript in one record. One whose images pass the
+/// limit of a record is saved all the same, because the writer shrinks them.
+/// The store has a low limit here, as a debug build takes seconds to encode
+/// images over the real one.
+#[test]
+fn a_resend_with_more_images_than_a_record_holds_is_saved() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let store = storage.store().unwrap();
+        assert_eq!(store.max_write_bytes(), MAX_RECORD_BYTES);
+        let image = noise_image(IMAGE_SIDE, IMAGE_SIDE);
+        let limit = image.data.len() * 3 / 2;
+        let store = GateStore::new(store, |_| Ok(())).with_max_write_bytes(limit);
+        install(&storage, Arc::new(store));
+        let mut session = answered_session(&storage);
+        for _ in 0..2 {
+            let images = vec![image.clone()];
+            session.push_message(Message::user_with_images(FIRST.into(), images));
+            session.push_message(response(SECOND).message);
+        }
+        session.save(&storage).unwrap();
+        let session_id = session.id;
+        let (handle, journal, _) = reopen(&storage, session, scripted_registry()).await;
+        let actor = resident_root(&handle).await;
+        let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        bounded(turn.wait()).await;
+        let resent = resend_request(&actor, turn.turn_id()).unwrap();
+        assert!(matches!(
+            bounded(resent.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        bounded(journal.flush()).await.unwrap();
+        assert_eq!(journal.persistence_error(), None);
+        bounded(handle.task.cancel()).await;
+        let saved = Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        assert_eq!(saved.messages().len(), 8);
+        let images: Vec<_> = saved
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Image { source } => Some(source),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().map(|image| image.data.len()).sum::<usize>() < limit);
+        for image in images {
+            assert!(compress_image(image, limit).is_some(), "unreadable image");
+        }
+    });
+}
+
+/// Never gets its model ready.
+struct StuckPreparation(flume::Sender<()>);
+
+impl Provider for StuckPreparation {
+    fn model_preparation(
+        &self,
+    ) -> Option<BoxFuture<'_, Result<&PreparedProvider, crate::AgentError>>> {
+        Some(Box::pin(async {
+            let _ = self.0.send(());
+            future::pending().await
+        }))
+    }
+
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+        Box::pin(future::pending())
+    }
+}
+
+/// Quitting stops a resend whose model is not ready yet. It repeats the same
+/// request when the session opens again, without the answer it replaces, and
+/// a message that joined it follows with the next request.
+#[test]
+fn a_resend_that_a_quit_stops_early_sends_the_same_request() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (session_id, turn) = resendable_session(&storage).await;
+        let load =
+            || Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        let answered = load().messages().to_vec();
+
+        let (entered, preparing) = flume::unbounded();
+        let stuck = Arc::new(StuckPreparation(entered));
+        let (handle, journal) =
+            reopen_on(&storage, load(), scripted_registry(), stuck, false).await;
+        let resent = resend_request(&resident_root(&handle).await, turn).unwrap();
+        bounded(preparing.recv_async()).await.unwrap();
+        let typed = AgentInput::new(TYPED_DURING_RESEND.into(), Vec::new());
+        let joined = bounded(handle.input_tx.admit(typed)).await.unwrap();
+        assert_eq!(joined.turn_id(), resent.turn_id());
+        bounded(handle.manager.suspend(HANG_GUARD)).await;
+        bounded(journal.flush()).await.unwrap();
+        drop(handle);
+
+        let recorder = MockProvider::repeating(|| response(SAVED_OUTPUT));
+        let requests = recorder.requests.clone();
+        let (handle, _) = reopen_on(&storage, load(), scripted_registry(), recorder, true).await;
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let continued = root.turn_ticket(resent.turn_id()).unwrap();
+        assert!(matches!(
+            bounded(continued.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            requests.try_recv().unwrap().messages,
+            answered[..answered.len() - 1]
+        );
+        assert_eq!(
+            prompts(&requests.try_recv().unwrap().messages, TYPED_DURING_RESEND),
+            1
+        );
+        assert!(requests.is_empty());
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// A saved session whose last request can be sent again, and the turn that
+/// sent it.
+async fn resendable_session(storage: &StateDir) -> (MakimaId, TurnId) {
+    let session = answered_session(storage);
+    let session_id = session.id;
+    let (handle, journal, _) = reopen(storage, session, scripted_registry()).await;
+    let input = AgentInput::new(RESENT_PROMPT.into(), Vec::new());
+    let turn = bounded(handle.input_tx.admit(input)).await.unwrap();
+    bounded(turn.wait()).await;
+    bounded(journal.flush()).await.unwrap();
+    bounded(handle.task.cancel()).await;
+    (session_id, turn.turn_id())
 }
 
 /// How many of {messages} carry the user input {text}.

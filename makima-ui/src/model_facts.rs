@@ -129,7 +129,7 @@ impl ModelFacts {
     pub(crate) fn capabilities(&self, model: &ModelId) -> Option<ModelCapabilities> {
         let mut facts = self.0.lock_unpoisoned();
         match facts.capabilities.get(model) {
-            Some(Capabilities::Known(capabilities)) => return Some(*capabilities),
+            Some(Capabilities::Known(capabilities)) => return Some(capabilities.clone()),
             Some(_) => return None,
             None => {}
         }
@@ -154,7 +154,7 @@ pub(crate) mod test_support {
         pub(crate) fn seeded(resolved: &[(&str, ModelCapabilities)], pending: &[&str]) -> Self {
             let known = resolved
                 .iter()
-                .map(|(spec, can)| (model_id(spec), Capabilities::Known(*can)));
+                .map(|(spec, can)| (model_id(spec), Capabilities::Known(can.clone())));
             let unanswered = pending
                 .iter()
                 .map(|spec| (model_id(spec), Capabilities::Unanswered));

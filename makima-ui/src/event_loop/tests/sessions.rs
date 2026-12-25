@@ -1,15 +1,17 @@
 use super::*;
+use makima_agent::ModeId;
 use makima_agent::session::recovery::continuation_notice;
 use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
-use makima_lua::{OpenParams, OpenReason, OpenSession};
+use makima_lua::{CloseReason, OpenParams, OpenReason, OpenSession};
 use makima_providers::PreparedProvider;
 use makima_storage::session_state::{StoredCall, StoredCallOp};
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::install;
 use test_case::test_case;
 
+use crate::app::Mode;
 use crate::model_id;
-use makima_agent::journal::JournalCommit;
+use makima_agent::journal::{Draft, JournalCommit};
 
 const LOAD_FOCUS_DISCONNECTED: &str = "storage disconnected: could not load the session";
 const LOAD_PLANNING_DISCONNECTED: &str =
@@ -157,7 +159,7 @@ impl OffloadBackend for GatedDiskBackend {
 fn session_set_title_persists_without_checkpoint(live: bool) {
     const RAW_TITLE: &str = "  renamed\n session  ";
     const TITLE: &str = "renamed session";
-    with_event_loop(|event_loop| {
+    with_saved_event_loop(|event_loop| {
         let storage = &event_loop.ctx.storage;
         let id = if live {
             event_loop.sessions[event_loop.focused].id()
@@ -299,7 +301,8 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
             event_loop.set_focused(idx);
         }
         let id = event_loop.sessions[event_loop.focused].id();
-        assert!(AppSession::load(id, &event_loop.ctx.storage).is_ok());
+        // The last tab is blank, so its session was never saved.
+        assert_eq!(AppSession::load(id, &event_loop.ctx.storage).is_ok(), next);
 
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
@@ -1119,4 +1122,175 @@ fn messages_request_reads_the_session_it_names() {
         assert_eq!(messages[0]["content"][0]["text"], SECOND);
         assert_eq!(reply_rx.try_recv().unwrap(), Err(NOT_LIVE_ERR.into()));
     });
+}
+
+/// What a new session can hold.
+#[derive(Clone, Copy, PartialEq)]
+enum Holding {
+    Nothing,
+    Draft,
+    QueuedPrompt,
+    Mode,
+    Message,
+}
+
+/// A session is saved once a message was sent, so neither the picker nor
+/// `--last` finds an empty one, and a message that still waits is not lost.
+#[test_case(Holding::Nothing, false; "blank")]
+#[test_case(Holding::Draft, false; "draft")]
+#[test_case(Holding::QueuedPrompt, true; "queued_prompt")]
+#[test_case(Holding::Mode, false; "mode")]
+#[test_case(Holding::Message, true; "message")]
+fn new_session_is_listed_once_it_has_a_message(holding: Holding, listed: bool) {
+    const TYPED: &str = "typed into a new session";
+    with_event_loop(|event_loop| {
+        let storage = event_loop.ctx.storage.clone();
+        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+        let actor = manager.actor(root).unwrap();
+        let _idle = (holding == Holding::QueuedPrompt).then(|| actor.prepare_idle().unwrap());
+        match holding {
+            Holding::Nothing => {}
+            Holding::Draft => event_loop.sessions[0].app.input_box.set_input(TYPED.into()),
+            Holding::QueuedPrompt => {
+                event_loop.submit_text(0, TYPED.into()).unwrap();
+                assert_eq!(actor.snapshot().queued, 1);
+            }
+            Holding::Mode => {
+                event_loop.dispatch(0, vec![Action::ChangeMode(ModeId::Plan.key().into())]);
+                pump_until(event_loop, |event_loop| {
+                    event_loop.sessions[0].app.root_mode() == Mode::Plan
+                });
+            }
+            Holding::Message => {
+                event_loop.submit_text(0, TYPED.into()).unwrap();
+                pump_until(event_loop, |event_loop| {
+                    let history = event_loop.sessions[0].handles.history.load_full();
+                    !history.messages.is_empty()
+                });
+            }
+        }
+        event_loop.sessions[0].app.persist_input();
+        smol::block_on(manager.journal().flush()).unwrap();
+
+        let saved = AppSession::list_all(&storage).unwrap();
+        assert_eq!(saved.len(), usize::from(listed));
+    });
+}
+
+fn close_first(event_loop: &mut EventLoop<'_>) {
+    let closed = event_loop.remove_runtime(0);
+    event_loop.close(closed, CloseReason::Parked);
+}
+
+#[test_case(|event_loop| event_loop.set_focused(1); "tab_change")]
+#[test_case(close_first; "tab_close")]
+#[test_case(|event_loop| event_loop.store_drafts(); "suspend")]
+fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>)) {
+    const DRAFT: &str = "typed a moment ago";
+    with_saved_event_loop(|event_loop| {
+        let id = event_loop.sessions[0].id();
+        push_blank(event_loop);
+        let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+        event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
+
+        leave(event_loop);
+
+        let kept = poll_until(HANG_GUARD, || {
+            let kept = manager.journal().projection();
+            (kept.draft(None).map(Draft::text) == Some(DRAFT)).then_some(())
+        });
+        assert!(smol::block_on(kept).is_some());
+        // A tab that closes saves by itself.
+        let _ = smol::block_on(manager.journal().flush());
+        let saved = poll_until(HANG_GUARD, || {
+            let saved = AppSession::load(id, &event_loop.ctx.storage).unwrap();
+            (saved.meta.input_draft.as_deref() == Some(DRAFT)).then_some(())
+        });
+        assert!(smol::block_on(saved).is_some());
+    });
+}
+
+/// Leaves {event_loop}, whose only tab wants a reload, and opens that tab again
+/// in a new worker on the state of {harness}.
+fn reload(harness: &mut RuntimeHarness, mut event_loop: EventLoop<'_>) -> SessionRuntime {
+    event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
+    let ready = poll_until(HANG_GUARD, || {
+        (event_loop.follow_reload(0) == Reload::Ready).then_some(())
+    });
+    assert!(smol::block_on(ready).is_some());
+    let (shown, ..) = event_loop.shutdown().reloaded.tabs.pop().unwrap();
+
+    let temp_dir = mem::replace(&mut harness._temp_dir, tempfile::tempdir().unwrap());
+    *harness = RuntimeHarness::in_dir(temp_dir, PermissionsConfig::default());
+    let session = makima_lua::session_host::reopen(&shown);
+    let tabs = vec![(session, harness.ctx().clone())];
+    let mut runtime = startup::open_runtimes(tabs, true).unwrap().pop().unwrap();
+    runtime.activate_deferred();
+    runtime
+}
+
+/// The last keys before a reload are in no log yet.
+#[test]
+fn reload_keeps_the_draft_of_every_chat() {
+    const ROOT_DRAFT: &str = "for the root";
+    const CHILD_DRAFT: &str = "for the child";
+    const CHILD_NAME: &str = "drafting child";
+    let mut harness = RuntimeHarness::new();
+    let runtime = harness.runtime(harness.session());
+    let (manager, root) = runtime.handles.manager_and_root();
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    let root = manager.lookup(root).unwrap();
+    let config = (*root.effective_config().unwrap().unwrap()).clone();
+    let child = smol::block_on(manager.spawn_child_trusted_with_config(
+        &root,
+        config,
+        AgentMetadata {
+            transcript_key: Some(CHILD_NAME.into()),
+            ..Default::default()
+        },
+        Vec::new(),
+        None,
+        |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(ForwardedCommandBackend)),
+    ))
+    .unwrap()
+    .id();
+    event_loop.sync_orchestration();
+    event_loop.handle_input(Event::Paste(ROOT_DRAFT.into()));
+    select_child_chat(&mut event_loop, child, CHILD_NAME);
+    event_loop.handle_input(Event::Paste(CHILD_DRAFT.into()));
+
+    let mut runtime = reload(&mut harness, event_loop);
+
+    let app = &mut runtime.app;
+    assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
+    app.active_chat = app.agent_chat_index[&child];
+    app.sync_focused_queue();
+    assert_eq!(app.input_box.buffer.value(), CHILD_DRAFT);
+    release_runtime(runtime);
+}
+
+/// A reload opens a tab that was never saved again as it was.
+#[test]
+fn reload_keeps_an_unsaved_tab() {
+    const DRAFT: &str = "not sent yet";
+    let mut harness = RuntimeHarness::new();
+    let runtime = harness.runtime(harness.session());
+    let id = runtime.id();
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    event_loop.dispatch(0, vec![Action::ChangeMode(ModeId::Plan.key().into())]);
+    pump_until(&mut event_loop, |event_loop| {
+        event_loop.sessions[0].app.root_mode() == Mode::Plan
+    });
+    let app = &mut event_loop.sessions[0].app;
+    app.input_box.set_input(DRAFT.into());
+
+    let runtime = reload(&mut harness, event_loop);
+
+    assert!(AppSession::load(id, &harness.ctx().storage).is_err());
+    assert_eq!(runtime.id(), id);
+    assert_eq!(runtime.app.root_mode(), Mode::Plan);
+    assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
+    release_runtime(runtime);
 }

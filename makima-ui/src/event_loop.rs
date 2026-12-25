@@ -12,8 +12,8 @@ use makima_agent::journal::SessionJournalSnapshot;
 use makima_config::env::ClientEnv;
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
-use makima_lua::session_host::{SHUTDOWN_LIMIT, session_has_content};
-use makima_lua::{AskNews, ToastEvent};
+use makima_lua::session_host::{SHUTDOWN_LIMIT, reopen};
+use makima_lua::{AskNews, OpenSession, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
@@ -103,7 +103,7 @@ impl ShutdownReport {
     pub fn resumable(&self) -> Option<(MakimaId, String)> {
         self.tabs
             .get(self.focused)
-            .filter(|session| !self.focused_kept && session_has_content(session))
+            .filter(|session| !self.focused_kept && session.has_content())
             .filter(|session| !self.deleted.contains(&session.id))
             .map(|session| (session.id, session.title().to_owned()))
     }
@@ -129,10 +129,11 @@ impl StartupSessions {
     }
 }
 
-/// The tabs of a loop that ended to reload, each with its new worker.
+/// The tabs of a loop that ended to reload, each with what it showed last and
+/// its new worker.
 #[derive(Default)]
 pub struct Reloaded {
-    tabs: Vec<(MakimaId, TabCtx, Greeting)>,
+    tabs: Vec<(Arc<SessionJournalSnapshot>, TabCtx, Greeting)>,
     focused: usize,
 }
 
@@ -150,8 +151,7 @@ pub struct EventLoopParams {
 
 /// What the loop starts with, once its workers are connected.
 struct Start {
-    /// Without an id for a blank session.
-    tabs: Vec<(Option<MakimaId>, TabCtx, Greeting)>,
+    tabs: Vec<(OpenSession, TabCtx, Greeting)>,
     focused: usize,
     reloads: bool,
     start_worker: StartWorker,
@@ -172,16 +172,22 @@ impl From<EventLoopParams> for Start {
             session_picker,
         } = params;
         let reloads = matches!(sessions, StartupSessions::Reload(_));
-        let one = |id, worker| {
+        let one = |session, worker| {
             let (ctx, greeting) = TabCtx::new(worker);
-            (vec![(id, ctx, greeting)], 0)
+            (vec![(session, ctx, greeting)], 0)
         };
         let (tabs, focused) = match sessions {
-            StartupSessions::New(worker) => one(None, worker),
-            StartupSessions::Resume(worker, id) => one(Some(id), worker),
+            StartupSessions::New(worker) => one(
+                OpenSession::New {
+                    model: None,
+                    id: None,
+                },
+                worker,
+            ),
+            StartupSessions::Resume(worker, id) => one(OpenSession::Stored { id }, worker),
             StartupSessions::Reload(Reloaded { tabs, focused }) => {
                 let tabs = tabs.into_iter();
-                let tabs = tabs.map(|(id, ctx, greeting)| (Some(id), ctx, greeting));
+                let tabs = tabs.map(|(shown, ctx, greeting)| (reopen(&shown), ctx, greeting));
                 (tabs.collect(), focused)
             }
         };
@@ -289,7 +295,7 @@ impl<'t> EventLoop<'t> {
 
         let (tabs, greetings): (Vec<_>, Vec<_>) = tabs
             .into_iter()
-            .map(|(id, ctx, greeting)| ((id, ctx), greeting))
+            .map(|(session, ctx, greeting)| ((session, ctx), greeting))
             .unzip();
         let mut runtimes = startup::open_runtimes(tabs, reloads)?;
         let mut shown_notices = ShownNotices::default();
@@ -410,8 +416,9 @@ impl<'t> EventLoop<'t> {
                 Ok(d) => dirty |= d,
                 Err(e) => break Err(e),
             }
+            let now = Instant::now();
             for (index, runtime) in self.sessions.iter_mut().enumerate() {
-                runtime.app.persist_input();
+                runtime.app.persist_typing(now);
                 let changed = runtime.app.refresh_session_projection();
                 runtime.view_dirty |= changed;
                 dirty |= Dirty::from(changed && index == self.focused);
@@ -542,10 +549,11 @@ impl<'t> EventLoop<'t> {
         match started {
             Ok(workers) => {
                 self.reloaded = Reloaded {
-                    tabs: ids
-                        .into_iter()
+                    tabs: self
+                        .sessions
+                        .iter()
                         .zip(workers)
-                        .map(|(id, (ctx, greeting))| (id, ctx, greeting))
+                        .map(|(tab, (ctx, greeting))| (tab.app.session_projection(), ctx, greeting))
                         .collect(),
                     focused: self.focused,
                 };
@@ -804,6 +812,12 @@ impl<'t> EventLoop<'t> {
         workers
     }
 
+    fn save_drafts(&mut self) {
+        for runtime in &mut self.sessions {
+            runtime.app.persist_input();
+        }
+    }
+
     fn shutdown(mut self) -> ShutdownReport {
         let started = Instant::now();
         let exit = self.sessions[self.focused].app.exit_request;
@@ -857,6 +871,9 @@ impl<'t> EventLoop<'t> {
         for rt in &mut self.sessions {
             rt.app.refresh_session_projection();
             tabs.push(rt.app.session_projection());
+        }
+        for (reloaded, shown) in self.reloaded.tabs.iter_mut().zip(&tabs) {
+            reloaded.0 = Arc::clone(shown);
         }
         for (title, ctx) in &workers {
             if !ctx.lua_event_handle.settle_saves(deadline) {

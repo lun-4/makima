@@ -7,9 +7,10 @@ use makima_agent::actor::{
     ActorEvent, ChildDelivery, CompactionStatus, DeliveryEvent, DeliveryStatus,
 };
 use makima_agent::{
-    ActorWorkIdentity, ActorWorkKind, AgentEvent, BufferSnapshot, SharedBuf, SubagentInfo,
-    ToolDoneEvent, ToolRun, ToolStartEvent, TurnCompleteEvent,
+    ActorWorkIdentity, ActorWorkKind, AgentEvent, BufferSnapshot, HistorySnapshot, SharedBuf,
+    SubagentInfo, ToolDoneEvent, ToolRun, ToolStartEvent, TurnCompleteEvent,
 };
+use makima_domain::id::MakimaId;
 use makima_protocol::buffer;
 use makima_protocol::event::{self, RootNews, SessionEvent};
 use serde::Serialize;
@@ -362,6 +363,13 @@ pub(in crate::wire) fn wire_event(event: AgentEvent) -> Result<Option<SessionEve
             messages: wire_values(&messages)?,
         },
         AgentEvent::SubagentClosed => SessionEvent::SubagentClosed,
+        AgentEvent::HistoryRewound {
+            history,
+            context_size,
+        } => SessionEvent::HistoryRewound {
+            last: history.ids.last().copied(),
+            context_size,
+        },
         AgentEvent::Post(post) => SessionEvent::Post(post),
         AgentEvent::ToolSnapshot {
             id,
@@ -401,9 +409,11 @@ pub(in crate::wire) fn wire_event(event: AgentEvent) -> Result<Option<SessionEve
     }))
 }
 
-/// {live} makes the buffer a running call shows from its first lines.
+/// {live} makes the buffer a running call shows from its first lines, and
+/// {rewound} cuts what the journal has of the agent's history after a message.
 pub(in crate::wire) fn agent_event(
     event: SessionEvent,
+    rewound: impl FnOnce(Option<MakimaId>) -> HistorySnapshot,
     live: impl FnOnce(&str, &buffer::BufferSnapshot) -> Arc<SharedBuf>,
 ) -> Result<AgentEvent, Error> {
     Ok(match event {
@@ -516,6 +526,10 @@ pub(in crate::wire) fn agent_event(
             messages: values(messages)?,
         },
         SessionEvent::SubagentClosed => AgentEvent::SubagentClosed,
+        SessionEvent::HistoryRewound { last, context_size } => AgentEvent::HistoryRewound {
+            history: rewound(last),
+            context_size,
+        },
         SessionEvent::Post(post) => AgentEvent::Post(post),
         SessionEvent::ToolSnapshot {
             id,

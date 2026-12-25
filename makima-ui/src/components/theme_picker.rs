@@ -12,7 +12,6 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 
 const TITLE: &str = " Themes ";
-const MAX_VISIBLE: u16 = 15;
 
 pub enum ThemePickerAction {
     Consumed,
@@ -28,9 +27,7 @@ pub struct ThemePicker {
 impl ThemePicker {
     pub fn new(provider: Arc<dyn ThemesProvider>) -> Self {
         Self {
-            picker: ListPicker::new()
-                .with_picker(PickerId::Theme)
-                .with_max_visible(MAX_VISIBLE),
+            picker: ListPicker::new().with_picker(PickerId::Theme),
             provider,
             original_theme_name: None,
         }

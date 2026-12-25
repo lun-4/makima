@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use makima_lua::{LuaPort, WalkStatus};
+use makima_lua::{LuaPort, WalkStatus, WindowKind, WindowSize};
 use makima_match::{
     CompletionMatch, CompletionMatchOptions, compare_completion_matches, completion_match,
 };
@@ -21,7 +21,7 @@ use crate::components::keybindings::key;
 use crate::components::list_view::{
     ListViewport, SearchLine, indented, match_row, no_matches_line,
 };
-use crate::components::modal::{Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::components::picker::{Picker, PickerList};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::repaint::{Cadence, Dirty};
@@ -57,6 +57,7 @@ struct Session {
 
     search: TextBuffer,
     viewport: ListViewport,
+    size: WindowSize,
     inner_area: Rect,
     input_area: Rect,
 
@@ -100,6 +101,7 @@ impl FilePickerModal {
             truncated: false,
             search: TextBuffer::new(String::new()),
             viewport: ListViewport::default(),
+            size: WindowSize::new(WindowKind::List),
             inner_area: Rect::default(),
             input_area: Rect::default(),
             started_at: Instant::now(),
@@ -353,18 +355,17 @@ impl FilePickerModal {
         let title = if s.walking { TITLE_WALKING } else { TITLE };
 
         let has_query_without_matches = s.matches.is_empty() && !s.search.value().is_empty();
-        let max_visible = area.height.saturating_sub(SEARCH_ROW + 2);
         let content_rows = if has_query_without_matches {
             1
         } else {
-            match_count.min(max_visible)
+            match_count
         };
 
         let modal = Modal {
             title,
-            size: ModalSize::FILES,
+            size: &mut s.size,
         };
-        let (popup, inner) = modal.render(frame, area, content_rows + SEARCH_ROW);
+        let (popup, inner) = modal.render(frame, area, content_rows.saturating_add(SEARCH_ROW));
         s.inner_area = inner;
         let follow_selection = s.viewport.height == 0 || s.viewport.is_visible(s.viewport.selected);
         let viewport_height = inner.height.saturating_sub(SEARCH_ROW) as usize;
@@ -749,6 +750,7 @@ mod tests {
             truncated: false,
             search: TextBuffer::new(String::new()),
             viewport: ListViewport::default(),
+            size: WindowSize::new(WindowKind::List),
             inner_area: Rect::default(),
             input_area: Rect::default(),
             started_at: Instant::now(),
@@ -1264,6 +1266,19 @@ mod tests {
         s.final_match_count = materialized_count;
         s.truncated = n > MAX_MATERIALIZED as usize;
         picker
+    }
+
+    #[test_case(3 => 20 ; "few_files_get_the_least_height")]
+    #[test_case(25 => 28 ; "every_file_has_a_row")]
+    #[test_case(200 => 35 ; "many_files_stop_at_the_limit")]
+    fn the_window_is_as_tall_as_its_files(files: usize) -> u16 {
+        let mut picker = picker_with_matches(files);
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).unwrap();
+        let mut popup = Rect::default();
+        terminal
+            .draw(|frame| popup = picker.view(frame, frame.area()))
+            .unwrap();
+        popup.height
     }
 
     #[test_case(0, -3, 3 ; "negative_scrolls_down")]

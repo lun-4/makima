@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::key::KeyEvent;
 use crate::session::SessionRequest;
+use crate::state::HistoryEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +43,8 @@ pub enum BuiltinAction {
     ThinkingMenu,
     PermissionMenu,
     ResumeAutoScroll,
+    HistoryPrev,
+    HistoryNext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +77,22 @@ pub enum UiAction {
     /// Answered with an [`EditorResult`] once the user is done, and every
     /// [`EditorSave`] before that.
     OpenEditor(OpenEditor),
+    /// Puts the prompt `id` of `listed` in the input, as going back in the
+    /// history does. Answered once it is there.
+    RecallPrompt {
+        /// Absent for the chat on screen, as `agent` is then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<MakimaId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentId>,
+        id: u64,
+        /// The history as the plugin saw it, oldest first.
+        listed: Vec<HistoryEntry>,
+    },
+    /// The history does not have the prompt any more.
+    PromptRemoved {
+        id: u64,
+    },
     /// Answered with a [`SessionReply`](crate::session::SessionReply).
     Session {
         request: SessionRequest,

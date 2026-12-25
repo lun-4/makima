@@ -33,13 +33,16 @@ use makima_protocol::rpc::{
 };
 use makima_protocol::session::SessionReply;
 use makima_protocol::splash::SplashHide;
+use makima_protocol::state::{StateGetParams, StateSetParams, StateStored, StateValue};
 use makima_protocol::subscribe::{SessionParams, SubscribeParams};
 use makima_protocol::ui;
 use makima_protocol::window::{
     Size, WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen,
     WindowResync, WindowUpdate,
 };
+use makima_storage::input_history;
 use makima_storage::paths::canonical_key;
+use makima_storage::store::HistoryEntry;
 use serde_json::Value;
 use smol::Timer;
 use smol::future::or;
@@ -48,9 +51,9 @@ use thiserror::Error;
 use super::asks::Asks;
 use super::call::{HOST_STOPPED, HostBridge, answer_request};
 use super::client::EDITOR_FAILED;
-use super::convert::{wire_lines, wire_picker};
+use super::convert::{stored_prompts, wire_lines, wire_picker, wire_prompts};
 use super::files::FileWalks;
-use super::host::{answer_guest, answer_host, value};
+use super::host::{OTHER_STATE, answer_guest, answer_host, value};
 use super::input::Shared;
 #[cfg(test)]
 use super::link::raw;
@@ -106,8 +109,11 @@ pub(super) struct Worker {
     surfaces: Vec<Box<dyn Pushed>>,
     bridge: HostBridge,
     usage: UsageService,
-    edits: Tasks<EditNews>,
+    disk: Tasks<DiskNews>,
     open_edits: VecDeque<OpenEdit>,
+    /// The prompts that a plugin saw last. A recall needs no store then, and
+    /// cannot lag behind what the user types next.
+    listed_prompts: Arc<Vec<HistoryEntry>>,
     shared: Shared,
     asks: Asks,
     /// One per session that was subscribed to, until its agents are gone.
@@ -168,6 +174,7 @@ enum PendingReply {
     View(flume::Sender<WinView>),
     Picker(flume::Sender<PickerResult>),
     Session(flume::Sender<UiReply>),
+    Recalled(flume::Sender<Result<(), String>>),
     Editor {
         file: EditedFile,
         edit: MakimaId,
@@ -194,8 +201,18 @@ struct EditedFile {
 
 /// The disk is read and written next to the loop, which has clients to
 /// answer.
-enum EditNews {
+enum DiskNews {
     Read(EditedFile, Result<String, NotEditable>),
+    /// The prompts a plugin asked for.
+    Listed(
+        Result<Vec<HistoryEntry>, String>,
+        flume::Sender<Result<Arc<Vec<HistoryEntry>>, String>>,
+    ),
+    Removed {
+        id: u64,
+        removed: Result<bool, String>,
+        reply: flume::Sender<Result<bool, String>>,
+    },
     /// With what the file has now.
     Saved {
         edit: MakimaId,
@@ -239,7 +256,7 @@ enum Wake {
     Fed(Fed),
     Usage(UsageNews),
     BranchRead,
-    Edit(EditNews),
+    Disk(DiskNews),
     Notice(WorkerNotice),
 }
 
@@ -364,8 +381,9 @@ impl Worker {
             surfaces: pushed,
             usage: UsageService::new(events.clone(), provider_stale),
             bridge: HostBridge::new(events, sessions, own_theme),
-            edits: Tasks::new(),
+            disk: Tasks::new(),
             open_edits: VecDeque::new(),
+            listed_prompts: Arc::default(),
             shared: Shared::default(),
             asks: Asks::default(),
             ask_feeds: Tasks::new(),
@@ -441,7 +459,7 @@ impl Worker {
                 Wake::Fed(Fed::Closed { session_id, by }) => self.end_followers(&session_id, by),
                 Wake::Usage(news) => self.usage.handle(news),
                 Wake::BranchRead => self.bridge.show_branches(),
-                Wake::Edit(news) => logged(self.on_edit(news), "an edit did not encode"),
+                Wake::Disk(news) => logged(self.on_disk(news), "an edit did not encode"),
                 Wake::Notice(notice) => {
                     logged(
                         self.tell_all::<WORKER_NOTICE>(&notice),
@@ -456,7 +474,7 @@ impl Worker {
         }
         self.end_sessions(last).await;
         // What the user edited is saved even if the client is gone by now.
-        while self.edits.next().await.is_some() {}
+        while self.disk.next().await.is_some() {}
         Alone {
             actions: self.actions,
             usage: self.usage,
@@ -496,7 +514,7 @@ impl Worker {
             feeds,
             ask_feeds,
             usage,
-            edits,
+            disk,
             bridge,
             leaving,
             alone_since,
@@ -554,7 +572,7 @@ impl Worker {
                     }),
                     or(
                         or(async { Wake::Usage(usage.next().await) }, async {
-                            Wake::Edit(next_done(edits).await)
+                            Wake::Disk(next_done(disk).await)
                         }),
                         or(
                             async {
@@ -749,12 +767,36 @@ impl Worker {
             | UiAction::ProviderUsageAck(_) => Ok(()),
             // Only a client makes these.
             UiAction::EditCopy { .. }
+            | UiAction::RecallPrompt { .. }
+            | UiAction::PromptRemoved(_)
             | UiAction::Storage(_)
             | UiAction::Handover(_)
             | UiAction::WorkerNotice(_) => Ok(()),
             UiAction::ToggleHandover { reply_tx } => {
                 let _ = reply_tx.send(self.bridge.sessions.toggle_handover());
                 Ok(())
+            }
+            UiAction::ListInputHistory { reply_tx } => {
+                self.list_prompts(reply_tx);
+                Ok(())
+            }
+            UiAction::RemoveInputHistory { id, reply_tx } => {
+                self.remove_prompt(id, reply_tx);
+                Ok(())
+            }
+            UiAction::RecallInputHistory {
+                target,
+                id,
+                reply_tx,
+            } => {
+                let journal = target.as_ref().map(|target| target.manager().journal());
+                let recall = ui::UiAction::RecallPrompt {
+                    session_id: journal.and_then(|journal| journal.session_id()),
+                    agent: target.as_ref().map(AgentRef::id),
+                    id,
+                    listed: wire_prompts(self.listed_prompts.iter().cloned()),
+                };
+                self.request(asked_by, &recall, PendingReply::Recalled(reply_tx))
             }
             UiAction::OpenWin {
                 buf,
@@ -866,21 +908,54 @@ impl Worker {
         if !found {
             return self.finish_edit(file, Err(NotEditable::NoAgent.to_string()));
         }
-        self.edits.push(Box::pin(async move {
+        self.disk.push(Box::pin(async move {
             // Where a link leads now is where the text goes, whatever becomes
             // of the link meanwhile.
             smol::unblock(move || {
                 let path = canonical_key(&file.path);
                 let content = editor_content(&path);
-                EditNews::Read(EditedFile { path, ..file }, content)
+                DiskNews::Read(EditedFile { path, ..file }, content)
             })
             .await
         }));
     }
 
-    fn on_edit(&mut self, news: EditNews) -> Result<(), CodecError> {
+    /// In line behind the prompts that clients had stored before, so the
+    /// listing has them.
+    fn list_prompts(&self, reply: flume::Sender<Result<Arc<Vec<HistoryEntry>>, String>>) {
+        let limit = input_history::EVERY_ENTRY;
+        let read = self
+            .bridge
+            .sessions
+            .state_get(StateGetParams::InputHistory { limit });
+        self.disk.push(Box::pin(async move {
+            let listed = match read.await {
+                Ok(StateValue::InputHistory { entries }) => Ok(stored_prompts(entries)),
+                Ok(StateValue::RecentModels { .. }) => Err(OTHER_STATE.into()),
+                Err(refusal) => Err(refusal.message),
+            };
+            DiskNews::Listed(listed, reply)
+        }));
+    }
+
+    fn remove_prompt(&self, id: u64, reply: flume::Sender<Result<bool, String>>) {
+        let removed = self
+            .bridge
+            .sessions
+            .state_set(StateSetParams::RemoveInputHistory { id });
+        self.disk.push(Box::pin(async move {
+            let removed = match removed.await {
+                Ok(StateStored::Removed { found }) => Ok(found),
+                Ok(StateStored::Done | StateStored::Prompt { .. }) => Err(OTHER_STATE.into()),
+                Err(refusal) => Err(refusal.message),
+            };
+            DiskNews::Removed { id, removed, reply }
+        }));
+    }
+
+    fn on_disk(&mut self, news: DiskNews) -> Result<(), CodecError> {
         match news {
-            EditNews::Read(file, Ok(content)) => {
+            DiskNews::Read(file, Ok(content)) => {
                 let edit = MakimaId::generate();
                 let request = ui::OpenEditor {
                     edit,
@@ -906,8 +981,22 @@ impl Worker {
                 let reply = PendingReply::Editor { file, edit };
                 self.request(asked_by, &ui::UiAction::OpenEditor(request), reply)?;
             }
-            EditNews::Read(file, Err(error)) => self.finish_edit(file, Err(error.to_string())),
-            EditNews::Saved {
+            DiskNews::Read(file, Err(error)) => self.finish_edit(file, Err(error.to_string())),
+            DiskNews::Listed(listed, reply) => {
+                let listed = listed.map(Arc::new);
+                if let Ok(listed) = &listed {
+                    self.listed_prompts = Arc::clone(listed);
+                }
+                let _ = reply.send(listed);
+            }
+            DiskNews::Removed { id, removed, reply } => {
+                if removed.is_ok() {
+                    Arc::make_mut(&mut self.listed_prompts).retain(|prompt| prompt.id != id);
+                    self.act_everywhere(&ui::UiAction::PromptRemoved { id })?;
+                }
+                let _ = reply.send(removed);
+            }
+            DiskNews::Saved {
                 edit,
                 by,
                 request,
@@ -936,13 +1025,13 @@ impl Worker {
         let ui::EditorSave { edit, content } = save;
         let open = self.open_edits.iter().find(|open| open.id == edit);
         let file = open.map(|open| (open.path.clone(), open.known.clone()));
-        self.edits.push(Box::pin(async move {
+        self.disk.push(Box::pin(async move {
             let saved = smol::unblock(move || -> Result<String, String> {
                 let (path, known) = file.ok_or(UNKNOWN_EDIT)?;
                 write_back(&path, &known, &content)?;
                 Ok(content)
             });
-            EditNews::Saved {
+            DiskNews::Saved {
                 edit,
                 by,
                 request,
@@ -1506,6 +1595,17 @@ impl Worker {
             PendingReply::Session(reply) => match response.into_result() {
                 Ok(SessionReply(value)) => {
                     let _ = reply.send(Ok(value));
+                    None
+                }
+                Err(error) if error.code == NO_CLIENT_ATTACHED_CODE => Some(error),
+                Err(error) => {
+                    let _ = reply.send(Err(error.message));
+                    None
+                }
+            },
+            PendingReply::Recalled(reply) => match response.into_result::<()>() {
+                Ok(()) => {
+                    let _ = reply.send(Ok(()));
                     None
                 }
                 Err(error) if error.code == NO_CLIENT_ATTACHED_CODE => Some(error),

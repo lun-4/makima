@@ -2,6 +2,7 @@ mod acp;
 mod handshake;
 mod launcher;
 mod stack;
+pub mod stats;
 mod storage;
 mod subcmd;
 mod tui;
@@ -209,7 +210,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 AuthAction::Logout { provider } => {
                     subcmd::auth_logout(&provider, &storage, &providers)?
                 }
-                AuthAction::Status => subcmd::auth_status(&storage, &providers)?,
+                AuthAction::Status => subcmd::auth_status(&providers)?,
             }
         }
         Some(Command::Index { path }) => {
@@ -236,6 +237,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             let storage = select_store(&cli)?;
             subcmd::sessions(&storage, json)?;
         }
+        Some(Command::Stats(args)) => stats::run(&cli, args)?,
         Some(Command::Mcp { action }) => {
             let storage = select_store(&cli)?;
             match action {
@@ -836,6 +838,7 @@ mod tests {
     #[test_case(&["index", "src/main.rs"]; "index")]
     #[test_case(&["models"]; "models")]
     #[test_case(&["prompt"]; "prompt")]
+    #[test_case(&["stats"]; "stats")]
     fn commands_reading_state_honor_the_storage_server_env(command: &[&str]) {
         makima_storage::paths::init_shared_for_test();
         // SAFETY: nextest runs every test in its own process, so no other

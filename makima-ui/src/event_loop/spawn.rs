@@ -8,7 +8,7 @@ use makima_config::UiConfig;
 use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
 use makima_domain::{ModelId, ModelPolicy};
-use makima_lua::session_host::{Refusal, session_has_content};
+use makima_lua::session_host::Refusal;
 use makima_lua::{
     BarReader, CloseReason, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
     OpenedSession, SessionClient, ToastReader, ToolHeader,
@@ -190,7 +190,6 @@ impl TabCtx {
         } = opened;
         let projection = client.projection()?;
         let config = client.config(root).ok_or_else(|| eyre!(NO_CONFIG_ERR))?;
-        let resumed = session_has_content(&projection);
         let mut app = App::prepare(
             config,
             &self.config,
@@ -217,6 +216,7 @@ impl TabCtx {
             #[cfg(test)]
             live: LiveSession::of(self.host(), session_id),
         };
+        let resumed = !app.is_blank();
         handles.apply_to_app(&mut app);
         Ok(SessionRuntime::new(
             session_id,

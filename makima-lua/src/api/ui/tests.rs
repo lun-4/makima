@@ -125,6 +125,7 @@ fn delegated_editor_uses_only_its_active_turn(expired: bool) {
                     images: Vec::new(),
                     preamble: Vec::new(),
                     prompt: None,
+                    resend: None,
                 },
                 None,
                 String::new(),

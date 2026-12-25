@@ -401,7 +401,9 @@ impl PreparedSession {
             if !smol::unblock(move || probe.owned()).await? {
                 return Err(OpenSessionError::LockLost(id));
             }
-            recovery.publish_staged(writer, guard.clone()).await?;
+            recovery
+                .publish_staged(writer, guard.clone(), session.was_existing)
+                .await?;
             if let Some(lease) = lease {
                 let coordinator = session.coordinator.clone();
                 *session.lock.lock_unpoisoned() =
@@ -619,13 +621,9 @@ pub async fn prepare(
         opening_cost = journal.cost();
         history = Some(candidate.session().history_snapshot());
         let writer = Arc::new(SessionWriter::open_leased(storage, &stored, &mut lease)?);
-        if let Err(error) = writer.append(Vec::new()).await {
-            // A new session that could not publish, as during a store outage,
-            // must not land empty once it is back.
-            if !was_existing {
-                drop(writer.close());
-            }
-            return Err(error.into());
+        if was_existing {
+            // Upgrades an older log now, so a failure stops the open.
+            writer.append(Vec::new()).await?;
         }
         checkpoint = Some(writer);
         publication = Some(Publication {

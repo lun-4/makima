@@ -222,7 +222,7 @@ fn durable_fork_restores_history_and_input(redo: bool) {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         journal.bind_writer(writer.clone()).unwrap();
-        journal.set_draft(MakimaId::generate(), Some(OLD_DRAFT.into()), None);
+        journal.set_draft(MakimaId::generate(), None, Some(OLD_DRAFT.into()), None);
         journal.flush().await.unwrap();
         let root = manager
             .create_root(
@@ -308,7 +308,7 @@ fn durable_fork_restores_history_and_input(redo: bool) {
             Some(if redo { REPLACEMENT } else { SECOND })
         );
         assert_eq!(
-            journal.projection().draft().map(Draft::text),
+            journal.projection().draft(None).map(Draft::text),
             reopened.meta.input_draft.as_deref()
         );
         assert_eq!(

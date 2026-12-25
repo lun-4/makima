@@ -785,14 +785,14 @@ fn an_aside_reports_until_it_ends_and_leaves_the_history_alone() {
 #[test_case(true; "loopback")]
 fn drafts_and_titles_reach_the_journal(wire: bool) {
     let Fixture { client, .. } = &Fixture::new(wire);
-    client.set_draft(MakimaId::generate(), Some(FIRST.into()), None);
+    client.set_draft(MakimaId::generate(), None, Some(FIRST.into()), None);
     client.set_title(SECOND.into()).unwrap();
     let projection = client.projection().unwrap();
-    assert_eq!(projection.draft().map(Draft::text), Some(FIRST));
+    assert_eq!(projection.draft(None).map(Draft::text), Some(FIRST));
     assert_eq!(projection.title(), SECOND);
-    client.set_draft(MakimaId::generate(), None, None);
+    client.set_draft(MakimaId::generate(), None, None, None);
     let _ = client.sync().recv();
-    assert_eq!(client.projection().unwrap().draft(), None);
+    assert_eq!(client.projection().unwrap().draft(None), None);
 }
 
 /// A session that this process has the lease of.

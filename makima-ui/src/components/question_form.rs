@@ -17,7 +17,7 @@ use crate::components::keybindings::key;
 use crate::components::lua_float::hint_footer;
 use crate::components::modal::panel_block;
 use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16};
-use crate::components::truncate::head;
+use crate::components::truncate::{ELLIPSIS, head};
 use crate::markdown::paint_semantic;
 use crate::text_buffer::{EditResult, TextBuffer, is_newline_key};
 use crate::theme::{self, Theme};
@@ -28,6 +28,7 @@ const SINGLE_HINT: &str = "  (single answer)";
 const MULTIPLE_HINT: &str = "  (multiple answers)";
 const REVIEW_TAB: &str = " Review ";
 const REVIEW_HEADING: &str = " Review your answers:";
+const FEEDBACK_HINT: &str = "Type feedback for the model (optional)";
 const NO_ANSWER: &str = "(no answer)";
 const ANSWER_SEPARATOR: &str = ", ";
 const DEFER_DESC: &str = "defer";
@@ -96,14 +97,17 @@ const TOGGLE: Hint = Hint::new("Enter", "toggle", KeyCode::Enter);
 const NEWLINE: Hint = Hint::shifted("Shift+Enter", "newline", KeyCode::Enter);
 const NEXT: Hint = Hint::new("Tab", "next", KeyCode::Tab);
 const BACK: Hint = Hint::shifted("Shift+Tab", "back", KeyCode::BackTab);
-const CANCEL: Hint = Hint::new("Esc", "cancel", KeyCode::Esc);
+const LEAVE: Hint = Hint::new("Esc", "back", KeyCode::Esc);
+const FEEDBACK: Hint = Hint::new("Tab", "feedback", KeyCode::Tab);
+const DONE: Hint = Hint::new("Enter/Esc", "done", KeyCode::Esc);
 const DISMISS: Hint = Hint::new("Esc", "dismiss", KeyCode::Esc);
 
 #[derive(Debug, PartialEq)]
 pub enum QuestionAction {
     Consumed,
     Ignored,
-    /// `{"answers": [["label"], ...]}`, one array per question.
+    /// `{"answers": [["label"], ...]}`, one array per question, with the
+    /// `"feedback"` on the form as a whole when the user typed any.
     Answered(Value),
     Dismissed,
 }
@@ -205,6 +209,8 @@ enum Mode {
     Selecting,
     Editing,
     Reviewing,
+    /// Typing the feedback, which is still on the review tab.
+    Feedback,
 }
 
 #[derive(Clone, Copy)]
@@ -249,7 +255,7 @@ enum Tab {
     Review,
 }
 
-/// The bytes `start..end` of one line of the own answer, drawn as one row.
+/// The bytes `start..end` of one line of the text field, drawn as one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InputRow {
     line: usize,
@@ -263,6 +269,8 @@ enum Target {
     /// A row of the choice list; the index past the choices is the own answer.
     Choice(usize),
     Input(InputRow),
+    /// The feedback while it is not being typed.
+    Feedback,
     Hint(KeyEvent),
 }
 
@@ -328,6 +336,8 @@ pub struct QuestionForm {
     tab: usize,
     cursor: usize,
     editor: TextBuffer,
+    feedback: TextBuffer,
+    takes_feedback: bool,
     viewport: Viewport,
     /// What the last draw put where. Dropped on every change, so a click never
     /// acts on rows that moved.
@@ -358,20 +368,43 @@ impl QuestionForm {
             tab: 0,
             cursor: 0,
             editor: TextBuffer::new(String::new()),
+            feedback: TextBuffer::new(String::new()),
+            takes_feedback: true,
             viewport: Viewport::default(),
             targets: Vec::new(),
             scrollbar: None,
         })
     }
 
+    /// For who cannot pass the feedback on, so that nobody types it in vain.
+    pub fn without_feedback(self) -> Self {
+        Self {
+            takes_feedback: false,
+            ..self
+        }
+    }
+
     pub fn is_editing(&self) -> bool {
-        self.mode == Mode::Editing
+        matches!(self.mode, Mode::Editing | Mode::Feedback)
+    }
+
+    fn on_review(&self) -> bool {
+        matches!(self.mode, Mode::Reviewing | Mode::Feedback)
+    }
+
+    /// The text field of the tab that is shown.
+    fn input(&mut self) -> &mut TextBuffer {
+        if self.on_review() {
+            &mut self.feedback
+        } else {
+            &mut self.editor
+        }
     }
 
     pub fn handle_key(&mut self, event: KeyEvent) -> QuestionAction {
         let action = match self.mode {
             Mode::Selecting => self.key_selecting(event),
-            Mode::Editing => self.key_editing(event),
+            Mode::Editing | Mode::Feedback => self.key_editing(event),
             Mode::Reviewing => self.key_reviewing(event),
         };
         if action == QuestionAction::Consumed {
@@ -380,13 +413,15 @@ impl QuestionForm {
         action
     }
 
-    /// Reports whether the form took the text, which it does only while the
-    /// own answer is being typed.
+    /// Reports whether the form took the text, which it does only where the
+    /// user can type.
     pub fn handle_paste(&mut self, text: &str) -> bool {
-        if !self.is_editing() {
-            return false;
+        match self.mode {
+            Mode::Editing | Mode::Feedback => {}
+            Mode::Reviewing if self.takes_feedback => self.mode = Mode::Feedback,
+            Mode::Selecting | Mode::Reviewing => return false,
         }
-        self.editor.insert_text(text);
+        self.input().insert_text(text);
         self.changed();
         true
     }
@@ -418,6 +453,7 @@ impl QuestionForm {
                 self.place_caret(row, usize::from(pos.x - rect.x));
                 QuestionAction::Consumed
             }
+            Target::Feedback => self.open_feedback(),
         };
         self.changed();
         action
@@ -596,7 +632,17 @@ impl QuestionForm {
     }
 
     fn submit(&self) -> QuestionAction {
-        QuestionAction::Answered(json!({ "answers": self.answers }))
+        let mut answer = json!({ "answers": self.answers });
+        if let Some(feedback) = self.feedback_text() {
+            answer["feedback"] = feedback.into();
+        }
+        QuestionAction::Answered(answer)
+    }
+
+    fn feedback_text(&self) -> Option<String> {
+        let text = self.feedback.value();
+        let text = text.trim_matches(is_space);
+        (!text.is_empty()).then(|| text.to_owned())
     }
 
     fn next_tab(&mut self) {
@@ -666,30 +712,29 @@ impl QuestionForm {
     }
 
     fn key_editing(&mut self, event: KeyEvent) -> QuestionAction {
+        let input = self.input();
         if is_newline_key(&event) {
-            self.editor.add_line();
+            input.add_line();
             return QuestionAction::Consumed;
         }
         match Nav::from_key(event) {
-            Some(Nav::Enter) if self.escapes_newline() => {
-                self.editor.remove_char();
-                self.editor.add_line();
-                QuestionAction::Consumed
+            Some(Nav::Enter) if escapes_newline(input) => {
+                input.remove_char();
+                input.add_line();
             }
-            Some(Nav::Enter) => self.submit_custom(),
-            Some(Nav::Esc) => {
-                self.mode = Mode::Selecting;
-                QuestionAction::Consumed
+            // Unlike an own answer, feedback keeps its text on every way out:
+            // the next Enter submits the form, and nothing would tell the user
+            // that their words were dropped.
+            Some(Nav::Enter | Nav::Esc) if self.on_review() => self.mode = Mode::Reviewing,
+            Some(Nav::Back) if self.on_review() && event.code != KeyCode::Left => {
+                self.mode = Mode::Reviewing;
             }
-            Some(Nav::Interrupt) => QuestionAction::Dismissed,
-            Some(Nav::Up | Nav::Down | Nav::Next | Nav::Back) | None => self.edit(event),
+            Some(Nav::Enter) => return self.submit_custom(),
+            Some(Nav::Esc) => self.mode = Mode::Selecting,
+            Some(Nav::Interrupt) => return QuestionAction::Dismissed,
+            Some(Nav::Up | Nav::Down | Nav::Next | Nav::Back) | None => return self.edit(event),
         }
-    }
-
-    fn escapes_newline(&self) -> bool {
-        let line = self.editor.line(self.editor.y());
-        let caret = TextBuffer::char_to_byte(line, self.editor.x());
-        line[..caret].ends_with(NEWLINE_ESCAPE)
+        QuestionAction::Consumed
     }
 
     /// Shift with a motion key would start a selection, which the form does
@@ -708,7 +753,7 @@ impl QuestionForm {
         if selects {
             return QuestionAction::Ignored;
         }
-        match self.editor.handle_key(event) {
+        match self.input().handle_key(event) {
             EditResult::Ignored => QuestionAction::Ignored,
             EditResult::Moved | EditResult::Changed => QuestionAction::Consumed,
         }
@@ -747,59 +792,113 @@ impl QuestionForm {
                 QuestionAction::Consumed
             }
             Some(Nav::Esc | Nav::Interrupt) => QuestionAction::Dismissed,
-            Some(Nav::Up | Nav::Down | Nav::Next) | None => QuestionAction::Ignored,
+            Some(Nav::Up | Nav::Down | Nav::Next) | None if !self.takes_feedback => {
+                QuestionAction::Ignored
+            }
+            Some(Nav::Down) => self.open_feedback(),
+            Some(Nav::Next) if event.code == KeyCode::Tab => self.open_feedback(),
+            Some(Nav::Up | Nav::Next) | None => self.type_feedback(event),
         }
+    }
+
+    fn open_feedback(&mut self) -> QuestionAction {
+        self.mode = Mode::Feedback;
+        QuestionAction::Consumed
+    }
+
+    /// Typing opens the field, so that Enter never submits without the text
+    /// just typed. A key that does nothing there leaves it closed.
+    fn type_feedback(&mut self, event: KeyEvent) -> QuestionAction {
+        let state = |input: &TextBuffer| (input.y(), input.x(), input.value());
+        let before = state(&self.feedback);
+        self.edit(event);
+        if state(&self.feedback) == before {
+            return QuestionAction::Ignored;
+        }
+        self.open_feedback()
     }
 
     /// Puts the caret `cells` columns into a drawn input row.
     fn place_caret(&mut self, row: InputRow, cells: usize) {
-        let line = self.editor.line(row.line);
+        let input = self.input();
+        let line = input.line(row.line);
         let before = head(
             &line[row.start..row.end],
             cells.saturating_sub(INPUT_PREFIX_WIDTH),
         );
         let x = TextBuffer::byte_to_char(line, row.start + before.len());
-        self.editor.set_cursor(row.line, x);
+        input.set_cursor(row.line, x);
     }
 
     fn screen(&self, width: u16) -> Screen {
         let t = theme::current();
         match self.mode {
             Mode::Selecting | Mode::Editing => self.question_screen(&t, width),
-            Mode::Reviewing => self.review_screen(&t, width),
+            Mode::Reviewing | Mode::Feedback => self.review_screen(&t, width),
         }
     }
 
-    fn push_tab_bar(&self, t: &Theme, screen: &mut Screen) {
-        let mut spans = Vec::with_capacity(self.questions.len() * 2 + 1);
-        let mut column = 0u16;
+    fn push_tab_bar(&self, t: &Theme, width: u16, screen: &mut Screen) {
+        let width = usize::from(width);
+        let active = if self.on_review() {
+            self.questions.len()
+        } else {
+            self.tab
+        };
+        let mut tabs = Vec::with_capacity(self.questions.len() + 1);
         for (index, question) in self.questions.iter().enumerate() {
             let label = if question.header.is_empty() {
                 format!("Q{}", index + 1)
             } else {
                 question.header.clone()
             };
-            let span = if index == self.tab && self.mode != Mode::Reviewing {
-                Span::styled(format!(" {label} "), t.active)
+            let span = if index == active {
+                // The active tab is never hidden, so a label wider than the
+                // form is cut.
+                let cells = width.saturating_sub(2 * ELLIPSIS.width());
+                Span::styled(head(&format!(" {label} "), cells).to_owned(), t.active)
             } else if self.answers[index].is_empty() {
                 Span::styled(format!(" {label} "), t.tool_dim)
             } else {
                 Span::styled(format!(" {label} {CHECKED}"), t.todo_completed)
             };
-            let end = column.saturating_add(saturating_u16(span.width()));
-            screen.tabs.push((column..end, Tab::Question(index)));
-            column = end.saturating_add(saturating_u16(TAB_DIVIDER.width()));
-            spans.push(span);
-            spans.push(Span::styled(TAB_DIVIDER, t.tool_dim));
+            tabs.push((span, Tab::Question(index)));
         }
-        let style = if self.mode == Mode::Reviewing {
+        let style = if self.on_review() {
             t.active
         } else {
             t.tool_dim
         };
-        let end = column.saturating_add(saturating_u16(REVIEW_TAB.width()));
-        screen.tabs.push((column..end, Tab::Review));
-        spans.push(Span::styled(REVIEW_TAB, style));
+        tabs.push((Span::styled(REVIEW_TAB, style), Tab::Review));
+
+        let widths: Vec<_> = tabs.iter().map(|(span, _)| span.width()).collect();
+        let shown = fit_tabs(&widths, active, width);
+        let last = tabs.len() - 1;
+        let mut spans = Vec::with_capacity(shown.len() * 2 + 1);
+        let mut column = 0u16;
+        if shown.start > 0 {
+            spans.push(Span::styled(ELLIPSIS, t.tool_dim));
+            column = saturating_u16(ELLIPSIS.width());
+        }
+        for (index, (span, tab)) in tabs
+            .into_iter()
+            .enumerate()
+            .take(shown.end)
+            .skip(shown.start)
+        {
+            let end = column.saturating_add(saturating_u16(span.width()));
+            screen.tabs.push((column..end, tab));
+            spans.push(span);
+            if index < last {
+                let next = if index + 1 < shown.end {
+                    TAB_DIVIDER
+                } else {
+                    ELLIPSIS
+                };
+                spans.push(Span::styled(next, t.tool_dim));
+                column = end.saturating_add(saturating_u16(next.width()));
+            }
+        }
         screen.rows.push(Row::plain(spans));
         screen.rows.push(Row::plain(Vec::new()));
     }
@@ -813,7 +912,7 @@ impl QuestionForm {
             ..Screen::default()
         };
         if self.has_review() {
-            self.push_tab_bar(t, &mut screen);
+            self.push_tab_bar(t, width, &mut screen);
         }
 
         let rows = &mut screen.rows;
@@ -845,7 +944,7 @@ impl QuestionForm {
 
         if self.is_editing() {
             let first = rows.len();
-            screen.focus = first + self.push_input_rows(t, usize::from(usable), rows);
+            screen.focus = first + push_input_rows(&self.editor, t, usize::from(usable), rows);
         } else {
             let index = question.choices.len();
             let custom = question
@@ -869,7 +968,7 @@ impl QuestionForm {
 
     fn question_hints(&self, question: &Question) -> Vec<Hint> {
         if self.is_editing() {
-            return vec![SUBMIT, NEWLINE, CANCEL];
+            return vec![SUBMIT, NEWLINE, LEAVE];
         }
         let mut hints = vec![if question.multiple { TOGGLE } else { SUBMIT }];
         if self.has_review() {
@@ -882,56 +981,18 @@ impl QuestionForm {
         hints
     }
 
-    /// Returns which of the pushed rows holds the caret.
-    fn push_input_rows(&self, t: &Theme, usable: usize, rows: &mut Vec<Row>) -> usize {
-        let first = rows.len();
-        let text_width = usable.saturating_sub(INPUT_PREFIX_WIDTH).max(1);
-        let mut caret_row = 0;
-        for (index, line) in self.editor.lines().iter().enumerate() {
-            let caret =
-                (index == self.editor.y()).then(|| TextBuffer::char_to_byte(line, self.editor.x()));
-            let mut start = 0;
-            loop {
-                let end = start + forced_head(&line[start..], text_width).len();
-                let mut spans = vec![if rows.len() == first {
-                    Span::styled(INPUT_PREFIX, t.tool_dim)
-                } else {
-                    padding(INPUT_PREFIX_WIDTH)
-                }];
-                match caret.filter(|&at| at >= start && (at < end || end == line.len())) {
-                    Some(at) => {
-                        caret_row = rows.len() - first;
-                        let under = line[at..end].chars().next();
-                        let after = at + under.map_or(0, char::len_utf8);
-                        spans.push(Span::raw(line[start..at].to_owned()));
-                        spans.push(Span::styled(under.unwrap_or(' ').to_string(), t.cursor));
-                        spans.push(Span::raw(line[after..end].to_owned()));
-                    }
-                    None => spans.push(Span::raw(line[start..end].to_owned())),
-                }
-                rows.push(Row {
-                    spans,
-                    target: Some(Target::Input(InputRow {
-                        line: index,
-                        start,
-                        end,
-                    })),
-                });
-                start = end;
-                if start >= line.len() {
-                    break;
-                }
-            }
-        }
-        caret_row
-    }
-
     fn review_screen(&self, t: &Theme, width: u16) -> Screen {
         let mut screen = Screen {
-            hints: vec![SUBMIT, BACK, DISMISS],
+            // A narrow form cuts the hints off from the left, so the optional
+            // key goes first.
+            hints: match (self.is_editing(), self.takes_feedback) {
+                (true, _) => vec![NEWLINE, BACK, DONE],
+                (false, true) => vec![FEEDBACK, SUBMIT, BACK, DISMISS],
+                (false, false) => vec![SUBMIT, BACK, DISMISS],
+            },
             ..Screen::default()
         };
-        self.push_tab_bar(t, &mut screen);
+        self.push_tab_bar(t, width, &mut screen);
         let rows = &mut screen.rows;
         rows.push(Row::plain(vec![Span::styled(REVIEW_HEADING, t.bold)]));
         rows.push(Row::plain(Vec::new()));
@@ -960,9 +1021,111 @@ impl QuestionForm {
                 Span::styled(ANSWER_PREFIX, t.tool_dim),
             );
         }
+        if self.takes_feedback {
+            rows.push(separator_row(t, width));
+            screen.focus = self.push_feedback_rows(t, width.saturating_sub(1), rows);
+        }
         rows.push(Row::plain(Vec::new()));
         screen
     }
+
+    /// Returns the row to keep in view.
+    fn push_feedback_rows(&self, t: &Theme, usable: u16, rows: &mut Vec<Row>) -> usize {
+        let first = rows.len();
+        if self.is_editing() {
+            return first + push_input_rows(&self.feedback, t, usize::from(usable), rows);
+        }
+        let text = self.feedback_text();
+        let style = if text.is_some() {
+            t.todo_completed
+        } else {
+            t.tool_dim
+        };
+        let mut prefix = Span::styled(INPUT_PREFIX, t.tool_dim);
+        for line in text.as_deref().unwrap_or(FEEDBACK_HINT).split('\n') {
+            push_wrapped(
+                rows,
+                &[Span::styled(line.to_owned(), style)],
+                usable.saturating_sub(saturating_u16(INPUT_PREFIX_WIDTH)),
+                mem::replace(&mut prefix, padding(INPUT_PREFIX_WIDTH)),
+            );
+        }
+        for row in &mut rows[first..] {
+            row.target = Some(Target::Feedback);
+        }
+        if text.is_some() { rows.len() - 1 } else { 0 }
+    }
+}
+
+fn escapes_newline(input: &TextBuffer) -> bool {
+    let line = input.line(input.y());
+    let caret = TextBuffer::char_to_byte(line, input.x());
+    line[..caret].ends_with(NEWLINE_ESCAPE)
+}
+
+/// The active tab and the neighbours that fit in `width` with it, the next one
+/// first. Each side with hidden tabs needs room for an ellipsis.
+fn fit_tabs(widths: &[usize], active: usize, width: usize) -> Range<usize> {
+    let fits = |start: usize, end: usize| {
+        let hidden = usize::from(start > 0) + usize::from(end < widths.len());
+        let cells = widths[start..end].iter().sum::<usize>()
+            + (end - start - 1) * TAB_DIVIDER.width()
+            + hidden * ELLIPSIS.width();
+        cells <= width
+    };
+    let mut shown = active..active + 1;
+    for _ in widths {
+        if shown.end < widths.len() && fits(shown.start, shown.end + 1) {
+            shown.end += 1;
+        }
+        if shown.start > 0 && fits(shown.start - 1, shown.end) {
+            shown.start -= 1;
+        }
+    }
+    shown
+}
+
+/// Returns which of the pushed rows holds the caret.
+fn push_input_rows(input: &TextBuffer, t: &Theme, usable: usize, rows: &mut Vec<Row>) -> usize {
+    let first = rows.len();
+    let text_width = usable.saturating_sub(INPUT_PREFIX_WIDTH).max(1);
+    let mut caret_row = 0;
+    for (index, line) in input.lines().iter().enumerate() {
+        let caret = (index == input.y()).then(|| TextBuffer::char_to_byte(line, input.x()));
+        let mut start = 0;
+        loop {
+            let end = start + forced_head(&line[start..], text_width).len();
+            let mut spans = vec![if rows.len() == first {
+                Span::styled(INPUT_PREFIX, t.tool_dim)
+            } else {
+                padding(INPUT_PREFIX_WIDTH)
+            }];
+            match caret.filter(|&at| at >= start && (at < end || end == line.len())) {
+                Some(at) => {
+                    caret_row = rows.len() - first;
+                    let under = line[at..end].chars().next();
+                    let after = at + under.map_or(0, char::len_utf8);
+                    spans.push(Span::raw(line[start..at].to_owned()));
+                    spans.push(Span::styled(under.unwrap_or(' ').to_string(), t.cursor));
+                    spans.push(Span::raw(line[after..end].to_owned()));
+                }
+                None => spans.push(Span::raw(line[start..end].to_owned())),
+            }
+            rows.push(Row {
+                spans,
+                target: Some(Target::Input(InputRow {
+                    line: index,
+                    start,
+                    end,
+                })),
+            });
+            start = end;
+            if start >= line.len() {
+                break;
+            }
+        }
+    }
+    caret_row
 }
 
 /// One entry of the choice list, the own answer included.

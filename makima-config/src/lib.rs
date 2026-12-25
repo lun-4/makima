@@ -51,7 +51,7 @@ pub const MIN_MAX_INPUT_LINES: u32 = 1;
 pub const MAX_SERVER_NAME_LEN: usize = 64;
 
 pub const DEFAULT_MAX_CONTINUATION_TURNS: u32 = 3;
-pub const DEFAULT_MAX_CONCURRENT_AGENT_TURNS: usize = 8;
+pub const DEFAULT_MAX_CONCURRENT_AGENT_TURNS: usize = 16;
 pub const DEFAULT_MAX_AGENT_DEPTH: usize = 4;
 pub const DEFAULT_MAX_CHILDREN_PER_AGENT: usize = 16;
 pub const DEFAULT_MAX_ACTIVE_AGENTS: usize = 64;
@@ -106,6 +106,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "glob",
     "goal",
     "grep",
+    "history",
     "index",
     "list",
     "memory",
@@ -119,6 +120,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "question",
     "rc",
     "read",
+    "resend",
     "sessions",
     "skill",
     "splashes",
@@ -1100,7 +1102,7 @@ pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_TURN_OUTPUT, min = MIN_MAX_TURN_OUTPUT, desc = "Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit")]
     pub max_turn_output: u32,
 
-    #[config(default = DEFAULT_MAX_CONCURRENT_AGENT_TURNS, min = MIN_AGENT_LIMIT, desc = "Max agent turns running concurrently")]
+    #[config(default = DEFAULT_MAX_CONCURRENT_AGENT_TURNS, min = MIN_AGENT_LIMIT, desc = "Max agent turns running concurrently. When all are in use, the waiting agent closest to the main agent goes next")]
     pub max_concurrent_agent_turns: usize,
 
     #[config(default = DEFAULT_MAX_AGENT_DEPTH, min = MIN_AGENT_LIMIT, desc = "Max nesting depth for durable child agents; temporary helpers nest within the live temporary cap instead")]

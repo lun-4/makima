@@ -200,7 +200,7 @@ pub(super) fn version_after(migrations: &[Migration]) -> u32 {
     migrations.len() as u32
 }
 
-fn refuse_newer(found: u32, supported: u32) -> Result<(), StoreError> {
+pub(super) fn refuse_newer(found: u32, supported: u32) -> Result<(), StoreError> {
     if found > supported {
         return Err(StoreError::SchemaTooNew { found, supported });
     }

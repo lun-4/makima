@@ -11,6 +11,7 @@ use makima_protocol::method::{
     JOURNAL_START, SESSION_EVENT, WIN_COMMAND, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
 };
 use makima_protocol::window::{WindowCommandParams, WindowId, WindowOpen, WindowUpdate};
+use makima_storage::{StateDir, input_history};
 use proptest::collection::vec;
 use proptest::prelude::{ProptestConfig, Strategy, prop_assert_eq, prop_oneof, proptest};
 use serde::de::DeserializeOwned;
@@ -26,7 +27,7 @@ use crate::{
     Anchor, Border, BuiltinAction, Dimension, FloatConfig, FloatConfigPatch, HostNotice,
     MessageLabel, NoticeLevel, PickerConfig, PickerItemSpec, PickerResult, ProviderUsageAck,
     ProviderUsageInvalidation, SessionRequest, Split, TitlePos, UiReply, WinCommand, WinEvent,
-    WinView,
+    WinView, WindowKind,
 };
 
 const TITLE: &str = "Title";
@@ -52,8 +53,21 @@ struct Bridge {
 
 impl Bridge {
     fn start() -> Self {
+        Self::over(HostEnd::from)
+    }
+
+    /// Its worker keeps what clients store in {state}.
+    fn start_with_state(state: StateDir) -> Self {
+        Self::over(|actions| {
+            let end = HostEnd::from(actions);
+            end.sessions.keep_state_for_test(state);
+            end
+        })
+    }
+
+    fn over(end: impl FnOnce(flume::Receiver<UiAction>) -> HostEnd) -> Self {
         let (host, actions) = flume::unbounded();
-        let loopback = Loopback::spawn(actions).unwrap();
+        let loopback = Loopback::spawn(end(actions)).unwrap();
         Self {
             host,
             ui: loopback.actions(),
@@ -150,6 +164,8 @@ fn wait_for_lines(buf: &SharedBuf, expected: &[SnapshotLine]) {
 
 fn full_config() -> FloatConfig {
     FloatConfig {
+        kind: Some(WindowKind::List),
+        content_rows: 12,
         width: Dimension::Abs(40),
         height: Dimension::Percent(50),
         row: Some(-2),
@@ -173,6 +189,7 @@ fn full_config() -> FloatConfig {
 
 fn full_patch() -> FloatConfigPatch {
     FloatConfigPatch {
+        content_rows: Some(3),
         width: Some(Dimension::Percent(10)),
         height: Some(Dimension::Abs(5)),
         row: Some(None),
@@ -398,6 +415,53 @@ fn session_reply_reaches_lua(expected: UiReply) {
     );
     reply_tx.send(expected.clone()).unwrap();
     assert_eq!(reply.recv_timeout(HANG_GUARD).unwrap(), expected);
+}
+
+#[test_case(Ok(()) ; "done")]
+#[test_case(Err(REFUSAL.into()) ; "refused")]
+fn a_plugin_lists_recalls_and_removes_prompts(recalled: Result<(), String>) {
+    const LIMIT: usize = 10;
+    let tmp = tempfile::tempdir().unwrap();
+    let state = StateDir::from_path(tmp.path().to_path_buf());
+    let [first, second] =
+        ["first", "second"].map(|text| input_history::store(&state, text, LIMIT).unwrap());
+    let bridge = Bridge::start_with_state(state);
+
+    let (reply_tx, listed) = flume::bounded(1);
+    bridge
+        .host
+        .send(UiAction::ListInputHistory { reply_tx })
+        .unwrap();
+    let listed = listed.recv_timeout(HANG_GUARD).unwrap().unwrap();
+    let ids: Vec<_> = listed.iter().map(|prompt| prompt.id).collect();
+    assert_eq!(ids, [first, second]);
+
+    let (reply_tx, answer) = flume::bounded(1);
+    let recall = UiAction::RecallInputHistory {
+        target: None,
+        id: first,
+        reply_tx,
+    };
+    let UiAction::RecallPrompt {
+        id,
+        listed: sent,
+        reply_tx,
+        ..
+    } = bridge.cross(recall)
+    else {
+        panic!("expected a prompt to recall");
+    };
+    assert_eq!((id, &sent), (first, &*listed));
+    reply_tx.send(recalled.clone()).unwrap();
+    assert_eq!(answer.recv_timeout(HANG_GUARD).unwrap(), recalled);
+
+    let (reply_tx, removed) = flume::bounded(1);
+    let remove = UiAction::RemoveInputHistory {
+        id: first,
+        reply_tx,
+    };
+    assert!(matches!(bridge.cross(remove), UiAction::PromptRemoved(id) if id == first));
+    assert_eq!(removed.recv_timeout(HANG_GUARD).unwrap(), Ok(true));
 }
 
 #[test]

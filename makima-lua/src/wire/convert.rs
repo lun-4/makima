@@ -2,6 +2,9 @@
 //! field and enums matched without wildcards, so a new field or variant does
 //! not compile until it crosses too.
 
+use makima_protocol::state::HistoryEntry as WirePrompt;
+use makima_storage::store::HistoryEntry;
+
 macro_rules! mirror_enum {
     ($internal:ty, $wire:ty { $($variant:ident),+ $(,)? }) => {
         impl From<$internal> for $wire {
@@ -19,22 +22,57 @@ macro_rules! mirror_enum {
 }
 
 macro_rules! mirror_struct {
-    ($internal:ident, $wire:ty { $($field:ident),* ; into $($converted:ident),* }) => {
+    ($internal:ident, $wire:ty { $($field:ident),* ; into $($converted:ident),* ; maybe $($option:ident),* }) => {
         impl From<$internal> for $wire {
             fn from(value: $internal) -> Self {
-                let $internal { $($field,)* $($converted,)* } = value;
-                Self { $($field,)* $($converted: $converted.into(),)* }
+                let $internal { $($field,)* $($converted,)* $($option,)* } = value;
+                Self {
+                    $($field,)*
+                    $($converted: $converted.into(),)*
+                    $($option: $option.map(Into::into),)*
+                }
             }
         }
 
         impl From<$wire> for $internal {
             fn from(value: $wire) -> Self {
                 type Wire = $wire;
-                let Wire { $($field,)* $($converted,)* } = value;
-                Self { $($field,)* $($converted: $converted.into(),)* }
+                let Wire { $($field,)* $($converted,)* $($option,)* } = value;
+                Self {
+                    $($field,)*
+                    $($converted: $converted.into(),)*
+                    $($option: $option.map(Into::into),)*
+                }
             }
         }
     };
+}
+
+/// Both types are foreign here, so there is no `From` between them.
+pub(crate) fn wire_prompts(prompts: impl IntoIterator<Item = HistoryEntry>) -> Vec<WirePrompt> {
+    let wire = |HistoryEntry {
+                    id,
+                    text,
+                    sent_at_ms,
+                }| WirePrompt {
+        id,
+        text,
+        sent_at_ms,
+    };
+    prompts.into_iter().map(wire).collect()
+}
+
+pub(crate) fn stored_prompts(prompts: Vec<WirePrompt>) -> Vec<HistoryEntry> {
+    let stored = |WirePrompt {
+                      id,
+                      text,
+                      sent_at_ms,
+                  }| HistoryEntry {
+        id,
+        text,
+        sent_at_ms,
+    };
+    prompts.into_iter().map(stored).collect()
 }
 
 mod action;

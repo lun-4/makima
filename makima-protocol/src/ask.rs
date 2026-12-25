@@ -30,7 +30,10 @@ pub struct QuestionParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuestionResult {
-    /// The JSON object the `question` tool reads back, passed through.
+    /// The JSON object the `question` tool reads back, passed through:
+    /// `{"answers": [["label"], ...]}` with one array per question, or
+    /// `{"dismissed": true}`. A `"feedback"` next to the answers is what the
+    /// user said on the form as a whole. It is trimmed, and absent when blank.
     pub answer: Value,
 }
 

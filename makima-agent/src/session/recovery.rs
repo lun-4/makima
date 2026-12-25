@@ -52,6 +52,15 @@ pub enum SessionSource {
     ExistingOrNew(StoredSession),
 }
 
+impl SessionSource {
+    pub fn id(&self) -> MakimaId {
+        match self {
+            Self::Existing(id) => *id,
+            Self::New(session) | Self::ExistingOrNew(session) => session.id,
+        }
+    }
+}
+
 pub struct OpenModel<'a> {
     pub startup: &'a Model,
     pub explicit: bool,
@@ -317,6 +326,7 @@ pub fn seed_fork(
     });
     seed.set_model(source.model.clone());
     seed.meta = source.meta.clone();
+    seed.meta.child_drafts.clear();
     seed.adopt_history(&history);
     seed.set_parent(Some(fork_parent(source)));
     let root = AgentId::generate();
@@ -662,6 +672,7 @@ impl RecoveryCandidate {
                         context_size: 0,
                         context_window: 0,
                         measured_tip: None,
+                        request_end: None,
                         status,
                     },
                     text: StoredPayload::Inline(String::new()),
@@ -833,17 +844,24 @@ impl RecoveryCandidate {
         Arc::clone(&self.journal)
     }
 
+    /// Binds the journal to {writer} and saves what the open changed. Unless
+    /// {saving}, that waits in the journal until the session has content.
     pub(crate) async fn publish_staged(
         mut self,
         writer: &SessionWriter,
         guard: SessionPublicationGuard,
+        saving: bool,
     ) -> Result<(), OpenSessionError> {
         if writer.session_id() != self.session.id {
             return Err(OpenSessionError::Compose(WRONG_WRITER.into()));
         }
         let snapshot = self.journal.projection();
         self.records.extend(self.journal.take_unwritten());
-        writer.append_recovery(self.records, guard).await?;
+        if saving || snapshot.has_content() {
+            writer.append_recovery(self.records, guard).await?;
+        } else {
+            self.journal.hold(self.records);
+        }
         self.journal
             .acknowledge(&snapshot)
             .and_then(|()| self.journal.bind_writer(writer.clone()))

@@ -229,6 +229,80 @@ case("view_opts_honors_a_generous_line_limit_and_floors_a_tight_one", function()
   eq(QuestionHelpers.view_opts(ctx({ other = 1 })).max_lines, floor, "a limit too tight for a card is floored")
 end)
 
+local question_tool
+makima.api.register_tool = function(spec)
+  question_tool = spec
+end
+load_plugin()
+
+local FEEDBACK = "Do not start yet.\nShow me the plan first."
+
+-- Runs the tool with {reply}, the JSON that a client answers the form with, and
+-- restores its card from the saved state. Returns the output for the model, the
+-- live card and the restored one.
+local function run_question_tool(reply)
+  local input = {
+    questions = {
+      { question = "A?", header = "a", options = { { label = "a1" }, { label = "a2" } } },
+      { question = "B?", header = "b", options = { { label = "b1" }, { label = "b2" } } },
+    },
+  }
+  local ctx = {
+    tool_output_lines = function() end,
+    question_mode = function()
+      return "elicitation"
+    end,
+    ask = function()
+      return makima.json.decode(makima.json.encode(reply))
+    end,
+  }
+  local output, live, restored
+  with_mock_ui(function(buf)
+    local function card()
+      local rows = {}
+      for i, line in ipairs(buf.get_lines()) do
+        local parts = {}
+        for j, span in ipairs(line) do
+          parts[j] = span[1]
+        end
+        rows[i] = table.concat(parts)
+      end
+      return table.concat(rows, "\n")
+    end
+    local result = question_tool.handler(input, ctx)
+    output, live = result.llm_output, card()
+    ctx.state = function()
+      return makima.json.decode(makima.json.encode(result.state))
+    end
+    question_tool.restore(input, output, false, ctx)
+    restored = card()
+  end)
+  return output, live, restored
+end
+
+case("feedback_reaches_the_model_and_the_card_only_when_given", function()
+  local to_model = "\n\nThe user sent this message along with the answers:\n" .. FEEDBACK
+  local on_card = "\n\nFeedback: Do not start yet.\n          Show me the plan first."
+  for _, c in ipairs({
+    { reply = { answers = { { "a1" }, { "b1" } } }, output = "a: a1\nb: b1" },
+    {
+      reply = { answers = { { "a1" }, { "b1" } }, feedback = FEEDBACK },
+      output = "a: a1\nb: b1" .. to_model,
+      card = on_card,
+    },
+    {
+      reply = { answers = { {}, {} }, feedback = FEEDBACK },
+      output = "a: (no answer)\nb: (no answer)" .. to_model,
+      card = on_card,
+    },
+  }) do
+    local output, live, restored = run_question_tool(c.reply)
+    eq(output, c.output)
+    eq(live:match("\n\nFeedback.*$"), c.card)
+    eq(restored, live, "a restored card must look like the live one")
+  end
+end)
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end

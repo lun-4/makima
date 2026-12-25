@@ -61,6 +61,18 @@ impl ModelTiers {
         self.0.overrides.read_unpoisoned().get(&tier).cloned()
     }
 
+    /// The models that hold a tier, one entry per tier.
+    pub fn assigned_models(&self) -> Vec<ModelId> {
+        let overrides = self.0.overrides.read_unpoisoned();
+        overrides.values().cloned().collect()
+    }
+
+    /// Whether the user assigned a tier to a model of `provider`.
+    pub fn uses_provider(&self, provider: &str) -> bool {
+        let overrides = self.0.overrides.read_unpoisoned();
+        overrides.values().any(|model| *model.provider == *provider)
+    }
+
     /// Tiers whose override points at `model`, in descending tier order.
     pub fn override_tiers(&self, model: &ModelId) -> Vec<ModelTier> {
         override_tiers_in(&self.0.overrides.read_unpoisoned(), model)

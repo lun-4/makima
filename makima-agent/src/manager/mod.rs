@@ -23,9 +23,11 @@ use crate::test_util::Checkpoints;
 pub use test_support::ManagerCheckpoint;
 mod activation;
 mod calls;
+mod limiter;
 mod managed;
 mod types;
 mod work;
+use limiter::TurnLimiter;
 pub(crate) use managed::{
     LeaseInner, PromptWaitInner, enter_managed_compaction, enter_managed_turn, manage_execution,
 };
@@ -55,7 +57,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
-use async_lock::{RwLock, Semaphore};
+use async_lock::RwLock;
 use event_listener::{Event, EventListener};
 use makima_providers::{Message, ModelId, TokenUsage, provider::BoxFuture};
 use tracing::warn;
@@ -468,7 +470,7 @@ pub(crate) struct ManagerInner {
     cleanup_tasks: Mutex<Vec<RetainedTask>>,
     tool_completions: Mutex<Vec<(AgentId, RetainedTask)>>,
     tool_gate: Arc<ToolGate>,
-    limiter: Arc<Semaphore>,
+    limiter: Arc<TurnLimiter>,
     watchers: Mutex<WatcherRegistry>,
     next_watcher: AtomicU64,
     shutdown: AtomicBool,
@@ -515,7 +517,7 @@ impl AgentManagerHandle {
             generation: NEXT_MANAGER_GENERATION.fetch_add(1, Ordering::Relaxed),
             tool_attachments: AtomicBool::new(false),
             plugin_session: Mutex::new(None),
-            limiter: Arc::new(Semaphore::new(limits.max_concurrent_agent_turns)),
+            limiter: Arc::new(TurnLimiter::new(limits.max_concurrent_agent_turns)),
             limits,
             work: WorkLedger::new(limits),
             restored_delivery_work: Mutex::new(HashMap::new()),
@@ -855,6 +857,23 @@ impl AgentManagerHandle {
             .get(&agent_id)
             .ok_or_else(|| ActorError::InvalidConfig(HISTORY_UNAVAILABLE.into()))?;
         Ok(history.messages.as_ref().clone())
+    }
+
+    /// The turn whose last request [`crate::SubmitWhen::Resend`] would send
+    /// again now, as its checkpoint has it when the agent is dormant.
+    pub fn resendable_turn(&self, agent_id: AgentId) -> Option<TurnId> {
+        if let Some(actor) = self.open_resident_actor(agent_id).ok()? {
+            return actor.resendable_turn();
+        }
+        if self.lock_graph().nodes.get(&agent_id)?.lifecycle != GraphLifecycle::Dormant {
+            return None;
+        }
+        let snapshot = self.0.journal.checkpoint_snapshot().ok()?;
+        let reduced = snapshot.reduced().ok()?;
+        let (turn, result) = reduced.last_result(agent_id)?;
+        let end = result.outcome.request_end?;
+        let history = snapshot.histories.get(&agent_id)?;
+        history.ids.contains(&end).then_some(*turn)
     }
 
     fn open_resident_actor(

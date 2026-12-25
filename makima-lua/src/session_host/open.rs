@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use makima_agent::AgentId;
-use makima_agent::journal::SessionJournalSnapshot;
+use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::plan_state::working_plan;
 use makima_agent::session::recovery::OpenSessionError;
 use makima_agent::session::writer::StoredSession;
@@ -21,8 +21,9 @@ use makima_providers::provider::Provider;
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
 use makima_storage::session_lock::{self, ResumeBlock};
-use makima_storage::sessions::SessionSummary;
+use makima_storage::sessions::{SessionSummary, full_records, load_values};
 use makima_storage::store::{LeaseToken, StoreError, StoreStatus};
+use serde_json::Value;
 
 use super::handover::TOO_LATE;
 use super::lock::SessionLockState;
@@ -34,6 +35,8 @@ use crate::provider_usage::ProviderSlot;
 pub(super) const OPEN_PANICKED: &str = "opening the session failed unexpectedly";
 const ALREADY_OPENING: &str = "the session is being opened already";
 const SHUTTING_DOWN: &str = "makima is shutting down";
+const UNSAVED_UNREADABLE: &str = "the unsaved session could not be opened again";
+const HAS_CONTENT: &str = "it is another session, or was saved";
 const NO_LINKED_SESSION: &str = "the implementation of this plan was opened already";
 const LOAD_ACTION: &str = "load the session";
 const LOAD_PLANNING_ACTION: &str = "load the planning session";
@@ -212,6 +215,37 @@ fn seed_from_slot(slot: &ProviderSlot, cwd: &str) -> (StoredSession, PreparedPro
     )
 }
 
+/// How to open the session that {shown} is of once more. The store need not
+/// have one that has no content yet.
+pub fn reopen(shown: &SessionJournalSnapshot) -> OpenSession {
+    let id = shown.id;
+    let unsaved = shown.unsaved_session().ok().flatten();
+    let records = unsaved.and_then(|session| full_records(&session).ok());
+    records.map_or(OpenSession::Stored { id }, |records| OpenSession::Unsaved {
+        id,
+        records: records.into_iter().map(|record| record.payload).collect(),
+    })
+}
+
+fn unsaved_session(id: MakimaId, records: &[String]) -> Result<StoredSession, Refusal> {
+    let unreadable = |error: String| Refusal::from(format!("{UNSAVED_UNREADABLE}: {error}"));
+    let records: Vec<Value> = records
+        .iter()
+        .map(|record| serde_json::from_str(record))
+        .collect::<Result<_, _>>()
+        .map_err(|error| unreadable(error.to_string()))?;
+    let read: StoredSession =
+        load_values(records, &id.to_string()).map_err(|error| unreadable(error.to_string()))?;
+    let journal =
+        SessionJournal::from_session(&read).map_err(|error| unreadable(error.to_string()))?;
+    // As a new one, which the store gets with its first content.
+    let session = journal.projection().unsaved_session();
+    let session = session.map_err(|error| unreadable(error.to_string()))?;
+    session
+        .filter(|session| session.id == id)
+        .ok_or_else(|| unreadable(HAS_CONTENT.to_owned()))
+}
+
 impl SessionHost {
     /// Opens a session off the calling thread. One that opened for nobody,
     /// because its client went away, is closed again.
@@ -266,14 +300,28 @@ impl SessionHost {
             OpenSession::New { .. } if reason == OpenReason::Reset => {
                 self.open_reset(ctx, in_place_of.ok_or(NOT_LIVE_ERR)?)
             }
-            OpenSession::New { model, id } => self.open_new(ctx, model, id, reason, beside),
+            OpenSession::New { model, id } => {
+                let opened = self.open_new(ctx, model, id, reason, beside)?;
+                // A daemon lists it from here on, and opens it again from the store.
+                if id.is_some()
+                    && let Some(runtime) = self.0.runtimes.lock_unpoisoned().get(&opened.session_id)
+                {
+                    runtime.session.manager.journal().save_held();
+                }
+                Ok(opened)
+            }
             OpenSession::Stored { id } => {
                 let previous = previous.map(|SessionLease { token, pid }| LeaseToken {
                     session_id: id.to_string(),
                     token,
                     pid,
                 });
-                self.open_stored(ctx, id, reason, in_place_of, previous)
+                let source = SessionSource::Existing(id);
+                self.open_stored(ctx, source, reason, in_place_of, previous)
+            }
+            OpenSession::Unsaved { id, records } => {
+                let source = SessionSource::ExistingOrNew(unsaved_session(id, &records)?);
+                self.open_stored(ctx, source, reason, in_place_of, None)
             }
             OpenSession::Linked { id } => self.open_linked(ctx, id, in_place_of),
         }
@@ -387,17 +435,17 @@ impl SessionHost {
     fn open_stored(
         &self,
         ctx: &HostCtx,
-        id: MakimaId,
+        source: SessionSource,
         reason: OpenReason,
         in_place_of: Option<MakimaId>,
         previous: Option<LeaseToken>,
     ) -> Result<OpenedSession, Refusal> {
+        let id = source.id();
         let _opening = self.begin_opening(id)?;
         let open = self.0.runtimes.lock_unpoisoned().get(&id).map(Shown::of);
         if let Some(open) = open {
             return Ok(open.describe(Vec::new()));
         }
-        let source = SessionSource::Existing(id);
         if reason == OpenReason::Restart {
             session_lock::await_stale(&ctx.storage, &id, previous.as_ref())
                 .map_err(|error| error.to_string())?;

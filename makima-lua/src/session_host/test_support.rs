@@ -50,7 +50,7 @@ impl HostCtx {
         providers: Arc<ProviderRegistry>,
         catalog: ModelCatalog,
     ) -> Self {
-        let orchestration = Arc::new(AgentOrchestration::new(catalog.models()));
+        let orchestration = Arc::new(AgentOrchestration::default().with_catalog(catalog.clone()));
         catalog.attach(&orchestration);
         let project_config = ProjectConfig::for_project(dir);
         Self {
@@ -193,7 +193,10 @@ impl SessionHost {
     }
 
     /// {seed} as it is saved once its root exists. It is open nowhere then.
-    pub fn rooted_for_test(&self, seed: StoredSession) -> StoredSession {
+    pub fn rooted_for_test(&self, mut seed: StoredSession) -> StoredSession {
+        // The store gets no session without content by itself.
+        seed.save(&self.ctx_for_test().storage)
+            .expect("the seed is saved");
         let prepared = self
             .ctx_for_test()
             .prepare_seed(seed, ProviderSource::default(), |_| {})

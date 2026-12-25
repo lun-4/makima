@@ -24,8 +24,8 @@ use makima_agent::journal::{
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::{SessionEvent as PumpEvent, SessionSubscription};
 use makima_agent::{
-    ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, AgentRef, Envelope, ImageSource,
-    SharedBuf, SnapshotLine, SubagentInfo,
+    ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, AgentRef, Envelope, HistorySnapshot,
+    ImageSource, SharedBuf, SnapshotLine, SubagentInfo,
 };
 use makima_commands::CommandError;
 use makima_domain::LockExt;
@@ -55,9 +55,9 @@ use makima_protocol::method::{
     Method, PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT,
     RequestMethod, SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT,
     SESSION_CONFIG, SESSION_CONFIGURE, SESSION_DRAFT, SESSION_EVENT, SESSION_HOLD, SESSION_INPUT,
-    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_ROOT, SESSION_STATE, SESSION_SYNC, SESSION_TITLE,
-    SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_BUF, TOOL_BUF_RESYNC, TOOL_HEADERS,
-    notice, read,
+    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_ROOT, SESSION_SAVE, SESSION_STATE, SESSION_SYNC,
+    SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_BUF, TOOL_BUF_RESYNC,
+    TOOL_HEADERS, notice, read,
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{
@@ -79,6 +79,7 @@ use makima_protocol::tool::{
     ToolBufResync, ToolBufUpdate, ToolHeader, ToolHeaders, ToolHeadersParams, ToolPart,
 };
 use makima_providers::{ModelCapabilities, ModelTier};
+use makima_storage::sessions::next_epoch;
 use serde_json::value::RawValue;
 use serde_json::{Value, from_value};
 use smol::Timer;
@@ -741,9 +742,11 @@ pub(super) fn encode_journal(
                 record: record.as_ref(),
             },
         )?,
-        JournalMessage::Saved { ord } => {
-            notice::<JOURNAL_SAVED>(&JournalSaved { session_id, ord })?
-        }
+        JournalMessage::Saved { ord, later } => notice::<JOURNAL_SAVED>(&JournalSaved {
+            session_id,
+            ord,
+            later,
+        })?,
         JournalMessage::CaughtUp(_) => return Ok(None),
     }))
 }
@@ -909,6 +912,33 @@ pub(super) struct Mirror {
 }
 
 impl Mirror {
+    /// The history of {agent}, or of the root without one, up to {last}. The
+    /// journal keeps what follows until something is saved in its place.
+    fn rewound(&self, agent: Option<AgentId>, last: Option<MakimaId>) -> HistorySnapshot {
+        let projection = match self.replica.lock_unpoisoned().projection() {
+            Ok(projection) => projection,
+            Err(error) => {
+                tracing::error!(%error, "a rewound history is not shown");
+                return HistorySnapshot::default();
+            }
+        };
+        let agent = agent.or_else(|| projection.root_agent_id());
+        let mut history = agent
+            .and_then(|agent| projection.histories.get(&agent))
+            .cloned()
+            .unwrap_or_default();
+        let kept = last.map_or(0, |last| {
+            let end = history.ids.iter().rposition(|id| *id == last);
+            end.map_or(history.ids.len(), |end| end + 1)
+        });
+        if kept < history.ids.len() {
+            history.epoch = next_epoch();
+            Arc::make_mut(&mut history.messages).truncate(kept);
+            Arc::make_mut(&mut history.ids).truncate(kept);
+        }
+        history
+    }
+
     pub(super) fn caught_up(&self, result: SubscribeResult) -> Result<(), ReplicaError> {
         self.mending.store(false, Ordering::Release);
         let SubscribeResult {
@@ -1152,7 +1182,10 @@ impl SessionReceiver {
     }
 
     fn saved(&self, saved: &JournalSaved) -> Option<SessionCall> {
-        self.journal(JournalMessage::Saved { ord: saved.ord })
+        self.journal(JournalMessage::Saved {
+            ord: saved.ord,
+            later: saved.later,
+        })
     }
 
     fn input(&mut self, state: InputState) {
@@ -1226,8 +1259,10 @@ impl SessionReceiver {
             None => None,
         };
         let agent = subagent.as_ref().map(|subagent| subagent.agent_id);
+        let mirror = &self.mirror;
         let bufs = &mut self.bufs;
-        let event = agent_event(event, |id, buffer| {
+        let rewound = |last| mirror.rewound(agent, last);
+        let event = agent_event(event, rewound, |id, buffer| {
             let shown = ShownBuffer::new(buffer);
             let lines = shown.lines();
             bufs.follow((agent, id.to_owned()), shown);
@@ -2177,15 +2212,29 @@ impl SessionClient {
         self.tell::<SHELL_CANCEL>(&ShellCancel { session_id, id });
     }
 
-    /// {images} is `None` for those that were given to the draft {id} last.
-    pub fn set_draft(&self, id: MakimaId, draft: Option<String>, images: Option<Vec<Value>>) {
+    /// {agent} is `None` for the main chat, and {images} for those that were
+    /// given to the draft {id} last.
+    pub fn set_draft(
+        &self,
+        id: MakimaId,
+        agent: Option<AgentId>,
+        draft: Option<String>,
+        images: Option<Vec<Value>>,
+    ) {
         let params = DraftParams {
             session_id: self.0.session_id.clone(),
             id,
+            agent,
             draft,
             images,
         };
         self.tell::<SESSION_DRAFT>(&params);
+    }
+
+    /// Has the worker save the session although it has no message yet.
+    pub fn save(&self) {
+        let session_id = self.0.session_id.clone();
+        self.tell::<SESSION_SAVE>(&SessionParams { session_id });
     }
 
     /// The projection has {title} after this, unless the worker is busy.

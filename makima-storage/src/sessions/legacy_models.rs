@@ -42,7 +42,7 @@ fn id_value(model: &ModelId) -> Value {
 
 /// Rewrites the header's model in place and returns the resolver for the
 /// records that follow. A header already holding the structured form keeps it.
-pub(super) fn upgrade_header(header: &mut Value) -> Result<LegacyModels, serde_json::Error> {
+pub(crate) fn upgrade_header(header: &mut Value) -> Result<LegacyModels, serde_json::Error> {
     let model = match &header[MODEL_KEY] {
         Value::String(text) => parse(text)?,
         structured => ModelId::deserialize(structured)?,
@@ -56,7 +56,7 @@ pub(super) fn upgrade_header(header: &mut Value) -> Result<LegacyModels, serde_j
 /// log recorded for it (header, config, spawn or plan selection), so a session
 /// that switched provider keeps its usage apart. An id that appears nowhere
 /// else takes the header's provider.
-pub(super) struct LegacyModels {
+pub(crate) struct LegacyModels {
     header: ModelId,
     provider_by_id: HashMap<Arc<str>, Arc<str>>,
 }
@@ -71,6 +71,25 @@ impl LegacyModels {
         models
     }
 
+    /// The model that usage under the bare {id} belongs to.
+    pub(crate) fn resolve(&self, id: &str) -> ModelId {
+        let provider = self.provider_by_id.get(id).unwrap_or(&self.header.provider);
+        ModelId::new(Arc::clone(provider), id)
+    }
+
+    /// Whether the encoded {record} may name a model, without decoding it. A
+    /// quote inside a JSON string is escaped, so text never looks like a key.
+    pub(crate) fn may_name_model(record: &str) -> bool {
+        [
+            MODEL_KEY,
+            SPEC_KEY,
+            STAGED_MODEL_KEY,
+            PENDING_FAST_MODEL_OPTION,
+        ]
+        .iter()
+        .any(|key| record.contains(&format!("\"{key}\":")))
+    }
+
     fn remember(&mut self, model: &ModelId) {
         self.provider_by_id
             .insert(model.id.clone(), model.provider.clone());
@@ -82,7 +101,7 @@ impl LegacyModels {
         Ok(model)
     }
 
-    pub(super) fn upgrade_record(&mut self, record: &mut Value) -> Result<(), serde_json::Error> {
+    pub(crate) fn upgrade_record(&mut self, record: &mut Value) -> Result<(), serde_json::Error> {
         match record["t"].as_str() {
             Some("state" | "input") => record
                 .pointer_mut(STATE_CHANGE_POINTER)
@@ -160,11 +179,7 @@ impl LegacyModels {
             .into_iter()
             .map(|(id, mut usage)| {
                 if let Some(usage) = usage.as_object_mut() {
-                    let provider = self
-                        .provider_by_id
-                        .get(id.as_str())
-                        .unwrap_or(&self.header.provider);
-                    write_id(usage, &ModelId::new(provider.clone(), id));
+                    write_id(usage, &self.resolve(&id));
                 }
                 usage
             })

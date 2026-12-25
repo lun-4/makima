@@ -10,9 +10,9 @@ use test_case::test_case;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    BORDER_CELLS, CHROME_ROWS, CUSTOM_LABEL, INPUT_PREFIX, MULTIPLE_HINT, Mode, NO_ANSWER,
-    NO_QUESTIONS, NOT_AN_ARRAY, QuestionAction, QuestionForm, REVIEW_TAB, RULE, Row, SINGLE_HINT,
-    Tab, Target, wrap_spans,
+    BORDER_CELLS, CHROME_ROWS, CUSTOM_LABEL, FEEDBACK_HINT, INPUT_PREFIX, INPUT_PREFIX_WIDTH,
+    MULTIPLE_HINT, Mode, NO_ANSWER, NO_QUESTIONS, NOT_AN_ARRAY, QuestionAction, QuestionForm,
+    REVIEW_TAB, RULE, Row, SINGLE_HINT, Tab, Target, wrap_spans,
 };
 use crate::click::{ClickTarget, HitTarget};
 use crate::components::key;
@@ -25,6 +25,10 @@ const LONG_LABEL: &str = "A long option label";
 const FITS: &str = "a row is wider than the form";
 const REBUILT: &str = "the wrapped text must add up to the input";
 const SELECTION_VISIBLE: &str = "the selected choice must be on screen";
+const ACTIVE_VISIBLE: &str = "the active tab must be in the tab bar";
+const FEEDBACK: &str = "Do not start yet.\nShow me the plan first.";
+const TABS: usize = 16;
+const TABS_WIDTH: u16 = 40;
 const WHEEL_KEPT: &str = "a redraw must not undo the wheel";
 
 fn form(questions: Value) -> QuestionForm {
@@ -86,6 +90,49 @@ fn reviewing() -> QuestionForm {
     form
 }
 
+fn typing_feedback() -> QuestionForm {
+    let mut form = reviewing();
+    press(&mut form, &[KeyCode::Down]);
+    assert_eq!(form.mode, Mode::Feedback);
+    form
+}
+
+fn shift_tab() -> KeyEvent {
+    KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)
+}
+
+fn tabbed(headers: &[&str]) -> QuestionForm {
+    let questions = headers
+        .iter()
+        .map(|header| json!({ "question": "?", "header": header, "options": [{ "label": "x" }] }));
+    form(questions.collect())
+}
+
+fn many_tabs() -> QuestionForm {
+    let headers: Vec<String> = (1..=TABS)
+        .map(|index| match index % 2 {
+            0 => format!("界面{index}"),
+            _ => format!("Topic {index}"),
+        })
+        .collect();
+    tabbed(&headers.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn active_tab(form: &QuestionForm) -> Tab {
+    if form.on_review() {
+        Tab::Review
+    } else {
+        Tab::Question(form.tab)
+    }
+}
+
+fn tab_label(form: &QuestionForm, tab: Tab) -> String {
+    match tab {
+        Tab::Question(index) => format!(" {} ", form.questions[index].header),
+        Tab::Review => REVIEW_TAB.to_owned(),
+    }
+}
+
 fn editing_single() -> QuestionForm {
     editing(single())
 }
@@ -96,6 +143,10 @@ fn ctrl(c: char) -> KeyEvent {
 
 fn answered(answers: Value) -> QuestionAction {
     QuestionAction::Answered(json!({ "answers": answers }))
+}
+
+fn answered_with(answers: Value, feedback: &str) -> QuestionAction {
+    QuestionAction::Answered(json!({ "answers": answers, "feedback": feedback }))
 }
 
 fn row_text(row: &Row) -> String {
@@ -178,6 +229,7 @@ fn missing_fields_get_defaults(question: Value, multiple: bool, choices: usize) 
 #[test_case(editing_single(), ctrl('c') ; "editing_ctrl_c")]
 #[test_case(reviewing(), key(KeyCode::Esc) ; "reviewing_esc")]
 #[test_case(reviewing(), ctrl('c') ; "reviewing_ctrl_c")]
+#[test_case(typing_feedback(), ctrl('c') ; "feedback_ctrl_c")]
 fn dismiss_keys_per_mode(mut form: QuestionForm, event: KeyEvent) {
     let action = form.handle_key(event);
     assert_eq!(action, QuestionAction::Dismissed);
@@ -695,8 +747,19 @@ fn footer_hints_act_as_their_keys() {
     let mut form = editing_single();
     click_text(&mut form, "Shift+Enter newline");
     assert_eq!(form.editor.value(), "\n");
-    click_text(&mut form, "Esc cancel");
+    click_text(&mut form, "Esc back");
     assert_eq!(form.mode, Mode::Selecting);
+
+    let mut form = reviewing();
+    click_text(&mut form, "Tab feedback");
+    assert_eq!(form.mode, Mode::Feedback);
+    click_text(&mut form, "Shift+Enter newline");
+    assert_eq!(form.feedback.value(), "\n");
+    click_text(&mut form, "Shift+Tab back");
+    assert_eq!(form.mode, Mode::Reviewing);
+    press(&mut form, &[KeyCode::Down]);
+    click_text(&mut form, "Enter/Esc done");
+    assert_eq!(form.mode, Mode::Reviewing);
 }
 
 #[test]
@@ -778,6 +841,7 @@ fn tab_bar_stays_while_the_content_scrolls() {
 #[test_case(two_questions ; "with_tabs")]
 #[test_case(editing_single ; "editing")]
 #[test_case(reviewing ; "review")]
+#[test_case(typing_feedback ; "feedback")]
 fn tiny_areas_do_not_panic(build: fn() -> QuestionForm) {
     let mut form = build();
     for width in 1..14 {
@@ -786,4 +850,247 @@ fn tiny_areas_do_not_panic(build: fn() -> QuestionForm) {
             form.height(width, height);
         }
     }
+}
+
+#[test_case(13 ; "review_and_both_ellipses")]
+#[test_case(14 ; "narrow")]
+#[test_case(TABS_WIDTH ; "some_fit")]
+#[test_case(81 ; "wide")]
+fn tab_bar_keeps_the_active_tab_in_view_in_both_directions(width: u16) {
+    let _guard = theme::theme_test_guard();
+    let mut form = many_tabs();
+    let assert_active_in_view = |form: &QuestionForm| {
+        let bar = &form.screen(width).rows[0];
+        let text = row_text(bar);
+        assert!(text.width() <= usize::from(width), "{FITS}: {text:?}");
+        let label = tab_label(form, active_tab(form));
+        let shown = bar.spans.iter().find(|span| span.content == label);
+        let style = shown.map(|span| span.style);
+        assert_eq!(style, Some(theme::current().active), "{ACTIVE_VISIBLE}");
+    };
+    for code in [KeyCode::Enter, KeyCode::Left] {
+        for _ in 0..TABS {
+            assert_active_in_view(&form);
+            press(&mut form, &[code]);
+        }
+    }
+    assert_active_in_view(&form);
+    assert_eq!(active_tab(&form), Tab::Question(0));
+}
+
+#[test_case(&["a", "b"], 0, 16, " a │ b │ Review " ; "all_fit")]
+#[test_case(&["a", "b"], 0, 15, " a │ b …" ; "hidden_after")]
+#[test_case(&["a", "b"], 1, 15, "… b │ Review " ; "hidden_before")]
+#[test_case(&["a", "b"], 1, 12, " a │ b …" ; "previous_when_the_next_is_too_wide")]
+#[test_case(&["a", "b", "c"], 1, 11, "… b │ c …" ; "hidden_on_both_sides")]
+#[test_case(&["a", "too wide"], 1, 8, "… too w…" ; "active_is_cut")]
+#[test_case(&["a", "界界界界"], 1, 8, "… 界界…" ; "wide_char_is_not_split")]
+#[test_case(&["a", "界界界界"], 1, 9, "… 界界界…" ; "wide_chars_fill_the_width")]
+fn tab_bar_puts_an_ellipsis_where_tabs_are_hidden(
+    headers: &[&str],
+    tab: usize,
+    width: u16,
+    expected: &str,
+) {
+    let mut form = tabbed(headers);
+    form.tab = tab;
+    assert_eq!(row_texts(&form, width)[0], expected);
+}
+
+#[test]
+fn clicks_select_the_tab_drawn_under_them_when_some_are_hidden() {
+    for presses in 0..=TABS {
+        let open = || {
+            let mut form = many_tabs();
+            press(&mut form, &vec![KeyCode::Right; presses]);
+            form
+        };
+        let form = open();
+        let active = active_tab(&form);
+        let tabs: Vec<Tab> = (0..TABS).map(Tab::Question).chain([Tab::Review]).collect();
+        let mut drawn = Vec::new();
+        for span in &form.screen(TABS_WIDTH).rows[0].spans {
+            let tab = tabs
+                .iter()
+                .find(|&&tab| tab_label(&form, tab) == span.content);
+            drawn.extend(vec![tab.copied(); span.width()]);
+        }
+        for column in 0..TABS_WIDTH {
+            let mut form = open();
+            draw(&mut form, TABS_WIDTH + BORDER_CELLS, HEIGHT);
+            form.click(Position::new(1 + column, 1));
+            let expected = drawn.get(usize::from(column)).copied().flatten();
+            assert_eq!(
+                active_tab(&form),
+                expected.unwrap_or(active),
+                "column {column} while on {active:?}"
+            );
+        }
+    }
+}
+
+#[test_case(&[] ; "untouched")]
+#[test_case(&[KeyCode::Down, KeyCode::Enter] ; "opened")]
+#[test_case(&[KeyCode::Char(' '), KeyCode::Esc] ; "blank")]
+fn review_submits_on_one_enter_without_feedback(keys: &[KeyCode]) {
+    let mut form = reviewing();
+    for &code in keys {
+        assert_eq!(form.handle_key(key(code)), QuestionAction::Consumed);
+    }
+    assert_eq!(
+        form.handle_key(key(KeyCode::Enter)),
+        answered(json!([["a1"], ["b1"]]))
+    );
+}
+
+#[test_case(key(KeyCode::Enter) ; "enter")]
+#[test_case(key(KeyCode::Esc) ; "esc")]
+#[test_case(key(KeyCode::BackTab) ; "back_tab")]
+#[test_case(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT) ; "shift_tab")]
+fn typing_on_review_opens_the_feedback_and_leaving_it_keeps_the_text(leave: KeyEvent) {
+    let mut form = reviewing();
+    type_text(&mut form, "wait");
+    assert_eq!(form.mode, Mode::Feedback);
+    assert_eq!(form.handle_key(leave), QuestionAction::Consumed);
+    assert_eq!(form.mode, Mode::Reviewing);
+    assert_eq!(
+        form.handle_key(key(KeyCode::Enter)),
+        answered_with(json!([["a1"], ["b1"]]), "wait")
+    );
+}
+
+#[test_case(KeyCode::Tab ; "tab")]
+#[test_case(KeyCode::Down ; "down")]
+fn review_goes_on_to_the_feedback_and_shift_tab_goes_back(open: KeyCode) {
+    let mut form = reviewing();
+    press(&mut form, &[open]);
+    assert_eq!(form.mode, Mode::Feedback);
+    form.handle_key(shift_tab());
+    assert_eq!(form.mode, Mode::Reviewing);
+    form.handle_key(shift_tab());
+    assert_eq!((form.mode, form.tab), (Mode::Selecting, 1));
+}
+
+#[test_case(KeyCode::Up ; "up")]
+#[test_case(KeyCode::Right ; "right")]
+#[test_case(KeyCode::Backspace ; "backspace")]
+#[test_case(KeyCode::F(5) ; "function_key")]
+fn keys_that_type_nothing_leave_the_feedback_closed(code: KeyCode) {
+    let mut form = reviewing();
+    assert_eq!(form.handle_key(key(code)), QuestionAction::Ignored);
+    assert_eq!(form.mode, Mode::Reviewing);
+}
+
+#[test]
+fn left_moves_the_caret_in_the_feedback() {
+    let mut form = typing_feedback();
+    type_text(&mut form, "ac");
+    press(&mut form, &[KeyCode::Left]);
+    type_text(&mut form, "b");
+    assert_eq!(form.mode, Mode::Feedback);
+    assert_eq!(form.feedback.value(), "abc");
+}
+
+#[test_case("a", KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT) ; "shift_enter")]
+#[test_case("a\\", key(KeyCode::Enter) ; "backslash_enter")]
+fn newline_keys_insert_into_the_feedback(typed: &str, event: KeyEvent) {
+    let mut form = typing_feedback();
+    type_text(&mut form, typed);
+    form.handle_key(event);
+    type_text(&mut form, "b");
+    assert_eq!(form.mode, Mode::Feedback);
+    assert_eq!(form.feedback.value(), "a\nb");
+}
+
+#[test]
+fn paste_on_review_becomes_the_feedback() {
+    let mut form = reviewing();
+    assert!(form.handle_paste(&format!("{FEEDBACK}\n")));
+    assert_eq!(form.mode, Mode::Feedback);
+    press(&mut form, &[KeyCode::Enter]);
+    assert_eq!(
+        form.handle_key(key(KeyCode::Enter)),
+        answered_with(json!([["a1"], ["b1"]]), FEEDBACK)
+    );
+}
+
+#[test]
+fn feedback_stays_when_the_user_goes_back_to_a_question() {
+    let mut form = reviewing();
+    type_text(&mut form, "wait");
+    press(&mut form, &[KeyCode::Enter, KeyCode::Left]);
+    let mut form = editing(form);
+    type_text(&mut form, "x");
+    press(&mut form, &[KeyCode::Enter]);
+    assert_eq!(form.mode, Mode::Reviewing);
+    type_text(&mut form, "!");
+    draw(&mut form, WIDTH, HEIGHT);
+    let first = target_rects(&form, Target::Tab(Tab::Question(0)))[0];
+    form.click(first.as_position());
+    assert_eq!((form.mode, form.tab), (Mode::Selecting, 0));
+    press(&mut form, &[KeyCode::Tab, KeyCode::Tab]);
+    assert_eq!(
+        form.handle_key(key(KeyCode::Enter)),
+        answered_with(json!([["a1"], ["x"]]), "wait!")
+    );
+}
+
+#[test]
+fn feedback_keeps_the_caret_in_view_and_takes_clicks() {
+    let _guard = theme::theme_test_guard();
+    let width = 40;
+    let last_row = |form: &QuestionForm| {
+        let rows = row_texts(form, width);
+        rows.iter().position(|row| row.trim() == "last")
+    };
+    let mut form = reviewing();
+    click_text(&mut form, FEEDBACK_HINT);
+    assert_eq!(form.mode, Mode::Feedback);
+
+    form.handle_paste(&format!("{}\nlast", "long word ".repeat(10)));
+    let screen = form.screen(width);
+    let review = screen.rows[0].spans.last().unwrap();
+    assert_eq!(review.style, theme::current().active);
+    assert_eq!(Some(screen.focus), last_row(&form));
+    assert_fits(&form, width);
+
+    let (buffer, _) = draw(&mut form, width, 12);
+    let pos = locate(&buffer, "last").unwrap();
+    form.click(Position::new(pos.x + 1, pos.y));
+    assert_eq!((form.feedback.y(), form.feedback.x()), (1, 1));
+
+    press(&mut form, &[KeyCode::Enter]);
+    assert_eq!(Some(form.screen(width).focus), last_row(&form));
+    assert_fits(&form, width);
+}
+
+#[test]
+fn review_shows_the_feedback_line_by_line() {
+    let mut form = reviewing();
+    let hint = format!("{INPUT_PREFIX}{FEEDBACK_HINT}");
+    assert!(row_texts(&form, WIDTH).contains(&hint));
+    form.handle_paste(FEEDBACK);
+    press(&mut form, &[KeyCode::Enter]);
+    let rows = row_texts(&form, WIDTH);
+    assert!(!rows.contains(&hint));
+    let indent = " ".repeat(INPUT_PREFIX_WIDTH);
+    let (first, second) = FEEDBACK.split_once('\n').unwrap();
+    assert!(rows.contains(&format!("{INPUT_PREFIX}{first}")));
+    assert!(rows.contains(&format!("{indent}{second}")));
+}
+
+#[test]
+fn a_form_without_feedback_neither_shows_nor_takes_any() {
+    let mut form = reviewing().without_feedback();
+    assert!(!form.handle_paste(FEEDBACK));
+    for code in [KeyCode::Tab, KeyCode::Down, KeyCode::Char('a')] {
+        assert_eq!(form.handle_key(key(code)), QuestionAction::Ignored);
+    }
+    let (buffer, _) = draw(&mut form, WIDTH, HEIGHT);
+    assert!(locate(&buffer, FEEDBACK_HINT).is_none());
+    assert!(locate(&buffer, "Tab feedback").is_none());
+    assert_eq!(
+        form.handle_key(key(KeyCode::Enter)),
+        answered(json!([["a1"], ["b1"]]))
+    );
 }

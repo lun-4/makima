@@ -8,6 +8,7 @@ mod checkpointer;
 mod connection;
 mod journal;
 mod migrations;
+mod spending;
 mod state;
 mod ukai;
 mod upgrade;
@@ -30,6 +31,7 @@ use self::connection::{Role, incremental_vacuum_step};
 use self::journal::{
     ChunkLimits, DELETING, IMPORTING, LIVE, REWRITING, RewriteExpectation, RewriteStep,
 };
+pub use self::spending::read_spending;
 pub(crate) use self::state::StateTx;
 pub use self::ukai::{OwnedSession, UkaiStore};
 use crate::lock::Lock;
@@ -38,8 +40,8 @@ use crate::plugin_session::PLUGIN_STATE_DIR;
 use crate::sessions::{ARCHIVE_DIR, OFFLOAD_DIR, SESSIONS_DIR, SessionSummary};
 use crate::store::clock::{Clock, epoch_ms, from_epoch_ms, is_within, system_clock};
 use crate::store::{
-    AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
-    RecordPage, Setting, Store, StoreError, StoreStatus, TrustedFolder,
+    AppendAck, CwdKey, HistoryEntry, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession,
+    RecordIn, RecordPage, Setting, Store, StoreError, StoreStatus, TrustedFolder,
 };
 
 /// Held by an import for its whole run; the open-time sweep only runs while
@@ -808,13 +810,17 @@ impl Store for SqliteStore {
         state::recent_models(&self.read()?, limit)
     }
 
-    fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
+    fn push_input_history(&self, entry: &str, cap: usize) -> Result<u64, StoreError> {
         let now = self.now();
         self.write(|tx| state::push_input_history(tx, entry, cap, now))
     }
 
-    fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+    fn input_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StoreError> {
         state::input_history(&self.read()?, limit)
+    }
+
+    fn remove_input_history(&self, id: u64) -> Result<bool, StoreError> {
+        self.write(|tx| state::remove_input_history(tx, id))
     }
 
     fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError> {

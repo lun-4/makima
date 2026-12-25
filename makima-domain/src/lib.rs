@@ -32,7 +32,8 @@ pub use selection::{
 
 pub use makima_thinking::{
     Effort, FALLBACK_MAX_THINKING_BUDGET, MIN_THINKING_BUDGET, StoredThinking, THINKING_METADATA,
-    THINKING_OPTIONS, ThinkingConfig, ThinkingMetadata, ThinkingParseError,
+    THINKING_OPTIONS, ThinkingConfig, ThinkingLevels, ThinkingMetadata, ThinkingParseError,
+    ThinkingRow,
 };
 
 pub trait LockExt<T: ?Sized> {
@@ -99,6 +100,49 @@ impl std::ops::AddAssign for StoredTokenUsage {
         self.cache_creation = self.cache_creation.saturating_add(rhs.cache_creation);
         self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
         add_cost(&mut self.cost, rhs.cost);
+    }
+}
+
+/// Token counts summed over many sessions, where the `u32` counters of
+/// [`StoredTokenUsage`] would saturate.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TokenTotals {
+    pub input: u64,
+    pub output: u64,
+    pub cache_creation: u64,
+    pub cache_read: u64,
+}
+
+impl TokenTotals {
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_creation + self.cache_read
+    }
+
+    /// Applies {f} to each counter of `self` and {other}.
+    pub fn zip_with(self, other: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        Self {
+            input: f(self.input, other.input),
+            output: f(self.output, other.output),
+            cache_creation: f(self.cache_creation, other.cache_creation),
+            cache_read: f(self.cache_read, other.cache_read),
+        }
+    }
+}
+
+impl From<StoredTokenUsage> for TokenTotals {
+    fn from(usage: StoredTokenUsage) -> Self {
+        Self {
+            input: usage.input.into(),
+            output: usage.output.into(),
+            cache_creation: usage.cache_creation.into(),
+            cache_read: usage.cache_read.into(),
+        }
+    }
+}
+
+impl std::ops::AddAssign for TokenTotals {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = self.zip_with(rhs, |total, addend| total + addend);
     }
 }
 

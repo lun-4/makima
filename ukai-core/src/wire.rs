@@ -1032,6 +1032,7 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct SavedUpTo {
         pub(crate) ord: u64,
+        pub(crate) later: Option<u64>,
     }
 }
 
@@ -1162,7 +1163,15 @@ record! {
     /// Of `makima_protocol::state::StateValue`, for the history.
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct History {
-        pub(crate) entries: Vec<String>,
+        pub(crate) entries: Vec<HistoryEntry>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::state::HistoryEntry`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct HistoryEntry {
+        pub(crate) text: String,
     }
 }
 
@@ -1933,7 +1942,7 @@ mod tests {
         reference, rewind,
         rpc::{RequestId, RpcError},
         session::SessionRequest,
-        state::{StateGetParams, StateSetParams, StateValue},
+        state::{self, StateGetParams, StateSetParams, StateValue},
         subscribe::{self, JournalEvent},
         tool::{ToolBody, ToolBufUpdate, ToolHeader, ToolHeaders, ToolPart, ToolRedrawn},
         ui::{NoticeLevel, UiAction},
@@ -2867,8 +2876,10 @@ mod tests {
         let saved = subscribe::JournalSaved {
             session_id: String::new(),
             ord: 3,
+            later: 2,
         };
-        assert_read(&saved, SavedUpTo { ord: 3 });
+        let later = Some(2);
+        assert_read(&saved, SavedUpTo { ord: 3, later });
         let written = subscribe::SubscribeResult {
             log_version: Some(4),
             next_ord: Some(9),
@@ -2924,6 +2935,7 @@ mod tests {
                 name: None,
             },
             client_completion: Some(command::ClientCompletion::Themes),
+            wakes_agent: false,
         };
         let commands = vec![info];
         let expected = CommandInfo {
@@ -3218,9 +3230,14 @@ mod tests {
         let text = MESSAGE.to_owned();
         let written = reference::Expansion { text: text.clone() };
         assert_read(&written, Expansion { text });
-        let entries = vec![NAME.to_owned()];
+        let text = NAME.to_owned();
+        let entries = vec![state::HistoryEntry {
+            id: 1,
+            text: text.clone(),
+            sent_at_ms: None,
+        }];
         let written = StateValue::InputHistory { entries };
-        let entries = vec![NAME.to_owned()];
+        let entries = vec![HistoryEntry { text }];
         assert_read(&written, History { entries });
     }
 

@@ -9,7 +9,7 @@ export type ImageMediaType = "image/png" | "image/jpeg" | "image/gif" | "image/w
 export type ImageSource = { type: "base64"; media_type: ImageMediaType; data: string };
 export type ThinkingConfig = StoredThinking;
 
-export type SessionMeta = { compacted?: boolean; conversation?: ConversationState; mode?: StoredMode | null; session_rules?: Array<StoredRule>; context_size?: number; input_draft?: string; draft_images?: Array<unknown>; thinking?: StoredThinking | null; fast?: boolean; workflow?: boolean; yolo?: boolean | null; session_options?: Record<string, string> };
+export type SessionMeta = { compacted?: boolean; conversation?: ConversationState; mode?: StoredMode | null; session_rules?: Array<StoredRule>; context_size?: number; input_draft?: string; draft_images?: Array<unknown>; child_drafts?: Record<string, string>; child_draft_images?: Record<string, Array<unknown>>; thinking?: StoredThinking | null; fast?: boolean; workflow?: boolean; yolo?: boolean | null; session_options?: Record<string, string> };
 
 export type LegacyPlan = { plan_path?: string | null; plan_written?: boolean };
 
@@ -42,7 +42,7 @@ export type SessionRecord<M, U, T> =
   | { t: "history"; agent: AgentId; compacted: boolean; conversation: ConversationState | null }
   | { t: "out"; id: string; d: T }
   | { t: "post"; d: StoredPost }
-  | { t: "draft"; text: string | null; images?: Array<unknown>; keeps_images?: boolean }
+  | { t: "draft"; agent?: AgentId; text: string | null; images?: Array<unknown>; keeps_images?: boolean }
   | { t: "title"; title: string }
   | { t: "usage"; token_usage: U; usage_by_model: Array<ModelId & StoredTokenUsage> }
   | { t: "meta"; title: string; parent?: ParentLink; parent_recorded?: boolean; message_count?: number; token_usage: U; updated_at: number; sequence_high_water?: number; history_epochs?: Record<string, number>; usage_by_model?: Array<ModelId & StoredTokenUsage>; legacy_config?: LegacyConfig } & SessionMeta & LegacyPlan;
@@ -113,7 +113,7 @@ export type StoredPayload<T> =
 
 export type StoredTurnResult = { outcome: StoredTurnOutcome; text: StoredPayload<string>; output: StoredPayload<Array<unknown>>; provenance: StoredTurnProvenance; duration_ms: number; background_calls?: Array<StoredCall> };
 
-export type StoredTurnOutcome = { agent_id: AgentId; turn_id: TurnId; usage: StoredTokenUsage; num_turns: number; cost: number | null; list_cost: number | null; context_size: number; context_window: number; measured_tip?: MeasuredTip } & StoredTurnStatus;
+export type StoredTurnOutcome = { agent_id: AgentId; turn_id: TurnId; usage: StoredTokenUsage; num_turns: number; cost: number | null; list_cost: number | null; context_size: number; context_window: number; measured_tip?: MeasuredTip; request_end?: MakimaId } & StoredTurnStatus;
 
 export type HistoryTip = { len: number; message_id: MakimaId; digest: number };
 

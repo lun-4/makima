@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use makima_agent::command::command_input;
+use makima_agent::command::{command_input, models_response};
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{
     Admission, AgentInput, AgentRef, ImageMediaType, ImageSource, McpSnapshot,
@@ -600,17 +600,7 @@ impl Commands {
             ),
             HostContextRequest::Models => {
                 let template = &pinned.template;
-                let listed = self
-                    .orchestration
-                    .model_ids(&template.model_policy)
-                    .ok_or(CommandError::StaleTarget)?;
-                HostContextResponse::Models {
-                    listed: listed.into(),
-                    unlisted: template
-                        .providers
-                        .unlisted_ids(&template.model_policy)
-                        .into(),
-                }
+                models_response(&template.providers, &template.model_policy)
             }
             HostContextRequest::SessionId | HostContextRequest::ThemeNames => {
                 HostContextResponse::Unavailable
@@ -777,7 +767,6 @@ mod tests {
     use std::future::pending;
     use std::path::PathBuf;
 
-    use arc_swap::ArcSwapOption;
     use makima_agent::actor::ActorHistory;
     use makima_agent::command::{CommandScope, CustomCommand, StandardCommands};
     use makima_agent::tools::cli_tool_ctx;
@@ -868,7 +857,7 @@ mod tests {
         };
         let standard = StandardCommands::register(&registry, &[custom]).unwrap();
         let root = agent();
-        let orchestration = Arc::new(AgentOrchestration::new(Arc::new(ArcSwapOption::empty())));
+        let orchestration = Arc::new(AgentOrchestration::default());
         orchestration.register_root(trusted(&root), None);
         let commands = PreparedCommands::new(registry).activate(
             root.clone(),

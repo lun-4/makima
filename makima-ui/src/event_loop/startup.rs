@@ -3,7 +3,6 @@ use std::sync::Once;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
-use makima_domain::id::MakimaId;
 use makima_lua::{OpenParams, OpenReason, OpenSession};
 
 use crate::app::{App, Notice};
@@ -80,7 +79,7 @@ impl ShownNotices {
 /// Opens the sessions this client starts with, all at once, each in its worker.
 /// When one fails, the workers release the others once this client is gone.
 pub(super) fn open_runtimes(
-    tabs: Vec<(Option<MakimaId>, TabCtx)>,
+    tabs: Vec<(OpenSession, TabCtx)>,
     reloads: bool,
 ) -> Result<Vec<SessionRuntime>> {
     let reason = if reloads {
@@ -90,14 +89,7 @@ pub(super) fn open_runtimes(
     };
     let opening: Vec<_> = tabs
         .into_iter()
-        .map(|(id, ctx)| {
-            let session = id.map_or(
-                OpenSession::New {
-                    model: None,
-                    id: None,
-                },
-                |id| OpenSession::Stored { id },
-            );
+        .map(|(session, ctx)| {
             smol::spawn(ctx.open(OpenParams {
                 session,
                 reason,

@@ -169,6 +169,10 @@ pub struct AgentInput {
     pub images: Vec<ImageSource>,
     pub preamble: Vec<Message>,
     pub prompt: Option<Box<McpPromptRef>>,
+    /// Sends the request that ended with this message again instead of
+    /// adding one. Admission fills it in for a resend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resend: Option<MakimaId>,
 }
 
 impl AgentInput {
@@ -178,6 +182,7 @@ impl AgentInput {
             images,
             preamble: Vec::new(),
             prompt: None,
+            resend: None,
         }
     }
 }

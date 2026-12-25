@@ -240,8 +240,8 @@ impl App {
                 session.adopt_subagent_history(record.transcript_key, history);
             }
         }
-        session.replace_context_events(snapshot.context_events().to_vec());
-        let draft = snapshot.draft();
+        session.replace_context_events(snapshot.context_events().clone());
+        let draft = snapshot.draft(None);
         session.meta.input_draft = draft.map(|draft| draft.text().to_owned());
         session.meta.draft_images = draft.map_or_else(Vec::new, |draft| draft.images().to_vec());
         session

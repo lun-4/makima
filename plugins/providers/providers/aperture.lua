@@ -111,7 +111,8 @@ local function split(id)
 end
 
 -- {info} with the routed provider's limits and capabilities for its model,
--- then the overrides on top. Discovery's pricing stays.
+-- then the overrides on top, and the levels that provider sends. Discovery's
+-- pricing stays.
 function M.describe(info, config)
   local upstream, model_id = split(info.id)
   local overrides = M.overrides(config, upstream, model_id)
@@ -142,6 +143,11 @@ function M.describe(info, config)
     if overrides[key] ~= nil then
       out[key] = overrides[key]
     end
+  end
+  if route then
+    local routed = table.clone(out)
+    routed.id = model_id
+    out.thinking_levels = compat.thinking_levels(route.def, routed)
   end
   return out, route, model_id, overrides
 end
@@ -217,7 +223,11 @@ function M.discover(ctx, api, config)
   end
   local models = {}
   for _, row in ipairs(type(body) == "table" and type(body.data) == "table" and body.data or {}) do
-    models[#models + 1] = M.parse_model(row, config)
+    local model = M.parse_model(row, config)
+    if model then
+      model.thinking_levels = M.describe(model, config).thinking_levels
+      models[#models + 1] = model
+    end
   end
   return models
 end

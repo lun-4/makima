@@ -22,6 +22,7 @@ pub struct KeymapEntry {
     pub desc: String,
     pub plugin: Arc<str>,
     pub id: u64,
+    pub wakes_agent: bool,
 }
 
 #[derive(Clone, Default)]
@@ -76,6 +77,7 @@ pub(crate) struct StoredKeymap {
     pub callback: RegistryKey,
     pub plugin: Arc<str>,
     pub desc: String,
+    pub wakes_agent: bool,
 }
 
 pub(crate) struct KeymapStore {
@@ -103,11 +105,11 @@ impl PendingKeymaps {
         modifiers: KeyModifiers,
         callback: RegistryKey,
         plugin: Arc<str>,
-        desc: String,
+        opts: KeymapOpts,
     ) -> (u64, Option<RegistryKey>) {
         self.deletions
             .retain(|deleted| *deleted != (key, modifiers));
-        self.store.set(key, modifiers, callback, plugin, desc)
+        self.store.set(key, modifiers, callback, plugin, opts)
     }
 
     fn del(&mut self, key: KeyCode, modifiers: KeyModifiers) -> Option<RegistryKey> {
@@ -135,7 +137,7 @@ impl KeymapStore {
         modifiers: KeyModifiers,
         callback: RegistryKey,
         plugin: Arc<str>,
-        desc: String,
+        opts: KeymapOpts,
     ) -> (u64, Option<RegistryKey>) {
         let id = NEXT_KEYMAP_ID.fetch_add(1, Ordering::Relaxed);
         let old = self
@@ -149,7 +151,8 @@ impl KeymapStore {
             modifiers,
             callback,
             plugin,
-            desc,
+            desc: opts.desc,
+            wakes_agent: opts.wakes_agent,
         });
         (id, old)
     }
@@ -170,6 +173,7 @@ impl KeymapStore {
                 desc: b.desc.clone(),
                 plugin: Arc::clone(&b.plugin),
                 id: b.id,
+                wakes_agent: b.wakes_agent,
             })
             .collect()
     }
@@ -383,9 +387,11 @@ pub(crate) fn publish_keymap_snapshot(lua: &Lua) {
     }
 }
 
-#[derive(Deserialize)]
-struct KeymapOpts {
-    desc: Option<String>,
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct KeymapOpts {
+    desc: String,
+    wakes_agent: bool,
 }
 
 from_lua_serde!(KeymapOpts);
@@ -407,11 +413,12 @@ fn loading(lua: &Lua, plugin: &str) -> bool {
 /// @param lhs string Key in Vim notation, e.g. `"<C-t>"`, `"<Space>"`, `"a"`.
 /// @param rhs function Called as `rhs(nil, ctx)` when the key is pressed.
 ///   `ctx` is a trusted invocation-scoped LuaCtx, or nil if the host has no
-///   agent target. Resolve the callback's agent with `ctx:agent()`.
+///   agent target. A dormant agent on screen is none, see `wakes_agent`. Resolve the callback's agent with `ctx:agent()`.
 ///   Later focus changes do not retarget an already resolved context. Retaining
 ///   the context does not extend its authority beyond the callback.
 /// @param opts table? Options:
 ///   `desc` (string) short description shown in the keymap list.
+///   `wakes_agent` (boolean) wake a dormant agent on screen before {rhs} runs, so that `ctx` targets it. If waking fails, {rhs} does not run.
 /// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 /// @example
 /// makima.keymap.set("n", "<C-t>", function()
@@ -438,17 +445,17 @@ fn set(
             )));
         }
         let (key, modifiers) = parse_key_notation(&lhs).map_err(mlua::Error::runtime)?;
-        let desc = opts.and_then(|opts| opts.desc).unwrap_or_default();
+        let opts = opts.unwrap_or_default();
         let registry_key = lua.create_registry_value(rhs)?;
         if loading(lua, &plugin) {
             pending
                 .lock_unpoisoned()
-                .set(key, modifiers, registry_key, Arc::clone(&plugin), desc);
+                .set(key, modifiers, registry_key, Arc::clone(&plugin), opts);
         } else {
             let old = lua
                 .app_data_mut::<KeymapStore>()
                 .ok_or_else(|| mlua::Error::runtime("keymap store not initialized"))?
-                .set(key, modifiers, registry_key, Arc::clone(&plugin), desc)
+                .set(key, modifiers, registry_key, Arc::clone(&plugin), opts)
                 .1;
             if let Some(old_key) = old {
                 tracing::warn!(key = %lhs, plugin = %plugin, "keymap shadowed by plugin");
@@ -604,6 +611,13 @@ mod tests {
         }
     }
 
+    fn described(desc: &str) -> KeymapOpts {
+        KeymapOpts {
+            desc: desc.into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn parse_key_notation_errors() {
         assert!(parse_key_notation("").is_err());
@@ -649,7 +663,7 @@ mod tests {
             KeyModifiers::CONTROL,
             k1,
             Arc::from("plug"),
-            "toggle".into(),
+            described("toggle"),
         );
         assert!(old1.is_none());
 
@@ -660,7 +674,7 @@ mod tests {
             KeyModifiers::CONTROL,
             k2,
             Arc::from("plug2"),
-            "toggle v2".into(),
+            described("toggle v2"),
         );
         assert!(old2.is_some());
         assert_ne!(id1, id2);
@@ -679,7 +693,7 @@ mod tests {
             KeyModifiers::ALT,
             k,
             Arc::from("p"),
-            String::new(),
+            KeymapOpts::default(),
         );
         assert_eq!(store.bindings.len(), 1);
 
@@ -705,14 +719,14 @@ mod tests {
             KeyModifiers::CONTROL,
             k1,
             Arc::from("a"),
-            String::new(),
+            KeymapOpts::default(),
         );
         store.set(
             KeyCode::Char('x'),
             KeyModifiers::CONTROL,
             k2,
             Arc::from("b"),
-            String::new(),
+            KeymapOpts::default(),
         );
 
         let removed = store.clear_plugin("a");
@@ -732,6 +746,7 @@ mod tests {
             desc: "test".into(),
             plugin: Arc::from("p"),
             id: 1,
+            wakes_agent: false,
         }]);
 
         let snap = reader.load();

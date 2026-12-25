@@ -31,7 +31,7 @@ use serde_json::json;
 use test_case::test_case;
 
 use super::super::lock::claim_lock;
-use super::super::open::{OPEN_PANICKED, Refusal, load_failure};
+use super::super::open::{OPEN_PANICKED, Refusal, load_failure, reopen};
 use super::super::runtime::{ProviderSource, SessionRuntime, publish_claimed};
 use super::{Fixture, PROVIDER, STARTUP_MODEL, prepared, push_root_config, release, root_config};
 use crate::provider_usage::ProviderSlot;
@@ -192,6 +192,7 @@ fn recovery_keeps_pending_turns_until_activation() {
         child,
     } = interrupted(&fixture);
     session.meta.input_draft = Some(DRAFT.into());
+    session.save(&fixture.storage).unwrap();
     let id = session.id;
     let prepared = fixture.prepare(session);
     assert!(prepared.prepared.session().runner_start_is_pending());
@@ -356,7 +357,12 @@ fn unsaved_session_keeps_its_draft() {
     let prepared = fixture.prepare(session);
     let stored = prepared.prepared.stored().unwrap();
     assert_eq!(stored.meta.input_draft.as_deref(), Some(DRAFT));
-    assert_eq!(fixture.load(id).meta.input_draft.as_deref(), Some(DRAFT));
+    let runtime = publish_claimed(&fixture, prepared).unwrap();
+    let shown = runtime.projection();
+    let draft = shown.draft(None).map(|draft| draft.text());
+    assert_eq!(draft, Some(DRAFT));
+    assert!(StoredSession::load(id, &fixture.storage).is_err());
+    release(runtime);
 }
 
 #[test]
@@ -532,7 +538,9 @@ fn refused_claim_cannot_rewrite_session_or_approved_plan() {
 #[test]
 fn session_that_failed_to_publish_is_not_exposed() {
     let fixture = Fixture::new();
-    let prepared = fixture.prepare(interrupted(&fixture).session);
+    let mut session = interrupted(&fixture).session;
+    session.save(&fixture.storage).unwrap();
+    let prepared = fixture.prepare(session);
     let id = prepared.prepared.session().session_id.id();
     let targets = fixture.commands.target_count();
     let before = fixture.payloads(id);
@@ -613,4 +621,65 @@ fn root_is_registered_again_only_in_another_directory() {
 
     assert_eq!(*runtime.registered.clone().unwrap(), elsewhere);
     release(runtime);
+}
+
+/// An open session need not be saved yet, and one that nobody has is no
+/// session.
+#[test]
+fn deleting_an_open_session_that_was_never_saved_succeeds() {
+    let fixture = Fixture::new();
+    let id = fixture.open(fixture.blank());
+    assert!(StoredSession::load(id, &fixture.storage).is_err());
+    assert_eq!(block_on_bounded(fixture.host.delete(id)), Ok(()));
+    assert!(block_on_bounded(fixture.host.delete(MakimaId::generate())).is_err());
+}
+
+/// The TUI has the only copy of it when its worker is gone.
+#[test]
+fn an_unsaved_session_opens_again_from_what_its_client_has() {
+    const DRAFT: &str = "typed before the worker was gone";
+    let fixture = Fixture::new();
+    let id = fixture.open(fixture.blank());
+    let shown = fixture.live(id, |runtime| {
+        let journal = runtime.session.manager.journal();
+        journal.set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None);
+        runtime.projection()
+    });
+    drop(fixture);
+    let after = Fixture::new();
+    let opened = after.host.open(OpenParams {
+        session: reopen(&shown),
+        reason: OpenReason::Reload,
+        in_place_of: None,
+        beside: None,
+        previous: None,
+    });
+    assert_eq!(block_on_bounded(opened).unwrap().session_id, id);
+    let draft = after.live(id, |runtime| {
+        let shown = runtime.projection();
+        shown.draft(None).map(|draft| draft.text().to_owned())
+    });
+    assert_eq!(draft.as_deref(), Some(DRAFT));
+    assert!(StoredSession::load(id, &after.storage).is_err());
+}
+
+/// The daemon says which id its thread gets, and finds it in the store later.
+#[test_case(true ; "named_by_the_daemon")]
+#[test_case(false ; "of_a_tab")]
+fn only_a_session_that_somebody_counts_on_is_saved_at_once(is_named: bool) {
+    let fixture = Fixture::new();
+    let opened = fixture.host.open(OpenParams {
+        session: OpenSession::New {
+            model: None,
+            id: is_named.then(MakimaId::generate),
+        },
+        reason: OpenReason::Startup,
+        in_place_of: None,
+        beside: None,
+        previous: None,
+    });
+    let id = block_on_bounded(opened).unwrap().session_id;
+    let writer = fixture.live(id, |runtime| runtime.checkpoint.clone());
+    block_on_bounded(writer.settle()).unwrap();
+    assert_eq!(StoredSession::load(id, &fixture.storage).is_ok(), is_named);
 }

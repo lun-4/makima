@@ -165,6 +165,15 @@ pub struct TrustedFolder {
     pub files: Vec<String>,
 }
 
+/// A prompt the user sent. `sent_at_ms` is `None` for one out of the history
+/// file of an older makima, which kept no times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: u64,
+    pub text: String,
+    pub sent_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum StoreError {
     #[error("makima.db: {0}")]
@@ -328,9 +337,12 @@ pub trait Store: Send + Sync {
     fn push_recent_model(&self, model: &str, max: usize) -> Result<Vec<String>, StoreError>;
     fn recent_models(&self, limit: usize) -> Result<Vec<String>, StoreError>;
     /// Skips an entry equal to the newest one and keeps the newest `cap`.
-    fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError>;
+    /// Answers the entry's id, which is the newest one's when it was skipped.
+    fn push_input_history(&self, entry: &str, cap: usize) -> Result<u64, StoreError>;
     /// The newest `limit` entries, oldest first.
-    fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError>;
+    fn input_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StoreError>;
+    /// Whether an entry had `id`. No later entry gets the id again.
+    fn remove_input_history(&self, id: u64) -> Result<bool, StoreError>;
     /// Sorted by path.
     fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError>;
     /// Trusts `path` for `files` plus whatever it already covered.

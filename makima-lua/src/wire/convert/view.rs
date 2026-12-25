@@ -11,12 +11,12 @@ use crate::{
 mirror_enum!(AgentStatus, view::AgentStatus { Idle, Streaming });
 mirror_enum!(DaemonStatus, view::DaemonStatus { Pending, Attached });
 mirror_enum!(InputPrefix, view::InputPrefix { Bash });
-mirror_struct!(ModelView, view::ModelView { id, switch_queued; into });
-mirror_struct!(ModeView, view::ModeView { id, label; into });
-mirror_struct!(ContextView, view::ContextView { size, window; into });
-mirror_struct!(RetryView, view::RetryView { message, attempt, deadline_ms; into });
-mirror_struct!(StorageView, view::StorageView { connected, since_ms, refusal; into });
-mirror_struct!(DaemonView, view::DaemonView { waiting_for; into status });
+mirror_struct!(ModelView, view::ModelView { id, switch_queued; into; maybe});
+mirror_struct!(ModeView, view::ModeView { id, label; into; maybe});
+mirror_struct!(ContextView, view::ContextView { size, window; into; maybe});
+mirror_struct!(RetryView, view::RetryView { message, attempt, deadline_ms; into; maybe});
+mirror_struct!(StorageView, view::StorageView { connected, since_ms, refusal; into; maybe});
+mirror_struct!(DaemonView, view::DaemonView { waiting_for; into status; maybe });
 
 /// `None` for a view that names no agent.
 pub(in crate::wire) fn wire_agent_view(view: AgentView) -> Option<view::AgentView> {

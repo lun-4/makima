@@ -273,8 +273,7 @@ impl SessionHost {
             return;
         };
         let host = self.downgrade();
-        let policy = Arc::clone(&ctx.model_policy);
-        let discovery = ctx.catalog.discover(policy, active, move |warnings| {
+        let discovery = ctx.catalog.discover(active, move |warnings| {
             if let Some(host) = host.upgrade() {
                 for warning in warnings {
                     host.tell(None, NoticeLevel::Warn, warning);
@@ -290,13 +289,12 @@ impl SessionHost {
         &self,
     ) -> impl Future<Output = Result<ModelListing, Refusal>> + Send + 'static + use<> {
         let listing = self.ctx().map(|ctx| {
-            let policy = Arc::clone(&ctx.model_policy);
             let told = |warnings: Vec<String>| {
                 for warning in warnings {
                     warn!(warning, "a provider did not list its models");
                 }
             };
-            let discovery = ctx.catalog.discover(policy, String::new(), told);
+            let discovery = ctx.catalog.discover(String::new(), told);
             (ctx.catalog.clone(), discovery)
         });
         async move {

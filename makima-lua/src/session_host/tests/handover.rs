@@ -83,7 +83,7 @@ fn records_that_are_not_saved_keep_the_session_here() {
         adopts: true,
     };
     let custody = link(&fixture, Arc::new(door), |_| {});
-    let id = fixture.open(fixture.blank());
+    let id = fixture.open(fixture.saved_blank());
     broken.fail_writes(Some(StoreError::Io(NOT_SAVED.to_owned())));
     fixture.live(id, |runtime| {
         runtime

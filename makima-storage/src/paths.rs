@@ -299,6 +299,11 @@ pub fn state_dir() -> Result<PathBuf, std::io::Error> {
     ensure(&p.state)
 }
 
+/// [`state_dir`] for a reader: a directory that is not there stays so.
+pub fn state_path() -> Result<PathBuf, std::io::Error> {
+    Ok(resolve().ok_or_else(err)?.state.clone())
+}
+
 pub fn logs_dir() -> Result<PathBuf, std::io::Error> {
     let p = resolve().ok_or_else(err)?;
     ensure(&p.logs)

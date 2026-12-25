@@ -9,6 +9,9 @@ local M = {}
 
 local FLASH_MAX_THINKING = 24576
 local PRO_MAX_THINKING = 32768
+-- The first Gemini that thinks, and the first that takes a level for it.
+local THINKING_SINCE = 2.5
+local LEVELS_SINCE = 3
 local UNKNOWN_TOOL = "unknown"
 local TOOL_ID_PREFIX = "call_"
 
@@ -127,17 +130,43 @@ function M.max_thinking(model)
   return max and math.min(max, cap) or cap
 end
 
+-- Gemini 2.5 takes a token budget, capped per family. Later models take a level
+-- by name and answer 400 to a budget, always or now and then; low to high are the
+-- ones they all have. Every model can also pick for itself. Of the models that
+-- think, only 2.5 Flash-Lite can be told not to: calls for 2.5 Flash go to a
+-- newer model, which answers 400 to a budget of 0.
+function M.dialect(model)
+  local dialect = thinking.dialects.tokens
+  local name = model.id:match("gemini%-(.*)$")
+  if name then
+    local version = tonumber(name:match("%d+%.?%d*"))
+    if version == THINKING_SINCE and name:find("flash-lite", 1, true) then
+      dialect = thinking.dialects.tokens_default_on
+    elseif version == THINKING_SINCE then
+      dialect = thinking.dialects.tokens_always_on
+    elseif not version or version >= LEVELS_SINCE then
+      dialect = thinking.dialects.gemini
+    end
+  end
+  return dialect, M.max_thinking(model)
+end
+
 function M.build_request(request)
   local body = { contents = M.convert_messages(request.messages) }
   if request.system and request.system ~= "" then
     body.systemInstruction = { parts = { { text = request.system } } }
   end
   local config = {}
-  local budget = thinking.budget(request.thinking, M.max_thinking(request.model))
-  if budget == "adaptive" then
+  local dialect, max = M.dialect(request.model)
+  local sent = thinking.sends(request.thinking, dialect, max)
+  if sent == "off" then
+    config.thinkingConfig = dialect.off and { thinkingBudget = 0 } or nil
+  elseif sent == "adaptive" then
     config.thinkingConfig = { includeThoughts = true }
-  elseif budget ~= "off" then
-    config.thinkingConfig = { thinkingBudget = budget, includeThoughts = true }
+  elseif dialect.budget then
+    config.thinkingConfig = { thinkingBudget = sent, includeThoughts = true }
+  else
+    config.thinkingConfig = { thinkingLevel = sent:upper(), includeThoughts = true }
   end
   config.maxOutputTokens = request.model.max_output_tokens
   if next(config) then

@@ -104,6 +104,7 @@ const LEFT_OUT: &[&str] = &[
     "Response",
     "ThinkingConfig",
     "ThinkingOptions",
+    "ThinkingRow",
 ];
 
 pub fn worker_protocol() -> Result<String> {
@@ -365,7 +366,10 @@ fn serde(attributes: &[Attribute]) -> Result<Serde> {
                 (Some("transparent"), _) => found.transparent = true,
                 (Some("untagged"), _) => found.untagged = true,
                 (Some("with"), Some(module))
-                    if matches!(module.as_str(), "thinking" | "optional_thinking") =>
+                    if matches!(
+                        module.as_str(),
+                        "thinking" | "optional_thinking" | "setting"
+                    ) =>
                 {
                     found.written_as = Some("ThinkingSetting");
                 }

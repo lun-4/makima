@@ -12,6 +12,7 @@ use makima_config::AgentConfig;
 use makima_config::project::TrustMode;
 use makima_providers::ModelId;
 
+use crate::cmd::stats::StatsArgs;
 use crate::print::OutputFormat;
 use crate::storage_setup::{StorageServer, parse_storage_server, select_from_env};
 
@@ -414,6 +415,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show token usage and cost per day, week, month or session
+    Stats(StatsArgs),
     /// Run the index tool on a file to see how it looks like
     Index { path: String },
     /// Manage MCP server authentication

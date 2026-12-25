@@ -320,12 +320,14 @@ impl From<&KeymapSnapshot> for key::KeymapSnapshot {
                         desc,
                         plugin,
                         id,
+                        wakes_agent,
                     } = entry;
                     Some(key::KeymapEntry {
                         id: *id,
                         key: wire_key(KeyEvent::new(*key, *modifiers))?,
                         desc: desc.clone(),
                         plugin: plugin.to_string(),
+                        wakes_agent: *wakes_agent,
                     })
                 })
                 .collect(),
@@ -349,6 +351,7 @@ impl From<key::KeymapSnapshot> for KeymapSnapshot {
                         key,
                         desc,
                         plugin,
+                        wakes_agent,
                     } = entry;
                     let pressed = terminal_key(key);
                     KeymapEntry {
@@ -357,6 +360,7 @@ impl From<key::KeymapSnapshot> for KeymapSnapshot {
                         desc,
                         plugin: plugin.into(),
                         id,
+                        wakes_agent,
                     }
                 })
                 .collect(),

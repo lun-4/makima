@@ -12,10 +12,18 @@ const LUA_CONTEXT_BINDS: &[(&str, &str, &str)] = &[
     ("Session Picker", "`Ctrl+N`", "New session"),
     ("Session Picker", "`Ctrl+R`", "Rename session"),
     ("Session Picker", "`Ctrl+D`", "Delete session (press twice)"),
+    ("Prompt History", "`Ctrl+R`", "Next older match"),
+    ("Prompt History", "`Ctrl+D`", "Delete prompt (press twice)"),
 ];
 
 // Built-in plugins own these globally, so they never reach `KEYBINDS`.
-const PLUGIN_BINDS: &[(&str, &str)] = &[("`Ctrl+P`", "Browse sessions")];
+const PLUGIN_BINDS: &[(&str, &str)] = &[
+    ("`Ctrl+P`", "Browse sessions"),
+    ("`Ctrl+R`", "Browse prompt history"),
+    ("`Alt+P`", "Previous prompt, however many lines it has"),
+    ("`Alt+N`", "Next prompt, or back to your draft"),
+    ("`Alt+R`", "Send the last request again"),
+];
 
 // Mouse has no crossterm KeyEvent to read from, so the contract lives here.
 const MOUSE_BINDS: &[(&str, &str)] = &[
@@ -35,6 +43,9 @@ const MOUSE_BINDS: &[(&str, &str)] = &[
         "Select text, and copy it on release",
     ),
 ];
+
+/// Follows the Pickers section, the last of [`MAIN_CONTEXTS`].
+const PICKER_SIZE: &str = "\nA list is as tall as its entries need, from 40% to 70% of the terminal. While it is open it can grow but never shrinks, so typing a filter does not move it.\n";
 
 const MAIN_CONTEXTS: &[KeybindContext] = &[
     KeybindContext::General,
@@ -177,6 +188,7 @@ pub fn generate() -> String {
     for &ctx in MAIN_CONTEXTS {
         write_section(&mut out, ctx);
     }
+    out.push_str(PICKER_SIZE);
 
     write_context_specific(&mut out);
     write_mouse_binds(&mut out);

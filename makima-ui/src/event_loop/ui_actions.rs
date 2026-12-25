@@ -7,7 +7,7 @@ use crate::command_runtime::CLOSED_TARGET_ERR;
 
 use crate::terminal;
 
-use super::EventLoop;
+use super::{EventLoop, NOT_LIVE_ERR};
 
 const UNHANDLED_NOTICE: &str = "unhandled notice";
 const WORKER_ACTION: &str = "an action the worker handles reached the frontend";
@@ -44,6 +44,9 @@ impl UiSink for Tab<'_, '_> {
             | UiAction::ToolWake { .. }
             | UiAction::OpenEditor { .. }
             | UiAction::UsageFetch { .. }
+            | UiAction::ListInputHistory { .. }
+            | UiAction::RecallInputHistory { .. }
+            | UiAction::RemoveInputHistory { .. }
             | UiAction::ToggleHandover { .. }
             | UiAction::ProviderUsageAck(_) => tracing::error!("{WORKER_ACTION}"),
             UiAction::Notice { text, level } => self.notify(text, level),
@@ -125,6 +128,27 @@ impl UiSink for Tab<'_, '_> {
             }
             UiAction::WinRestView { scroll_top } => {
                 event_loop.sessions[idx].app.set_scroll_top(scroll_top);
+            }
+            UiAction::RecallPrompt {
+                session_id,
+                agent,
+                id,
+                listed,
+                reply_tx,
+            } => {
+                let asked = session_id.map_or(Some(idx), |id| event_loop.position(id));
+                let recalled = asked.ok_or(NOT_LIVE_ERR).and_then(|asked| {
+                    let app = &mut event_loop.sessions[asked].app;
+                    let actions = app.recall_prompt(agent, id, &listed)?;
+                    event_loop.dispatch(asked, actions);
+                    Ok(())
+                });
+                let _ = reply_tx.send(recalled.map_err(str::to_owned));
+            }
+            UiAction::PromptRemoved(id) => {
+                for runtime in &mut event_loop.sessions {
+                    runtime.app.input_box.forget(id);
+                }
             }
             UiAction::Builtin { action, anchor } => {
                 let app = &mut event_loop.sessions[idx].app;

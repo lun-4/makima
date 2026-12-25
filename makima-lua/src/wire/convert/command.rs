@@ -28,6 +28,7 @@ fn wire_command(command: &MenuCommand) -> CommandInfo {
         argument_hint,
         arguments,
         frontend_completion,
+        wakes_agent,
     } = command;
     CommandInfo {
         name: name.to_string(),
@@ -46,6 +47,7 @@ fn wire_command(command: &MenuCommand) -> CommandInfo {
         client_completion: frontend_completion.map(|key| match key {
             CompletionKey::Theme => ClientCompletion::Themes,
         }),
+        wakes_agent: *wakes_agent,
     }
 }
 
@@ -57,6 +59,7 @@ fn menu_command(command: CommandInfo) -> MenuCommand {
         argument_hint,
         arguments,
         client_completion,
+        wakes_agent,
     } = command;
     MenuCommand {
         canonical: alias_of.unwrap_or_else(|| name.clone()).into(),
@@ -75,6 +78,7 @@ fn menu_command(command: CommandInfo) -> MenuCommand {
         frontend_completion: client_completion.map(|completion| match completion {
             ClientCompletion::Themes => CompletionKey::Theme,
         }),
+        wakes_agent,
     }
 }
 

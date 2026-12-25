@@ -16,10 +16,11 @@ use crate::components::hint_line;
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::list_view::SearchLine;
-use crate::components::modal::{CHROME_LINES, Modal, ModalSize, panel_block};
+use crate::components::modal::{CHROME_LINES, Modal, panel_block};
 use crate::components::streaming_content::StreamingContent;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
+use makima_lua::{WindowKind, WindowSize};
 
 const WAITING: &str = "Waiting... (Esc to cancel)";
 const SECRET_MASK: &str = "*";
@@ -322,9 +323,9 @@ impl Shown {
         };
         let modal = Modal {
             title: &title,
-            size: ModalSize::PICKER,
+            size: &mut WindowSize::new(WindowKind::Dialog),
         };
-        let width = modal.inner_width(area);
+        let width = Modal::inner_width(area);
         let mut lines = Vec::new();
         if self.dialog.kind == DialogKind::Aside {
             let question = format!("Q: {}", self.dialog.title);

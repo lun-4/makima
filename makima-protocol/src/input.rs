@@ -188,6 +188,9 @@ pub struct DraftParams {
     pub session_id: String,
     /// Which draft this is. Every client makes one up for its own.
     pub id: MakimaId,
+    /// Whose chat it was typed in. Absent for the main one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
     /// Handed back as they are when the session opens again. Absent for those that were given to

@@ -4,6 +4,7 @@
 -- while background agents keep working. A session open in another terminal
 -- is greyed out and cannot be opened from here.
 
+local HeldKey = require("makima.held_key")
 local TextInput = require("makima.text_input")
 local Spans = require("makima.spans")
 local trim = require("makima.lines").trim
@@ -39,6 +40,8 @@ local board = nil
 -- Filter text staged when the picker deletes the session hosting its own
 -- window; open() relaunches right away with it.
 local reopen_filter = nil
+-- Outlives the board, which the delete of the current session replaces.
+local delete_key = HeldKey.new()
 
 local function icon_of(s)
   if s.status == "needs_input" then
@@ -147,7 +150,7 @@ end
 local function render()
   local lines = {}
   board.confirm_columns = {}
-  local inner = board.width - 4
+  local inner = board.win.width - 4
   local reference = makima.time.now()
   record_age_bucket(reference)
   board.age_visible = false
@@ -314,7 +317,7 @@ local function move_sel(delta, wrap)
 end
 
 local function page_size()
-  return math.max(board.height - board.reserved - 1, 1)
+  return math.max(board.win.height - board.reserved - 1, 1)
 end
 
 local function open_selected()
@@ -352,6 +355,7 @@ local function delete_current(s)
   reopen_filter = board.input:value()
   close()
   local _, err = makima.session.delete(s.id)
+  delete_key:watch()
   if err then
     makima.notify(err)
   end
@@ -373,6 +377,7 @@ local function delete_selected()
     return
   end
   local _, err = makima.session.delete(s.id)
+  delete_key:watch()
   if err then
     makima.notify(err)
     return
@@ -436,6 +441,9 @@ local function handle_rename_key(key)
 end
 
 local function handle_key(key)
+  if key ~= "ctrl+d" then
+    delete_key:release()
+  end
   if key == "ctrl+c" then
     close()
   elseif board.rename then
@@ -466,7 +474,12 @@ local function handle_key(key)
   elseif key == "ctrl+r" then
     start_rename()
   elseif key == "ctrl+d" then
-    delete_selected()
+    if delete_key:is_repeat() then
+      board.confirm = nil
+      render()
+    else
+      delete_selected()
+    end
   else
     local r = board.input:handle_key(key)
     if r ~= "ignored" then
@@ -486,10 +499,8 @@ local function open_picker(filter)
   end
   local buf = makima.ui.buf()
   local win = makima.ui.open_win(buf, {
+    kind = "list",
     title = " Sessions ",
-    width = "70%",
-    height = "70%",
-    border = "rounded",
     reserved_top = 2,
     focus = true,
     footer = FILTER_KEYS,
@@ -497,8 +508,6 @@ local function open_picker(filter)
   board = {
     win = win,
     buf = buf,
-    width = win.width,
-    height = win.height,
     reserved = 2,
     input = TextInput.new(),
     all = {},
@@ -572,8 +581,6 @@ local function open_picker(filter)
       end
       render()
     elseif ev.type == "resize" then
-      board.width = ev.width
-      board.height = ev.height
       render()
     end
     if board and board.dirty then

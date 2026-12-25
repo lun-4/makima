@@ -188,7 +188,10 @@ fn settling_joins_an_in_flight_heartbeat_and_keeps_the_lock() {
 fn shutdown_releases_the_lease_of_a_session_still_retiring() {
     let (_unstick, stuck) = flume::bounded::<()>(0);
     let fixture = Fixture::new();
-    let ids = [fixture.open(fixture.blank()), fixture.open(fixture.blank())];
+    let ids = [
+        fixture.open(fixture.saved_blank()),
+        fixture.open(fixture.saved_blank()),
+    ];
     fixture.host.stick_writer_for_test(ids[0], stuck);
 
     drop(fixture.host.close(ids[0], CloseReason::Replaced, async {}));
@@ -217,7 +220,7 @@ fn shutdown_beats_leases_through_the_storage_drain() {
     });
     install(&fixture.storage, Arc::new(store));
     let (_unstick, stuck) = flume::bounded::<()>(0);
-    let id = fixture.open(fixture.blank());
+    let id = fixture.open(fixture.saved_blank());
     fixture.host.stick_writer_for_test(id, stuck);
     let saves = OrderedSaves::default();
     let saved = Arc::new(AtomicBool::new(false));
@@ -238,14 +241,14 @@ fn shutdown_beats_leases_through_the_storage_drain() {
 fn draining_the_writer_keeps_the_lock_until_it_is_released() {
     const FINAL_DRAFT: &str = "final checkpoint";
     let fixture = Fixture::new();
-    let mut runtime = fixture.runtime(fixture.blank());
+    let mut runtime = fixture.runtime(fixture.saved_blank());
     let id = runtime.id();
     let settled = settle_lock_state(runtime.session_lock.take(), HANG_GUARD);
     let LockSettlement::Held(lease) = settled else {
         panic!("runtime must retain its held lease");
     };
     let journal = runtime.session.manager.journal();
-    journal.set_draft(MakimaId::generate(), Some(FINAL_DRAFT.into()), None);
+    journal.set_draft(MakimaId::generate(), None, Some(FINAL_DRAFT.into()), None);
     let writer = runtime.checkpoint.clone();
 
     release(runtime);
@@ -291,7 +294,7 @@ fn nothing_is_saved_after_an_in_flight_heartbeat(beat: LockBeat, timeout: Durati
 
     let writer = fixture.live(id, |runtime| {
         let journal = runtime.session.manager.journal();
-        journal.set_draft(MakimaId::generate(), Some(UNSAVED.into()), None);
+        journal.set_draft(MakimaId::generate(), None, Some(UNSAVED.into()), None);
         runtime.checkpoint.clone()
     });
     shut_down(&fixture.host);
@@ -478,7 +481,7 @@ fn abandoned_heartbeat_releases_its_lease_off_the_calling_thread() {
 #[test]
 fn retired_writer_with_unsaved_records_stays_until_shutdown() {
     let fixture = Fixture::new();
-    let id = fixture.open(fixture.blank());
+    let id = fixture.open(fixture.saved_blank());
     let store = GateStore::new(fixture.storage.store().unwrap(), |call| match call {
         GateCall::Append(_) => Err(StoreError::Io(UNSAVED.into())),
         _ => Ok(()),
@@ -517,7 +520,7 @@ fn parked_session_keeps_unsaved_records_through_an_outage(reconnects: bool) {
         Ok(())
     });
     install(storage, Arc::new(store));
-    let id = fixture.open(fixture.blank());
+    let id = fixture.open(fixture.saved_blank());
     let writer = SessionWriter::open_session(storage, &fixture.load(id)).unwrap();
     let persistence = fixture.live(id, |runtime| runtime.checkpoint.clone());
     fault.fail_writes(Some(StoreError::Disconnected));

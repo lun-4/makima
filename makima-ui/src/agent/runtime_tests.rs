@@ -1272,9 +1272,7 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
             })
             .await
             .unwrap();
-        let orchestration = Arc::new(makima_lua::orchestration::AgentOrchestration::new(
-            Arc::new(arc_swap::ArcSwapOption::empty()),
-        ));
+        let orchestration = Arc::new(makima_lua::orchestration::AgentOrchestration::default());
         let pinned = TrustedTarget {
             target: root.clone(),
             template,
@@ -1382,9 +1380,7 @@ fn lua_child_standalone_compaction_failure_reaches_its_chat() {
             })
             .await
             .unwrap();
-        let orchestration = Arc::new(makima_lua::orchestration::AgentOrchestration::new(
-            Arc::new(arc_swap::ArcSwapOption::empty()),
-        ));
+        let orchestration = Arc::new(makima_lua::orchestration::AgentOrchestration::default());
         orchestration.register_root(
             TrustedTarget {
                 target: root.clone(),

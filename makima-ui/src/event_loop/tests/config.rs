@@ -3,6 +3,7 @@ use crate::BUNDLE;
 use crate::model_id;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
+use makima_providers::test_util::offline_models;
 use makima_storage::session_state::StateChange;
 use test_case::test_case;
 
@@ -64,6 +65,7 @@ fn ui_queue_and_mode_model_projection() {
                 images: Vec::new(),
                 preamble: Vec::new(),
                 prompt: None,
+                resend: None,
             },
             displayed: None,
         });
@@ -923,6 +925,7 @@ fn reserved_option_change_precedes_root_admission() {
                 images: Vec::new(),
                 preamble: Vec::new(),
                 prompt: None,
+                resend: None,
             },
             displayed: None,
         });
@@ -1096,7 +1099,7 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool) {
         })
         .collect();
     smol::block_on(catalog.replace_plugin_options(PLUGIN, definitions)).unwrap();
-    let earlier = resumed.then(|| harness.runtime(harness.session()));
+    let earlier = resumed.then(|| harness.runtime(harness.session_with_message()));
     let session = if let Some(current) = &earlier {
         let mut session = AppSession::load(current.id(), &harness.ctx().storage).unwrap();
         let guard = lease_guard(current);
@@ -1121,7 +1124,7 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool) {
         harness.append_fixture(&session, guard);
         AppSession::load(session.id, &harness.ctx().storage).unwrap()
     } else {
-        harness.session()
+        harness.session_with_message()
     };
     if let Some(earlier) = earlier {
         release_runtime(earlier);
@@ -1200,7 +1203,7 @@ fn startup_yolo_seeds_new_session_and_coordinator() {
 
     let runtime = harness
         .ctx()
-        .spawn_runtime(harness.session(), None)
+        .spawn_runtime(harness.session_with_message(), None)
         .unwrap();
 
     assert!(runtime.app.is_yolo());
@@ -1249,7 +1252,7 @@ fn startup_yolo_seed_applies_without_marking_session() {
 
     let runtime = harness
         .ctx()
-        .spawn_runtime(harness.session(), None)
+        .spawn_runtime(harness.session_with_message(), None)
         .unwrap();
 
     assert!(runtime.app.is_yolo());
@@ -1391,7 +1394,7 @@ fn queued_relative_directory_uses_fifo_predecessor() {
 /// it has to fire once per real move and never on a rejected one.
 #[test]
 fn cwd_changed_fires_only_when_the_move_succeeds() {
-    with_event_loop(|event_loop| {
+    with_saved_event_loop(|event_loop| {
         let host = PluginHost::with_command_registry(
             BUNDLE,
             Arc::new(ToolRegistry::new()),
@@ -1549,7 +1552,7 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         }
     }
 
-    with_event_loop(|event_loop| {
+    with_saved_event_loop(|event_loop| {
         let (requests, received) = flume::unbounded();
         let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(requests));
         set_preparer(
@@ -1564,11 +1567,6 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let before = actor.config_snapshot().unwrap();
-        event_loop
-            .ctx
-            .catalog
-            .models()
-            .store(Some(Arc::new(vec![model_id(MODEL)])));
         event_loop.sync_orchestration();
         let app = &mut event_loop.sessions[0].app;
         app.models = ModelFacts::seeded(
@@ -1646,7 +1644,9 @@ fn confirming_the_running_model_in_the_picker_saves_it_over_another_default() {
 
     const SAVED_MODEL: &str = "openai/saved-default-model";
 
-    with_event_loop(|event_loop| {
+    let running = crate::components::test_model().id.to_string();
+    let providers = Arc::new(offline_models(&[&running, SAVED_MODEL]));
+    with_event_loop_providers(providers, |event_loop| {
         let preparations = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&preparations);
         set_preparer(
@@ -1663,11 +1663,6 @@ fn confirming_the_running_model_in_the_picker_saves_it_over_another_default() {
         DefaultsStore::shared(&storage).record(Some(&model_id(SAVED_MODEL)), None);
         let running = event_loop.sessions[0].app.root_config().model.id.clone();
         assert_ne!(running, model_id(SAVED_MODEL));
-        event_loop
-            .ctx
-            .catalog
-            .models()
-            .store(Some(Arc::new(vec![running.clone(), model_id(SAVED_MODEL)])));
         event_loop.sync_orchestration();
         let app = &mut event_loop.sessions[0].app;
         app.run_builtin(BuiltinAction::ModelPicker);

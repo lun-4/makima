@@ -18,7 +18,7 @@ use makima_storage::checkpoint::CheckpointPublication;
 use serde_json::json;
 
 use crate::agent_autocmd::ToolEvents;
-use crate::api::completion::{CompletionCtx, ItemSpec};
+use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
@@ -806,9 +806,13 @@ impl EventHandle {
     }
 
     /// Rewrite a finished prompt by dispatching each `@prefix:value` token to
-    /// its registered expander. A disconnected handle (no host) passes the text
-    /// through unchanged so plain prompts still submit.
+    /// its registered expander. Text without a reference does not wait for the
+    /// Lua thread. A disconnected handle (no host) passes the text through
+    /// unchanged so plain prompts still submit.
     pub fn expand_references(&self, text: &str) -> Result<String, String> {
+        if parse_at_tokens(text).is_empty() {
+            return Ok(text.to_string());
+        }
         let (tx, rx) = flume::bounded(1);
         if self
             .lanes

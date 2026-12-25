@@ -125,7 +125,7 @@ export type BufferUpdate =
   | ({ type: "snapshot" } & BufferSnapshot)
   | ({ type: "diff" } & BufferDiff);
 
-export type CommandInfo = { name: string; alias_of?: string; description: string; argument_hint?: string; arguments: CommandArguments; client_completion?: ClientCompletion };
+export type CommandInfo = { name: string; alias_of?: string; description: string; argument_hint?: string; arguments: CommandArguments; client_completion?: ClientCompletion; wakes_agent?: boolean };
 
 export type ClientCompletion =
   | "themes";
@@ -203,7 +203,7 @@ export type ConfigState = { session_id: string; agent: AgentId; config?: AgentCo
 
 export type AgentConfig = { generation: number; model: ConfiguredModel; settings: ModelSettings; workflow: boolean; mode: Mode; cwd: string };
 
-export type ConfiguredModel = { id: ModelId; context_window: number; thinking?: ThinkingSupport; fast?: FastSupport; vision: boolean; image_limits?: ImageLimits };
+export type ConfiguredModel = { id: ModelId; context_window: number; thinking?: ThinkingSupport; thinking_levels?: ThinkingLevels; fast?: FastSupport; vision: boolean; image_limits?: ImageLimits };
 
 export type ImageLimits = { max_image_edge: number; max_image_bytes: number; max_images: number; max_request_image_bytes?: number };
 
@@ -276,6 +276,7 @@ export type SessionEvent =
   | { type: "nudge" }
   | { type: "subagent_history"; tool_call: string; history_epoch: number; conversation_id?: string; messages: Array<unknown> }
   | { type: "subagent_closed" }
+  | { type: "history_rewound"; last?: MakimaId; context_size: number }
   | ({ type: "post" } & Post)
   | { type: "tool_snapshot"; id: string; snapshot: BufferSnapshot; theme?: number }
   | { type: "tool_header_snapshot"; id: string; snapshot: BufferSnapshot; theme?: number; agent?: string }
@@ -411,7 +412,7 @@ export type ShellNews =
   | { type: "output"; content: string }
   | { type: "done"; output: string; is_error: boolean };
 
-export type DraftParams = { session_id: string; id: MakimaId; draft?: string; images?: Array<unknown> };
+export type DraftParams = { session_id: string; id: MakimaId; agent?: AgentId; draft?: string; images?: Array<unknown> };
 
 export type TitleParams = { session_id: string; title: string };
 
@@ -436,7 +437,7 @@ export type KeyCode =
 
 export type KeyEvent = { code: KeyCode; ctrl?: boolean; alt?: boolean; shift?: boolean };
 
-export type KeymapEntry = { id: number; key: KeyEvent; desc: string; plugin: string };
+export type KeymapEntry = { id: number; key: KeyEvent; desc: string; plugin: string; wakes_agent?: boolean };
 
 export type KeymapSnapshot = { entries: Array<KeymapEntry>; generation: number };
 
@@ -577,6 +578,8 @@ export const SHELL_CANCEL = "_makima/session/shell/cancel";
 export const SHELL_NEWS = "_makima/session/shell/news";
 
 export const SESSION_DRAFT = "_makima/session/draft";
+
+export const SESSION_SAVE = "_makima/session/save";
 
 export const SESSION_TITLE = "_makima/session/title";
 
@@ -760,7 +763,7 @@ export type AssignTierParams = { session_id: string; assignment: TierAssignment;
 
 export type CapabilitiesParams = { session_id: string; model: ModelId };
 
-export type ModelCapabilities = { thinking: ThinkingSupport; fast: boolean };
+export type ModelCapabilities = { thinking: ThinkingSupport; thinking_levels?: ThinkingLevels; fast: boolean };
 
 export type PlanParams = { session_id: string; agent: AgentId; path: string; change: PlanChange };
 
@@ -882,6 +885,7 @@ export type SessionEnd =
 export type OpenSession =
   | { type: "new"; model?: ModelId; id?: MakimaId }
   | { type: "stored"; id: MakimaId }
+  | { type: "unsaved"; id: MakimaId; records: Array<string> }
   | { type: "linked"; id: MakimaId };
 
 export type OpenReason =
@@ -966,13 +970,21 @@ export type StateGetParams =
   | { type: "recent_models" };
 
 export type StateValue =
-  | { type: "input_history"; entries: Array<string> }
+  | { type: "input_history"; entries: Array<HistoryEntry> }
   | { type: "recent_models"; models: Array<ModelId> };
+
+export type HistoryEntry = { id: number; text: string; sent_at_ms?: number };
 
 export type StateSetParams =
   | { type: "push_input_history"; entry: string; limit: number }
+  | { type: "remove_input_history"; id: number }
   | { type: "push_recent_model"; model: ModelId }
   | { type: "trust"; folder: string; files: Array<string> };
+
+export type StateStored =
+  | { type: "done" }
+  | { type: "prompt"; id: number }
+  | { type: "removed"; found: boolean };
 
 export type BarRow =
   | "top"
@@ -1035,7 +1047,7 @@ export type JournalStart = { session_id: string; after_ord?: number };
 
 export type JournalEvent<R = unknown> = { session_id: string; ord?: number; live?: boolean; record: R };
 
-export type JournalSaved = { session_id: string; ord: number };
+export type JournalSaved = { session_id: string; ord: number; later: number };
 
 export type SessionParams = { session_id: string };
 
@@ -1094,7 +1106,9 @@ export type BuiltinAction =
   | "mode_menu"
   | "thinking_menu"
   | "permission_menu"
-  | "resume_auto_scroll";
+  | "resume_auto_scroll"
+  | "history_prev"
+  | "history_next";
 
 export type UiAction =
   | { type: "notice"; text: string; level: NoticeLevel }
@@ -1105,6 +1119,8 @@ export type UiAction =
   | { type: "win_save_view" }
   | ({ type: "open_list_picker" } & ListPicker)
   | ({ type: "open_editor" } & OpenEditor)
+  | { type: "recall_prompt"; session_id?: MakimaId; agent?: AgentId; id: number; listed: Array<HistoryEntry> }
+  | { type: "prompt_removed"; id: number }
   | { type: "session"; request: SessionRequest };
 
 export type WinView = { scroll_top: number; line_count: number; height: number; auto_scroll: boolean };
@@ -1191,9 +1207,13 @@ export type TitlePos =
   | "center"
   | "right";
 
-export type WindowConfig = { width: Dimension; height: Dimension; row?: number; col?: number; anchor: Anchor; border: Border; title: string; title_pos: TitlePos; footer: Array<[string, string]>; zindex: number; cursor_line: boolean; reserved_bottom: number; reserved_top: number; split: Split; order: number; visible: boolean; needs_input: boolean; stack: boolean };
+export type WindowKind =
+  | "list"
+  | "dialog";
 
-export type WindowConfigPatch = { width?: Dimension; height?: Dimension; row?: number | null; col?: number | null; anchor?: Anchor; border?: Border; title?: string; title_pos?: TitlePos; footer?: Array<[string, string]>; zindex?: number; cursor_line?: boolean; reserved_bottom?: number; reserved_top?: number; split?: Split; order?: number; visible?: boolean; needs_input?: boolean };
+export type WindowConfig = { kind?: WindowKind; content_rows: number; width: Dimension; height: Dimension; row?: number; col?: number; anchor: Anchor; border: Border; title: string; title_pos: TitlePos; footer: Array<[string, string]>; zindex: number; cursor_line: boolean; reserved_bottom: number; reserved_top: number; split: Split; order: number; visible: boolean; needs_input: boolean; stack: boolean };
+
+export type WindowConfigPatch = { content_rows?: number; width?: Dimension; height?: Dimension; row?: number | null; col?: number | null; anchor?: Anchor; border?: Border; title?: string; title_pos?: TitlePos; footer?: Array<[string, string]>; zindex?: number; cursor_line?: boolean; reserved_bottom?: number; reserved_top?: number; split?: Split; order?: number; visible?: boolean; needs_input?: boolean };
 
 export type Size = { width: number; height: number };
 
@@ -1262,6 +1282,8 @@ export type StoredThinking =
   | { kind: "effort"; level: Effort }
   | { kind: "budget"; tokens: number };
 
+export type ThinkingLevels = { off: ThinkingSetting; adaptive: ThinkingSetting; minimal: ThinkingSetting; low: ThinkingSetting; medium: ThinkingSetting; high: ThinkingSetting; xhigh: ThinkingSetting; max: ThinkingSetting; max_budget?: number };
+
 export type DoneReason =
   | "end_turn"
   | "max_tokens"
@@ -1290,9 +1312,9 @@ export type TurnCancellationReason =
   | "withdrawn";
 
 export type TurnOutcome =
-  | { status: "completed"; agent_id: AgentId; turn_id: TurnId; usage: TokenUsage; num_turns: number; reason: DoneReason; cost?: number; list_cost?: number; context_size: number; context_window: number; measured_tip?: MeasuredTip }
-  | { status: "failed"; agent_id: AgentId; turn_id: TurnId; usage: TokenUsage; num_turns: number; failure: TurnFailure; cost?: number; list_cost?: number; context_size: number; context_window: number }
-  | { status: "cancelled"; agent_id: AgentId; turn_id: TurnId; usage: TokenUsage; num_turns: number; reason: TurnCancellationReason; cost?: number; list_cost?: number; context_size: number; context_window: number };
+  | { status: "completed"; agent_id: AgentId; turn_id: TurnId; usage: TokenUsage; num_turns: number; reason: DoneReason; cost?: number; list_cost?: number; context_size: number; context_window: number; measured_tip?: MeasuredTip; request_end?: MakimaId }
+  | { status: "failed"; agent_id: AgentId; turn_id: TurnId; usage: TokenUsage; num_turns: number; failure: TurnFailure; cost?: number; list_cost?: number; context_size: number; context_window: number; request_end?: MakimaId }
+  | { status: "cancelled"; agent_id: AgentId; turn_id: TurnId; usage: TokenUsage; num_turns: number; reason: TurnCancellationReason; cost?: number; list_cost?: number; context_size: number; context_window: number; request_end?: MakimaId };
 
 export type TokenUsage = { input_tokens: number; output_tokens: number; cache_creation_input_tokens: number; cache_read_input_tokens: number };
 
@@ -1384,7 +1406,7 @@ export type Answers = {
   "_makima/files/complete": FilesCompletion;
   "_makima/files/exist": FilesExist;
   "_makima/state/get": StateValue;
-  "_makima/state/set": null;
+  "_makima/state/set": StateStored;
   "_makima/commands/run": CommandOutcome;
   "_makima/models/catalog": Array<ModelEntry>;
   "_makima/session/models/capabilities": ModelCapabilities;
@@ -1401,6 +1423,7 @@ export type Notices = {
   "_makima/session/shell/run": ShellParams;
   "_makima/session/shell/cancel": ShellCancel;
   "_makima/session/draft": DraftParams;
+  "_makima/session/save": SessionParams;
   "_makima/session/title": TitleParams;
   "_makima/session/rewind/cancel": RewindCancel;
   "_makima/session/login": LoginParams;

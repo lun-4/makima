@@ -9,8 +9,8 @@ use event_listener::EventListener;
 use makima_storage::store::clock::Clock;
 use makima_storage::store::contract::ContractStore;
 use makima_storage::store::{
-    AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
-    RecordPage, SessionSummary, Setting, SqliteStore, Store, StoreError, StoreStatus,
+    AppendAck, CwdKey, HistoryEntry, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession,
+    RecordIn, RecordPage, SessionSummary, Setting, SqliteStore, Store, StoreError, StoreStatus,
     TrustedFolder,
 };
 use makima_store_remote::protocol::{STORE_PATH, generate_token};
@@ -222,13 +222,17 @@ impl Store for Unblocked {
         self.run(move |store| store.recent_models(limit))
     }
 
-    fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
+    fn push_input_history(&self, entry: &str, cap: usize) -> Result<u64, StoreError> {
         let entry = entry.to_owned();
         self.run(move |store| store.push_input_history(&entry, cap))
     }
 
-    fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+    fn input_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StoreError> {
         self.run(move |store| store.input_history(limit))
+    }
+
+    fn remove_input_history(&self, id: u64) -> Result<bool, StoreError> {
+        self.run(move |store| store.remove_input_history(id))
     }
 
     fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError> {

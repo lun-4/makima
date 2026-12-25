@@ -46,7 +46,7 @@ use crate::components::file_completion::{
 };
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
-use crate::components::input::{InputAction, InputBox, Submission};
+use crate::components::input::{InputAction, InputBox, ParkedInput, Submission};
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ClockSample, ListPicker, PickerAction, PickerItem};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
@@ -86,11 +86,12 @@ use makima_agent::plan_state;
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentMode, CompactionStatus, Envelope,
-    ImageSource, Post, SharedBuf, SubagentInfo, ToolDoneEvent, ToolOutput,
+    HistorySnapshot, ImageSource, Post, SharedBuf, SubagentInfo, ToolDoneEvent, ToolOutput,
 };
 use makima_commands::{CommandError, SlashClass, classify_input};
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
+use makima_domain::ThinkingRow;
 use makima_domain::add_cost;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
@@ -106,14 +107,14 @@ use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
 use makima_providers::Model;
 use makima_providers::{
-    ContentBlock, Message, ModelId, ModelSelectionPatch, ModelSettingsPatch, ThinkingConfig,
-    format_tokens,
+    ContentBlock, Message, ModelId, ModelSelectionPatch, ModelSettingsPatch, format_tokens,
 };
 #[cfg(test)]
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
 use makima_storage::plans::PlanEntry;
 use makima_storage::session_state::StoredAgentLifecycle;
+use makima_storage::store::HistoryEntry;
 
 use crate::theme::ThemesProvider;
 use crate::workers::WorkerState;
@@ -140,7 +141,7 @@ pub(crate) use notice::Notice;
 pub(crate) use phase::{LOCK_LOST_ERR, Phase};
 #[cfg(test)]
 pub(crate) use queue::REPLACEMENT_IN_PROGRESS;
-pub(crate) use queue::{EMPTY_PROMPT_ERR, MessageQueue, SubmitOutcome};
+pub(crate) use queue::{EMPTY_PROMPT_ERR, MessageQueue, NO_SUBAGENT_ERR, SubmitOutcome};
 use queue::{Removal, removal_of};
 use session_state::{ConfigSource, SessionState};
 
@@ -164,6 +165,8 @@ pub(crate) const RUN_ERROR_KEY: &str = "run_error";
 const UNSHOWABLE_QUESTION: &str = "This question cannot be shown";
 const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `makima auth login` in another terminal, then press Enter to retry.";
+pub(crate) const NOT_SENT_PREFIX: &str = "not sent, the text is still in the chat of ";
+pub(crate) const RECALLED_PREFIX: &str = "The prompt is in the input of ";
 const FLASH_NO_AGENT_CHAT: &str = "Agent chat is unavailable";
 const PLAN_EDIT_RUNS: &str = "The edited plan is not saved yet";
 const FLASH_NO_PLAN: &str = "No plan file";
@@ -172,6 +175,9 @@ const PLAN_SUBMIT_TOOL: &str = "plan_submit";
 const SESSION_PICKER_REQUESTED_EVENT: &str = "SessionPickerRequested";
 const THEME_APPLIED_PREFIX: &str = "Theme";
 
+pub(crate) const INPUT_WAITING_ERR: &str = "the prompt in the input waits for its agent to wake";
+pub(crate) const HISTORY_LOADING_ERR: &str = "the input history is still loading";
+pub(crate) const UNKNOWN_PROMPT_ERR: &str = "no such prompt in the latest list";
 pub(crate) const NOTHING_TO_TRUST_MSG: &str = "nothing to trust in this folder";
 const TRUSTED_PREFIX: &str = "Trusted this folder: ";
 
@@ -389,7 +395,10 @@ pub struct App {
     pub(crate) command_palette: CommandPalette,
     pub(super) rewind_picker: ListPicker<rewind::RewindEntry>,
     pub(crate) rewind_offer: Option<RewindOffer>,
-    pub(crate) input_wake_pending: bool,
+    /// Dormant agents a typed message or command is waking. Their chats take
+    /// no input until it is sent. A key that wakes an agent has no text to
+    /// keep, so it is not in here.
+    pub(crate) waking_agents: HashSet<AgentId>,
     pub(super) task_picker: ListPicker<TaskEntry>,
     pub(super) task_picker_original: Option<usize>,
     pub(super) background_calls: Vec<BackgroundCallView>,
@@ -413,9 +422,14 @@ pub struct App {
     /// The form on screen. A deferred one waits in `input_queue`.
     pub(super) question: Option<Box<OpenQuestion>>,
     pub(super) plan_form: PlanForm,
-    plan_form_target: Option<AgentId>,
+    /// Whose plan form and input are up, `None` for the main chat. Follows
+    /// `active_chat` in [`Self::sync_loaded_chat`].
+    loaded_chat: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
     saved_plan: Option<SavedPlan>,
+    parked_inputs: HashMap<Option<AgentId>, ParkedInput>,
+    parked_drafts: HashMap<Option<AgentId>, composer::KeptDraft>,
+    unsaved_typing: Option<session::UnsavedTyping>,
     pub(crate) worker: Arc<Mutex<WorkerState>>,
     pub(super) menu: Menu,
     pub status: Status,
@@ -600,7 +614,7 @@ impl App {
             command_palette: command_runtime.palette(),
             rewind_picker: ListPicker::new().with_picker(PickerId::Rewind),
             rewind_offer: None,
-            input_wake_pending: false,
+            waking_agents: HashSet::new(),
             task_picker: ListPicker::new().with_picker(PickerId::Task),
             task_picker_original: None,
             background_calls: Vec::new(),
@@ -622,9 +636,12 @@ impl App {
             permission_prompt: PermissionPrompt::new(),
             question: None,
             plan_form: PlanForm::new(),
-            plan_form_target: None,
+            loaded_chat: None,
             plan_forms: HashMap::new(),
             saved_plan: None,
+            parked_inputs: HashMap::new(),
+            parked_drafts: HashMap::new(),
+            unsaved_typing: None,
             worker: Arc::default(),
             menu: Menu::default(),
             status: Status::Idle,
@@ -914,13 +931,15 @@ impl App {
         }
     }
 
-    fn sync_plan_form_target(&mut self) {
-        let target = if self.is_main_chat() {
+    /// Brings up the plan form and the input of the chat in front, and keeps
+    /// those of the chat that was there.
+    fn sync_loaded_chat(&mut self) {
+        let chat = if self.is_main_chat() {
             None
         } else {
             self.selected_agent_id()
         };
-        if target == self.plan_form_target {
+        if chat == self.loaded_chat {
             return;
         }
         if self.model_picker_purpose == ModelPickerPurpose::PlanImplementation {
@@ -928,19 +947,19 @@ impl App {
         }
         let (form, pending) = self
             .plan_forms
-            .remove(&target)
+            .remove(&chat)
             .unwrap_or_else(|| (PlanForm::new(), false));
         let previous = mem::replace(&mut self.plan_form, form);
         let previous_pending = mem::replace(&mut self.plan_approval_pending, pending);
         self.plan_forms
-            .insert(self.plan_form_target, (previous, previous_pending));
-        self.plan_form_target = target;
+            .insert(self.loaded_chat, (previous, previous_pending));
+        self.swap_input(chat);
     }
 
     /// Brings the focused plan form forward, and retires its staging once
     /// the focused agent's plan is gone or replaced.
     pub(crate) fn sync_focused_plan_form(&mut self) {
-        self.sync_plan_form_target();
+        self.sync_loaded_chat();
         let path = if self.is_main_chat() {
             self.focused_plan_path()
         } else if let Some(config) = self.focused_config() {
@@ -948,7 +967,7 @@ impl App {
         } else {
             return;
         };
-        self.sync_plan_form_path(self.plan_form_target, path.as_deref());
+        self.sync_plan_form_path(self.loaded_chat, path.as_deref());
         if let (Some(agent), Some(path)) = (self.selected_agent_id(), path.as_deref())
             && let Some(entry) = self.saved_plan(agent, path)
         {
@@ -965,7 +984,7 @@ impl App {
             }
             self.plan_form.restore_ready(written);
         }
-        if path.is_none() && self.plan_picker_edits(self.plan_form_target) {
+        if path.is_none() && self.plan_picker_edits(self.loaded_chat) {
             self.close_model_picker();
             self.pending_dirty |= Dirty::YES;
         }
@@ -978,7 +997,7 @@ impl App {
             .keys()
             .copied()
             .flatten()
-            .chain(self.plan_form_target)
+            .chain(self.loaded_chat)
             .collect::<Vec<_>>();
         for target in targets {
             let config = self.agent_config(target);
@@ -1009,7 +1028,7 @@ impl App {
         &mut self,
         key: Option<AgentId>,
     ) -> Option<(&mut PlanForm, &mut bool)> {
-        if self.plan_form_target == key {
+        if self.loaded_chat == key {
             Some((&mut self.plan_form, &mut self.plan_approval_pending))
         } else {
             self.plan_forms
@@ -1020,7 +1039,7 @@ impl App {
 
     pub(super) fn plan_picker_edits(&self, key: Option<AgentId>) -> bool {
         self.model_picker_purpose == ModelPickerPurpose::PlanImplementation
-            && self.plan_form_target == key
+            && self.loaded_chat == key
     }
 
     fn plan_form_active(&self) -> bool {
@@ -1048,11 +1067,13 @@ impl App {
             .take(makima_storage::model::MAX_RECENTS)
             .collect();
         self.model_picker.set_recents(recents);
+        self.command_palette.refresh_model_arguments();
     }
 
     /// Applies the input history and recent models once they load off the
     /// UI thread. Models recorded meanwhile stay first. Neither is on screen
-    /// until the user opens it, and an open model picker repaints itself.
+    /// until the user opens it, and an open model picker or `/model` popup
+    /// repaints itself.
     fn poll_stored_state(&mut self) {
         self.input_box.poll_history();
         if let Some(stored) = self
@@ -1237,7 +1258,7 @@ impl App {
                 vec![]
             }
         };
-        self.sync_plan_form_target();
+        self.sync_loaded_chat();
         // A modal-closing key or an answered permission yields the next demand
         // immediately, rather than waiting for the next 100ms tick.
         let dirty = self.promote_deferred_if_ready();
@@ -1256,6 +1277,18 @@ impl App {
         if let Some(session) = self.queue.session() {
             session.answer(ask, answer);
         }
+    }
+
+    /// Whether the agent in front has to be woken before it takes anything.
+    fn waits_to_wake(&self) -> bool {
+        self.focused_input()
+            .is_some_and(|input| input.lifecycle == AgentLifecycle::Dormant)
+    }
+
+    /// Whether the chat in front waits for its agent to wake.
+    pub(crate) fn input_wake_pending(&self) -> bool {
+        self.selected_agent_id()
+            .is_some_and(|id| self.waking_agents.contains(&id))
     }
 
     fn active_subagent_closed(&self) -> bool {
@@ -1610,19 +1643,14 @@ impl App {
             self.menu.close();
             return;
         }
-        let current = self.displayed_config(self.active_chat).options().thinking;
-        let items = ThinkingConfig::options()
-            .iter()
-            .filter_map(|option| {
-                option
-                    .parse::<ThinkingConfig>()
-                    .ok()
-                    .map(|thinking| (*option, thinking))
-            })
-            .map(|(label, thinking)| MenuItem {
-                current: thinking == current,
-                label: label.to_string(),
-                action: MenuAction::Thinking(thinking),
+        let config = self.displayed_config(self.active_chat);
+        let held = config.options().thinking;
+        let items = ThinkingRow::choices(config.thinking_levels(), held)
+            .into_iter()
+            .map(|(setting, label)| MenuItem {
+                label,
+                current: setting == held,
+                action: MenuAction::Thinking(setting),
             })
             .collect();
         self.menu.open(MenuKind::Thinking, anchor, items);
@@ -2233,7 +2261,7 @@ impl App {
             Ok(plan) if !plan.content.trim().is_empty() => plan,
             _ => return self.notify(Notice::warn(FLASH_NO_PLAN_BODY)),
         };
-        let key = self.plan_form_key(agent);
+        let key = self.chat_key(agent);
         if key.is_none() {
             self.state.plan.mark_ready();
         }
@@ -2319,8 +2347,74 @@ impl App {
             BuiltinAction::ThinkingMenu => self.toggle_thinking_menu(anchor),
             BuiltinAction::PermissionMenu => self.toggle_permission_menu(anchor),
             BuiltinAction::ResumeAutoScroll => self.active_chat().enable_auto_scroll(),
+            BuiltinAction::HistoryPrev => return self.browse_history(InputBox::history_up),
+            BuiltinAction::HistoryNext => return self.browse_history(InputBox::history_down),
         }
+        // A script may switch the chat and go on with its input, with no
+        // `update` in between.
+        self.sync_loaded_chat();
         vec![]
+    }
+
+    fn browse_history(&mut self, step: fn(&mut InputBox)) -> Vec<Action> {
+        if self.input_wake_pending() {
+            return vec![];
+        }
+        step(&mut self.input_box);
+        self.sync_recalled_input()
+    }
+
+    /// Puts the prompt with `id` in `listed` in the input of the chat of
+    /// `agent`, or of the chat in front without one, as the up arrow would.
+    pub(crate) fn recall_prompt(
+        &mut self,
+        agent: Option<AgentId>,
+        id: u64,
+        listed: &[HistoryEntry],
+    ) -> Result<Vec<Action>, &'static str> {
+        let agent = agent.or_else(|| self.selected_agent_id());
+        if agent.is_some_and(|agent| self.waking_agents.contains(&agent)) {
+            return Err(INPUT_WAITING_ERR);
+        }
+        self.input_box.poll_history();
+        if self.input_box.history_loading() {
+            return Err(HISTORY_LOADING_ERR);
+        }
+        if let Some(agent) = agent.filter(|agent| self.chat_key(*agent) != self.loaded_chat) {
+            self.recall_in_parked(agent, id, listed)?;
+            return Ok(vec![]);
+        }
+        if !self.input_box.recall(id, listed) {
+            return Err(UNKNOWN_PROMPT_ERR);
+        }
+        Ok(self.sync_recalled_input())
+    }
+
+    /// Nothing on screen shows the prompt then, so a notice names the chat. A
+    /// closed subagent gets none, because nothing can be sent from its chat.
+    fn recall_in_parked(
+        &mut self,
+        agent: AgentId,
+        id: u64,
+        listed: &[HistoryEntry],
+    ) -> Result<(), &'static str> {
+        let Some(name) = self.chat_of(agent).map(|chat| chat.name.clone()) else {
+            return Err(FLASH_NO_AGENT_CHAT);
+        };
+        let chat = self.chat_key(agent);
+        if chat.is_some() && self.agent_closed(agent) {
+            return Err(queue::NO_SUBAGENT_ERR);
+        }
+        if !self.change_parked(chat, |input| input.recall(id, listed)) {
+            return Err(UNKNOWN_PROMPT_ERR);
+        }
+        self.notify(Notice::info(format!("{RECALLED_PREFIX}{name}")));
+        Ok(())
+    }
+
+    fn sync_recalled_input(&mut self) -> Vec<Action> {
+        let text = self.input_box.buffer.value();
+        self.handle_input_action(InputAction::PaletteSync(text))
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -2352,6 +2446,15 @@ impl App {
         self.handle_chat_key(key)
     }
 
+    /// Whether keymap callback {id} asked for a live agent.
+    pub(crate) fn keybind_wakes_agent(&self, id: u64) -> bool {
+        self.keymap_reader
+            .load()
+            .entries
+            .iter()
+            .any(|entry| entry.id == id && entry.wakes_agent)
+    }
+
     fn dispatch_override(&self, key: KeyEvent) -> Option<u64> {
         let (code, modifiers) = normalize_key(key.code, key.modifiers);
         self.keymap_reader
@@ -2371,7 +2474,7 @@ impl App {
         {
             return vec![Action::RestartWorker];
         }
-        if self.input_wake_pending {
+        if self.input_wake_pending() {
             return vec![];
         }
         if key::SHOW_ALL_THINKING.matches(key) {
@@ -2425,8 +2528,18 @@ impl App {
             }
             CommandAction::Execute(_) if self.refuses_input() => return vec![],
             CommandAction::Execute(cmd) => {
-                let images = self.input_box.take_pending_images();
                 let text = format!("{} {}", cmd.command.name, cmd.args);
+                // Like a prompt, it stays in the input until the agent is awake.
+                if cmd.command.wakes_agent && self.waits_to_wake() {
+                    let text = text.trim_end();
+                    self.input_box.edit_input(text, text.len());
+                    self.file_completion.close();
+                    return self
+                        .input_box
+                        .current_submission()
+                        .map_or_else(Vec::new, |sub| self.handle_submit(sub));
+                }
+                let images = self.input_box.take_pending_images();
                 self.input_box.record_and_discard(text.clone());
                 self.file_completion.close();
                 return vec![Action::RunCommand { text, images }];
@@ -2551,8 +2664,8 @@ impl App {
     }
 
     /// The context completion sources receive: the current mode id and the
-    /// available-models list, already loaded.
-    fn completion_ctx(&self) -> CompletionCtx {
+    /// models listed now.
+    pub(crate) fn completion_ctx(&self) -> CompletionCtx {
         CompletionCtx {
             mode: self.focused_mode().id_key().to_owned(),
             models: self.models.ids(),
@@ -2694,7 +2807,7 @@ impl App {
         });
         smol::spawn(async move {
             let stored = stored.await.map_err(|refusal| refusal.message);
-            let _ = granted.send(stored.map(|()| question));
+            let _ = granted.send(stored.map(|_| question));
         })
         .detach();
         self.trust_grant = Some(grant);
@@ -2736,6 +2849,14 @@ impl App {
     }
 
     pub(crate) fn accept_submission(&mut self, sub: &Submission) {
+        self.accept_submission_in(self.loaded_chat, sub);
+    }
+
+    /// Clears {sub} from the input of {chat}, which need not be in front.
+    pub(crate) fn accept_submission_in(&mut self, chat: Option<AgentId>, sub: &Submission) {
+        if chat != self.loaded_chat {
+            return self.change_parked(chat, |input| input.accept_submission(sub));
+        }
         self.input_box.accept_submission(sub);
         // Nobody else knows of one that is still on its way.
         self.keep_draft(self.is_sending());
@@ -2786,7 +2907,7 @@ impl App {
             self.accept_submission(&sub);
             return self.quit();
         }
-        if self.input_wake_pending {
+        if self.input_wake_pending() {
             return vec![];
         }
         let class = classify_input(&sub.text);
@@ -2797,7 +2918,8 @@ impl App {
             self.notify(Notice::warn(IMAGE_NOT_READ));
             return vec![];
         }
-        if !matches!(class, SlashClass::Command(_)) {
+        let is_command = matches!(class, SlashClass::Command(_));
+        if !is_command || self.command_palette.wakes_agent(&sub.text) {
             if self.active_subagent_closed() {
                 self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
                 return vec![];
@@ -2805,41 +2927,84 @@ impl App {
             if let Some(input) = self.focused_input()
                 && input.lifecycle == AgentLifecycle::Dormant
             {
-                self.input_wake_pending = true;
+                self.waking_agents.insert(input.agent);
                 return vec![Action::WakeForInput {
                     agent: input.agent,
                     submission: sub,
                 }];
             }
         }
-        if let Some(prefix) = shell::parse_shell_prefix(&sub.text) {
-            return vec![Action::ShellCommand {
-                submission: sub,
-                command: prefix.command,
-                visible: prefix.visible,
+        if is_command {
+            self.accept_submission(&sub);
+            return vec![Action::RunCommand {
+                text: sub.text,
+                images: sub.images,
             }];
         }
-        match class {
-            SlashClass::Plain => self.submit_or_queue(&sub, sub.text.clone()),
-            SlashClass::EscapedLiteral(literal) => self.submit_or_queue(&sub, literal.to_owned()),
-            SlashClass::Command(_) => {
-                self.accept_submission(&sub);
-                vec![Action::RunCommand {
-                    text: sub.text,
-                    images: sub.images,
-                }]
-            }
-        }
+        self.send_submission(self.selected_agent_id(), sub)
+            .unwrap_or_else(|error| {
+                self.notify(Notice::error(error));
+                vec![]
+            })
     }
 
-    pub(crate) fn accept_shell_command(&mut self, sub: &Submission, command: &str, visible: bool) {
+    /// Sends a message or a command that waited for {agent} to wake, whichever
+    /// chat is in front by now.
+    pub(crate) fn finish_input_wake(
+        &mut self,
+        agent: AgentId,
+        sub: Submission,
+        woken: Result<(), String>,
+    ) -> Vec<Action> {
+        self.waking_agents.remove(&agent);
+        let is_command = matches!(classify_input(&sub.text), SlashClass::Command(_));
+        woken
+            .and_then(|()| match is_command {
+                true if self.phase.refusal().is_some() => {
+                    Err(self.phase.refusal().unwrap_or_default().into())
+                }
+                true => Ok(vec![Action::AgentCommand {
+                    agent,
+                    submission: sub,
+                }]),
+                false => self.send_submission(Some(agent), sub),
+            })
+            .unwrap_or_else(|error| {
+                self.notify_not_sent(agent, &error);
+                vec![]
+            })
+    }
+
+    /// Reports a message that {agent} did not get. Its chat keeps the text and
+    /// need not be in front, so the notice names the agent.
+    pub(crate) fn notify_not_sent(&mut self, agent: AgentId, error: &str) {
+        let name = self
+            .chat_of(agent)
+            .map_or_else(|| agent.to_string(), |chat| chat.name.clone());
+        self.notify(Notice::error(format!("{NOT_SENT_PREFIX}{name}: {error}")));
+    }
+
+    fn chat_of(&mut self, agent: AgentId) -> Option<&mut Chat> {
+        self.chats
+            .iter_mut()
+            .find(|chat| chat.agent_id == Some(agent))
+    }
+
+    pub(crate) fn accept_shell_command(
+        &mut self,
+        agent: AgentId,
+        sub: &Submission,
+        command: &str,
+        visible: bool,
+    ) {
         if command == "cd" || command.starts_with("cd ") {
             self.notify(Notice::warn("Only /cd can change the working directory"));
         }
         let sigil = if visible { "!" } else { "!!" };
-        self.active_chat()
-            .show_user_message(format!("{sigil} {command}"), Vec::new());
-        self.accept_submission(sub);
+        if let Some(chat) = self.chat_of(agent) {
+            chat.show_user_message(format!("{sigil} {command}"), Vec::new());
+        }
+        self.accept_submission_in(self.chat_key(agent), sub);
     }
 
     fn handle_cancel(&mut self) -> Vec<Action> {
@@ -2895,6 +3060,15 @@ impl App {
         self.status = Status::Idle;
     }
 
+    /// Shows {history} once a turn dropped the end of what the chat shows, or
+    /// got it back.
+    fn rewind_chat(&mut self, index: usize, history: &HistorySnapshot, context_size: u32) {
+        self.refresh_session_projection();
+        self.chats[index].stream_reset();
+        self.chats[index].context_size = context_size;
+        self.show_history(index, history);
+    }
+
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {
         let Some(presentation) = envelope.presentation() else {
             return;
@@ -2905,6 +3079,7 @@ impl App {
         let starts = matches!(
             envelope.event,
             AgentEvent::QueueItemConsumed { .. }
+                | AgentEvent::HistoryRewound { .. }
                 | AgentEvent::ModelSwitched { .. }
                 | AgentEvent::CompactionStarted { .. }
                 | AgentEvent::CompactionDone { .. }
@@ -3028,6 +3203,16 @@ impl App {
             // is stale, so its cost is counted.
             if let AgentEvent::CompactionDone { cost, .. } = &envelope.event {
                 add_cost(&mut self.chats[0].cost, *cost);
+            }
+            // The cancel came after the cut, so the saved session has it.
+            if let AgentEvent::HistoryRewound {
+                history,
+                context_size,
+            } = &envelope.event
+                && self.status == Status::Idle
+            {
+                self.rewind_chat(0, history, *context_size);
+                self.main_chat().show_cancel_notice(CANCEL_MSG);
             }
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
@@ -3229,6 +3414,15 @@ impl App {
                 message,
                 Duration::from_millis(delay_ms),
             ));
+            return vec![];
+        }
+
+        if let AgentEvent::HistoryRewound {
+            history,
+            context_size,
+        } = &envelope.event
+        {
+            self.rewind_chat(chat_idx, history, *context_size);
             return vec![];
         }
 
@@ -4020,7 +4214,7 @@ impl App {
             | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()
-            | self.command_palette.tick();
+            | self.command_palette.tick(self.model_picker.recents());
         dirty |= self.tick_chats();
         dirty |= self.sync_message_labels();
         while let Some(shown) = self.chats[0].take_splash_event() {
@@ -4183,7 +4377,7 @@ impl App {
                 return;
             }
         }
-        if self.input_wake_pending || self.attach_pasted_images(text) {
+        if self.input_wake_pending() || self.attach_pasted_images(text) {
             return;
         }
         if let InputAction::PaletteSync(val) = self.input_box.handle_paste(text) {
@@ -4255,18 +4449,20 @@ impl App {
         }]
     }
 
-    fn plan_form_key(&self, target: AgentId) -> Option<AgentId> {
+    /// How plan forms, inputs and drafts name the chat of `target`: the main
+    /// chat goes without an id.
+    pub(crate) fn chat_key(&self, target: AgentId) -> Option<AgentId> {
         (self.chats.first().and_then(|chat| chat.agent_id) != Some(target)).then_some(target)
     }
 
     pub(crate) fn clear_plan_approval_pending(&mut self, target: AgentId) {
-        if let Some((_, pending)) = self.plan_form_entry(self.plan_form_key(target)) {
+        if let Some((_, pending)) = self.plan_form_entry(self.chat_key(target)) {
             *pending = false;
         }
     }
 
     pub(crate) fn finish_child_plan_approval(&mut self, target: AgentId) {
-        if let Some((form, pending)) = self.plan_form_entry(self.plan_form_key(target)) {
+        if let Some((form, pending)) = self.plan_form_entry(self.chat_key(target)) {
             form.reset();
             *pending = false;
         }

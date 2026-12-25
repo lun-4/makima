@@ -47,7 +47,7 @@ use crate::session::{
     StorageState,
 };
 use crate::splash::{SplashHide, SplashShow, SplashTaken, SplashUpdate};
-use crate::state::{StateGetParams, StateSetParams, StateValue};
+use crate::state::{StateGetParams, StateSetParams, StateStored, StateValue};
 use crate::status::{BarClick, BarSnapshot, HintSnapshot, ToastEventParams, ToastSnapshot};
 use crate::subscribe::{
     JournalEvent, JournalSaved, JournalStart, SessionParams, SubscribeParams, SubscribeResult,
@@ -235,6 +235,8 @@ methods! {
     "_makima/session/shell/cancel" => SHELL_CANCEL: ToSession(ShellCancel);
     "_makima/session/shell/news" => SHELL_NEWS: FromSession(ShellNewsParams);
     "_makima/session/draft" => SESSION_DRAFT: ToSession(DraftParams);
+    /// Saves the session although it has no message yet.
+    "_makima/session/save" => SESSION_SAVE: ToSession(SessionParams);
     "_makima/session/title" => SESSION_TITLE: ToSession(TitleParams);
     "_makima/session/rewind" => REWIND: ToSession(RewindParams) -> RewindOffer, ByUser;
     "_makima/session/rewind/commit" => REWIND_COMMIT: ToSession(RewindCommit) -> RewindResult;
@@ -323,7 +325,7 @@ methods! {
 
     "_makima/state/get" => STATE_GET: ToWorker(StateGetParams) -> StateValue;
     /// Answered once it is stored.
-    "_makima/state/set" => STATE_SET: ToWorker(StateSetParams) -> ();
+    "_makima/state/set" => STATE_SET: ToWorker(StateSetParams) -> StateStored;
 
     /// For a new client and on every change.
     "_makima/commands/list" => COMMANDS_LIST: FromWorker(CommandList);

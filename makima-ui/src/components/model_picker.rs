@@ -23,6 +23,8 @@ use crate::theme;
 
 const TITLE: &str = " Models ";
 const RECENT_SECTION: &str = "Recent";
+/// The picker lists every model below, so the section stays short.
+const RECENT_ROWS: usize = 4;
 const FREE_PREFIX: &str = "Free · ";
 const USE_CURRENT: &str = "Use current";
 const LOADING_OPTIONS: &str = "   Loading model options…";
@@ -32,6 +34,8 @@ const CONFIRM_HINTS: [(&str, KeyCode); 3] = [
     ("  Esc cancel", KeyCode::Esc),
     ("  Tab options", KeyCode::Tab),
 ];
+/// Rows of key hints below the options.
+const HINT_ROWS: usize = 2;
 
 fn footer_line() -> Line<'static> {
     let t = theme::current();
@@ -151,7 +155,9 @@ impl Draft {
 impl ModelPicker {
     pub(crate) fn new(models: ModelFacts) -> Self {
         Self {
-            picker: ListPicker::new().with_picker(PickerId::Model),
+            picker: ListPicker::new()
+                .with_picker(PickerId::Model)
+                .with_footer_room((ModelOption::ALL.len() + HINT_ROWS) as u16),
             models,
             available: Watch::default(),
             recents: Vec::new(),
@@ -239,16 +245,14 @@ impl ModelPicker {
     fn load_entries(&self) -> Vec<PickerEntry> {
         let models = self.available.get();
         let mut entries = Vec::new();
-        for model in &self.recents {
-            let entry = match models {
-                Some(_) => self.model_entry(model),
-                None => Some(self.fallback_model_entry(model)),
-            };
-            if let Some(mut entry) = entry {
-                entry.suffix = Some(std::mem::take(&mut entry.provider_display));
-                entry.provider_display = RECENT_SECTION.to_string();
-                entries.push(entry);
-            }
+        let recents = self.recents.iter().filter_map(|model| match models {
+            Some(_) => self.model_entry(model),
+            None => Some(self.unlisted_model_entry(model)),
+        });
+        for mut entry in recents.take(RECENT_ROWS) {
+            entry.suffix = Some(std::mem::take(&mut entry.provider_display));
+            entry.provider_display = RECENT_SECTION.to_string();
+            entries.push(entry);
         }
         let mut full: Vec<PickerEntry> = models
             .map(|list| {
@@ -259,23 +263,26 @@ impl ModelPicker {
                     .collect()
             })
             .unwrap_or_default();
+        let draft = self.draft.as_ref();
+        let in_use = [
+            draft.map(|draft| &draft.current.model),
+            draft.map(|draft| &draft.initial),
+            self.highlighted_model(),
+        ];
+        // A tier is taken away on the row of its model, listed or not.
+        let assigned = models.into_iter().flat_map(|list| &list.assigned);
+        let assigned = assigned.map(|(_, model)| model);
+        for model in in_use.into_iter().flatten().chain(assigned) {
+            if !(entries.iter().chain(&full)).any(|entry| entry.model == *model) {
+                full.push(self.unlisted_model_entry(model));
+            }
+        }
         full.sort_by(|a, b| {
             a.provider_display
                 .cmp(&b.provider_display)
                 .then_with(|| a.model.id.cmp(&b.model.id))
         });
         entries.extend(full);
-        let draft = self.draft.as_ref();
-        let pinned = [
-            draft.map(|draft| &draft.current.model),
-            draft.map(|draft| &draft.initial),
-            self.highlighted_model(),
-        ];
-        for model in pinned.into_iter().flatten() {
-            if !entries.iter().any(|entry| entry.model == *model) {
-                entries.push(self.fallback_model_entry(model));
-            }
-        }
         entries
     }
 
@@ -298,11 +305,14 @@ impl ModelPicker {
         }
     }
 
-    fn fallback_model_entry(&self, model: &ModelId) -> PickerEntry {
+    fn unlisted_model_entry(&self, model: &ModelId) -> PickerEntry {
         let override_tiers = self.models.assigned_tiers(model);
+        let mut listed = self.available.get().into_iter().flat_map(|l| &l.models);
+        let sibling = listed.find(|listed| listed.id.provider == model.provider);
+        let provider = sibling.map_or(&model.provider, |listed| &listed.provider_name);
         PickerEntry {
             model: model.clone(),
-            provider_display: model.provider.to_string(),
+            provider_display: provider.to_string(),
             suffix: None,
             tier: format_tier_label("", &override_tiers, false),
             override_tiers,
@@ -330,7 +340,7 @@ impl ModelPicker {
         let draft = self.draft.as_ref()?;
         let model = self.highlighted_model()?;
         if draft.current.model == *model {
-            Some(draft.current_capabilities)
+            Some(draft.current_capabilities.clone())
         } else {
             self.models.capabilities(model)
         }
@@ -400,13 +410,15 @@ impl ModelPicker {
         }
     }
 
-    /// Steps through "use current" (empty) followed by the presets.
+    /// Steps through "use current" (empty) followed by the model's presets.
     fn cycle_option(&mut self, option: ModelOption, backward: bool) {
+        let presets = self
+            .highlighted_capabilities()
+            .map_or_else(Vec::new, |capabilities| capabilities.presets(option));
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
         let value = draft.editor(option).value();
-        let presets = option.presets();
         let count = presets.len() + 1;
         let position = if value.is_empty() {
             Some(0)
@@ -530,7 +542,7 @@ impl ModelPicker {
         &self,
         draft: &Draft,
         option: ModelOption,
-        capabilities: ModelCapabilities,
+        capabilities: &ModelCapabilities,
     ) -> Line<'static> {
         let t = theme::current();
         let value = draft.editor(option).value();
@@ -569,7 +581,7 @@ impl ModelPicker {
         };
         let t = theme::current();
         let capabilities = self.highlighted_capabilities();
-        let mut lines: Vec<Line<'static>> = match capabilities {
+        let mut lines: Vec<Line<'static>> = match &capabilities {
             Some(capabilities) => self
                 .visible_options()
                 .into_iter()
@@ -674,7 +686,7 @@ impl Picker for ModelPicker {
                 let mut x = area.x;
                 for (spans, code) in line.spans.as_chunks::<2>().0.iter().zip(keys) {
                     let width = spans.iter().map(Span::width).sum::<usize>() as u16;
-                    add_hint(x, (lines.len() - 2) as u16, width, code);
+                    add_hint(x, (lines.len() - HINT_ROWS) as u16, width, code);
                     x = x.saturating_add(width);
                 }
             }
@@ -733,13 +745,17 @@ mod tests {
     use crate::model_id;
     use crate::repaint::Dirty;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use makima_lua::model_capabilities::test_support::THINKING_ONLY;
+    use makima_lua::model_capabilities::test_support::{ALL_OPTIONS, THINKING_ONLY, high_only};
     use makima_lua::orchestration::ListedModel;
     use makima_providers::{
         Effort, ModelCapabilities, ModelId, ModelOption, ModelSelection, ModelSelectionPatch,
         ModelSettings, ModelSettingsPatch, ModelTier, ThinkingConfig, ThinkingSupport,
     };
-    use ratatui::{Terminal, backend::TestBackend, layout::Position};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        layout::{Position, Rect},
+    };
     use std::sync::Arc;
     use test_case::test_case;
 
@@ -753,10 +769,6 @@ mod tests {
     const FIRST_GENERATED: &str = "zai/model-00";
     const INVALID: &str = "not-a-value";
     const SAME_SIZED_LIST: &str = "a republished list of the same length is still a new list";
-    const ALL_OPTIONS: ModelCapabilities = ModelCapabilities {
-        thinking: ThinkingSupport::Yes,
-        fast: true,
-    };
 
     #[test_case(false; "wheel")]
     #[test_case(true; "absolute")]
@@ -805,6 +817,40 @@ mod tests {
             })
             .unwrap();
         assert!(picker.scroll_line() < offset);
+    }
+
+    /// The highlight follows the filter, here from a model without options to
+    /// one with all of them.
+    #[test]
+    fn typing_a_filter_does_not_move_the_window() {
+        let models = (0..20)
+            .map(|i| ModelId::new(ZAI, format!("model-{i:02}")))
+            .chain([model_id(OTHER)])
+            .collect::<Vec<_>>();
+        let facts = facts();
+        facts.store(Some(Arc::new(models)));
+        let mut picker = picker(facts);
+        picker.open(
+            current(FIRST_GENERATED),
+            ModelCapabilities::NONE,
+            &ModelSelectionPatch::default(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).unwrap();
+        let mut popup = |picker: &mut ModelPicker| {
+            let mut popup = Rect::default();
+            terminal
+                .draw(|frame| popup = picker.view(frame, frame.area()))
+                .unwrap();
+            popup
+        };
+        let opened = popup(&mut picker);
+        assert!((21..35).contains(&opened.height), "between the limits");
+        for letter in "opus".chars() {
+            picker.handle_key(key(KeyCode::Char(letter)));
+            assert_eq!(popup(&mut picker), opened);
+        }
+        assert_eq!(picker.highlighted_model(), Some(&model_id(OTHER)));
+        assert_eq!(picker.visible_options().len(), ModelOption::ALL.len());
     }
 
     #[test_case(80; "wide")]
@@ -1108,6 +1154,21 @@ mod tests {
     }
 
     #[test]
+    fn cycling_offers_only_the_levels_of_the_model() {
+        let mut picker = picker(test_models());
+        picker.open(
+            current(CURRENT),
+            high_only(),
+            &ModelSelectionPatch::default(),
+        );
+        picker.handle_key(key(KeyCode::Tab));
+        for expected in ["off", "high", ""] {
+            picker.handle_key(key(KeyCode::Down));
+            assert_eq!(editor(&picker, ModelOption::Thinking), expected);
+        }
+    }
+
+    #[test]
     fn space_reported_with_shift_cycles_option() {
         let mut picker = picker(test_models());
         open(&mut picker, CURRENT);
@@ -1165,7 +1226,7 @@ mod tests {
         let mut picker = picker(test_models());
         let required = ModelCapabilities {
             thinking: ThinkingSupport::Required,
-            fast: false,
+            ..THINKING_ONLY
         };
         picker.open(current(CURRENT), required, &ModelSelectionPatch::default());
         assert!(render(&mut picker, 120, 24).contains("off uses minimal effort"));
@@ -1236,6 +1297,46 @@ mod tests {
             matches!(picker.handle_key(event), ModelPickerAction::AssignTier(model, tier) if model == model_id(CURRENT) && tier == expected)
         );
         assert!(picker.is_open());
+    }
+
+    #[test]
+    fn unlisted_model_with_a_tier_keeps_a_row_to_take_it_away() {
+        let models = models(&[CURRENT]);
+        let mut picker = picker(models.clone());
+        let hidden = model_id(THIRD);
+        models.assign(hidden.clone(), ModelTier::Weak);
+        open(&mut picker, CURRENT);
+        highlight(&mut picker, THIRD);
+        let action = picker.handle_key(key(KeyCode::Char('#')));
+        let ModelPickerAction::UnassignTier(model, tier) = action else {
+            panic!("the row must offer to take the tier away");
+        };
+        assert_eq!((&model, tier), (&hidden, ModelTier::Weak));
+        models.list_for_test(Vec::new());
+        picker.close();
+        open(&mut picker, CURRENT);
+        assert!(!render(&mut picker, 80, 24).contains(&*hidden.id));
+    }
+
+    /// {OTHER} is current but not listed, and shares its provider with a
+    /// listed model.
+    #[test]
+    fn unlisted_current_model_joins_its_providers_section() {
+        const DISPLAY_NAME: &str = "Display Name";
+        let facts = facts();
+        facts.list_for_test(vec![ListedModel {
+            id: model_id(CURRENT),
+            provider_name: DISPLAY_NAME.into(),
+            tier: None,
+            free: false,
+            vision: false,
+        }]);
+        let mut picker = picker(facts);
+        open(&mut picker, OTHER);
+        let screen = render(&mut picker, 80, 24);
+        assert!(screen.contains(&*model_id(OTHER).id), "{screen}");
+        assert_eq!(screen.matches(DISPLAY_NAME).count(), 1, "{screen}");
+        assert!(!screen.contains(ANTHROPIC), "{screen}");
     }
 
     #[test]

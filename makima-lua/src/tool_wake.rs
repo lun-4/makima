@@ -36,6 +36,7 @@ pub fn admit_tool_wake(
             images: Vec::new(),
             preamble: Vec::new(),
             prompt: None,
+            resend: None,
         },
         None,
         String::new(),

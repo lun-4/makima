@@ -653,8 +653,8 @@ impl Thread {
                 self.items.recorded(&self.journal, &change);
             }
             JOURNAL_SAVED => {
-                if let Some(SavedUpTo { ord }) = read(out, method, params) {
-                    self.cursor.saved(ord);
+                if let Some(SavedUpTo { ord, later }) = read(out, method, params) {
+                    self.cursor.saved(ord, later);
                 }
             }
             SESSION_EVENT => {
@@ -1054,7 +1054,7 @@ impl Thread {
             (About::Search(search), answer) => self.found(turn, composer, search, answer.ok()),
             (About::History, Ok(history)) => {
                 if let Some(History { entries }) = read(turn.out, STATE_GET, &history) {
-                    composer.remembers(entries);
+                    composer.remembers(entries.into_iter().map(|entry| entry.text).collect());
                 }
             }
             (About::Name(writer), Ok(name)) => {

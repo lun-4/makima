@@ -164,6 +164,7 @@ fn keymaps(desc: &str) -> Vec<KeymapEntry> {
         desc: desc.into(),
         plugin: PLUGIN.into(),
         id,
+        wakes_agent: id == 1,
     })
     .collect()
 }

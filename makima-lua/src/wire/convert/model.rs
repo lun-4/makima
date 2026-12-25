@@ -121,9 +121,14 @@ pub(in crate::wire) fn model_listing(list: wire::ModelList) -> ModelListing {
 pub(in crate::wire) fn wire_capabilities(
     capabilities: ModelCapabilities,
 ) -> wire::ModelCapabilities {
-    let ModelCapabilities { thinking, fast } = capabilities;
+    let ModelCapabilities {
+        thinking,
+        thinking_levels,
+        fast,
+    } = capabilities;
     wire::ModelCapabilities {
         thinking: wire_thinking(thinking),
+        thinking_levels,
         fast,
     }
 }
@@ -131,9 +136,14 @@ pub(in crate::wire) fn wire_capabilities(
 pub(in crate::wire) fn model_capabilities(
     capabilities: wire::ModelCapabilities,
 ) -> ModelCapabilities {
-    let wire::ModelCapabilities { thinking, fast } = capabilities;
+    let wire::ModelCapabilities {
+        thinking,
+        thinking_levels,
+        fast,
+    } = capabilities;
     ModelCapabilities {
         thinking: thinking_support(thinking),
+        thinking_levels,
         fast,
     }
 }

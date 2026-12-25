@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use makima_agent::AgentId;
+use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::recovery::continuation_notice;
 use makima_domain::id::MakimaId;
 use makima_lua::{
     Admission, AgentLifecycle, InputState, Interrupted, Prompt, PromptWhen, SessionClient,
-    ShownConfig, TurnStatus, UiReply, Unanswered,
+    ShownConfig, TurnStatus, UiReply, Unanswered, activation,
 };
 use tracing::warn;
 
@@ -137,9 +138,20 @@ impl SessionRuntime {
 
     /// Whether the selected agent runs now, and which one it is.
     pub(super) fn selected_live_agent(&self) -> Option<AgentId> {
-        self.selected_input()
-            .filter(|input| input.lifecycle == AgentLifecycle::Live)
-            .map(|input| input.agent)
+        self.app
+            .selected_agent_id()
+            .filter(|agent| self.is_live(*agent))
+    }
+
+    pub(super) fn is_live(&self, agent: AgentId) -> bool {
+        let input = self.handles.events.input(agent);
+        input.is_some_and(|input| input.lifecycle == AgentLifecycle::Live)
+    }
+
+    /// What {agent} runs as, unless it does not run.
+    pub(super) fn live_activation(&self, agent: AgentId) -> Option<AgentIncarnation> {
+        let input = self.handles.events.input(agent)?;
+        (input.lifecycle == AgentLifecycle::Live).then_some(activation(agent, input.incarnation?))
     }
 
     /// Follows the root's configuration once it changed.
@@ -318,6 +330,7 @@ fn sent(text: String, is_delivered: bool) -> Sent {
         text,
         images: Vec::new(),
         is_delivered,
+        chat: None,
     }
 }
 

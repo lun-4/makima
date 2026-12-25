@@ -18,12 +18,15 @@ pub struct MenuCommand {
     pub arguments: CommandArguments,
     /// What the frontend completes the arguments with itself.
     pub frontend_completion: Option<CompletionKey>,
+    /// See [`CommandBehavior::wakes_agent`](crate::CommandBehavior::wakes_agent).
+    pub wakes_agent: bool,
 }
 
 impl From<&ResolvedCommand> for MenuCommand {
     fn from(command: &ResolvedCommand) -> Self {
         let spec = command.spec();
         Self {
+            wakes_agent: command.behavior().wakes_agent(),
             name: Arc::from(command.invoked_name()),
             canonical: Arc::clone(&spec.name),
             summary: Arc::clone(&spec.docs.summary),

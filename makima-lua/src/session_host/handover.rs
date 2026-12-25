@@ -269,6 +269,8 @@ impl SessionHost {
             .manager
             .hold_tools()
             .map_err(NotReady::Waiting)?;
+        // The daemon opens it from the store, also one without a message.
+        runtime.session.manager.journal().save_held();
         Ok(AtRest {
             tools,
             writer: runtime.checkpoint.clone(),

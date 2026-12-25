@@ -45,6 +45,7 @@ fn send_late(event_loop: &mut EventLoop<'_>, tab: usize) -> flume::Sender<Result
         text: SENT.to_owned(),
         images: Vec::new(),
         is_delivered: false,
+        chat: None,
     };
     let app = &mut event_loop.sessions[tab].app;
     app.once_taken(Err(late), sent, |_, _: Result<(), String>| {});
@@ -248,7 +249,7 @@ fn a_reload_starts_a_worker_for_every_tab() {
         assert_eq!(workers.len(), 2);
         let ids: Vec<_> = event_loop.sessions.iter().map(SessionRuntime::id).collect();
         let Reloaded { tabs, focused } = &event_loop.reloaded;
-        assert!(tabs.iter().map(|(id, ..)| id).eq(&ids));
+        assert!(tabs.iter().map(|(shown, ..)| shown.id).eq(ids));
         assert_eq!(*focused, 1);
     });
 }
@@ -367,7 +368,7 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
     let stored = poll_until(HANG_GUARD, || {
         let app = &mut event_loop.sessions[0].app;
         app.refresh_session_projection();
-        app.has_content().then_some(())
+        app.state.projection.has_content().then_some(())
     });
     assert!(smol::block_on(stored).is_some());
     let _ = event_loop.tick();
@@ -413,7 +414,7 @@ fn a_restarted_tab_that_looks_blank_goes_on_with_its_session() {
         let (before, id) = (runtime.generation, runtime.id());
         let (manager, root) = runtime.handles.manager_and_root();
         post(&manager, root);
-        assert!(!runtime.app.has_content());
+        assert!(!runtime.app.state.projection.has_content());
 
         event_loop.request_replacement(0, SessionReplacementKind::Restarted);
         pump_until(event_loop, |event_loop| {
@@ -422,7 +423,34 @@ fn a_restarted_tab_that_looks_blank_goes_on_with_its_session() {
 
         let runtime = &event_loop.sessions[0];
         assert_eq!(runtime.id(), id);
-        assert!(runtime.app.has_content());
+        assert!(runtime.app.state.projection.has_content());
+    });
+}
+
+/// No store has a session without content, so the client brings it along.
+#[test]
+fn a_restarted_tab_that_was_never_saved_goes_on_as_it_was() {
+    with_event_loop(|event_loop| {
+        let runtime = &mut event_loop.sessions[0];
+        let (before, id) = (runtime.generation, runtime.id());
+        runtime.app.input_box.set_input(DRAFT.into());
+        runtime.app.persist_input();
+        let kept = poll_until(HANG_GUARD, || {
+            runtime.app.refresh_session_projection();
+            runtime.app.state.projection.has_drafts().then_some(())
+        });
+        assert!(smol::block_on(kept).is_some());
+        runtime.host.release_for_test(id);
+
+        event_loop.request_replacement(0, SessionReplacementKind::Restarted);
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].generation != before
+        });
+
+        let runtime = &event_loop.sessions[0];
+        assert_eq!(runtime.id(), id);
+        assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
+        assert!(AppSession::load(id, &event_loop.ctx.storage).is_err());
     });
 }
 

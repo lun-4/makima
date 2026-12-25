@@ -69,7 +69,7 @@ pub use handover::{
 pub use lock::release_lock_state;
 pub use lock::{LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR};
 use lock::{complete_runtime_heartbeat, start_runtime_heartbeat};
-pub use open::Refusal;
+pub use open::{Refusal, reopen};
 #[cfg(debug_assertions)]
 pub use pending::PendingProvider;
 #[cfg(not(debug_assertions))]
@@ -286,12 +286,10 @@ impl SessionHost {
         };
         let active = model.id.provider.to_string();
         let (model_slot, provider_changes) = ProviderSlot::new(model, provider);
-        let catalog = ModelCatalog::offline(Arc::clone(&providers), &model_policy);
+        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
         let (mcp_handle, mcp_config_errors) =
             smol::block_on(mcp::start(&cwd, project_config.clone(), commands.clone()));
-        let orchestration = Arc::new(
-            AgentOrchestration::new(catalog.models()).with_capabilities(catalog.capabilities()),
-        );
+        let orchestration = Arc::new(AgentOrchestration::default().with_catalog(catalog.clone()));
         catalog.attach(&orchestration);
         let blocked_in = mcp_handle.clone();
         let blocked = config.disabled_tools.clone();
@@ -580,7 +578,7 @@ pub fn session_has_content(session: &SessionJournalSnapshot) -> bool {
         .root_history()
         .is_some_and(|history| !history.messages.is_empty())
         || !session.posts.is_empty()
-        || session.draft().is_some()
+        || session.has_drafts()
         || session
             .histories
             .values()

@@ -2,6 +2,7 @@ mod handover;
 mod lease;
 mod opening;
 mod provider;
+mod state;
 
 use std::ops::Deref;
 use std::sync::Arc;
@@ -94,7 +95,7 @@ impl Fixture {
 
     fn with(change: impl FnOnce(&mut HostCtx)) -> Self {
         let providers = Arc::new(test_util::offline_ids(&[PROVIDER, OTHER_PROVIDER]));
-        let catalog = ModelCatalog::empty(Arc::clone(&providers));
+        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
         let startup = prepared(ModelId::new(PROVIDER, STARTUP_MODEL), 1);
         Self::on(startup, providers, catalog, change)
     }
@@ -130,6 +131,13 @@ impl Fixture {
 
     pub(crate) fn blank(&self) -> StoredSession {
         StoredSession::new(self.model_slot.load().model.id.clone(), &self.workspace_cwd)
+    }
+
+    /// A blank session that the store has.
+    fn saved_blank(&self) -> StoredSession {
+        let mut session = self.blank();
+        session.save(&self.storage).unwrap();
+        session
     }
 
     pub(crate) fn load(&self, id: MakimaId) -> StoredSession {

@@ -55,8 +55,25 @@ pub enum TitlePos {
     Right,
 }
 
+/// What a centered window is, which decides its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowKind {
+    /// Rows to browse or pick from. It never shrinks while it is open.
+    List,
+    /// It always fits its content.
+    Dialog,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowConfig {
+    /// The client sizes and centers the window by what it is. `width`, `height`
+    /// and `anchor` are for clients that do not know this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<WindowKind>,
+    /// Rows a window with a `kind` makes room for when its buffer has fewer.
+    #[serde(default)]
+    pub content_rows: usize,
     pub width: Dimension,
     pub height: Dimension,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,6 +101,8 @@ pub struct WindowConfig {
 /// value, which is not the same as leaving the field out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_rows: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<Dimension>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

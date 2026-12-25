@@ -125,7 +125,7 @@ fn session_opens_runs_closes_and_opens_again_by_id(wire: bool) {
     client.port.activate_session(id.to_string());
     poll_until("the agents run", || client.runs(id).then_some(()));
 
-    session.set_draft(MakimaId::generate(), Some(DRAFT.into()), None);
+    session.set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None);
     client.close(id, CloseReason::Parked).unwrap();
 
     assert!(is_free(&client.worker.storage, id));
@@ -284,7 +284,7 @@ fn sessions_of_a_vanished_client_are_saved_and_released() {
     client.open(stored(id)).unwrap();
     client.port.activate_session(id.to_string());
     let session = client.subscribe(id).unwrap();
-    session.set_draft(MakimaId::generate(), Some(DRAFT.into()), None);
+    session.set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None);
 
     drop(client.loopback.take());
 
@@ -300,7 +300,7 @@ fn shutdown_answers_once_everything_is_saved(wire: bool) {
     let id = client.saved();
     client.open(stored(id)).unwrap();
     let session = client.subscribe(id).unwrap();
-    session.set_draft(MakimaId::generate(), Some(DRAFT.into()), None);
+    session.set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None);
 
     let report = block_on_bounded(client.port.shutdown()).unwrap();
 
@@ -337,7 +337,7 @@ fn state_is_stored_in_order_and_read_back(wire: bool) {
     let recents = block_on_bounded(client.port.recent_models()).unwrap();
 
     assert!(block_on_bounded(before).unwrap().is_empty());
-    assert_eq!(entries, PICKS);
+    assert!(entries.iter().map(|entry| &entry.text).eq(PICKS));
     assert!(recents.iter().eq(models.iter().rev()));
     assert!(client.port.settle_saves(Instant::now() + HANG_GUARD));
 }

@@ -1,4 +1,3 @@
-use arc_swap::ArcSwapOption;
 use makima_agent::actor::ActorIdentity;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentIncarnation;
@@ -11,18 +10,18 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_domain::{LockExt, ModelPolicy};
-use makima_providers::{Message, Model, ModelId};
+use makima_providers::Message;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::sessions::HistorySnapshot;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{
-    CommandRunner, ConfigMutationReserver, OrchestrationServices, PinnedCommandTarget,
-    TrustedTarget, TurnCompletion, TurnCompletionFuture, default_config_mutation,
+    CommandRunner, ConfigMutationReserver, ModelCatalog, OrchestrationServices,
+    PinnedCommandTarget, TrustedTarget, TurnCompletion, TurnCompletionFuture,
+    default_config_mutation,
 };
 
-use crate::model_capabilities::ModelCapabilityCache;
 use crate::model_completion::ModelArgSource;
 
 const CHILD_HISTORY_KEY_UNAVAILABLE: &str = "child agent history key is unavailable";
@@ -49,12 +48,12 @@ struct Targets {
     reactivator: Option<Arc<dyn AgentReactivator>>,
 }
 
+#[derive(Default)]
 pub struct AgentOrchestration {
     targets: Mutex<Targets>,
     /// Rises whenever an agent comes with a policy.
     registrations: AtomicU64,
-    models: Arc<ArcSwapOption<Vec<ModelId>>>,
-    capabilities: Arc<ModelCapabilityCache>,
+    catalog: ModelCatalog,
     completion: Option<TurnCompletion>,
 }
 
@@ -63,27 +62,17 @@ fn same_agent(left: &AgentRef, right: &AgentRef) -> bool {
 }
 
 impl AgentOrchestration {
-    pub fn new(models: Arc<ArcSwapOption<Vec<ModelId>>>) -> Self {
-        Self {
-            targets: Mutex::new(Targets::default()),
-            registrations: AtomicU64::new(0),
-            models,
-            capabilities: Arc::default(),
-            completion: None,
-        }
-    }
-
-    pub fn bind_root(models: Arc<ArcSwapOption<Vec<ModelId>>>, root: TrustedTarget) -> Self {
+    pub fn bind_root(root: TrustedTarget) -> Self {
         let target = root.target.clone();
-        let services = Self::new(models);
+        let services = Self::default();
         services.register_root(root, None);
         services.select(Some(target));
         services
     }
 
-    /// What models can do is unknown without it.
-    pub fn with_capabilities(mut self, capabilities: Arc<ModelCapabilityCache>) -> Self {
-        self.capabilities = capabilities;
+    /// Without it there are no models.
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = catalog;
         self
     }
 
@@ -146,21 +135,8 @@ impl AgentOrchestration {
         }
     }
 
-    /// The models that {policy} allows. `None` before they are known.
-    pub(crate) fn model_ids(&self, policy: &ModelPolicy) -> Option<Vec<ModelId>> {
-        let models = self.models.load_full()?;
-        Some(
-            models
-                .iter()
-                .filter(|model| policy.allows(model))
-                .cloned()
-                .collect(),
-        )
-    }
-
     pub(crate) fn complete_models(&self, agent: Option<PinnedCommandTarget>) -> ModelArgSource {
-        ModelArgSource::new(Arc::clone(&self.models), Arc::clone(&self.capabilities))
-            .for_agent(agent)
+        ModelArgSource::new(self.catalog.clone()).for_agent(agent)
     }
 
     pub fn history_key(&self, target: &AgentRef) -> Result<String, String> {
@@ -424,18 +400,5 @@ impl OrchestrationServices for AgentOrchestration {
             .find(|root| root.target.target.same_manager(target))
             .and_then(|root| root.commands.clone())
             .ok_or_else(|| NO_COMMAND_RUNNER.into())
-    }
-
-    fn available_models(&self, target: &AgentRef) -> Result<Vec<Model>, String> {
-        let template = self.template(target)?;
-        let models = self
-            .models
-            .load_full()
-            .ok_or("host model catalog is unavailable")?;
-        Ok(models
-            .iter()
-            .filter(|model| template.model_policy.allows(model))
-            .filter_map(|model| template.providers.model(model).ok())
-            .collect())
     }
 }

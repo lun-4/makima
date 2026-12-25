@@ -12,7 +12,7 @@ use makima_storage::store::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAKIMA_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const STORE_PATH: &str = "/v1/store";
 pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
@@ -146,6 +146,7 @@ requests! {
     "state.recent_models" => RecentModels { limit: usize },
     "state.push_input_history" => PushInputHistory { entry: String, cap: usize },
     "state.input_history" => InputHistory { limit: usize },
+    "state.remove_input_history" => RemoveInputHistory { id: u64 },
     "state.trusted_folders" => TrustedFolders {},
     "state.trust_folder" => TrustFolder { path: String, files: Vec<String> },
     "state.cover_trusted_file" => CoverTrustedFile { path: String, file: String },

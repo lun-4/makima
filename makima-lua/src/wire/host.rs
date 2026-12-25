@@ -17,7 +17,11 @@ use makima_protocol::session::{
     CloseParams, CloseReason, Closed, DeleteParams, ListParams, OpenParams, OpenSession,
     OpenedSession, RetitleParams, SESSION_REFUSED_CODE, SessionRow, ShutdownResult,
 };
-use makima_protocol::state::{StateGetParams, StateSetParams, StateValue};
+use makima_protocol::state::{StateGetParams, StateSetParams, StateStored, StateValue};
+use makima_storage::input_history::Prompt;
+use makima_storage::store::HistoryEntry;
+
+use super::convert::stored_prompts;
 use serde_json::{Value, from_value, to_value};
 
 use super::convert::model::wire_models;
@@ -27,7 +31,7 @@ use crate::session_host::{Refusal, SessionHost};
 const WORKER_GONE: &str = "the session worker is gone";
 const DAEMONS_SESSION: &str = "the ukai daemon runs this session, so it is not deleted";
 const DAEMONS_WORKER: &str = "the ukai daemon runs this worker for one session alone";
-const OTHER_STATE: &str = "the worker answered with another state than was asked for";
+pub(super) const OTHER_STATE: &str = "the worker answered with another state than was asked for";
 
 pub(super) type HostAnswer = BoxFuture<'static, Result<Value, RpcError>>;
 
@@ -126,7 +130,7 @@ pub(super) fn answer_guest(
         SESSION_OPEN => {
             let params = from_value::<OpenParams>(params.clone()).ok()?;
             let is_open = match params.session {
-                OpenSession::Stored { id } => {
+                OpenSession::Stored { id } | OpenSession::Unsaved { id, .. } => {
                     params.in_place_of.is_none() && host.source(&id.to_string()).is_some()
                 }
                 OpenSession::New { .. } | OpenSession::Linked { .. } => false,
@@ -201,11 +205,11 @@ impl LuaPort {
     pub fn input_history(
         &self,
         limit: usize,
-    ) -> impl Future<Output = Result<Vec<String>, Refusal>> + Send + 'static + use<> {
+    ) -> impl Future<Output = Result<Vec<HistoryEntry>, Refusal>> + Send + 'static + use<> {
         let read = self.ask_host::<STATE_GET>(&StateGetParams::InputHistory { limit });
         async move {
             match read.await? {
-                StateValue::InputHistory { entries } => Ok(entries),
+                StateValue::InputHistory { entries } => Ok(stored_prompts(entries)),
                 StateValue::RecentModels { .. } => Err(OTHER_STATE.into()),
             }
         }
@@ -228,13 +232,51 @@ impl LuaPort {
     pub fn set_state(
         &self,
         params: StateSetParams,
-    ) -> impl Future<Output = Result<(), Refusal>> + Send + 'static + use<> {
+    ) -> impl Future<Output = Result<StateStored, Refusal>> + Send + 'static + use<> {
         self.ask_host::<STATE_SET>(&params)
+    }
+
+    /// Stores {prompt} as the newest of the {limit} that are kept. It has its
+    /// id once the worker answers. A refusal is logged as {lost}.
+    pub fn save_prompt(&self, prompt: Arc<Prompt>, limit: usize, lost: &'static str) {
+        let entry = prompt.text().to_owned();
+        self.save(
+            StateSetParams::PushInputHistory { entry, limit },
+            lost,
+            move |stored| {
+                if let StateStored::Prompt { id } = stored {
+                    prompt.stored_as(id);
+                }
+            },
+        );
+    }
+
+    /// Answers whether the history had the prompt {id}.
+    pub fn remove_prompt(
+        &self,
+        id: u64,
+    ) -> impl Future<Output = Result<bool, Refusal>> + Send + 'static + use<> {
+        let removed = self.set_state(StateSetParams::RemoveInputHistory { id });
+        async move {
+            match removed.await? {
+                StateStored::Removed { found } => Ok(found),
+                StateStored::Done | StateStored::Prompt { .. } => Err(OTHER_STATE.into()),
+            }
+        }
     }
 
     /// Like [`Self::set_state`] when nobody waits for the answer. A refusal is
     /// logged as {lost}.
     pub fn save_state(&self, params: StateSetParams, lost: &'static str) {
+        self.save(params, lost, drop);
+    }
+
+    fn save(
+        &self,
+        params: StateSetParams,
+        lost: &'static str,
+        done: impl FnOnce(StateStored) + Send + 'static,
+    ) {
         let stored = self.set_state(params);
         let (saving, saved) = flume::bounded::<Infallible>(0);
         {
@@ -243,8 +285,9 @@ impl LuaPort {
             open.push(saved);
         }
         smol::spawn(async move {
-            if let Err(refusal) = stored.await {
-                tracing::warn!(error = refusal.message, "{lost}");
+            match stored.await {
+                Ok(stored) => done(stored),
+                Err(refusal) => tracing::warn!(error = refusal.message, "{lost}"),
             }
             drop(saving);
         })

@@ -46,8 +46,8 @@ use makima_protocol::method::{
     PLAN_READ, QUEUE_LIST, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT, RequestMethod,
     SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG,
     SESSION_CONFIGURE, SESSION_DRAFT, SESSION_FLUSH, SESSION_HOLD, SESSION_INPUT,
-    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_STATE, SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL,
-    SHELL_NEWS, SHELL_RUN, TOOL_HEADERS, notice, read,
+    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_SAVE, SESSION_STATE, SESSION_TITLE, SESSION_WAKE,
+    SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_HEADERS, notice, read,
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{ApproveCancel, ApproveParams, PlanChange, PlanParams, PlanReadParams};
@@ -697,6 +697,7 @@ impl SessionInput {
             images: Vec::new(),
             preamble: mailbox.claim_wake(),
             prompt: None,
+            resend: None,
         };
         // A prompt that came in between takes the messages along.
         let options = TurnAdmissionOptions {
@@ -1015,11 +1016,16 @@ impl SessionInput {
                 let DraftParams {
                     session_id: _,
                     id,
+                    agent,
                     draft,
                     images,
                 } = read::<SESSION_DRAFT>(params)?;
                 let journal = self.root.manager().journal();
-                journal.set_draft(id, draft, images);
+                journal.set_draft(id, agent, draft, images);
+            }
+            SESSION_SAVE => {
+                read::<SESSION_SAVE>(params)?;
+                self.root.manager().journal().save_held();
             }
             SESSION_TITLE => {
                 let TitleParams {

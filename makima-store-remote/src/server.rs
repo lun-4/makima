@@ -644,6 +644,7 @@ fn dispatch(
         Request::RecentModels { limit } => reply(store.recent_models(limit)?),
         Request::PushInputHistory { entry, cap } => reply(store.push_input_history(&entry, cap)?),
         Request::InputHistory { limit } => reply(store.input_history(limit)?),
+        Request::RemoveInputHistory { id } => reply(store.remove_input_history(id)?),
         Request::TrustedFolders {} => reply(store.trusted_folders()?),
         Request::TrustFolder { path, files } => reply(store.trust_folder(&path, &files)?),
         Request::CoverTrustedFile { path, file } => reply(store.cover_trusted_file(&path, &file)?),

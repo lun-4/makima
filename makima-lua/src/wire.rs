@@ -81,6 +81,7 @@ pub use config::{ShownConfig, ShownModel};
 pub(crate) use convert::command::wire_candidate;
 pub use convert::input::{activation, question};
 pub(crate) use convert::input::{wire_content, wire_incarnation};
+pub(crate) use convert::wire_prompts;
 pub use editor_copy::{EditorCopy, unsaved_edits};
 #[cfg(debug_assertions)]
 use link::in_process;

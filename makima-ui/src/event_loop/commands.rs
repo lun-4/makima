@@ -1,3 +1,4 @@
+use makima_agent::manager::AgentIncarnation;
 use makima_domain::id::{MakimaId, MakimaIdParseError};
 use makima_lua::session_snapshot::{SessionSnapshot, messages_json, session_usage};
 use makima_lua::{CommandEvent, SessionRequest, UiReply};
@@ -24,12 +25,17 @@ pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
 }
 
 impl EventLoop<'_> {
-    /// Runs {text} on the selected agent. Plugins read the views of the update
-    /// that ran the command, so those go to the worker first.
-    pub(super) fn run_command(&mut self, idx: usize, text: String, images: Vec<ImageSource>) {
+    /// Runs {text} on {target}. Plugins read the views of the update that ran
+    /// the command, so those go to the worker first.
+    pub(super) fn run_command(
+        &mut self,
+        idx: usize,
+        target: Option<AgentIncarnation>,
+        text: String,
+        images: Vec<ImageSource>,
+    ) {
         self.sessions[idx].view_dirty = true;
         self.publish_views();
-        let target = self.sessions[idx].app.selected_activation();
         let app = &self.sessions[idx].app;
         let shown = (app.status != Status::Streaming).then_some(app.run_id);
         let events = &self.sessions[idx].handles.events;

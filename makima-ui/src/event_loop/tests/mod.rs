@@ -82,6 +82,7 @@ mod config;
 mod discovery;
 mod focus;
 mod input;
+mod input_history;
 mod lock;
 mod models;
 mod notify;
@@ -93,6 +94,7 @@ mod streaming_perf;
 mod targets;
 mod turns;
 mod views;
+mod windows;
 mod workers;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
@@ -109,7 +111,7 @@ use makima_providers::{
 };
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::model::read_model;
-use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
+use makima_storage::session_state::{ParentLink, StateChange, StoredStateRecord, StoredTurnOrigin};
 use makima_storage::sessions::{HistorySnapshot, read_prefs};
 
 const NO_FIXTURE: &str = "the tab's worker is a real process";
@@ -287,8 +289,6 @@ use std::{fs, mem, pin::Pin, sync::atomic::AtomicBool};
 use tempfile::TempDir;
 
 const OBSERVATION: &str = "failed";
-
-const DISCOVERY_PROVIDER: &str = "tui-discovery";
 
 struct ForwardedCommandBackend;
 
@@ -590,25 +590,13 @@ const FAKE_PID: u32 = u32::MAX - 1;
 /// never carries the live process's shared memory.
 const WAL_INDEX_SUFFIX: &str = "-shm";
 
-pub(super) type DiscoveredModels = Arc<std::sync::Mutex<Vec<makima_providers::ModelInfo>>>;
-
-/// A registry with the discovery provider, and the models its discovery
-/// reports.
-pub(super) fn discovery_providers() -> (DiscoveredModels, Arc<ProviderRegistry>) {
-    let models = DiscoveredModels::default();
-    let providers =
-        makima_lua::test_support::offline_registry(DISCOVERY_PROVIDER, Arc::clone(&models));
-    (models, providers)
-}
-
 fn with_event_loop_runtime_providers(
     providers: &Arc<ProviderRegistry>,
     runtime: impl FnOnce(&mut RuntimeHarness) -> SessionRuntime,
     test: impl FnOnce(&mut EventLoop<'_>),
 ) {
-    let catalog = ModelCatalog::offline(Arc::clone(providers), &ModelPolicy::default());
     run_event_loop(
-        RuntimeHarness::with(PermissionsConfig::default(), Arc::clone(providers), catalog),
+        RuntimeHarness::with(PermissionsConfig::default(), Arc::clone(providers)),
         runtime,
         test,
     );
@@ -618,14 +606,21 @@ pub(super) fn with_event_loop(test: impl FnOnce(&mut EventLoop<'_>)) {
     with_event_loop_runtime(|harness| harness.runtime(harness.session()), test);
 }
 
+/// Like `with_event_loop`, on a session the store has.
+fn with_saved_event_loop(test: impl FnOnce(&mut EventLoop<'_>)) {
+    with_event_loop_runtime(
+        |harness| harness.runtime(harness.session_with_message()),
+        test,
+    );
+}
+
 /// Like `with_event_loop`, with {providers} as the registry.
 pub(super) fn with_event_loop_providers(
     providers: Arc<ProviderRegistry>,
     test: impl FnOnce(&mut EventLoop<'_>),
 ) {
-    let catalog = ModelCatalog::offline(Arc::clone(&providers), &ModelPolicy::default());
     run_event_loop(
-        RuntimeHarness::with(PermissionsConfig::default(), providers, catalog),
+        RuntimeHarness::with(PermissionsConfig::default(), providers),
         |harness| harness.runtime(harness.session()),
         test,
     );
@@ -1017,29 +1012,20 @@ impl RuntimeHarness {
             "openai",
             "ollama",
         ]));
-        let catalog = ModelCatalog::empty(Arc::clone(&providers));
-        Self::with_dir(temp_dir, permissions_config, providers, catalog)
+        Self::with_dir(temp_dir, permissions_config, providers)
     }
 
-    fn with(
-        permissions_config: PermissionsConfig,
-        providers: Arc<ProviderRegistry>,
-        catalog: ModelCatalog,
-    ) -> Self {
-        Self::with_dir(
-            tempfile::tempdir().unwrap(),
-            permissions_config,
-            providers,
-            catalog,
-        )
+    fn with(permissions_config: PermissionsConfig, providers: Arc<ProviderRegistry>) -> Self {
+        Self::with_dir(tempfile::tempdir().unwrap(), permissions_config, providers)
     }
 
     fn with_dir(
         temp_dir: TempDir,
         permissions_config: PermissionsConfig,
         providers: Arc<ProviderRegistry>,
-        catalog: ModelCatalog,
     ) -> Self {
+        let model_policy = Arc::new(ModelPolicy::default());
+        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
         let storage = StateDir::from_path(temp_dir.path().to_path_buf());
         let command_registry = makima_commands::CommandRegistry::new();
         let command_runtime = Arc::new(CommandRuntime::with_standard(
@@ -1095,7 +1081,7 @@ impl RuntimeHarness {
             toast_reader: ToastReader::empty(),
             mcp_reader: McpReader::default(),
             lua_event_handle: LuaPort::direct_on(host.event_handle(), sessions.clone()),
-            model_policy: Arc::new(ModelPolicy::default()),
+            model_policy,
             command_runtime,
             trust_question: None,
             worker: WorkerLink::unattached(flume::unbounded().1),
@@ -1150,6 +1136,13 @@ impl RuntimeHarness {
     fn session(&self) -> AppSession {
         let cwd = self._temp_dir.path().to_string_lossy();
         AppSession::new(self.ctx().model_slot.load().model.id.clone(), cwd.as_ref())
+    }
+
+    /// A new session that is saved as it opens, having a message.
+    fn session_with_message(&self) -> AppSession {
+        let mut session = self.session();
+        session.push_message(Message::user(STARTUP_PROMPT.into()));
+        session
     }
 
     fn set_startup_yolo(&self) {

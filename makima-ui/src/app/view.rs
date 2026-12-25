@@ -66,7 +66,7 @@ impl App {
         self.render_bottom_panel(frame, &layout);
         self.render_splits(frame, &layout);
         self.render_bars(frame, &layout, render_chat);
-        let mut modal_rects = self.render_picker_overlays(frame, &layout);
+        let mut modal_rects = self.render_picker_overlays(frame);
         if self.menu.is_open() && !self.has_modal_overlay() && !self.permission_active() {
             let hits = self.menu.view(frame, frame.area(), self.hover);
             if let Some(rect) = self.menu.area() {
@@ -465,7 +465,7 @@ impl App {
         }
     }
 
-    fn render_picker_overlays(&mut self, frame: &mut Frame, layout: &ViewLayout) -> Vec<Rect> {
+    fn render_picker_overlays(&mut self, frame: &mut Frame) -> Vec<Rect> {
         let mut rects = Vec::new();
         let full = frame.area();
 
@@ -474,11 +474,7 @@ impl App {
             if !picker.is_open() {
                 continue;
             }
-            let area = match id {
-                PickerId::Search => layout.msg_area,
-                _ => full,
-            };
-            let rect = picker.view(frame, area);
+            let rect = picker.view(frame, full);
             let hits = picker.hits();
             self.hits.surface(Surface::Picker(id), rect, true);
             rects.push(rect);

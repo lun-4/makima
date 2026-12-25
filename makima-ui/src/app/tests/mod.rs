@@ -23,7 +23,8 @@ use makima_agent::command::{CommandScope, CustomCommand};
 use makima_agent::headless::{
     FrontendProfile, InteractiveHandle, InteractiveParams, spawn_interactive_with_checkpoint,
 };
-use makima_agent::journal::{JournalCommit, SessionJournal};
+use makima_agent::journal::JournalCommit;
+use makima_agent::journal::SessionJournal;
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session::writer::SessionWriter;
@@ -41,6 +42,7 @@ use makima_agent::{
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use makima_domain::id::SessionRef;
+use makima_lua::model_capabilities::test_support::ALL_OPTIONS;
 use makima_lua::orchestration::{
     AgentOrchestration, OrchestrationServices, PinnedCommandTarget, TrustedTarget,
 };
@@ -65,7 +67,7 @@ use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
     StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
 };
-use makima_storage::sessions::{HistorySnapshot as StoredHistorySnapshot, StoredMode, StoredPost};
+use makima_storage::sessions::{HistorySnapshot as StoredHistorySnapshot, StoredPost};
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::{StoreError, install};
 use ratatui::layout::Rect;
@@ -657,7 +659,7 @@ fn commit_model(actor: &makima_agent::actor::AgentActorHandle, model: Model) {
 pub(crate) fn bind_root(app: &mut App, root: AgentRef) {
     let (stream, raw) = flume::unbounded();
     let router = AnswerRouter::default();
-    let orchestration = Arc::new(AgentOrchestration::new(Arc::default()));
+    let orchestration = Arc::new(AgentOrchestration::default());
     orchestration.register_root(trusted(&root), None);
     let commands = app.fixture.command_runtime.prepare_target().activate(
         root.clone(),
@@ -751,17 +753,13 @@ fn app_with_model_slot() -> (App, ModelFacts) {
 }
 
 fn install_model_slot(app: &mut App) -> ModelFacts {
-    let options = ModelCapabilities {
-        thinking: ThinkingSupport::Yes,
-        fast: true,
-    };
     let resolved = [
         PLAN_OPTIONS_MODEL,
         PLAN_OPTIONS_OTHER,
         PLAN_OPTIONS_LONG_MODEL,
         LATE_MODEL_SPEC,
     ]
-    .map(|spec| (spec, options));
+    .map(|spec| (spec, ALL_OPTIONS));
     let models = ModelFacts::seeded(&resolved, &[]);
     show_models(app, &models);
     models
@@ -1536,6 +1534,7 @@ fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_s
             context_size,
             context_window: 0,
             measured_tip: None,
+            request_end: None,
             status: StoredTurnStatus::Completed {
                 reason: StoredDoneReason::EndTurn,
             },
@@ -2323,6 +2322,7 @@ fn install_override(
             desc: "plugin override".into(),
             plugin: Arc::from("test-plugin"),
             id: OVERRIDE_ID,
+            wakes_agent: false,
         }]);
     let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
@@ -2988,6 +2988,7 @@ mod btw;
 mod commands;
 mod image_paste;
 mod input_demand;
+mod input_history;
 mod mode;
 mod mouse;
 mod pickers;

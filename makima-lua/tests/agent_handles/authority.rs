@@ -1,6 +1,25 @@
 use super::*;
+use makima_providers::login::AuthState;
+use makima_providers::test_util::{FakeAuth, offline_models, unchecked_registry};
+use makima_providers::{ModelInfo, ModelTier};
 
 const TOOLS_ONLY_MODE: &str = "pr5_tools_only";
+
+/// Resolves its targets but has no template for them, and so no models.
+struct Templateless(RegisteredOrchestrationTargets);
+
+impl OrchestrationServices for Templateless {
+    fn resolve_target(
+        &self,
+        invocation: Option<&CommandInvocation>,
+    ) -> Result<Option<TrustedTarget>, String> {
+        self.0.resolve_target(invocation)
+    }
+
+    fn validate_target(&self, target: &makima_agent::AgentRef) -> Result<(), String> {
+        self.0.validate_target(target)
+    }
+}
 
 #[test]
 fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
@@ -22,7 +41,7 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
                 name = "/pr7_catalog_error", tui_only = false,
                 handler = function(_, ctx)
                     local models, err = assert(ctx:agent()):available_models(ctx)
-                    assert(models == nil and err == "{MODEL_CATALOG_UNAVAILABLE}")
+                    assert(models == nil and err == "{TEMPLATE_UNAVAILABLE}")
                 end,
             }})
             makima.api.register_command({{
@@ -38,6 +57,10 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
                 end,
             }})
         "#)).unwrap();
+        handle.install_orchestration_services(Arc::new(Templateless(
+            RegisteredOrchestrationTargets::new(vec![fixture.root_target.clone()]),
+        )));
+        fixture._host.wait_for_worker_barrier_for_test();
         assert_eq!(
             run_command(
                 &fixture._host.command_registry(),
@@ -54,15 +77,15 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
             makima_domain::ModelPolicy::new(&["anthropic/*".into()], &[UPDATED_MODEL.into()])
                 .unwrap(),
         );
-        let mut services = RegisteredOrchestrationTargets::new(vec![TrustedTarget {
+        template.providers = Arc::new(offline_models(&[
+            UPDATED_MODEL,
+            FAST_MODEL,
+            "openai/gpt-4.1",
+        ]));
+        let services = RegisteredOrchestrationTargets::new(vec![TrustedTarget {
             target: fixture.manager.root().unwrap(),
             template,
         }]);
-        services.models = Ok(vec![
-            support::model_id(UPDATED_MODEL),
-            support::model_id(FAST_MODEL),
-            support::model_id("openai/gpt-4.1"),
-        ]);
         handle.install_orchestration_services(Arc::new(services));
         fixture._host.wait_for_worker_barrier_for_test();
         assert_eq!(
@@ -442,6 +465,173 @@ fn trusted_command_handler_resolves_weaker_model_tier() {
     });
 }
 
+const LOGGED_OUT: &str = "logged-out";
+const OWN: &str = "own";
+const LOGGED_IN: &str = "logged-in";
+const STRONG_ID: &str = "strong";
+const MEDIUM_ID: &str = "medium";
+const WEAK_ID: &str = "weak";
+
+fn tiered(id: &str, tier: ModelTier) -> ModelInfo {
+    ModelInfo {
+        tier: Some(tier),
+        ..ModelInfo::id_only(id.into())
+    }
+}
+
+/// Runs {lua} in a trusted command whose agent is on {OWN}'s strong model.
+/// {OWN} comes between a logged-out provider and one with {other}'s auth,
+/// which both have a weak model. `notices` holds what the user was told.
+fn resolve_on_own_provider(own: Vec<ModelInfo>, other: AuthState, tiers: ModelTiers, lua: &str) {
+    let weak = || vec![tiered(WEAK_ID, ModelTier::Weak)];
+    let providers = Arc::new(unchecked_registry(
+        vec![
+            (LOGGED_OUT, FakeAuth::new(AuthState::Missing), weak()),
+            (OWN, FakeAuth::new(AuthState::Configured), own),
+            (LOGGED_IN, FakeAuth::new(other), weak()),
+        ],
+        tiers,
+    ));
+    smol::block_on(async {
+        providers.check_auth(|| {}).await;
+        let fixture = Fixture::start_with_options(
+            "subagent_tier",
+            FixtureOptions {
+                root_model: Some((providers, ModelId::new(OWN, STRONG_ID))),
+                ..Default::default()
+            },
+            "",
+        );
+        assert_eq!(
+            bounded_at("fixture setup completion", fixture.completed.recv_async())
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        fixture
+            ._host
+            .load_source(
+                "subagent_tier_command",
+                &format!(
+                    r#"
+            local notices = {{}}
+            makima.set_notify_handler(function(msg) notices[#notices + 1] = msg end)
+            makima.api.register_command({{
+                name = "/subagent_tier", description = "resolve a tier", tui_only = false,
+                handler = function(_, ctx)
+                    local function resolved(opts)
+                        local model, err = makima.agent.resolve_model(ctx, opts)
+                        return model and model.provider .. "/" .. model.id, err
+                    end
+                    {lua}
+                end,
+            }})
+        "#
+                ),
+            )
+            .unwrap();
+        let result = run_command(&fixture._host.command_registry(), "/subagent_tier", 0, None)
+            .recv_timeout(HANG_GUARD)
+            .expect("trusted command never completed");
+        assert_eq!(result, Ok(()));
+        shutdown_manager(&fixture.manager).await;
+    });
+}
+
+#[test_case::test_case(false; "own_provider_has_no_weak_model")]
+#[test_case::test_case(true; "own_weak_model_is_assigned_to_strong")]
+fn subagent_tier_skips_a_logged_out_provider(reassigned: bool) {
+    let mut own = vec![tiered(STRONG_ID, ModelTier::Strong)];
+    let tiers = ModelTiers::default();
+    if reassigned {
+        own.push(tiered(WEAK_ID, ModelTier::Weak));
+        tiers.assign(ModelId::new(OWN, WEAK_ID), ModelTier::Strong);
+    }
+    resolve_on_own_provider(
+        own,
+        AuthState::Saved,
+        tiers,
+        &format!(
+            r#"assert(resolved({{ tier = "weak" }}) == "{LOGGED_IN}/{WEAK_ID}", resolved({{ tier = "weak" }}))"#
+        ),
+    );
+}
+
+/// The user assigned weak to a model of {provider}, whose check says {state}
+/// when it is {LOGGED_IN}. Only a provider known to be logged out loses it,
+/// and then to the weak model of {OWN}.
+#[test_case::test_case(LOGGED_IN, AuthState::Saved, LOGGED_IN, None; "logged_in")]
+#[test_case::test_case(LOGGED_IN, AuthState::Failed, LOGGED_IN, None; "check_failed")]
+#[test_case::test_case(LOGGED_OUT, AuthState::Saved, OWN, Some("not logged in to logged-out"); "logged_out")]
+fn subagent_tier_follows_the_users_assignment(
+    provider: &str,
+    state: AuthState,
+    expected: &str,
+    notice: Option<&str>,
+) {
+    let tiers = ModelTiers::default();
+    tiers.assign(ModelId::new(provider, WEAK_ID), ModelTier::Weak);
+    let notices = notice.map_or_else(
+        || "assert(#notices == 0, notices[1])".to_owned(),
+        |text| {
+            format!(r#"assert(#notices == 1 and notices[1]:find("{text}", 1, true), notices[1])"#)
+        },
+    );
+    resolve_on_own_provider(
+        vec![
+            tiered(STRONG_ID, ModelTier::Strong),
+            tiered(WEAK_ID, ModelTier::Weak),
+        ],
+        state,
+        tiers,
+        &format!(
+            r#"
+            local model = resolved({{ tier = "weak" }})
+            assert(model == "{expected}/{WEAK_ID}", model)
+            {notices}
+            "#
+        ),
+    );
+}
+
+#[test_case::test_case("weak", MEDIUM_ID; "takes_the_next_tier_up")]
+#[test_case::test_case("strong", STRONG_ID; "never_goes_above_the_parent")]
+fn subagent_tier_climbs_before_it_costs_as_much_as_the_parent(tier: &str, expected: &str) {
+    resolve_on_own_provider(
+        vec![
+            tiered(STRONG_ID, ModelTier::Strong),
+            tiered(MEDIUM_ID, ModelTier::Medium),
+        ],
+        AuthState::Missing,
+        ModelTiers::default(),
+        &format!(
+            r#"
+            local model = resolved({{ tier = "{tier}" }})
+            assert(model == "{OWN}/{expected}", model)
+            assert(#notices == 0, notices[1])
+            "#
+        ),
+    );
+}
+
+#[test]
+fn subagent_tier_falls_back_to_the_parent_model() {
+    resolve_on_own_provider(
+        vec![tiered(STRONG_ID, ModelTier::Strong)],
+        AuthState::Failed,
+        ModelTiers::default(),
+        &format!(
+            r#"
+            local own = resolved({{ tier = "weak" }})
+            assert(own == "{OWN}/{STRONG_ID}", own)
+            assert(#notices == 1 and notices[1]:find("Using {OWN}/{STRONG_ID}", 1, true), notices[1])
+            local model, err = resolved({{ model = "unregistered/model" }})
+            assert(model == nil and err:find("unregistered", 1, true), tostring(err))
+            "#
+        ),
+    );
+}
+
 #[test]
 fn trusted_spawn_inherits_configuration_committed_in_same_invocation() {
     smol::block_on(async {
@@ -738,6 +928,7 @@ fn tool_context_rejects_foreign_manager_handles_captured_by_trusted_command(rest
                     images: Vec::new(),
                     preamble: Vec::new(),
                     prompt: None,
+                    resend: None,
                 },
                 None,
                 String::new(),
@@ -1907,6 +2098,7 @@ fn retained_tool_context_cannot_authorize_another_invocation() {
                     images: Vec::new(),
                     preamble: Vec::new(),
                     prompt: None,
+                    resend: None,
                 },
                 None,
                 TOOL.into(),

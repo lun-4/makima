@@ -132,7 +132,13 @@ pub enum Action {
         agent: AgentId,
         submission: Submission,
     },
+    /// Run a command on the agent it woke, whichever chat is in front.
+    AgentCommand {
+        agent: AgentId,
+        submission: Submission,
+    },
     ShellCommand {
+        agent: Option<AgentId>,
         submission: Submission,
         command: String,
         visible: bool,
@@ -412,13 +418,34 @@ impl DisplayRole {
 }
 
 #[cfg(test)]
-use makima_providers::ModelPricing;
+use makima_lua::orchestration::ModelCatalog;
+#[cfg(test)]
+use makima_providers::{FastSupport, ModelInfo, ModelPricing, test_util::offline_registry};
 
 #[cfg(test)]
 pub(crate) const TEST_CONTEXT_WINDOW: u32 = 200_000;
 
 #[cfg(test)]
 pub(crate) const TEST_MODEL_PROVIDER: &str = "anthropic";
+
+/// A catalog listing {models}, each `provider/id` text of a provider of its
+/// own. They support every option.
+#[cfg(test)]
+pub(crate) fn test_catalog(models: &[&str]) -> ModelCatalog {
+    let providers = models
+        .iter()
+        .map(|model| {
+            let (provider, id) = model.split_once('/').expect("provider/id text");
+            let info = ModelInfo {
+                supports_thinking: Some(true),
+                supports_fast: Some(FastSupport::Supported),
+                ..ModelInfo::id_only(id.to_owned())
+            };
+            (provider, vec![info])
+        })
+        .collect();
+    ModelCatalog::new(Arc::new(offline_registry(providers)), Arc::default())
+}
 
 #[cfg(test)]
 pub(crate) fn test_pricing() -> ModelPricing {
@@ -439,6 +466,7 @@ pub(crate) fn test_model() -> makima_providers::Model {
         tier: makima_providers::ModelTier::Medium,
         tool_examples: None,
         thinking_support: Some(makima_providers::ThinkingSupport::Yes),
+        thinking_levels: None,
         vision: Some(true),
         image_limits: makima_providers::ImageLimits::default(),
         fast_support: None,
@@ -447,6 +475,7 @@ pub(crate) fn test_model() -> makima_providers::Model {
         max_output_tokens: Some(8192),
         context_window: TEST_CONTEXT_WINDOW,
         free: false,
+        provider_data: None,
     }
 }
 

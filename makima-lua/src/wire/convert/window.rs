@@ -2,7 +2,8 @@ use makima_protocol::window;
 
 use super::key::{key_name, parse_key};
 use crate::{
-    Anchor, Border, Dimension, FloatConfig, FloatConfigPatch, Split, TitlePos, WinCommand, WinEvent,
+    Anchor, Border, Dimension, FloatConfig, FloatConfigPatch, Split, TitlePos, WinCommand,
+    WinEvent, WindowKind,
 };
 
 macro_rules! mirror_patch {
@@ -24,6 +25,7 @@ macro_rules! mirror_patch {
     };
 }
 
+mirror_enum!(WindowKind, window::WindowKind { List, Dialog });
 mirror_enum!(Anchor, window::Anchor { NW, NE, SW, SE });
 mirror_enum!(
     Border,
@@ -55,12 +57,12 @@ mirror_enum!(
 );
 
 mirror_struct!(FloatConfig, window::WindowConfig {
-    row, col, title, footer, zindex, cursor_line, reserved_bottom, reserved_top, order, visible,
+    content_rows, row, col, title, footer, zindex, cursor_line, reserved_bottom, reserved_top, order, visible,
     needs_input, stack;
-    into width, height, anchor, border, title_pos, split
+    into width, height, anchor, border, title_pos, split; maybe kind
 });
 mirror_patch!(FloatConfigPatch, window::WindowConfigPatch {
-    row, col, title, footer, zindex, cursor_line, reserved_bottom, reserved_top, order, visible,
+    content_rows, row, col, title, footer, zindex, cursor_line, reserved_bottom, reserved_top, order, visible,
     needs_input;
     into width, height, anchor, border, title_pos, split
 });

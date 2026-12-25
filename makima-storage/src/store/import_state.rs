@@ -323,6 +323,7 @@ mod tests {
     use crate::input_history;
     use crate::model::{read_model, read_recents};
     use crate::sessions::read_prefs;
+    use crate::store::contract::history_texts;
     use crate::store::{Store, uninstall};
     use crate::theme::read_theme_name;
     use crate::trusted_folders::{FolderTrustDecision, TrustStatus, TrustedFolders};
@@ -451,7 +452,13 @@ mod tests {
     }
 
     fn holds_history(dir: &StateDir) {
-        assert_eq!(input_history::read(dir, MAX_ENTRIES), ["first", "second"]);
+        let entries = input_history::read(dir, MAX_ENTRIES);
+        assert!(
+            entries
+                .iter()
+                .map(|entry| &entry.text)
+                .eq(["first", "second"])
+        );
     }
 
     fn holds_trusted_folders(dir: &StateDir) {
@@ -644,7 +651,34 @@ mod tests {
 
         fixture.import();
 
-        assert_eq!(fixture.store.input_history(MAX_ENTRIES).unwrap(), expected);
+        assert_eq!(history_texts(&fixture.store, MAX_ENTRIES), expected);
+    }
+
+    /// The older makima still has the removed entry in memory, so it writes
+    /// it back next to its own new one.
+    #[test]
+    fn input_history_entry_removed_after_its_import_stays_gone() {
+        let fixture = Fixture::new();
+        fixture.plant(HISTORY_FILE, &history(&["kept", "removed"]));
+        fixture.import();
+        let imported = fixture.store.input_history(MAX_ENTRIES).unwrap();
+        fixture.store.remove_input_history(imported[1].id).unwrap();
+        fixture.plant(HISTORY_FILE, &history(&["kept", "removed", "new"]));
+
+        fixture.import();
+
+        assert_eq!(history_texts(&fixture.store, MAX_ENTRIES), ["kept", "new"]);
+    }
+
+    #[test]
+    fn imported_input_history_has_no_time() {
+        let fixture = Fixture::new();
+        fixture.plant(HISTORY_FILE, &history(&["only"]));
+
+        fixture.import();
+
+        let imported = fixture.store.input_history(MAX_ENTRIES).unwrap();
+        assert_eq!(imported[0].sent_at_ms, None);
     }
 
     #[test_case(&["a", "b"], &["a", "b"] ; "whole_file")]
@@ -661,7 +695,7 @@ mod tests {
 
         fixture.import();
 
-        assert_eq!(fixture.store.input_history(MAX_ENTRIES).unwrap(), file);
+        assert_eq!(history_texts(&fixture.store, MAX_ENTRIES), file);
     }
 
     fn assert_not_archived(outcomes: &[StateImportOutcome], file: &str) {

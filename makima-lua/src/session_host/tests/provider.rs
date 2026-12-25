@@ -6,7 +6,7 @@ use makima_agent::config_change::ConfigChangeError;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::options::MODEL_OPTION_ID;
 use makima_agent::session::writer::StoredSession;
-use makima_domain::{LockExt, ModelPolicy, ModelSelectionPatch};
+use makima_domain::{LockExt, ModelSelectionPatch};
 use makima_protocol::session::{OpenParams, OpenReason, OpenSession};
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ModelId, ModelInfo, PreparedProvider, ProviderRegistry};
@@ -295,7 +295,7 @@ fn discovering() -> (Fixture, Models) {
         model: discovered_model(&providers, STARTUP_MODEL),
         ..prepared(ModelId::new(PROVIDER, STARTUP_MODEL), 1)
     };
-    let catalog = ModelCatalog::offline(Arc::clone(&providers), &ModelPolicy::default());
+    let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
     (Fixture::on(startup, providers, catalog, |_| {}), models)
 }
 
@@ -309,11 +309,7 @@ fn discover_window(fixture: &Fixture, models: &Models, model: &str) {
         context_window: Some(DISCOVERED_WINDOW),
         ..ModelInfo::id_only(model.into())
     }];
-    block_on_bounded(
-        fixture
-            .providers
-            .fetch_all(&ModelPolicy::default(), false, |_| {}),
-    );
+    block_on_bounded(fixture.providers.fetch_all(false, |_| {}));
 }
 
 #[test_case(STARTUP_MODEL, STARTUP_MODEL, true ; "startup_model")]
@@ -343,7 +339,7 @@ fn discovery_refreshes_the_context_window(model: &str, discovered: &str, refresh
     assert_ne!(before.context_window, DISCOVERED_WINDOW);
     discover_window(&fixture, &models, discovered);
 
-    block_on_bounded(fixture.catalog.apply(Vec::new(), Some(PROVIDER.into())));
+    block_on_bounded(fixture.catalog.apply(PROVIDER));
     fixture.host.refresh_startup_model();
 
     let is_new = |model: &Model| model.context_window == DISCOVERED_WINDOW;
@@ -375,7 +371,7 @@ fn discovery_refreshes_a_busy_session_once_it_is_released(idle_guard: bool) {
             .reserve_transaction(CheckpointPublication::default())
             .unwrap()
     });
-    let mut refresh = Box::pin(fixture.catalog.apply(Vec::new(), Some(PROVIDER.into())));
+    let mut refresh = Box::pin(fixture.catalog.apply(PROVIDER));
 
     let early = smol::block_on(futures_lite::future::poll_once(&mut refresh));
     assert!(early.is_none());

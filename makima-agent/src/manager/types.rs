@@ -48,7 +48,7 @@ pub struct AgentLimits {
 impl Default for AgentLimits {
     fn default() -> Self {
         Self {
-            max_concurrent_agent_turns: 8,
+            max_concurrent_agent_turns: 16,
             max_agent_depth: 4,
             max_children_per_agent: 16,
             max_active_agents: 64,

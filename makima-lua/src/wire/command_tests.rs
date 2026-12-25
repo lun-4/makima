@@ -4,7 +4,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
 use futures_lite::future::or;
 use makima_agent::command::StandardCommands;
 use makima_agent::session::SessionEventPump;
@@ -22,9 +21,10 @@ use makima_commands::{
     Registration, TargetCapabilities,
 };
 use makima_domain::{ModelId, ModelPolicy};
+use makima_providers::login::AuthState;
 use makima_providers::provider::unconfigured;
-use makima_providers::test_util::offline_ids;
-use makima_providers::{Model, ModelCapabilities, ModelTier};
+use makima_providers::test_util::{FakeAuth, unchecked_registry};
+use makima_providers::{Model, ModelCapabilities, ModelInfo, ModelTier, ModelTiers};
 use tempfile::TempDir;
 use test_case::test_case;
 
@@ -100,6 +100,7 @@ struct Fixture {
     heard: flume::Receiver<CompletionLifecycleEvent>,
     cwd: TempDir,
     models: ModelCatalog,
+    auth: FakeAuth,
     orchestration: Arc<AgentOrchestration>,
     pick: Producer,
     _standard: StandardCommands,
@@ -169,7 +170,7 @@ impl Fixture {
 
         let cwd = TempDir::new().unwrap();
         let root = root_in(cwd.path());
-        let orchestration = Arc::new(AgentOrchestration::new(Arc::new(ArcSwapOption::empty())));
+        let orchestration = Arc::new(AgentOrchestration::default());
         let target = TrustedTarget {
             target: root.clone(),
             template: cli_tool_ctx(cwd.path().to_path_buf()),
@@ -180,9 +181,13 @@ impl Fixture {
             Arc::clone(&orchestration),
             None,
         );
-        let providers = Arc::new(offline_ids(&[PROVIDER]));
-        let models = ModelCatalog::offline(providers, &ModelPolicy::default());
-        models.models().store(Some(Arc::new(Vec::new())));
+        let auth = FakeAuth::new(AuthState::Missing);
+        let offered = [FIRST, SECOND].map(|name| ModelInfo::id_only(name.into()));
+        let providers = Arc::new(unchecked_registry(
+            vec![(PROVIDER, auth.clone(), offered.to_vec())],
+            ModelTiers::default(),
+        ));
+        let models = ModelCatalog::new(providers, Arc::default());
         let (stream, raw) = flume::unbounded();
         let source = SessionSource::new(root.clone(), &SessionEventPump::new(raw)).with_services(
             SessionServices {
@@ -200,12 +205,19 @@ impl Fixture {
             heard,
             cwd,
             models,
+            auth,
             orchestration,
             pick,
             _standard: standard,
             _stream: stream,
             _loopback: loopback,
         }
+    }
+
+    /// Until then the models of the provider are not listed.
+    fn log_in(&self) {
+        self.auth.set(AuthState::Configured);
+        in_time(self.models.check_auth(HANG_GUARD));
     }
 
     fn ask(&self, name: &str, question: u64, argument: &str) -> flume::Receiver<CompletionUpdate> {
@@ -362,10 +374,9 @@ fn what_cannot_be_completed_has_no_candidates(name: &str, range: std::ops::Range
 fn the_model_list_follows_the_catalog_and_the_tiers(wire: bool) {
     let fixture = Fixture::new(wire);
     fixture.listing(|listing| listing.models.is_empty());
-    let model = ModelId::new(PROVIDER, FIRST);
-    in_time(fixture.models.apply(vec![model.clone()], None));
+    fixture.log_in();
     let listing = fixture.listing(|listing| !listing.models.is_empty());
-    assert_eq!(listing.models[0].id, model);
+    assert_eq!(listing.models[0].id, ModelId::new(PROVIDER, FIRST));
     assert_eq!(&*listing.models[0].provider_name, PROVIDER);
 
     // A tier can go to a model that nobody lists.
@@ -379,7 +390,7 @@ fn the_model_list_follows_the_catalog_and_the_tiers(wire: bool) {
     assign(true);
     let listing = fixture.listing(|listing| !listing.assigned.is_empty());
     assert_eq!(listing.assigned, [(ModelTier::Strong, unlisted.clone())]);
-    assert_eq!(listing.models.len(), 1);
+    assert!(listing.models.iter().all(|listed| listed.id != unlisted));
     assign(false);
     fixture.listing(|listing| listing.assigned.is_empty());
 }
@@ -389,11 +400,7 @@ fn the_model_list_follows_the_catalog_and_the_tiers(wire: bool) {
 fn an_agent_that_may_not_use_every_model_is_told_apart(wire: bool) {
     let fixture = Fixture::new(wire);
     let [first, second] = [FIRST, SECOND].map(|name| ModelId::new(PROVIDER, name));
-    in_time(
-        fixture
-            .models
-            .apply(vec![first.clone(), second.clone()], None),
-    );
+    fixture.log_in();
     let listing = fixture.listing(|listing| listing.models.len() == 2);
     assert!(listing.limits.is_empty());
 

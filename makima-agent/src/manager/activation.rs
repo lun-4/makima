@@ -371,6 +371,9 @@ impl AgentManagerHandle {
             preambles: scope.map_or_else(Vec::new, |scope| scope.preambles.clone()),
             history,
             results,
+            last_request: scope
+                .and_then(|scope| scope.results.back())
+                .and_then(|(turn, result)| Some((*turn, result.outcome.request_end?))),
             deliveries,
             delivery_seen,
             usage: Self::restored_usage(&snapshot, &record),

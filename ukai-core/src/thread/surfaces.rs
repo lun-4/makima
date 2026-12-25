@@ -1494,6 +1494,8 @@ mod tests {
 
     fn config() -> WindowConfig {
         WindowConfig {
+            kind: None,
+            content_rows: 0,
             width: Dimension::Abs(40),
             height: Dimension::Percent(50),
             row: Some(1),
@@ -1959,6 +1961,7 @@ mod tests {
             key,
             desc: "Says so".to_owned(),
             plugin: "mine".to_owned(),
+            wakes_agent: false,
         };
         let keymaps = KeymapSnapshot {
             entries: vec![

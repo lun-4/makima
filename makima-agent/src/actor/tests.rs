@@ -773,6 +773,7 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
                 compacts: Vec::new(),
                 history: history.clone(),
                 results: vec![result.clone()],
+                last_request: None,
                 deliveries: vec![pending_delivery],
                 delivery_seen: vec![seen_turn],
                 usage: TokenUsage::default(),
@@ -850,6 +851,7 @@ fn restored_actor_shuts_down_when_start_gate_drops_unfired() {
                 compacts: Vec::new(),
                 history: crate::HistorySnapshot::default(),
                 results: Vec::new(),
+                last_request: None,
                 deliveries: vec![delivery],
                 delivery_seen: Vec::new(),
                 usage: TokenUsage::default(),
@@ -1241,6 +1243,7 @@ pub(super) fn input(message: &str) -> AgentInput {
         images: Vec::new(),
         preamble: Vec::new(),
         prompt: None,
+        resend: None,
     }
 }
 

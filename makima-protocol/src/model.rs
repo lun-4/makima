@@ -1,7 +1,7 @@
 //! The models a session can switch to.
 
-use makima_domain::ModelId;
 use makima_domain::id::AgentId;
+use makima_domain::{ModelId, ThinkingLevels};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,8 +85,11 @@ pub struct CapabilitiesParams {
     pub model: ModelId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCapabilities {
     pub thinking: ThinkingSupport,
+    /// What goes out for each setting. Absent when the provider does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_levels: Option<ThinkingLevels>,
     pub fast: bool,
 }

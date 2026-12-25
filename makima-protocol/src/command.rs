@@ -24,6 +24,9 @@ pub struct CommandInfo {
     /// else is asked with [`COMMANDS_COMPLETE`](crate::method::COMMANDS_COMPLETE).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_completion: Option<ClientCompletion>,
+    /// Wakes a dormant agent before it runs on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wakes_agent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -215,7 +215,7 @@ fn asking(ask: &Ask) -> Asking {
                 })
             });
             match QuestionForm::new(&questions.collect(), from.as_deref()) {
-                Ok(form) => Asking::Question(form),
+                Ok(form) => Asking::Question(form.without_feedback()),
                 Err(error) => Asking::Other(error),
             }
         }

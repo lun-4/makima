@@ -26,8 +26,9 @@ macro_rules! store_methods {
             write put_settings(expected: &[$crate::store::Setting], writes: &[$crate::store::Setting]) -> bool;
             write push_recent_model(model: &str, max: usize) -> Vec<String>;
             read recent_models(limit: usize) -> Vec<String>;
-            write push_input_history(entry: &str, cap: usize) -> ();
-            read input_history(limit: usize) -> Vec<String>;
+            write push_input_history(entry: &str, cap: usize) -> u64;
+            read input_history(limit: usize) -> Vec<$crate::store::HistoryEntry>;
+            write remove_input_history(id: u64) -> bool;
             read trusted_folders() -> Vec<$crate::store::TrustedFolder>;
             write trust_folder(path: &str, files: &[String]) -> bool;
             write cover_trusted_file(path: &str, file: &str) -> bool;

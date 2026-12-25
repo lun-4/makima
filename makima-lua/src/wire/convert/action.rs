@@ -37,6 +37,8 @@ mirror_enum!(
         ThinkingMenu,
         PermissionMenu,
         ResumeAutoScroll,
+        HistoryPrev,
+        HistoryNext,
     }
 );
 

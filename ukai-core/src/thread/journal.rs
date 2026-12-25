@@ -681,9 +681,13 @@ impl Cursor {
         self.is_starting_over = false;
     }
 
-    /// `JOURNAL_SAVED`.
-    pub(crate) fn saved(&mut self, ord: u64) {
+    /// `JOURNAL_SAVED`. `later` records came after `ord`, which says where a replay stands that
+    /// began before the session was stored.
+    pub(crate) fn saved(&mut self, ord: u64, later: Option<u64>) {
         self.saved = Some(ord);
+        if let Some(later) = later {
+            self.next = Some(ord + 1 + later);
+        }
     }
 
     /// What `SUBSCRIBE` says. Nothing begins anew.
@@ -942,9 +946,25 @@ mod tests {
         assert_eq!(cursor.after(), Some(0));
         cursor.received(None, true);
         assert_eq!(cursor.after(), None);
-        cursor.saved(1);
+        cursor.saved(1, None);
         assert_eq!(cursor.after(), Some(1));
         cursor.started(Some(1));
         assert_eq!(cursor.after(), Some(1));
+    }
+
+    /// The store gets a new session with its first content, so the replay before that has no ords.
+    #[test]
+    fn a_replay_that_began_before_the_session_was_stored_learns_its_place() {
+        let mut cursor = Cursor::default();
+        cursor.started(None);
+        cursor.received(None, false);
+        cursor.caught_up(None, None);
+        cursor.received(None, true);
+        cursor.saved(4, Some(1));
+        assert_eq!(cursor.after(), None);
+        cursor.saved(5, Some(0));
+        assert_eq!(cursor.after(), Some(5));
+        cursor.received(None, true);
+        assert_eq!(cursor.after(), None);
     }
 }

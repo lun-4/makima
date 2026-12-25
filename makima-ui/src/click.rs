@@ -2,6 +2,7 @@ use crossterm::event::KeyEvent;
 use ratatui::layout::{Position, Rect};
 use strum::VariantArray;
 
+/// One UI surface family that owns a vertical scrollbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, VariantArray)]
 pub enum PickerId {
     Rewind,

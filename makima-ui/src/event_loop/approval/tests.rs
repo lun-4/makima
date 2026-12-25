@@ -2487,7 +2487,7 @@ fn typed_draft_append_preserves_committed_selection(fresh: bool) {
                 .app
                 .state
                 .projection
-                .draft()
+                .draft(None)
                 .map(Draft::text),
             Some(DRAFT)
         );
