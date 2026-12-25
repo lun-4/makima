@@ -59,7 +59,7 @@ const MAX_UNKNOWN_ATOMIC_ATTEMPTS: u32 = 5;
 const OUTCOME_UNKNOWN: &str = "its outcome is unknown";
 const STALL_WARNING_AFTER: Duration = Duration::from_secs(10);
 const CLOSED: &str = "session writer closed";
-const ABANDONED: &str = "restart makima to retry";
+const ABANDONED: &str = "what is not saved yet is lost when makima exits";
 const PANICKED: &str = "session writer stopped unexpectedly";
 const STALLED: &str = "the store has not confirmed a write";
 const SEQUENCE_EXHAUSTED: &str = "session sequence exhausted";
@@ -1160,7 +1160,7 @@ impl Actor {
         }
         let error = writer_error(
             self.session_id,
-            format!("{STALLED} after {stall_after:?}; changes are waiting in memory"),
+            format!("{STALLED} after {stall_after:?}; until it does, changes are only in memory"),
         );
         warn!(session_id = %self.session_id, after = ?stall_after, "session write stalled");
         self.report(Some(error));
