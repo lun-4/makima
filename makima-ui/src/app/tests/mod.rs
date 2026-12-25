@@ -12,7 +12,7 @@ use crate::components::file_completion::DIRECTORY_SUFFIX;
 use crate::components::file_picker::EMPTY_DIR_MSG;
 use crate::components::keybindings::{KeybindContext, key as kb};
 use crate::components::{Action, ExitRequest, TEST_MODEL_PROVIDER, buffer_text, key, test_model};
-use crate::model_capabilities::test_support::seeded;
+use crate::model_capabilities::test_support::{ALL_OPTIONS, seeded};
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use crate::{BUNDLE, model_id};
@@ -738,17 +738,13 @@ fn app_with_model_slot() -> (App, Arc<ArcSwapOption<Vec<ModelId>>>) {
 
 fn install_model_slot(app: &mut App) -> Arc<ArcSwapOption<Vec<ModelId>>> {
     let models = Arc::new(ArcSwapOption::empty());
-    let options = ModelCapabilities {
-        thinking: ThinkingSupport::Yes,
-        fast: true,
-    };
     let resolved = [
         PLAN_OPTIONS_MODEL,
         PLAN_OPTIONS_OTHER,
         PLAN_OPTIONS_LONG_MODEL,
         LATE_MODEL_SPEC,
     ]
-    .map(|spec| (spec, options));
+    .map(|spec| (spec, ALL_OPTIONS));
     app.model_picker = ModelPicker::new(
         Arc::clone(&models),
         Arc::new(offline_ids(&[

@@ -63,10 +63,11 @@ fn a_command_put_in_the_input_closes_the_palette(put: fn(&mut App)) {
 
 #[test]
 fn a_prompt_waiting_for_its_agent_stays_in_the_input() {
-    let mut app = test_app();
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
     app.input_box.record_and_discard(OLDER.into());
     app.update(Msg::Paste(DRAFT.into()));
-    app.input_wake_pending = true;
+    let agent = app.selected_agent_id().unwrap();
+    app.waking_agents.insert(agent);
 
     assert_eq!(step(&mut app, BuiltinAction::HistoryPrev), DRAFT);
     let refused = app.recall_prompt(ID, &listed(OLDER)).err();

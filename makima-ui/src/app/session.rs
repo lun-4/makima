@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use crate::chat::{Chat, history_to_display_with_notes, history_to_display_with_target};
 use crate::components::DisplayRole;
@@ -23,9 +24,21 @@ use super::{App, Mode, Notice};
 #[cfg(test)]
 mod test_support;
 
+/// How long typing has to stop before the draft is saved.
+pub(super) const DRAFT_SAVE_PAUSE: Duration = Duration::from_millis(300);
+/// How long typing without such a pause can stay unsaved.
+pub(super) const DRAFT_SAVE_LIMIT: Duration = Duration::from_millis(900);
+
 const DORMANT_AGENT_TEXT: &str = "Dormant";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
+
+/// Typing that is not saved yet.
+pub(super) struct UnsavedTyping {
+    since: Instant,
+    last_edit: Instant,
+    text_version: (u64, u64),
+}
 
 impl App {
     pub(crate) fn journal(&self) -> Option<Arc<SessionJournal>> {
@@ -60,7 +73,7 @@ impl App {
     /// draft, and the default mode.
     pub(crate) fn is_blank(&self) -> bool {
         !self.state.projection.has_content()
-            && self.state.projection.draft().is_none()
+            && self.state.projection.draft(None).is_none()
             && self.root_mode() == Mode::Build
     }
 
@@ -75,18 +88,62 @@ impl App {
         Dirty::YES
     }
 
+    /// Saves the drafts once typing pauses, or has gone on for a while. Every
+    /// save writes a whole draft to the log, so not every key gets one.
+    pub(crate) fn persist_typing(&mut self, now: Instant) {
+        let Some(journal) = self.journal() else {
+            return;
+        };
+        if self.unsaved_drafts(&journal.projection()).next().is_none() {
+            self.unsaved_typing = None;
+            return;
+        }
+        let buffer = &self.input_box.buffer;
+        let text_version = (buffer.generation(), buffer.version());
+        let typing = self.unsaved_typing.get_or_insert(UnsavedTyping {
+            since: now,
+            last_edit: now,
+            text_version,
+        });
+        if typing.text_version != text_version {
+            typing.text_version = text_version;
+            typing.last_edit = now;
+        }
+        if now.duration_since(typing.last_edit) >= DRAFT_SAVE_PAUSE
+            || now.duration_since(typing.since) >= DRAFT_SAVE_LIMIT
+        {
+            self.persist_input();
+        }
+    }
+
+    /// Saves every draft that changed, at once.
     pub(crate) fn persist_input(&mut self) {
+        // The rewind saves its prompt as the draft before the input shows it.
         if self.restore_in_progress || self.rewind_pending {
             return;
         }
-        let lines = self.input_box.buffer.lines();
-        let draft = self.state.projection.draft().unwrap_or("");
-        if !draft.split('\n').eq(lines.iter().map(String::as_str))
-            && let Some(journal) = self.journal()
-        {
-            let draft = lines.join("\n");
-            journal.set_draft((!draft.is_empty()).then_some(draft));
+        if let Some(journal) = self.journal() {
+            for (chat, draft) in self.unsaved_drafts(&journal.projection()) {
+                journal.set_draft(chat, Some(draft));
+            }
         }
+        self.unsaved_typing = None;
+    }
+
+    fn unsaved_drafts<'a>(
+        &'a self,
+        saved: &'a SessionJournalSnapshot,
+    ) -> impl Iterator<Item = (Option<AgentId>, String)> + 'a {
+        let saved = |chat| saved.draft(chat).unwrap_or_default();
+        let typed = self.input_box.unsaved_draft(saved(self.loaded_chat));
+        let parked = self
+            .parked_inputs
+            .iter()
+            .filter_map(move |(chat, input)| Some((*chat, input.unsaved_draft(saved(*chat))?)));
+        typed
+            .map(|draft| (self.loaded_chat, draft))
+            .into_iter()
+            .chain(parked)
     }
 
     pub(super) fn session_cost(&self) -> Option<f64> {
@@ -132,8 +189,8 @@ impl App {
         draft: String,
     ) {
         self.refresh_session_projection();
-        self.finish_rewind_input(draft);
         let id = agent.id();
+        self.finish_rewind_input(Some(id), draft);
         let Some(&index) = self.agent_chat_index.get(&id) else {
             return;
         };
@@ -166,13 +223,18 @@ impl App {
         );
         self.chats[0].load_messages(display);
         self.fire_restore_items(items);
-        self.finish_rewind_input(draft);
+        self.finish_rewind_input(None, draft);
     }
 
-    fn finish_rewind_input(&mut self, draft: String) {
-        self.refresh_at_ref_labels(&draft);
-        self.input_box.set_input(draft);
-        self.input_box.buffer.move_to_end();
+    /// Another chat may have come to the front while the rewind was saved.
+    fn finish_rewind_input(&mut self, chat: Option<AgentId>, draft: String) {
+        if chat == self.loaded_chat {
+            self.refresh_at_ref_labels(&draft);
+            self.input_box.set_draft(draft);
+        } else if let Some(input) = self.parked_inputs.get_mut(&chat) {
+            self.input_box
+                .with_parked(input, |input| input.set_draft(draft));
+        }
         self.pending_dirty |= Dirty::YES;
     }
 
@@ -201,10 +263,9 @@ impl App {
         if let Some(id) = main.agent_id {
             self.agent_chat_index.insert(id, 0);
         }
-        if let Some(draft) = self.state.projection.draft().map(str::to_owned) {
+        if let Some(draft) = self.state.projection.draft(None).map(str::to_owned) {
             self.refresh_at_ref_labels(&draft);
-            self.input_box.set_input(draft);
-            self.input_box.buffer.move_to_end();
+            self.input_box.set_draft(draft);
         }
 
         let mut children: Vec<_> = view
@@ -592,7 +653,7 @@ mod tests {
         let before = app.session_projection().state.to_vec();
         app.persist_input();
         assert!(app.refresh_session_projection());
-        assert_eq!(app.session_projection().draft(), Some(TRANSCRIPT));
+        assert_eq!(app.session_projection().draft(None), Some(TRANSCRIPT));
         assert_eq!(app.session_projection().state.to_vec(), before);
         assert_eq!(
             app.root_config().thinking,

@@ -57,19 +57,38 @@ pub enum EditKind {
     Single,
 }
 
-/// What the chat input holds besides its text. Undoing a clear or a recall
-/// hands it back.
-pub struct ClearedInput {
+/// A prompt of the history in the input, over the draft typed before it.
+pub struct Recall {
+    pub prompt: Arc<Prompt>,
+    pub draft: TextBuffer,
     pub images: Vec<ImageSource>,
-    pub recalled: Option<Arc<Prompt>>,
-    pub draft: String,
+}
+
+impl Recall {
+    /// Whether `buffer`, which covers the draft, still has the prompt as it was
+    /// sent.
+    pub fn is_untouched_in(&self, buffer: &TextBuffer) -> bool {
+        buffer.holds(self.prompt.text())
+    }
+}
+
+/// What a step took out of the chat input besides text. Undo hands it back.
+pub enum Replaced {
+    Cleared {
+        images: Vec<ImageSource>,
+        recalled: Option<Recall>,
+    },
+    /// The prompt shown before another one.
+    Prompt(Arc<Prompt>),
+    /// The prompt that covered the draft, with its edits and undo steps.
+    Cover(Arc<Prompt>, TextBuffer),
 }
 
 /// The text and cursor from before an edit.
 struct UndoStep {
     lines: Vec<String>,
     cursor: (usize, usize),
-    cleared: Option<ClearedInput>,
+    replaced: Option<Replaced>,
 }
 
 pub struct TextBuffer {
@@ -181,18 +200,18 @@ impl TextBuffer {
         self.last_edit = Some(kind);
     }
 
-    /// Swaps the whole text as one undo step, which keeps `cleared` for
+    /// Swaps the whole text as one undo step, which keeps `replaced` for
     /// [`Self::undo`].
-    pub fn replace_undoable(&mut self, text: &str, cleared: ClearedInput) {
-        self.push_undo(self.undo_step(Some(cleared)));
+    pub fn replace_undoable(&mut self, text: &str, replaced: Replaced) {
+        self.push_undo(self.undo_step(Some(replaced)));
         self.replace_text(text, 0);
     }
 
-    fn undo_step(&self, cleared: Option<ClearedInput>) -> UndoStep {
+    fn undo_step(&self, replaced: Option<Replaced>) -> UndoStep {
         UndoStep {
             lines: self.lines.clone(),
             cursor: self.position(),
-            cleared,
+            replaced,
         }
     }
 
@@ -227,20 +246,25 @@ impl TextBuffer {
 
     /// Takes back the last step, `None` when there is none. The inner value is
     /// what [`Self::replace_undoable`] kept in that step.
-    pub fn undo(&mut self) -> Option<Option<ClearedInput>> {
+    pub fn undo(&mut self) -> Option<Option<Replaced>> {
         let UndoStep {
             lines,
             cursor: (y, x),
-            cleared,
+            replaced,
         } = self.undo.pop_back()?;
         self.replace_lines(lines);
         self.set_cursor(y, x);
-        Some(cleared)
+        Some(replaced)
     }
 
     pub fn forget_undo(&mut self) {
         self.undo.clear();
         self.last_edit = None;
+    }
+
+    /// Whether `text` is what [`Self::value`] would build.
+    pub fn holds(&self, text: &str) -> bool {
+        text.split('\n').eq(self.lines.iter().map(String::as_str))
     }
 
     pub fn value(&self) -> String {

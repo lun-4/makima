@@ -1,6 +1,7 @@
 local llama_cpp = require("providers.llama_cpp")
 local local_server = require("providers.local_server")
 local t = require("makima.test_helpers")
+local thinking = require("providers.thinking")
 
 local HOST = "http://box:8080"
 local DEFAULT = llama_cpp.DEFAULT_CONTEXT
@@ -85,7 +86,13 @@ t.case("discovery_reads_props_then_models", function()
   t.eq(ctx.requests[1].headers.Authorization, "Bearer k")
   t.eq(ctx.requests[2].url, HOST .. "/v1/models")
   t.same(models, {
-    { id = "m", context_window = 2048, supports_thinking = true, pricing = local_server.PRICING_FREE },
+    {
+      id = "m",
+      context_window = 2048,
+      supports_thinking = true,
+      thinking_levels = thinking.levels(thinking.dialects.tokens),
+      pricing = local_server.PRICING_FREE,
+    },
   })
 end)
 

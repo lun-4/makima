@@ -12,6 +12,7 @@ use super::views::spawn_child_chat;
 use super::*;
 use crate::app::UNKNOWN_PROMPT_ERR;
 use crate::components::key;
+use crate::components::keybindings::key as kb;
 
 const HISTORY_PLUGIN: &str = "history";
 const SCREEN_WIDTH: u16 = 80;
@@ -167,6 +168,34 @@ fn a_deleted_prompt_is_gone_from_every_tab_and_the_store() {
             .map(|entry| entry.text.clone())
             .collect();
         assert_eq!(left, ["a", "b"]);
+    });
+}
+
+#[test_case(KeyCode::Up, "a" ; "older")]
+#[test_case(KeyCode::Down, "b" ; "newer")]
+fn a_prompt_deleted_under_a_parked_chat_keeps_its_text_and_place(step: KeyCode, next: &str) {
+    const DELETED: &str = "deleted";
+    with_tabs(&["a", DELETED, "b"], |event_loop| {
+        let id = listed_id(event_loop, DELETED);
+        event_loop.handle_input(Event::Paste(DRAFT.into()));
+        press(event_loop, 0, KeyCode::Up);
+        assert_eq!(press(event_loop, 0, KeyCode::Up), DELETED);
+        spawn_child_chat(event_loop);
+        assert_eq!(input(event_loop, 0), "");
+
+        assert_eq!(remove(event_loop, id), Ok(true));
+        event_loop.sessions[0]
+            .app
+            .run_builtin(BuiltinAction::PrevChat);
+
+        assert_eq!(input(event_loop, 0), DELETED);
+        assert_eq!(press(event_loop, 0, step), next);
+        for expected in [DELETED, "b", DRAFT] {
+            event_loop.sessions[0]
+                .app
+                .update(Msg::Key(kb::UNDO.to_key_event()));
+            assert_eq!(input(event_loop, 0), expected);
+        }
     });
 }
 

@@ -136,6 +136,7 @@ pub enum Action {
         submission: Submission,
     },
     ShellCommand {
+        agent: Option<AgentId>,
         submission: Submission,
         command: String,
         visible: bool,
@@ -452,6 +453,7 @@ pub(crate) fn test_model() -> makima_providers::Model {
         tier: makima_providers::ModelTier::Medium,
         tool_examples: None,
         thinking_support: Some(makima_providers::ThinkingSupport::Yes),
+        thinking_levels: None,
         vision: Some(true),
         image_limits: makima_providers::ImageLimits::default(),
         fast_support: None,
@@ -460,6 +462,7 @@ pub(crate) fn test_model() -> makima_providers::Model {
         max_output_tokens: Some(8192),
         context_window: TEST_CONTEXT_WINDOW,
         free: false,
+        provider_data: None,
     }
 }
 

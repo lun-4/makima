@@ -305,7 +305,7 @@ impl ModelPicker {
         let draft = self.draft.as_ref()?;
         let model = self.highlighted_model()?;
         if draft.current.model == *model {
-            Some(draft.current_capabilities)
+            Some(draft.current_capabilities.clone())
         } else {
             self.capabilities.get(model)
         }
@@ -417,13 +417,15 @@ impl ModelPicker {
         }
     }
 
-    /// Steps through "use current" (empty) followed by the presets.
+    /// Steps through "use current" (empty) followed by the model's presets.
     fn cycle_option(&mut self, option: ModelOption, backward: bool) {
+        let presets = self
+            .highlighted_capabilities()
+            .map_or_else(Vec::new, |capabilities| capabilities.presets(option));
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
         let value = draft.editor(option).value();
-        let presets = option.presets();
         let count = presets.len() + 1;
         let position = if value.is_empty() {
             Some(0)
@@ -548,7 +550,7 @@ impl ModelPicker {
         &self,
         draft: &Draft,
         option: ModelOption,
-        capabilities: ModelCapabilities,
+        capabilities: &ModelCapabilities,
     ) -> Line<'static> {
         let t = theme::current();
         let value = draft.editor(option).value();
@@ -587,7 +589,7 @@ impl ModelPicker {
         };
         let t = theme::current();
         let capabilities = self.highlighted_capabilities();
-        let mut lines: Vec<Line<'static>> = match capabilities {
+        let mut lines: Vec<Line<'static>> = match &capabilities {
             Some(capabilities) => self
                 .visible_options()
                 .into_iter()
@@ -741,7 +743,7 @@ mod tests {
     use crate::components::key;
     use crate::components::keybindings::key as kb;
     use crate::model_capabilities::ModelCapabilityCache;
-    use crate::model_capabilities::test_support::{THINKING_ONLY, seeded};
+    use crate::model_capabilities::test_support::{ALL_OPTIONS, THINKING_ONLY, high_only, seeded};
     use crate::model_id;
     use crate::repaint::Dirty;
     use arc_swap::ArcSwapOption;
@@ -771,10 +773,6 @@ mod tests {
     const FIRST_GENERATED: &str = "zai/model-00";
     const INVALID: &str = "not-a-value";
     const SAME_SIZED_LIST: &str = "a republished list of the same length is still a new list";
-    const ALL_OPTIONS: ModelCapabilities = ModelCapabilities {
-        thinking: ThinkingSupport::Yes,
-        fast: true,
-    };
 
     #[test_case(false; "wheel")]
     #[test_case(true; "absolute")]
@@ -1160,6 +1158,21 @@ mod tests {
     }
 
     #[test]
+    fn cycling_offers_only_the_levels_of_the_model() {
+        let mut picker = picker(test_models());
+        picker.open(
+            current(CURRENT),
+            high_only(),
+            &ModelSelectionPatch::default(),
+        );
+        picker.handle_key(key(KeyCode::Tab));
+        for expected in ["off", "high", ""] {
+            picker.handle_key(key(KeyCode::Down));
+            assert_eq!(editor(&picker, ModelOption::Thinking), expected);
+        }
+    }
+
+    #[test]
     fn space_reported_with_shift_cycles_option() {
         let mut picker = picker(test_models());
         open(&mut picker, CURRENT);
@@ -1217,7 +1230,7 @@ mod tests {
         let mut picker = picker(test_models());
         let required = ModelCapabilities {
             thinking: ThinkingSupport::Required,
-            fast: false,
+            ..THINKING_ONLY
         };
         picker.open(current(CURRENT), required, &ModelSelectionPatch::default());
         assert!(render(&mut picker, 120, 24).contains("off uses minimal effort"));

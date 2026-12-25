@@ -1146,6 +1146,78 @@ fn new_session_is_listed_once_it_has_a_message(holding: Holding, listed: bool) {
     });
 }
 
+#[test_case(|event_loop| { event_loop.set_focused(1); None }; "tab_change")]
+#[test_case(|event_loop| Some(event_loop.remove_runtime(0)); "tab_close")]
+#[test_case(|event_loop| { event_loop.store_drafts(); None }; "suspend")]
+fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>) -> Option<SessionRuntime>) {
+    const DRAFT: &str = "typed a moment ago";
+    with_saved_event_loop(|event_loop| {
+        let id = event_loop.sessions[0].id();
+        let (spare, _) = event_loop.blank_seed(None);
+        let spare = event_loop.ctx.spawn_active_runtime(spare).unwrap();
+        event_loop.push_runtime(spare);
+        let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+        event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
+
+        let closed = leave(event_loop);
+
+        assert_eq!(manager.journal().projection().draft(None), Some(DRAFT));
+        smol::block_on(manager.journal().flush()).unwrap();
+        let saved = AppSession::load(id, &event_loop.ctx.storage).unwrap();
+        assert_eq!(saved.meta.input_draft.as_deref(), Some(DRAFT));
+        closed.into_iter().for_each(release_runtime);
+    });
+}
+
+/// The last keys before a reload are in no log yet.
+#[test]
+fn reload_keeps_the_draft_of_every_chat() {
+    const ROOT_DRAFT: &str = "for the root";
+    const CHILD_DRAFT: &str = "for the child";
+    const CHILD_NAME: &str = "drafting child";
+    let mut harness = RuntimeHarness::new();
+    let runtime = harness.runtime(harness.session());
+    let (manager, root) = runtime.handles.manager_and_root();
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    let root = manager.lookup(root).unwrap();
+    let config = (*root.effective_config().unwrap().unwrap()).clone();
+    let child = smol::block_on(manager.spawn_child_trusted_with_config(
+        &root,
+        config,
+        AgentMetadata {
+            transcript_key: Some(CHILD_NAME.into()),
+            ..Default::default()
+        },
+        Vec::new(),
+        None,
+        |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(ForwardedCommandBackend)),
+    ))
+    .unwrap()
+    .id();
+    event_loop.sync_orchestration();
+    event_loop.handle_input(Event::Paste(ROOT_DRAFT.into()));
+    select_child_chat(&mut event_loop, child, CHILD_NAME);
+    event_loop.handle_input(Event::Paste(CHILD_DRAFT.into()));
+    event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
+    let tabs = event_loop.shutdown().tabs;
+
+    let temp_dir = mem::replace(&mut harness._temp_dir, tempfile::tempdir().unwrap());
+    let harness = RuntimeHarness::in_dir(temp_dir, PermissionsConfig::default());
+    let ctx = harness.ctx();
+    let model = ctx.model_slot.load().model.clone();
+    let (mut runtimes, _) =
+        startup::open_runtimes(ctx, StartupSessions::Reload(tabs), &model, None).unwrap();
+    let mut runtime = runtimes.pop().unwrap();
+    runtime.activate_deferred();
+    let app = &mut runtime.app;
+    assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
+    app.active_chat = app.agent_chat_index[&child];
+    app.sync_focused_queue();
+    assert_eq!(app.input_box.buffer.value(), CHILD_DRAFT);
+    release_runtime(runtime);
+}
+
 /// A reload opens a tab that was never saved again as it was.
 #[test]
 fn reload_keeps_an_unsaved_tab() {

@@ -14,10 +14,11 @@ const CANCELLED_STATUS: &str = "cancelled";
 
 /// The model a live agent runs on: its prepared model always resolves.
 pub(crate) fn model_report(config: &EffectiveAgentConfig) -> ModelReport {
-    ModelReport::Resolved(Model::clone(&config.model).resolve(ModelSettings {
+    let settings = ModelSettings {
         thinking: config.thinking,
         fast: config.fast,
-    }))
+    };
+    ModelReport::Resolved(Box::new(Model::clone(&config.model).resolve(settings)))
 }
 
 pub(crate) fn selection_json(config: &EffectiveAgentConfig) -> JsonValue {

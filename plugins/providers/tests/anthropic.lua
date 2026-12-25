@@ -157,14 +157,12 @@ t.case("build_request", function()
 end)
 
 t.case("the_binding_setting_never_joins_thinking_that_is_off", function()
-  local off = { thinking = { type = "disabled" } }
+  local off = { thinking = { type = "disabled" }, messages = {} }
   anthropic.drop_stale_thinking(off)
-  t.same(off, { thinking = { type = "disabled" } })
-  for _, thinking in ipairs({ false, { type = "adaptive" } }) do
-    local body = { thinking = thinking or nil }
-    anthropic.drop_stale_thinking(body)
-    t.same(body.thinking, { type = "adaptive", block_binding = { prefix_mismatch_behavior = "drop_block" } })
-  end
+  t.same(off, { thinking = { type = "disabled" }, messages = {} })
+  local on = { thinking = { type = "adaptive" } }
+  anthropic.drop_stale_thinking(on)
+  t.same(on.thinking, { type = "adaptive", block_binding = { prefix_mismatch_behavior = "drop_block" } })
 end)
 
 local function posted(messages, responses)
@@ -204,11 +202,33 @@ t.case("unknown_window_falls_back", function()
   t.same(body.thinking, { type = "enabled", budget_tokens = FALLBACK_HIGH_BUDGET })
 end)
 
+t.case("off_is_said_only_to_a_model_that_takes_it", function()
+  local disabled, adaptive = { type = "disabled" }, { type = "adaptive", display = "summarized" }
+  for id, sent in pairs({
+    ["claude-sonnet-4-5"] = false,
+    ["claude-opus-4-8"] = false,
+    ["claude-opus-latest"] = false,
+    ["claude-opus-5"] = disabled,
+    ["claude-sonnet-5-20260630"] = disabled,
+    ["claude-haiku-5-5"] = disabled,
+    ["claude-opus-5-5"] = adaptive,
+    ["us.anthropic.claude-sonnet-5-6"] = adaptive,
+    ["claude-fable-5"] = adaptive,
+    ["claude-haiku-6"] = adaptive,
+  }) do
+    local body = anthropic.build_body(request(id, { kind = "off" }))
+    t.same(body.thinking or false, sent, id)
+    t.eq(body.output_config, nil, id)
+  end
+end)
+
 t.case("adaptive_models_send_effort", function()
   for _, case in ipairs({
-    { { kind = "off" }, nil, nil },
+    { { kind = "off" }, { type = "disabled" }, nil },
     { { kind = "adaptive" }, { type = "adaptive", display = "summarized" }, nil },
-    { { kind = "effort", level = "xhigh" }, { type = "adaptive", display = "summarized" }, { effort = "high" } },
+    { { kind = "effort", level = "minimal" }, { type = "adaptive", display = "summarized" }, { effort = "low" } },
+    { { kind = "effort", level = "xhigh" }, { type = "adaptive", display = "summarized" }, { effort = "xhigh" } },
+    { { kind = "effort", level = "max" }, { type = "adaptive", display = "summarized" }, { effort = "max" } },
     { { kind = "budget", tokens = 1500 }, { type = "adaptive", display = "summarized" }, { effort = "low" } },
   }) do
     local body = anthropic.build_body(request("claude-opus-5", case[1]))

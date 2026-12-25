@@ -3,6 +3,7 @@ local codec = require("providers.anthropic")
 local http = require("providers.http")
 local stale = require("tests.support.stale_thinking")
 local t = require("makima.test_helpers")
+local thinking = require("providers.thinking")
 
 local KEY_ENV = "ANTHROPIC_API_KEY"
 local ORIGIN = "https://api.anthropic.com"
@@ -191,23 +192,56 @@ t.case("fast_mode_only_on_capable_models", function()
   end
 end)
 
--- With thinking off, `adaptive` is what these models do without the field, and
--- no `display` keeps the summary away.
 t.case("the_api_drops_thinking_that_a_changed_prefix_outdated", function()
-  for _, id in ipairs({ "claude-opus-5-6", "claude-sonnet-5-6-1m", "claude-haiku-5-5", "claude-opus-7" }) do
+  local dropping = { type = "adaptive", display = "summarized", block_binding = DROP_BLOCK }
+  local disabled = { type = "disabled" }
+  for id, off in pairs({
+    ["claude-opus-5-6"] = dropping,
+    ["claude-sonnet-5-6-1m"] = dropping,
+    ["claude-haiku-5-5"] = disabled,
+    ["claude-opus-7"] = dropping,
+  }) do
     local sent = stream({ [KEY_ENV] = "k" }, id)
     t.eq(header(sent.headers, "anthropic-beta"), BINDING_BETA, id)
-    t.same(makima.json.decode(sent.body).thinking, { type = "adaptive", block_binding = DROP_BLOCK }, id)
+    t.same(makima.json.decode(sent.body).thinking, off, id)
     sent = stream({ [KEY_ENV] = "k" }, id, { thinking = { kind = "effort", level = "low" } })
     local body = makima.json.decode(sent.body)
-    t.same(body.thinking, { type = "adaptive", display = "summarized", block_binding = DROP_BLOCK }, id)
+    t.same(body.thinking, dropping, id)
     t.same(body.output_config, { effort = "low" }, id)
   end
-  for _, id in ipairs({ "claude-opus-5", "claude-opus-4-8", "claude-haiku-4-5" }) do
+  for id, off in pairs({
+    ["claude-opus-5"] = disabled,
+    ["claude-opus-4-8"] = false,
+    ["claude-haiku-4-5"] = false,
+  }) do
     local sent = stream({ [KEY_ENV] = "k" }, id)
     t.eq(header(sent.headers, "anthropic-beta"), nil, id)
-    t.eq(makima.json.decode(sent.body).thinking, nil, id)
+    t.same(makima.json.decode(sent.body).thinking or false, off, id)
   end
+end)
+
+-- The API refuses `block_binding` beside `disabled`, and stale thinking without
+-- it, so none may go back.
+t.case("thinking_turned_off_sends_no_earlier_thinking_back", function()
+  local function sent(setting)
+    local extra = { messages = stale.messages(), thinking = setting }
+    return makima.json.decode(stream({ [KEY_ENV] = "k" }, "claude-haiku-5-5", extra).body)
+  end
+  local off = sent({ kind = "off" })
+  t.same(off.thinking, { type = "disabled" })
+  t.eq(#off.messages[2].content, 1)
+  t.eq(off.messages[2].content[1].type, "tool_use")
+  t.eq(#sent({ kind = "effort", level = "low" }).messages[2].content, 3)
+end)
+
+t.case("a_level_change_keeps_what_the_api_checks_thinking_against", function()
+  local function checked(level)
+    local extra = { messages = stale.messages(), thinking = { kind = "effort", level = level } }
+    local body = makima.json.decode(stream({ [KEY_ENV] = "k" }, "claude-opus-5-6", extra).body)
+    t.same(body.output_config, { effort = level })
+    return { body.system, body.tools, body.messages }
+  end
+  t.same(checked("low"), checked("max"))
 end)
 
 t.case("stale_thinking_is_resent_without_it_where_the_beta_is_not_sent", function()
@@ -421,6 +455,7 @@ t.case("prepare_describes_snapshots_and_unknown_models", function()
     context_window = 1000000,
     max_output_tokens = 128000,
     supports_thinking = true,
+    thinking_levels = thinking.levels(thinking.dialects.tokens, 64000),
     supports_vision = true,
     max_image_edge = 2576,
     max_image_bytes = 7500000,
@@ -440,6 +475,8 @@ t.case("image_limits_follow_the_model_and_the_endpoint", function()
   t.same(limits(api, "claude-sonnet-4-5-20250929"), { 1568, 7500000, 100, 110000000 })
   t.same(limits(api, "claude-opus-4-8"), { 2576, 7500000, 600, 110000000 })
   t.same(limits(BEDROCK_ENV, "claude-opus-4-8"), { 2576, 3750000, 600, 15000000 })
+  t.same(limits(BEDROCK_ENV, "us.anthropic.claude-opus-4-8"), { 2576, 3750000, 600, 15000000 })
+  t.same(limits(BEDROCK_ENV, "anthropic.claude-opus-4-6-v1"), { 1568, 3750000, 600, 15000000 })
 end)
 
 t.case("a_bedrock_id_is_described_as_the_model_it_names", function()

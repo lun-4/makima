@@ -99,9 +99,9 @@ M.def = {
     return model
   end,
   parse_model = M.parse_model,
-  encode = function(body, request)
-    body.reasoning_effort =
-      thinking.effort(request.thinking, thinking.dialects.high_only, thinking.max_budget(request.model))
+  thinking = thinking.dialects.high_only,
+  encode = function(body, request, model)
+    body.reasoning_effort = compat.effort(M.def, request, model)
     M.structure_reasoning(body.messages)
     return { ["x-affinity"] = request.session_id }
   end,

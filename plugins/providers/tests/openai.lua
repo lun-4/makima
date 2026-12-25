@@ -262,9 +262,39 @@ t.case("fast_is_pending_until_the_plan_listing_answers", function()
   assert(result, err)
   t.eq(body(ctx.requests[1]).service_tier, nil)
 
-  assert(fresh.discover(t.provider_ctx({ t.response({ "down" }, { status = 503 }) }, tokens()), {}))
+  fresh.discover(t.provider_ctx({ t.response({ "down" }, { status = 503 }) }, tokens()), {})
   local _, after = fresh.prepare(t.provider_ctx({}, tokens()), unlisted, {})
   t.eq(after.supports_fast, false)
+end)
+
+t.case("a_request_follows_the_plan_listing_that_answers_after_prepare", function()
+  local ctx, instance = prepared({}, { id = "gpt-7-nova" }, tokens(), { responses_sse("ok") })
+  local after = request("gpt-7-nova", { fast = true, thinking = { kind = "effort", level = "max" } })
+  after.model.provider_data = plan_data(true, ACCOUNT, { "low", "max" })
+  assert(instance.stream(ctx, after, t.recorder()))
+  local sent = body(ctx.requests[1])
+  t.eq(sent.service_tier, "priority")
+  t.eq(sent.reasoning.effort, "max")
+end)
+
+-- A login in one tab saves other credentials, and discovery then refreshes the
+-- models of every tab, but only that tab gets a new instance.
+t.case("a_request_goes_out_as_the_account_its_listing_is_for", function()
+  local id = "gpt-7-nova"
+  local ctx, instance = prepared({}, { id = id, provider_data = plan_data(true, ACCOUNT) }, tokens(), {
+    responses_sse("ok"),
+    responses_sse("ok"),
+  })
+  ctx.saved = tokens({ access = "access-2", account_id = OTHER_ACCOUNT })
+  local _, refreshed = spec.prepare(ctx, { id = id, provider_data = plan_data(true, OTHER_ACCOUNT) }, {})
+  t.eq(refreshed.supports_fast, true)
+  local after = request(id, { fast = true })
+  after.model.provider_data = refreshed.provider_data
+  assert(instance.stream(ctx, after, t.recorder()))
+  local sent = ctx.requests[1]
+  t.eq(body(sent).service_tier, "priority")
+  t.eq(header(sent.headers, "authorization"), "Bearer access-2")
+  t.eq(header(sent.headers, "chatgpt-account-id"), OTHER_ACCOUNT)
 end)
 
 t.case("fast_off_keeps_the_body_unchanged", function()
@@ -576,8 +606,18 @@ t.case("discovery_lists_the_account_plan_models", function()
   end
   t.eq(nova.provider_data.account_id, ACCOUNT)
   t.eq(#models, #spec.models + 1)
-  ctx = t.provider_ctx({ t.response({ "down" }, { status = 503 }) }, tokens())
-  t.eq(#assert(spec.discover(ctx, {})), #spec.models)
+end)
+
+-- The host keeps the rows it has when discovery fails, so a session keeps the
+-- plan data its requests are built from.
+t.case("a_failed_plan_listing_is_an_error", function()
+  local ctx = t.provider_ctx({ t.response({ "down" }, { status = 503 }) }, tokens())
+  local models, err = spec.discover(ctx, {})
+  t.eq(models, nil)
+  t.eq(err.status, 503)
+  models, err = spec.discover(t.provider_ctx({ json({ models = {} }) }, tokens()), {})
+  t.eq(models, nil)
+  t.eq(err.message, openai.EMPTY_MODELS_ERROR)
 end)
 
 t.case("discovery_without_a_login_is_no_error", function()
