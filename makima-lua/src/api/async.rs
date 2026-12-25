@@ -127,7 +127,10 @@ fn run(lua: &Lua, r#fn: Function, on_finish: Option<Function>) -> LuaResult<()> 
 /// The callback receives the reason (`"cancelled"` or `"timeout"`) and may
 /// still call `ctx:finish`; the host prefers that reply over the generic
 /// cancelled/timeout error. Mark it `is_error = true` and end it with a
-/// marker, so the model knows the output it gets is cut short.
+/// marker, so the model knows the output it gets is cut short. After a
+/// cancel the host waits up to 5 seconds for your handler to return. Until
+/// then, each further `ctx:finish` replaces the reply before it. A result
+/// you gave before this callback ran is final.
 ///
 /// The callback runs outside your coroutine, so it must not yield. It
 /// fires at most once, immediately if the task is already cancelled. An

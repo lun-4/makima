@@ -8,7 +8,7 @@ use makima_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use makima_agent::session::AnswerRouter;
 use makima_agent::template::{Vars, env_vars_for};
 use makima_agent::tools::hook::{
-    HookCall, HookStage, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
+    HookCall, HookStage, Layers, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
 };
 use makima_agent::tools::offload::OffloadStore;
 #[cfg(unix)]
@@ -37,7 +37,8 @@ use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_lua::test_support::{HANG_GUARD, poll_until_within};
 use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command};
 use makima_lua::test_support::{
-    MAX_INFLIGHT_TOOLS, NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG, RESERVED_STRATEGY_ERROR,
+    MAX_INFLIGHT_TOOLS, NO_OFFLOAD_STORE_MSG, OUTPUT_HELD_BACK, OUTPUT_HOOKED_MSG,
+    RESERVED_STRATEGY_ERROR,
 };
 use makima_lua::{
     PluginError, PluginHost, SessionRequest, UiAction, WARM_TOOL_CAP, WinCommand, WinEvent,

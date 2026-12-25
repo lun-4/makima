@@ -72,6 +72,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub use crate::api::compaction::{RESERVED_STRATEGY_ERROR, UNKNOWN_STRATEGY_ERROR};
 pub use crate::api::util::ctx::{NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG};
 pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
+pub use crate::hook::OUTPUT_HELD_BACK;
 pub use crate::runtime::{COMMAND_HANDLER_UNAVAILABLE, MAX_INFLIGHT_TOOLS};
 
 /// Awaits {future}, failing the test if it outlives [`HANG_GUARD`].

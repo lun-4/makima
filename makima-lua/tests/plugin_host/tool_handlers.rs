@@ -465,6 +465,41 @@ fn handler_lua_error_surfaces_as_tool_error() {
     assert!(err.contains("intentional kaboom"), "got: {err}");
 }
 
+/// A result can come in after the user pressed Esc and before the cancel hook
+/// hears of it. The work is done then, and the hook must not say otherwise. The
+/// handler waits for the cancel without a yield, so its hook runs afterwards.
+#[test]
+fn a_result_before_the_cancel_hook_is_final() {
+    const RESULT: &str = "file deleted";
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let source = format!(
+        r#"makima.api.register_tool({{
+            name = "deletes", description = "ends just as it is cancelled",
+            schema = {MINIMAL_SCHEMA},
+            handler = function(_, ctx)
+                makima.async.on_cancel(function(reason)
+                    ctx:finish({{ llm_output = reason, is_error = true }})
+                end)
+                makima.notify("started")
+                while not ctx:cancelled() do end
+                ctx:finish("{RESULT}")
+            end,
+        }})"#
+    );
+    host.load_source("deletes", &source).unwrap();
+    let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    let (trigger, token) = CancelToken::new();
+    ctx.cancel = token;
+    let call = std::thread::spawn(move || exec_with_ctx(&reg, "deletes", json!({}), &ctx));
+    let started = host.ui_action_rx().recv_timeout(HANG_GUARD);
+    assert!(matches!(started, Ok(UiAction::Notice { .. })));
+
+    trigger.cancel();
+
+    assert_eq!(call.join().unwrap().as_deref(), Ok(RESULT));
+}
+
 #[test]
 fn ctx_finish_called_twice_is_error() {
     let reg = fresh_registry();

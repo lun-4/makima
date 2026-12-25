@@ -280,7 +280,8 @@ can leave it.
 
 **No output gets past its layers.** If the chain itself gives no answer, the call
 fails and the output is held back, since a layer could have taken a key out of
-it. An input goes on as it was.
+it. The same goes for a call that began under a layer whose plugin was unloaded
+before the call ended. An input goes on as it was.
 
 **History keeps the call the model wrote.** The tool header, the permission
 prompt, and the tool result show what ran. If a rewrite changes what the call

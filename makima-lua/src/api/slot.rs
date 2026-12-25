@@ -1,12 +1,12 @@
 use makima_domain::LockExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
-use makima_agent::tools::hook::{OUTPUT_TEXT, stale_fields};
+use makima_agent::tools::hook::{Layers, OUTPUT_TEXT, stale_fields};
 use makima_agent::tools::{HookStage, fields_are_whole};
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Value};
@@ -26,6 +26,7 @@ use crate::runtime::{RUNTIME_ERROR_PREFIX, strip_traceback};
 pub(crate) const HOST_PREFIX: &str = "tool.";
 
 const SEAM: &str = "slot";
+const LAYER_GONE: &str = "the call began under a layer that is gone, of plugin";
 const BAD_ANSWER: &str =
     "it must return a table, nil, or nil plus a reason, and the table of an output needs a text";
 const BAD_OUTPUT: &str = "but an output layer returns nothing, nil and a reason, or a table with a text in valid UTF-8 and, if it keeps `output`, a whole diff";
@@ -116,13 +117,14 @@ impl SlotStore {
     /// anyone writes. Every mutation ends here, so a tool call never reads a
     /// layer a reload took away, or misses one it just added.
     pub fn publish(&self) {
-        let mut stages = StageSets::default();
+        let mut stages = StageLayers::default();
         for (name, entry) in &self.slots {
             if entry.layers.is_empty() {
                 continue;
             }
             if let Some((tool, stage)) = host_slot_target(name) {
-                stages[stage as usize].insert(Arc::from(tool));
+                let plugins = entry.layers.iter().map(|layer| Arc::clone(&layer.plugin));
+                stages[stage as usize].insert(Arc::from(tool), plugins.collect());
             }
         }
         self.layered.0.store(Arc::new(stages));
@@ -152,20 +154,24 @@ impl Default for SlotStore {
     }
 }
 
-type StageSets = [HashSet<Arc<str>>; HookStage::ALL.len()];
+type StageLayers = [HashMap<Arc<str>, Layers>; HookStage::ALL.len()];
 
-/// Which tools have a layer on which stage, keyed by tool rather than by slot
+/// Who has a layer on which stage of a tool, keyed by tool rather than by slot
 /// name so the check every tool call makes costs one atomic load and one
 /// lookup, with nothing formatted and nothing allocated.
 ///
 /// Owned by the runtime that created the [`SlotStore`], so two plugin hosts in
 /// one process each answer for their own layers.
 #[derive(Default)]
-pub struct LayeredTools(ArcSwap<StageSets>);
+pub struct LayeredTools(ArcSwap<StageLayers>);
 
 impl LayeredTools {
-    pub fn wraps(&self, tool: &str, stage: HookStage) -> bool {
-        self.0.load()[stage as usize].contains(tool)
+    pub fn layers(&self, tool: &str, stage: HookStage) -> Layers {
+        let stages = self.0.load();
+        stages[stage as usize]
+            .get(tool)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -612,17 +618,21 @@ pub(crate) fn host_slot_target(slot: &str) -> Option<(&str, HookStage)> {
 ///
 /// `None` means nothing ran, which the identity default handing back `args`
 /// would not say: the caller has to leave the value alone rather than report a
-/// rewrite.
+/// rewrite. A plugin in {promised} that has no layer by now is an error, since
+/// nobody else knows what it would have taken out.
 pub(crate) async fn run_host_chain(
     lua: &Lua,
     name: &str,
     value: &JsonValue,
     args: MultiValue,
+    promised: &[Arc<str>],
     allow_layer: &dyn Fn(&str) -> Result<(), String>,
 ) -> LuaResult<Option<MultiValue>> {
-    let Some((_, layers)) = slot_snapshot(lua, None, name) else {
-        return Ok(None);
-    };
+    let layers = slot_snapshot(lua, None, name).map_or_else(Arc::default, |(_, layers)| layers);
+    let has_layer = |plugin: &&Arc<str>| layers.iter().any(|layer| layer.plugin == **plugin);
+    if let Some(plugin) = promised.iter().find(|plugin| !has_layer(plugin)) {
+        return Err(mlua::Error::runtime(format!("{LAYER_GONE} '{plugin}'")));
+    }
     let host = host_slot_target(name).map(|(_, stage)| {
         Arc::new(HostSlot {
             stage,
@@ -971,7 +981,7 @@ mod tests {
             .finish();
 
         tracing::subscriber::with_default(subscriber, || {
-            smol::block_on(run_host_chain(&lua, &slot, &value, args, &|_| Ok(()))).unwrap()
+            smol::block_on(run_host_chain(&lua, &slot, &value, args, &[], &|_| Ok(()))).unwrap()
         });
 
         let log = String::from_utf8(log.0.lock_unpoisoned().clone()).unwrap();
@@ -994,13 +1004,17 @@ mod tests {
             .slots
             .insert("myplugin.render".into(), entry(&lua, "owner", &["a"]));
         store.publish();
-        assert!(layered.wraps("bash", HookStage::Input));
-        assert!(!layered.wraps("bash", HookStage::Output));
-        assert!(!layered.wraps("myplugin.render", HookStage::Input));
+        assert_eq!(*layered.layers("bash", HookStage::Input), [Arc::from("a")]);
+        assert!(layered.layers("bash", HookStage::Output).is_empty());
+        assert!(
+            layered
+                .layers("myplugin.render", HookStage::Input)
+                .is_empty()
+        );
 
         store.clear_plugin("a");
         assert!(
-            !layered.wraps("bash", HookStage::Input),
+            layered.layers("bash", HookStage::Input).is_empty(),
             "the index drops with the plugin that registered the layer"
         );
     }

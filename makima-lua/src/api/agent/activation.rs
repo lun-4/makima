@@ -65,13 +65,27 @@ impl InvocationGuard {
     }
 
     pub(super) fn validate(&self, lua: &Lua) -> Result<(), String> {
+        self.check(lua, crate::runtime::TaskCell::is_live)
+    }
+
+    /// Whether the invocation may take the result of a call it made. A cancelled
+    /// one still may, to clean up: the call hands back what it did until then.
+    pub(super) fn validate_result(&self, lua: &Lua) -> Result<(), String> {
+        self.check(lua, |cell| cell.scope_alive)
+    }
+
+    fn check(
+        &self,
+        lua: &Lua,
+        valid: impl FnOnce(&crate::runtime::TaskCell) -> bool,
+    ) -> Result<(), String> {
         let task = self
             .task
             .upgrade()
             .ok_or(AgentApiError::InvocationExpired)?;
         {
             let cell = crate::runtime::lock_cell(&task);
-            if !cell.is_live() {
+            if !valid(&cell) {
                 return Err(AgentApiError::InvocationExpired.into());
             }
         }
