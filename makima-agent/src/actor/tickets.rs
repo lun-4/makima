@@ -132,6 +132,9 @@ struct Shared {
     outcome: Mutex<Option<TurnOutcome>>,
     /// Input that did not come from the user joined this turn.
     joined_by_others: AtomicBool,
+    /// A message joined this turn while it was live, so its sender waits for
+    /// the end of a turn that it did not start.
+    end_awaited: AtomicBool,
     event: Event,
 }
 
@@ -217,6 +220,14 @@ impl TurnTicket {
         if *origin != TurnOrigin::User {
             self.shared.joined_by_others.store(true, Ordering::Release);
         }
+    }
+
+    pub(crate) fn await_end(&self) {
+        self.shared.end_awaited.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn end_awaited(&self) -> bool {
+        self.shared.end_awaited.load(Ordering::Acquire)
     }
 
     /// Whether only the user knows of this turn: it never ran, and nobody

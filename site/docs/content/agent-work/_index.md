@@ -17,11 +17,11 @@ An open agent without a running instance is dormant. Loading a session restores 
 
 ### Restart
 
-When a saved session is reopened after a quit or crash, unfinished turns continue by default, including the root turn and any subagent turns. A queued `/compact` keeps its place in the queue. Messages held after an error stay in the queue until the user sends another message or cancels them. Makima requests a reply again if it was cut off while streaming. A resumable tool call runs or waits again. For example, `question` asks again and `task_wait` resumes waiting. For other in-flight calls, Makima sends the model this result instead of retrying the call:
+When a saved session is reopened after a quit or crash, unfinished turns continue by default, including the root turn and any subagent turns. A queued `/compact` keeps its place in the queue. Messages held after an error stay in the queue until the user sends another message or cancels them. Makima requests a reply again if it was cut off while streaming. A reply that was complete is kept and not requested again: a subagent that had answered and was waiting for its own subagents goes on waiting, and its parent gets the answer. A resumable tool call runs or waits again. For example, `question` asks again and `task_wait` resumes waiting. For other in-flight calls, Makima sends the model this result instead of retrying the call:
 
 > This tool call was interrupted when makima stopped. It may have partly run. Check the current state before retrying, then continue your task.
 
-`MAKIMA_CONTINUE_ALL_AGENTS` defaults to `1`. Set it to `0` to record unfinished turns as `Interrupted` and drop queued compactions instead. This setting does not discard held messages. When turns continue, Makima shows `continuing N interrupted turns (set MAKIMA_CONTINUE_ALL_AGENTS=0 to stop this)`. When background calls were interrupted, the same line says `background calls interrupted: N (their agents are told in their next turn)`. [Background calls](#background-calls) explains what the agents see. A subagent that cannot continue reports the reason to its parent. If the saved root mode cannot be restored, Makima warns, switches to read-only mode, and waits for input instead of resuming the root turn automatically.
+`MAKIMA_CONTINUE_ALL_AGENTS` defaults to `1`. Set it to `0` to record unfinished turns as `Interrupted` and drop queued compactions instead. This setting does not discard held messages, and it holds the messages that an unfinished turn of the main agent had not taken yet. When turns continue, Makima shows `continuing N interrupted turns (set MAKIMA_CONTINUE_ALL_AGENTS=0 to stop this)`. When background calls were interrupted, the same line says `background calls interrupted: N (their agents are told in their next turn)`. [Background calls](#background-calls) explains what the agents see. A subagent that cannot continue reports the reason to its parent. If the saved root mode cannot be restored, Makima warns, switches to read-only mode, and waits for input instead of resuming the root turn automatically.
 
 Pending child reports keep their delivery state. A report the parent already read is not delivered again. Reading a saved transcript or result does not rerun its turn.
 
@@ -40,6 +40,8 @@ A tool call is saved when it starts and when it ends, and so is each call that `
 An older version of Makima refuses to open a session that has such records.
 
 If a write fails, the terminal UI shows an unsaved warning. Makima keeps the records in memory and retries while agents keep working. If any records remain unsaved at quit, Makima warns before exiting. Unsaved records may be lost on exit or crash.
+
+One saved record holds at most 63 MiB, of which 32 MiB can be images. Makima saves larger images in a smaller size. Editing a file of more than about 20 MiB can pass that, because the record of an edit holds the file before and after the change. Makima then saves a note with the size in place of the longest text, or of both versions of the file. The running session keeps everything, so you see the note only after you open the session again.
 
 ## Rewind
 
@@ -74,7 +76,7 @@ A queued configuration change, working-directory change, control operation, or e
 
 Acceptance does not mean the model has received the message. A pending message can be recalled or removed before consumption. Removing one message does not cancel its turn or other messages in that turn. A message that waits for its own turn, for example after a mode change or behind `/compact`, can be removed until that turn starts. The mode change stays. If it is too late, Makima says so. The output of a `!` command that the removed message would have carried waits for the next message you send; messages already in the queue do not get it. A stale queue selection cannot remove a different message after consumption. Queue limits reject further input without cancelling accepted work.
 
-In the TUI, a failed turn or compaction holds the agent's queued user messages. They stay visible in the queue. The next message releases them in order and starts a separate turn behind them. Cancelling the agent discards the held messages.
+If a turn fails, messages that had joined it stay in the conversation, and the next request includes them. In the TUI, a failed turn or compaction also holds the agent's queued user messages. They stay visible in the queue. The next message releases them in order and starts a separate turn behind them. Cancelling the agent discards the held messages.
 
 ## Isolated questions
 
@@ -90,19 +92,19 @@ Reset and new-session operations remain session-wide. The Lua `makima.session.*`
 
 ## Cancellation
 
-UI cancellation stops the viewed agent's current work and removes its ordinary messages already pending when cancellation is accepted. Descendants, siblings, pending child reports, queued configuration and control operations, and later messages survive. If no work is active, cancellation clears only pending ordinary messages. A subagent reports its cancelled turn to its parent, but not your messages that never ran.
+UI cancellation stops the viewed agent's current work and removes its ordinary messages already pending when cancellation is accepted. Descendants, siblings, pending child reports, queued configuration and control operations, and later messages survive. If no work is active, cancellation clears only pending ordinary messages. A continuation that has not started yet also survives, with the messages that other agents sent to it. A subagent reports its cancelled turn to its parent, but not your messages that never ran.
 
 Cancelling a managed turn through `ticket:cancel` also closes the child subtrees that turn delegated. UI cancellation does not close those children. Explicit close through `task_despawn` or `agent:close` permanently closes the selected agent and its descendants without retiring their durable identities. Children created by trusted plugin handlers have independent ownership; unrelated turn cancellation does not close them, but explicit close or revoking the plugin does.
 
 ## Child reports and completion
 
-The main agent may finish while its children run. A subagent waits for children that report to it before completing, subject to execution limits. This completion rule does not change how it accepts messages.
+The main agent may finish while its children run. A subagent waits for children that report to it before completing, subject to execution limits. It does not wait for messages that a child [holds](#messages-and-turns), since they start only when another message releases them. If that happens after it has completed, their report arrives as a late one. This completion rule does not change how it accepts messages.
 
 A subagent spawned with an `output_schema` must end each turn with a valid structured report. Consuming new instructions invalidates earlier reports and captured results, so only a fresh report satisfies completion. Child observations do not invalidate reports.
 
 Child reports are internal observations, not user instructions. An active parent receives them after outstanding tool results and before its next eligible model request. Queued work can consume pending reports at that boundary. When no earlier queued work remains, an idle parent receives a bounded batch in a new turn, called a continuation. The runtime does not start a separate turn for every report in that batch.
 
-Late reports can resume an idle or locally cancelled parent. A continuation has a new turn ID and result. It can report that result once to its own parent. Earlier completed or cancelled results stay unchanged. Reports travel only from child to parent, and an acknowledged report does not start another continuation.
+Late reports can resume an idle or locally cancelled parent. A continuation has a new turn ID and result. It can report that result once to its own parent. Earlier completed or cancelled results stay unchanged. Reports travel only from child to parent, and an acknowledged report does not start another continuation. A message you send during a continuation joins it, as it would join any other turn.
 
 A failed continuation keeps reports it has not consumed, without retrying automatically. Explicit work or a newly completed child turn can trigger recovery. Cancellation also preserves pending reports and allows a later continuation. Recorded pending reports survive a restart with their delivery state.
 

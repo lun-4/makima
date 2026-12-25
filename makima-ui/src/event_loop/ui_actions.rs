@@ -1,8 +1,8 @@
 use makima_agent::SubmitWhen;
 use makima_agent::actor::TurnAdmissionOptions;
-use makima_agent::{AgentInput, TurnOrigin, TurnProvenance};
+use makima_agent::{AgentInput, AgentRef, TurnOrigin, TurnProvenance};
 use makima_lua::ui_sink::UiSink;
-use makima_lua::{NoticeLevel, UiAction};
+use makima_lua::{BuiltinAction, NoticeLevel, UiAction, WinEvent};
 
 use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
@@ -102,24 +102,35 @@ impl UiSink for EventLoop<'_> {
                 let _ = reply_tx.send(code);
             }
             UiAction::OpenListPicker {
+                target,
                 id,
                 items,
                 config,
                 reply_tx,
             } => {
-                self.focused_app()
-                    .lua_picker
-                    .open(id, items, config, reply_tx);
+                if let Some(index) = self.action_tab(target.as_ref()) {
+                    let picker = &mut self.sessions[index].app.lua_picker;
+                    picker.open(id, items, config, reply_tx);
+                    picker.awaited = target.is_some();
+                }
             }
             UiAction::OpenWin {
+                target,
                 buf,
                 config,
                 focus,
                 event_tx,
                 cmd_rx,
             } => {
-                let app = self.focused_app();
+                let Some(index) = self.action_tab(target.as_ref()) else {
+                    let _ = event_tx.try_send(WinEvent::Close);
+                    return;
+                };
+                let app = &mut self.sessions[index].app;
                 app.handle_open_win(buf, config, focus, event_tx, cmd_rx);
+                if focus && target.is_some() {
+                    app.float_mgr.await_newest();
+                }
                 // An active (non-deferred) ask rings now; a deferred one rings
                 // on promotion. Draining here keeps the active path immediate.
                 if app.take_pending_bell() {
@@ -151,10 +162,36 @@ impl UiSink for EventLoop<'_> {
                 let _ = reply_tx.send(self.recall_prompt(target.as_ref(), id));
             }
             UiAction::RemoveInputHistory { id, reply_tx } => self.remove_prompt(id, reply_tx),
-            UiAction::Builtin { action, anchor } => {
-                let actions = self.focused_app().run_anchored_builtin(action, anchor);
-                self.dispatch(self.focused, actions);
+            UiAction::Builtin {
+                target,
+                action,
+                anchor,
+            } => {
+                if let Some(index) = self.action_tab(target.as_ref()) {
+                    let app = &mut self.sessions[index].app;
+                    let actions = match action {
+                        BuiltinAction::PlanSubmit => app.submit_plan(target.as_ref()),
+                        _ => app.run_anchored_builtin(action, anchor),
+                    };
+                    self.dispatch(index, actions);
+                }
             }
         }
+    }
+}
+
+impl EventLoop<'_> {
+    /// The tab {target} asked from, or the tab on screen when no agent asked.
+    /// `None` once the tab of the agent is closed or replaced: the user would
+    /// take what opens elsewhere for a request of another agent.
+    fn action_tab(&self, target: Option<&AgentRef>) -> Option<usize> {
+        let Some(target) = target else {
+            return Some(self.focused);
+        };
+        self.target_runtime_index(target)
+            .inspect_err(
+                |error| tracing::debug!(agent = %target.id(), %error, "plugin action dropped"),
+            )
+            .ok()
     }
 }

@@ -13,7 +13,7 @@ use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
 use makima_providers::test_util::noise_image;
-use makima_providers::{ContentBlock, ImageSource, Message, TokenUsage, compress_image};
+use makima_providers::{ContentBlock, ImageSource, Message, Role, TokenUsage, compress_image};
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointError;
 use makima_storage::session_lock::{self, LockBeat, STALE_AFTER};
@@ -461,8 +461,9 @@ fn plain_appends_retry_past_attempt_limit(error: StoreError) {
     });
 }
 
+/// Nothing is left to cut from a small record, so the store is broken.
 #[test]
-fn oversized_append_fails_without_retrying() {
+fn small_append_refused_as_too_large_ends_the_writer() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
         let session = stored_session(tmp.path());
@@ -479,6 +480,104 @@ fn oversized_append_fails_without_retrying() {
         assert!(error.message.contains(&too_large.to_string()), "{error:?}");
         assert!(writer.append(vec![output("later")]).await.is_err());
         assert_eq!(appends.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// Appends of at most `limit` payload bytes pass, whatever limit the store tells
+/// the writer.
+fn takes(limit: usize) -> impl FnMut(GateCall<'_>) -> Result<(), StoreError> + Send + 'static {
+    move |call| match call {
+        GateCall::Append(records) => {
+            let bytes = records.iter().map(|record| record.payload.len()).sum();
+            match bytes > limit {
+                true => Err(StoreError::TooLarge { bytes, limit }),
+                false => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn long_output(bytes: usize) -> Record {
+    Record::Out {
+        id: bytes.to_string(),
+        d: ToolOutput::Plain("x".repeat(bytes).into()),
+    }
+}
+
+fn prompt(bytes: usize) -> Record {
+    Record::Msg {
+        id: MakimaId::generate(),
+        agent: AgentId::generate(),
+        d: Message::user("x".repeat(bytes)),
+    }
+}
+
+/// A call refused as too large says nothing about the records in it: each of
+/// these fits alone, and must be saved as it is.
+#[test_case(400 << 10, vec![long_output(300 << 10), long_output(200 << 10), long_output(100 << 10)] ; "large_outputs")]
+#[test_case(300 << 10, vec![long_output(3 << 10); 200] ; "many_small_outputs")]
+#[test_case(300 << 10, vec![prompt(3 << 10); 200] ; "nothing_to_cut")]
+fn refused_call_is_split_before_a_record_is_cut(limit: usize, records: Vec<Record>) {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = stored_session(tmp.path());
+        let (writer, store) = gated_writer(tmp.path(), &session, takes(limit));
+        writer.append(Vec::new()).await.unwrap();
+        let published = store.load_all(&session.id.to_string()).unwrap().len();
+        let expected: Vec<_> = records.iter().map(|record| json!(record)).collect();
+
+        writer.append(records).await.unwrap();
+
+        let mut saved = stored_records(&*store, &session, published);
+        for record in &mut saved {
+            record.as_object_mut().unwrap().remove("seq");
+        }
+        assert!(saved == expected, "saved other records than were appended");
+        assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// A record that a store refuses alone costs what is cut from it, not the
+/// records around it.
+#[test]
+fn refused_record_is_saved_smaller_and_the_writer_goes_on() {
+    smol::block_on(async {
+        const TAKES_BYTES: usize = OVERSIZED_BYTES / 8;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = stored_session(tmp.path());
+        let (writer, store) = gated_writer(tmp.path(), &session, takes(TAKES_BYTES));
+        let refused = Record::Out {
+            id: "refused".into(),
+            d: ToolOutput::Plain("x".repeat(OVERSIZED_BYTES).into()),
+        };
+
+        writer
+            .append(vec![output("before"), refused, output("after")])
+            .await
+            .unwrap();
+        writer.append(vec![output("later")]).await.unwrap();
+
+        let records = stored_records(&*store, &session, 0);
+        let texts: Vec<_> = outputs(&records)
+            .into_iter()
+            .map(|record| {
+                let text = record["d"]["Plain"]["text"].as_str().unwrap();
+                (record["id"].as_str().unwrap(), text)
+            })
+            .collect();
+        let [before, (refused, left), after, later] = texts.as_slice() else {
+            panic!("expected every record once, got {texts:?}");
+        };
+        assert_eq!(
+            [*before, *after, *later],
+            ["before", "after", "later"].map(|id| (id, id))
+        );
+        assert_eq!(*refused, "refused");
+        assert!(left.contains(&OVERSIZED_BYTES.to_string()), "{left:?}");
+        let status = writer.status();
+        assert_eq!(status.unsaved_records, 0);
+        assert!(status.error.is_none());
     });
 }
 
@@ -1055,6 +1154,54 @@ fn image_over_the_store_limit_is_saved_smaller() {
             assert!(image.data.len() < limit);
             assert!(compress_image(&image, limit).is_some(), "unreadable image");
         }
+    });
+}
+
+/// A rewind names the message it goes back to. One that was too large to save
+/// has to be there under its id, or the session could not be opened again.
+#[test]
+fn rewind_to_a_message_too_large_to_save_can_be_opened() {
+    smol::block_on(async {
+        const LIMIT: usize = 64 << 10;
+        const CALL: &str = "large-call";
+        let (tmp, dir) = state();
+        let session = stored_session(tmp.path());
+        let store = GateStore::new(dir.store().unwrap(), |_| Ok(()));
+        install(&dir, Arc::new(store.with_max_write_bytes(LIMIT)));
+        let writer = SessionWriter::open_session(&dir, &session).unwrap();
+        let agent = session.id.to_string().parse().unwrap();
+        let target = MakimaId::generate();
+        let input = json!({ "items": vec![CALL; LIMIT] });
+        let call = Record::Msg {
+            id: target,
+            agent,
+            d: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(CALL, CALL, input)],
+                ..Default::default()
+            },
+        };
+
+        writer.append(vec![call]).await.unwrap();
+        writer
+            .append_fork(Record::Fork {
+                agent,
+                target: Some(target),
+                note_id: MakimaId::generate(),
+                note: "rewind".into(),
+                conversation: ConversationState::fresh(None),
+                input_draft: None,
+                cleared_turns: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let opened = StoredSession::load(session.id, &dir).unwrap();
+        let calls: Vec<_> = opened.messages()[0].tool_uses().collect();
+        let [(CALL, CALL, input)] = calls.as_slice() else {
+            panic!("expected the call, got {calls:?}");
+        };
+        assert!(input.is_object(), "{input:?}");
     });
 }
 

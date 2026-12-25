@@ -1718,6 +1718,21 @@ fn read_window_has_the_colors_of_the_whole_file(far: &str, near: &str, window: &
     assert_eq!(restored_spans(), live.spans, "after the file was deleted");
 }
 
+/// The diff of a restored edit comes from its input. A record that was too
+/// large to save says so below the summary, and the user has to see that.
+#[test_case::test_case("edited data.json", None ; "saved_whole")]
+#[test_case::test_case("edited data.json\n[system: 7 bytes cut here]", Some("[system: 7 bytes cut here]") ; "saved_with_a_cut")]
+fn restored_edit_shows_what_was_cut(output: &str, cut: Option<&str>) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
+    let input = json!({ "path": "/gone/data.json", "old_string": "old", "new_string": "new" });
+
+    let body = restore(&host, "edit", input, output, None, Vec::new()).body;
+
+    let expected: Vec<&str> = ["- old", "+ new"].into_iter().chain(cut).collect();
+    assert_eq!(body.lines().collect::<Vec<_>>(), expected);
+}
+
 const GREP_TOOL: &str = "grep";
 
 /// Same contract as read: grep's restore used to rebuild a plain view from

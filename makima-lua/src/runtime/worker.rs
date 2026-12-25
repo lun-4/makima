@@ -972,11 +972,13 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 Some((rt.lua.registry_value::<Function>(key).ok()?, plugin))
                             });
                             if let Some((func, plugin)) = func {
+                                let caller = target.as_ref().map(|target| target.target.clone());
                                 let target = crate::orchestration::validate_pinned_target(&rt.lua, target.map(|target| *target));
                                 let owner = crate::orchestration::plugin_authority(&rt.lua, plugin.clone());
                                 let lua = rt.lua.clone();
                                 ex.spawn(async move {
                                     let scope = TaskScope::detached(&lua);
+                                    lock_cell(scope.handle()).caller = caller;
                                     if let Ok(Some(target)) = &target {
                                         lock_cell(scope.handle()).pinned_target = Some(target.clone());
                                     }

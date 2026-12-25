@@ -8,7 +8,7 @@ use makima_agent::agent::{CANCEL_MARKER, RESTART_TOOL_INTERRUPTION};
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::{
     ActorLifecycle, AgentEvent, AgentId, AgentInput, TurnAdmissionOptions, TurnCancellationReason,
-    TurnId, TurnOrigin, TurnOutcome, TurnProvenance, actor::ActorStatus,
+    TurnId, TurnOrigin, TurnOutcome, TurnProvenance, TurnResult, actor::ActorStatus,
 };
 use makima_domain::id::SessionRef;
 use makima_lua::test_support::{InMemoryFs, run_command};
@@ -20,12 +20,14 @@ use makima_providers::{
 };
 use makima_storage::{
     StateDir, session_state::StateChange, session_state::StoredCancellationReason,
-    session_state::StoredDoneReason, session_state::StoredTurnOrigin,
-    session_state::StoredTurnStatus,
+    session_state::StoredDeliveryOp, session_state::StoredDoneReason, session_state::StoredPayload,
+    session_state::StoredTurnOrigin, session_state::StoredTurnStatus, sessions::load_jsonl,
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    path::Path,
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -119,10 +121,10 @@ makima.api.register_command({
                 remember(ids, child, assert(child:send(ctx, "crash queued child", { when = "queue" })), true)
             end
             write(ids)
-        elseif action == "task_parent" or action == "joined_parent" then
+        elseif action == "task_parent" or action == "joined_parent" or action == "reporting_parent" then
             local ids = { turns = {}, tool_calls = 0 }
             local child = assert(makima.agent.spawn(ctx, {
-                inherit_provider = true, mcp = false, auto_deliver = false,
+                inherit_provider = true, mcp = false, auto_deliver = action == "reporting_parent",
                 audience = "general_sub", compaction = "restart_probe",
                 messages = action == "joined_parent" and {
                     { role = "user", content = { { type = "text", text = "seeded question" } } },
@@ -130,7 +132,7 @@ makima.api.register_command({
                 } or nil,
             }))
             ids.parent = child:id()
-            if action == "task_parent" then
+            if action ~= "joined_parent" then
                 remember(ids, child, assert(child:send(ctx, "parent waiting for disk-backed task", { when = "idle" })), true)
             end
             write(ids)
@@ -335,6 +337,14 @@ fn contains(request: &Request, text: &str) -> bool {
     serde_json::to_string(&request.messages)
         .unwrap()
         .contains(text)
+}
+
+async fn restored_result(host: &RestartHost, agent: AgentId, turn: TurnId) -> TurnResult {
+    let target = host.manager.reference(agent);
+    let restored = host
+        .manager
+        .wait_for_restored_turn(&target, turn, |_| panic!("test results are inline"));
+    restored.await.unwrap().wait_result().await
 }
 
 #[test_case(false; "running_and_queued_child")]
@@ -1103,6 +1113,233 @@ register({{
     assert!(requests.is_empty());
 }
 
+/// A host with the real `task` plugin whose root never finishes its turn.
+fn open_task_host(tmp: &Path) -> (RestartHost, flume::Receiver<Request>) {
+    let state = StateDir::from_path(tmp.into());
+    let mut session = TestSession::new(support::default_model().id, tmp.to_str().unwrap());
+    session.save(&state).unwrap();
+    let fs = Arc::new(InMemoryFs::new());
+    let plugins = tmp.join("plugins");
+    fs.seed(
+        &plugins.join(format!("{PLUGIN}.lua")),
+        SOURCE
+            .replace("__IDS_PATH__", &json!(tmp.join(IDS)).to_string())
+            .into_bytes(),
+    );
+    fs.seed(
+        &plugins.join(format!("{TASK_PLUGIN}.lua")),
+        TASK_SOURCE.as_bytes().to_vec(),
+    );
+    let (send, requests) = flume::unbounded();
+    let host = RestartHost::open_with_root_turn(
+        tmp,
+        session.id,
+        fs,
+        vec![TASK_PLUGIN.into(), PLUGIN.into()],
+        Arc::new(GatedProvider {
+            requests: send,
+            calls: AtomicUsize::new(0),
+            first_stream_drop: None,
+        }),
+        Arc::new(|_| Box::pin(std::future::pending())),
+    );
+    (host, requests)
+}
+
+fn spawn_task_child() -> StreamResponse {
+    support::canned_tool_use(
+        TASK_SPAWN,
+        json!({
+            "description": "disk restart child",
+            "prompt": TASK_CHILD,
+            "subagent_type": "general",
+        }),
+    )
+}
+
+/// A subagent has answered and waits for its own subagent when makima stops.
+/// Whatever record was the last one saved, it goes on waiting after the
+/// restart, answers once more with the report it waited for, and its parent
+/// gets that answer once.
+#[test]
+fn a_subagent_waits_for_its_own_subagent_across_a_crash() {
+    const EARLY_ANSWER: &str = "answer before the report";
+    const FULL_ANSWER: &str = "answer with the report";
+    const REPORT: &str = "child_result";
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut host, requests) = open_task_host(tmp.path());
+    let answer = |request: Request| {
+        let from_parent = contains(&request, TASK_PARENT);
+        assert_eq!(request.messages.last().unwrap().role, Role::User);
+        let reply = match (from_parent, contains(&request, TASK_SPAWN)) {
+            (true, false) => spawn_task_child(),
+            (true, true) if contains(&request, REPORT) => support::canned_reply(FULL_ANSWER),
+            (true, true) => support::canned_reply(EARLY_ANSWER),
+            (false, _) => support::canned_reply(REPLY),
+        };
+        request.reply.send(reply).unwrap();
+        from_parent
+    };
+    command(&host, "reporting_parent");
+    let ids = ids(&host);
+    let parent: AgentId = ids["parent"].as_str().unwrap().parse().unwrap();
+    let turn: TurnId = ids["turns"][0]["turn"].as_str().unwrap().parse().unwrap();
+    let root = host.root.target.id();
+    let settle = |host: &RestartHost| {
+        smol::block_on(bounded_at("parent turn", async {
+            let mut settled = pin!(restored_result(host, parent, turn));
+            let mut asked = 0;
+            loop {
+                let next = futures_lite::future::or(async { Err(settled.as_mut().await) }, async {
+                    Ok(requests.recv_async().await.unwrap())
+                });
+                match next.await {
+                    Ok(request) => asked += usize::from(answer(request)),
+                    Err(result) => break (result, asked),
+                }
+            }
+        }))
+    };
+
+    let (result, _) = settle(&host);
+    assert_eq!(result.text, FULL_ANSWER);
+    let published = String::from_utf8(host.capture_journal(tmp.path())).unwrap();
+    let records: Vec<_> = published.split_inclusive('\n').collect();
+    let answered = records
+        .iter()
+        .position(|record| record.contains(EARLY_ANSWER))
+        .unwrap();
+    let settled = (answered..records.len())
+        .find(|&end| has_terminal(records[..=end].concat().as_bytes(), turn))
+        .unwrap();
+    for end in answered + 1..=settled {
+        host = host.restart_from(tmp.path(), records[..end].concat().into_bytes());
+        let (result, asked) = settle(&host);
+        assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(result.text, FULL_ANSWER, "restarted after record {end}");
+
+        let saved = host.capture_journal(tmp.path());
+        let session: TestSession = load_jsonl(&saved, &tmp.path().to_string_lossy()).unwrap();
+        let state = session.latest_state().unwrap();
+        let history = session
+            .subagent_history_snapshot(&state.agents[&parent].transcript_key)
+            .unwrap();
+        for once in [EARLY_ANSWER, FULL_ANSWER, REPORT] {
+            let messages = history.messages.iter();
+            let holding = messages
+                .filter(|message| message.first_text_content().unwrap_or("").contains(once));
+            assert_eq!(holding.count(), 1, "{once} after record {end}");
+        }
+        let full_answer_saved = records[..end].concat().contains(FULL_ANSWER);
+        assert_eq!(asked, usize::from(!full_answer_saved));
+        let reports: Vec<_> = session
+            .state()
+            .iter()
+            .filter(|record| record.agent == Some(root))
+            .filter_map(|record| match &record.change {
+                StateChange::Delivery {
+                    id,
+                    op: StoredDeliveryOp::Queued(report),
+                } => Some((*id, report.result.text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reports,
+            [((parent, turn), StoredPayload::Inline(FULL_ANSWER.into()))]
+        );
+    }
+}
+
+/// A subagent has answered and waits for its own subagent, which cannot come
+/// back after the restart because its model is gone. The turn ends all the
+/// same, also when that subagent holds input for the user.
+#[test_case(false; "nothing_held")]
+#[test_case(true; "held_input")]
+fn a_subagent_does_not_wait_for_one_that_cannot_come_back(held: bool) {
+    const GONE_MODEL: &str = "gone/model";
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, requests) = open_task_host(tmp.path());
+    command(&host, "reporting_parent");
+    let saved = ids(&host);
+    let parent: AgentId = saved["parent"].as_str().unwrap().parse().unwrap();
+    let turn: TurnId = saved["turns"][0]["turn"].as_str().unwrap().parse().unwrap();
+    request(&requests, "parent before its child")
+        .reply
+        .send(spawn_task_child())
+        .unwrap();
+    let requested = [(); 2].map(|()| request(&requests, "parent and child"));
+    let (answering, child_running): (Vec<_>, Vec<_>) = requested
+        .into_iter()
+        .partition(|request| contains(request, TASK_PARENT));
+    for request in answering {
+        request.reply.send(support::canned_reply(REPLY)).unwrap();
+    }
+    let journal = host.manager.journal();
+    smol::block_on(bounded_at(
+        "saved answer of the parent",
+        poll_until(RESTORED_REQUEST_TIMEOUT, || {
+            let history = journal.projection().histories[&parent].clone();
+            let last = history.messages.last()?.first_text_content()?;
+            (last == REPLY).then_some(())
+        }),
+    ))
+    .unwrap();
+
+    let view = journal.snapshot().fold().unwrap();
+    let child = view
+        .agents
+        .values()
+        .find(|record| record.parent == Some(parent))
+        .unwrap()
+        .id;
+    let scope = &view.scopes[&Some(child)];
+    let mut config = scope.config.clone().unwrap();
+    config.model = GONE_MODEL.parse().unwrap();
+    let hold = [
+        StateChange::Admitted {
+            turn: TurnId::generate(),
+            origin: StoredTurnOrigin::User,
+        },
+        StateChange::InputHold {
+            held: true,
+            every_origin: false,
+        },
+    ];
+    let changes = [StateChange::Config(config)]
+        .into_iter()
+        .chain(hold.into_iter().filter(|_| held));
+    journal
+        .commit(JournalCommit {
+            changes: changes
+                .map(|change| JournalChange {
+                    agent: Some(child),
+                    generation: scope.generation,
+                    change,
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    let host = host.crash_restart_host(tmp.path());
+    drop(child_running);
+
+    let result = smol::block_on(bounded_at("parent turn", async {
+        let mut settled = pin!(restored_result(&host, parent, turn));
+        loop {
+            let next = futures_lite::future::or(async { Err(settled.as_mut().await) }, async {
+                Ok(requests.recv_async().await.unwrap())
+            });
+            match next.await {
+                Ok(request) => request.reply.send(support::canned_reply(REPLY)).unwrap(),
+                Err(result) => break result,
+            }
+        }
+    }));
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(result.text, REPLY);
+}
+
 #[test_case(false; "pending")]
 #[test_case(true; "already_consumed")]
 fn joined_input_survives_crash_exactly_once(consumed: bool) {
@@ -1355,10 +1592,11 @@ fn measured_context_survives_failed_compaction_and_resume() {
 }
 
 /// A crash after the final reply is journaled but before its outcome is
-/// leaves no measurement; the restored turn estimates its history over the
-/// threshold and compacts before its first request.
+/// leaves no measurement. The restored turn ends with that reply, and the
+/// next one estimates the history over the threshold and compacts before its
+/// first request.
 #[test]
-fn crash_before_settlement_compacts_before_first_request() {
+fn crash_before_settlement_compacts_before_the_next_turn() {
     let tmp = tempfile::tempdir().unwrap();
     let (host, requests, child) = open_checkpoint_host(tmp.path());
     let actor = host.manager.actor(child).unwrap();
@@ -1389,24 +1627,20 @@ fn crash_before_settlement_compacts_before_first_request() {
     release.send(()).unwrap();
     drop(actor);
     let host = host.restart_from(tmp.path(), published);
-    let resumed = restored_request(&host, &requests, "first request after crash");
-    assert!(contains(&resumed, RESTART_CHECKPOINT));
-    assert!(!contains(&resumed, OVERSIZED_MARKER));
-    resumed.reply.send(support::canned_reply(REPLY)).unwrap();
-    let restored = host
-        .manager
-        .actor(child)
-        .unwrap()
-        .turn_ticket(ticket.turn_id())
-        .unwrap();
-    assert!(matches!(
-        smol::block_on(bounded(restored.wait())),
-        TurnOutcome::Completed { .. }
-    ));
+    let result = smol::block_on(bounded(restored_result(&host, child, ticket.turn_id())));
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(result.text, oversized);
+    assert!(requests.is_empty());
     assert!(has_terminal(
         &host.capture_journal(tmp.path()),
         ticket.turn_id()
     ));
+    let finished = start_command(&host, "send_ok");
+    let next = request(&requests, "first request after crash");
+    assert!(contains(&next, RESTART_CHECKPOINT));
+    assert!(!contains(&next, OVERSIZED_MARKER));
+    next.reply.send(support::canned_reply(REPLY)).unwrap();
+    finish_command(finished, "send_ok");
 }
 
 /// AC.27: a session killed with two prompts queued on the busy root and a

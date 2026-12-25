@@ -10,7 +10,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 4. Delegated managed operations require a manager-issued capability for the exact active `(manager generation, AgentId, TurnId, nonce)`.
 5. A retained capability becomes invalid as soon as its managed turn guard ends. Lua invocation scope must validate the current task's authority, not creation-time context cached in a handle.
 6. TUI routing keys descendants by durable `AgentId`, including dormant restorable children. Tool-use ids may correlate output but may collide. Resolving a task id must still validate current manager provenance and authority.
-7. A missing, closed, or foreign target is an error. Never fall back from the executing agent to the focused agent, the root, or a sole headless session.
+7. A missing, closed, or foreign target is an error. Never fall back from the executing agent to the focused agent, the root, or a sole headless session. A plugin window, list picker or built-in UI action carries the agent that the calling code runs for, as the introduction of `makima.ui` in the [Lua API reference](../site/docs/content/lua-api/_index.md#makima-ui) defines it. That is a name and grants no authority. The TUI opens it in the tab of that agent, or nowhere once the tab is closed or replaced. Code that runs for no agent uses the tab on screen.
 
 ## Turn terminalization
 
@@ -33,7 +33,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 
 18. Explicit admission allocates and registers the ticket before work can finalize. Exact waits must handle both finalization-before-wait and wait-before-finalization.
 19. Removing, clearing, closing, or shutting down must terminalize every affected queued explicit admission and resolve its waiter. Never drop accepted turn work silently.
-20. TUI input, child input, Lua `when = "join"` sends, and print, SDK, and ACP prompts use shared submit semantics. Compatible submissions share a turn ticket. A closed admission or intervening operation requires a new turn.
+20. TUI input, child input, Lua `when = "join"` sends, and print, SDK, and ACP prompts use shared submit semantics. Compatible submissions share a turn ticket, also when child reports or background results started the turn. A closed admission, an intervening operation, or a cancel that has reached the turn requires a new turn.
 21. A pending ordinary message has a stable `SubmissionId` distinct from its `TurnId`. Consumption or removal addresses that submission without changing another message or creating an extra terminal result for a shared turn.
     - The first message of a turn can be removed as long as the turn waits, prepared or not. The runner takes a turn from the queue under the actor state lock and removal checks the queue under the same lock, so either the backend never sees the turn or the removal is refused.
     - The next joined message moves up and keeps the turn's ticket, configuration and preparation. A preparation depends on the MCP prompt of its input at most, and a message with an MCP prompt never shares a turn, so nothing is prepared again. Without a joined message the turn ends as cancelled by the user.
@@ -105,7 +105,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 ## Current scope boundary
 
 67. Actor config covers model, prompt, tools, permissions, modes, and request options. Do not add a second writable copy of those values in a frontend or coordinator; read them from the actor.
-68. Active invocations, live resources, and pending permission prompts do not survive restart. Recovery continues unfinished root and child turns by default. It retries only in-flight tools marked resumable; other calls get the restart interruption result. A background call without a saved result gets an interruption notice. Neither that notice nor an undelivered background result starts a turn. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted`.
+68. Active invocations, live resources, and pending permission prompts do not survive restart. Recovery continues unfinished root and child turns by default. A turn whose final reply is saved does not ask for it again, does not fail for what only a request needs, and still waits for its reporting children. This includes dormant ones that recovery still has to bring back or fail, but not dormant ones that only hold input for the user. A reply that its turn goes on from is saved in one record with the prompt that follows it, so a reply at the end of a saved history is the last one of its turn. An assistant message there can also come from an MCP prompt; see [Answers saved before a restart](agent-system.md#answers-saved-before-a-restart). Recovery retries only in-flight tools marked resumable; other calls get the restart interruption result. A background call without a saved result gets an interruption notice. Neither that notice nor an undelivered background result starts a turn. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted`. Messages that had joined such a turn of the main agent and that it had not taken are admitted again in the same commit, as input held for the user.
 69. Do not weaken these current invariants to imitate a future design. Land the future ownership model first, migrate all affected callers, and update these docs with the new verified contract.
 
 ## Journal and recovery
@@ -118,7 +118,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 75. Session saves write v3; v2 import has no downgrade path. The first v3 release writes an empty header feature set. Unknown versions, unsupported feature names, and complete unsupported record schemas fail closed.
 76. History epochs are opaque ordered identities within one namespace. Import remints distinct saved epochs while preserving order, equality, and all retained references. Independent imported namespaces must never be merged by equal raw epoch numbers.
 
-77. One `SessionWriter` per open saved session appends records in sequence order and acknowledges durability after fsync. A new session reaches the store with its first content, never empty. Write failures retain pending records for retry. A torn final line is discarded before appending again. Compaction and forks cannot rewrite complete message records.
+77. One `SessionWriter` per open saved session appends records in sequence order and acknowledges durability after fsync. A new session reaches the store with its first content, never empty. Write failures retain pending records for retry. A plain append of a record too large for the store is saved with a note in place of its longest texts, and does not keep later records from being saved, unless nothing in the record can be cut. A torn final line is discarded before appending again. Compaction and forks cannot rewrite complete message records.
 78. Rewind requires the selected agent to be idle. It holds that agent's idle guard and appends a fork with a stable target and a stored note. The fork changes only that agent's conversation and pending input. Other agents are unaffected. Non-conversation state retains its latest revision, and child-report delivery dispositions do not roll back.
     - A [resend](agent-system.md#resend) requires an idle agent too. Its turn drops only what follows the last request, and saves that only together with what takes its place. It never drops accepted input, never reruns a finished tool round, and never adds a message to the request it repeats.
 
@@ -126,7 +126,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 
 79. Frontends read the shared journal projection and call agent-layer operations. They never write session records or keep a competing session copy. Each session fact has one write path in the agent layer. Event observers do not derive or persist session facts from presentation events.
 80. Isolated questions never enter the actor queue or conversation history. They can run alongside an active turn.
-81. Held input never continues automatically, including during recovery or a mailbox wake. An accepted user submission releases the hold. Cancellation can discard held input.
+81. Held input never continues automatically, including during recovery or a mailbox wake. An accepted user submission releases the hold. Cancellation can discard held input. A parent does not wait for a child's held turn, also when the hold arrives during the wait. It still waits for every other turn of that child.
 
 ## Lock order
 

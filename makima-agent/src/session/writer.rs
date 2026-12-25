@@ -11,7 +11,7 @@ use crate::{ToolOutput, journal::SessionJournal};
 use event_listener::EventListener;
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
-use makima_providers::{Message, TokenUsage};
+use makima_providers::{Message, TokenUsage, json_len};
 use makima_storage::{
     StateDir, StorageError,
     paths::canonicalize_clean,
@@ -40,7 +40,8 @@ use std::{
 };
 use tracing::warn;
 
-use self::oversize::fit_images;
+use self::oversize::fit_records;
+pub(crate) use self::oversize::payload_len;
 
 #[cfg(not(test))]
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
@@ -58,7 +59,7 @@ const MAX_UNKNOWN_ATOMIC_ATTEMPTS: u32 = 5;
 const OUTCOME_UNKNOWN: &str = "its outcome is unknown";
 const STALL_WARNING_AFTER: Duration = Duration::from_secs(10);
 const CLOSED: &str = "session writer closed";
-const ABANDONED: &str = "restart makima to retry";
+const ABANDONED: &str = "what is not saved yet is lost when makima exits";
 const PANICKED: &str = "session writer stopped unexpectedly";
 const STALLED: &str = "the store has not confirmed a write";
 const SEQUENCE_EXHAUSTED: &str = "session sequence exhausted";
@@ -388,7 +389,8 @@ enum Failure {
     /// journal head shows it committed; while the head cannot be read it
     /// retries, up to `MAX_UNKNOWN_ATOMIC_ATTEMPTS`.
     Transient,
-    /// Another owner took the session, or the journal moved underneath.
+    /// Another owner took the session, the journal moved underneath, or the
+    /// store refuses even what is left of a record.
     Terminal,
     /// The session no longer exists: what it still holds can never land.
     Deleted,
@@ -474,6 +476,8 @@ enum Landed {
 /// How sending one chunk of a batch ended.
 enum Written {
     Committed(StoreAck),
+    /// Too large together, which says nothing about each record alone.
+    Refused(Vec<RecordIn>),
     /// The batch ended without it; false once the writer stopped too.
     Ended(bool),
 }
@@ -683,7 +687,7 @@ impl Actor {
                 .stalled(smol::unblock(move || {
                     with_lease(&*store, state.as_ref(), id, lease.as_ref(), |lease| {
                         initialize_session(&*store, lease, &session, |record| {
-                            fit_images(id, slice::from_mut(record), store.max_write_bytes())
+                            fit_records(id, slice::from_mut(record), store.max_write_bytes())
                         })
                     })
                 }))
@@ -819,7 +823,7 @@ impl Actor {
         let mut records = journal_records(bytes)?;
         let per_call = if atomic { records.len().max(1) } else { 1 };
         for call in records.chunks_mut(per_call) {
-            fit_images(self.session_id, call, self.store.max_write_bytes())?;
+            fit_records(self.session_id, call, self.store.max_write_bytes())?;
         }
         Ok(records)
     }
@@ -839,11 +843,11 @@ impl Actor {
             return true;
         }
         let records = mem::take(&mut batch.records);
-        let chunks = match batch.atomic {
+        let mut chunks = VecDeque::from(match batch.atomic {
             true => vec![records],
             false => chunked(records),
-        };
-        for chunk in chunks {
+        });
+        while let Some(chunk) = chunks.pop_front() {
             let saved = chunk.len();
             match self.write_chunk(&mut batch, chunk).await {
                 Written::Committed(ack) => {
@@ -851,6 +855,10 @@ impl Actor {
                     self.next_seq = ack.next_seq;
                     batch.count -= saved;
                     self.status.lock_unpoisoned().unsaved_records -= saved;
+                }
+                Written::Refused(mut first) => {
+                    chunks.push_front(first.split_off(saved / 2));
+                    chunks.push_front(first);
                 }
                 Written::Ended(go_on) => return go_on,
             }
@@ -860,7 +868,7 @@ impl Actor {
     }
 
     /// Sends one chunk of `batch` until the store acknowledges it.
-    async fn write_chunk(&mut self, batch: &mut Batch, chunk: Vec<RecordIn>) -> Written {
+    async fn write_chunk(&mut self, batch: &mut Batch, mut chunk: Vec<RecordIn>) -> Written {
         let mut backoff = self.initial_backoff;
         let mut unknown = 0;
         loop {
@@ -884,8 +892,17 @@ impl Actor {
                 Err(error) => error,
             };
             let mut kind = failure(&error);
-            if batch.atomic && matches!(error, SessionError::Store(StoreError::TooLarge { .. })) {
-                return Written::Ended(self.fail_batch(batch, error));
+            if matches!(error, SessionError::Store(StoreError::TooLarge { .. })) {
+                if batch.atomic {
+                    return Written::Ended(self.fail_batch(batch, error));
+                }
+                if chunk.len() > 1 {
+                    return Written::Refused(chunk);
+                }
+                if self.halve(&mut chunk) {
+                    warn!(session_id = %self.session_id, %error, "the store refused a record within its limit; saving less of it");
+                    continue;
+                }
             }
             if batch.atomic && kind == Failure::Transient {
                 match self.landed(base_ord, &chunk).await {
@@ -946,6 +963,13 @@ impl Actor {
                 self.fail_atomic(&error);
             }
         }
+    }
+
+    /// Cuts `record`, alone in its call, to half its size. False when that is
+    /// not possible, so a store that takes nothing at all still ends the writer.
+    fn halve(&self, record: &mut [RecordIn]) -> bool {
+        let half = json_len(&record) / 2;
+        fit_records(self.session_id, record, half).is_ok() && json_len(&record) <= half
     }
 
     /// Fails every request of the atomic {batch}; the writer goes on.
@@ -1188,7 +1212,7 @@ impl Actor {
         }
         let error = writer_error(
             self.session_id,
-            format!("{STALLED} after {stall_after:?}; changes are waiting in memory"),
+            format!("{STALLED} after {stall_after:?}; until it does, changes are only in memory"),
         );
         warn!(session_id = %self.session_id, after = ?stall_after, "session write stalled");
         self.report(Some(error));

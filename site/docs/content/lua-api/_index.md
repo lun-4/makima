@@ -417,6 +417,10 @@ handler raises an error, the error is logged and the default runs too,
 so the user still sees the notice. Unloading the plugin that installed
 the handler also restores the default.
 
+The handler runs for the agent whose code gave the notice, so a window it
+opens goes to the tab of that agent, or nowhere if the tab is closed. Use
+`makima.ui.toast` to show a notice whichever tab is on screen.
+
 **Parameters:**
 
 - `{handler}` (`function|nil`) Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
@@ -1946,6 +1950,9 @@ tools (like `read`, `bash`, `glob`) from Lua without going through the LLM.
 The call shows up under yours, with its own status and output. Say what such
 calls are to your tool with `children` in `register_tool`.
 
+Cancelling your tool cancels the call too. You still get its result, with the
+output so far, but you cannot start another call.
+
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Agent context.
@@ -3232,7 +3239,10 @@ after the wait is too late to reach the screen.
 The callback receives the reason (`"cancelled"` or `"timeout"`) and may
 still call `ctx:finish`; the host prefers that reply over the generic
 cancelled/timeout error. Mark it `is_error = true` and end it with a
-marker, so the model knows the output it gets is cut short.
+marker, so the model knows the output it gets is cut short. After a
+cancel the host waits up to 5 seconds for your handler to return. Until
+then, each further `ctx:finish` replaces the reply before it. A result
+you gave before this callback ran is final.
 
 The callback runs outside your coroutine, so it must not yield. It
 fires at most once, immediately if the task is already cancelled. An
@@ -8084,6 +8094,29 @@ Functions for building interactive UI. Create buffers to hold
 content, open floating or split windows to display them, highlight
 code, render markdown, and show status hints.
 
+`open_win`, `open_list_picker` and `action` act in the tab of the agent
+that the calling code runs for:
+
+- the agent that made the call, for a tool handler, its `start` callback,
+  and the slot layers and pre-tool-call hook around it
+- the agent of the chat in front, if it is awake, for a command and a keymap
+- the agent of its `ctx`, for an event or state callback and a compaction
+  strategy
+- the same agent, for what these start with `makima.async.run`, for the
+  `makima.set_notify_handler` handler that takes their notice, and for an
+  event that a tool fires with `makima.api.exec_autocmds`
+
+If another tab is on screen, what opens waits in its own tab. A window that
+opens with the focus, or a list, marks that tab as needing input. If the
+tab is closed or replaced first, nothing opens: `win:recv()` returns a
+`close` event, `open_list_picker` returns `{ type = "close" }`, and `action`
+still returns `true`.
+
+All other code acts in the tab on screen, such as a timer, a
+`makima.defer_fn` callback, the `restore` of a tool, a click, the callback
+of a list picker or toast, and an event without `ctx`, also one that a
+plugin fires outside a tool.
+
 ```lua
 local buf = makima.ui.buf()
 buf:line("hello from my plugin!")
@@ -8564,6 +8597,10 @@ The menu actions open the menu next to `opts.anchor`, one of your
 none, the menu opens at the bottom left. Pressing the anchor again
 closes the menu.
 
+The action runs in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
+`plan_submit` submits the plan of that agent, also when another chat is in
+front. From a tool, it returns an error when the agent has no plan yet.
+
 For slash commands rather than keybound actions, see
 `makima.api.run_command`.
 
@@ -8634,6 +8671,8 @@ makima.ui.open_editor({path})
 Opens {path} in the user's `$EDITOR` (e.g. vim, nano) and waits for
 it to close. This suspends the TUI while the editor is running.
 Returns the editor's exit code so you can check if the user saved.
+The editor takes the whole terminal, whichever tab is on screen. A
+relative {path} starts at the working directory of the agent that asked.
 
 **Parameters:**
 
@@ -8663,6 +8702,8 @@ decides. Items are ranked by match score with matched characters
 highlighted, exactly like the built-in pickers. Filter edits keep the
 current row instead of jumping to the best match.
 
+The dialog opens in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
+
 An item's optional `age` field is a timestamp from `makima.time.now` or
 `makima.time.at`, not an elapsed duration. The host renders it as a live
 delta (for example `9s` or `4d 7h 23m 9s`) and refreshes it about once
@@ -8682,7 +8723,7 @@ age follows the detail.
   - `on_change` (`function`) `on_change(item, index)` with the original item and its 1-based index, fired when the selection moves.
   - `on_timeout` (`function`) `on_timeout()` when the idle window elapses.
 
-**Returns:** (`table`) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when the UI channel drops mid-pick.
+**Returns:** (`table`) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when its tab or the UI goes away.
 
 **Example:**
 
@@ -8704,6 +8745,8 @@ makima.ui.open_win({buf}, {opts})
 Opens a floating or split window that displays the contents of {buf}.
 Returns a Win handle you can use to receive events, update layout,
 and close the window when you are done.
+
+The window opens in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
 
 A window to browse, pick or read something should name its `kind`. The
 host then sizes it to its buffer and centers it by the same rule as the

@@ -632,6 +632,7 @@ pub(super) fn tick_session(app: &mut App, focused: bool, now: Instant) -> (Dirty
         dirty |= app.tick_at(now);
     } else {
         dirty |= app.float_mgr.tick();
+        dirty |= app.promote_deferred_if_ready();
         dirty |= app.tick_edge_scroll();
         dirty |= app.tick_error_expiry();
         dirty |= app.poll_image_paste();

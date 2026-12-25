@@ -88,6 +88,8 @@ struct FloatWindow {
     scrollbar_hit: Option<ScrollbarHit>,
     cursor: usize,
     visible: bool,
+    /// An agent opened it to get an answer from the user.
+    awaited: bool,
     event_tx: flume::Sender<WinEvent>,
     cmd_rx: flume::Receiver<WinCommand>,
 }
@@ -250,6 +252,7 @@ impl FloatManager {
             scrollbar_hit: None,
             cursor: 0,
             visible,
+            awaited: false,
             event_tx,
             cmd_rx,
         };
@@ -361,6 +364,21 @@ impl FloatManager {
     /// would land right on top of whoever took its slot.
     fn stacks(win: &FloatWindow) -> bool {
         win.config.stack && win.config.split == Split::None
+    }
+
+    /// Notes that an agent waits for the user in the window opened last.
+    pub fn await_newest(&mut self) {
+        if let Some(newest) = self.windows.iter_mut().max_by_key(|win| win.id) {
+            newest.awaited = true;
+        }
+    }
+
+    /// Whether an awaited window has the keys. A window that never asked for
+    /// them can get them when another one closes, and nobody waits in it.
+    pub fn is_awaited(&self) -> bool {
+        self.windows
+            .iter()
+            .any(|win| win.awaited && self.focused_id == Some(win.id))
     }
 
     /// Whether any window is focused, i.e. the manager owns the keyboard.
@@ -2246,6 +2264,7 @@ mod tests {
             scrollbar_hit: None,
             cursor: 0,
             visible: true,
+            awaited: false,
             event_tx,
             cmd_rx,
         }

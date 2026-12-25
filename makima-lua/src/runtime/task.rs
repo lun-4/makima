@@ -1,9 +1,10 @@
 use super::async_task::{BufsClaim, PendingAsyncTask, SpawnQueue, TaskCall, until_abandoned};
 use super::gate::{ActiveMutationTask, GateGuard, InflightGate, MUTATION_TASK, covered};
 use super::tool_call::strip_traceback;
+use super::watchdog::WATCHDOG_POLL_INTERVAL;
 use super::{
     ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG,
-    KILL_GRACE,
+    KILL_GRACE, MAX_FORGIVEN_WAIT,
 };
 use crate::api::autocmd::{self, EventData};
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
@@ -11,7 +12,7 @@ use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufferStore;
 use crate::api::util::command::ArgumentValues;
 use crate::api::util::lua_serde::into_lua_serde;
-use crate::orchestration::TrustedTarget;
+use crate::orchestration::{PinnedCommandTarget, TrustedTarget};
 use event_listener::Event;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
 use makima_agent::tools::Deadline;
@@ -68,6 +69,10 @@ pub(crate) struct TaskCell {
     /// sees a doomed task and cleared at every yield.
     pub(super) kill_at: Cell<Option<Instant>>,
     kill_grace: Duration,
+    /// When the watchdog last found the task doomed.
+    poked_at: Cell<Option<Instant>>,
+    /// How far waiting moved `kill_at` back so far.
+    forgiven: Cell<Duration>,
     /// Shared with the call's context, so a permission prompt pauses the
     /// budget the watchdog and [`until_abandoned`] enforce here too.
     pub(crate) deadline: RefCell<Deadline>,
@@ -95,6 +100,7 @@ pub(crate) struct TaskCell {
     /// and dropped, so a handler parked in an await still gets to paint the
     /// cancelled state before the host stops waiting for it.
     pub(super) cancel_hooks: Vec<RegistryKey>,
+    pub(crate) cancel_hooks_fired: bool,
     /// Set by [`TaskScope::new`]; `enqueue_async_task` upgrades it so queued
     /// tasks share ownership of `bufs`. See [`BufsClaim`].
     pub(super) bufs_claim: Weak<BufsClaim>,
@@ -106,6 +112,9 @@ pub(crate) struct TaskCell {
     /// The agent a keymap or event callback was pinned to, so nested
     /// `run_command` calls address it rather than current focus.
     pub(crate) pinned_target: Option<TrustedTarget>,
+    /// The agent this task runs for. It grants no authority, so it is also set
+    /// where the task gets none, and stays when the agent is gone.
+    pub(crate) caller: Option<AgentRef>,
 }
 
 impl TaskCell {
@@ -212,6 +221,8 @@ impl TaskCell {
             defer_close: Vec::new(),
             kill_at: Cell::new(None),
             kill_grace: KILL_GRACE,
+            poked_at: Cell::new(None),
+            forgiven: Cell::default(),
             deadline: RefCell::new(Deadline::from(deadline)),
             deadline_secs: Cell::new(None),
             call: None,
@@ -222,11 +233,13 @@ impl TaskCell {
             root_buf: None,
             inline_spawn: None,
             cancel_hooks: Vec::new(),
+            cancel_hooks_fired: false,
             bufs_claim: Weak::new(),
             owns_jobs: true,
             command_depth: 0,
             command_invocation: None,
             pinned_target: None,
+            caller: None,
         }
     }
 
@@ -254,17 +267,30 @@ impl TaskCell {
     }
 
     /// [`Self::doomed`] gated by [`KILL_GRACE`]: the task is only shot
-    /// once it has burned a whole grace inside one execution slice.
+    /// once it has run for a whole grace inside one execution slice.
     pub(super) fn kill_due(&self, now: Instant) -> Option<KillReason> {
         let Some(reason) = self.doomed(now) else {
             self.renew_kill_grace();
             return None;
         };
-        match self.kill_at.get() {
-            Some(kill_at) if now <= kill_at => None,
+        // A running task is poked once per tick. A longer gap means it waited,
+        // for a disk or for a CPU, so the kill moves back by as much. One wait
+        // may take what it takes; what is limited is how often that goes on.
+        let gap = self.poked_at.replace(Some(now)).map(|last| now - last);
+        let waited = gap
+            .filter(|_| self.forgiven.get() < MAX_FORGIVEN_WAIT)
+            .unwrap_or_default()
+            .saturating_sub(WATCHDOG_POLL_INTERVAL);
+        self.forgiven.set(self.forgiven.get() + waited);
+        match self.kill_at.get().map(|kill_at| kill_at + waited) {
+            Some(kill_at) if now <= kill_at => {
+                self.kill_at.set(Some(kill_at));
+                None
+            }
             // A new slice starts: a raise is usually caught, and what runs
             // next is the cleanup the grace exists for.
             stamp => {
+                self.forgiven.take();
                 self.kill_at.set(Some(now + self.kill_grace));
                 stamp.is_some().then_some(reason)
             }
@@ -275,6 +301,8 @@ impl TaskCell {
     /// would otherwise burn the whole budget before it gets to clean up.
     pub(super) fn renew_kill_grace(&self) {
         self.kill_at.set(None);
+        self.poked_at.set(None);
+        self.forgiven.take();
     }
 
     /// Hooks of a task that ended without a cancel never fire, so this is
@@ -333,7 +361,11 @@ pub(super) fn fire_cancel_hooks(lua: &Lua, handle: &TaskHandle, reason: KillReas
         KillReason::Cancelled => CANCELLED_MSG,
         KillReason::Deadline => HANDLER_TIMEOUT_MSG,
     };
-    let hooks = std::mem::take(&mut lock_cell(handle).cancel_hooks);
+    let hooks = {
+        let mut cell = lock_cell(handle);
+        cell.cancel_hooks_fired = true;
+        std::mem::take(&mut cell.cancel_hooks)
+    };
     for key in hooks {
         if let Err(e) = lua
             .registry_value::<Function>(&key)
@@ -456,9 +488,12 @@ pub(super) async fn run_awaited<F: Future>(
     gate: &Rc<InflightGate>,
     cancel: CancelToken,
     deadline: Instant,
+    caller: Option<AgentRef>,
     fut: F,
 ) -> Result<F::Output, &'static str> {
-    let scope = TaskScope::new(lua, TaskCell::new(cancel, Some(deadline), None));
+    let mut cell = TaskCell::new(cancel, Some(deadline), None);
+    cell.caller = caller;
+    let scope = TaskScope::new(lua, cell);
     let handle = Arc::clone(scope.handle());
     covered(
         Some(GateGuard::new(gate)),
@@ -479,6 +514,13 @@ pub(crate) async fn run_command_scoped<F: Future>(
     {
         let mut cell = lock_cell(scope.handle());
         cell.command_depth = invocation.depth as u8;
+        cell.caller = invocation
+            .admission_context::<PinnedCommandTarget>()
+            .map(|pinned| pinned.target.clone())
+            .or_else(|| {
+                let trusted = invocation.admission_context::<TrustedTarget>()?;
+                Some(trusted.target.clone())
+            });
         cell.command_invocation = Some(CommandTaskInvocation { invocation });
         cell.pinned_target = target;
     }
@@ -789,6 +831,27 @@ pub(crate) fn pinned_target(lua: &Lua) -> Option<crate::orchestration::TrustedTa
         .and_then(|handle| lock_cell(&handle).pinned_target.clone())
 }
 
+/// The agent the running task works for: the one whose turn it serves, or the
+/// one its command, keymap or event was for. `None` for code that no agent
+/// asked for, such as a timer. The agent may be gone by now.
+pub(crate) fn calling_agent(lua: &Lua) -> Option<AgentRef> {
+    current_managed_turn(lua)
+        .map(|turn| turn.manager().reference(turn.agent_id()))
+        .or_else(|| {
+            let handle = lua.app_data_ref::<TaskHandle>()?;
+            lock_cell(&handle).caller.clone()
+        })
+}
+
+/// [`calling_agent`] for what runs inside a tool call of that agent, and the
+/// events it fires. A command or a key runs for an agent too, but the user is
+/// there and can mean something else than that agent.
+pub(crate) fn tool_call_agent(lua: &Lua) -> Option<AgentRef> {
+    (in_delegated_tool(lua) || current_managed_turn(lua).is_some())
+        .then(|| calling_agent(lua))
+        .flatten()
+}
+
 pub(crate) fn command_invocation(lua: &Lua) -> Option<CommandTaskInvocation> {
     lua.app_data_ref::<TaskHandle>()
         .and_then(|handle| lock_cell(&handle).command_invocation.clone())
@@ -878,6 +941,9 @@ pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), 
         pinned_target: handle
             .as_ref()
             .and_then(|handle| lock_cell(handle).pinned_target.clone()),
+        caller: handle
+            .as_ref()
+            .and_then(|handle| lock_cell(handle).caller.clone()),
         call: TaskCall::Plain,
     };
 
@@ -945,6 +1011,7 @@ impl PermissionScopesContext {
 
 /// Queues an event callback {work} as its own task, owned by {plugin} and
 /// cancelled with {cancel}, with a trusted ctx for {target} when there is one.
+/// {caller} is the agent of the event, which can be gone.
 pub(crate) fn enqueue_callback(
     lua: &Lua,
     work: Function,
@@ -952,6 +1019,7 @@ pub(crate) fn enqueue_callback(
     event: &str,
     cancel: CancelToken,
     target: Option<TrustedTarget>,
+    caller: Option<AgentRef>,
 ) -> mlua::Result<()> {
     let depth = event_depth(lua) + 1;
     let incarnation = target.as_ref().map(|target| {
@@ -974,6 +1042,7 @@ pub(crate) fn enqueue_callback(
         command_depth: 0,
         command_invocation: None,
         pinned_target: target,
+        caller,
         call: TaskCall::Event {
             plugin,
             event: Arc::from(event),
@@ -1012,6 +1081,7 @@ pub(crate) fn enqueue_close_callback(
         command_depth: 0,
         command_invocation: None,
         pinned_target: None,
+        caller: None,
         call: TaskCall::Close {
             plugin,
             generation,

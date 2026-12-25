@@ -196,6 +196,18 @@ impl From<StreamError> for AgentError {
     }
 }
 
+/// The text of a reply as its turn reports it.
+pub(crate) fn reply_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn has_tool_results(message: &Message) -> bool {
     message.role == Role::User
         && message
@@ -360,16 +372,7 @@ pub(crate) async fn stream_with_retry<'a>(
                 let left_out = settle_call_ids(&mut r.message, streamed.call_ids, call_ids);
                 end_announced(left_out, NOT_IN_A_REPLY, event_tx);
                 if let Some(output) = event_tx.output() {
-                    let text = r
-                        .message
-                        .content
-                        .iter()
-                        .filter_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<String>();
-                    output.reconcile_text_attempt(&text);
+                    output.reconcile_text_attempt(&reply_text(&r.message));
                 }
                 return Ok(r);
             }

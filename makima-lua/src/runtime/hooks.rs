@@ -90,6 +90,8 @@ pub(super) async fn run_hook(
         authority,
         cancel,
         deadline,
+        promised,
+        caller,
         value,
         call,
     } = run;
@@ -99,8 +101,8 @@ pub(super) async fn run_hook(
         _ => return no_verdict(stage, slot),
     };
     let allow_layer = layer_delegation(plugins, authority, slot);
-    let chain = run_host_chain(lua, slot, &value, args, &allow_layer);
-    let returned = match run_awaited(lua, gate, cancel, deadline, chain).await {
+    let chain = run_host_chain(lua, slot, &value, args, &promised, &allow_layer);
+    let returned = match run_awaited(lua, gate, cancel, deadline, caller, chain).await {
         Ok(Ok(Some(values))) => values,
         Ok(Ok(None)) => return Verdict::Unchanged,
         Ok(Err(e)) => {

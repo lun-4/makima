@@ -2,7 +2,6 @@ use makima_domain::LockExt;
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::mem;
 use std::panic::AssertUnwindSafe;
@@ -20,7 +19,7 @@ use crate::calls::{
 };
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME};
 use crate::tools::hook::{
-    Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
+    Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, Layers, OUTPUT_IS_ERROR, OUTPUT_TEXT,
     OUTPUT_TRAILER, PreToolCall, PreToolVerdict, Verdict,
 };
 use crate::tools::hook_output;
@@ -240,8 +239,13 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     execution_ctx.tool_claim = None;
     execution_ctx.pending_output_limits = hook
         .as_ref()
-        .filter(|hook| hook.installed.wraps(name, HookStage::Output))
+        .filter(|hook| !hook.promised.is_empty())
         .map(|_| Arc::new(Mutex::new(None)));
+    if execution_ctx.pending_output_limits.is_some()
+        && let Some(call) = &ctx.call
+    {
+        call.feed().await_hook();
+    }
     let mut done = run_inner(resolved, &input, &execution_ctx).await;
     let mcp_succeeded = is_mcp && !done.is_error;
     let finalization = execution_ctx
@@ -265,6 +269,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         ctx: &output_ctx,
         tool: hook.tool,
         authority: hook.authority,
+        promised: Arc::clone(&hook.promised),
     });
     let mut pending = finalization.and_then(|metadata| metadata.limits);
     if let Some(opts) = pending.as_mut()
@@ -290,18 +295,13 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         if ctx.output_mode == ToolOutputMode::Full {
             *text = opts.apply_trailer(mem::take(text));
         } else {
-            let deadline = match (deadline, opts.deadline) {
+            opts.deadline = match (deadline, opts.deadline) {
                 (Some(left), Some(right)) => Some(left.min(right)),
                 (left, right) => left.or(right),
             };
-            let apply = opts.apply(mem::take(text), ctx.offload.clone());
-            match finalize_output(apply, deadline, ctx).await {
-                Ok(limited) => *text = limited,
-                Err(reason) => {
-                    *text = reason.to_owned();
-                    done.is_error = true;
-                }
-            }
+            *text = opts
+                .apply(mem::take(text), ctx.offload.clone(), Some(&ctx.cancel))
+                .await;
         }
     }
     if mcp_succeeded
@@ -311,21 +311,14 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     {
         let text = done.output.as_text();
         let opts = OutputLimitOptions {
-            deadline: None,
+            deadline: ctx.deadline.instant(),
             trailer: None,
             shape: PreviewShape::Head,
             lines_clipped: false,
             limits: OutputLimits::from_config(&ctx.config),
         };
-        let apply = opts.apply(text, Some(store));
-        let deadline = ctx.deadline.instant();
-        match finalize_output(apply, deadline, ctx).await {
-            Ok(limited) => done.output = ToolOutput::Plain(limited.into()),
-            Err(reason) => {
-                done.output = ToolOutput::Plain(reason.into());
-                done.is_error = true;
-            }
-        }
+        let limited = opts.apply(text, Some(store), Some(&ctx.cancel)).await;
+        done.output = ToolOutput::Plain(limited.into());
     }
     if let Some(path) = ctx.mode.plan_path().filter(|path| done.wrote_to(path))
         && let Some(turn) = &ctx.managed_turn
@@ -383,33 +376,6 @@ async fn pre_tool_call(ctx: &ToolContext, tool: &str, input: &Value) -> PreToolV
     }
 }
 
-async fn finalize_output(
-    apply: impl Future<Output = String>,
-    deadline: Option<Instant>,
-    ctx: &ToolContext,
-) -> Result<String, &'static str> {
-    let result = ctx
-        .cancel
-        .race(async {
-            match deadline {
-                Some(deadline) if deadline <= Instant::now() => Err(DEADLINE_EXCEEDED),
-                Some(deadline) => {
-                    futures_lite::future::race(async { Ok(apply.await) }, async {
-                        smol::Timer::at(deadline).await;
-                        Err(DEADLINE_EXCEEDED)
-                    })
-                    .await
-                }
-                None => Ok(apply.await),
-            }
-        })
-        .await;
-    if ctx.cancel.is_cancelled() {
-        return Err(ERROR_CANCELLED);
-    }
-    result.map_err(|_| ERROR_CANCELLED)?
-}
-
 /// The hook installed on this registry, bound to one call. `None` when nobody
 /// installed one, or when the name routes nowhere to run.
 struct Hook<'a> {
@@ -417,15 +383,19 @@ struct Hook<'a> {
     ctx: &'a ToolContext,
     tool: &'a str,
     authority: Authority,
+    /// The layers on the output when the call began.
+    promised: Layers,
 }
 
 impl<'a> Hook<'a> {
     fn of(ctx: &'a ToolContext, resolved: &Resolved<'a>) -> Option<Self> {
+        let installed = ctx.registry.hook()?;
         Some(Self {
-            installed: ctx.registry.hook()?,
             ctx,
             tool: resolved.name,
             authority: resolved.route.authority()?,
+            promised: installed.layers(resolved.name, HookStage::Output),
+            installed,
         })
     }
 
@@ -446,7 +416,7 @@ impl<'a> Hook<'a> {
         deadline: Option<Instant>,
         limits: Option<&mut OutputLimitOptions>,
     ) -> bool {
-        if !self.installed.wraps(self.tool, HookStage::Output) {
+        if self.promised.is_empty() && !self.installed.wraps(self.tool, HookStage::Output) {
             return false;
         }
         // The hook can drop the diff that says so.
@@ -458,7 +428,12 @@ impl<'a> Hook<'a> {
             .fire(HookStage::Output, given.clone(), on_cancel, deadline)
             .await;
         let (answer, denied) = match verdict {
-            Verdict::Unchanged => return false,
+            Verdict::Unchanged => {
+                if let Some(call) = &self.ctx.call {
+                    call.feed().pass_hook();
+                }
+                return false;
+            }
             // Nothing left to stop, so the reason becomes what the model reads.
             Verdict::Denied(reason) => {
                 (json!({ OUTPUT_TEXT: reason, OUTPUT_IS_ERROR: true }), true)
@@ -521,11 +496,20 @@ impl<'a> Hook<'a> {
             tool: self.tool,
             tool_id: self.ctx.call_id().unwrap_or_default(),
             session_id: self.ctx.session_id.as_ref().map(SessionRef::as_str),
+            agent: self
+                .ctx
+                .managed_turn
+                .as_ref()
+                .map(|turn| turn.manager().reference(turn.agent_id())),
             origin: self.ctx.origin(),
             output_mode: self.ctx.output_mode,
             authority: self.authority,
             cancel: &self.ctx.cancel,
             deadline: deadline.map_or_else(|| self.window(), |at| at.min(self.window())),
+            promised: match stage {
+                HookStage::Input => &[],
+                HookStage::Output => &self.promised,
+            },
         };
         let run = self.installed.run(stage, value, &call);
         let verdict = self

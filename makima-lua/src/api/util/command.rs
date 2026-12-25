@@ -583,6 +583,9 @@ pub enum BuiltinAction {
     HistoryNext,
 }
 
+/// `OpenWin`, `OpenListPicker` and `Builtin` act in the session of their
+/// `target`, the agent that asked, or nowhere once that session is gone.
+/// Without a target, they act in the focused session.
 pub enum UiAction {
     ToolWake {
         root: AgentRef,
@@ -593,6 +596,7 @@ pub enum UiAction {
         generation: u64,
     },
     OpenWin {
+        target: Option<AgentRef>,
         buf: Arc<SharedBuf>,
         config: FloatConfig,
         focus: bool,
@@ -603,6 +607,7 @@ pub enum UiAction {
     /// app-data: mlua `Function`s cannot cross this channel, so the host
     /// reports dialog events by id instead.
     OpenListPicker {
+        target: Option<AgentRef>,
         id: u64,
         items: Vec<crate::api::util::picker::PickerItemSpec>,
         config: crate::api::util::picker::PickerConfig,
@@ -651,6 +656,7 @@ pub enum UiAction {
     },
     /// `anchor` is the handle of the bar item a menu opens next to.
     Builtin {
+        target: Option<AgentRef>,
         action: BuiltinAction,
         anchor: Option<u32>,
     },
