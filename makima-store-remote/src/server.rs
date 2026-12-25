@@ -17,6 +17,8 @@ use async_tungstenite::tungstenite::handshake::server::{
 use async_tungstenite::tungstenite::http::StatusCode;
 use async_tungstenite::tungstenite::{Error as WsError, Message};
 use async_tungstenite::{WebSocketReceiver, WebSocketSender, accept_hdr_async_with_config};
+#[cfg(test)]
+use event_listener::IntoNotification;
 use futures_lite::future::zip;
 use futures_lite::{FutureExt, StreamExt};
 use makima_domain::LockExt;
@@ -58,6 +60,8 @@ const OUTBOUND_QUEUE: usize = 256;
 /// How long the replies queued when a connection ends may take to drain.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
 const HOLDER_PREFIX: &str = "remote:";
+/// Why a client that lets [`OUTBOUND_QUEUE`] replies pile up is dropped.
+pub(crate) const NOT_READING: &str = "not reading its replies";
 const REPEATED_HELLO_MSG: &str = "hello was already accepted";
 
 /// Every lease a connection holds, by session, with the generation of the
@@ -138,8 +142,9 @@ pub struct Server {
     leases: Leases,
     generations: AtomicU64,
     limits: Limits,
+    /// Notified with the reason once a connection is gone.
     #[cfg(test)]
-    pub(crate) closed: event_listener::Event,
+    pub(crate) closed: event_listener::Event<&'static str>,
 }
 
 /// Serves until `shutdown` resolves, on the calling thread.
@@ -166,7 +171,7 @@ impl Server {
             generations: AtomicU64::new(0),
             limits,
             #[cfg(test)]
-            closed: event_listener::Event::new(),
+            closed: event_listener::Event::with_tag(),
         }
     }
 
@@ -271,7 +276,7 @@ impl Server {
         self.release_all(peer, generation).await;
         info!(%peer, reason, "storage client disconnected");
         #[cfg(test)]
-        self.closed.notify(usize::MAX);
+        self.closed.notify(usize::MAX.tag(reason));
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -339,7 +344,7 @@ impl Server {
                     continue;
                 }
                 Step::Stop => break "server shutdown",
-                Step::Overflow => break "not reading its replies",
+                Step::Overflow => break NOT_READING,
             };
             let request = match serde_json::from_str::<RpcRequest>(&text) {
                 Ok(request) => request,
