@@ -5278,6 +5278,61 @@ fn compact_prompt_cancellation_completes_once() {
     });
 }
 
+/// The turn that handles the report of a subagent has no prompt of its own. A
+/// prompt that joins it gets one answer, after everything the turn says.
+#[test_case(false; "completed")]
+#[test_case(true; "cancelled")]
+fn a_prompt_that_joins_the_turn_of_a_report_is_answered_when_it_ends(cancel: bool) {
+    const REPORT: &str = "report of the subagent";
+    const PROMPT: &str = "typed while the report is handled";
+    const PROMPT_ID: i64 = 51;
+    const NO_ANSWER: &str = "the joined prompt got no answer";
+    smol::block_on(async {
+        let (mut srv, _, out, turns) = server_awaiting_answer();
+        attach_parked_event_pump(&mut srv);
+        turns.actor.receive_report(REPORT).unwrap();
+        assert!(turns.next_text().await.contains(REPORT));
+        let turn = turns.latest();
+
+        dispatch_prompt(&mut srv, PROMPT, false, &RequestId::Number(PROMPT_ID))
+            .await
+            .unwrap();
+        assert_eq!(turns.latest().turn_id(), turn.turn_id());
+        if cancel {
+            let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+            handle_notification(
+                &srv,
+                SESSION_CANCEL_METHOD,
+                &serde_json::json!({ "params": { "sessionId": session_id } }),
+            );
+        } else {
+            turns.release();
+            assert!(turns.next_text().await.contains(PROMPT));
+            turns.release();
+        }
+
+        let mut replies = 0;
+        let answer = loop {
+            let frame = within(out.recv_async(), NO_ANSWER).await.unwrap();
+            if frame["id"] == PROMPT_ID {
+                break frame;
+            }
+            replies += usize::from(frame["params"]["update"]["content"]["text"] == PARKED_REPLY);
+        };
+        let (reason, expected) = if cancel {
+            ("cancelled", 0)
+        } else {
+            ("end_turn", 2)
+        };
+        assert_eq!(answer["result"]["stopReason"], reason);
+        assert_eq!(replies, expected);
+        let session = srv.session.as_ref().unwrap();
+        assert!(session.pending.lock().unwrap().operation.is_none());
+        assert!(turn.wait().await == turn.peek().unwrap());
+        assert!(out.try_iter().all(|frame| frame["id"] != PROMPT_ID));
+    });
+}
+
 /// `session/cancel` during a prompt's pre-turn compaction cancels only
 /// that turn, and a follow-up that joined it meanwhile is not lost: the
 /// turn writes the prompt and the follow-up to its history, once each,

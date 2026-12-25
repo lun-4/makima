@@ -1388,6 +1388,17 @@ fn sdk_session(
     entering: Receiver<()>,
     release: Sender<()>,
 ) -> PendingSdkSession {
+    let session = idle_sdk_session(params, provider, entering, release);
+    session.admit();
+    session
+}
+
+fn idle_sdk_session(
+    params: InteractiveParams,
+    provider: Arc<dyn Provider>,
+    entering: Receiver<()>,
+    release: Sender<()>,
+) -> PendingSdkSession {
     let handle = headless::spawn_interactive_with_binding(
         params,
         Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
@@ -1416,7 +1427,7 @@ fn sdk_session(
         terminal_run_id: None,
     }
     .spawn(handle.events.subscribe());
-    let session = PendingSdkSession {
+    PendingSdkSession {
         handle,
         coordinator,
         shared,
@@ -1424,9 +1435,52 @@ fn sdk_session(
         out_rx,
         entering,
         release,
+    }
+}
+
+/// The turn that handles the report of a subagent has no user message of its
+/// own. A message that joins it gets the one result of that turn, and the next
+/// message gets its own.
+#[test_case(false ; "completed")]
+#[test_case(true ; "interrupted")]
+fn a_message_that_joins_the_turn_of_a_report_gets_its_result(interrupt: bool) {
+    const REPORT: &str = "report of the subagent";
+    let (entered, entering) = flume::bounded(1);
+    let (release, released) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        entered,
+        release: released,
+    });
+    let session = idle_sdk_session(idle_params(), provider, entering, release);
+    let root = smol::block_on(session.handle.initialized_root()).unwrap();
+    let actor = root.actor().unwrap();
+    actor.receive_report(REPORT).unwrap();
+    session.entering.recv_timeout(HANG_GUARD).unwrap();
+    let turn = actor.latest_ticket().unwrap().turn_id();
+
+    let message = AgentInput::new(SDK_ROOT_PROMPT.into(), Vec::new());
+    let admitted = smol::block_on(admit_sdk_turn(&session.shared, &session.handle, message));
+    assert_eq!(admitted, Ok(true));
+    assert_eq!(actor.latest_ticket().unwrap().turn_id(), turn);
+    let requests = if interrupt {
+        cancel_sdk_work(&session.shared);
+        0
+    } else {
+        session.release.send(()).unwrap();
+        session.entering.recv_timeout(HANG_GUARD).unwrap();
+        session.release.send(()).unwrap();
+        2
     };
+    let result = session.next_result();
+    assert_eq!(result["is_error"], interrupt);
+    assert_eq!(result["num_turns"], requests);
+    assert!(session.shared.lock_unpoisoned().work.is_empty());
+
     session.admit();
-    session
+    session.release.send(()).unwrap();
+    let next = session.next_result();
+    assert_eq!(next["is_error"], false);
+    assert_eq!(next["num_turns"], 1);
 }
 
 impl PendingSdkSession {
