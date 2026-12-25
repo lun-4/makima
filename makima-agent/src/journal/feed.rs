@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use event_listener::EventListener;
 use futures_lite::future::{block_on, or, poll_once};
+use makima_domain::LockExt;
 use makima_storage::sessions::{SessionError, SessionRecord, full_records};
 use makima_storage::store::{RecordPage, StoreError, WRITE_BATCH_BYTES};
 use serde_json::Value;
@@ -63,8 +64,6 @@ pub struct Cursor {
 #[derive(Debug, Error)]
 pub enum SubscribeError {
     #[error(transparent)]
-    Writer(#[from] WriterError),
-    #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
     Session(#[from] SessionError),
@@ -92,8 +91,11 @@ struct FeedStart {
     snapshot: Arc<SessionJournalSnapshot>,
     persistent: bool,
     /// With the ord of the first live record. Every record before it is
-    /// saved. `None` also while the store does not have the session yet.
+    /// saved. `None` also while the store does not have the session yet, or
+    /// writes to it fail.
     stored: Option<(SessionWriter, u64)>,
+    /// The snapshot has records that the store does not have for now.
+    is_unsaved: bool,
 }
 
 impl JournalFeed {
@@ -237,11 +239,12 @@ impl SessionJournal {
         pace: &impl Pace,
         mut send: impl FnMut(JournalMessage),
     ) -> Result<JournalSubscription, SubscribeError> {
-        let (feed, start) = self.watch().await?;
+        let (feed, start) = self.watch().await;
         let FeedStart {
             snapshot,
             persistent,
             stored,
+            is_unsaved,
         } = start;
         let head = match stored {
             Some((writer, next_ord)) => replay(&writer, cursor, next_ord, pace, &mut send).await?,
@@ -261,7 +264,7 @@ impl SessionJournal {
         Ok(JournalSubscription {
             feed,
             persistent,
-            unmarked: false,
+            unmarked: is_unsaved,
             saving: None,
             sent: 0,
             covered: 0,
@@ -269,7 +272,7 @@ impl SessionJournal {
         })
     }
 
-    async fn watch(self: &Arc<Self>) -> Result<(JournalFeed, FeedStart), WriterError> {
+    async fn watch(self: &Arc<Self>) -> (JournalFeed, FeedStart) {
         let publication = self.publication_read().await;
         let (records, snapshot, marked) = loop {
             let progress = self.listen_for_progress();
@@ -290,11 +293,12 @@ impl SessionJournal {
         };
         drop(publication);
         let persistent = marked.is_some();
-        let stored = match marked {
-            Some((writer, mark)) => Some((writer, mark.await?.next_ord)),
+        let marked = match marked {
+            Some((writer, mark)) => self.saved(mark).await.map(|ack| (writer, ack.next_ord)),
             None => None,
-        }
-        .filter(|(_, next_ord)| *next_ord > 0);
+        };
+        let is_unsaved = persistent && marked.is_none();
+        let stored = marked.filter(|(_, next_ord)| *next_ord > 0);
         let feed = JournalFeed {
             journal: Arc::clone(self),
             records,
@@ -303,8 +307,24 @@ impl SessionJournal {
             snapshot,
             persistent,
             stored,
+            is_unsaved,
         };
-        Ok((feed, start))
+        (feed, start)
+    }
+
+    /// `None` once a write fails, though it is tried again: that may take as
+    /// long as the disk is full.
+    async fn saved(&self, mark: Receipt) -> Option<AppendAck> {
+        let failed = async {
+            loop {
+                let progress = self.listen_for_progress();
+                if self.writer_error.lock_unpoisoned().is_some() {
+                    return None;
+                }
+                progress.await;
+            }
+        };
+        or(async { mark.await.ok() }, failed).await
     }
 
     /// Whether an agent revision waits for its write. Other entries without

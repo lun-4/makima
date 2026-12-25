@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_lite::future::or;
 use makima_domain::ModelId;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
@@ -15,6 +17,7 @@ use makima_storage::session_state::{
 };
 use makima_storage::sessions::context_entries;
 use makima_storage::store::StoreError;
+use makima_storage::store::fault::FaultStore;
 use makima_storage::test_util::test_record;
 use proptest::collection::vec;
 use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_oneof, proptest};
@@ -37,6 +40,8 @@ const MODEL: &str = "test/model";
 const PLUGIN_SLOT: &str = "replica/slot";
 const REFUSED: &str = "refused";
 const OTHER_VERSION: u32 = 1;
+/// Only guards against hangs.
+const HANG_GUARD: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -747,5 +752,51 @@ fn a_failed_fork_reaches_nobody() {
         gated.fixture.fork(root, 1, true).await;
         subscriber.assert_shows(&gated.fixture.journal);
         subscriber.until_saved().await;
+    });
+}
+
+/// The disk is full, or the store is away. What the client would not get is in memory.
+#[test_case(StoreError::Io(REFUSED.into()) ; "for_now")]
+#[test_case(StoreError::TooLarge { bytes: 2, limit: 1 } ; "for_good")]
+fn a_session_that_cannot_be_saved_can_be_followed(error: StoreError) {
+    smol::block_on(async {
+        let mut fixture = Fixture::new(true);
+        let writer = fixture.writer.take().unwrap();
+        let fault = Arc::new(FaultStore::new(writer.store()));
+        let storage = StateDir::from_path(fixture.dir.as_ref().unwrap().path().to_path_buf());
+        let session = StoredSession::load(fixture.journal.projection().id, &storage).unwrap();
+        let writer = SessionWriter::with_store(Arc::clone(&fault) as _, &session);
+        fixture.journal.replace_writer_for_test(writer.clone());
+        writer.attach_journal(&fixture.journal);
+        fixture.run(Op::Title(0)).await;
+        writer.settle().await.unwrap();
+        fixture.writer = Some(writer);
+        fault.fail_writes(Some(error.clone()));
+        fixture.run(Op::Title(1)).await;
+
+        let mut subscriber = Subscriber::new();
+        let attached = async {
+            subscriber.attach(&fixture.journal).await;
+            true
+        };
+        let given_up = async {
+            smol::Timer::after(HANG_GUARD).await;
+            false
+        };
+        assert!(or(attached, given_up).await, "nobody can follow it");
+        subscriber.assert_shows(&fixture.journal);
+        assert!(subscriber.replica.cursor().is_none(), "nothing is saved");
+        fixture.run(Op::Message { agent: 0, count: 1 }).await;
+        subscriber.assert_shows(&fixture.journal);
+
+        if matches!(error, StoreError::Io(_)) {
+            fault.fail_writes(None);
+            subscriber.until_saved().await;
+            subscriber.live = None;
+            fixture.run(Op::Title(2)).await;
+            fixture.writer.as_ref().unwrap().settle().await.unwrap();
+            assert_eq!(subscriber.attach(&fixture.journal).await, 1);
+            subscriber.assert_shows(&fixture.journal);
+        }
     });
 }
