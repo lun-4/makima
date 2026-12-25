@@ -45,7 +45,7 @@ use crate::session_host::tests::{Fixture, hold_next_claim};
 use crate::test_support::{HANG_GUARD, block_on_bounded, hostless_handle, poll_until};
 use crate::{
     BuiltinAction, FloatConfig, NoticeLevel, SessionNews, SessionServices, SessionSource,
-    TurnStatus, WinCommand, WinEvent,
+    TurnStatus, WinCommand, WinEvent, WinView,
 };
 
 const LAPTOP: &str = "laptop";
@@ -1366,6 +1366,47 @@ fn what_a_key_opens_goes_to_the_client_it_was_pressed_in() {
         settle(&clients[other]);
         assert!(clients[other].actions().is_empty());
     }
+}
+
+/// The user goes on at the phone while the plugin still works for the laptop.
+#[test]
+fn what_an_event_opens_goes_to_the_client_whose_key_led_to_it() {
+    const PLUGIN: &str = "opens-help";
+    const NO_KEY: u64 = u64::MAX;
+    const SOURCE: &str = r#"
+makima.api.create_autocmd("Open", { callback = function() makima.ui.action("help") end })
+makima.keymap.set("n", "<C-y>", function()
+  makima.fn.winsaveview()
+  makima.api.exec_autocmds("Open")
+end)"#;
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(PLUGIN, SOURCE).unwrap();
+    let worker = ServedWorker::start(&host).unwrap();
+    let [laptop, phone] = [LAPTOP, PHONE]
+        .map(|name| Frontend::connect(worker.address().clone(), name, None).unwrap());
+    let key = poll_until("the keymap", || {
+        let keymaps = laptop.surfaces().keymaps.0.load_full();
+        keymaps.entries.first().map(|entry| entry.id)
+    });
+
+    laptop.port().run_keybind_callback(key, None);
+    let asked = laptop.actions().recv_timeout(HANG_GUARD).unwrap();
+    let UiAction::WinSaveView { reply_tx } = asked else {
+        panic!("expected a question for the view");
+    };
+    phone.port().run_keybind_callback(NO_KEY, None);
+    settle(&phone);
+    let view = WinView {
+        scroll_top: 0,
+        line_count: 1,
+        height: 1,
+        auto_scroll: true,
+    };
+    assert!(reply_tx.send(view).is_ok());
+
+    let opened = laptop.actions().recv_timeout(HANG_GUARD).unwrap();
+    assert!(matches!(opened, UiAction::Builtin { .. }));
+    assert!(phone.actions().is_empty());
 }
 
 /// {for_phone} says whom the plugin acts for. Without that the client that the
