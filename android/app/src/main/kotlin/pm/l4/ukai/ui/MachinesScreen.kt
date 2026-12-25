@@ -25,8 +25,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.Machine
-import net.ln4.ukai.core.World
 import pm.l4.ukai.Client
+import pm.l4.ukai.World
 import pm.l4.ukai.ago
 import pm.l4.ukai.percent
 import pm.l4.ukai.workMachines
@@ -43,13 +43,13 @@ fun MachinesScreen(client: Client, back: () -> Unit, forget: () -> Unit) {
                 MachineView(machine, world, linkWords(client.contact, machine))
                 HorizontalDivider(Modifier.padding(horizontal = SIDE), color = colors.line)
             }
-            val devices = world?.machines.orEmpty().filter { it.clientOnly && !it.isThisPhone }
+            val devices = world?.machines.orEmpty().filter { it.isClient && !it.isThisDevice }
             if (devices.isNotEmpty()) {
                 Heading("Other phones and browsers", Modifier.padding(start = SIDE, top = 20.dp, bottom = 4.dp))
-                devices.forEach { Named(Icons.phone, it.name, if (it.online) "online" else null) }
+                devices.forEach { Named(Icons.phone, it.name, if (it.isOnline) "online" else null) }
             }
             Heading("This phone", Modifier.padding(start = SIDE, top = 20.dp, bottom = 4.dp))
-            world?.machines?.find { it.isThisPhone }?.let { Named(Icons.phone, it.name, null) }
+            world?.machines?.find { it.isThisDevice }?.let { Named(Icons.phone, it.name, null) }
             Text(
                 "It hears nothing while ukai is closed: what waits for you shows when you open it.",
                 Modifier.padding(horizontal = SIDE, vertical = 6.dp),
@@ -61,10 +61,10 @@ fun MachinesScreen(client: Client, back: () -> Unit, forget: () -> Unit) {
     }
 }
 
-private fun linkWords(contact: Contact, machine: Machine): String = when {
-    !machine.online -> "offline"
+private fun linkWords(contact: Contact?, machine: Machine): String = when {
+    !machine.isOnline -> "offline"
     contact is Contact.Connected && contact.machine == machine.id ->
-        if (contact.direct) "connected directly" else "connected through a relay"
+        if (contact.isDirect) "connected directly" else "connected through a relay"
     else -> "online"
 }
 
@@ -93,7 +93,7 @@ private fun MachineView(machine: Machine, world: World, link: String) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(12.dp), contentAlignment = Alignment.Center) {
-                if (machine.online) Dot(colors.text, isFilled = true) else Dot(colors.dim, isFilled = false)
+                if (machine.isOnline) Dot(colors.text, isFilled = true) else Dot(colors.dim, isFilled = false)
             }
             Text(machine.name, Modifier.weight(1f), style = Look.title)
             Text(link, style = Look.small, color = colors.dim)
@@ -105,7 +105,7 @@ private fun MachineView(machine: Machine, world: World, link: String) {
             when {
                 project.machine == machine.id -> Holding(project.name, project.path, null, isGone)
                 coming != null -> Holding(project.name, null, "copying ${percent(coming.bytes, coming.total)}%", false)
-                copy != null -> Holding(project.name, copy.path, "copied ${ago(copy.copiedAtMs, now)}", isGone)
+                copy != null -> Holding(project.name, copy.path, "copied ${ago(copy.copiedAt, now)}", isGone)
             }
         }
     }

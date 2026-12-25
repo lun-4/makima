@@ -5,7 +5,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
+import net.ln4.ukai.core.NewThreadAction
+import net.ln4.ukai.core.Notice
+import net.ln4.ukai.core.Place
 import net.ln4.ukai.core.Thread
 
 sealed interface Screen {
@@ -22,14 +24,20 @@ class Navigation(val client: Client, private val saved: SavedStateHandle) : View
     /** The thread whose question is answered over the list. */
     var answering by mutableStateOf<OpenThread?>(null)
         private set
-    var form by mutableStateOf<NewThreadForm?>(null)
-        private set
 
     /** The thread to stop or delete. */
     var held by mutableStateOf<Thread?>(null)
 
+    private val go: (Place) -> Unit = { place ->
+        when (place) {
+            is Place.Thread -> open(place.thread)
+            is Place.NewThread -> client.write()
+        }
+    }
+
     init {
-        if (client.isEnrolled) saved.get<String>(OPEN)?.let(::open)
+        client.go = go
+        saved.get<String>(OPEN)?.let(::open)
     }
 
     /** The list of threads says already what became of a thread, unless a sheet is over it. */
@@ -38,10 +46,9 @@ class Navigation(val client: Client, private val saved: SavedStateHandle) : View
 
     fun open(id: String) {
         close()
-        answering?.close()
-        answering = null
-        form = null
-        screen = Screen.InThread(OpenThread(id, client))
+        stopAnswering()
+        stopWriting()
+        screen = Screen.InThread(client.open(id))
         saved[OPEN] = id
     }
 
@@ -51,39 +58,36 @@ class Navigation(val client: Client, private val saved: SavedStateHandle) : View
     }
 
     fun close() {
-        (screen as? Screen.InThread)?.thread?.close()
+        (screen as? Screen.InThread)?.thread?.let(client::leave)
         screen = null
         saved[OPEN] = null
     }
 
     fun answer(id: String) {
         stopAnswering()
-        answering = OpenThread(id, client)
+        answering = client.open(id)
     }
 
     fun stopAnswering() {
-        answering?.close()
+        answering?.let(client::leave)
         answering = null
     }
 
-    fun write() {
-        form = NewThreadForm(client, viewModelScope, ::open).also { it.choose() }
-    }
-
     fun stopWriting() {
-        form = null
+        client.form?.act(NewThreadAction.Close)
     }
 
     fun forget() {
         close()
         stopAnswering()
-        form = null
         client.forget()
     }
 
     override fun onCleared() {
-        (screen as? Screen.InThread)?.thread?.close()
-        answering?.close()
+        // Another one may be there already.
+        if (client.go === go) client.go = {}
+        (screen as? Screen.InThread)?.thread?.let(client::leave)
+        answering?.let(client::leave)
     }
 
     private companion object {

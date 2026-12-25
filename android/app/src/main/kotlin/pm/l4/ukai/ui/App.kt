@@ -43,10 +43,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import net.ln4.ukai.core.Contact
+import net.ln4.ukai.core.Notice
 import net.ln4.ukai.core.Thread
-import net.ln4.ukai.core.Ticket
 import pm.l4.ukai.Navigation
-import pm.l4.ukai.Notice
 import pm.l4.ukai.OpenThread
 import pm.l4.ukai.Screen
 import pm.l4.ukai.hasWorker
@@ -63,14 +62,15 @@ private const val ASK_SHARE = 0.34f
 private const val LINGER_MS = 700L
 
 @Composable
-fun App(navigation: Navigation, readTicket: (String) -> Ticket) {
+fun App(navigation: Navigation) {
     val client = navigation.client
     val contact = client.contact
     Box(Modifier.fillMaxSize().background(Look.colors.background)) {
-        when {
-            !client.isEnrolled -> EnrollScreen(client, readTicket)
-            contact is Contact.Refused -> RefusedScreen(contact.reason, navigation::forget)
-            else -> Screens(navigation)
+        when (contact) {
+            null -> Unit
+            is Contact.Out, is Contact.Enrolling -> EnrollScreen(client)
+            is Contact.Refused -> RefusedScreen(contact.reason, navigation::forget)
+            is Contact.Connecting, is Contact.Connected, is Contact.Lost -> Screens(navigation)
         }
         val open = (navigation.screen as? Screen.InThread)?.thread?.id
         val isInSight = client.notice?.let(navigation::showsItself) == true
@@ -106,7 +106,7 @@ private fun Screens(navigation: Navigation) {
     }
     if (screen == null || cover.value < 1f) {
         val actions = remember(navigation) {
-            HomeActions(navigation::open, navigation::answer, navigation::write, navigation::machines) { navigation.held = it }
+            HomeActions(navigation::open, navigation::answer, client::write, navigation::machines) { navigation.held = it }
         }
         HomeScreen(client, list, actions)
     }
@@ -127,7 +127,7 @@ private fun Screens(navigation: Navigation) {
     }
     navigation.answering?.let { AnswerSheet(navigation, it) }
     val world = client.world
-    navigation.form?.let { form -> world?.let { NewThreadSheet(form, it, navigation::stopWriting) } }
+    client.form?.let { form -> world?.let { NewThreadSheet(form, it, navigation::stopWriting) } }
     navigation.held?.let { Held(navigation, it, back) }
     if (isForgetting) {
         Confirm(
@@ -149,13 +149,12 @@ private fun Screens(navigation: Navigation) {
 private fun AnswerSheet(navigation: Navigation, thread: OpenThread) {
     val client = navigation.client
     val info = client.world?.threads?.find { it.id == thread.id }
-    val asks = thread.openAsks
+    val asks = thread.asks
     val ask = asks.firstOrNull()
     var hadOne by remember(thread) { mutableStateOf(false) }
-    LaunchedEffect(thread, ask == null, thread.asks.isEmpty()) {
+    LaunchedEffect(thread, ask == null) {
         if (ask != null) hadOne = true
-        // The answer has to be on its way before the thread is left.
-        if (hadOne && thread.asks.isEmpty()) {
+        if (hadOne && ask == null) {
             delay(LINGER_MS)
             navigation.stopAnswering()
         }
@@ -204,23 +203,23 @@ private fun Held(navigation: Navigation, thread: Thread, back: () -> Unit) {
             close = close,
         ) {
             if (navigation.screen != null) back()
-            client.attempt("Deleted") { client.core.deleteThread(thread.id) }
+            client.delete(thread)
         }
         return
     }
     Sheet(close) {
         Column(Modifier.padding(horizontal = 4.dp).padding(bottom = 12.dp)) {
             Text(thread.shownTitle, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = Look.title)
-            if (!thread.online) {
+            if (!thread.isOnline) {
                 Text("Its machine is offline.", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), color = Look.colors.dim)
             }
-            if (thread.online && thread.hasWorker) {
+            if (thread.isOnline && thread.hasWorker) {
                 Choice("Stop it", "Ends what runs, in the background too. The next message goes on from there.") {
                     close()
-                    client.attempt("Stopped") { client.core.stopThread(thread.id) }
+                    client.stop(thread)
                 }
             }
-            Choice("Delete it", enabled = thread.online, color = Look.colors.failed) { isDeleting = true }
+            Choice("Delete it", enabled = thread.isOnline, color = Look.colors.failed) { isDeleting = true }
         }
     }
 }

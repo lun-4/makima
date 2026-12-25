@@ -1,6 +1,7 @@
 package pm.l4.ukai
 
 import net.ln4.ukai.core.Item
+import net.ln4.ukai.core.Live
 import net.ln4.ukai.core.ToolState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,11 +10,11 @@ import org.junit.Test
 
 class TranscriptTest {
     private val user = Item.User("do it", 0u)
-    private val agent = Item.Agent("done")
-    private val thought = Item.Thinking("hm")
+    private val agent = Item.Agent("done", null)
+    private val thought = Item.Thinking("hm", null)
     private fun call(state: ToolState = ToolState.DONE) = Item.Tool("c", "bash", "ls", state, emptyList(), null)
 
-    private fun keys(items: List<Item>, foldNewest: Boolean) = rows(items, foldNewest).map { it.key }
+    private fun keys(items: List<Item>, foldNewest: Boolean) = rows(Conversation(items = items), foldNewest).map { it.key }
 
     @Test
     fun calls_of_an_earlier_turn_fold_while_those_of_the_newest_stay() {
@@ -24,7 +25,7 @@ class TranscriptTest {
 
     @Test
     fun a_fold_counts_calls_and_failures_but_not_thoughts() {
-        val fold = rows(listOf(user, call(), thought, call(ToolState.FAILED)), foldNewest = true).last() as Row.Calls
+        val fold = rows(Conversation(items = listOf(user, call(), thought, call(ToolState.FAILED))), foldNewest = true).last() as Row.Calls
         assertEquals(2, fold.calls)
         assertEquals(1, fold.failed)
     }
@@ -42,9 +43,32 @@ class TranscriptTest {
     }
 
     @Test
-    fun news_replace_everything_from_their_index_on() {
-        assertEquals(listOf(1, 2, 7, 8), spliced(listOf(1, 2, 3, 4, 5), 2, listOf(7, 8)))
-        assertEquals(listOf(1), spliced(listOf(1, 2, 3), 1, emptyList()))
+    fun keys_stay_when_earlier_items_come() {
+        val newest = Conversation(first = 2, items = listOf(user, agent))
+        val keys = rows(newest, foldNewest = true).map { it.key }
+        val whole = newest.with(total = 4, at = 0, news = listOf(user, agent))
+        assertEquals(Conversation(0, listOf(user, agent, user, agent)), whole)
+        assertEquals(keys, rows(whole, foldNewest = true).map { it.key }.takeLast(2))
+    }
+
+    @Test
+    fun news_change_what_they_name_and_nothing_else() {
+        val notes = (0..4).map { Item.Note("$it", false) }
+        val new = Item.Note("new", false)
+        val shown = Conversation(first = 5, items = notes)
+        fun with(total: Int, at: Int, vararg news: Item) = shown.with(total, at, news.asList())
+        assertEquals(Conversation(5, notes + new), with(11, 10, new))
+        assertEquals(Conversation(5, notes.take(1) + new + notes.drop(2)), with(10, 6, new))
+        assertEquals(Conversation(5, notes.take(2) + new), with(8, 7, new))
+        assertEquals(Conversation(5, notes.take(2)), with(7, 7))
+        assertEquals(Conversation(0, emptyList()), with(0, 0))
+    }
+
+    @Test
+    fun live_text_grows_until_it_is_void() {
+        fun live(isAnew: Boolean, text: String) = Live(isAnew, text, "", null, emptyList(), null)
+        assertEquals("one two", live(false, "one ").with(live(false, "two")).text)
+        assertEquals("two", live(false, "one ").with(live(true, "two")).text)
     }
 
     @Test

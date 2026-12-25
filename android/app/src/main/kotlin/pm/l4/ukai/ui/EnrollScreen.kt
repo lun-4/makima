@@ -43,39 +43,28 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import net.ln4.ukai.core.Ticket
-import net.ln4.ukai.core.TicketException
+import net.ln4.ukai.core.Contact
 import pm.l4.ukai.Client
 import pm.l4.ukai.textOf
 
 private enum class Step { START, SCAN, PASTE }
 
 @Composable
-fun EnrollScreen(client: Client, readTicket: (String) -> Ticket) {
+fun EnrollScreen(client: Client) {
     val colors = Look.colors
     val scope = rememberCoroutineScope()
+    val contact = client.contact
     var step by rememberSaveable { mutableStateOf(Step.START) }
     var text by remember { mutableStateOf("") }
-    var ticket by remember { mutableStateOf<Ticket?>(null) }
+    /** Has a code in it. */
+    var code by rememberSaveable { mutableStateOf<String?>(null) }
+    var hasRelay by rememberSaveable { mutableStateOf(true) }
     var name by rememberSaveable { mutableStateOf(Build.MODEL) }
+    /** With this code, so that it is not told what came of another one. */
+    var isTried by rememberSaveable { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
-    var isBusy by remember { mutableStateOf(false) }
-    val connect = {
-        isBusy = true
-        problem = null
-        scope.launch {
-            try {
-                ticket?.let { client.enroll(it, name.trim()) }
-            } catch (gone: CancellationException) {
-                throw gone
-            } catch (error: Exception) {
-                problem = textOf(error)
-            }
-            isBusy = false
-        }
-    }
+    val isBusy = contact is Contact.Enrolling
     Column(
         Modifier
             .fillMaxSize()
@@ -88,9 +77,10 @@ fun EnrollScreen(client: Client, readTicket: (String) -> Ticket) {
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
         Text("ukai", Modifier.semantics { heading() }, style = Look.screenTitle)
-        if (ticket != null) {
+        val found = code
+        if (found != null) {
             Text("This is a code of one of your machines.")
-            if (ticket?.relay == null) {
+            if (!hasRelay) {
                 Text("It names no relay. This phone will reach the machine only on the same network, and only until the daemon there starts anew.")
             }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -103,12 +93,15 @@ fun EnrollScreen(client: Client, readTicket: (String) -> Ticket) {
                 Kind.STRONG,
                 Modifier.fillMaxWidth(),
                 enabled = !isBusy && name.isNotBlank(),
-            ) { connect() }
-            Problem(problem)
+            ) {
+                isTried = true
+                client.enroll(found, name.trim())
+            }
+            Problem((contact as? Contact.Out)?.problem?.takeIf { isTried })
             Action("Use another code", Kind.QUIET, Modifier.fillMaxWidth(), enabled = !isBusy) {
-                ticket = null
+                code = null
                 text = ""
-                problem = null
+                isTried = false
             }
             return@Column
         }
@@ -123,12 +116,14 @@ fun EnrollScreen(client: Client, readTicket: (String) -> Ticket) {
             },
         )
         val take = { said: String ->
-            try {
-                ticket = readTicket(said)
-                problem = null
-            } catch (error: TicketException) {
-                problem = textOf(error)
+            scope.launch {
+                problem = client.core.ticketProblem(said, needsRelay = false)
+                if (problem == null) {
+                    hasRelay = client.core.ticketProblem(said, needsRelay = true) == null
+                    code = said
+                }
             }
+            Unit
         }
         when (step) {
             Step.PASTE -> {

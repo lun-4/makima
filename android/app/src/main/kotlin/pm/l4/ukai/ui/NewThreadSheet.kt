@@ -34,11 +34,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
+import net.ln4.ukai.core.NewThreadAction
 import net.ln4.ukai.core.Placement
-import net.ln4.ukai.core.Started
-import net.ln4.ukai.core.World
-import pm.l4.ukai.Mention
+import net.ln4.ukai.core.SourceAnswer
+import net.ln4.ukai.core.StartQuestion
 import pm.l4.ukai.NewThreadForm
+import pm.l4.ukai.World
 import pm.l4.ukai.ago
 import pm.l4.ukai.machineName
 import pm.l4.ukai.placementWords
@@ -53,10 +54,10 @@ private const val MANY_MODELS = 8
 fun NewThreadSheet(form: NewThreadForm, world: World, close: () -> Unit) {
     Sheet(close) {
         // What the machine asks takes the place of the form, and leads back to it.
-        when (val question = form.question) {
-            is Started.ConfirmCopy -> ConfirmCopy(question, form, world)
-            is Started.ChooseSource -> ChooseSource(question, form, world)
-            else -> Form(form, world)
+        when (val question = form.shown.question) {
+            is StartQuestion.Copy -> ConfirmCopy(question, form, world)
+            is StartQuestion.ChooseSource -> ChooseSource(question, form, world)
+            null -> Form(form, world)
         }
     }
 }
@@ -67,7 +68,7 @@ private fun Form(form: NewThreadForm, world: World) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     var picking by remember { mutableStateOf<Picking?>(null) }
-    val mentions = form.mentions(world)
+    val shown = form.shown
     LaunchedEffect(picking) {
         if (picking == null) {
             focus.requestFocus()
@@ -78,8 +79,8 @@ private fun Form(form: NewThreadForm, world: World) {
     }
     Column(Modifier.fillMaxWidth().imePadding().padding(bottom = 12.dp)) {
         BasicTextField(
-            form.input,
-            form::type,
+            form.writing.value,
+            form.writing::type,
             Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDescription = HINT },
             textStyle = Look.body.copy(color = colors.text, fontSize = Look.title.fontSize),
             cursorBrush = SolidColor(colors.needs),
@@ -87,21 +88,21 @@ private fun Form(form: NewThreadForm, world: World) {
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
             decorationBox = { inner ->
                 Box(Modifier.defaultMinSize(minHeight = 92.dp).padding(horizontal = 20.dp, vertical = 4.dp)) {
-                    if (form.input.text.isEmpty()) Text(HINT, style = Look.body.copy(fontSize = Look.title.fontSize), color = colors.dim)
+                    if (form.writing.value.text.isEmpty()) Text(HINT, style = Look.body.copy(fontSize = Look.title.fontSize), color = colors.dim)
                     inner()
                 }
             },
         )
-        form.problem?.let { Text(it, Modifier.padding(horizontal = 20.dp, vertical = 6.dp), style = Look.small, color = colors.failed) }
-        form.route?.warning?.let { Text(it, Modifier.padding(horizontal = 20.dp, vertical = 6.dp), style = Look.small, color = colors.needs) }
-        if (mentions.isNotEmpty()) {
-            Mentions(mentions, form)
+        shown.problem?.let { Text(it, Modifier.padding(horizontal = 20.dp, vertical = 6.dp), style = Look.small, color = colors.failed) }
+        shown.warnings.forEach { Text(it, Modifier.padding(horizontal = 20.dp, vertical = 6.dp), style = Look.small, color = colors.needs) }
+        if (shown.choices.isNotEmpty()) {
+            Choices(shown.choices) { form.act(NewThreadAction.Take(it.toUInt())) }
         } else {
             Chips(form, world, picking) { picking = if (picking == it) null else it }
             picking?.let { Picker(it, form, world) { picking = null } }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = SIDE), horizontalArrangement = Arrangement.End) {
-            Action(if (form.isStarting) "Starting…" else "Start", Kind.STRONG, enabled = form.canStart, onClick = form::start)
+            Action(if (shown.isStarting) "Starting…" else "Start", Kind.STRONG, enabled = form.canStart) { form.act(NewThreadAction.Start) }
         }
     }
 }
@@ -110,42 +111,25 @@ private const val HINT = "What should be done?"
 
 @Composable
 private fun Chips(form: NewThreadForm, world: World, picking: Picking?, tap: (Picking) -> Unit) {
-    val route = form.route
+    val shown = form.shown
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = SIDE, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Chip(world.projectName(route?.project) ?: "No project", Icons.folder, picking == Picking.PROJECT) { tap(Picking.PROJECT) }
-        val price = route?.let { placementWords(it.place, form.plan?.bytes) }
-        val machine = route?.let { listOfNotNull(world.machineName(it.machine), price).joinToString(" · ") } ?: "…"
-        Chip(machine, Icons.machine, picking == Picking.MACHINE, enabled = route != null) { tap(Picking.MACHINE) }
-        Chip(form.model?.substringAfter('/') ?: "Default model", Icons.model, picking == Picking.MODEL, enabled = route != null) { tap(Picking.MODEL) }
-    }
-}
-
-@Composable
-private fun Mentions(mentions: List<Mention>, form: NewThreadForm) {
-    LazyColumn(Modifier.heightIn(max = 220.dp).padding(horizontal = 8.dp)) {
-        items(mentions, key = { it.id }) { mention ->
-            when (mention) {
-                is Mention.OfProject -> Choice(mention.name, icon = Icons.folder) { form.take(mention) }
-                is Mention.OfMachine -> Choice(
-                    mention.name,
-                    if (mention.online) null else "offline",
-                    icon = Icons.machine,
-                    enabled = mention.online,
-                ) { form.take(mention) }
-            }
-        }
+        Chip(world.projectName(shown.project) ?: "No project", Icons.folder, picking == Picking.PROJECT) { tap(Picking.PROJECT) }
+        val price = form.placement?.let(::placementWords)
+        val machine = shown.machine?.let { listOfNotNull(world.machineName(it), price).joinToString(" · ") } ?: "…"
+        Chip(machine, Icons.machine, picking == Picking.MACHINE, enabled = shown.machine != null) { tap(Picking.MACHINE) }
+        Chip(shown.model?.substringAfter('/') ?: "Default model", Icons.model, picking == Picking.MODEL, enabled = shown.machine != null) { tap(Picking.MODEL) }
     }
 }
 
 @Composable
 private fun Picker(picking: Picking, form: NewThreadForm, world: World, done: () -> Unit) {
-    val route = form.route
+    val shown = form.shown
     var wanted by remember { mutableStateOf("") }
-    LaunchedEffect(picking) { if (picking == Picking.MODEL) form.loadModels() }
-    val models = form.models
+    LaunchedEffect(picking) { if (picking == Picking.MODEL) form.act(NewThreadAction.Models(refresh = false)) }
+    val models = shown.models
     if (picking == Picking.MODEL && models != null && models.size > MANY_MODELS) {
         Field(wanted, { wanted = it }, "Find a model", Modifier.padding(horizontal = SIDE, vertical = 4.dp), singleLine = true)
     }
@@ -154,24 +138,24 @@ private fun Picker(picking: Picking, form: NewThreadForm, world: World, done: ()
             Picking.PROJECT -> {
                 items(world.projects, key = { it.id }) {
                     val place = "${world.machineName(it.machine)}: ${it.path}"
-                    Choice(it.name, place, it.id == route?.project) { form.choose(project = it.id).also { done() } }
+                    Choice(it.name, place, it.id == shown.project) { form.act(NewThreadAction.Project(it.id)).also { done() } }
                 }
-                item { Choice("No project", "an empty folder of its own", route?.project == null) { form.choose(project = null).also { done() } } }
+                item { Choice("No project", "an empty folder of its own", shown.project == null) { form.act(NewThreadAction.Project(null)).also { done() } } }
             }
-            Picking.MACHINE -> items(route?.machines.orEmpty(), key = { it.machine }) {
-                val price = placementWords(it.place, form.plan?.bytes) ?: if (it.place == Placement.PRIMARY) "the project is here" else null
-                Choice(it.name, price, it.machine == route?.machine, enabled = it.place != Placement.OFFLINE) {
-                    form.choose(machine = it.machine)
+            Picking.MACHINE -> items(shown.machines, key = { it.machine }) {
+                val price = placementWords(it.placement) ?: if (it.placement is Placement.Primary) "the project is here" else null
+                Choice(it.name, price, it.machine == shown.machine, enabled = it.placement !is Placement.Offline) {
+                    form.act(NewThreadAction.Machine(it.machine))
                     done()
                 }
             }
             Picking.MODEL -> {
-                item { Choice("Default model", "what the machine is set to", form.model == null) { form.model = null; done() } }
-                if (models == null && form.problem == null) item { Note("Asking the machine for its models…") }
+                item { Choice("Default model", "what the machine is set to", shown.model == null) { form.act(NewThreadAction.Model(null)).also { done() } } }
+                if (models == null && shown.problem == null) item { Note("Asking the machine for its models…") }
                 items(models.orEmpty().filter { it.id.contains(wanted.trim(), ignoreCase = true) }, key = { it.id }) {
-                    Choice(it.id.substringAfter('/'), it.provider, it.id == form.model) { form.model = it.id; done() }
+                    Choice(it.id.substringAfter('/'), it.provider, it.id == shown.model) { form.act(NewThreadAction.Model(it.id)).also { done() } }
                 }
-                if (models != null) item { Action("Ask the providers again", Kind.QUIET, Modifier.fillMaxWidth()) { form.loadModels(refresh = true) } }
+                if (models != null) item { Action("Ask the providers again", Kind.QUIET, Modifier.fillMaxWidth()) { form.act(NewThreadAction.Models(refresh = true)) } }
             }
         }
     }
@@ -183,8 +167,7 @@ private fun Note(text: String) {
 }
 
 @Composable
-private fun ConfirmCopy(asked: Started.ConfirmCopy, form: NewThreadForm, world: World) {
-    val plan = asked.plan
+private fun ConfirmCopy(plan: StartQuestion.Copy, form: NewThreadForm, world: World) {
     val colors = Look.colors
     Column(Modifier.padding(horizontal = SIDE).padding(bottom = SIDE), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Copy the project first?", style = Look.title)
@@ -194,25 +177,25 @@ private fun ConfirmCopy(asked: Started.ConfirmCopy, form: NewThreadForm, world: 
         }
         plan.warnings.forEach { Text(it, style = Look.small, color = colors.needs) }
         plan.question?.let { Text(it) }
-        Pair("Back", { form.question = null }, "Copy and start", Kind.STRONG) { form.start(asked.next.copy(confirmed = true)) }
+        Pair("Back", { form.answer(SourceAnswer.No) }, "Copy and start", Kind.STRONG) { form.answer(SourceAnswer.Copy) }
     }
 }
 
 @Composable
-private fun ChooseSource(asked: Started.ChooseSource, form: NewThreadForm, world: World) {
+private fun ChooseSource(asked: StartQuestion.ChooseSource, form: NewThreadForm, world: World) {
     val now by rememberNow()
     Column(Modifier.padding(bottom = SIDE), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Copy from another copy?", Modifier.padding(horizontal = SIDE), style = Look.title)
         Text("${asked.reason}. A copy may be older, or differ.", Modifier.padding(horizontal = SIDE), color = Look.colors.dim)
         Column(Modifier.padding(horizontal = 4.dp)) {
             asked.copies.forEach {
-                Choice(world.machineName(it.machine), "copied ${ago(it.copiedAtMs, now)}", icon = Icons.machine) {
-                    form.start(asked.next.copy(copyFrom = it.machine))
+                Choice(world.machineName(it.machine), "copied ${ago(it.copiedAt, now)}", icon = Icons.machine) {
+                    form.answer(SourceAnswer.From(it.machine))
                 }
             }
         }
         Row(Modifier.padding(horizontal = SIDE), verticalAlignment = Alignment.CenterVertically) {
-            Action("Back", Kind.PLAIN, Modifier.fillMaxWidth()) { form.question = null }
+            Action("Back", Kind.PLAIN, Modifier.fillMaxWidth()) { form.answer(SourceAnswer.No) }
         }
     }
 }

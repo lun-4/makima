@@ -9572,21 +9572,17 @@ name = "ukai-phone"
 version = "0.7.0"
 dependencies = [
  "async-lock",
- "event-listener",
  "flume 0.11.1",
  "futures-lite",
- "getrandom 0.3.4",
  "jni 0.21.1",
  "makima-domain",
  "makima-protocol",
- "serde",
  "serde_json",
  "smol",
- "test-case",
  "thiserror 2.0.20",
  "tracing",
+ "ukai-core-host",
  "ukai-net",
- "ukai-protocol",
  "uniffi",
 ]
 

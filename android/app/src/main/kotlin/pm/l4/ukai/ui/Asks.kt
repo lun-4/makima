@@ -144,7 +144,7 @@ private fun Questions(ask: Ask.Question, tallest: Dp, listens: Boolean, answer: 
     val answers = questions.indices.map { chosen[it] + listOf(own[it].trim()).filter(String::isNotEmpty) }
     val isWhole = answers.isNotEmpty() && answers.all { it.isNotEmpty() }
     // One question with one answer needs no second tap.
-    val isQuick = questions.size == 1 && !questions.first().many
+    val isQuick = questions.size == 1 && !questions.first().takesMany
     Column(
         Modifier.heightIn(max = tallest * 1.5f).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -155,9 +155,9 @@ private fun Questions(ask: Ask.Question, tallest: Dp, listens: Boolean, answer: 
                 Markdown(question.text, Modifier.padding(bottom = 4.dp))
                 question.options.forEach { option ->
                     val isOn = option.label in chosen[index]
-                    Option(option.label, option.description, isOn, question.many, listens) {
+                    Option(option.label, option.description, isOn, question.takesMany, listens) {
                         chosen[index] = toggled(question, chosen[index], option.label)
-                        if (!question.many) own[index] = ""
+                        if (!question.takesMany) own[index] = ""
                         if (isQuick) answer(listOf(listOf(option.label)))
                     }
                 }
@@ -165,7 +165,7 @@ private fun Questions(ask: Ask.Question, tallest: Dp, listens: Boolean, answer: 
                     own[index],
                     {
                         own[index] = it
-                        if (!question.many && it.isNotEmpty()) chosen[index] = emptyList()
+                        if (!question.takesMany && it.isNotEmpty()) chosen[index] = emptyList()
                     },
                     if (question.options.isEmpty()) "Your answer" else "Something else",
                 )
@@ -180,7 +180,7 @@ private fun Questions(ask: Ask.Question, tallest: Dp, listens: Boolean, answer: 
 }
 
 private fun toggled(question: Question, before: List<String>, label: String): List<String> = when {
-    !question.many -> listOf(label)
+    !question.takesMany -> listOf(label)
     label in before -> before - label
     else -> before + label
 }
