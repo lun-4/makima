@@ -520,6 +520,10 @@ impl Chat {
         self.messages_panel.has_tool(tool_id)
     }
 
+    pub fn awaits_output(&self, tool_id: &str) -> bool {
+        self.messages_panel.awaits_output(tool_id)
+    }
+
     pub fn tool_snapshot(
         &mut self,
         tool_id: &str,
