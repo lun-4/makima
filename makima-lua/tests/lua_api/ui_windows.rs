@@ -1,6 +1,6 @@
 use crate::support::BUNDLE;
 use makima_lua::test_support::spawn_host_for_tests;
-use makima_lua::{Dimension, FloatConfig, UiAction, WinCommand, WindowKind};
+use makima_lua::{Dimension, FloatConfig, UiAction, WinCommand, WinEvent, WindowKind};
 use test_case::test_case;
 
 const PLUGIN: &str = "test_win";
@@ -85,6 +85,36 @@ fn an_unknown_kind_names_the_ones_there_are() {
     }
 }
 
+#[test_case("" ; "without_a_kind")]
+#[test_case("kind = 'list'" ; "with_a_kind")]
+fn a_window_handle_has_the_size_of_the_last_resize(options: &str) {
+    let (_handle, guard) = spawn_host_for_tests(BUNDLE, &[]);
+    let actions = guard.host().ui_action_rx();
+    let source = format!(
+        "makima.async.run(function()
+          local win = makima.ui.open_win(makima.ui.buf(), {{ {options} }})
+          local ev = win:recv()
+          makima.notify(ev.type .. ' ' .. win.width .. 'x' .. win.height)
+        end)"
+    );
+    guard.host().load_source(PLUGIN, &source).unwrap();
+    let UiAction::OpenWin { event_tx, .. } = actions.recv().unwrap() else {
+        panic!("expected OpenWin action");
+    };
+
+    let resize = WinEvent::Resize {
+        width: 58,
+        height: 23,
+    };
+    event_tx.send(resize).unwrap();
+
+    let UiAction::Notice { text, .. } = actions.recv().unwrap() else {
+        panic!("expected a notice");
+    };
+    assert_eq!(text, "resize 58x23");
+}
+
+/// The windows have no `kind`, which is what older plugins open.
 #[test_case("reserved_bottom = 3", |config| config.reserved_bottom => 3 ; "pinned_bottom")]
 #[test_case("content_rows = 12", |config| config.content_rows => 12 ; "content_rows")]
 fn set_config_changes_a_row_count(option: &str, rows: fn(&FloatConfig) -> usize) -> usize {

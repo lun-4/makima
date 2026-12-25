@@ -8788,7 +8788,8 @@ Handle to a floating or split window. You get one from
 input, and call `close()` when done.
 
 Fields: `width`, `height` (content dimensions in columns/rows, as of the
-last event you received), `visible` (current visibility).
+last event you received, so they follow every resize), `visible` (current
+visibility).
 
 ```lua
 local win = makima.ui.open_win(buf, { title = "Demo" })
@@ -8811,7 +8812,7 @@ Waits for the next event from this window. Call this in a loop to build an inter
 
 Event tables by type:
 - `{type="key", key}` -- keypress. Key is a string like "q", "j", or "esc".
-- `{type="resize", width, height}` -- the content area has a new size, because the terminal was resized or the window grew or shrank.
+- `{type="resize", width, height}` -- the content area has a new size, because the window was drawn for the first time, the terminal was resized, or the window grew or shrank. `win.width` and `win.height` have the new size from then on.
 - `{type="paste", text}` -- bracketed paste.
 - `{type="click", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer or an empty row below the content.
 - `{type="close"}` -- window was closed externally.
@@ -8846,6 +8847,10 @@ Win:set_config({opts})
 
 Updates the window layout on the fly. Only the fields you include in
 {opts} are changed, everything else stays the same.
+
+`kind`, `row`, `col`, `focus` and `visible` have no effect here, since only
+`makima.ui.open_win` reads them. To hide a window and bring it back, use
+`hide()` and `show()`.
 
 **Parameters:**
 

@@ -110,7 +110,7 @@ const recv__doc: FnDoc = FnDoc {
         events so your plugin can animate while idle.\n\n\
         Event tables by type:\n\
         - `{type=\"key\", key}` -- keypress. Key is a string like \"q\", \"j\", or \"esc\".\n\
-        - `{type=\"resize\", width, height}` -- the content area has a new size, because the terminal was resized or the window grew or shrank.\n\
+        - `{type=\"resize\", width, height}` -- the content area has a new size, because the window was drawn for the first time, the terminal was resized, or the window grew or shrank. `win.width` and `win.height` have the new size from then on.\n\
         - `{type=\"paste\", text}` -- bracketed paste.\n\
         - `{type=\"click\", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer or an empty row below the content.\n\
         - `{type=\"close\"}` -- window was closed externally.\n\
@@ -183,6 +183,10 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
 
 /// Updates the window layout on the fly. Only the fields you include in
 /// {opts} are changed, everything else stays the same.
+///
+/// `kind`, `row`, `col`, `focus` and `visible` have no effect here, since only
+/// `makima.ui.open_win` reads them. To hide a window and bring it back, use
+/// `hide()` and `show()`.
 ///
 /// @param opts table Partial float config. Accepted fields:
 ///   - title (string): border title text.
@@ -313,7 +317,8 @@ lua_class! {
     /// input, and call `close()` when done.
     ///
     /// Fields: `width`, `height` (content dimensions in columns/rows, as of the
-    /// last event you received), `visible` (current visibility).
+    /// last event you received, so they follow every resize), `visible` (current
+    /// visibility).
     ///
     /// ```lua
     /// local win = makima.ui.open_win(buf, { title = "Demo" })
