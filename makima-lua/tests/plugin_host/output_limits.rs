@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use makima_agent::Envelope;
 use makima_agent::test_util::poll_until;
 
 const ZERO_LINES_OPTION: &str = "max_output_lines";
