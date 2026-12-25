@@ -49,10 +49,13 @@ const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 const CURSOR_REPLY: &[u8] = b"\x1b[1;1R";
 const TEXT_REPLY: &str = "ok";
 const RELOAD: &[u8] = b"/reload\r";
+#[cfg(target_os = "linux")]
 const ENTER: &[u8] = b"\r";
 /// Shows once the TUI takes input.
+#[cfg(target_os = "linux")]
 const STATUS_BAR: &str = "mock";
 /// The mask of blocked signals as Linux shows it in `/proc`.
+#[cfg(target_os = "linux")]
 const NO_SIGNALS: &str = "0000000000000000";
 const ALT_O: &[u8] = b"\x1bo";
 const CTRL_C: &[u8] = b"\x03";
