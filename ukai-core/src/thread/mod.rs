@@ -381,9 +381,14 @@ impl Thread {
                 }
                 let root = self.journal.root().unwrap_or_default();
                 let is_working = self.lives.is_working(root);
+                let front = self.setups.front(&self.id);
                 let views = self.setups.views(&self.id, &self.journal, is_working);
                 if let Some(views) = views {
                     self.notify(turn, &views);
+                    // A plugin may look at the views when it hears of it.
+                    if let Some(front) = front {
+                        self.notify(turn, &front);
+                    }
                 }
                 self.follow_plan(turn, composer);
             }
@@ -2215,7 +2220,7 @@ impl Part for Threads {
 #[cfg(test)]
 mod tests {
     use makima_protocol::method::{
-        AUTH_REQUIRED, EDITOR_SAVE, REWIND_COMMIT, SESSION_CONFIG, SESSION_CONFIGURE,
+        AUTH_REQUIRED, AUTOCMD, EDITOR_SAVE, REWIND_COMMIT, SESSION_CONFIG, SESSION_CONFIGURE,
         SESSION_INPUT, UI_ACTION, VIEWS, WIN_EVENT, WIN_OPEN,
     };
     use serde_json::{Value, json};
@@ -2634,7 +2639,10 @@ mod tests {
             WORKER,
             &json!({ "method": SESSION_CONFIG, "params": params }),
         );
-        assert_eq!(methods(&effects, WORKER), [VIEWS]);
+        assert_eq!(methods(&effects, WORKER), [VIEWS, AUTOCMD]);
+        let front = &Replay::written(&effects, WORKER)[1]["params"];
+        let focused = json!({ "event": "SessionFocusChanged", "data": { "session_id": THREAD } });
+        assert_eq!(front, &focused);
         let params = json!({ "agent": ROOT, "status": "running", "presentation": 1 });
         let running = json!({ "method": SESSION_INPUT, "params": params });
         let effects = replay.says(WORKER, &running);

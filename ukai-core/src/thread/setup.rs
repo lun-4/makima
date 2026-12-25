@@ -8,7 +8,7 @@
 use std::{collections::BTreeMap, mem};
 
 use makima_domain::{ThinkingConfig, ThinkingLevels, ThinkingRow};
-use makima_protocol::method::{MODELS_ASSIGN, SESSION_CONFIGURE, VIEWS};
+use makima_protocol::method::{AUTOCMD, MODELS_ASSIGN, SESSION_CONFIGURE, VIEWS};
 use serde::Serialize;
 use ukai_json::from_str;
 
@@ -26,6 +26,8 @@ const MAIN: &str = "Main";
 const CANNOT_THINK: &str = "no";
 /// Plugins put it into "(… to see tasks)", and that can be clicked.
 const TASKS_KEY: &str = "tap";
+/// Of the autocmds of plugins.
+const FOCUS_CHANGED: &str = "SessionFocusChanged";
 
 pub(crate) struct Setups {
     is_rich: bool,
@@ -148,6 +150,17 @@ struct ModelView {
 }
 
 #[derive(Serialize)]
+struct Autocmd<'a> {
+    event: &'a str,
+    data: Focused<'a>,
+}
+
+#[derive(Serialize)]
+struct Focused<'a> {
+    session_id: &'a str,
+}
+
+#[derive(Serialize)]
 struct ModeView<'a> {
     id: &'a str,
     label: &'a str,
@@ -249,6 +262,19 @@ impl Setups {
     }
 
     /// The link is gone, and the next worker knows nothing of this client.
+    /// Tells the plugins of the thread that it is in front, once per opening, as the makima TUI does.
+    pub(crate) fn front(&self, session: &str) -> Option<Call> {
+        let focused = Autocmd {
+            event: FOCUS_CHANGED,
+            data: Focused {
+                session_id: session,
+            },
+        };
+        self.told_views
+            .is_empty()
+            .then(|| Call::new(AUTOCMD, &focused))
+    }
+
     pub(crate) fn lost(&mut self) {
         self.told_views.clear();
         // The journal may have more by the time it is back.

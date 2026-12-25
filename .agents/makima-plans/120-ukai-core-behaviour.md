@@ -203,6 +203,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **plugin-2** Notices of plugins are told, errors as such. The plugin that is on by default makes toasts of them. A screen that has no toasts tells what each of them says, once.
 - **plugin-3** `live` has the threads that run in this project on this machine and this one, `list` also those that rest there, and `list_all` those of all machines, which is what `/sessions` shows. A row has the names of its project and machine. `focused` is the one that the plugin runs in, and that one cannot be deleted from within. *Each was all threads of all machines.*
 - **plugin-4** The context and the cost that plugins see are those of the journal, so a thread that is opened again has them too.
+- **plugin-5** Each time a client opens a thread, or is back at it after a lost link, it tells its plugins that the thread is in front (`SessionFocusChanged`), after they have its views. *Only the makima TUI did.*
 
 ## Setup
 

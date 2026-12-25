@@ -564,7 +564,11 @@ impl FromLua for ExecOpts {
 /// `data.focused`, and `data.status` and `data.previous` (`"working"`,
 /// `"needs_input"` or `"idle"`). In the TUI each tab runs plugins of its own;
 /// `"SessionStatusChanged"` and `"SessionFocusChanged"` fire only in the tab
-/// that has the focus. `"SessionViewChanged"` fires in every tab, once for each change to what the
+/// that has the focus. In a ukai thread `"SessionFocusChanged"` fires whenever a
+/// client opens the thread or comes back to it, and no other event tells of a
+/// change of its status: `"SessionStatusChanged"`, `"SessionReset"`,
+/// `"SessionCwdChanged"`, `"SplashShown"` and `"SplashHidden"` come from the
+/// makima TUI alone. `"TurnEnd"` fires everywhere. `"SessionViewChanged"` fires in every tab, once for each change to what the
 /// interactive frontend shows for a session, and its `ev.data` is the view,
 /// as `makima.ui.session_view` returns it; a session that closes fires once
 /// more with `closed = true`, after its chats' closed views.
