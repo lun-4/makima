@@ -178,6 +178,8 @@ jobs:
           .github/scripts/retry.sh "$sdkmanager" "${packages[@]}"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           .github/scripts/retry.sh rustup target add aarch64-linux-android x86_64-linux-android
+      # rust-cache keeps only parts of what Gradle left in target/, and Gradle fails on those.
+      - run: rm -rf target/android
       - run: just android
 
   machete:
