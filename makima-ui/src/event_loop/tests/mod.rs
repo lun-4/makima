@@ -59,6 +59,7 @@ mod config;
 mod discovery;
 mod focus;
 mod input;
+mod input_history;
 mod lock;
 mod models;
 mod notify;
@@ -69,6 +70,7 @@ mod targets;
 mod turns;
 mod usage;
 mod views;
+mod windows;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
     ActorError, ActorHistory, ConfigPatch, TurnContext, TurnOrigin, TurnProvenance,
@@ -551,6 +553,7 @@ fn event_loop_on<'t>(
         openings: Vec::new(),
         storage: (StoreStatus::Connected, None),
         opening_sessions: HashMap::new(),
+        listed_prompts: Arc::default(),
         toast_timers: ToastTimers::default(),
         views: PublishedViews::default(),
         reported_blocked_tools: Default::default(),

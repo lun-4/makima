@@ -3,11 +3,12 @@ use crate::components::Overlay;
 use crate::components::keybindings::{
     ALT_SEP, KEYBINDS, KeybindContext, ResolvedLabel, all_contexts, key,
 };
-use crate::components::modal::{Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use makima_lua::{WindowKind, WindowSize};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -222,7 +223,7 @@ impl HelpModal {
         let total = lines.len() as u16;
         let modal = Modal {
             title: TITLE,
-            size: ModalSize::HELP,
+            size: &mut WindowSize::new(WindowKind::List),
         };
         let (popup, inner) = modal.render(frame, area, total);
         let viewport_h = inner.height;

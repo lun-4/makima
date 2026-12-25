@@ -2,7 +2,9 @@ use std::{mem, sync::Arc};
 
 use crossterm::event::KeyEvent;
 use makima_agent::{SharedBuf, SnapshotLine, SpanStyle};
-use makima_lua::{Anchor, Axis, Border, FloatConfig, Split, TitlePos, WinCommand, WinEvent};
+use makima_lua::{
+    Anchor, Axis, Border, FloatConfig, Split, TitlePos, WinCommand, WinEvent, WindowSize,
+};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
@@ -11,6 +13,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::click::{ClickTarget, HitTarget, ScrollOwner, Surface};
 use crate::components::Overlay;
+use crate::components::modal::centered;
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::components::split_layout::SplitReq;
 use crate::components::tool_display::{
@@ -27,7 +30,8 @@ const STACK_GAP: u16 = 1;
 
 /// A top band, a bottom band, and the scrollable middle. When the window is too
 /// short for both bands the bottom wins, so footers like keybind hints survive
-/// even when the header gets squeezed out.
+/// even when the header gets squeezed out. Of a band that is cut, the last rows
+/// stay, because text typed in it ends there.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Layout {
     reserved_top: usize,
@@ -70,6 +74,8 @@ struct FloatWindow {
     id: u32,
     buf: Arc<SharedBuf>,
     config: FloatConfig,
+    /// Set for a window with a `kind`.
+    size: Option<WindowSize>,
     scroll_offset: usize,
     cached_lines: Arc<Vec<SnapshotLine>>,
     /// Locked at the last render. Only [`refresh_layout`] writes here, so
@@ -77,8 +83,8 @@ struct FloatWindow {
     viewport_h: u16,
     last_content: Rect,
     scroll_area: Rect,
-    pinned_top: Option<Rect>,
-    pinned_bot: Option<Rect>,
+    pinned_top: Rect,
+    pinned_bot: Rect,
     scrollbar_hit: Option<ScrollbarHit>,
     cursor: usize,
     visible: bool,
@@ -93,6 +99,15 @@ impl FloatWindow {
             self.config.reserved_bottom,
             self.cached_lines.len(),
         )
+    }
+
+    fn rect(&mut self, area: Rect, stack_offset: u16) -> Rect {
+        let Some(size) = &mut self.size else {
+            return resolve_rect(&self.config, area, stack_offset);
+        };
+        let height = self.config.content_height(self.cached_lines.len());
+        let (width, height) = size.fit(area.width, area.height, height);
+        centered(area, width, height)
     }
 
     /// Positive `delta` scrolls up (closer to the top of the buffer, smaller
@@ -223,14 +238,15 @@ impl FloatManager {
         let win = FloatWindow {
             id,
             buf,
+            size: config.kind.map(WindowSize::new),
             config,
             scroll_offset: 0,
             cached_lines,
             viewport_h: 1,
             last_content: Rect::default(),
             scroll_area: Rect::default(),
-            pinned_top: None,
-            pinned_bot: None,
+            pinned_top: Rect::default(),
+            pinned_bot: Rect::default(),
             scrollbar_hit: None,
             cursor: 0,
             visible,
@@ -387,11 +403,8 @@ impl FloatManager {
             if self.windows[idx].config.split != Split::None {
                 continue;
             }
-            let popup = resolve_rect(
-                &self.windows[idx].config,
-                area,
-                self.stack_offset(idx, area),
-            );
+            let stack_offset = self.stack_offset(idx, area);
+            let popup = self.windows[idx].rect(area, stack_offset);
             if popup.width == 0 || popup.height == 0 {
                 continue;
             }
@@ -457,7 +470,7 @@ impl FloatManager {
 
     /// Delivers a click to the focused float, translating the pointer to a
     /// 1-based content row. `row = 0` means the click landed on chrome or
-    /// outside the content.
+    /// outside the content, such as an empty row below a short list.
     pub fn click_at(&mut self, id: u32, pos: Position) {
         if self.focused_id != Some(id) {
             return;
@@ -465,21 +478,29 @@ impl FloatManager {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
-        let (row, col) = if !win.last_content.contains(pos) {
+        let Layout {
+            reserved_top: top,
+            scrollable,
+            ..
+        } = win.layout();
+        let scrolled_row = win.scroll_offset + usize::from(pos.y.saturating_sub(win.scroll_area.y));
+        let below_content = win.scroll_area.contains(pos) && scrolled_row >= scrollable;
+        let (row, col) = if !win.last_content.contains(pos) || below_content {
             (0, 1)
         } else {
-            let top = win.layout().reserved_top;
-            let scrollable = win.layout().scrollable;
-            let row = if win.pinned_top.is_some_and(|rect| rect.contains(pos)) {
-                1 + usize::from(pos.y.saturating_sub(win.pinned_top.unwrap_or_default().y))
-            } else if win.pinned_bot.is_some_and(|rect| rect.contains(pos)) {
-                1 + top
-                    + scrollable
-                    + usize::from(pos.y.saturating_sub(win.pinned_bot.unwrap_or_default().y))
-            } else {
-                1 + top + win.scroll_offset + usize::from(pos.y.saturating_sub(win.scroll_area.y))
+            // The buffer can have changed since the frame that was clicked.
+            let from_end = |band: Rect, end: usize| {
+                (1 + end).saturating_sub(usize::from(band.bottom() - pos.y))
             };
-            let max_row = win.cached_lines.len().max(1).min(usize::from(u16::MAX));
+            let lines = win.cached_lines.len();
+            let row = if win.pinned_top.contains(pos) {
+                from_end(win.pinned_top, top)
+            } else if win.pinned_bot.contains(pos) {
+                from_end(win.pinned_bot, lines)
+            } else {
+                1 + top + scrolled_row
+            };
+            let max_row = lines.max(1).min(usize::from(u16::MAX));
             let col = 1 + pos.x.saturating_sub(win.last_content.x);
             (
                 row.clamp(1, max_row) as u16,
@@ -602,38 +623,24 @@ impl FloatManager {
         }
 
         let layout = win.layout();
-        let reserved_top_h = layout.reserved_top as u16;
-        let reserved_bot_h = layout.reserved_bot as u16;
-        let chrome_h = reserved_top_h + reserved_bot_h;
-
-        let (pinned_top_area, scroll_area, pinned_bot_area) =
-            if chrome_h > 0 && content_area.height > chrome_h {
-                let top_area = (layout.reserved_top > 0).then_some(Rect {
-                    x: content_area.x,
-                    y: content_area.y,
-                    width: content_area.width,
-                    height: reserved_top_h,
-                });
-                let sa = Rect {
-                    x: content_area.x,
-                    y: content_area.y + reserved_top_h,
-                    width: content_area.width,
-                    height: content_area.height - chrome_h,
-                };
-                let bot_area = (layout.reserved_bot > 0).then_some(Rect {
-                    x: content_area.x,
-                    y: sa.y + sa.height,
-                    width: content_area.width,
-                    height: reserved_bot_h,
-                });
-                (top_area, sa, bot_area)
-            } else {
-                (None, content_area, None)
-            };
-
+        let pinnable = content_area.height.saturating_sub(1);
+        let bot_h = saturating_u16(layout.reserved_bot).min(pinnable);
+        let top_h = saturating_u16(layout.reserved_top).min(pinnable - bot_h);
+        let scroll_area = Rect {
+            y: content_area.y + top_h,
+            height: content_area.height - top_h - bot_h,
+            ..content_area
+        };
         win.scroll_area = scroll_area;
-        win.pinned_top = pinned_top_area;
-        win.pinned_bot = pinned_bot_area;
+        win.pinned_top = Rect {
+            height: top_h,
+            ..content_area
+        };
+        win.pinned_bot = Rect {
+            y: scroll_area.bottom(),
+            height: bot_h,
+            ..content_area
+        };
         win.refresh_layout(scroll_area.height);
         let top = layout.reserved_top;
         let scrollable = layout.scrollable;
@@ -656,20 +663,15 @@ impl FloatManager {
 
         frame.render_widget(Paragraph::new(lines), scroll_area);
 
-        if let Some(pa) = pinned_top_area {
-            let pinned: Vec<Line<'_>> = win.cached_lines[..top]
+        for (area, end) in [
+            (win.pinned_top, top),
+            (win.pinned_bot, win.cached_lines.len()),
+        ] {
+            let pinned: Vec<Line<'_>> = win.cached_lines[end - usize::from(area.height)..end]
                 .iter()
                 .map(snapshot_to_line)
                 .collect();
-            frame.render_widget(Paragraph::new(pinned), pa);
-        }
-
-        if let Some(pa) = pinned_bot_area {
-            let pinned: Vec<Line<'_>> = win.cached_lines[top + scrollable..]
-                .iter()
-                .map(snapshot_to_line)
-                .collect();
-            frame.render_widget(Paragraph::new(pinned), pa);
+            frame.render_widget(Paragraph::new(pinned), area);
         }
 
         win.scrollbar_hit = if scrollable > usize::from(win.viewport_h) {
@@ -826,9 +828,8 @@ fn resolve_rect(config: &FloatConfig, area: Rect, stack_offset: u16) -> Rect {
 
     let (x, y) = match (config.col, config.row) {
         (None, None) => {
-            let cx = area.x + (area.width.saturating_sub(w)) / 2;
-            let cy = area.y + (area.height.saturating_sub(h)) / 2;
-            (cx, cy)
+            let Rect { x, y, .. } = centered(area, w, h);
+            (x, y)
         }
         (col, row) => {
             let c = col.unwrap_or(0);
@@ -952,7 +953,7 @@ mod tests {
         repaint::expect::{OWED, QUIET},
     };
     use makima_agent::SnapshotSpan;
-    use makima_lua::{Dimension, FloatConfigPatch};
+    use makima_lua::{Dimension, FloatConfigPatch, WindowKind};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
     use test_case::test_case;
 
@@ -1242,6 +1243,149 @@ mod tests {
         let buf = make_buf(lines);
         mgr.open(buf, make_config(), true, event_tx, cmd_rx);
         (event_rx, cmd_tx)
+    }
+
+    /// Opens a window of {kind} on {lines}, the first and the last pinned.
+    fn open_kind(
+        mgr: &mut FloatManager,
+        kind: WindowKind,
+        lines: usize,
+    ) -> (
+        Arc<SharedBuf>,
+        flume::Receiver<WinEvent>,
+        flume::Sender<WinCommand>,
+    ) {
+        let (event_tx, cmd_rx, event_rx, cmd_tx) = make_channels();
+        let buf = make_buf(&vec!["row"; lines]);
+        let config = FloatConfig {
+            kind: Some(kind),
+            reserved_top: 1,
+            reserved_bottom: 1,
+            ..FloatConfig::default()
+        };
+        mgr.open(Arc::clone(&buf), config, true, event_tx, cmd_rx);
+        (buf, event_rx, cmd_tx)
+    }
+
+    /// The window in front on a terminal of {width} by {height}.
+    fn drawn_rect(mgr: &mut FloatManager, width: u16, height: u16) -> Rect {
+        let _ = mgr.tick();
+        mgr.begin_frame();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                mgr.view(frame, frame.area());
+            })
+            .unwrap();
+        mgr.focused_rect().unwrap()
+    }
+
+    #[test_case(WindowKind::List, 27 ; "a_list_keeps_its_height")]
+    #[test_case(WindowKind::Dialog, 5 ; "a_dialog_follows_its_content")]
+    fn a_window_with_a_kind_follows_its_buffer(kind: WindowKind, when_filtered: u16) {
+        let mut mgr = FloatManager::new();
+        let (buf, _events, commands) = open_kind(&mut mgr, kind, 25);
+        assert_eq!(drawn_rect(&mut mgr, 140, 50), Rect::new(24, 11, 91, 27));
+
+        buf.set_lines(vec![make_line("row"); 3]);
+        assert_eq!(drawn_rect(&mut mgr, 140, 50).height, when_filtered);
+        let patch = FloatConfigPatch {
+            content_rows: Some(28),
+            ..FloatConfigPatch::default()
+        };
+        commands.send(WinCommand::SetConfig(patch)).unwrap();
+        assert_eq!(drawn_rect(&mut mgr, 140, 50).height, 30, "asks for more");
+        assert_eq!(drawn_rect(&mut mgr, 100, 30), Rect::new(17, 4, 65, 21));
+
+        commands.send(WinCommand::Close).unwrap();
+        let _ = mgr.tick();
+        let _next = open_kind(&mut mgr, WindowKind::List, 3);
+        assert_eq!(drawn_rect(&mut mgr, 140, 50).height, 20, "starts fresh");
+    }
+
+    /// Four lines in 18 rows, the first pinned at the top and the last at the
+    /// bottom.
+    #[test_case(1 => 1 ; "pinned_top")]
+    #[test_case(2 => 2 ; "first_row")]
+    #[test_case(3 => 3 ; "last_row")]
+    #[test_case(4 => 0 ; "empty_row_below_the_last")]
+    #[test_case(17 => 0 ; "last_empty_row")]
+    #[test_case(18 => 4 ; "pinned_bottom")]
+    #[test_case(19 => 0 ; "border")]
+    fn a_click_hits_only_rows_that_are_there(y: u16) -> u16 {
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, events, _commands) = make_channels();
+        let config = FloatConfig {
+            height: Dimension::Abs(20),
+            row: Some(0),
+            reserved_top: 1,
+            reserved_bottom: 1,
+            ..FloatConfig::default()
+        };
+        mgr.open(make_buf(&["row"; 4]), config, true, event_tx, cmd_rx);
+        let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
+        terminal
+            .draw(|frame| {
+                mgr.view(frame, frame.area());
+            })
+            .unwrap();
+        mgr.click_at(0, Position::new(30, y));
+        events
+            .drain()
+            .find_map(|event| match event {
+                WinEvent::Click { row, .. } => Some(row),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// A window of {rows} content rows with one entry between {top} and {bottom}
+    /// pinned rows. A click has to report the row that is drawn there.
+    #[test_case(3, 2, 6 => "t0 t1 t2 entry b0 b1" ; "all_fit")]
+    #[test_case(3, 2, 5 => "t1 t2 entry b0 b1" ; "top_one_too_many")]
+    #[test_case(0, 9, 4 => "entry b6 b7 b8" ; "tall_bottom")]
+    #[test_case(9, 0, 4 => "t6 t7 t8 entry" ; "tall_top")]
+    #[test_case(3, 9, 4 => "entry b6 b7 b8" ; "bottom_wins")]
+    #[test_case(3, 2, 1 => "entry" ; "one_row")]
+    fn the_last_pinned_rows_stay_when_not_all_fit(top: usize, bottom: usize, rows: u16) -> String {
+        const CHROME: u16 = 2;
+        let mut lines: Vec<_> = (0..top).map(|n| format!("t{n}")).collect();
+        lines.push("entry".into());
+        lines.extend((0..bottom).map(|n| format!("b{n}")));
+        let buf = make_buf(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let config = FloatConfig {
+            height: Dimension::Abs(rows + CHROME),
+            reserved_top: top,
+            reserved_bottom: bottom,
+            ..FloatConfig::default()
+        };
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, events, _commands) = make_channels();
+        mgr.open(buf, config, true, event_tx, cmd_rx);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                mgr.view(frame, frame.area());
+            })
+            .unwrap();
+        let content = mgr.windows[0].last_content;
+        events.drain();
+
+        let drawn: Vec<String> = (content.y..content.bottom())
+            .map(|y| {
+                let cells = content.x..content.right();
+                let text: String = cells
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect();
+                mgr.click_at(0, Position::new(content.x, y));
+                let Some(WinEvent::Click { row, .. }) = events.drain().next() else {
+                    panic!("expected a click");
+                };
+                assert_eq!(lines[usize::from(row) - 1], text.trim_end());
+                text.trim_end().to_owned()
+            })
+            .collect();
+        drawn.join(" ")
     }
 
     #[test_case(true ; "visible")]
@@ -2092,13 +2236,14 @@ mod tests {
             id: 0,
             buf,
             config: make_config(),
+            size: None,
             scroll_offset: 0,
             cached_lines,
             viewport_h: 1,
             last_content: Rect::default(),
             scroll_area: Rect::default(),
-            pinned_top: None,
-            pinned_bot: None,
+            pinned_top: Rect::default(),
+            pinned_bot: Rect::default(),
             scrollbar_hit: None,
             cursor: 0,
             visible: true,

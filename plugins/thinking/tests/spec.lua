@@ -48,7 +48,8 @@ end
 -- default save answers `target.save_err` and whose set_model commits
 -- `target.commits` when given. The agent holds `target.thinking` (`low` by
 -- default) on a model with `target.levels` (`STANDARD` by default, false when
--- its provider declares none). `target.shown` gets the lines last drawn.
+-- its provider declares none). `target.shown` gets the lines last drawn, and
+-- `target.window` the options the window opened with.
 local function selector(events, target)
   target = target or {}
   local originals = {
@@ -95,7 +96,8 @@ local function selector(events, target)
     }
   end
   local step = 0
-  makima.ui.open_win = function()
+  makima.ui.open_win = function(_, opts)
+    target.window = opts
     return {
       width = 50,
       close = function()
@@ -217,6 +219,7 @@ case("only_the_levels_of_the_model_are_offered", function()
     local target = { levels = model.levels }
     selector({}, target)
     same(target.shown, model.shown)
+    eq(target.window.content_rows, #model.shown, "room for every line from the first frame")
   end
 end)
 

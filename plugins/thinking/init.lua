@@ -135,8 +135,9 @@ local function open_selector(ctx)
   local buf = makima.ui.buf()
 
   local win = makima.ui.open_win(buf, {
+    kind = "dialog",
     title = "Thinking",
-    height = sends and 4 or 3,
+    content_rows = sends and 2 or 1,
     footer = {
       { "left", "less" },
       { "right", "more" },
