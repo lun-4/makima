@@ -41,19 +41,26 @@ impl StopRequest {
         self.0.requested.wait().await;
     }
 
-    /// Makes a request wait until the caller has shut down, or calls
-    /// [`Self::end_deferral`]. While nobody defers, no session needs saving, so
-    /// a request ends the process at once, also from a plugin load that hangs.
-    pub fn defer(&self) {
+    /// Makes a request wait for as long as the result lives. While nobody
+    /// defers, no session needs saving, so a request ends the process at once,
+    /// also from a plugin load that hangs.
+    #[must_use]
+    pub fn defer(&self) -> Deferral {
         self.0.deferrals.fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub fn end_deferral(&self) {
-        self.0.deferrals.fetch_sub(1, Ordering::AcqRel);
+        Deferral(self.clone())
     }
 
     pub fn is_deferred(&self) -> bool {
         self.0.deferrals.load(Ordering::Acquire) > 0
+    }
+}
+
+/// A share in what makes a [`StopRequest`] wait.
+pub struct Deferral(StopRequest);
+
+impl Drop for Deferral {
+    fn drop(&mut self) {
+        self.0.0.deferrals.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -432,6 +439,8 @@ mod unix {
 
     #[cfg(test)]
     mod tests {
+        use std::panic;
+
         use test_case::test_case;
 
         use super::*;
@@ -475,6 +484,18 @@ mod unix {
             request.pass_on(libc::SIGTERM, &sender, own);
             assert_eq!(signals.read(&mut signal).unwrap(), 1);
             assert_eq!(i32::from(signal[0]), libc::SIGTERM);
+        }
+
+        #[test]
+        fn a_panic_gives_a_deferral_back() {
+            let request = StopRequest::default();
+            let deferral = request.defer();
+            let holder = thread::spawn(move || {
+                let _deferral = deferral;
+                panic::resume_unwind(Box::new(()));
+            });
+            assert!(holder.join().is_err());
+            assert!(!request.is_deferred());
         }
     }
 }

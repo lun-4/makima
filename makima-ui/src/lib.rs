@@ -42,7 +42,7 @@ mod event_loop;
 mod input;
 mod plan_approval;
 mod stop;
-pub use stop::StopRequest;
+pub use stop::{Deferral, StopRequest};
 mod terminal;
 mod terminal_da;
 

@@ -1,6 +1,7 @@
 use crate::BUNDLE;
 use std::env;
 use std::io::{self, IsTerminal, Read};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -23,7 +24,7 @@ use makima_providers::model::Model;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::sessions::SessionError;
-use makima_ui::{AppSession, RunOutcome, StartupSessions, StopRequest};
+use makima_ui::{AppSession, Deferral, RunOutcome, StartupSessions, StopRequest};
 
 use super::load_config;
 use crate::cli::Cli;
@@ -393,7 +394,10 @@ pub fn run(cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     } else {
         StopRequest::watch().context("watch for signals")?
     };
-    let result = run_until(cli, launch_cwd, &stop);
+    let mut deferral = None;
+    let result = run_until(cli, launch_cwd, &stop, &mut deferral);
+    // The process ends by itself now, and a signal must not cut that short.
+    mem::forget(deferral);
     let Some(code) = stop.exit_code() else {
         return result;
     };
@@ -409,7 +413,13 @@ pub fn run(cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     std::process::exit(code);
 }
 
-fn run_until(mut cli: Cli, launch_cwd: PathBuf, stop: &StopRequest) -> Result<()> {
+/// Leaves a share in {deferral} while a UI is open or was closed for good.
+fn run_until(
+    mut cli: Cli,
+    launch_cwd: PathBuf,
+    stop: &StopRequest,
+    deferral: &mut Option<Deferral>,
+) -> Result<()> {
     let explicit_model = cli.model.is_some();
     let mut apply_explicit_model = explicit_model;
     let storage = StateDir::resolve().context("resolve data directory")?;
@@ -491,7 +501,7 @@ fn run_until(mut cli: Cli, launch_cwd: PathBuf, stop: &StopRequest) -> Result<()
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
     loop {
-        stop.defer();
+        *deferral = Some(stop.defer());
         if let Some(code) = stop.exit_code() {
             return leave(stack, teardown, code);
         }
@@ -570,10 +580,10 @@ fn run_until(mut cli: Cli, launch_cwd: PathBuf, stop: &StopRequest) -> Result<()
                     should_load_project_env(was_trusted, trust.project_config.is_trusted());
                 // The new host may take long to load, and no session is open
                 // meanwhile. One that is still being saved defers on its own.
-                let old_stop = stop.clone();
+                let deferral = deferral.take();
                 let end_old = move || {
                     drop(stack);
-                    old_stop.end_deferral();
+                    drop(deferral);
                 };
                 if load_env {
                     teardown.join();

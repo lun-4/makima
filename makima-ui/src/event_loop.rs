@@ -1057,13 +1057,12 @@ impl<'t> EventLoop<'t> {
     /// Keeps a stop request waiting while {writer} still retries its records:
     /// after a `/reload` nothing else would.
     fn defer_until_saved(&self, writer: SessionPersistence) {
-        let stop = self.stop.clone();
-        stop.defer();
+        let deferral = self.stop.defer();
         smol::spawn(async move {
             if let Err(error) = writer.settle().await {
                 warn!(%error, "session writer stopped with unsaved records");
             }
-            stop.end_deferral();
+            drop(deferral);
         })
         .detach();
     }
