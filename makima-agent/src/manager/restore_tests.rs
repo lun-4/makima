@@ -29,7 +29,8 @@ use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
-    StoredDelivery, StoredDeliveryOp, StoredModeCeiling, StoredOffloadRef, StoredTurnOrigin,
+    StoredDelivery, StoredDeliveryOp, StoredModeCeiling, StoredOffloadRef, StoredPayload,
+    StoredTurnOrigin,
 };
 use makima_storage::sessions::Session;
 use makima_storage::test_util::test_record;
@@ -42,9 +43,9 @@ use super::{
 };
 use crate::SubmitWhen;
 use crate::{
-    ActorBackend, ActorLifecycle, AgentId, AgentInput, AgentMode, BackendResult, History,
-    HistorySnapshot, ModeDef, ModeId, ModeRegistry, ReasonedCancelToken, RunSettings, TurnContext,
-    TurnId, WorkKind,
+    ActorBackend, ActorLifecycle, AgentId, AgentInput, AgentMode, BackendResult, DoneReason,
+    History, HistorySnapshot, ModeDef, ModeId, ModeRegistry, ReasonedCancelToken, RunSettings,
+    TurnContext, TurnId, TurnOutcome, WorkKind,
     actor::{
         ActiveCancel, ActorCheckpoint, ActorHistory, AgentActorHandle, ChildDelivery,
         EffectiveAgentConfig, TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult,
@@ -87,6 +88,7 @@ fn agent_ref_wake_is_shared_and_submit_requires_residency() {
             images: Vec::new(),
             preamble: Vec::new(),
             prompt: None,
+            resend: None,
         };
         assert!(matches!(
             agent.submit(input(), SubmitOptions::default()),
@@ -446,6 +448,7 @@ fn shutdown_deadline_includes_waiting_for_prepared_publication() {
                     images: Vec::new(),
                     preamble: Vec::new(),
                     prompt: None,
+                    resend: None,
                 },
                 None,
                 HISTORY_TEXT.into(),
@@ -544,6 +547,91 @@ fn dormant_transcript_caps_latest_without_inventing_turn_coverage() {
     );
     assert_dormant(&manager, id);
     assert_checkpoint(&journal, &before);
+}
+
+/// Saves the result of a completed turn of {id} whose last request ended
+/// with {end}.
+fn commit_result(
+    journal: &SessionJournal,
+    id: AgentId,
+    end: MakimaId,
+    text: StoredPayload<String>,
+) -> TurnId {
+    let turn = TurnId::generate();
+    let mut result = TurnResult {
+        outcome: TurnOutcome::completed(id, turn, Default::default(), 1, DoneReason::EndTurn),
+        text: String::new(),
+        output: Vec::new(),
+        provenance: TurnProvenance::default(),
+        duration_ms: 0,
+        background_calls: Vec::new(),
+    }
+    .to_stored(journal.snapshot().epoch, None)
+    .unwrap();
+    result.outcome.request_end = Some(end);
+    result.text = text;
+    journal
+        .commit(JournalCommit {
+            changes: vec![JournalChange {
+                agent: Some(id),
+                generation: 0,
+                change: StateChange::Turn { turn, result },
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    turn
+}
+
+/// The last request belongs to the last turn, also when the file with the
+/// text of its result is gone. A resend of the turn before it would drop the
+/// last turn as a whole.
+#[test]
+fn an_unreadable_last_result_does_not_offer_an_older_request() {
+    smol::block_on(async {
+        let records = records();
+        let id = records[1].id;
+        let journal = journal(&records);
+        let end = journal.snapshot().histories[&id].ids[0];
+        let older = commit_result(&journal, id, end, StoredPayload::Inline(String::new()));
+        let missing = StoredPayload::Offloaded(StoredOffloadRef {
+            session: MakimaId::generate(),
+            path: "missing".into(),
+            bytes: 0,
+        });
+        let last = commit_result(&journal, id, end, missing);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        assert_eq!(manager.resendable_turn(id), Some(last));
+
+        manager
+            .ensure_resident_with(id, |_| async { Ok(resident()) })
+            .await
+            .unwrap();
+        assert!(manager.is_live(id));
+        assert_ne!(manager.resendable_turn(id), Some(older));
+        assert_eq!(manager.resendable_turn(id), Some(last));
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// A dormant child still offers its last request, which reactivates it. A
+/// request that left the saved history is gone, and a closed child has
+/// nothing to offer.
+#[test_case(1, true, true ; "dormant")]
+#[test_case(1, false, false ; "request_left_the_history")]
+#[test_case(2, true, false ; "closed")]
+fn a_dormant_child_offers_its_last_request(child: usize, kept: bool, offered: bool) {
+    let records = records();
+    let id = records[child].id;
+    let journal = journal(&records);
+    let end = if kept {
+        journal.snapshot().histories[&id].ids[0]
+    } else {
+        MakimaId::generate()
+    };
+    let turn = commit_result(&journal, id, end, StoredPayload::Inline(String::new()));
+    let manager = restore(&journal, AgentLimits::default()).unwrap();
+    assert_eq!(manager.resendable_turn(id), offered.then_some(turn));
 }
 
 #[test_case(false; "factory_failure")]

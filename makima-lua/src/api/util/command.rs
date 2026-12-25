@@ -133,6 +133,7 @@ pub(crate) struct CommandEntry {
     pub description: Arc<str>,
     pub arguments: CommandArguments,
     pub tui_only: bool,
+    pub wakes_agent: bool,
     pub argument_completions: Vec<Option<ArgumentCompletion>>,
 }
 

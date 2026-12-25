@@ -42,6 +42,10 @@ pub enum ActorError {
     StaleTurn,
     #[error("no such turn: {0}")]
     UnknownTurn(TurnId),
+    #[error(
+        "only the agent's last request can be sent again, and not after a rewind or a compaction"
+    )]
+    RequestGone,
 }
 
 impl ActorError {

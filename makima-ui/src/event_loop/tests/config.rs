@@ -66,6 +66,7 @@ fn ui_queue_and_mode_model_projection() {
                 images: Vec::new(),
                 preamble: Vec::new(),
                 prompt: None,
+                resend: None,
             },
             displayed: None,
         });
@@ -950,6 +951,7 @@ fn reserved_option_change_precedes_root_admission() {
                 images: Vec::new(),
                 preamble: Vec::new(),
                 prompt: None,
+                resend: None,
             },
             displayed: None,
         });

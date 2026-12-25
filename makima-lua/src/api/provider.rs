@@ -351,7 +351,7 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 /// agents a compaction strategy runs, `isolated` for an isolated turn and
 /// `agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
 /// a conversation started from another: `relation` is `continues` (after a
-/// cancel or rewind) or `branches` (a fork, isolated turn or compaction
+/// cancel, rewind or resend) or `branches` (a fork, isolated turn or compaction
 /// summary), and the first `shared` messages equal those of the last request
 /// sent under `id`. `max_output_tokens` is what the model declares. `reason`
 /// is `cancelled`, `closed`, `compacted` or `rewound`; the host never uses an

@@ -403,7 +403,7 @@ impl SessionJournalSnapshot {
         self.model = Some(config.model.clone());
     }
 
-    fn reduced(&self) -> Result<SessionStateReducer, StateFoldError> {
+    pub(crate) fn reduced(&self) -> Result<SessionStateReducer, StateFoldError> {
         if let Some(cache) = &self.reducer
             && self.state.same_root(&cache.state)
             && self.agent_revisions.same_root(&cache.agents)

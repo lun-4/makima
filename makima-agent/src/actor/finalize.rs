@@ -70,6 +70,7 @@ pub(super) fn retire_turn(
             list_cost: outcome.list_cost(),
             context_size: outcome.context_size(),
             context_window: outcome.context_window(),
+            request_end: outcome.request_end(),
         };
     }
     if matches!(outcome, TurnOutcome::Failed { .. }) {
@@ -97,6 +98,9 @@ pub(super) fn retire_turn(
     );
     if started {
         state.latest = Some(outcome.clone());
+    }
+    if let Some(end) = outcome.request_end() {
+        state.last_request = Some((turn_id, end));
     }
     // A failure to start is shown to the user, a cancelled wait is not.
     if started || state.settled.is_none() || matches!(outcome, TurnOutcome::Failed { .. }) {

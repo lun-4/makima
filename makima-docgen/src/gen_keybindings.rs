@@ -15,7 +15,10 @@ const LUA_CONTEXT_BINDS: &[(&str, &str, &str)] = &[
 ];
 
 // Built-in plugins own these globally, so they never reach `KEYBINDS`.
-const PLUGIN_BINDS: &[(&str, &str)] = &[("`Ctrl+P`", "Browse sessions")];
+const PLUGIN_BINDS: &[(&str, &str)] = &[
+    ("`Ctrl+P`", "Browse sessions"),
+    ("`Alt+R`", "Send the last request again"),
+];
 
 // Mouse has no crossterm KeyEvent to read from, so the contract lives here.
 const MOUSE_BINDS: &[(&str, &str)] = &[

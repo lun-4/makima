@@ -324,6 +324,7 @@ impl From<TurnOutcome> for StoredTurnOutcome {
             context_size: outcome.context_size(),
             context_window: outcome.context_window(),
             measured_tip: outcome.measured_tip(),
+            request_end: outcome.request_end(),
             status: match outcome {
                 TurnOutcome::Completed { reason, .. } => StoredTurnStatus::Completed {
                     reason: reason.into(),
@@ -351,6 +352,7 @@ impl From<StoredTurnOutcome> for TurnOutcome {
             context_size,
             context_window,
             measured_tip,
+            request_end,
             status,
         } = outcome;
         let usage = TokenUsage {
@@ -370,6 +372,7 @@ impl From<StoredTurnOutcome> for TurnOutcome {
                 context_size,
                 context_window,
                 measured_tip,
+                request_end,
                 reason: reason.into(),
             },
             StoredTurnStatus::Failed { failure } => Self::Failed {
@@ -381,6 +384,7 @@ impl From<StoredTurnOutcome> for TurnOutcome {
                 list_cost,
                 context_size,
                 context_window,
+                request_end,
                 failure: failure.into(),
             },
             StoredTurnStatus::Cancelled { reason } => Self::Cancelled {
@@ -392,6 +396,7 @@ impl From<StoredTurnOutcome> for TurnOutcome {
                 list_cost,
                 context_size,
                 context_window,
+                request_end,
                 reason: reason.into(),
             },
         }

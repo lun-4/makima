@@ -1017,6 +1017,7 @@ impl Fixture {
                     images: Vec::new(),
                     preamble: Vec::new(),
                     prompt: None,
+                    resend: None,
                 },
                 None,
                 tool.into(),
@@ -1314,5 +1315,6 @@ mod attachments;
 mod authority;
 mod compactions;
 mod goal;
+mod resend;
 mod spawn;
 mod tickets;

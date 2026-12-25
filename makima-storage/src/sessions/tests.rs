@@ -3,7 +3,7 @@ use super::{
     journal_records, load_jsonl, offload_dir, root_record, write_full_session,
 };
 use super::{
-    HistorySnapshot, Session, SessionError, SessionMeta, SessionRecord, StorageError,
+    ContextEntry, HistorySnapshot, Session, SessionError, SessionMeta, SessionRecord, StorageError,
     context_entries, encode_records,
 };
 use super::{LEGACY_CHILD_UNRESTORABLE, LEGACY_PLAN_SLOT, StoredMode};
@@ -195,6 +195,37 @@ fn replay_fork_metadata_and_note_id(later_history: bool) {
     assert_eq!(
         context_entries(&transcript_events, root).unwrap()[0].id(),
         note_id
+    );
+}
+
+/// A cut that keeps the note of a rewind keeps it as a note, while a copy
+/// under a new id is an ordinary message.
+#[test]
+fn a_compaction_keeps_the_notes_whose_ids_it_keeps() {
+    const NOTE: &str = "rewound; files may differ";
+    let agent = AgentId::generate();
+    let [prompt, note, copy] = [(); 3].map(|_| MakimaId::generate());
+    let message = serde_json::json!({"role": "user"});
+    let events = [
+        serde_json::json!({"t": "msg", "agent": agent, "id": prompt, "d": message}),
+        serde_json::json!({"t": "fork", "agent": agent, "target": prompt, "note_id": note, "note": NOTE}),
+        serde_json::json!({"t": "compaction", "agent": agent, "ids": [prompt, note, copy],
+            "messages": [message, message, message]}),
+    ];
+    let expected = |id| ContextEntry::Message {
+        id,
+        d: message.clone(),
+    };
+    assert_eq!(
+        context_entries(&events, agent).unwrap(),
+        [
+            expected(prompt),
+            ContextEntry::Note {
+                id: note,
+                note: NOTE.into()
+            },
+            expected(copy)
+        ]
     );
 }
 
