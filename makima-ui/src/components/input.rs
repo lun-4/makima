@@ -1516,14 +1516,14 @@ abcdef"
     #[test]
     fn undoing_a_clear_keeps_images_attached_after_it() {
         let mut input = InputBox::new(InputHistory::default(), 20);
-        input.attach_image(test_image());
+        input.attach_image(image("cleared"));
         input.clear();
         assert!(input.is_empty(), "an image without text is cleared too");
-        input.attach_image(test_image());
+        input.attach_image(image("since"));
 
         input.handle_key(key::UNDO.to_key_event());
 
-        assert_eq!(input.take_pending_images().len(), 2);
+        assert_eq!(input.pending_images, [image("cleared"), image("since")]);
     }
 
     /// A prompt waits here while its agent wakes up, and is sent even when
@@ -2141,6 +2141,77 @@ abcdef"
         input.history_down();
         assert_eq!(input.buffer.value(), "typed draft");
         assert_eq!(undo(&mut input), left);
+    }
+
+    /// A rewind brings back a prompt sent earlier. It replaces the text of the
+    /// draft, and no image belongs to that text.
+    #[test_case(|i, draft| i.set_draft(draft) ; "in_front")]
+    #[test_case(|i, draft| {
+        let mut parked = ParkedInput::new(String::new());
+        i.swap(&mut parked);
+        i.with_parked(&mut parked, |i| i.set_draft(draft));
+        i.swap(&mut parked);
+    } ; "in_another_chat")]
+    fn a_rewind_keeps_the_images_of_a_covered_draft(rewind: fn(&mut InputBox, String)) {
+        const REWOUND: &str = "rewound";
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        input.attach_image(image("since"));
+
+        rewind(&mut input, REWOUND.into());
+
+        assert_eq!(input.buffer.value(), REWOUND);
+        assert_eq!(input.pending_images, [image("draft"), image("since")]);
+        assert_eq!(undo(&mut input), REWOUND);
+    }
+
+    #[test]
+    fn a_draft_comes_back_without_its_selection() {
+        let mut input = drafted();
+        input.handle_key(shift(KeyCode::Home));
+        assert!(input.buffer.has_selection());
+        assert!(input.recall(3, &stored(&SENT)));
+
+        undo(&mut input);
+
+        assert!(!input.buffer.has_selection());
+    }
+
+    fn switch_chats_and_back(input: &mut InputBox) {
+        let mut other = ParkedInput::new("other".into());
+        input.swap(&mut other);
+        input.swap(&mut other);
+    }
+
+    #[test_case(switch_chats_and_back ; "chat_switch")]
+    #[test_case(|i| { i.history_up(); i.scroll_to_line(0); i.history_down(); undo(i); undo(i); } ; "undone_recall")]
+    #[test_case(|i| { i.history_up(); i.submit(); } ; "sent_recall")]
+    fn the_cursor_is_on_screen_after(change: fn(&mut InputBox)) {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, "sent");
+        input.handle_paste(&"line\n".repeat(30));
+        let _ = render_input(&mut input, 40, 6);
+        let bottom = input.scroll_y();
+        input.scroll_to_line(0);
+
+        change(&mut input);
+
+        let _ = render_input(&mut input, 40, 6);
+        assert_eq!((input.scroll_y(), bottom > 0), (bottom, true));
+    }
+
+    #[test]
+    fn a_chat_switch_forgets_the_column_the_arrows_kept() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste("abcdef\nx\nabcdef");
+        input.last_width = 40;
+        input.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(input.buffer.x(), 1);
+
+        switch_chats_and_back(&mut input);
+        input.handle_key(KeyEvent::from(KeyCode::Up));
+
+        assert_eq!((input.buffer.y(), input.buffer.x()), (0, 1));
     }
 
     #[test_case(false ; "listed")]

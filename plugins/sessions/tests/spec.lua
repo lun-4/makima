@@ -437,12 +437,12 @@ local function picker(events, query, opts)
       close = function()
         closed = true
       end,
-      recv = function(_, timeout)
+      recv = function(win, timeout)
         timeouts[#timeouts + 1] = timeout
         step = step + 1
         local event = events[step]
         if type(event) == "function" then
-          return event(lines)
+          return event(lines, win)
         end
         if type(event) == "table" and event.advance_ms then
           advance_clock(event.advance_ms)
@@ -516,6 +516,29 @@ case("click_opens_the_session_under_the_pointer", function()
   })
   eq(focused, "two")
   eq(closed, true)
+end)
+
+case("a_page_is_as_long_as_the_list_on_screen", function()
+  local rows = {}
+  for i = 1, 40 do
+    rows[i] = stored_row({ id = "s" .. i, title = "row " .. i, updated_at = NOW - i })
+  end
+  local events = { { type = "key", key = "pagedown" }, { type = "key", key = "enter" } }
+  eq((picker(events, nil, { rows = rows })), "s18")
+end)
+
+case("rows_are_laid_out_again_for_a_new_width", function()
+  local function width_of(lines)
+    return makima.ui.display_width(all_text({ lines[row_with(lines, "second")] }))
+  end
+  local before
+  local function resize(lines, win)
+    before = width_of(lines)
+    win.width = 40
+    return { type = "resize" }
+  end
+  local _, _, _, _, probe = picker({ resize })
+  eq(before - width_of(probe.snapshots[#probe.snapshots]), 40)
 end)
 
 case("typing_a_filter_keeps_or_clamps_the_selection", function()

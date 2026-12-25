@@ -208,6 +208,8 @@ mod tests {
     use super::*;
     use crate::components::key as key_ev;
     use crossterm::event::KeyCode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use test_case::test_case;
 
     fn open_modal(m: &mut BtwModal, question: &str) -> flume::Sender<BtwEvent> {
@@ -301,6 +303,30 @@ mod tests {
         let _tx = open_modal(&mut m, "q");
         m.handle_key(key_ev(KeyCode::Char('a')));
         assert!(m.is_open());
+    }
+
+    /// The answer is one word too long for the padded text, and would fit the
+    /// window without its padding.
+    #[test]
+    fn a_wrapped_answer_is_shown_to_its_end() {
+        const COLS: u16 = 80;
+        const LAST_WORD: &str = "end";
+        let area = Rect::new(0, 0, COLS, 24);
+        let padded = usize::from(Modal::inner_width(area) - H_PAD * 2);
+        let answer = format!("{} {LAST_WORD}", "x".repeat(padded - LAST_WORD.len()));
+        let mut m = BtwModal::new(0);
+        let _tx = open_modal(&mut m, &answer);
+        let mut terminal = Terminal::new(TestBackend::new(COLS, area.height)).unwrap();
+
+        terminal
+            .draw(|frame| {
+                m.view(frame, area, 0);
+            })
+            .unwrap();
+
+        let rows = terminal.backend().to_string();
+        assert!(rows.contains(LAST_WORD), "{rows}");
+        assert!(m.scrollbar_hit().is_none(), "{rows}");
     }
 
     #[test]

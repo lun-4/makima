@@ -1107,6 +1107,19 @@ mod tests {
         picker
     }
 
+    #[test_case(3 => 20 ; "few_files_get_the_least_height")]
+    #[test_case(25 => 28 ; "every_file_has_a_row")]
+    #[test_case(200 => 35 ; "many_files_stop_at_the_limit")]
+    fn the_window_is_as_tall_as_its_files(files: usize) -> u16 {
+        let mut picker = picker_with_matches(files);
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).unwrap();
+        let mut popup = Rect::default();
+        terminal
+            .draw(|frame| popup = picker.view(frame, frame.area()))
+            .unwrap();
+        popup.height
+    }
+
     #[test_case(0, -3, 3 ; "negative_scrolls_down")]
     #[test_case(5, 2, 3 ; "positive_scrolls_up")]
     fn scroll_updates_viewport(start: usize, delta: i32, expected: usize) {

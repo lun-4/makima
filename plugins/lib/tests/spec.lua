@@ -1694,6 +1694,7 @@ local function list_picker_probe(events, items, opts)
   }
   local clock = { secs = LIST_PICKER_NOW, nanosecs = 0 }
   local snapshots, timeouts = {}, {}
+  local seen = { config = {} }
   local step = 0
   local function advance_clock(ms)
     clock.nanosecs = clock.nanosecs + ms * LIST_PICKER_NANOS_PER_MS
@@ -1712,19 +1713,26 @@ local function list_picker_probe(events, items, opts)
       end,
     }
   end
-  makima.ui.open_win = function()
+  makima.ui.open_win = function(_, win_opts)
+    seen.opened = win_opts
     return {
       width = 80,
       height = 20,
-      set_config = function() end,
-      set_cursor = function() end,
+      set_config = function(_, config)
+        for key, value in pairs(config) do
+          seen.config[key] = value
+        end
+      end,
+      set_cursor = function(_, row)
+        seen.cursor = row
+      end,
       close = function() end,
-      recv = function(_, timeout)
+      recv = function(win, timeout)
         timeouts[#timeouts + 1] = timeout or "blocking"
         step = step + 1
         local event = events[step]
         if type(event) == "function" then
-          return event(snapshots[#snapshots])
+          return event(snapshots[#snapshots], win)
         end
         if type(event) == "table" and event.advance_ms then
           advance_clock(event.advance_ms)
@@ -1736,8 +1744,47 @@ local function list_picker_probe(events, items, opts)
   local ok, result = pcall(ListPicker.open, items, opts)
   makima.ui.buf, makima.ui.open_win, makima.time.now = originals.buf, originals.open_win, originals.now
   assert(ok, tostring(result))
-  return result, snapshots, timeouts
+  return result, snapshots, timeouts, seen
 end
+
+local function list_picker_rows(count)
+  local items = {}
+  for i = 1, count do
+    items[i] = { label = "row " .. i, section = i <= 2 and "First" or "Second" }
+  end
+  return items
+end
+
+case("list_picker_opens_with_room_for_every_row", function()
+  local _, snapshots, _, seen = list_picker_probe({}, list_picker_rows(5))
+  eq(seen.opened.content_rows, #snapshots[1])
+end)
+
+case("list_picker_pins_every_row_of_a_wrapped_filter", function()
+  local events = { { type = "paste", text = "one\ntwo\nthree" } }
+  local _, snapshots, _, seen = list_picker_probe(events, list_picker_rows(5))
+  eq(seen.config.reserved_bottom, 3)
+  assert(span_text(snapshots[#snapshots][#snapshots[#snapshots]]):find("three", 1, true))
+end)
+
+case("list_picker_lays_out_its_rows_for_a_new_width", function()
+  local function resize(_, win)
+    win.width = 30
+    return { type = "resize" }
+  end
+  local _, snapshots = list_picker_probe({ resize }, list_picker_rows(5))
+  eq(makima.ui.display_width(span_text(snapshots[1][2])), 80)
+  eq(makima.ui.display_width(span_text(snapshots[#snapshots][2])), 30)
+end)
+
+case("list_picker_pages_by_the_height_of_its_window", function()
+  local items = {}
+  for i = 1, 50 do
+    items[i] = "row " .. i
+  end
+  local _, _, _, seen = list_picker_probe({ { type = "key", key = "pagedown" } }, items)
+  eq(seen.cursor, 19)
+end)
 
 case("list_picker_live_age_preserves_filter_and_confirmation", function()
   local items = {

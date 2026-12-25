@@ -685,6 +685,22 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    #[test_case(Border::Rounded, 0, 5 => 7 ; "buffer_and_border")]
+    #[test_case(Border::None, 0, 5 => 5 ; "without_a_border")]
+    #[test_case(Border::Rounded, 9, 5 => 11 ; "asks_for_more_than_the_buffer")]
+    fn a_window_needs_its_rows_and_its_border(
+        border: Border,
+        content_rows: usize,
+        lines: usize,
+    ) -> u16 {
+        let config = FloatConfig {
+            border,
+            content_rows,
+            ..FloatConfig::default()
+        };
+        config.content_height(lines)
+    }
+
     #[test_case("plan_submit", BuiltinAction::PlanSubmit ; "plan_submit")]
     #[test_case("show_all_thinking", BuiltinAction::ShowAllThinking ; "show_all_thinking")]
     #[test_case("collapse_all_thinking", BuiltinAction::CollapseAllThinking ; "collapse_all_thinking")]
