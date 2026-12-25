@@ -1,13 +1,12 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Once};
 
+use color_eyre::Result;
 use color_eyre::eyre::eyre;
-use color_eyre::{Report, Result};
 use makima_agent::McpConfigErrors;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::mcp::{UNKNOWN_TOOL_WARNING, unknown_tools_warning};
 use makima_agent::session::PrepareOptions;
-use makima_agent::session::recovery::OpenSessionError;
 use makima_providers::{Model, PreparedProvider};
 use makima_storage::StateDir;
 use tracing::warn;
@@ -20,7 +19,8 @@ use crate::theme::ThemesProvider;
 use super::StartupSessions;
 use super::models::StartupPrepare;
 use super::runtime::{
-    SessionRuntime, disconnected_flash, rollback_startup_runtimes, session_store_disconnected,
+    SessionRuntime, disconnected_flash, is_unreadable, rollback_startup_runtimes,
+    session_store_disconnected,
 };
 use super::spawn::SpawnCtx;
 
@@ -70,10 +70,6 @@ fn reload_tab(tab: &SessionJournalSnapshot, storage: &StateDir) -> Result<AppSes
         Some(session) => Ok(session),
         None => Ok(AppSession::load_header(tab.id, storage)?),
     }
-}
-
-fn is_unreadable(error: &Report) -> bool {
-    matches!(error.downcast_ref(), Some(OpenSessionError::Load(error)) if !session_store_disconnected(error))
 }
 
 /// Opens a runtime per startup session and plans the provider prepares they

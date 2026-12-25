@@ -9,7 +9,7 @@ use makima_storage::store::fault::FaultStore;
 use makima_storage::store::install;
 use test_case::test_case;
 
-use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION};
+use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION, LOAD_SESSION_FAILED};
 use super::super::runtime::{disconnected_flash, session_store_disconnected};
 use crate::app::Mode;
 use crate::model_id;
@@ -1241,6 +1241,21 @@ fn looking_up_a_stored_session_reads_no_history(planning: bool) {
         };
         assert_eq!(found.id, session.id);
         assert!(found.messages().is_empty());
+    });
+}
+
+#[test]
+fn unreadable_session_says_that_it_failed_to_load() {
+    with_event_loop(|event_loop| {
+        let model = event_loop.ctx.model_slot.load().model.id.clone();
+        let mut session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
+        session.save(&event_loop.ctx.storage).unwrap();
+        append_unreadable_record(&event_loop.ctx.storage, session.id);
+        let (reply, result) = flume::bounded(1);
+        event_loop.request_focus(session.id, reply);
+        pump_until(event_loop, |_| !result.is_empty());
+        let error = result.try_recv().unwrap().unwrap_err();
+        assert!(error.starts_with(LOAD_SESSION_FAILED), "{error}");
     });
 }
 
