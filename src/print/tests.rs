@@ -2,7 +2,8 @@ use super::*;
 use crate::BUNDLE;
 use flume::{Receiver, Sender};
 use makima_agent::command;
-use makima_agent::test_util::HANG_GUARD;
+use makima_agent::session::coordinator::SessionCoordinatorHandle;
+use makima_agent::test_util::{HANG_GUARD, TINY_PNG};
 use makima_agent::{
     ActorLifecycle, ActorStatus, AgentError, AgentId, AgentManagerHandle, GraphLifecycle, MovedBy,
     SubagentInfo, ToolOutput, TurnCancellationReason, TurnFailure, TurnId, TurnOutcome,
@@ -17,6 +18,7 @@ use makima_commands::{
     CommandError, CommandFuture, FrontendFeedback, TargetCapabilities, TargetCapability,
 };
 use makima_config::ProjectConfig;
+use makima_lua::PluginHost;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::ModelId;
 use makima_providers::ModelTiers;
@@ -1348,7 +1350,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
         let admission =
             PinnedCommandTarget::pin(session.root.clone()).map_err(|error| eyre!(error))?;
         let work = dispatch_print(&registry, target, literal, &admission)?;
-        if let PrintWork::Reply(reply) = &work {
+        if let PrintWork::Reply(Ok(reply)) = &work {
             assert_eq!(
                 root.effective_config().unwrap().unwrap().context.cwd(),
                 moved_to
@@ -1580,22 +1582,55 @@ fn command_behavior_owns_attachment_policy() {
     assert_eq!(received.images[0].data.as_ref(), "BBBB");
 }
 
-#[test]
-fn quick_question_runs_as_isolated_turn() {
-    let registry = CommandRegistry::new();
-    let _commands = StandardCommands::register(&registry, &[]).unwrap();
-    let mut literal = input("/btw explain this");
+/// The bundled `/btw` asks with the prompt's images, and what it replies is
+/// the run's result.
+#[test_case(Reply::Text(PRINT_RESPONSE), Ok(PRINT_RESPONSE); "answer")]
+#[test_case(Reply::Fail, Err(OUTPUT_ERROR); "provider_error")]
+fn btw_reply_is_the_result(reply: Reply, expected: Result<&str, &str>) {
+    const QUESTION: &str = "explain this";
+    let mut host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_builtin("btw");
+    let registry = host.command_registry();
+    let (requests, received) = flume::unbounded();
+    let mut params = print_params(&std::env::temp_dir(), None);
+    params.model.vision = Some(true);
+    let session = start_print_session(
+        params,
+        provided(Arc::new(BackgroundProvider {
+            replies: Mutex::new([reply].into()),
+            requests,
+        })),
+        Default::default(),
+        &host.event_handle(),
+        &registry,
+        |_, _| Discovery::idle(),
+    )
+    .unwrap();
+    let mut literal = input(&format!("/btw {QUESTION}"));
     literal.images.push(ImageSource::new(
         makima_agent::ImageMediaType::Png,
-        Arc::from("AAAA"),
+        Arc::from(TINY_PNG),
     ));
-    let PrintWork::IsolatedTurn(turn) = dispatch_idle(&registry, literal).unwrap() else {
-        panic!("quick question did not return an isolated turn");
+    let work = with_print_session(session, |session| {
+        let admission =
+            PinnedCommandTarget::pin(session.root.clone()).map_err(|error| eyre!(error))?;
+        dispatch_print(&registry, &session.commands, literal, &admission)
+    });
+    let PrintWork::Reply(reply) = work.unwrap() else {
+        panic!("/btw did not reply");
     };
-    assert_eq!(turn.content.text.as_ref(), "explain this");
-    assert_eq!(turn.content.attachments.len(), 1);
-    assert_eq!(turn.content.attachments[0].media_type.as_ref(), "image/png");
-    assert_eq!(turn.content.attachments[0].data.as_ref(), "AAAA");
+    assert_eq!(
+        reply,
+        expected
+            .map(str::to_owned)
+            .map_err(|message| CommandError::Producer(message.into()).to_string())
+    );
+    let request = received.recv().unwrap();
+    assert!(matches!(
+        request.last().unwrap().content.as_slice(),
+        [ContentBlock::Image { source }, ContentBlock::Text { text }]
+            if source.data.as_ref() == TINY_PNG && text.ends_with(QUESTION)
+    ));
 }
 
 #[test]

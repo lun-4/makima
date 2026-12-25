@@ -144,7 +144,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Notices
 
 - **tell-1** All notices are seen, also those that come at once. A screen with room for one shows them together or one after the other. *T showed only the last one.*
-- **tell-2** A notice that has a text of the user which is nowhere else (`is_kept`) stays until the user closes it.
+- **tell-2** A notice that has a text which is nowhere else (`is_kept`) stays until the user closes it.
 
 ## Drafts, history
 
@@ -159,7 +159,8 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **slash-1** A text that begins with `/` never goes to the model as it is. *W and A send `/compcat` as a message.*
 - **slash-2** An unknown command is back in the field, with `unknown command /compcat`. *T only tells.*
 - **slash-3** `//x` reaches the model as `/x`. *W and A send both slashes.*
-- **slash-4** What a command answers is a notice, also of commands that plugins ran.
+- **slash-4** What a command answers is a notice, also of commands that plugins ran. An answer of more than one line or 100 characters stays until the user closes it.
+- **slash-8** A command that goes on beside the conversation is over for the queue at once. Its answer comes later (`replied`), as a notice that stays, below what the user ran.
 - **slash-5** One that ran and failed gives a notice, and does not come back.
 - **slash-7** The worker offers all that an argument can be, and the core finds in it what is typed, before it cuts the list off. Within `model{`, it is the option behind the last `{` or `,`.
 - **slash-6** It is confirmed by a `session/sync` behind it, since its own answer comes when it ends.
@@ -168,10 +169,9 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 ## Dialogs, shell commands
 
-- **dialog-1** One at a time: going back, a plan, a question beside the conversation, a login, MCP servers. Closing it ends what the worker still does for it.
+- **dialog-1** One at a time: going back, a plan, a login, MCP servers. Closing it ends what the worker still does for it.
 - **dialog-2** Going back offers the newest prompt first. The one that was chosen is in the field again.
 - **dialog-3** With the link, all of them go but the plan.
-- **dialog-4** What `/btw` asks and hears is not in the conversation.
 - **dialog-5** A plan is offered when it is written and the agent rests. Closed, it stays away until the next such turn, or until the user wants it. While another dialog is open, it waits behind it. That of an agent behind another one waits until the user looks at that agent.
 - **dialog-6** A login goes on in the background for 10 minutes, as the user goes to a browser for it. One that ends with the link is told.
 - **shell-1** `!make` runs in a shell of the machine, and the agent reads the output with the next message. It does not with `!!make`. Stop ends both.
@@ -203,6 +203,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **agents-3** One that has ended refuses, and the message is back.
 - **plugin-1** The worker asks its client to list, rename, start or read threads, and gets an answer. *A refuses, so `/rename` fails there. New.*
 - **plugin-2** Notices of plugins are told, errors as such. The plugin that is on by default makes toasts of them. A screen that has no toasts tells what each of them says, once. One that has no windows says that there is one.
+- **plugin-6** A screen without windows of plugins says so with each command (`text_only`), so that a plugin can answer in text instead. No client knows such a command by name.
 - **plugin-3** `live` has the threads that run in this project on this machine and this one, `list` also those that rest there, and `list_all` those of all machines, which is what `/sessions` shows. A row has the names of its project and machine. `focused` is the one that the plugin runs in, and that one cannot be deleted from within. *Each was all threads of all machines.*
 - **plugin-4** The context and the cost that plugins see are those of the journal, so a thread that is opened again has them too.
 - **plugin-5** Each time a client opens a thread, or is back at it after a lost link, it tells its plugins that the thread is in front (`SessionFocusChanged`), after they have its views. *Only the makima TUI did.*

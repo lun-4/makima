@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
-use makima_agent::agent::isolated_turn::collect_answer;
 use makima_agent::cancel::CancelToken;
 use makima_agent::command::{StandardCommands, session_capabilities};
 use makima_agent::headless::{
@@ -34,7 +33,7 @@ use makima_agent::tools::offload::OffloadCleanup;
 use makima_agent::turn_result::{TurnEnd, TurnResult, add_event_cost};
 use makima_agent::{AgentEvent, AgentInput, DoneReason, Envelope, ImageSource};
 use makima_commands::{
-    CommandContent, CommandOutcome, CommandRegistry, InputDispatch, IsolatedTurn, TargetHandle,
+    CommandContent, CommandOutcome, CommandRegistry, InputDispatch, TargetHandle,
 };
 use makima_domain::id::{MakimaId, SessionRef, TurnId};
 use makima_lua::EventHandle;
@@ -196,8 +195,7 @@ enum PrintWork {
     /// waited for are already queued, and the last one is the reply.
     Completed,
     /// A command that finished at dispatch, with the text it reported.
-    Reply(String),
-    IsolatedTurn(IsolatedTurn),
+    Reply(Result<String, String>),
     Compaction(Option<String>),
 }
 
@@ -222,10 +220,14 @@ fn dispatch_print(
             }
             InputDispatch::Dispatched(CommandOutcome::Completed) => PrintWork::Completed,
             InputDispatch::Dispatched(CommandOutcome::FrontendFeedback(feedback)) => {
-                PrintWork::Reply(feedback.to_string())
+                PrintWork::Reply(Ok(feedback.to_string()))
             }
-            InputDispatch::Dispatched(CommandOutcome::IsolatedTurn(turn)) => {
-                PrintWork::IsolatedTurn(turn)
+            InputDispatch::Dispatched(CommandOutcome::Background(command)) => {
+                match smol::block_on(command.reply) {
+                    Ok(None) => PrintWork::Completed,
+                    Ok(Some(reply)) => PrintWork::Reply(Ok(reply.to_string())),
+                    Err(error) => PrintWork::Reply(Err(error.to_string())),
+                }
             }
             InputDispatch::Dispatched(CommandOutcome::ManualCompaction(instructions)) => {
                 PrintWork::Compaction(instructions)
@@ -696,9 +698,9 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
             let handle = &session.handle;
             let admission =
                 PinnedCommandTarget::pin(session.root.clone()).map_err(|error| eyre!(error))?;
+            let start = Instant::now();
             let work = dispatch_print(&command_registry, &session.commands, literal, &admission)?;
             let session_id = &handle.session_id;
-            let start = Instant::now();
             let (mut result, verbose_out) = match work {
                 PrintWork::Turn(_) | PrintWork::Completed => {
                     let wait = match work {
@@ -763,18 +765,8 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
                         ))
                     })()?
                 }
-                PrintWork::IsolatedTurn(turn) => {
-                    let images = command_attachments::into_images(&turn.content.attachments)?;
-                    admission.validate().map_err(|error| eyre!(error))?;
-                    let answer = admission
-                        .target
-                        .ask_isolated(turn.content.text.to_string(), images, CancelToken::none())
-                        .map_err(|error| error.to_string());
-                    let answer = smol::block_on(async { collect_answer(answer?).await });
-                    (operation_result(answer, session_id), None)
-                }
-                PrintWork::Reply(text) => {
-                    let mut result = operation_result(Ok(text), session_id);
+                PrintWork::Reply(reply) => {
+                    let mut result = operation_result(reply, session_id);
                     result.total_cost_usd =
                         settled_cost(&handle.events.subscribe()).unwrap_or_default();
                     (result, None)

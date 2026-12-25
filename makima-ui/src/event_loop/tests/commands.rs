@@ -205,8 +205,7 @@ fn a_prompt_of_a_command_is_admitted_before_its_run_is_told(wire: bool) {
                 content: OBSERVATION.into(),
                 prompt: None,
             };
-            let outcome = makima_commands::CommandOutcome::AgentTurn(turn);
-            let probe = probe(event_loop, ProbeFor::Outcome(outcome));
+            let probe = probe(event_loop, ProbeFor::Turn(turn));
             probe.release();
             start_command(event_loop, 0, PROBE_COMMAND);
             let events = event_loop.sessions[0].handles.events.clone();

@@ -1,5 +1,5 @@
-// What the core itself has open: a prompt to go back to, a plan, an answer beside the conversation, a
-// login, the MCP servers. One view draws them all, step by step.
+// What the core itself has open: a prompt to go back to, a plan, a login, the MCP
+// servers. One view draws them all, step by step.
 
 import { useState } from "react";
 import type { Dialog as Shown, DialogAction, DialogOption } from "../generated/core.ts";

@@ -78,6 +78,7 @@ use crate::workers::WorkerLink;
 
 mod agent_tabs;
 mod bars;
+mod btw;
 mod calls;
 mod commands;
 mod config;
@@ -918,7 +919,7 @@ impl Probe {
 #[derive(Clone)]
 pub(super) enum ProbeFor {
     Host(HostRequest),
-    Outcome(makima_commands::CommandOutcome),
+    Turn(makima_commands::AgentTurn),
 }
 
 struct ProbeBehavior {
@@ -944,7 +945,7 @@ impl makima_commands::CommandBehavior for ProbeBehavior {
                     let _ = response.send(answer.clone());
                     answer.map(|_| makima_commands::CommandOutcome::Completed)
                 }
-                ProbeFor::Outcome(outcome) => Ok(outcome),
+                ProbeFor::Turn(turn) => Ok(makima_commands::CommandOutcome::AgentTurn(turn)),
             }
         })
     }

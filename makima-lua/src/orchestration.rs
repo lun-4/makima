@@ -149,13 +149,32 @@ pub struct TrustedTarget {
     pub template: ToolContext,
 }
 
+/// The client that ran a command.
+#[derive(Clone, Copy)]
+pub(crate) struct CommandClient {
+    /// Its number among the clients of the session.
+    pub(crate) seat: u64,
+    /// It shows no windows of plugins.
+    pub(crate) text_only: bool,
+}
+
+impl CommandClient {
+    /// `None` for a command that a plugin ran.
+    pub(crate) fn of(invocation: &CommandInvocation) -> Option<Self> {
+        let pinned = invocation.admission_context::<PinnedCommandTarget>();
+        pinned
+            .and_then(PinnedCommandTarget::client)
+            .or_else(|| invocation.admission_context().copied())
+    }
+}
+
 #[derive(Clone)]
 pub struct PinnedCommandTarget {
     trusted: TrustedTarget,
     incarnation: AgentIncarnation,
     actor: AgentActorHandle,
     /// The client that ran the command, unless a plugin did.
-    client: Option<u64>,
+    client: Option<CommandClient>,
 }
 
 impl PinnedCommandTarget {
@@ -204,14 +223,14 @@ impl PinnedCommandTarget {
         self.trusted.clone()
     }
 
-    pub(crate) fn run_by(self, client: u64) -> Self {
+    pub(crate) fn run_by(self, client: CommandClient) -> Self {
         Self {
             client: Some(client),
             ..self
         }
     }
 
-    pub(crate) fn client(&self) -> Option<u64> {
+    pub(crate) fn client(&self) -> Option<CommandClient> {
         self.client
     }
 
@@ -244,7 +263,7 @@ pub type CommandRunner =
     Arc<dyn Fn(String, u8, PinnedCommandTarget) -> TurnCompletionFuture + Send + Sync>;
 
 /// Runs the outcome of a plugin-run command that is neither finished nor
-/// failed: a model turn, compaction, an isolated turn or feedback.
+/// failed: a model turn, compaction, a background command or feedback.
 pub type OutcomeExecutor =
     Arc<dyn Fn(String, CommandOutcome, PinnedCommandTarget) -> TurnCompletionFuture + Send + Sync>;
 
@@ -291,7 +310,8 @@ pub fn command_runner(
                 CommandOutcome::Failed(error) => detached_outcome(
                     &cmdline,
                     InputDispatch::Dispatched(CommandOutcome::Failed(error)),
-                ),
+                )
+                .map(drop),
                 outcome => execute(cmdline, outcome, admission).await,
             }
         })
@@ -301,7 +321,7 @@ pub fn command_runner(
 /// How print, SDK and ACP run a plugin-run command's outcome on the agent it
 /// was pinned to, as the TUI does: model turns are admitted on it and
 /// compaction is queued on it (through the frontend's own paths when that is
-/// the root), and feedback has nowhere to show. An isolated turn's answer
+/// the root), and feedback has nowhere to show. A background command's reply
 /// belongs to the prompt that asked for it, and a plugin-run one has no
 /// prompt to answer.
 pub fn headless_outcomes(handle: &InteractiveHandle) -> OutcomeExecutor {
@@ -344,7 +364,6 @@ where
             let child =
                 (target.id() != root.id() || !target.same_manager(&root)).then_some(actor.clone());
             match (outcome, child) {
-                (CommandOutcome::FrontendFeedback(_), _) => Ok(()),
                 (CommandOutcome::AgentTurn(turn), None) => admitter
                     .for_actor(actor)
                     .submit(command_input(turn)?)
@@ -384,26 +403,33 @@ where
                         .map(drop)
                         .map_err(|error| error.to_string())
                 }
-                (outcome, _) => detached_outcome(&cmdline, InputDispatch::Dispatched(outcome)),
+                (outcome, _) => {
+                    detached_outcome(&cmdline, InputDispatch::Dispatched(outcome)).map(drop)
+                }
             }
         })
     })
 }
 
-/// Only `Completed` is finished by the time a detached dispatch returns, so
-/// every outcome that still needs a frontend loop to run it is an error
-/// rather than a `true` the caller would read as "it ran".
-pub(crate) fn detached_outcome(cmdline: &str, result: InputDispatch) -> Result<(), String> {
+/// The reply of a command that finished with its dispatch, if it has one. An
+/// outcome that still needs a frontend loop to run it is an error rather than
+/// a `true` the caller would read as "it ran".
+pub(crate) fn detached_outcome(
+    cmdline: &str,
+    result: InputDispatch,
+) -> Result<Option<String>, String> {
     match result {
         InputDispatch::Dispatched(CommandOutcome::Failed(CommandError::UnknownCommand(_)))
         | InputDispatch::LiteralInput(_) => Err("unknown command".to_owned()),
         InputDispatch::Dispatched(CommandOutcome::Failed(error)) => Err(error.to_string()),
-        InputDispatch::Dispatched(CommandOutcome::Completed) => Ok(()),
+        InputDispatch::Dispatched(CommandOutcome::Completed) => Ok(None),
+        InputDispatch::Dispatched(CommandOutcome::FrontendFeedback(feedback)) => {
+            Ok(Some(feedback.to_string()))
+        }
         InputDispatch::Dispatched(
             CommandOutcome::AgentTurn(_)
-            | CommandOutcome::IsolatedTurn(_)
-            | CommandOutcome::ManualCompaction(_)
-            | CommandOutcome::FrontendFeedback(_),
+            | CommandOutcome::Background(_)
+            | CommandOutcome::ManualCompaction(_),
         ) => Err(format!("{cmdline} {NEEDS_FRONTEND}")),
     }
 }
@@ -1073,7 +1099,7 @@ mod tests {
     )]
     #[test_case::test_case(
         InputDispatch::Dispatched(CommandOutcome::Completed),
-        Ok(()) ;
+        Ok(None) ;
         "dispatched command succeeds"
     )]
     #[test_case::test_case(
@@ -1090,11 +1116,13 @@ mod tests {
         "an agent turn has no frontend to run it"
     )]
     #[test_case::test_case(
-        InputDispatch::Dispatched(CommandOutcome::IsolatedTurn(makima_commands::IsolatedTurn {
-            content: CommandContent::from("why?"),
+        InputDispatch::Dispatched(CommandOutcome::Background(makima_commands::BackgroundCommand {
+            name: Arc::from("/nested"),
+            arguments: Arc::from("why?"),
+            reply: Box::pin(async { unreachable!("nothing runs it") }),
         })),
         Err(format!("/nested {NEEDS_FRONTEND}")) ;
-        "an isolated turn has no frontend to run it"
+        "a background command has no frontend to run it"
     )]
     #[test_case::test_case(
         InputDispatch::Dispatched(CommandOutcome::ManualCompaction(None)),
@@ -1105,10 +1133,13 @@ mod tests {
         InputDispatch::Dispatched(CommandOutcome::FrontendFeedback(
             makima_commands::FrontendFeedback::Text(Arc::from("use session/new")),
         )),
-        Err(format!("/nested {NEEDS_FRONTEND}")) ;
-        "frontend feedback has no frontend to show it"
+        Ok(Some("use session/new".to_owned())) ;
+        "feedback is the reply of a command that finished"
     )]
-    fn detached_outcome_maps_outcomes(result: InputDispatch, expected: Result<(), String>) {
+    fn detached_outcome_maps_outcomes(
+        result: InputDispatch,
+        expected: Result<Option<String>, String>,
+    ) {
         assert_eq!(detached_outcome("/nested", result), expected);
     }
 }

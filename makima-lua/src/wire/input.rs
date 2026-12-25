@@ -10,7 +10,6 @@ use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures_lite::future::{or, pending};
 use makima_agent::actor::{ConfigCommit, PendingQueueEntry};
-use makima_agent::agent::isolated_turn::IsolatedTurnEvent;
 use makima_agent::input_watch::{InputMarks, InputWatch};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::plan_state;
@@ -28,7 +27,6 @@ use makima_protocol::acp::{
     CancelMeta, CancelParams, ContentBlock, PROMPT_REFUSED_CODE, PromptMeta, PromptParams,
     SESSION_CANCEL, SESSION_PROMPT,
 };
-use makima_protocol::aside::{AsideCancel, AsideNews, AsideNewsParams, AsideParams};
 use makima_protocol::command::{
     CommandNews, CommandNewsParams, CommandOutcome, CommandRunParams, CompleteParams,
 };
@@ -40,14 +38,14 @@ use makima_protocol::input::{
 };
 use makima_protocol::login::{LoginAnswer, LoginNews, LoginNewsParams, LoginParams};
 use makima_protocol::method::{
-    ASIDE, ASIDE_CANCEL, ASIDE_NEWS, COMMANDS_COMPLETE, COMMANDS_COMPLETE_EVENT,
-    COMMANDS_COMPLETE_UPDATE, COMMANDS_NEWS, COMMANDS_RUN, LOGIN, LOGIN_ANSWER, LOGIN_CANCEL,
-    LOGIN_NEWS, MODELS_ASSIGN, MODELS_CAPABILITIES, MODELS_LIST, PLAN_APPROVE, PLAN_APPROVE_CANCEL,
-    PLAN_READ, QUEUE_LIST, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT, RequestMethod,
-    SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG,
-    SESSION_CONFIGURE, SESSION_DRAFT, SESSION_FLUSH, SESSION_HOLD, SESSION_INPUT,
-    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_SAVE, SESSION_STATE, SESSION_STOP, SESSION_TITLE,
-    SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_HEADERS, notice, read,
+    COMMANDS_COMPLETE, COMMANDS_COMPLETE_EVENT, COMMANDS_COMPLETE_UPDATE, COMMANDS_NEWS,
+    COMMANDS_RUN, LOGIN, LOGIN_ANSWER, LOGIN_CANCEL, LOGIN_NEWS, MODELS_ASSIGN,
+    MODELS_CAPABILITIES, MODELS_LIST, PLAN_APPROVE, PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_LIST,
+    QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT, RequestMethod, SESSION_ADMITTED,
+    SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG, SESSION_CONFIGURE,
+    SESSION_DRAFT, SESSION_FLUSH, SESSION_HOLD, SESSION_INPUT, SESSION_INTERRUPTED, SESSION_PLAN,
+    SESSION_SAVE, SESSION_STATE, SESSION_STOP, SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL,
+    SHELL_NEWS, SHELL_RUN, TOOL_HEADERS, notice, read,
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{ApproveCancel, ApproveParams, PlanChange, PlanParams, PlanReadParams};
@@ -63,8 +61,8 @@ use makima_protocol::tool::{ToolHeaders, ToolHeadersParams};
 
 use super::config::ShownConfig;
 use super::convert::input::{
-    agent_incarnation, agent_input, prompt_result, submit_when, turn_origin, wire_content,
-    wire_incarnation, wire_input, wire_lifecycle, wire_removed,
+    agent_incarnation, agent_input, prompt_result, submit_when, turn_origin, wire_input,
+    wire_lifecycle, wire_removed,
 };
 use super::convert::model::{model_tier, wire_capabilities, wire_models};
 use super::{encode_error, encode_result, unknown_method};
@@ -72,7 +70,7 @@ use crate::command_completions::{CommandCompletions, Offer};
 use crate::orchestration::{AgentOrchestration, CatalogMark, ModelCatalog, PinnedCommandTarget};
 use crate::plan_approval::{Approval, HeldTurn, PlanEdits, plan_of};
 use crate::session_commands::{
-    Run, Seat, SeatNews, SessionCommands, Started, command_content, images, start,
+    Run, Seat, SeatNews, SessionCommands, Started, command_content, start,
 };
 use crate::session_control::SessionControl;
 use crate::session_login::{LoginSetup, OpenLogin};
@@ -149,8 +147,6 @@ pub(super) struct SessionInput {
     answers: FuturesUnordered<BoxFuture<'static, Result<Answer, CodecError>>>,
     /// The commands that run. Dropping one stops it.
     shells: HashMap<String, CancelTrigger>,
-    /// The questions that still stream. Dropping one stops it.
-    asides: HashMap<u64, CancelTrigger>,
     news: (flume::Sender<SideNews>, flume::Receiver<SideNews>),
     /// Keeps its agent idle until the client chose.
     rewind: Option<(u64, RewindGuard)>,
@@ -189,7 +185,6 @@ impl From<String> for Answer {
 /// What comes from work that runs next to the agents.
 pub(super) enum SideNews {
     Shell(ShellNewsParams),
-    Aside(AsideNewsParams),
     Completion(Offer),
     Login(LoginNewsParams),
 }
@@ -240,7 +235,6 @@ impl SessionInput {
             control,
             answers: FuturesUnordered::new(),
             shells: HashMap::new(),
-            asides: HashMap::new(),
             news: flume::unbounded(),
             rewind: None,
             last_rewind: 0,
@@ -418,6 +412,7 @@ impl SessionInput {
             incarnation,
             input,
             shown,
+            text_only,
         } = params;
         let seat = self.commands.as_ref().ok_or(NO_COMMANDS)?;
         let content = command_content(agent_input(input, None)?);
@@ -425,7 +420,11 @@ impl SessionInput {
             let incarnation = incarnation.map(|incarnation| agent_incarnation(agent, incarnation));
             (self.root.manager().reference(agent), incarnation)
         });
-        let run = Run { request: id, shown };
+        let run = Run {
+            request: id,
+            shown,
+            text_only,
+        };
         seat.run(agent, content, run);
         Ok(())
     }
@@ -488,12 +487,6 @@ impl SessionInput {
                     self.shells.remove(&news.id);
                 }
                 notice::<SHELL_NEWS>(&news)?
-            }
-            SideNews::Aside(news) => {
-                if news.news.is_over() {
-                    self.asides.remove(&news.aside);
-                }
-                notice::<ASIDE_NEWS>(&news)?
             }
             SideNews::Login(news) => {
                 if news.news.is_over() {
@@ -896,10 +889,6 @@ impl SessionInput {
                 });
                 Ok(())
             }
-            ASIDE => {
-                let asked = self.ask_aside(read::<ASIDE>(params)?);
-                self.answer::<ASIDE>(id, asked, ready)
-            }
             _ => {
                 ready.push_back(encode_error(id, unknown_method(&method))?);
                 Ok(())
@@ -997,13 +986,6 @@ impl SessionInput {
                     approval,
                 } = read::<PLAN_APPROVE_CANCEL>(params)?;
                 self.approval.take_if(|(open, _)| *open == approval);
-            }
-            ASIDE_CANCEL => {
-                let AsideCancel {
-                    session_id: _,
-                    aside,
-                } = read::<ASIDE_CANCEL>(params)?;
-                self.asides.remove(&aside);
             }
             SESSION_HOLD => {
                 let HoldParams {
@@ -1351,47 +1333,6 @@ impl SessionInput {
         Ok(())
     }
 
-    fn ask_aside(&mut self, params: AsideParams) -> Result<(), String> {
-        let AsideParams {
-            session_id,
-            aside,
-            agent,
-            incarnation,
-            question,
-        } = params;
-        let input = agent_input(question, None)?;
-        let (trigger, cancel) = CancelToken::new();
-        let events = self
-            .target(agent, incarnation)?
-            .ask_isolated(input.message, input.images, cancel)
-            .map_err(|error| error.to_string())?;
-        self.asides.insert(aside, trigger);
-        let sender = self.news.0.clone();
-        smol::spawn(async move {
-            while let Ok(event) = events.recv_async().await {
-                let news = match event {
-                    IsolatedTurnEvent::TextDelta(text) | IsolatedTurnEvent::ThinkingDelta(text) => {
-                        AsideNews::Text { text }
-                    }
-                    IsolatedTurnEvent::Discard => AsideNews::Discard,
-                    IsolatedTurnEvent::Done | IsolatedTurnEvent::Cancelled => AsideNews::Done,
-                    IsolatedTurnEvent::Error(message) => AsideNews::Error { message },
-                };
-                let over = news.is_over();
-                let told = sender.send(SideNews::Aside(AsideNewsParams {
-                    session_id: session_id.clone(),
-                    aside,
-                    news,
-                }));
-                if told.is_err() || over {
-                    break;
-                }
-            }
-        })
-        .detach();
-        Ok(())
-    }
-
     fn run_shell(&mut self, params: ShellParams) {
         let ShellParams {
             session_id,
@@ -1453,15 +1394,6 @@ fn carry_out(
                 starting: admission.starting,
             },
         },
-        Err(Outcome::IsolatedTurn(turn)) => {
-            pinned.validate()?;
-            let content = turn.content;
-            CommandOutcome::Aside {
-                agent: pinned.target.id(),
-                incarnation: wire_incarnation(pinned.incarnation()),
-                question: wire_content(content.text.to_string(), images(&content.attachments)),
-            }
-        }
         Ok(Started::Completed) | Err(_) => CommandOutcome::Completed,
     })
 }

@@ -17,8 +17,9 @@ for _, alias in ipairs(aliases) do
     makima.api.register_command({
         name = alias.name,
         description = alias.description,
-        handler = function()
-            local ok, err = makima.api.run_command(alias.target)
+        tui_only = false,
+        handler = function(_, ctx)
+            local ok, err = makima.api.run_command(ctx, alias.target)
             if not ok then
                 makima.notify("could not run " .. alias.target .. ": " .. err)
             end
@@ -142,7 +143,7 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "The portable built-ins are `/compact`, `/reload-context`, `/model`, `/cd`, `/btw`, `/yolo`, `/fast`, and `/workflow`. ACP advertises these built-ins plus custom, MCP, and portable Lua commands. ACP hides `/new` and `/clear`. The ACP client owns session creation through `session/new`. A typed `/new` or `/clear` resolves locally and returns guidance to use `session/new`; it does not invoke model inference or reset model history. Commands that require TUI capabilities are omitted from ACP. Invoking an unavailable command returns an error; to send it as a literal prompt, escape the leading slash (`//help` sends `/help`)."
+        "The portable built-ins are `/compact`, `/reload-context`, `/model`, `/cd`, `/yolo`, `/fast`, and `/workflow`. ACP advertises these built-ins plus custom, MCP, and portable Lua commands. ACP hides `/new` and `/clear`. The ACP client owns session creation through `session/new`. A typed `/new` or `/clear` resolves locally and returns guidance to use `session/new`; it does not invoke model inference or reset model history. Commands that require TUI capabilities are omitted from ACP. Invoking an unavailable command returns an error; to send it as a literal prompt, escape the leading slash (`//help` sends `/help`)."
     );
 
     doc_line!(out);

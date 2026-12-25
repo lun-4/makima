@@ -11,7 +11,7 @@ use makima_lua::{Asker, FloatConfig, Split};
 use makima_providers::StopReason;
 use test_case::test_case;
 
-use super::bars::{draw_sized, load_builtins, row};
+use super::bars::{draw_sized, load_builtins, publish, row};
 use super::input_history::send_elsewhere;
 use super::views::spawn_child_chat;
 use super::*;
@@ -530,6 +530,26 @@ fn a_command_opens_in_the_tab_it_ran_in(open: &str, announced: bool) {
             assert_eq!(status(event_loop, 0), expected);
             event_loop.set_focused(0);
             assert_eq!(status(event_loop, 0), STATUS_IDLE);
+        },
+    );
+}
+
+/// The window of `/btw` opens from a command in the background, and the user can
+/// be in another tab by then.
+#[test]
+fn btw_opens_in_the_tab_it_was_asked_in() {
+    with_tabs(
+        2,
+        &["btw"],
+        |_| {},
+        |event_loop, host, actions| {
+            publish(event_loop, host);
+            run_command(event_loop, 0, "/btw why").unwrap();
+            event_loop.set_focused(1);
+            serve_until(event_loop, actions, |event_loop| {
+                !tabs_that(event_loop, something_is_open).is_empty()
+            });
+            assert_eq!(tabs_that(event_loop, something_is_open), [0]);
         },
     );
 }

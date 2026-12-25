@@ -259,7 +259,6 @@ fn builtin_arguments_are_centrally_interpreted() {
         "/theme",
         "/theme dark",
         r#"/theme "da"'rk'"#,
-        "/btw explain this",
         "/fast",
         "/reload-context",
     ] {
@@ -286,10 +285,6 @@ fn builtin_arguments_are_centrally_interpreted() {
             },
             makima_commands::BuiltinOperation::SetTheme {
                 name: Arc::from("dark"),
-            },
-            makima_commands::BuiltinOperation::QuickQuestion {
-                question: Arc::from("explain this"),
-                attachments: Arc::from([]),
             },
             makima_commands::BuiltinOperation::ToggleFast,
             makima_commands::BuiltinOperation::ReloadContext,
@@ -456,18 +451,6 @@ fn session_host_dispatches_portable_state_operations() {
         option_value(&coordinator, crate::session::options::WORKFLOW_OPTION_ID),
         crate::session::options::ENABLED_VALUE.into()
     );
-
-    let quick = smol::block_on(host.request(HostRequest::Builtin(
-        makima_commands::BuiltinOperation::QuickQuestion {
-            question: Arc::from("explain this"),
-            attachments: Arc::from([]),
-        },
-    )));
-    assert!(matches!(
-        quick,
-        Ok(HostResponse::IsolatedTurn(makima_commands::IsolatedTurn { content }))
-            if content.text.as_ref() == "explain this"
-    ));
 
     assert!(matches!(
         smol::block_on(host.request(request(makima_commands::BuiltinOperation::Compact(Some(

@@ -7,7 +7,7 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use event_listener::{Event, EventListener};
 use flume::{Receiver, Sender, TrySendError};
@@ -881,6 +881,29 @@ impl TurnOutcome {
     }
 }
 
+/// A request that failed and is sent again, as [`AgentEvent::Retry`] told it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryInfo {
+    pub attempt: u32,
+    pub message: String,
+    /// The deadline as unix milliseconds, taken once so every view of it
+    /// agrees.
+    pub deadline_ms: u64,
+}
+
+impl RetryInfo {
+    pub fn new(attempt: u32, message: String, delay: Duration) -> Self {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        Self {
+            attempt,
+            message,
+            deadline_ms: now_ms + delay.as_millis() as u64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -1536,8 +1559,16 @@ impl EventSender {
         if let Some(output) = &self.output {
             match event {
                 AgentEvent::TextDelta { text } => output.append_text(text),
-                AgentEvent::Retry { .. } => output.reset_text_attempt(),
-                _ => {}
+                AgentEvent::Retry {
+                    attempt,
+                    message,
+                    delay_ms,
+                } => output.begin_retry(RetryInfo::new(
+                    *attempt,
+                    message.clone(),
+                    Duration::from_millis(*delay_ms),
+                )),
+                _ => output.end_retry(),
             }
         }
     }
@@ -1755,6 +1786,7 @@ mod tests {
         emit(AgentEvent::TextDelta {
             text: SECOND.into(),
         });
+        assert_eq!(ticket.text(), EXPECTED);
         ticket.resolve(TurnOutcome::cancelled(
             AgentId::generate(),
             ticket.turn_id(),
@@ -1771,6 +1803,47 @@ mod tests {
             delay_ms: 0,
         });
         assert_eq!(ticket.peek_result().unwrap().text, EXPECTED);
+        assert_eq!(ticket.text(), EXPECTED);
+    }
+
+    #[test_case(Some(AgentEvent::TextDelta { text: "answer".into() }); "text")]
+    #[test_case(Some(AgentEvent::ThinkingDelta { text: "hmm".into() }); "thinking")]
+    #[test_case(None; "the_end_of_the_turn")]
+    fn a_ticket_tells_of_a_retry_until(end: Option<AgentEvent>) {
+        const ATTEMPT: u32 = 2;
+        const MESSAGE: &str = "Connection error";
+        const DELAY_MS: u64 = 5_000;
+        let retry = || AgentEvent::Retry {
+            attempt: ATTEMPT,
+            message: MESSAGE.into(),
+            delay_ms: DELAY_MS,
+        };
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
+        let (tx, _rx) = flume::unbounded();
+        let sender = EventSender::new(tx).with_output(ticket.output());
+        assert_eq!(ticket.retry(), None);
+
+        let earliest = RetryInfo::new(ATTEMPT, MESSAGE.into(), Duration::from_millis(DELAY_MS));
+        sender.try_send(retry());
+        let told = ticket.retry().unwrap();
+        assert!(told.deadline_ms >= earliest.deadline_ms);
+        assert_eq!((told.attempt, told.message.as_str()), (ATTEMPT, MESSAGE));
+
+        match end {
+            Some(event) => sender.try_send(event),
+            None => {
+                ticket.resolve(TurnOutcome::cancelled(
+                    AgentId::generate(),
+                    ticket.turn_id(),
+                    TokenUsage::default(),
+                    0,
+                    TurnCancellationReason::Closed,
+                ));
+                sender.try_send(retry());
+            }
+        }
+        assert_eq!(ticket.retry(), None);
     }
 
     #[test_case(false; "full_channel")]

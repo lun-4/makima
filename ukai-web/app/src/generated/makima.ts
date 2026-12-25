@@ -68,18 +68,6 @@ export type PermissionOutcome =
 
 export type PermissionResultMeta = { answer?: PermissionAnswer };
 
-export type AsideParams = { session_id: string; aside: number; agent: AgentId; incarnation?: Incarnation; question: Array<ContentBlock> };
-
-export type AsideCancel = { session_id: string; aside: number };
-
-export type AsideNewsParams = { session_id: string; aside: number; news: AsideNews };
-
-export type AsideNews =
-  | { type: "text"; text: string }
-  | { type: "discard" }
-  | { type: "done" }
-  | { type: "error"; message: string };
-
 export type AnswerKey = { agent_id: AgentId; ask_id: MakimaId };
 
 export type QuestionParams = { session_id: string; ask: AnswerKey; subagent?: Subagent; id: string; questions: unknown };
@@ -148,18 +136,18 @@ export type ArgumentKind =
 
 export type CommandList = { commands: Array<CommandInfo> };
 
-export type CommandRunParams = { session_id: string; agent?: AgentId; incarnation?: Incarnation; input: Array<ContentBlock>; shown?: number };
+export type CommandRunParams = { session_id: string; agent?: AgentId; incarnation?: Incarnation; input: Array<ContentBlock>; shown?: number; text_only?: boolean };
 
 export type CommandOutcome =
   | { type: "completed" }
   | { type: "prompted"; admission: Admission }
-  | { type: "aside"; agent: AgentId; incarnation: Incarnation; question: Array<ContentBlock> }
   | { type: "text"; text: string };
 
 export type CommandNewsParams = { session_id: string; news: CommandNews };
 
 export type CommandNews =
   | { type: "ran"; outcome: CommandOutcome }
+  | { type: "replied"; command: string; text: string }
   | { type: "model_selected"; model: ModelId }
   | { type: "yolo"; enabled: boolean }
   | { type: "context_reloaded" }
@@ -179,7 +167,6 @@ export type FrontendRequest =
   | { type: "theme_names" }
   | { type: "open_mcp_picker" }
   | { type: "open_login_picker" }
-  | { type: "quick_question"; question: Array<ContentBlock> }
   | { type: "exit" }
   | { type: "reload" }
   | { type: "trust" };
@@ -607,12 +594,6 @@ export const LOGIN_ANSWER = "_makima/session/login/answer";
 export const LOGIN_CANCEL = "_makima/session/login/cancel";
 
 export const LOGIN_NEWS = "_makima/session/login/news";
-
-export const ASIDE = "_makima/session/aside";
-
-export const ASIDE_CANCEL = "_makima/session/aside/cancel";
-
-export const ASIDE_NEWS = "_makima/session/aside/news";
 
 export const QUEUE_LIST = "_makima/queue/list";
 
@@ -1227,7 +1208,7 @@ export type WindowKind =
   | "list"
   | "dialog";
 
-export type WindowConfig = { kind?: WindowKind; content_rows: number; width: Dimension; height: Dimension; row?: number; col?: number; anchor: Anchor; border: Border; title: string; title_pos: TitlePos; footer: Array<[string, string]>; zindex: number; cursor_line: boolean; reserved_bottom: number; reserved_top: number; split: Split; order: number; visible: boolean; needs_input: boolean; stack: boolean };
+export type WindowConfig = { kind?: WindowKind; content_rows: number; width: Dimension; height: Dimension; row?: number; col?: number; anchor: Anchor; border: Border; title: string; title_pos: TitlePos; footer: Array<[string, string]>; zindex: number; cursor_line: boolean; reserved_bottom: number; reserved_top: number; split: Split; order: number; visible: boolean; needs_input: boolean; stack: boolean; close_on_click_outside?: boolean };
 
 export type WindowConfigPatch = { content_rows?: number; width?: Dimension; height?: Dimension; row?: number | null; col?: number | null; anchor?: Anchor; border?: Border; title?: string; title_pos?: TitlePos; footer?: Array<[string, string]>; zindex?: number; cursor_line?: boolean; reserved_bottom?: number; reserved_top?: number; split?: Split; order?: number; visible?: boolean; needs_input?: boolean };
 
@@ -1251,6 +1232,7 @@ export type WindowEvent =
   | ({ type: "resize" } & Size)
   | { type: "paste"; text: string }
   | { type: "click"; row: number; col: number }
+  | { type: "scroll"; top: number }
   | { type: "close" };
 
 export type WindowEventParams = { win: WindowId; event: WindowEvent };
@@ -1367,7 +1349,6 @@ export type Requests = {
   "_makima/session/wake": WakeParams;
   "_makima/session/rewind": RewindParams;
   "_makima/session/rewind/commit": RewindCommit;
-  "_makima/session/aside": AsideParams;
   "_makima/queue/list": QueueListParams;
   "_makima/queue/remove": QueueRemoveParams;
   "_makima/tool/body": ToolBodyParams;
@@ -1412,7 +1393,6 @@ export type Answers = {
   "_makima/session/wake": null;
   "_makima/session/rewind": RewindOffer;
   "_makima/session/rewind/commit": RewindResult;
-  "_makima/session/aside": null;
   "_makima/queue/list": QueueList;
   "_makima/queue/remove": QueueRemoveResult;
   "_makima/tool/body": ToolBody;
@@ -1450,7 +1430,6 @@ export type Notices = {
   "_makima/session/login": LoginParams;
   "_makima/session/login/answer": LoginAnswer;
   "_makima/session/login/cancel": LoginParams;
-  "_makima/session/aside/cancel": AsideCancel;
   "_makima/tool/buf/resync": ToolBufResync;
   "_makima/tool/click": ToolClick;
   "_makima/appearance": Appearance;
@@ -1499,7 +1478,6 @@ export type News = {
   "_makima/session/cancelled": Cancelled;
   "_makima/session/shell/news": ShellNewsParams;
   "_makima/session/login/news": LoginNewsParams;
-  "_makima/session/aside/news": AsideNewsParams;
   "_makima/tool/buf": ToolBufUpdate;
   "_makima/tool/redrawn": ToolRedrawn;
   "_makima/answered": Answered;

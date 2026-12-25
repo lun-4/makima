@@ -52,9 +52,9 @@ use super::*;
 use crate::ShellNews;
 use crate::test_support::{HANG_GUARD, hostless_handle};
 use crate::{
-    Admission, AgentLifecycle, AsideNews, ConfigureChange, GoesIn, InputState, Interrupted,
-    PlanChange, PromptWhen, QueueEntryKind, SessionNews, SessionServices, SessionSource,
-    SessionState, TurnStatus, Unanswered,
+    Admission, AgentLifecycle, ConfigureChange, GoesIn, InputState, Interrupted, PlanChange,
+    PromptWhen, QueueEntryKind, SessionNews, SessionServices, SessionSource, SessionState,
+    TurnStatus, Unanswered,
 };
 
 const SESSION: &str = "session";
@@ -756,31 +756,6 @@ fn a_client_that_leaves_lets_go_of_its_rewind() {
     assert!(fixture.actor.prepare_idle().is_err());
     drop(fixture._loopback.take());
     assert!(fixture.actor.prepare_idle().is_ok());
-}
-
-#[test]
-fn an_aside_reports_until_it_ends_and_leaves_the_history_alone() {
-    let fixture = Fixture::new(true);
-    let (client, root) = (&fixture.client, fixture.root.id());
-    let news = client
-        .ask_aside(root, None, FIRST.into(), Vec::new())
-        .unwrap();
-    let last = in_time(async {
-        loop {
-            let news = news.recv_async().await.unwrap();
-            if news.is_over() {
-                return news;
-            }
-        }
-    });
-    assert!(matches!(last, AsideNews::Error { .. }), "{last:?}");
-    assert!(fixture.actor.prepare_idle().is_ok());
-    fixture.root.close_subtree().unwrap();
-    assert!(
-        client
-            .ask_aside(root, None, SECOND.into(), Vec::new())
-            .is_err()
-    );
 }
 
 #[test_case(false; "direct")]

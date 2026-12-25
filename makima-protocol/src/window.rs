@@ -96,6 +96,9 @@ pub struct WindowConfig {
     pub visible: bool,
     pub needs_input: bool,
     pub stack: bool,
+    /// A click beside the window closes it while it has the focus.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_on_click_outside: bool,
 }
 
 /// Absent fields stay as they are. For `row` and `col`, `null` clears the
@@ -185,6 +188,7 @@ pub enum WindowCommand {
     SetConfig {
         config: WindowConfigPatch,
     },
+    /// 0-based, unlike the rows of a [`WindowEvent`].
     SetCursor {
         line: usize,
     },
@@ -219,6 +223,10 @@ pub enum WindowEvent {
     Click {
         row: u32,
         col: u16,
+    },
+    /// The user moved the view. `top` is its first row, counted as in a click.
+    Scroll {
+        top: u32,
     },
     Close,
 }

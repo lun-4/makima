@@ -264,6 +264,20 @@ impl History {
         self.conversation.link(ConversationRelation::Branches, kept)
     }
 
+    /// The conversation a provider may still keep something for: the current
+    /// one if a request carried it, else the one it continues. Never the one
+    /// it branched from, which is another agent's.
+    pub(crate) fn kept_conversation(&self) -> Option<&Arc<str>> {
+        let ConversationState { id, previous, sent } = &self.conversation;
+        if sent.is_some() {
+            return Some(id);
+        }
+        previous
+            .as_ref()
+            .filter(|link| link.relation == ConversationRelation::Continues)
+            .map(|link| &link.id)
+    }
+
     /// Starts a new conversation that carries on from the current one over
     /// the messages it still holds. Returns the outgoing id when a request
     /// under it was delivered, the only case that leaves remote state to end.

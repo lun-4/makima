@@ -364,9 +364,6 @@ impl EventLoop<'_> {
                     Err(e) => self.sessions[idx].app.notify(Notice::error(e)),
                 }
             }
-            Action::Btw(question, images) => {
-                self.sessions[idx].app.start_btw(question, images);
-            }
             Action::Suspend => {
                 self.store_drafts();
                 self.hand_off_terminal(terminal::suspend);

@@ -90,10 +90,10 @@ use serde::{Deserialize, Serialize};
 pub use types::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, BufferSnapshot, DoneReason, Envelope,
     EventSender, EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock,
-    NO_FILES_FOUND, RunLedger, RunTotals, SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan,
-    SpanStyle, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput, ToolRun,
-    ToolStartEvent, TurnCancellationReason, TurnCompleteEvent, TurnFailure, TurnFailureKind,
-    TurnId, TurnOutcome, event_stream,
+    NO_FILES_FOUND, RetryInfo, RunLedger, RunTotals, SessionEvents, SharedBuf, SnapshotLine,
+    SnapshotSpan, SpanStyle, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput,
+    ToolRun, ToolStartEvent, TurnCancellationReason, TurnCompleteEvent, TurnFailure,
+    TurnFailureKind, TurnId, TurnOutcome, event_stream,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

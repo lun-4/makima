@@ -21,15 +21,15 @@ use crate::rewind::{RewindError, RewindOutcome, RewindTargetId};
 use crate::session::recovery::tests::for_each_durable_prefix;
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::subagents::{NO_SUBAGENTS, format_subagents};
-use crate::test_util::{GateCall, gated_writer, poll_until};
+use crate::test_util::{GateCall, MockBackend, gated_writer, poll_until};
 use event_listener::Event;
 use flume::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use futures_lite::future::{or, poll_once, zip};
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    Invocation, Message, Model, ModelSettings, ProviderEvent, RequestDelivery, StreamResponse,
-    TokenUsage,
+    ConversationEnd, ConversationLink, ConversationRelation, Invocation, Message, Model,
+    ModelSettings, ProviderEvent, RequestDelivery, StreamResponse, TokenUsage,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
@@ -53,7 +53,9 @@ use crate::actor::{
     PreparedTransaction, PreparedTurn, TurnOrigin, TurnProvenance, TurnResult,
     graph_quiescence_barrier,
 };
+use crate::agent::branched_mirror;
 use crate::agent::compaction::{CompactionReport, SETTLEMENT_UNSAVED_ERROR};
+use crate::agent::test_support::{MockProvider, dyn_provider};
 use crate::{
     ActorBackend, ActorError, AgentActorHandle, AgentEvent, AgentId, AgentInput, AgentMode,
     BackendResult, CancelMap, CancelScope, CancelToken, ConfigChange, ConfigPatch,
@@ -1871,6 +1873,75 @@ fn temporary_child_writes_no_journal_records() {
     });
 }
 
+/// No turn follows on a closed temporary agent, so the provider can drop what
+/// it keeps for the conversation, if a request ever carried it. That includes
+/// one it left for a successor when its last turn was cancelled, but not the
+/// conversation it was forked from.
+#[test_case(true, false; "answered")]
+#[test_case(true, true; "cancelled")]
+#[test_case(false, false; "never sent")]
+#[test_case(false, true; "cancelled before it was sent")]
+fn closed_temporary_agent_ends_its_conversation(sent: bool, cancelled: bool) {
+    const SOURCE: &str = "the source's conversation";
+    smol::block_on(async {
+        let provider = MockProvider::new(Vec::new());
+        let ended = provider.ended.1.clone();
+        let mut config = config(SPAWN_MODEL, false);
+        config.settings.provider = dyn_provider(&provider);
+        drop(provider);
+        let (conversations, conversation) = flume::bounded(1);
+        let backend = MockBackend::STRICT.with_turn(move |mut history, context, _, _| {
+            if sent {
+                history.mark_sent();
+            }
+            let id = Arc::clone(history.conversation_id());
+            conversations.send(id).unwrap();
+            if cancelled {
+                history.continue_cancelled_conversation();
+            }
+            Box::pin(async move {
+                BackendResult::EnteredRun(TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    1,
+                    crate::DoneReason::EndTurn,
+                ))
+            })
+        });
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let root = plain_root(&manager).await.unwrap();
+        let child = manager
+            .spawn_child_trusted_with_publication(
+                &root,
+                config,
+                AgentMetadata::default(),
+                Vec::new(),
+                Some(branched_mirror(ConversationLink {
+                    id: Arc::from(SOURCE),
+                    relation: ConversationRelation::Branches,
+                    shared: 0,
+                    cancelled: false,
+                })),
+                SpawnPublication::Temporary(UsageLedger::Agent(root.id())),
+                |_| Ok::<_, String>(Box::new(backend) as Box<dyn ActorBackend>),
+            )
+            .await
+            .unwrap();
+        queue(&child.actor().unwrap(), "temporary").wait().await;
+        assert!(ended.is_empty());
+        manager.close_subtree(child.id()).unwrap();
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+        drop((child, root, manager));
+        let conversation = conversation.recv().unwrap();
+        // Closes once nothing holds the provider any more.
+        assert_eq!(
+            ended.recv_async().await.ok(),
+            sent.then_some((conversation, ConversationEnd::Closed))
+        );
+    });
+}
+
 #[test_case(false; "direct_actor_close")]
 #[test_case(true; "manager_close")]
 fn idle_guard_reports_closed_actor_as_non_live(managed: bool) {
@@ -2986,7 +3057,7 @@ impl Future for SuspendDuringPollFuture {
             self.checked_once = true;
             let (cancel, _) = crate::ReasonedCancelToken::new();
             self.context.lease.inner.suspend(u64::MAX, cancel).unwrap();
-            let limiter = Arc::clone(&self.context.lease.inner.limiter);
+            let limiter = Arc::clone(&self.context.lease.inner.capacity.turns);
             let mut acquire = Box::pin(limiter.acquire(0));
             self.checked
                 .send(acquire.as_mut().poll(context).is_pending())
@@ -5802,6 +5873,116 @@ fn closing_active_child_retains_identity_quota_after_runner_finishes() {
         root_gate.release(1);
         let report = manager.shutdown(HANG_GUARD).await;
         assert!(report.timed_out.is_empty());
+    });
+}
+
+/// Spawns a temporary agent, as a command does without {current} and a tool
+/// does with it, and queues a turn on it.
+async fn temporary_turn(
+    root: &AgentRef,
+    current: Option<&crate::CurrentManagedTurn>,
+    entered: &Sender<crate::CurrentManagedTurn>,
+    gate: &Arc<Gate>,
+) -> TurnTicket {
+    let manager = root.manager();
+    let config = config(SPAWN_MODEL, false);
+    let publication = SpawnPublication::Temporary(UsageLedger::Agent(root.id()));
+    let backend = TestBackend::reporting(entered.clone(), Some(Arc::clone(gate)));
+    let factory = |_| Ok::<_, String>(backend);
+    let metadata = AgentMetadata::default();
+    let agent = match current {
+        Some(current) => {
+            manager
+                .spawn_child_with_publication(
+                    current,
+                    config,
+                    metadata,
+                    Vec::new(),
+                    None,
+                    publication,
+                    factory,
+                )
+                .await
+        }
+        None => {
+            manager
+                .spawn_child_trusted_with_publication(
+                    root,
+                    config,
+                    metadata,
+                    Vec::new(),
+                    None,
+                    publication,
+                    factory,
+                )
+                .await
+        }
+    };
+    queue(&agent.unwrap().actor().unwrap(), "temporary")
+}
+
+/// A user asks `/btw` just when every permit is taken. One turn more than the
+/// permits runs then, however many agents a command starts, and an agent that
+/// a turn started waits for a permit.
+#[test]
+fn one_temporary_agent_no_turn_started_runs_beside_the_permits() {
+    const ASKED: usize = 3;
+    /// Time for an agent that wrongly runs to show itself.
+    const GRACE: Duration = Duration::from_millis(50);
+    smol::block_on(async {
+        let (manager, root, current, root_gate) = active_root_async(AgentLimits {
+            max_concurrent_agent_turns: 1,
+            ..Default::default()
+        })
+        .await;
+        let gate = Gate::new();
+        let (owned_tx, owned) = flume::unbounded();
+        let owned_ticket = temporary_turn(&root, Some(&current), &owned_tx, &gate).await;
+        let (asked_tx, asked) = flume::unbounded();
+        let mut tickets = Vec::new();
+        for _ in 0..ASKED {
+            tickets.push(temporary_turn(&root, None, &asked_tx, &gate).await);
+        }
+
+        for _ in 0..ASKED {
+            asked.recv_timeout(HANG_GUARD).unwrap();
+            assert!(asked.recv_timeout(GRACE).is_err(), "two ran at once");
+            gate.release(1);
+        }
+        for ticket in tickets {
+            ticket.wait().await;
+        }
+        assert!(owned.is_empty(), "a turn's agent ran without a permit");
+
+        root_gate.release(1);
+        owned.recv_timeout(HANG_GUARD).unwrap();
+        gate.release(1);
+        owned_ticket.wait().await;
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// They still share the permits, so a command that runs several is no slower.
+#[test]
+fn temporary_agents_no_turn_started_also_use_free_permits() {
+    const PERMITS: usize = 2;
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(AgentLimits {
+            max_concurrent_agent_turns: PERMITS,
+            ..Default::default()
+        })
+        .unwrap();
+        let root = plain_root(&manager).await.unwrap();
+        let gate = Gate::new();
+        let (entered_tx, entered) = flume::unbounded();
+        for _ in 0..=PERMITS {
+            temporary_turn(&root, None, &entered_tx, &gate).await;
+        }
+        for _ in 0..=PERMITS {
+            entered.recv_timeout(HANG_GUARD).unwrap();
+        }
+        gate.release(PERMITS + 1);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 

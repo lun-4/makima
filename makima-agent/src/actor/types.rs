@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use crate::actor::{ActorHistory, TurnResult};
 use crate::agent::compaction::CompactionReport;
-use crate::agent::isolated_turn::IsolatedPrompt;
 use crate::agent::request_inputs::RequestInputs;
 use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::journal::SessionJournal;
@@ -302,10 +301,6 @@ pub type TerminalCheckpoint = Arc<
 >;
 
 pub trait ActorBackend: Send {
-    fn isolated_prompt(&self) -> Option<IsolatedPrompt> {
-        None
-    }
-
     fn hold_input_after_failure(&self) -> bool {
         false
     }

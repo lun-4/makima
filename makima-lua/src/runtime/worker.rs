@@ -3,7 +3,7 @@ use super::async_task::{
 };
 use super::commands::resolve_command_handler;
 use super::gate::{GateGuard, InflightGate, covered, retain_nested_slot};
-use super::hooks::{run_compaction_strategy, run_hook, run_pre_tool_call_hook};
+use super::hooks::{raised_message, run_compaction_strategy, run_hook, run_pre_tool_call_hook};
 use super::plugins::LuaRuntime;
 use super::request::{Request, RequestLanes};
 use super::restore::{RestoreTracker, spawn_restore};
@@ -554,6 +554,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             command,
                             generation,
                             invocation,
+                            cancel,
                             completion,
                         } => {
                             let handler_fn = resolve_command_handler(
@@ -583,15 +584,21 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                                 &lua, target, plugin.clone(),
                                                 incarnation.unwrap_or_else(|| Err(AgentApiError::InvocationExpired.into())),
                                             ));
-                                        func.call_async::<()>((opts, ctx)).await
+                                        func.call_async::<LuaValue>((opts, ctx)).await
                                     };
-                                    let result = run_command_scoped(&lua, invocation, pinned, run)
-                                        .await
-                                        .map_err(|error| error.to_string());
+                                    let Ok(result) =
+                                        run_command_scoped(&lua, invocation, pinned, cancel, run).await
+                                    else {
+                                        return;
+                                    };
                                     if let Err(error) = &result {
-                                        tracing::warn!(plugin = %plugin, command = %command, error, "command handler failed");
+                                        tracing::warn!(plugin = %plugin, command = %command, %error, "command handler failed");
                                     }
-                                    let _ = completion.send(result);
+                                    let _ = completion.send(match result {
+                                        Ok(LuaValue::String(reply)) => Ok(Some(reply.to_string_lossy())),
+                                        Ok(_) => Ok(None),
+                                        Err(error) => Err(raised_message(&error)),
+                                    });
                                 })
                                 .detach();
                             } else {

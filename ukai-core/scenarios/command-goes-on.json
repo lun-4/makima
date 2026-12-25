@@ -1,0 +1,21 @@
+{
+  "about": "a command that goes on beside the conversation answers later, and a long answer stays until the user closes it",
+  "behaviour": ["slash-4", "slash-8"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "/ask why?"},
+    {"on": "thread", "expect": {"method": "_makima/commands/run", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "input": [{"type": "text", "text": "/ask why?"}]}}, "as": "run"},
+    {"on": "thread", "answer": "run", "result": {"type": "completed"}},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/commands/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "news": {"type": "replied", "command": "/ask why?", "text": "Because."}}},
+      {"jsonrpc": "2.0", "method": "_makima/commands/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "news": {"type": "ran", "outcome": {"type": "text", "text": "one\ntwo"}}}},
+      {"jsonrpc": "2.0", "method": "_makima/commands/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "news": {"type": "ran", "outcome": {"type": "text", "text": "done"}}}}
+    ]},
+    {"see": {"notices": [
+      {"text": "/ask why?\n\nBecause.", "is_error": false, "is_kept": true},
+      {"text": "one\ntwo", "is_error": false, "is_kept": true},
+      {"text": "done", "is_error": false, "is_kept": false}
+    ]}}
+  ]
+}

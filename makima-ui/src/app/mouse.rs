@@ -432,8 +432,8 @@ impl App {
                 self.help_modal.handle_key(key);
                 vec![]
             }
-            Surface::Btw => {
-                self.btw_modal.handle_key(key);
+            Surface::Float(id) => {
+                self.float_mgr.dismiss(id);
                 vec![]
             }
             _ => vec![],

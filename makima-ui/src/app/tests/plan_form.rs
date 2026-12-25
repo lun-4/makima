@@ -752,7 +752,6 @@ fn open_session_model_picker_keeps_keys_when_plan_form_appears() {
 #[test_case(BlockingSurface::Permission ; "permission")]
 #[test_case(BlockingSurface::Question ; "question")]
 #[test_case(BlockingSurface::Help ; "help")]
-#[test_case(BlockingSurface::Btw ; "btw")]
 #[test_case(BlockingSurface::Float ; "float")]
 fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
     const MODEL: &str = "zai/glm-5";
@@ -765,7 +764,6 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
     app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()));
     app.route_paste(MODEL.split_once('/').unwrap().1);
     assert_eq!(app.model_picker.highlighted_model(), Some(&model_id(MODEL)));
-    let (_btw_tx, btw_rx) = flume::bounded(1);
     let (event_tx, event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
     let forwards_to_float = matches!(surface, BlockingSurface::Question | BlockingSurface::Float);
@@ -778,7 +776,6 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
             app.active_input = Some(InputKind::Permission);
         }
         BlockingSurface::Help => app.help_modal.toggle(),
-        BlockingSurface::Btw => app.btw_modal.open("question", btw_rx),
         BlockingSurface::Question | BlockingSurface::Float => {
             let question = matches!(surface, BlockingSurface::Question);
             let config = makima_lua::FloatConfig {
@@ -808,7 +805,6 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
         assert!(event_rx.try_recv().is_ok());
     }
     app.help_modal.close();
-    app.btw_modal.close();
     app.permission_prompt.close();
     app.float_mgr.close_all();
     app.active_input = None;
@@ -819,21 +815,14 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
     );
 }
 
-#[test_case(false ; "help")]
-#[test_case(true ; "btw")]
-fn plan_form_yields_escape_to_blocking_modal(btw: bool) {
+#[test]
+fn plan_form_yields_escape_to_blocking_modal() {
     let mut app = plan_app();
-    let (_tx, rx) = flume::bounded(1);
-    if btw {
-        app.btw_modal.open("question", rx);
-    } else {
-        app.help_modal.toggle();
-    }
+    app.help_modal.toggle();
     app.route_paste("blocked");
     assert!(app.update(Msg::Key(key(KeyCode::Esc))).is_empty());
     assert!(app.plan_form.is_visible());
     assert!(!app.help_modal.is_open());
-    assert!(!app.btw_modal.is_open());
 }
 
 #[test_case("build" ; "build")]

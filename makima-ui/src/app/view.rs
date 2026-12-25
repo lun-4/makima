@@ -21,6 +21,8 @@ use super::{App, Mode, mouse::MIDDLE_SCROLL_ANCHOR};
 #[cfg(test)]
 mod test_support;
 
+pub(super) const QUESTION_WAITS: &str = "A question is waiting: close the window to answer it";
+
 struct ViewLayout {
     msg_area: Rect,
     bottom_area: Rect,
@@ -127,8 +129,8 @@ impl App {
         // Carve the full-width bar rows first so the split carving below only
         // ever deals with the content region between them. A manually
         // deferred (Alt+M) input demand pins an undefer hint on the row above
-        // the bottom bar.
-        let defer_hint_h = u16::from(self.held_input_pending());
+        // the bottom bar, and a question that waits for a popup says so there.
+        let defer_hint_h = u16::from(self.held_input_pending() || self.question_waits());
         let bar_rows = self.bar.get().map_or_else(BarRows::default, |snapshot| {
             bar::rows(&snapshot.items, area.height.saturating_sub(defer_hint_h))
         });
@@ -517,17 +519,6 @@ impl App {
 
     fn render_top_modals(&mut self, frame: &mut Frame, rects: &mut Vec<Rect>) {
         let full = frame.area();
-        let r = self
-            .btw_modal
-            .view(frame, full, self.theme_provider.generation());
-        if r.width > 0 {
-            self.hits.surface(Surface::Btw, r, true);
-            if let Some(hit) = self.btw_modal.scrollbar_hit() {
-                self.hits
-                    .push(hit.area, ClickTarget::Scrollbar(ScrollOwner::Btw));
-            }
-            rects.push(r);
-        }
         let r = self.help_modal.view(frame, full);
         if r.width > 0 {
             self.hits.surface(Surface::Help, r, true);
@@ -546,13 +537,17 @@ impl App {
     }
 
     /// Left-aligned affordance pinned on the row above the bottom bar while
-    /// an Alt+M-deferred prompt waits: how to bring it back without
-    /// submitting.
+    /// a prompt waits: how to bring back one deferred with Alt+M without
+    /// submitting, or that a question shows once the popup closes.
     fn render_defer_hint(&mut self, frame: &mut Frame, area: Rect) {
         if area.height == 0 {
             return;
         }
         let t = theme::current();
+        if !self.held_input_pending() {
+            frame.render_widget(Line::styled(QUESTION_WAITS, t.tool_dim), area);
+            return;
+        }
         let line = Line::from(vec![
             Span::styled("(", t.tool_dim),
             Span::styled(key::DEFER_INPUT.label, t.keybind_key),

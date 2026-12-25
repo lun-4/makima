@@ -70,7 +70,7 @@ fn install_expanders(event_loop: &mut EventLoop<'_>) -> makima_lua::PluginHost {
     host
 }
 
-fn select_restored_chat(event_loop: &mut EventLoop<'_>) {
+pub(super) fn select_restored_chat(event_loop: &mut EventLoop<'_>) {
     event_loop.sync_orchestration();
     assert!(event_loop.sessions[0].app.selected_activation().is_some());
     let app = &mut event_loop.sessions[0].app;
@@ -253,28 +253,23 @@ fn restored_mode_change_reports_closed_target() {
     });
 }
 
-#[test_case(false; "agent_turn")]
-#[test_case(true; "isolated_turn")]
-fn restored_custom_turn_commands_have_no_root_authority(isolated: bool) {
-    struct CustomTurn(bool);
+#[test]
+fn restored_custom_turn_command_has_no_root_authority() {
+    struct CustomTurn;
     impl makima_commands::CommandBehavior for CustomTurn {
         fn execute(
             &self,
             _: makima_commands::CommandInvocation,
         ) -> makima_commands::CommandFuture<Result<makima_commands::CommandOutcome, CommandError>>
         {
-            let content = PROMPT.into();
-            let outcome = if self.0 {
-                makima_commands::CommandOutcome::IsolatedTurn(makima_commands::IsolatedTurn {
-                    content,
-                })
-            } else {
-                makima_commands::CommandOutcome::AgentTurn(makima_commands::AgentTurn {
-                    content,
-                    prompt: None,
-                })
-            };
-            Box::pin(async move { Ok(outcome) })
+            Box::pin(async {
+                Ok(makima_commands::CommandOutcome::AgentTurn(
+                    makima_commands::AgentTurn {
+                        content: PROMPT.into(),
+                        prompt: None,
+                    },
+                ))
+            })
         }
     }
     with_event_loop(|event_loop| {
@@ -295,7 +290,7 @@ fn restored_custom_turn_commands_have_no_root_authority(isolated: bool) {
                     },
                     required_capabilities: makima_commands::TargetCapabilities::NONE,
                 },
-                behavior: Arc::new(CustomTurn(isolated)),
+                behavior: Arc::new(CustomTurn),
                 argument_completions: Vec::new(),
             }])
             .unwrap();

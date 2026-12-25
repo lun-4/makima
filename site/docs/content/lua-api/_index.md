@@ -598,6 +598,17 @@ browsing memory files or toggling settings.
     slash is added when missing).
   - `description` (`string`) Optional. Short description shown in the command palette.
   - `tui_only` (`boolean`) Required. If true, the command is available only in the interactive TUI.
+  - `images` (`boolean`) Optional, default false. Accept images with the
+    command. The handler gets them as `opts.images`, a
+    list of `{ media_type, data }` that `Agent:send`
+    takes as is. Otherwise a command with an image fails.
+  - `background` (`boolean`) Optional, default false. Run the handler beside the
+    session's other work, so that the next prompts do
+    not wait for it. Closing the session stops it, and
+    in SDK mode and ACP so does cancelling the prompt.
+    Those two run one such command at a time and refuse
+    another. The TUI has no such limit, and waits for
+    no handler either way. Print waits for every one.
   - `wakes_agent` (`boolean`) Optional, false by default. If true, the TUI wakes a
     dormant agent on screen first, so that `ctx`
     targets it. Without it the handler gets no `ctx`
@@ -661,7 +672,9 @@ browsing memory files or toggling settings.
     Retaining ctx does not extend its authority beyond
     the handler. Existing one-argument handlers still work.
     The command finishes when the handler returns, and
-    fails with the handler's error if it raises.
+    fails with the handler's error if it raises. A
+    string it returns is the command's reply: a notice
+    in the TUI, the answer to the prompt elsewhere.
     `opts.args` is
     the outer-trimmed original argument remainder. It
     keeps inner whitespace and source quotes. For typed
@@ -916,20 +929,21 @@ your handler.
 
 The command runs on the agent {ctx} is pinned to, through the frontend's
 own command target for it, the same way in every frontend: a model turn
-starts on that agent's session. Only `/btw` needs the TUI, because its
-answer has nowhere else to show. Inside another command's handler the
-nested command shares that handler's invocation, so one that needs more
-than its handler -- a model turn, a custom Markdown command, `/compact`,
-`/btw` -- reports an error instead of pretending it ran. Call it from a
-keybinding or an autocmd if you need those. Only a trusted ctx (command,
-keymap, autocmd) can run commands; delegated tool handlers cannot.
+starts on that agent's session. Only a `background` command needs the TUI,
+because its reply has nowhere else to show. Inside another command's
+handler the nested command shares that handler's invocation, so one that
+needs more than its handler -- a model turn, a custom Markdown command,
+`/compact`, a `background` command -- reports an error instead of
+pretending it ran. Call it from a keybinding or an autocmd if you need
+those. Only a trusted ctx (command, keymap, autocmd) can run commands;
+delegated tool handlers cannot.
 
 **Parameters:**
 
 - `{ctx?}` ([`LuaCtx?`](#LuaCtx)) Trusted context naming the agent to run the command for. Required outside a command handler; a nested call shares its handler's invocation.
 - `{cmdline}` (`string`) Command line, e.g. `"/new"` or `"/cd ~/src"`.
 
-**Returns:** (`boolean|nil`, `string|nil`) `true` once the command ran, or nil and an error message if it is unknown, failed or cannot run here.
+**Returns:** (`boolean|nil`, `string|nil`, `string|nil`) `true` once the command ran, or nil and an error message if it is unknown, failed or cannot run here. Inside another command's handler the third value is the text the command replied with, if any: show it or return it, since nothing else does.
 
 **Example:**
 
@@ -1463,13 +1477,14 @@ number, or a function read at prepare and after each `reload_auth` or
 `provider_data` as discovery last gave it), `system`, `messages`,
 `tools`, `thinking`, `fast`, `session_id` and `invocation`
 (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
-`previous`, `cwd`). `cwd` is the agent's working directory, absent for an
-isolated turn. `purpose` is `compaction` for the requests of the temporary
-agents a compaction strategy runs, `isolated` for an isolated turn and
-`agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
+`previous`, `cwd`). `cwd` is the agent's working directory. `purpose` is
+`compaction` for the requests of the temporary agents a compaction strategy
+runs, `temporary` for those of any other temporary agent and `agent`
+otherwise. A temporary agent's conversation ends with it and is never
+resumed. `previous` is `{ id, relation, shared }` on every request of
 a conversation started from another: `relation` is `continues` (after a
-cancel, rewind or resend) or `branches` (a fork, isolated turn or compaction
-summary), and the first `shared` messages equal those of the last request
+cancel, rewind or resend) or `branches` (a fork or compaction summary), and
+the first `shared` messages equal those of the last request
 sent under `id`. `max_output_tokens` is what the model declares. `reason`
 is `cancelled`, `closed`, `compacted` or `rewound`; the host never uses an
 ended conversation id again, but a successor may name a `cancelled` or
@@ -2355,8 +2370,10 @@ Agent:fork({ctx}, {opts?})
 ```
 
 Spawn a child, like `spawn`, that continues this agent's conversation on a
-copy of its history (`Agent:history` rules for {ctx}), with dangling tool
-calls closed on the copy only. Its requests send this agent's system
+copy of its history, with dangling tool calls closed on the copy only. The
+copy holds what `Agent:history` returns for {ctx}, and with a trusted ctx
+(command, keymap, autocmd) also what a running turn has added so far, which
+leaves out a reply still streaming. Its requests send this agent's system
 prompt, tools, model and options verbatim: the ones of its last request
 when they are still what its next turn would send and that request's
 messages still begin the copy, so the provider can reuse its cache;
@@ -2374,7 +2391,7 @@ that no longer exist, or that the configuration now blocks, are dropped.
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context; the fork is a child of its agent.
-- `{opts?}` (`table?`) `temporary` (boolean, default false) as for `makima.agent.spawn`.
+- `{opts?}` (`table?`) `temporary` (boolean, default false) as for `makima.agent.spawn`. `max_continuation_turns` (integer, temporary forks only) replaces the `agent.max_continuation_turns` setting: how often a reply cut at the output limit is sent back to be continued. With 0 a reply without tool calls ends the turn as it is, even when it is cut or empty.
 
 **Returns:** ([`Agent?`](#makima-agent-Agent), `string?`) The fork.
 
@@ -2435,8 +2452,8 @@ A failed reactivation admits no turn.
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
-- `{message}` (`string`) User message (text only).
-- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation.
+- `{message}` (`string`) User message text.
+- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 
@@ -2938,6 +2955,40 @@ Read a retained result without waiting or consuming it.
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
 **Returns:** (`table?`, `string?`) Nil without error while pending.
+
+---
+
+### `AgentTurn:text()` {#AgentTurn-text}
+
+```lua
+AgentTurn:text({ctx})
+```
+
+Read the reply's text without waiting, as far as it has streamed. Once the
+turn settles this is the result's `text`.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+
+**Returns:** (`string?`, `string?`) The text, empty before the first word arrives, or nil and an error.
+
+---
+
+### `AgentTurn:retry()` {#AgentTurn-retry}
+
+```lua
+AgentTurn:retry({ctx})
+```
+
+Read the retry the turn waits for without waiting: a request to the
+provider failed and is sent again. It ends when a reply starts to arrive.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+
+**Returns:** (`table?`, `string?`) `{ message, attempt, deadline_ms }` as in the `retry` of `makima.ui.agent_view`, with `deadline_ms` in unix milliseconds. Nil without an error while there is none.
 
 ---
 
@@ -8521,8 +8572,8 @@ makima.ui.agent_view({agent})
 
 The view of {agent}'s chat: its model, mode, settings, context, cost and
 retry, as the interactive frontend shows them. Returns nil and an error
-without an interactive UI (for example `makima --print`) or when the
-agent has no chat.
+without an interactive UI (for example `makima --print`, or a command run
+in a client that shows no plugin windows) or when the agent has no chat.
 
 **Parameters:**
 
@@ -8827,6 +8878,7 @@ built-in windows, also when the buffer or the terminal changes. `width`,
   - `focus` (`boolean`) whether the window takes keyboard focus on open. Default true.
   - `visible` (`boolean`) whether the window is initially visible. Default true.
   - `needs_input` (`boolean`) whether the window means the session needs user input. Default false.
+  - `close_on_click_outside` (`boolean`) close the focused floating window when the user clicks outside it. Your loop gets a `close` event. Default false.
 
 **Returns:** ([`Win`](#makima-ui-Win)) Window handle.
 
@@ -8972,6 +9024,7 @@ Event tables by type:
 - `{type="resize", width, height}` -- the content area has a new size, because the window was drawn for the first time, the terminal was resized, or the window grew or shrank. `win.width` and `win.height` have the new size from then on.
 - `{type="paste", text}` -- bracketed paste.
 - `{type="click", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer or an empty row below the content.
+- `{type="scroll", top}` -- the user scrolled the view with the mouse; top is its first row, counted as in a click. A later `set_cursor` to a row out of view scrolls again, so a window that redraws should keep this place.
 - `{type="close"}` -- window was closed externally.
 - `{type="timeout"}` -- no event arrived within {timeout_ms}.
 
@@ -9985,6 +10038,20 @@ function M.check(path, meta)
 end
 
 return M
+```
+
+### `require("makima.retry_text")`
+
+```lua
+-- How a request that failed and is sent again reads, the same in the bar and in
+-- a window. A retry is `{ message, attempt, deadline_ms }`, from an agent view
+-- or from `AgentTurn:retry`.
+
+-- For a bar item: the host counts down.
+function M.bar_spans(retry)
+
+-- For a buffer row: the time left as of now, rounded as the bar does.
+function M.buf_spans(retry)
 ```
 
 ### `require("makima.scroll")`

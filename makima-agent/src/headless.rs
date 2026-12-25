@@ -29,12 +29,10 @@ use crate::agent::compaction::{
     self, CompactionCall, CompactionCheckpoint, CompactionInvocation, CompactionMode,
     CompactionOutcome, CompactionReport,
 };
-#[cfg(test)]
-use crate::agent::isolated_turn::collect_answer;
-use crate::agent::isolated_turn::{IsolatedPrompt, OPERATION_CANCELLED};
 use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use crate::agent::{
-    LoadedInstructions, NO_ADMITTED_CWD_ERR, PromptSlotSource, TurnPromptInputs, TurnSetup,
+    Instructions, LoadedInstructions, NO_ADMITTED_CWD_ERR, PromptSlotSource, TurnPromptInputs,
+    TurnSetup, build_system_prompt_with_def,
 };
 use crate::cancel::{CancelMap, CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 use crate::config_change::{ConfigChangeError, unresolved_model};
@@ -51,7 +49,7 @@ use crate::session::coordinator::{ModelPreparer, SessionCoordinatorHandle};
 use crate::session::options::SessionOptionError;
 use crate::session::writer::SessionWriter;
 use crate::session::{AnswerRouter, SessionEventPump};
-use crate::template;
+use crate::template::{self, IDENTITY_NAME_VAR, env_vars_for};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{
     Deadline, FileReadTracker, FileWriteLocks, LocalTools, QuestionMode, RequestTools, ToolAbort,
@@ -60,10 +58,10 @@ use crate::tools::{
 use crate::{
     ActorBackend, Agent, AgentConfig, AgentError, AgentEvent, AgentId, AgentInput, AgentLimits,
     AgentManagerHandle, AgentMode, AgentParams, AgentRef, AgentRunParams, BackendResult,
-    EffectiveAgentConfig, Envelope, EventSender, HistorySnapshot, McpHandle, McpSession,
-    PermissionsConfig, RunLedger, RunSettings, SessionMailbox, SharedMessages, ToolOutputLines,
-    TurnCancellationReason, TurnContext, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
-    TurnTicket, WorkKind,
+    EffectiveAgentConfig, Envelope, EventSender, HistorySnapshot, McpHandle, McpSession, ModeDef,
+    ModeRegistry, PermissionsConfig, RunLedger, RunSettings, SessionMailbox, SharedMessages,
+    ToolOutputLines, TurnCancellationReason, TurnContext, TurnFailure, TurnFailureKind, TurnId,
+    TurnOutcome, TurnTicket, WorkKind,
 };
 
 /// How long a closing session waits for its agents before cancelling them.
@@ -77,6 +75,7 @@ const HEADLESS_CONFIG_UNAVAILABLE: &str = "managed headless configuration unavai
 const FALLBACK_CHECKPOINT_UNAVAILABLE: &str =
     "restored mode fallback requires a session checkpoint";
 const COMPACTION_CANCELLED: &str = "compaction cancelled";
+pub const OPERATION_CANCELLED: &str = "operation cancelled";
 
 #[derive(Clone, Default)]
 pub struct RootReadiness(Arc<RootInitialization>);
@@ -620,6 +619,44 @@ pub struct HeadlessBackendOptions {
     pub answers: Option<AnswerRouter>,
 }
 
+/// The user's override of the system prompt, and the text they append to it.
+#[derive(Clone)]
+struct SystemPrompt {
+    override_text: Option<Arc<str>>,
+    append_text: Option<Arc<str>>,
+    modes: Arc<ModeRegistry>,
+}
+
+impl SystemPrompt {
+    fn compose(
+        &self,
+        cwd: &Path,
+        identity_name: &str,
+        mode: &AgentMode,
+        definition: Option<&ModeDef>,
+        instructions: &Instructions,
+        slots: &ResolvedSlots,
+    ) -> String {
+        let mut system = self.override_text.as_deref().map_or_else(
+            || {
+                build_system_prompt_with_def(
+                    &env_vars_for(cwd).with_custom(IDENTITY_NAME_VAR, identity_name),
+                    definition.unwrap_or(&self.modes.current(mode)),
+                    mode,
+                    &instructions.text,
+                    slots,
+                )
+            },
+            str::to_owned,
+        );
+        if let Some(append) = &self.append_text {
+            system.push_str("\n\n");
+            system.push_str(append);
+        }
+        system
+    }
+}
+
 pub struct HeadlessBackend {
     params: AgentParams,
     persist_turn_results: bool,
@@ -629,7 +666,7 @@ pub struct HeadlessBackend {
     report_setup_errors: bool,
     mcp_lifecycle: McpLifecycle,
     mcp_initialized: bool,
-    prompt: IsolatedPrompt,
+    prompt: SystemPrompt,
     setup: TurnSetup,
     answers: Option<AnswerRouter>,
     raw_tx: flume::Sender<Envelope>,
@@ -661,11 +698,10 @@ impl HeadlessBackend {
             report_setup_errors: profile.report_setup_errors,
             mcp_lifecycle: profile.mcp_lifecycle,
             mcp_initialized: false,
-            prompt: IsolatedPrompt {
+            prompt: SystemPrompt {
                 override_text: options.system_override.map(Arc::from),
                 append_text: options.append_system.map(Arc::from),
                 modes: Arc::clone(&params.modes),
-                session_id: params.session_id.clone(),
             },
             answers: options.answers,
             raw_tx,
@@ -902,7 +938,7 @@ impl HeadlessBackend {
 #[derive(Clone)]
 struct HeadlessRequestSource {
     params: AgentParams,
-    prompt: IsolatedPrompt,
+    prompt: SystemPrompt,
     setup: TurnSetup,
     answers: Option<AnswerRouter>,
     excluded_tools: Vec<&'static str>,
@@ -945,7 +981,7 @@ impl HeadlessRequestSource {
             .as_ref()
             .map(|context| Arc::clone(&context.slots))
             .unwrap_or(slots);
-        let system = self.prompt.system(
+        let system = self.prompt.compose(
             config.context.cwd(),
             &self.params.config.identity_name,
             &config.mode,
@@ -1004,10 +1040,6 @@ impl ActorBackend for HeadlessBackend {
         Some(Arc::new(move |assembly| {
             Box::pin(source.clone().assemble(assembly))
         }))
-    }
-
-    fn isolated_prompt(&self) -> Option<IsolatedPrompt> {
-        Some(self.prompt.clone())
     }
 
     fn hold_input_after_failure(&self) -> bool {

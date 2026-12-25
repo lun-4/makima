@@ -33,7 +33,6 @@ impl App {
         let mut contexts = vec![KeybindContext::General];
         if self.permission_active()
             || self.help_modal.is_open()
-            || self.btw_modal.is_open()
             || self.float_mgr.is_focused()
             || self.form_active()
             || self.plan_approval_pending

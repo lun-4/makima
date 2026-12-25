@@ -198,6 +198,7 @@ fn full_config() -> FloatConfig {
         visible: false,
         needs_input: true,
         stack: true,
+        close_on_click_outside: true,
     }
 }
 

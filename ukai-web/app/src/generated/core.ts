@@ -272,7 +272,6 @@ export type DialogKind =
   | "rewind"
   | "plan"
   | "model"
-  | "aside"
   | "login"
   | "servers";
 

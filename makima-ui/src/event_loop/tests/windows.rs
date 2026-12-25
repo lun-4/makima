@@ -2,7 +2,6 @@
 //! `makima-lua/src/api/util/window.rs`; this is about windows following it.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use makima_lua::test_support::PluginHostTestExt;
 use makima_lua::{
     LoginNews, LoginOption, LoginPrompt, McpList, McpReader, McpServer, McpStatus, PickerConfig,
     PickerItemSpec,
@@ -11,7 +10,7 @@ use ratatui::layout::Rect;
 use strum::VariantArray;
 use test_case::test_case;
 
-use super::bars::{draw_sized, load_builtins, row};
+use super::bars::{draw_sized, load_builtins, publish, row};
 use super::input_history::{run_until, send_elsewhere};
 use super::views::spawn_child_chat;
 use super::*;
@@ -22,7 +21,7 @@ use crate::components::model_picker::ModelPicker;
 use crate::components::{TEST_MODEL_PROVIDER, key};
 use crate::model_facts::ModelFacts;
 
-const PLUGINS: [&str; 4] = ["history", "sessions", "thinking", "usage"];
+const PLUGINS: [&str; 5] = ["btw", "history", "sessions", "thinking", "usage"];
 const ENTRY: &str = "entry";
 const ENTRIES: usize = 4;
 const NO_SUCH_ENTRY: &str = "qqqq";
@@ -224,7 +223,7 @@ fn with_windows(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost, &flume::Recei
         |event_loop, host| {
             host.event_handle()
                 .install_orchestration_services(event_loop.ctx.orchestration.clone());
-            host.wait_for_worker_barrier_for_test();
+            publish(event_loop, host);
             let plugin_actions = loopback.actions();
             event_loop.sessions[0].app.wait_for_stored_state();
             test(event_loop, host, &plugin_actions);
@@ -308,8 +307,7 @@ fn dialogs_fit_their_content() {
         (
             QUESTION,
             |event_loop| {
-                let (_, answer) = flume::unbounded();
-                event_loop.sessions[0].app.btw_modal.open(QUESTION, answer);
+                run_command(event_loop, 0, "/btw why").unwrap();
             },
             Some(5),
         ),

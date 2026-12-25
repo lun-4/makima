@@ -154,7 +154,7 @@ Ring the terminal bell (`\x07`) on these events. All values are `bool`, defaulti
 | `max_nested_output_bytes` | usize | `1048576` | - | Max input and output (bytes) a session saves of the calls that one tool call makes, as in batch and code_execution. Past it, their rows stay and their bodies are not saved |
 | `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuation turns |
 | `max_turn_output` | u32 | `32768` | 1024 | Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit |
-| `max_concurrent_agent_turns` | usize | `16` | 1 | Max agent turns running concurrently. When all are in use, the waiting agent closest to the main agent goes next |
+| `max_concurrent_agent_turns` | usize | `16` | 1 | Max agent turns running concurrently. When all are in use, the waiting agent closest to the main agent goes next. One temporary agent started by a command, such as `/btw`, may run beside them |
 | `max_agent_depth` | usize | `4` | 1 | Max nesting depth for durable child agents; temporary helpers nest within the live temporary cap instead |
 | `max_children_per_agent` | usize | `16` | 1 | Max direct children with outstanding work; temporary helpers work on their creator's slot |
 | `max_active_agents` | usize | `64` | 1 | Max agents with outstanding work in one outer session, and max live temporary agents; temporary helpers work on their creator's slot |

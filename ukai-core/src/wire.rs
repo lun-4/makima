@@ -1268,7 +1268,6 @@ tagged! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum CommandOutcome by "type" {
         "text" => Text { text: String },
-        "aside" => Aside { agent: String, incarnation: Option<Raw>, question: Raw },
     }
 }
 
@@ -1284,6 +1283,7 @@ tagged! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum CommandNews by "type" {
         "ran" => Ran { outcome: CommandOutcome },
+        "replied" => Replied { command: String, text: String },
         "failed" => Failed { message: String },
     }
 }
@@ -1395,33 +1395,6 @@ tagged! {
         "implementing" => Implementing,
         "linked" => Linked { session: String },
         "cancelled" => Cancelled,
-    }
-}
-
-tagged! {
-    /// Of `makima_protocol::acp::ContentBlock`.
-    #[derive(Debug, Eq, PartialEq)]
-    pub(crate) enum TextBlock by "type" {
-        "text" => Text { text: String },
-    }
-}
-
-record! {
-    /// Of `makima_protocol::aside::AsideNewsParams`.
-    #[derive(Debug, Eq, PartialEq)]
-    pub(crate) struct AsideReport {
-        pub(crate) aside: u64,
-        pub(crate) news: AsideNews,
-    }
-}
-
-tagged! {
-    #[derive(Debug, Eq, PartialEq)]
-    pub(crate) enum AsideNews by "type" {
-        "text" => Text { text: String },
-        "discard" => Discard,
-        "done" => Done,
-        "error" => Error { message: String },
     }
 }
 
@@ -1633,6 +1606,8 @@ pub(crate) struct RunOf<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) agent: Option<&'a str>,
     pub(crate) input: Vec<Content<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) text_only: bool,
 }
 
 /// Of `makima_protocol::queue::QueueRemoveParams`.
@@ -1888,7 +1863,6 @@ record! {
         pub(crate) kind = "type": String,
         /// Of a theme.
         pub(crate) name: Option<String>,
-        pub(crate) question: Option<Raw>,
     }
 }
 
@@ -2054,7 +2028,6 @@ mod tests {
     use makima_domain::ModelId;
     use makima_protocol::{
         acp::{self, ContentBlock, PermissionParams, PermissionToolCall},
-        aside,
         ask::{self, Answered, AuthRequiredParams},
         buffer::{self, BufferDiff, BufferSnapshot, Span, Style},
         command, config,
@@ -2810,6 +2783,7 @@ mod tests {
             session_id: TOKEN,
             agent: None,
             input: written_content(),
+            text_only: true,
         };
         let expected = command::CommandRunParams {
             session_id: TOKEN.to_owned(),
@@ -2817,6 +2791,7 @@ mod tests {
             incarnation: None,
             input: content(),
             shown: None,
+            text_only: true,
         };
         assert_written(&run, &expected);
         let cancel = CancelOf {
@@ -3095,6 +3070,16 @@ mod tests {
         for (news, expected) in [
             (ran, CommandNews::Ran { outcome }),
             (failed, CommandNews::Failed { message }),
+            (
+                command::CommandNews::Replied {
+                    command: NAME.to_owned(),
+                    text: MESSAGE.to_owned(),
+                },
+                CommandNews::Replied {
+                    command: NAME.to_owned(),
+                    text: MESSAGE.to_owned(),
+                },
+            ),
             (command::CommandNews::ContextReloaded, CommandNews::Unknown),
         ] {
             let session_id = String::new();
@@ -3108,11 +3093,7 @@ mod tests {
             request: command::FrontendRequest::ResetSession,
         };
         let kind = "reset_session".to_owned();
-        let request = CommandWish {
-            kind,
-            name: None,
-            question: None,
-        };
+        let request = CommandWish { kind, name: None };
         assert_read(&written, CommandWants { request });
     }
 
@@ -3144,29 +3125,6 @@ mod tests {
         };
         assert_read(&content, PlanText { content: text() });
         assert_read(&plan::Approved::Cancelled, Approval::Cancelled);
-        let news = |news| aside::AsideNewsParams {
-            session_id: text(),
-            aside: 2,
-            news,
-        };
-        for (written, news_read) in [
-            (
-                aside::AsideNews::Text { text: text() },
-                AsideNews::Text { text: text() },
-            ),
-            (aside::AsideNews::Discard, AsideNews::Discard),
-            (aside::AsideNews::Done, AsideNews::Done),
-            (
-                aside::AsideNews::Error { message: text() },
-                AsideNews::Error { message: text() },
-            ),
-        ] {
-            let expected = AsideReport {
-                aside: 2,
-                news: news_read,
-            };
-            assert_read(&news(written), expected);
-        }
         let field = login::LoginPrompt::Input {
             prompt: text(),
             secret: true,

@@ -6,7 +6,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value};
 
-use crate::aside::{AsideCancel, AsideNewsParams, AsideParams};
 use crate::ask::{Answered, AuthRequiredParams, QuestionParams, QuestionResult, Withdrawn};
 use crate::command::{
     CommandList, CommandNewsParams, CommandOutcome, CommandRunParams, CompleteParams,
@@ -250,9 +249,6 @@ methods! {
     "_makima/session/login/cancel" => LOGIN_CANCEL: ToSession(LoginParams);
     "_makima/session/login/news" => LOGIN_NEWS: FromSession(LoginNewsParams);
     /// Answered once the question was taken.
-    "_makima/session/aside" => ASIDE: ToSession(AsideParams) -> ();
-    "_makima/session/aside/cancel" => ASIDE_CANCEL: ToSession(AsideCancel);
-    "_makima/session/aside/news" => ASIDE_NEWS: FromSession(AsideNewsParams);
 
     "_makima/queue/list" => QUEUE_LIST: ToSession(QueueListParams) -> QueueList;
     "_makima/queue/remove" => QUEUE_REMOVE: ToSession(QueueRemoveParams) -> QueueRemoveResult;

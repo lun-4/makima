@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::ActorIdentity;
 use super::inbox::SubmissionId;
 use crate::agent::compaction::CompactionOutcome;
-use crate::types::{TurnId, TurnOutcome};
+use crate::types::{RetryInfo, TurnId, TurnOutcome};
 
 /// Tells a turn that ran from one that never did, which has a duration of 0.
 const MIN_RUN_MS: u64 = 1;
@@ -66,6 +66,7 @@ pub struct TurnProvenance {
 #[derive(Debug, Default)]
 struct OutputState {
     text: String,
+    retry: Option<RetryInfo>,
     output: Vec<serde_json::Value>,
     result: Option<TurnResult>,
     started: Option<Instant>,
@@ -92,8 +93,17 @@ impl TurnOutput {
         }
     }
 
-    pub fn reset_text_attempt(&self) {
-        self.begin_text_attempt();
+    /// The request failed, so its text is void, and it is sent again.
+    pub fn begin_retry(&self, retry: RetryInfo) {
+        let mut state = self.0.lock_unpoisoned();
+        if state.result.is_none() {
+            state.text.clear();
+            state.retry = Some(retry);
+        }
+    }
+
+    pub fn end_retry(&self) {
+        self.0.lock_unpoisoned().retry = None;
     }
 
     pub fn reconcile_text_attempt(&self, text: &str) {
@@ -107,6 +117,7 @@ impl TurnOutput {
     pub fn append_text(&self, text: &str) {
         let mut state = self.0.lock_unpoisoned();
         if state.result.is_none() {
+            state.retry = None;
             state.text.push_str(text);
         }
     }
@@ -192,6 +203,21 @@ impl TurnTicket {
 
     pub fn peek_result(&self) -> Option<TurnResult> {
         self.output.0.lock_unpoisoned().result.clone()
+    }
+
+    /// The settled result's text, or what the current reply streamed so far.
+    pub fn text(&self) -> String {
+        let state = self.output.0.lock_unpoisoned();
+        state
+            .result
+            .as_ref()
+            .map_or(&state.text, |result| &result.text)
+            .clone()
+    }
+
+    /// The retry the turn waits for, until the next request gets a reply.
+    pub fn retry(&self) -> Option<RetryInfo> {
+        self.output.0.lock_unpoisoned().retry.clone()
     }
 
     pub async fn wait_result(&self) -> TurnResult {
@@ -282,6 +308,7 @@ impl TurnTicket {
     pub(crate) fn seal(&self, outcome: &TurnOutcome, background_calls: Vec<StoredCall>) {
         let mut state = self.output.0.lock_unpoisoned();
         if state.result.is_none() {
+            state.retry = None;
             state.result = Some(TurnResult {
                 outcome: outcome.clone(),
                 text: take(&mut state.text),

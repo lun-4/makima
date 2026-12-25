@@ -14,7 +14,6 @@ enum ForwardedEffect {
     Model,
     OpenPicker,
     Turn,
-    IsolatedTurn,
     PickerConfirmation,
 }
 
@@ -24,7 +23,6 @@ enum ForwardedEffect {
 #[test_case(ForwardedEffect::Model; "model")]
 #[test_case(ForwardedEffect::OpenPicker; "open_picker")]
 #[test_case(ForwardedEffect::Turn; "turn")]
-#[test_case(ForwardedEffect::IsolatedTurn; "isolated_turn")]
 #[test_case(ForwardedEffect::PickerConfirmation; "picker_confirmation")]
 fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
     with_event_loop(|event_loop| {
@@ -46,17 +44,10 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
                 .unwrap();
         }
         let act = match effect {
-            ForwardedEffect::Turn => ProbeFor::Outcome(makima_commands::CommandOutcome::AgentTurn(
-                makima_commands::AgentTurn {
-                    content: OBSERVATION.into(),
-                    prompt: None,
-                },
-            )),
-            ForwardedEffect::IsolatedTurn => ProbeFor::Outcome(
-                makima_commands::CommandOutcome::IsolatedTurn(makima_commands::IsolatedTurn {
-                    content: OBSERVATION.into(),
-                }),
-            ),
+            ForwardedEffect::Turn => ProbeFor::Turn(makima_commands::AgentTurn {
+                content: OBSERVATION.into(),
+                prompt: None,
+            }),
             _ => ProbeFor::Host(HostRequest::Builtin(match effect {
                 ForwardedEffect::Compact => BuiltinOperation::Compact(None),
                 ForwardedEffect::Workflow => BuiltinOperation::ToggleWorkflow,
@@ -73,7 +64,7 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
                     })
                 }
                 ForwardedEffect::OpenPicker => BuiltinOperation::OpenModelPicker,
-                ForwardedEffect::Turn | ForwardedEffect::IsolatedTurn => unreachable!(),
+                ForwardedEffect::Turn => unreachable!(),
             })),
         };
         let probe = (!matches!(effect, ForwardedEffect::PickerConfirmation)).then(|| {
@@ -125,10 +116,7 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
         if let Some(probe) = probe {
             probe.release();
             assert!(command_outcome(event_loop, 0).is_err());
-            if !matches!(
-                effect,
-                ForwardedEffect::Turn | ForwardedEffect::IsolatedTurn
-            ) {
+            if !matches!(effect, ForwardedEffect::Turn) {
                 assert_eq!(
                     probe.response.recv().unwrap(),
                     Err(CommandError::StaleTarget)
@@ -1361,4 +1349,73 @@ fn queued_command_admission_keeps_agent_after_ui_selection_changes() {
     assert_eq!(*seen.lock().unwrap(), Some(first_id));
     release_runtime(first);
     release_runtime(second);
+}
+
+/// Nobody can see or stop what a closed session left running.
+#[test]
+fn background_commands_end_with_their_session() {
+    const COMMANDS: usize = 2;
+    const COMMAND: &str = "/watch";
+
+    struct Watch {
+        started: flume::Sender<()>,
+        running: flume::Sender<()>,
+    }
+
+    impl makima_commands::CommandBehavior for Watch {
+        fn execute(
+            &self,
+            invocation: makima_commands::CommandInvocation,
+        ) -> makima_commands::CommandFuture<Result<makima_commands::CommandOutcome, CommandError>>
+        {
+            let (started, running) = (self.started.clone(), self.running.clone());
+            let command = makima_commands::BackgroundCommand {
+                name: invocation.canonical_name,
+                arguments: invocation.arguments,
+                reply: Box::pin(async move {
+                    let _running = running;
+                    started.send(()).unwrap();
+                    pending().await
+                }),
+            };
+            Box::pin(async { Ok(makima_commands::CommandOutcome::Background(command)) })
+        }
+    }
+
+    let (started, starts) = flume::unbounded();
+    let (running, ends) = flume::unbounded::<()>();
+    with_event_loop(|event_loop| {
+        let producer = event_loop
+            .ctx
+            .command_runtime
+            .registry
+            .create_producer(makima_commands::ProducerPrecedence::Application);
+        producer
+            .replace(vec![makima_commands::Registration {
+                spec: makima_commands::CommandSpec {
+                    name: Arc::from(COMMAND),
+                    aliases: Arc::from([]),
+                    arguments: makima_commands::CommandArguments::raw(false),
+                    docs: makima_commands::CommandDocs {
+                        summary: Arc::from(COMMAND),
+                        argument_hint: None,
+                    },
+                    required_capabilities: makima_commands::TargetCapabilities::NONE,
+                },
+                behavior: Arc::new(Watch { started, running }),
+                argument_completions: Vec::new(),
+            }])
+            .unwrap();
+        for _ in 0..COMMANDS {
+            assert_eq!(
+                run_command(event_loop, 0, COMMAND),
+                Ok(CommandOutcome::Completed)
+            );
+            starts.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
+        }
+    });
+    assert_eq!(
+        ends.recv_timeout(SESSION_OP_TIMEOUT),
+        Err(flume::RecvTimeoutError::Disconnected)
+    );
 }

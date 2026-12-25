@@ -29,6 +29,7 @@ export type WindowState = {
   buffer: BufferSnapshot | null;
   size: Size | null;
   cursor: number | null;
+  cursor_before: number | null;
 };
 export type EditorState = {
   path: string | null;

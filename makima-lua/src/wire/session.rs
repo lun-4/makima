@@ -32,7 +32,6 @@ use makima_commands::CommandError;
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use makima_domain::{ModelId, ModelSelectionPatch};
-use makima_protocol::aside::{AsideNews, AsideParams};
 use makima_protocol::ask::{AnswerKey, Withdrawn};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
 use makima_protocol::command::{
@@ -50,10 +49,10 @@ use makima_protocol::input::{
 };
 use makima_protocol::login::{LoginAnswer, LoginNews, LoginParams};
 use makima_protocol::method::{
-    ANSWERED, ASIDE_NEWS, ASK_WITHDRAWN, COMMANDS_COMPLETE_EVENT, COMMANDS_COMPLETE_UPDATE,
-    COMMANDS_FRONTEND, COMMANDS_NEWS, JOURNAL, JOURNAL_REPLAY, JOURNAL_SAVED, JOURNAL_START,
-    LOGIN_ANSWER, LOGIN_CANCEL, LOGIN_NEWS, MODELS_ASSIGN, MODELS_CAPABILITIES, MODELS_LIST,
-    Method, PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT,
+    ANSWERED, ASK_WITHDRAWN, COMMANDS_COMPLETE_EVENT, COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND,
+    COMMANDS_NEWS, JOURNAL, JOURNAL_REPLAY, JOURNAL_SAVED, JOURNAL_START, LOGIN_ANSWER,
+    LOGIN_CANCEL, LOGIN_NEWS, MODELS_ASSIGN, MODELS_CAPABILITIES, MODELS_LIST, Method,
+    PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT,
     RequestMethod, SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT,
     SESSION_CONFIG, SESSION_CONFIGURE, SESSION_DRAFT, SESSION_EVENT, SESSION_HOLD, SESSION_INPUT,
     SESSION_INTERRUPTED, SESSION_PLAN, SESSION_ROOT, SESSION_SAVE, SESSION_STATE, SESSION_SYNC,
@@ -92,7 +91,7 @@ use super::convert::event::{
     actor_event, agent_event, live_tool_buf, root_news, subagent_info, wire_event, wire_subagent,
     wire_work, work_identity,
 };
-use super::convert::input::{question, wire_content, wire_incarnation};
+use super::convert::input::{agent_input, wire_content, wire_incarnation};
 use super::convert::model::{model_capabilities, model_listing, wire_tier};
 use super::convert::wire_lines;
 use super::input::{Answer, InputWoken, SessionInput, Shared};
@@ -127,7 +126,6 @@ const CONNECTION_LOST: &str =
 /// The `t` of the record that keeps what the user typed so far.
 const DRAFT_RECORD: &str = "draft";
 
-static NEXT_ASIDE: AtomicU64 = AtomicU64::new(1);
 static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
 static NEXT_LOGIN: AtomicU64 = AtomicU64::new(1);
 
@@ -1433,7 +1431,6 @@ impl SessionReceiver {
                 } = read::<COMMANDS_NEWS>(params)?;
                 self.command(CommandEvent::News(news));
             }
-            ASIDE_NEWS => return self.calls.aside(read::<ASIDE_NEWS>(params)?),
             LOGIN_NEWS => self.calls.login(read::<LOGIN_NEWS>(params)?),
             COMMANDS_COMPLETE_UPDATE => self
                 .calls
@@ -1883,6 +1880,7 @@ impl SessionClient {
             incarnation: target.map(wire_incarnation),
             input: wire_content(text, images),
             shown,
+            text_only: false,
         }));
     }
 
@@ -1993,7 +1991,7 @@ impl SessionClient {
         };
         self.ask_for::<QUEUE_REMOVE, _>(&params, |QueueRemoveResult { removed, images }| {
             let text = removed?.label().into_owned();
-            let images = question(images).map(|(_, images)| images);
+            let images = agent_input(images, None).map(|input| input.images);
             Some(Removed {
                 text,
                 images: images.unwrap_or_default(),
@@ -2069,42 +2067,6 @@ impl SessionClient {
             open: true,
         };
         self.ask_for::<REWIND, _>(&params, offer)
-    }
-
-    /// Asks {agent} next to its conversation, as long as {incarnation} runs. A
-    /// worker that is busy may still refuse the question, as news. Dropping the
-    /// receiver stops the answer.
-    pub fn ask_aside(
-        &self,
-        agent: AgentId,
-        incarnation: Option<AgentIncarnation>,
-        question: String,
-        images: Vec<ImageSource>,
-    ) -> Result<flume::Receiver<AsideNews>, String> {
-        let params = AsideParams {
-            session_id: self.0.session_id.clone(),
-            aside: NEXT_ASIDE.fetch_add(1, Ordering::Relaxed),
-            agent,
-            incarnation: incarnation.map(wire_incarnation),
-            question: wire_content(question, images),
-        };
-        let (sender, news) = flume::unbounded();
-        let (reply, taken) = flume::bounded(1);
-        self.call(SessionCall::aside(&params, sender.clone(), reply));
-        self.settle(&taken);
-        match taken.recv_timeout(PATIENCE) {
-            Ok(taken) => return taken.map(|_: Value| news),
-            Err(flume::RecvTimeoutError::Disconnected) => return Err(WORKER_GONE.into()),
-            Err(flume::RecvTimeoutError::Timeout) => {}
-        }
-        smol::spawn(async move {
-            let taken = taken.recv_async().await;
-            if let Err(message) = taken.unwrap_or_else(|_| Err(WORKER_GONE.into())) {
-                let _ = sender.send(AsideNews::Error { message });
-            }
-        })
-        .detach();
-        Ok(news)
     }
 
     /// Asks for the candidates of an argument. Each update replaces the one

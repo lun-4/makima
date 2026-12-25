@@ -230,7 +230,7 @@ fn render_slot(slots: &ResolvedSlots, prompt: PromptId, slot: Slot, vars: &Vars)
         SlotKind::Aggregate => {
             let mut parts = Vec::new();
             for entry in entries {
-                parts.push(entry.content.as_str());
+                parts.push(entry.content.trim_matches('\n'));
             }
             parts.join("\n")
         }
@@ -257,7 +257,9 @@ pub fn assemble(id: PromptId, slots: &ResolvedSlots, instructions: &str, vars: &
     for slot in Slot::iter() {
         out = fill_marker(&out, slot.marker(), &render_slot(slots, id, slot, vars));
     }
-    out.replace(INSTRUCTIONS_MARKER, instructions)
+    out.replace(INSTRUCTIONS_MARKER, instructions.trim_end())
+        .trim_end()
+        .to_owned()
 }
 
 pub(crate) fn append_model_identity(system: &mut String, model: &Model) {
@@ -289,7 +291,7 @@ mod tests {
 
     const DEFAULT_IDENTITY_OPENING: &str = "You are makima,";
     const CUSTOM_IDENTITY: &str = "Custom identity naming {identity_name}";
-    const NATIVE_EFFICIENT_LINE: &str = "Most efficient tools: batch, code_execution, task_spawn";
+    const NATIVE_EFFICIENT_LINE: &str = "Most efficient tools: batch, task_spawn";
 
     fn slots(prompt: PromptId, entries: &[(Slot, &str)]) -> ResolvedSlots {
         let mut slots = ResolvedSlots::default();

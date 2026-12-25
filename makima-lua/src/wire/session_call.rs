@@ -8,7 +8,6 @@ use makima_agent::{AgentId, ImageSource, McpPromptRef};
 use makima_protocol::acp::{
     CancelMeta, CancelParams, PromptResult, PromptWhen, SESSION_CANCEL, SESSION_PROMPT,
 };
-use makima_protocol::aside::{AsideCancel, AsideNews, AsideNewsParams, AsideParams};
 use makima_protocol::command::{
     CommandNews, CommandOutcome, CommandRunParams, CompleteParams, CompletionUpdate,
     FrontendRequest,
@@ -18,8 +17,8 @@ use makima_protocol::input::{
 };
 use makima_protocol::login::{LoginNews, LoginNewsParams, LoginParams};
 use makima_protocol::method::{
-    ASIDE, ASIDE_CANCEL, COMMANDS_COMPLETE, COMMANDS_RUN, JOURNAL_REPLAY, LOGIN, Method,
-    PLAN_APPROVE, RequestMethod, SESSION_HOLD, SHELL_RUN, TOOL_BUF_RESYNC,
+    COMMANDS_COMPLETE, COMMANDS_RUN, JOURNAL_REPLAY, LOGIN, Method, PLAN_APPROVE, RequestMethod,
+    SESSION_HOLD, SHELL_RUN, TOOL_BUF_RESYNC,
 };
 use makima_protocol::plan::{ApproveParams, Approved};
 use makima_protocol::rpc::{CodecError, Message, Request, RequestId, Response, RpcError};
@@ -96,11 +95,6 @@ enum Expects {
     Answer(Reply<Value>),
     Admission(DroppedPrompt, Reply<Admission>),
     Cancelled(AgentId, Reply<u64>),
-    Aside {
-        aside: u64,
-        news: flume::Sender<AsideNews>,
-        taken: Reply<Value>,
-    },
     Completion {
         completion: u64,
         question: u64,
@@ -155,20 +149,6 @@ impl SessionCall {
             },
         };
         Self::new::<SESSION_CANCEL>(&params, Expects::Cancelled(agent, reply))
-    }
-
-    /// What comes of the question goes to {news}.
-    pub(super) fn aside(
-        params: &AsideParams,
-        news: flume::Sender<AsideNews>,
-        taken: Reply<Value>,
-    ) -> Result<Self, CodecError> {
-        let expects = Expects::Aside {
-            aside: params.aside,
-            news,
-            taken,
-        };
-        Self::new::<ASIDE>(params, expects)
     }
 
     pub(super) fn login(
@@ -226,7 +206,6 @@ pub(super) struct OpenCalls {
     /// Until their turns are over.
     prompts: HashMap<RequestId, DroppedPrompt>,
     cancels: Vec<(AgentId, Reply<u64>)>,
-    asides: HashMap<u64, flume::Sender<AsideNews>>,
     logins: HashMap<u64, flume::Sender<LoginNews>>,
     /// With the last question of each.
     completions: HashMap<u64, (u64, flume::Sender<CompletionUpdate>)>,
@@ -298,11 +277,6 @@ impl OpenCalls {
                 self.prompts.insert(id.clone(), prompt);
                 self.admissions.insert(id.clone(), reply);
             }
-            Expects::Aside { aside, news, taken } => {
-                self.asides.retain(|_, news| !news.is_disconnected());
-                self.asides.insert(aside, news);
-                self.answers.insert(id.clone(), taken);
-            }
             Expects::Approval(approval) => {
                 self.approvals.insert(id.clone(), approval);
             }
@@ -354,29 +328,6 @@ impl OpenCalls {
                 AdmissionOutcome::Refused(error) => Err(error),
             });
         }
-    }
-
-    /// Answers what ends a question whose answer nobody reads any more.
-    pub(super) fn aside(
-        &mut self,
-        params: AsideNewsParams,
-    ) -> Result<Option<SessionCall>, CodecError> {
-        let AsideNewsParams {
-            session_id,
-            aside,
-            news,
-        } = params;
-        let over = news.is_over();
-        let read = self
-            .asides
-            .get(&aside)
-            .is_some_and(|reader| reader.send(news).is_ok());
-        if over || !read {
-            self.asides.remove(&aside);
-        }
-        (!over && !read)
-            .then(|| SessionCall::notify::<ASIDE_CANCEL>(&AsideCancel { session_id, aside }))
-            .transpose()
     }
 
     pub(super) fn login(&mut self, params: LoginNewsParams) {

@@ -68,7 +68,6 @@ pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::{PluginError, SessionOptionMutationError};
 pub use loader::{EventHandle, PluginHost};
 pub use makima_protocol::acp::PromptWhen;
-pub use makima_protocol::aside::AsideNews;
 pub use makima_protocol::ask::{AnswerKey, Answered};
 pub use makima_protocol::command::{
     CommandNews, CommandOutcome, CompleteParams, CompletionEvent, CompletionEventParams,
@@ -113,7 +112,7 @@ pub use wire::{
     DroppedPrompt, EditorCopy, Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk,
     LuaPort, McpReader, Passage, Prompt, Removed, RestoreBatch, RewindOffer, ServedWorker,
     SessionClient, SessionNews, ShownConfig, ShownModel, SplashFeed, Surfaces, ToolClickRequest,
-    Unanswered, WORKER_GONE, WorkerAddress, activation, question, unsaved_edits,
+    Unanswered, WORKER_GONE, WorkerAddress, activation, unsaved_edits,
 };
 
 pub use api::completion::{

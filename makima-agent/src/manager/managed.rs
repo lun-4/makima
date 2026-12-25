@@ -1,4 +1,4 @@
-use super::limiter::{AcquirePermit, TurnLimiter, TurnPermit};
+use super::limiter::{TurnLimiter, TurnPermit};
 use super::manager_error::ManagerError;
 #[cfg(debug_assertions)]
 use super::test_support::ManagerCheckpoint;
@@ -6,6 +6,7 @@ use super::types::{CurrentManagedTurn, GraphLifecycle, PromptWaitError, TurnPerm
 use super::{AgentManagerHandle, ManagerInner, NEXT_TURN_NONCE, types};
 use crate::{ActorLifecycle, ActorStatus, AgentId, ReasonedCancelTrigger, TurnId};
 use event_listener::Event;
+use futures_lite::future::or;
 use makima_domain::LockExt;
 use std::collections::HashMap;
 use std::future::Future;
@@ -13,6 +14,25 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
+
+/// Where an execution takes its permit from.
+#[derive(Clone)]
+pub(super) struct Capacity {
+    pub(super) turns: Arc<TurnLimiter>,
+    /// Tried first, so that a user's question to a busy session is answered.
+    pub(super) aside: Option<Arc<TurnLimiter>>,
+    pub(super) depth: usize,
+}
+
+impl Capacity {
+    async fn acquire(self) -> TurnPermit {
+        let turn = self.turns.acquire(self.depth);
+        match self.aside {
+            Some(aside) => or(aside.acquire(self.depth), turn).await,
+            None => turn.await,
+        }
+    }
+}
 
 pub(super) struct LeaseState {
     pub(super) permit: Option<TurnPermit>,
@@ -27,8 +47,7 @@ pub(super) struct LeaseState {
 pub(crate) struct LeaseInner {
     pub(super) agent_id: AgentId,
     pub(super) turn_id: TurnId,
-    pub(super) depth: usize,
-    pub(super) limiter: Arc<TurnLimiter>,
+    pub(super) capacity: Capacity,
     pub(super) state: Mutex<LeaseState>,
     pub(super) owned: Event,
 }
@@ -207,7 +226,7 @@ pub(crate) struct ManagedExecutionFuture<'a> {
     pub(super) backend: Pin<Box<dyn Future<Output = crate::BackendResult> + Send + 'a>>,
     pub(super) guard: Option<ManagedTurnGuard>,
     pub(super) lease: Arc<LeaseInner>,
-    pub(super) acquire: Option<AcquirePermit>,
+    pub(super) acquire: Option<Pin<Box<dyn Future<Output = TurnPermit> + Send>>>,
     pub(super) cancellation:
         Pin<Box<dyn Future<Output = crate::TurnCancellationReason> + Send + 'static>>,
     pub(super) cancellation_observed: bool,
@@ -277,11 +296,11 @@ impl Future for ManagedExecutionFuture<'_> {
             state.wake = Some(context.waker().clone());
             drop(state);
 
-            let lease = Arc::clone(&self.lease);
+            let capacity = self.lease.capacity.clone();
             let acquire = self
                 .acquire
-                .get_or_insert_with(|| lease.limiter.acquire(lease.depth));
-            let Poll::Ready(permit) = Pin::new(acquire).poll(context) else {
+                .get_or_insert_with(|| Box::pin(capacity.acquire()));
+            let Poll::Ready(permit) = acquire.as_mut().poll(context) else {
                 return Poll::Pending;
             };
             self.acquire = None;
@@ -366,14 +385,20 @@ pub(super) async fn enter_managed(
     };
     #[cfg(debug_assertions)]
     inner.checkpoints.hit(ManagerCheckpoint::ManagedAcquire);
-    let depth = inner
-        .graph
-        .lock_unpoisoned()
-        .nodes
-        .get(&agent_id)
-        .ok_or(crate::TurnCancellationReason::Closed)?
-        .depth;
-    let permit = cancel.race(inner.limiter.acquire(depth)).await?;
+    let capacity = {
+        let graph = inner.graph.lock_unpoisoned();
+        let node = graph
+            .nodes
+            .get(&agent_id)
+            .ok_or(crate::TurnCancellationReason::Closed)?;
+        let started_by_no_turn = node.temporary.is_some() && node.turn_owner.is_none();
+        Capacity {
+            turns: Arc::clone(&inner.limiter),
+            aside: started_by_no_turn.then(|| Arc::clone(&inner.aside_limiter)),
+            depth: node.depth,
+        }
+    };
+    let permit = cancel.race(capacity.clone().acquire()).await?;
     if inner.shutdown.load(Ordering::Acquire) {
         return Err(crate::TurnCancellationReason::Shutdown);
     }
@@ -427,8 +452,7 @@ pub(super) async fn enter_managed(
     let lease = Arc::new(LeaseInner {
         agent_id,
         turn_id,
-        depth,
-        limiter: Arc::clone(&inner.limiter),
+        capacity,
         state: Mutex::new(LeaseState {
             permit: Some(permit),
             owns_permit: true,

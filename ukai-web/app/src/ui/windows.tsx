@@ -1,8 +1,8 @@
 // Windows, bars and toasts of plugins, which run in the thread's worker. They are lines of styled
 // text, and what the user does with them goes back as events.
 
-import { type KeyboardEvent, type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef } from "react";
-import type { BarSpan, KeyCode, KeyEvent, ToastEntry, WindowEvent } from "../generated/makima.ts";
+import { type KeyboardEvent, type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { BarSpan, KeyCode, KeyEvent, Size, ToastEntry, WindowEvent } from "../generated/makima.ts";
 import { ONLY, type WindowState, surface, surfaces, touch } from "../surfaces.ts";
 import { secondsSince, useSeconds } from "./parts.tsx";
 import { Styled, css } from "./text.tsx";
@@ -83,12 +83,17 @@ function named(label: string): KeyEvent | undefined {
 function PluginWindow(props: { here: Here; win: number; window: WindowState; top: boolean }) {
   const { win, top } = props;
   const { tell } = props.here;
-  const { config, buffer, size, cursor } = props.window;
+  const { config, buffer, size, cursor, cursor_before } = props.window;
   const room = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
   const cell = useRef<HTMLSpanElement>(null);
   const typed = useRef<HTMLInputElement>(null);
+  // Where the plugin moved the view last, which the user did not.
+  const placed = useRef(0);
+  const pressedBeside = useRef(false);
+  const [own, setOwn] = useState<Size | null>(null);
   const { width, height } = config;
+  const cells = size ?? own;
 
   const report = (event: WindowEvent) => tell(touch("window", win, event));
 
@@ -99,11 +104,12 @@ function PluginWindow(props: { here: Here; win: number; window: WindowState; top
       if (!around || !one || !one.width) return;
       const most = { width: Math.floor(around.width / (one.width / 10)) - 2, height: Math.floor((around.height * 0.8) / one.height) - 2 };
       const wanted = (of: typeof width, all: number) => ("abs" in of ? of.abs : Math.floor((all * of.percent) / 100));
-      report({
-        type: "resize",
+      const fits = {
         width: Math.max(1, Math.min(most.width, wanted(width, most.width))),
         height: Math.max(1, Math.min(most.height, wanted(height, most.height))),
-      });
+      };
+      setOwn(fits);
+      report({ type: "resize", ...fits });
     };
     measure();
     addEventListener("resize", measure);
@@ -113,9 +119,22 @@ function PluginWindow(props: { here: Here; win: number; window: WindowState; top
   useEffect(() => {
     if (top) grid.current?.focus();
   }, [top]);
-  useEffect(() => {
-    if (cursor !== null) grid.current?.children[cursor - 1]?.scrollIntoView({ block: "nearest" });
-  }, [cursor]);
+  useLayoutEffect(() => {
+    const view = grid.current;
+    if (!view) return;
+    const before = view.scrollTop;
+    for (const row of [cursor_before, cursor]) {
+      if (row !== null) view.children[row - 1]?.scrollIntoView({ block: "nearest" });
+    }
+    if (view.scrollTop !== before) placed.current = view.scrollTop;
+  }, [cursor_before, cursor, cells?.height]);
+  const scrolled = () => {
+    const view = grid.current;
+    const row = view?.children[0]?.getBoundingClientRect().height;
+    if (!view || !row || Math.abs(view.scrollTop - placed.current) < 1) return;
+    placed.current = view.scrollTop;
+    report({ type: "scroll", top: 1 + Math.round(view.scrollTop / row) });
+  };
 
   const send = (key: KeyEvent | undefined) => key && report({ type: "key", key });
   const press = (event: KeyboardEvent) => {
@@ -135,7 +154,17 @@ function PluginWindow(props: { here: Here; win: number; window: WindowState; top
     report({ type: "click", row: Number(at.getAttribute("data-row")), col });
   };
   return (
-    <div className="shade window-room" ref={room}>
+    <div
+      className="shade window-room"
+      ref={room}
+      onPointerDown={(event) => {
+        pressedBeside.current = event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        const isBeside = pressedBeside.current && event.target === event.currentTarget;
+        if (isBeside && top && config.close_on_click_outside) report({ type: "close" });
+      }}
+    >
       <section
         className="window"
         role="dialog"
@@ -162,7 +191,11 @@ function PluginWindow(props: { here: Here; win: number; window: WindowState; top
           className="grid"
           tabIndex={0}
           onClick={click}
-          style={size ? { width: `calc(${size.width}ch + 2px)` } : undefined}
+          onScroll={scrolled}
+          style={{
+            ...(size && { width: `calc(${size.width}ch + 2px)` }),
+            ...(cells && { maxHeight: `${cells.height}lh` }),
+          }}
         >
           {buffer?.lines.map((line, index) => (
             <div

@@ -797,7 +797,6 @@ pub enum DialogKind {
     Rewind,
     Plan,
     Model,
-    Aside,
     Login,
     Servers,
 }

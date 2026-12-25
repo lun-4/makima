@@ -58,7 +58,7 @@ mirror_enum!(
 
 mirror_struct!(FloatConfig, window::WindowConfig {
     content_rows, row, col, title, footer, zindex, cursor_line, reserved_bottom, reserved_top, order, visible,
-    needs_input, stack;
+    needs_input, stack, close_on_click_outside;
     into width, height, anchor, border, title_pos, split; maybe kind
 });
 mirror_patch!(FloatConfigPatch, window::WindowConfigPatch {
@@ -124,6 +124,7 @@ pub(in crate::wire) fn wire_event(event: WinEvent) -> Option<window::WindowEvent
         }
         WinEvent::Paste { text } => window::WindowEvent::Paste { text },
         WinEvent::Click { row, col } => window::WindowEvent::Click { row, col },
+        WinEvent::Scroll { top } => window::WindowEvent::Scroll { top },
         WinEvent::Close => window::WindowEvent::Close,
         WinEvent::By { event, .. } => return wire_event(*event),
     })
@@ -140,6 +141,7 @@ impl From<window::WindowEvent> for WinEvent {
             }
             window::WindowEvent::Paste { text } => Self::Paste { text },
             window::WindowEvent::Click { row, col } => Self::Click { row, col },
+            window::WindowEvent::Scroll { top } => Self::Scroll { top },
             window::WindowEvent::Close => Self::Close,
         }
     }

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwapOption;
-use makima_agent::AgentRef;
+use makima_agent::{AgentRef, RetryInfo};
 use makima_domain::id::MakimaId;
 use makima_lua_macro::lua_fn;
 use makima_providers::ThinkingConfig;
@@ -13,8 +13,10 @@ use serde::Serialize;
 
 use crate::api::agent::LuaAgentRef;
 use crate::api::util::command::NO_UI_ERR;
-use crate::api::util::lua_serde::to_lua;
+use crate::api::util::lua_serde::{into_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair};
+use crate::orchestration::CommandClient;
+use crate::runtime::command_invocation;
 
 /// Fires with the new view of an agent.
 pub const AGENT_VIEW_CHANGED: &str = "AgentViewChanged";
@@ -59,6 +61,18 @@ pub struct RetryView {
     pub message: String,
     pub attempt: u32,
     pub deadline_ms: u64,
+}
+
+into_lua_serde!(RetryView);
+
+impl From<RetryInfo> for RetryView {
+    fn from(retry: RetryInfo) -> Self {
+        Self {
+            message: retry.message,
+            attempt: retry.attempt,
+            deadline_ms: retry.deadline_ms,
+        }
+    }
 }
 
 /// One chat as the frontend shows it.
@@ -201,6 +215,17 @@ impl FrontendViewStore {
         lua.app_data_ref::<Self>()?.0.load_full()
     }
 
+    /// As the running task may see them. A command answers whoever ran it, so
+    /// for a client without windows there is no UI, whatever others show.
+    fn for_task(lua: &Lua) -> Option<Arc<ViewSnapshot>> {
+        let command = command_invocation(lua);
+        let client = command.and_then(|command| CommandClient::of(&command.invocation));
+        if client.is_some_and(|client| client.text_only) {
+            return None;
+        }
+        Self::load(lua)
+    }
+
     /// Whether the frontend has {session} open, in whichever worker.
     pub(crate) fn shows_session(lua: &Lua, session: MakimaId) -> bool {
         let session = session.to_string();
@@ -213,8 +238,8 @@ impl FrontendViewStore {
 
 /// The view of {agent}'s chat: its model, mode, settings, context, cost and
 /// retry, as the interactive frontend shows them. Returns nil and an error
-/// without an interactive UI (for example `makima --print`) or when the
-/// agent has no chat.
+/// without an interactive UI (for example `makima --print`, or a command run
+/// in a client that shows no plugin windows) or when the agent has no chat.
 ///
 /// @param agent AgentRef The agent, from `agent:ref()`, `makima.agent.root` or an entry of `agent_views`.
 /// @return (table|nil, string|nil) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `parent?` (the id of the agent that spawned it), `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
@@ -225,7 +250,7 @@ impl FrontendViewStore {
 /// end
 #[lua_fn]
 fn agent_view(lua: &Lua, agent: UserDataRef<LuaAgentRef>) -> LuaResult<Pair<AgentViewEntry>> {
-    let Some(views) = FrontendViewStore::load(lua) else {
+    let Some(views) = FrontendViewStore::for_task(lua) else {
         return Ok(err_pair(NO_UI_ERR));
     };
     let id = agent.agent_id().to_string();
@@ -250,7 +275,7 @@ fn agent_view(lua: &Lua, agent: UserDataRef<LuaAgentRef>) -> LuaResult<Pair<Agen
 /// end
 #[lua_fn]
 fn agent_views(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<Vec<AgentViewEntry>>> {
-    let Some(views) = FrontendViewStore::load(lua) else {
+    let Some(views) = FrontendViewStore::for_task(lua) else {
         return Ok(err_pair(NO_UI_ERR));
     };
     let entries = views
@@ -279,7 +304,7 @@ fn agent_views(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<Vec<Agen
 /// end
 #[lua_fn]
 fn session_view(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<LuaValue>> {
-    let Some(views) = FrontendViewStore::load(lua) else {
+    let Some(views) = FrontendViewStore::for_task(lua) else {
         return Ok(err_pair(NO_UI_ERR));
     };
     let found = views.sessions.iter().find(|view| match &session_id {
@@ -305,7 +330,7 @@ fn session_view(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<LuaValu
 /// end
 #[lua_fn]
 fn session_views(lua: &Lua) -> LuaResult<Pair<Vec<LuaValue>>> {
-    let Some(views) = FrontendViewStore::load(lua) else {
+    let Some(views) = FrontendViewStore::for_task(lua) else {
         return Ok(err_pair(NO_UI_ERR));
     };
     let sessions = views

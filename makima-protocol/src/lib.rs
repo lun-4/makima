@@ -3,7 +3,6 @@
 //! They mirror makima's internal types and never import them.
 
 pub mod acp;
-pub mod aside;
 pub mod ask;
 pub mod buffer;
 pub mod command;

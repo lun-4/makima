@@ -837,13 +837,17 @@ impl Open {
     }
 
     fn is_covered(&self) -> bool {
+        self.is_above_windows() || self.surfaces.floats.is_focused()
+    }
+
+    /// Whether something has the keys before a window of a plugin.
+    fn is_above_windows(&self) -> bool {
         self.menu.is_open()
             || self.list.is_some()
             || self.dialog.as_ref().is_some_and(|dialog| !dialog.is_plan())
             || self.search.is_open()
             || self.theme_picker.is_open()
             || !self.surfaces.pickers.is_empty()
-            || self.surfaces.floats.is_focused()
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -1319,6 +1323,11 @@ impl Open {
     }
 
     fn click(&mut self, target: Option<ClickTarget>, at: Position) {
+        let is_toast = matches!(target, Some(ClickTarget::ToastClose(_)));
+        let is_in_front = !self.is_above_windows() && self.answers_now().is_none();
+        if !is_toast && is_in_front && self.surfaces.floats.click_beside(at) {
+            return self.tell_windows();
+        }
         let Some(target) = target else {
             let act = match self.talk_area.contains(at) {
                 true => self.talk.click(at.y, self.talk_area),

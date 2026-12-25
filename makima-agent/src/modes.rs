@@ -64,7 +64,7 @@ impl std::fmt::Display for ModeId {
 pub struct ModeDef {
     pub id: ModeId,
     pub label: Arc<str>,
-    /// System-prompt snippet appended verbatim (like `PLAN_PROMPT`). Vars are
+    /// System-prompt snippet appended as a section of its own (like `PLAN_PROMPT`). Vars are
     /// applied at prompt-build time.
     pub system_prompt: Option<String>,
     /// Restricts bundled native mutation tools to this target path.

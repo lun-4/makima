@@ -4,18 +4,18 @@
 use std::any::Any;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use makima_agent::cancel::CancelToken;
 use makima_agent::command::{command_input, models_response};
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{
-    Admission, AgentInput, AgentRef, ImageMediaType, ImageSource, McpSnapshot,
-    SubmissionPresentation, SubmitOptions, SubmitWhen, TurnAdmissionOptions, TurnOrigin,
-    TurnProvenance,
+    Admission, AgentInput, AgentRef, McpSnapshot, SubmissionPresentation, SubmitOptions,
+    SubmitWhen, TurnAdmissionOptions, TurnOrigin, TurnProvenance,
 };
 use makima_commands::{
-    AgentTurn, BuiltinOperation, CommandAttachment, CommandContent, CommandError, CommandFuture,
-    CommandHost, CommandOutcome, CommandRegistry, CompletionKind, CompletionProviders,
-    HostContextRequest, HostContextResponse, HostRequest, HostResponse, InputDispatch,
-    PreparedTarget, RegistrySnapshot, TargetCapabilities, TargetHandle,
+    AgentTurn, BackgroundCommand, BuiltinOperation, CommandAttachment, CommandContent,
+    CommandError, CommandFuture, CommandHost, CommandOutcome, CommandRegistry, CompletionKind,
+    CompletionProviders, HostContextRequest, HostContextResponse, HostRequest, HostResponse,
+    InputDispatch, PreparedTarget, RegistrySnapshot, TargetCapabilities, TargetHandle,
 };
 use makima_domain::LockExt;
 use makima_protocol::command::{CommandNews, FrontendAnswer, FrontendRequest};
@@ -26,21 +26,18 @@ use makima_storage::paths::home;
 
 use crate::command_completions::{CommandCompletions, CompletionScene};
 use crate::orchestration::{
-    AgentOrchestration, CommandRunner, NEEDS_FRONTEND, OrchestrationServices, PinnedCommandTarget,
-    TrustedTarget, command_runner,
+    AgentOrchestration, CommandClient, CommandRunner, NEEDS_FRONTEND, OrchestrationServices,
+    PinnedCommandTarget, TrustedTarget, command_runner,
 };
 use crate::path_completion::PathArgSource;
 use crate::session_control::SessionControl;
-use crate::wire::{wire_content, wire_incarnation};
+use crate::wire::wire_incarnation;
 
 /// Followed by the reason.
 const DIRECTORY_ERROR: &str = "cd: ";
 
 /// One client of a session, as its commands know it.
 type SeatId = u64;
-
-/// Who ran a command that no agent runs.
-struct Unpinned(SeatId);
 
 /// What a client has to hear, in the order it happened.
 pub(crate) enum SeatNews {
@@ -60,6 +57,7 @@ pub(crate) type FrontendReply = flume::Sender<Result<FrontendAnswer, CommandErro
 pub(crate) struct Run {
     pub(crate) request: RequestId,
     pub(crate) shown: Option<u64>,
+    pub(crate) text_only: bool,
 }
 
 /// A session's place in the registry, before its agents run.
@@ -156,12 +154,16 @@ impl Seat {
         run: Run,
     ) {
         let commands = &self.commands.0;
+        let client = CommandClient {
+            seat: self.id,
+            text_only: run.text_only,
+        };
         commands.seats.lock_unpoisoned().activate(self.id);
         let pinned = agent.and_then(|(agent, incarnation)| commands.pin(agent, incarnation));
-        let pinned = pinned.map(|pinned| pinned.run_by(self.id));
+        let pinned = pinned.map(|pinned| pinned.run_by(client));
         let admission: Arc<dyn Any + Send + Sync> = match &pinned {
             Some(pinned) => Arc::new(pinned.clone()),
-            None => Arc::new(Unpinned(self.id)),
+            None => Arc::new(client),
         };
         let running =
             commands
@@ -176,14 +178,16 @@ impl Seat {
                     prompt: None,
                 }),
             };
-            if let Some(commands) = commands.upgrade() {
-                let news = SeatNews::Ran {
-                    run: Some(run),
-                    pinned: pinned.map(Box::new),
-                    outcome,
-                };
-                commands.hand_over(Some(seat), news);
-            }
+            let Some(commands) = commands.upgrade() else {
+                return;
+            };
+            let outcome = commands.leave_to_itself(Some(seat), outcome);
+            let news = SeatNews::Ran {
+                run: Some(run),
+                pinned: pinned.map(Box::new),
+                outcome,
+            };
+            commands.hand_over(Some(seat), news);
         })
         .detach();
     }
@@ -271,6 +275,11 @@ impl SessionCommands {
                 let commands = commands.upgrade();
                 Box::pin(async move {
                     let commands = commands.ok_or(NO_CLIENT_ATTACHED)?;
+                    let needs_frontend = || format!("{cmdline} {NEEDS_FRONTEND}");
+                    if matches!(outcome, CommandOutcome::Background(_)) && !commands.has_clients() {
+                        return Err(needs_frontend());
+                    }
+                    let outcome = commands.leave_to_itself(None, outcome);
                     let news = SeatNews::Ran {
                         run: None,
                         pinned: Some(Box::new(admission)),
@@ -279,7 +288,7 @@ impl SessionCommands {
                     commands
                         .hand_over(None, news)
                         .then_some(())
-                        .ok_or_else(|| format!("{cmdline} {NEEDS_FRONTEND}"))
+                        .ok_or_else(needs_frontend)
                 })
             }),
         )
@@ -353,6 +362,52 @@ impl Commands {
         start(&pinned, outcome, None)
             .inspect_err(|error| tracing::warn!(%error, "a command started nothing"))
             .is_ok_and(|started| started.is_ok())
+    }
+
+    fn has_clients(&self) -> bool {
+        !self.seats.lock_unpoisoned().clients.is_empty()
+    }
+
+    /// Lets a background command go on for as long as the session does. Its
+    /// reply goes to {seat}, or to the client that is active when that is gone.
+    /// Hands any other outcome back.
+    fn leave_to_itself(
+        self: &Arc<Self>,
+        seat: Option<SeatId>,
+        outcome: CommandOutcome,
+    ) -> CommandOutcome {
+        let CommandOutcome::Background(command) = outcome else {
+            return outcome;
+        };
+        let BackgroundCommand {
+            name,
+            arguments,
+            reply,
+        } = command;
+        let control = self.control.as_ref();
+        let lifetime = control.map_or_else(CancelToken::none, |control| control.lifetime.clone());
+        let commands = Arc::downgrade(self);
+        smol::spawn(async move {
+            let news = match lifetime.race(reply).await {
+                Err(_) | Ok(Ok(None)) => return,
+                Ok(Ok(Some(text))) => CommandNews::Replied {
+                    command: format!("{name} {arguments}").trim_end().to_owned(),
+                    text: text.to_string(),
+                },
+                Ok(Err(error)) => CommandNews::Failed {
+                    message: error.to_string(),
+                },
+            };
+            let Some(commands) = commands.upgrade() else {
+                return;
+            };
+            let seats = commands.seats.lock_unpoisoned();
+            if let Some(news) = seats.send(seat, SeatNews::Told(news)) {
+                let _ = seats.send(None, news);
+            }
+        })
+        .detach();
+        CommandOutcome::Completed
     }
 
     fn tell(&self, seat: Option<SeatId>, news: CommandNews) {
@@ -498,12 +553,6 @@ impl Commands {
             },
             BuiltinOperation::OpenMcpPicker => FrontendRequest::OpenMcpPicker,
             BuiltinOperation::OpenLoginPicker => FrontendRequest::OpenLoginPicker,
-            BuiltinOperation::QuickQuestion {
-                question,
-                attachments,
-            } => FrontendRequest::QuickQuestion {
-                question: wire_content(question.to_string(), images(&attachments)),
-            },
             BuiltinOperation::Exit => FrontendRequest::Exit,
             BuiltinOperation::Reload => FrontendRequest::Reload,
             BuiltinOperation::Trust => FrontendRequest::Trust,
@@ -654,13 +703,11 @@ impl CommandHost for SessionHost {
         let Some(commands) = commands.filter(|_| pinned.as_ref().is_none_or(live)) else {
             return Box::pin(async { Err(CommandError::StaleTarget) });
         };
-        let seat = pinned
+        let client: Option<CommandClient> = pinned
             .as_ref()
             .and_then(PinnedCommandTarget::client)
-            .or_else(|| {
-                let unpinned = admission?.downcast_ref::<Unpinned>()?;
-                Some(unpinned.0)
-            });
+            .or_else(|| admission?.downcast_ref().copied());
+        let seat = client.map(|client| client.seat);
         commands.serve(seat, pinned, request)
     }
 }
@@ -734,16 +781,6 @@ fn compact(pinned: &PinnedCommandTarget, instructions: Option<String>) -> Result
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn images(attachments: &[CommandAttachment]) -> Vec<ImageSource> {
-    attachments
-        .iter()
-        .filter_map(|attachment| {
-            let media_type = ImageMediaType::from_mime(&attachment.media_type)?;
-            Some(ImageSource::new(media_type, Arc::clone(&attachment.data)))
-        })
-        .collect()
-}
-
 pub(crate) fn command_content(input: AgentInput) -> CommandContent {
     CommandContent {
         text: input.message.into(),
@@ -774,6 +811,10 @@ mod tests {
         ActorBackend, AgentManagerHandle, AgentMode, BackendResult, CompactionOutcome,
         EffectiveAgentConfig, McpServerInfo, McpServerStatus, ModeId, ModeRegistry, RunSettings,
         TurnContext, WorkKind,
+    };
+    use makima_commands::{
+        CommandArguments, CommandBehavior, CommandDocs, CommandInvocation, CommandSpec, Producer,
+        ProducerPrecedence, Registration,
     };
     use makima_providers::provider::{BoxFuture, unconfigured};
     use makima_providers::{Model, ModelId};
@@ -876,6 +917,7 @@ mod tests {
         Run {
             request: RequestId::Number(1),
             shown: None,
+            text_only: false,
         }
     }
 
@@ -945,6 +987,127 @@ mod tests {
             panic!("the command had no client");
         };
         assert!(error.to_string().contains(NO_CLIENT_ATTACHED));
+    }
+
+    const BACKGROUND: &str = "/ask";
+    const QUESTION: &str = "why?";
+
+    /// A background command that replies what the test sends.
+    struct Asks(flume::Receiver<Result<Option<Arc<str>>, CommandError>>);
+
+    impl CommandBehavior for Asks {
+        fn execute(
+            &self,
+            invocation: CommandInvocation,
+        ) -> CommandFuture<Result<CommandOutcome, CommandError>> {
+            let replies = self.0.clone();
+            let command = BackgroundCommand {
+                name: invocation.canonical_name,
+                arguments: invocation.arguments,
+                reply: Box::pin(async move { replies.recv_async().await.unwrap() }),
+            };
+            Box::pin(async { Ok(CommandOutcome::Background(command)) })
+        }
+    }
+
+    struct Background {
+        fixture: Fixture,
+        replies: flume::Sender<Result<Option<Arc<str>>, CommandError>>,
+        _producer: Producer,
+    }
+
+    fn background() -> Background {
+        let fixture = fixture();
+        let (replies, replied) = flume::unbounded();
+        let producer = fixture
+            .commands
+            .0
+            .registry
+            .create_producer(ProducerPrecedence::Plugin);
+        producer
+            .replace(vec![Registration {
+                spec: CommandSpec {
+                    name: BACKGROUND.into(),
+                    aliases: Arc::from([]),
+                    arguments: CommandArguments::raw(false),
+                    docs: CommandDocs {
+                        summary: BACKGROUND.into(),
+                        argument_hint: None,
+                    },
+                    required_capabilities: TargetCapabilities::NONE,
+                },
+                behavior: Arc::new(Asks(replied)),
+                argument_completions: Vec::new(),
+            }])
+            .unwrap();
+        Background {
+            fixture,
+            replies,
+            _producer: producer,
+        }
+    }
+
+    fn told(seat: &Seat) -> CommandNews {
+        match seat.news.recv_timeout(HANG_GUARD).expect(NO_NEWS) {
+            SeatNews::Told(news) => news,
+            SeatNews::Ran { .. } | SeatNews::Ask(..) => panic!("{NO_NEWS}"),
+        }
+    }
+
+    fn replied(command: &str) -> CommandNews {
+        CommandNews::Replied {
+            command: command.into(),
+            text: CONTENT.into(),
+        }
+    }
+
+    #[test_case(Ok(Some(CONTENT.into())), replied(&format!("{BACKGROUND} {QUESTION}")); "a_reply")]
+    #[test_case(Err(producer_error(CONTENT)), CommandNews::Failed { message: producer_error(CONTENT).to_string() }; "a_failure")]
+    fn a_background_command_answers_after_its_run_is_over(
+        reply: Result<Option<Arc<str>>, CommandError>,
+        expected: CommandNews,
+    ) {
+        let Background {
+            fixture, replies, ..
+        } = &background();
+        let (asked, other) = (fixture.commands.attach(), fixture.commands.attach());
+        let content = CommandContent::from(format!("{BACKGROUND} {QUESTION}").as_str());
+        asked.run(Some((fixture.root.clone(), None)), content, run());
+        assert!(matches!(ran(&asked).1, CommandOutcome::Completed));
+        other.activate();
+        replies.send(reply).unwrap();
+        assert_eq!(told(&asked), expected);
+        assert!(other.news.is_empty(), "it is for the client that ran it");
+    }
+
+    #[test]
+    fn the_reply_for_a_client_that_left_goes_to_the_active_one() {
+        let Background {
+            fixture, replies, ..
+        } = &background();
+        let (asked, other) = (fixture.commands.attach(), fixture.commands.attach());
+        asked.run(None, BACKGROUND.into(), run());
+        ran(&asked);
+        drop(asked);
+        replies.send(Ok(Some(CONTENT.into()))).unwrap();
+        assert_eq!(told(&other), replied(BACKGROUND));
+    }
+
+    #[test]
+    fn a_plugin_runs_a_background_command_only_for_a_client() {
+        let Background {
+            fixture, replies, ..
+        } = &background();
+        let run = || {
+            let admission = PinnedCommandTarget::pin(trusted(&fixture.root)).unwrap();
+            smol::block_on(fixture.commands.runner()(BACKGROUND.into(), 0, admission))
+        };
+        assert_eq!(run(), Err(format!("{BACKGROUND} {NEEDS_FRONTEND}")));
+        let seat = fixture.commands.attach();
+        assert_eq!(run(), Ok(()));
+        ran(&seat);
+        replies.send(Ok(Some(CONTENT.into()))).unwrap();
+        assert_eq!(told(&seat), replied(BACKGROUND));
     }
 
     #[test_case("/test-srv:hello", McpServerStatus::Connecting, "/test-srv:hello is not available: the MCP server 'test-srv' is still connecting"; "still_connecting")]

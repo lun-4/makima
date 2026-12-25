@@ -13,15 +13,15 @@ use crate::components::keybindings::key;
 use crate::components::messages::RowName;
 use crate::components::messages::labels::MessageLabels;
 use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress, ScrollPlace};
-use crate::components::{DisplayMessage, DisplayRole, LabelOrigin, RetryInfo};
+use crate::components::{DisplayMessage, DisplayRole, LabelOrigin};
 
 use crate::selection::Selection;
 #[cfg(test)]
 use crate::update::LatestVersion;
 use makima_agent::tools::WRITE_TOOL_NAME;
 use makima_agent::{
-    AgentEvent, AgentId, BufferSnapshot, CompactionStatus, Post, PostLevel, ToolDoneEvent,
-    ToolOutput, ToolStartEvent, TurnId,
+    AgentEvent, AgentId, BufferSnapshot, CompactionStatus, Post, PostLevel, RetryInfo,
+    ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId,
 };
 use makima_config::UiConfig;
 use makima_domain::id::MakimaId;

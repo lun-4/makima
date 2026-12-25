@@ -72,7 +72,7 @@ use content::extract_prompt_content;
 mod event_pump;
 use event_pump::{EventPump, start_event_pump};
 mod operations;
-use operations::{send_command_turn, send_isolated_turn, send_manual_compaction};
+use operations::{send_background_command, send_command_turn, send_manual_compaction};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
 const CANCELLATION_IN_PROGRESS_CODE: i32 = -32001;
@@ -97,7 +97,7 @@ static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 enum OperationKind {
     Command,
     PrimaryTurn,
-    IsolatedTurn,
+    BackgroundCommand,
     ManualCompaction,
     #[cfg(test)]
     TestLocal,
@@ -134,7 +134,7 @@ struct PendingElicitation {
 #[derive(Default)]
 struct Pending {
     operation: Option<PendingOperation>,
-    isolated: Option<PendingOperation>,
+    background: Option<PendingOperation>,
     /// Prompts whose message started a turn of its own behind the running
     /// one, as typing does in the TUI when it cannot join.
     queued: VecDeque<PendingOperation>,
@@ -178,7 +178,7 @@ impl Pending {
                 .as_ref()
                 .is_some_and(|operation| operation.cancelling)
             || self
-                .isolated
+                .background
                 .as_ref()
                 .is_some_and(|operation| operation.cancelling)
     }
@@ -217,7 +217,7 @@ impl Pending {
             .take()
             .into_iter()
             .chain(self.queued.drain(..))
-            .chain(self.isolated.take())
+            .chain(self.background.take())
             .collect()
     }
 }
@@ -1035,7 +1035,7 @@ async fn finish_in_flight(session: &SessionState, wait_limit: Option<Duration>) 
     loop {
         let settled = {
             let pending = session.pending.lock_unpoisoned();
-            if pending.operation.is_none() && pending.isolated.is_none() {
+            if pending.operation.is_none() && pending.background.is_none() {
                 break;
             }
             pending.settled.listen()
@@ -1423,8 +1423,8 @@ async fn run_dispatch(
         InputDispatch::Dispatched(CommandOutcome::AgentTurn(turn)) => {
             send_command_turn(session, id, turn, admission).await
         }
-        InputDispatch::Dispatched(CommandOutcome::IsolatedTurn(turn)) => {
-            send_isolated_turn(session, &srv.out_tx, id, turn, admission)
+        InputDispatch::Dispatched(CommandOutcome::Background(command)) => {
+            send_background_command(session, &srv.out_tx, id, command, admission)
         }
         InputDispatch::Dispatched(CommandOutcome::ManualCompaction(instructions)) => {
             send_manual_compaction(session, &srv.out_tx, id, instructions, admission).await
@@ -1660,7 +1660,7 @@ fn handle_notification(srv: &Server, method: &str, raw: &Value) {
                         .operation
                         .iter_mut()
                         .chain(&mut pending.queued)
-                        .chain(&mut pending.isolated)
+                        .chain(&mut pending.background)
                         .filter_map(PendingOperation::start_cancelling)
                         .collect();
                     pending.cancelling_continuations.clear();

@@ -166,11 +166,6 @@ pub fn activation(agent: AgentId, incarnation: Incarnation) -> AgentIncarnation 
     agent_incarnation(agent, incarnation)
 }
 
-/// The text and the images of a question that a worker hands on.
-pub fn question(blocks: Vec<ContentBlock>) -> Result<(String, Vec<ImageSource>), String> {
-    agent_input(blocks, None).map(|input| (input.message, input.images))
-}
-
 pub(crate) fn wire_content(text: String, images: Vec<ImageSource>) -> Vec<ContentBlock> {
     let text = (!text.is_empty()).then_some(ContentBlock::Text { text });
     let images = images.into_iter().map(|image| ContentBlock::Image {

@@ -1,4 +1,6 @@
+use super::input_demand::{keys_in, open_popup};
 use super::*;
+use crate::app::view::QUESTION_WAITS;
 use makima_lua::{Answered, AskNews};
 use serde_json::from_str;
 use test_case::test_case;
@@ -90,6 +92,26 @@ fn an_own_answer_takes_typed_and_pasted_text() {
     press(&mut app, &[KeyCode::Char('!'), KeyCode::Enter]);
     assert_eq!(answer_to(&pending), json!({ "answers": [["by hand!"]] }));
     assert_eq!(app.input_box.buffer.value(), "", "the form took it all");
+}
+
+/// Esc and Enter are for the window that the user is in.
+#[test]
+fn a_question_waits_until_the_focused_popup_closes() {
+    let mut app = test_app();
+    let (popup_events, popup) = open_popup(&mut app);
+    let pending = ask_colour(&mut app, false);
+    assert!(app.take_pending_bell(), "the user may be away");
+    idle_tick(&mut app);
+    assert!(!app.question_active() && app.awaiting_input());
+    find(&mut app, QUESTION_WAITS);
+    press(&mut app, &[KeyCode::Esc]);
+    assert_eq!(keys_in(&popup_events), 1);
+    assert!(pending.is_empty());
+
+    popup.send(makima_lua::WinCommand::Close).unwrap();
+    let _ = app.tick();
+    assert!(app.question_active());
+    find(&mut app, QUESTION);
 }
 
 #[test]

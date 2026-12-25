@@ -74,8 +74,6 @@ fn reset_session_clears_plan() {
     app.queue_and_notify(queued_msg("q"));
     app.queue.set_focus_at(0);
     app.help_modal.toggle();
-    let (_tx, rx) = flume::bounded::<makima_lua::AsideNews>(1);
-    app.btw_modal.open("q", rx);
     let old_id = app.session_projection().id;
     let old_target = app.selected_activation();
     let actions = app.reset_session();
@@ -88,7 +86,6 @@ fn reset_session_clears_plan() {
     assert_eq!(app.chats[0].context_size, 1000);
     assert!(!app.queue.is_empty());
     assert!(app.help_modal.is_open());
-    assert!(app.btw_modal.is_open());
 }
 
 #[test]

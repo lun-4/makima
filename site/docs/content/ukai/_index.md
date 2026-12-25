@@ -104,7 +104,7 @@ A thread stays on its machine and in its project for good. The row at the top sa
 
 ## In a thread
 
-A thread looks like a session of `makima`, with the commands, permissions and plugin windows you know. Plugins and keymaps are those of the machine it runs on, and so are the files behind `@`. `!` runs a shell command there, `/btw` asks something beside the conversation, and `/login` logs that machine in.
+A thread looks like a session of `makima`, with the commands, permissions and plugin windows you know. Plugins and keymaps are those of the machine it runs on, and so are the files behind `@`. `!` runs a shell command there, `/btw` [asks something beside the conversation](/docs/agent-work/#isolated-questions), and `/login` logs that machine in.
 
 | Key | |
 |---|---|
@@ -213,7 +213,7 @@ A few things to know about it:
 - The phone needs a relay, so it does not work with `--relay off`. The relay sees who talks to whom and how much, but not what.
 - If the browser's data is deleted, the key is gone too, and so is what you did not send. Revoke the old entry and scan a new code.
 
-There is also an app for Android. It is an experiment, and you [build it yourself](https://github.com/lun-4/makima/blob/mistress/android/README.md). It scans the same code, needs no web server, and treats your messages as the web client does. It does not show the windows and pickers of plugins.
+There is also an app for Android. It is an experiment, and you [build it yourself](https://github.com/lun-4/makima/blob/mistress/android/README.md). It scans the same code, needs no web server, and treats your messages as the web client does. It does not show the windows and pickers of plugins. A command that knows this answers in text, as `/btw` does.
 
 ## What it does not do
 

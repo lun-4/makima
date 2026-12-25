@@ -22,7 +22,7 @@ use makima_agent::tools::ToolRegistry;
 use makima_agent::types::{ActorWorkIdentity, ActorWorkKind};
 use makima_agent::{AgentId, AgentMode, DoneReason, EventSender, ModeId, ToolOutput};
 use makima_agent::{TurnCancellationReason, TurnOutcome};
-use makima_commands::TargetCapabilities;
+use makima_commands::{CommandError, TargetCapabilities};
 use makima_config::ToolKey;
 use makima_domain::{
     Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch, Post, PostLevel, StoredThinking,
@@ -56,7 +56,7 @@ use super::*;
 use makima_agent::mcp::config::RawTransport;
 use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, UNKNOWN_SERVER_ERR};
 use makima_agent::session::SessionEventPump;
-use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
+use makima_agent::test_util::{GateCall, HANG_GUARD, TINY_PNG, gated_writer};
 use makima_agent::types::AgentEvent;
 use makima_agent::{AgentInput, CompactionStatus, ImageSource, McpPromptRef, TurnFailureKind};
 use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError};
@@ -152,8 +152,6 @@ const TEST_AUTH_STATUS: u16 = 401;
 const SAVE_FAILED: &str = "save failed";
 const COMPACTED_HISTORY: &str = "compacted history";
 const STANDALONE_FAILURE: &str = "standalone compaction failed";
-const TINY_PNG: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYIIA";
 
 /// A prompt from start to its dispatched command's outcome, the way the
 /// input loop drives it.
@@ -645,7 +643,8 @@ impl makima_providers::provider::Provider for EndTurnProvider {
 struct ParkedProvider {
     requests: Sender<Message>,
     release: Receiver<Result<(), AgentError>>,
-    isolated_release: Option<Receiver<Result<(), AgentError>>>,
+    /// Answers a temporary agent's requests apart from the root's.
+    temporary_release: Option<Receiver<Result<(), AgentError>>>,
 }
 
 impl makima_providers::provider::Provider for ParkedProvider {
@@ -673,8 +672,8 @@ impl makima_providers::provider::Provider for ParkedProvider {
                 .unwrap_or_default();
             let _ = self.requests.send(asked);
             let release = match invocation.purpose {
-                InvocationPurpose::Isolated => {
-                    self.isolated_release.as_ref().unwrap_or(&self.release)
+                InvocationPurpose::Temporary => {
+                    self.temporary_release.as_ref().unwrap_or(&self.release)
                 }
                 _ => &self.release,
             };
@@ -994,7 +993,10 @@ fn spawn_test_providers(provider: Arc<dyn Provider>) -> Arc<ProviderRegistry> {
         vec![RegisteredProvider {
             id: model.provider.clone(),
             display_name: model.provider,
-            models: vec![ModelInfo::id_only(model.id.to_string())],
+            models: vec![ModelInfo {
+                supports_vision: Some(true),
+                ..ModelInfo::id_only(model.id.to_string())
+            }],
             backend: Arc::new(FixedProviderBackend(provider)),
             auth: AuthSpec::default(),
             docs: None,
@@ -1062,7 +1064,7 @@ fn acp_install_binds_permissions_before_first_config_request(resumed: bool) {
         let providers = spawn_test_providers(Arc::new(ParkedProvider {
             requests,
             release,
-            isolated_release: None,
+            temporary_release: None,
         }));
         let mut params = test_params(
             providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
@@ -1164,7 +1166,7 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
         let providers = spawn_test_providers(Arc::new(ParkedProvider {
             requests,
             release: permits,
-            isolated_release: None,
+            temporary_release: None,
         }));
         let mut params = test_params(
             providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
@@ -1586,7 +1588,7 @@ fn only_a_restored_message_is_sent_to_the_client() {
         let providers = spawn_test_providers(Arc::new(ParkedProvider {
             requests,
             release: permits,
-            isolated_release: None,
+            temporary_release: None,
         }));
         let mut params = test_params(
             providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
@@ -1837,7 +1839,7 @@ fn server_awaiting_answer_with_checkpoint(
             >,
     >,
 ) -> (Server, PendingAnswer, Receiver<Value>, RootTurns) {
-    server_with_parked_provider(checkpoint, None, Vec::new())
+    server_with_parked_provider(checkpoint, Vec::new())
 }
 
 /// [`server_awaiting_answer_with_checkpoint`] over a history that holds
@@ -1858,7 +1860,6 @@ fn server_with_answered_history(
     };
     server_with_parked_provider(
         checkpoint,
-        None,
         vec![Message::user(SEEDED_QUESTION.into()), answer],
     )
 }
@@ -1869,7 +1870,6 @@ fn server_with_parked_provider(
                 makima_agent::session::coordinator::SessionCheckpoint,
             >,
     >,
-    isolated_release: Option<Receiver<Result<(), AgentError>>>,
     history: Vec<Message>,
 ) -> (Server, PendingAnswer, Receiver<Value>, RootTurns) {
     let (out_tx, out_rx) = flume::unbounded();
@@ -1878,7 +1878,7 @@ fn server_with_parked_provider(
     let provider: Arc<dyn makima_providers::provider::Provider> = Arc::new(ParkedProvider {
         requests,
         release: released,
-        isolated_release,
+        temporary_release: None,
     });
     let prepared = Arc::clone(&provider);
     let catalog = ModelCatalog::default();
@@ -2376,7 +2376,7 @@ fn operation_is_removed_before_response() {
 }
 
 #[test]
-fn primary_terminal_cannot_finish_isolated_operation() {
+fn primary_terminal_cannot_finish_local_operation() {
     let pending = Arc::new(Mutex::new(Pending {
         operation: Some(PendingOperation {
             id: 9,
@@ -5081,7 +5081,7 @@ fn available_command_projection_tracks_registry_generation() {
             .iter()
             .map(|command| command.name.as_str())
             .collect::<Vec<_>>(),
-        ["compact", "model", "cd", "btw", "yolo", "fast", "workflow"]
+        ["compact", "model", "cd", "yolo", "fast", "workflow"]
     );
 
     let producer = registry.create_producer(makima_commands::ProducerPrecedence::Plugin);
@@ -5495,7 +5495,6 @@ fn cancel_during_pre_turn_compaction_keeps_joined_prompt() {
         };
         let (mut srv, _, _out_rx, turns) = server_with_parked_provider(
             successful_checkpoint(),
-            None,
             vec![Message::user(SEEDED_QUESTION.into()), oversized],
         );
         let session = srv.session.as_ref().unwrap();
@@ -5631,161 +5630,208 @@ fn compact_tool_progress_failure_sequence() {
     });
 }
 
-async fn next_btw_tool_call(out: &Receiver<Value>, status: &str, text: &str) -> Value {
-    let frame = within(out.recv_async(), "missing /btw tool call")
-        .await
-        .unwrap();
-    let update = &frame["params"]["update"];
-    assert_eq!(update["sessionUpdate"], "tool_call");
-    assert_eq!(update["title"], format!("/btw: {BTW_QUESTION}"));
-    assert_eq!(update["kind"], "think");
-    assert_eq!(update["status"], status);
-    assert_eq!(
-        update["content"],
-        serde_json::json!([
-            {"type": "content", "content": {"type": "text", "text": text}}
-        ])
-    );
-    assert!(
-        update["toolCallId"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty())
-    );
-    update["toolCallId"].clone()
+/// A session as the server opens it, with the bundled `/btw`.
+struct BtwServer {
+    srv: Server,
+    out: Receiver<Value>,
+    turns: RootTurns,
+    storage: StateDir,
+    _directory: TempDir,
+    _host: PluginHost,
 }
 
-#[test]
-fn btw_tool_call_is_separate_from_primary_chunks() {
-    const PRIMARY_ID: i64 = 30;
-    const PRIMARY_TOOL_ID: &str = "primary-tool";
-    const PRIMARY_TOOL_NAME: &str = "read";
-    const FIRST_CHUNK: &str = "primary one";
-    const SECOND_CHUNK: &str = "primary two";
-
-    smol::block_on(async {
-        let (release, released) = flume::bounded(1);
-        let (mut srv, _, out, turns) =
-            server_with_parked_provider(successful_checkpoint(), Some(released), Vec::new());
-        attach_parked_event_pump(&mut srv);
-        park_elicitation_turn(&mut srv, &turns, PRIMARY_ID).await;
-        let send = |srv: &Server, event| {
-            let session = srv.session.as_ref().unwrap();
-            let identity = parked_turn_identity(session, &turns);
-            session
-                .command_root
-                .template
-                .event_tx
-                .send_envelope(Envelope {
-                    event,
-                    subagent: None,
-                    identity: Some(identity),
-                })
-                .unwrap();
+impl BtwServer {
+    async fn open(temporary_release: Option<Receiver<Result<(), AgentError>>>) -> Self {
+        let directory = TempDir::new().unwrap();
+        let mut host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+        host.load_builtin("btw");
+        let (requests, received) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        let providers = spawn_test_providers(Arc::new(ParkedProvider {
+            requests,
+            release: released,
+            temporary_release,
+        }));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            directory.path().to_path_buf(),
+        );
+        params.providers = providers;
+        params.command_registry = host.command_registry();
+        params.lua_event_handle = host.event_handle();
+        let (out_tx, out) = flume::unbounded();
+        let mut srv = Server {
+            out_tx,
+            catalog: ModelCatalog::default(),
+            session: None,
+            elicitation: true,
+            supports_boolean: false,
+            lua_event_handle: host.event_handle(),
+            dispatch: None,
         };
-        let assert_chunk = |text| {
-            let out = &out;
-            async move {
-                let frame = within(out.recv_async(), "missing primary chunk")
-                    .await
-                    .unwrap();
-                let update = &frame["params"]["update"];
-                assert_eq!(update["sessionUpdate"], "agent_message_chunk");
-                assert_eq!(update["content"]["text"], text);
-            }
-        };
-        send(
-            &srv,
-            AgentEvent::ToolPending {
-                call: PRIMARY_TOOL_ID.into(),
-                name: PRIMARY_TOOL_NAME.into(),
-            },
-        );
-        let primary_tool = within(out.recv_async(), "missing primary tool call")
-            .await
-            .unwrap();
-        assert_eq!(
-            primary_tool["params"]["update"]["toolCallId"],
-            PRIMARY_TOOL_ID
-        );
-        send(
-            &srv,
-            AgentEvent::TextDelta {
-                text: FIRST_CHUNK.into(),
-            },
-        );
-        assert_chunk(FIRST_CHUNK).await;
-
-        dispatch_prompt(
+        new_session(
             &mut srv,
+            &serde_json::json!({ "params": { "cwd": directory.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await
+        .unwrap();
+        let actor = srv.session.as_ref().unwrap().handle.root().actor().unwrap();
+        Self {
+            srv,
+            out,
+            turns: RootTurns {
+                actor,
+                requests: received,
+                release,
+                compaction: None,
+                storage: None,
+            },
+            storage: params.storage,
+            _directory: directory,
+            _host: host,
+        }
+    }
+
+    /// Dispatches {BTW_PROMPT}, and returns the question as its provider got it.
+    async fn ask(&mut self, image: bool) -> Message {
+        dispatch_prompt(
+            &mut self.srv,
             BTW_PROMPT,
-            true,
+            image,
             &RequestId::Number(BTW_PROMPT_ID),
         )
         .await
         .unwrap();
-        let asked = turns.next().await;
+        let asked = self.turns.next().await;
         assert!(text_of(&asked).ends_with(BTW_QUESTION), "{asked:?}");
-        assert_eq!(images_of(&asked).len(), 1);
-        release.send(Ok(())).unwrap();
-        assert_ne!(
-            next_btw_tool_call(&out, COMPLETED, PARKED_REPLY).await,
-            PRIMARY_TOOL_ID
-        );
-        assert_btw_terminal(&out, END_TURN).await;
+        assert_eq!(images_of(&asked).len(), usize::from(image));
+        asked
+    }
 
-        send(
-            &srv,
-            AgentEvent::TextDelta {
-                text: SECOND_CHUNK.into(),
-            },
-        );
-        assert_chunk(SECOND_CHUNK).await;
-        assert!(out.is_empty());
-        turns.release();
+    /// The next frame must be the finished tool call of `/btw`, which is
+    /// returned.
+    async fn assert_tool_call(&self, status: &str, text: &str) -> Value {
+        let frame = within(self.out.recv_async(), "missing /btw tool call")
+            .await
+            .unwrap();
+        let update = &frame["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "tool_call");
+        assert_eq!(update["title"], format!("/btw: {BTW_QUESTION}"));
+        assert_eq!(update["kind"], "think");
+        assert_eq!(update["status"], status);
         assert_eq!(
-            prompt_terminal(&out, PRIMARY_ID).await["result"]["stopReason"],
-            END_TURN
+            update["content"],
+            serde_json::json!([
+                {"type": "content", "content": {"type": "text", "text": text}}
+            ])
         );
-        close_session(&mut srv).await;
-    });
+        assert!(
+            update["toolCallId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        update.clone()
+    }
+
+    /// The next frame must be the response to the `/btw` prompt.
+    async fn terminal(&self) -> Value {
+        let terminal = within(self.out.recv_async(), "missing /btw prompt response")
+            .await
+            .unwrap();
+        assert_eq!(terminal["id"], BTW_PROMPT_ID);
+        terminal
+    }
+
+    /// Closes the session, and returns the texts of the conversation it saved.
+    async fn close(mut self) -> Vec<String> {
+        let id = self.srv.session.as_ref().unwrap().handle.session_id.id();
+        close_session(&mut self.srv).await;
+        StoredSession::load(id, &self.storage)
+            .unwrap()
+            .messages()
+            .iter()
+            .map(text_of)
+            .collect()
+    }
 }
 
-async fn assert_btw_terminal(out: &Receiver<Value>, stop_reason: &str) {
-    let terminal = within(out.recv_async(), "missing /btw prompt response")
-        .await
-        .unwrap();
-    assert_eq!(terminal["id"], BTW_PROMPT_ID);
-    assert_eq!(terminal["result"]["stopReason"], stop_reason);
+/// The answer comes as a tool call of its own while the turn runs, and only
+/// the turn enters the conversation. It is no call of the turn, nor under one.
+#[test]
+fn btw_answers_with_an_image_beside_a_turn() {
+    const TURN_CALL: &str = "call-of-the-turn";
+    smol::block_on(async {
+        let (release, released) = flume::bounded(1);
+        let mut server = BtwServer::open(Some(released)).await;
+        park_elicitation_turn(&mut server.srv, &server.turns, ELICITATION_PROMPT_ID).await;
+        let session = server.srv.session.as_ref().unwrap();
+        let pending = Envelope {
+            event: AgentEvent::ToolPending {
+                call: TURN_CALL.into(),
+                name: "read".into(),
+            },
+            subagent: None,
+            identity: Some(parked_turn_identity(session, &server.turns)),
+        };
+        let events = &session.command_root.template.event_tx;
+        events.send_envelope(pending).unwrap();
+        let turn_call = within(server.out.recv_async(), "missing the call of the turn")
+            .await
+            .unwrap();
+        assert_eq!(turn_call["params"]["update"]["toolCallId"], TURN_CALL);
+
+        server.ask(true).await;
+        release.send(Ok(())).unwrap();
+        let btw_call = server.assert_tool_call(COMPLETED, PARKED_REPLY).await;
+        assert_ne!(btw_call["toolCallId"], TURN_CALL);
+        assert!(btw_call["_meta"].is_null(), "{btw_call}");
+        assert_eq!(server.terminal().await["result"]["stopReason"], END_TURN);
+        assert!(server.out.is_empty());
+
+        server.turns.release();
+        let mut chunks = Vec::new();
+        let terminal = within(
+            async {
+                loop {
+                    let frame = server.out.recv_async().await.unwrap();
+                    let update = &frame["params"]["update"];
+                    assert_ne!(update["sessionUpdate"], "tool_call");
+                    if update["sessionUpdate"] == "agent_message_chunk" {
+                        chunks.push(update["content"]["text"].clone());
+                    }
+                    if frame["id"] == ELICITATION_PROMPT_ID {
+                        return frame;
+                    }
+                }
+            },
+            "the turn never ended",
+        )
+        .await;
+        assert_eq!(terminal["result"]["stopReason"], END_TURN);
+        assert_eq!(chunks, [PARKED_REPLY]);
+        assert_eq!(server.close().await, [ELICITATION_PROMPT, PARKED_REPLY]);
+    });
 }
 
 #[test]
 fn btw_finishes_during_later_elicitation() {
     smol::block_on(async {
         let (release, released) = flume::bounded(1);
-        let (mut srv, _, out, turns) =
-            server_with_parked_provider(successful_checkpoint(), Some(released), Vec::new());
-        attach_parked_event_pump(&mut srv);
-        dispatch_prompt(
-            &mut srv,
-            BTW_PROMPT,
-            false,
-            &RequestId::Number(BTW_PROMPT_ID),
-        )
-        .await
-        .unwrap();
-        turns.next().await;
-        assert!(turns.actor.latest_ticket().is_none());
-        park_elicitation_turn(&mut srv, &turns, NEXT_ELICITATION_PROMPT_ID).await;
-        let (ask_id, answer) = request_elicitation(&srv, &out, &turns).await;
+        let mut server = BtwServer::open(Some(released)).await;
+        server.ask(false).await;
+        assert!(server.turns.actor.latest_ticket().is_none());
+        park_elicitation_turn(&mut server.srv, &server.turns, NEXT_ELICITATION_PROMPT_ID).await;
+        let (ask_id, answer) = request_elicitation(&server.srv, &server.out, &server.turns).await;
 
         release.send(Ok(())).unwrap();
-        next_btw_tool_call(&out, COMPLETED, PARKED_REPLY).await;
-        assert_btw_terminal(&out, END_TURN).await;
-        assert!(session_elicitations_contain(&srv, ask_id));
-        assert!(out.is_empty());
+        server.assert_tool_call(COMPLETED, PARKED_REPLY).await;
+        assert_eq!(server.terminal().await["result"]["stopReason"], END_TURN);
+        assert!(session_elicitations_contain(&server.srv, ask_id));
+        assert!(server.out.is_empty());
 
         handle_incoming_response(
-            &srv,
+            &server.srv,
             &serde_json::json!({ "id": ask_id, "result": { "action": "decline" } }),
         );
         assert_eq!(
@@ -5794,50 +5840,54 @@ fn btw_finishes_during_later_elicitation() {
                 .unwrap(),
             elicitation::DISMISSED
         );
-        turns.release();
+        server.turns.release();
         assert_eq!(
-            prompt_terminal(&out, NEXT_ELICITATION_PROMPT_ID).await["result"]["stopReason"],
+            prompt_terminal(&server.out, NEXT_ELICITATION_PROMPT_ID).await["result"]["stopReason"],
             END_TURN
         );
-        close_session(&mut srv).await;
+        server.close().await;
     });
 }
 
-#[test_case(false ; "failure")]
-#[test_case(true ; "cancellation")]
-fn btw_unsuccessful_terminal(cancel: bool) {
-    const PROVIDER_ERROR: &str = "isolated provider failed";
+enum BtwEnd {
+    ProviderError,
+    Cancel,
+    Close,
+}
+
+#[test_case(BtwEnd::ProviderError ; "failure")]
+#[test_case(BtwEnd::Cancel ; "cancellation")]
+#[test_case(BtwEnd::Close ; "session_close")]
+fn btw_unsuccessful_terminal(end: BtwEnd) {
+    const PROVIDER_ERROR: &str = "side question failed";
 
     smol::block_on(async {
-        let (mut srv, _, out, turns) = server_awaiting_answer();
-        dispatch_prompt(
-            &mut srv,
-            BTW_PROMPT,
-            false,
-            &RequestId::Number(BTW_PROMPT_ID),
-        )
-        .await
-        .unwrap();
-        turns.next().await;
-        if cancel {
-            cancel_elicitation_turn(&srv);
-            assert_btw_terminal(&out, CANCELLED).await;
-        } else {
-            turns
-                .release
-                .send(Err(AgentError::Config {
-                    message: PROVIDER_ERROR.into(),
-                }))
-                .unwrap();
-            next_btw_tool_call(&out, FAILED, PROVIDER_ERROR).await;
-            let terminal = within(out.recv_async(), "missing /btw error response")
-                .await
-                .unwrap();
-            assert_eq!(terminal["id"], BTW_PROMPT_ID);
-            assert_eq!(terminal["error"]["data"], PROVIDER_ERROR);
+        let error = CommandError::Producer(PROVIDER_ERROR.into()).to_string();
+        let mut server = BtwServer::open(None).await;
+        server.ask(false).await;
+        match end {
+            BtwEnd::ProviderError => {
+                server
+                    .turns
+                    .release
+                    .send(Err(AgentError::Config {
+                        message: PROVIDER_ERROR.into(),
+                    }))
+                    .unwrap();
+                server.assert_tool_call(FAILED, &error).await;
+                assert_eq!(server.terminal().await["error"]["data"], error);
+            }
+            BtwEnd::Cancel => {
+                cancel_elicitation_turn(&server.srv);
+                assert_eq!(server.terminal().await["result"]["stopReason"], CANCELLED);
+            }
+            BtwEnd::Close => {
+                close_session(&mut server.srv).await;
+                assert_eq!(server.terminal().await["result"]["stopReason"], CANCELLED);
+            }
         }
-        assert!(out.is_empty());
-        close_session(&mut srv).await;
+        assert!(server.out.is_empty());
+        close_session(&mut server.srv).await;
     });
 }
 
@@ -6185,7 +6235,7 @@ fn prompt_immediately_after_new_session_is_queued() {
         let providers = spawn_test_providers(Arc::new(ParkedProvider {
             requests,
             release,
-            isolated_release: None,
+            temporary_release: None,
         }));
         let mut params = test_params(
             providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
@@ -7074,21 +7124,21 @@ fn completed_lua_slash_prompt_returns_without_agent_input() {
 }
 
 #[test]
-fn portable_bare_btw_is_rejected_by_registry() {
-    let (mut srv, _, _, turns) = server_awaiting_answer();
-    let error = smol::block_on(dispatch_prompt(
-        &mut srv,
-        "/btw",
-        false,
-        &RequestId::Number(4),
-    ))
-    .unwrap_err();
-    assert_eq!(error.code, AcpError::invalid_params().code);
-    assert_eq!(
-        error.message,
-        "invalid typed arguments for /btw: raw arguments are required"
-    );
-    turns.assert_untouched();
+fn bare_btw_is_rejected_by_registry() {
+    smol::block_on(async {
+        let mut server = BtwServer::open(None).await;
+        let id = RequestId::Number(BTW_PROMPT_ID);
+        let error = dispatch_prompt(&mut server.srv, "/btw", false, &id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, AcpError::invalid_params().code);
+        assert_eq!(
+            error.message,
+            "invalid typed arguments for /btw: raw arguments are required"
+        );
+        server.turns.assert_untouched();
+        close_session(&mut server.srv).await;
+    });
 }
 
 #[test]
@@ -7824,7 +7874,7 @@ fn provider_auth_failure_returns_auth_required_for_its_prompt() {
         let providers = spawn_test_providers(Arc::new(ParkedProvider {
             requests,
             release: permits,
-            isolated_release: None,
+            temporary_release: None,
         }));
         let mut params = test_params(
             providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),

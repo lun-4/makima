@@ -1,6 +1,5 @@
 pub(crate) mod arg_completion;
 pub(crate) mod bar;
-pub(crate) mod btw_modal;
 pub(crate) mod code_view;
 mod coherent_completion;
 pub mod command;
@@ -47,7 +46,6 @@ use makima_agent::{AgentId, BufferSnapshot, PostLevel, SharedBuf, ToolInput, Too
 use makima_domain::calls::ChildCalls;
 use makima_domain::id::MakimaId;
 use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
-use makima_storage::now_millis;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
@@ -194,7 +192,6 @@ pub enum Action {
     },
     EditPlan(AgentId),
     EditInputInEditor,
-    Btw(String, Vec<ImageSource>),
     Bell,
     Suspend,
 }
@@ -249,24 +246,6 @@ impl PartialEq for Status {
                 | (Self::Streaming, Self::Streaming)
                 | (Self::Error { .. }, Self::Error { .. })
         )
-    }
-}
-
-pub struct RetryInfo {
-    pub attempt: u32,
-    pub message: String,
-    /// The deadline as unix milliseconds, taken once so every view of it
-    /// agrees.
-    pub deadline_ms: u64,
-}
-
-impl RetryInfo {
-    pub fn new(attempt: u32, message: String, delay: Duration) -> Self {
-        Self {
-            attempt,
-            message,
-            deadline_ms: now_millis() + delay.as_millis() as u64,
-        }
     }
 }
 

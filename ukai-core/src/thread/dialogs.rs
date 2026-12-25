@@ -1,6 +1,6 @@
 //! What the core itself has open between the user and the worker, as one
 //! [`Dialog`](crate::view::Dialog) at a time: going back to an earlier prompt, a plan that waits for
-//! the user, a question beside the conversation, a login, and the MCP servers.
+//! the user, a login, and the MCP servers.
 //!
 //! ```text
 //! Rewind: SESSION_WAKE --> REWIND --> choose -- REWIND_COMMIT --> the prompt is in the field again
@@ -15,8 +15,8 @@
 use std::mem;
 
 use makima_protocol::method::{
-    ASIDE, ASIDE_CANCEL, LOGIN, LOGIN_ANSWER, LOGIN_CANCEL, MCP_TOGGLE, MODELS_REFRESH,
-    PLAN_APPROVE, PLAN_APPROVE_CANCEL, PLAN_EDIT, PLAN_READ, REWIND, REWIND_CANCEL, REWIND_COMMIT,
+    LOGIN, LOGIN_ANSWER, LOGIN_CANCEL, MCP_TOGGLE, MODELS_REFRESH, PLAN_APPROVE,
+    PLAN_APPROVE_CANCEL, PLAN_EDIT, PLAN_READ, REWIND, REWIND_CANCEL, REWIND_COMMIT,
     SESSION_CONFIGURE, SESSION_PLAN, SESSION_WAKE,
 };
 use serde::Serialize;
@@ -30,9 +30,8 @@ use crate::{
     values::Raw,
     view::{Dialog, DialogField, DialogKind, DialogOption, Notice, Place, ThreadPart},
     wire::{
-        Approval, AsideNews, AsideReport, Failure, GoBack, LoginNews, LoginNotice, LoginPrompt,
-        LoginReport, ModelName, Offer, PlanEntry, PlanText, Rewound, Server, ServerStatus, Servers,
-        TextBlock,
+        Approval, Failure, GoBack, LoginNews, LoginNotice, LoginPrompt, LoginReport, ModelName,
+        Offer, PlanEntry, PlanText, Rewound, Server, ServerStatus, Servers,
     },
 };
 
@@ -74,7 +73,6 @@ pub(crate) enum Asked {
     Rewound,
     Plan(String),
     Approved(String),
-    Aside,
     /// The user is done with the plan of this agent.
     Edited(String),
     /// Only a failure is told.
@@ -113,12 +111,6 @@ enum Open {
     Rewind {
         offer: Option<Offer>,
         is_committed: bool,
-    },
-    Aside {
-        number: u64,
-        question: String,
-        answer: String,
-        is_over: bool,
     },
     Login {
         number: u64,
@@ -172,12 +164,10 @@ struct Params<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    aside: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     login: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval: Option<u64>,
-    /// The number of one of a login, or what the user asks.
+    /// The number of one of a login.
     #[serde(skip_serializing_if = "Option::is_none")]
     question: Option<&'a Raw>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -348,7 +338,7 @@ impl Dialogs {
         self.ask(method, params, about);
     }
 
-    /// The client picks one for each question, login and approval.
+    /// The client picks one for each login and approval.
     fn number(&mut self) -> u64 {
         self.last_number += 1;
         self.last_number
@@ -369,14 +359,6 @@ impl Dialogs {
                 is_committed: false,
                 ..
             }) => self.let_go(rewind),
-            Some(Open::Aside {
-                number,
-                is_over: false,
-                ..
-            }) => {
-                let aside = Some(number);
-                self.tell(ASIDE_CANCEL, Params { aside, ..nothing });
-            }
             Some(Open::Login { number, .. }) => {
                 let login = Some(number);
                 self.tell(LOGIN_CANCEL, Params { login, ..nothing });
@@ -413,55 +395,6 @@ impl Dialogs {
         if is_empty {
             out.notice(NOWHERE.to_owned(), false);
             self.close();
-        }
-    }
-
-    // A question beside the conversation
-
-    /// `question` is a list of `ContentBlock`.
-    pub(crate) fn aside(&mut self, agent: &str, incarnation: Option<&Raw>, question: &Raw) {
-        let blocks: Vec<TextBlock> = from_str(question.text()).unwrap_or_default();
-        let texts = blocks.into_iter().filter_map(|block| match block {
-            TextBlock::Text { text } => Some(text),
-            TextBlock::Unknown => None,
-        });
-        let number = self.number();
-        self.open(Open::Aside {
-            number,
-            question: texts.collect::<Vec<_>>().join("\n"),
-            answer: String::new(),
-            is_over: false,
-        });
-        let params = Params {
-            aside: Some(number),
-            agent: Some(agent),
-            incarnation,
-            question: Some(question),
-            ..Params::default()
-        };
-        self.ask(ASIDE, params, Asked::Aside);
-    }
-
-    /// `ASIDE_NEWS`.
-    pub(crate) fn hear_aside(&mut self, AsideReport { aside, news }: AsideReport) {
-        let Some(Open::Aside {
-            number,
-            answer,
-            is_over,
-            ..
-        }) = &mut self.open
-        else {
-            return;
-        };
-        if *number != aside {
-            return;
-        }
-        match news {
-            AsideNews::Text { text } => answer.push_str(&text),
-            AsideNews::Discard => answer.clear(),
-            AsideNews::Done => *is_over = true,
-            AsideNews::Error { message } => (*answer, *is_over) = (message, true),
-            AsideNews::Unknown => {}
         }
     }
 
@@ -810,12 +743,6 @@ impl Dialogs {
                             self.id += 1;
                         }
                     }
-                    Asked::Aside => {
-                        if matches!(self.open, Some(Open::Aside { .. })) {
-                            self.open = None;
-                            self.id += 1;
-                        }
-                    }
                     Asked::Approved(agent) => {
                         self.plan_of(agent.clone()).approval = None;
                     }
@@ -873,7 +800,7 @@ impl Dialogs {
                 self.id += 1;
             }
             Asked::Edited(agent) => self.plan_of(agent).is_asked = false,
-            Asked::Aside | Asked::Told => {}
+            Asked::Told => {}
         }
         None
     }
@@ -1016,7 +943,7 @@ impl Dialogs {
                     self.stage(Some(&model));
                 }
             }
-            Some(Open::Rewind { .. } | Open::Aside { .. }) => {}
+            Some(Open::Rewind { .. }) => {}
         }
     }
 
@@ -1062,16 +989,6 @@ impl Dialogs {
                     .map_or_else(Vec::new, options),
                 is_waiting: *is_committed || offer.is_none(),
                 ..dialog(DialogKind::Rewind, REWIND_TITLE)
-            },
-            Open::Aside {
-                question,
-                answer,
-                is_over,
-                ..
-            } => Dialog {
-                text: answer.clone(),
-                is_waiting: !is_over,
-                ..dialog(DialogKind::Aside, question)
             },
             Open::Login {
                 notes, url, asked, ..
@@ -1364,31 +1281,6 @@ mod tests {
         user.dialogs.follow(scene);
         let clears = user.labels().iter().any(|label| label.starts_with("Clear"));
         assert_eq!(clears, expected);
-    }
-
-    #[test]
-    fn a_question_beside_the_conversation_is_answered_bit_by_bit() {
-        let mut user = User::new();
-        let question = raw(&json!([{ "type": "text", "text": "why?" }]).to_string());
-        user.dialogs.aside(AGENT, None, &question);
-        assert_eq!(user.told()[0].0, ASIDE);
-        let mut hears = |aside: u64, news: Value| {
-            let report = json!({ "session_id": "session", "aside": aside, "news": news });
-            let report = from_str(&report.to_string()).unwrap();
-            user.dialogs.hear_aside(report);
-        };
-        hears(1, json!({ "type": "text", "text": "void" }));
-        hears(1, json!({ "type": "discard" }));
-        hears(1, json!({ "type": "text", "text": "Because" }));
-        hears(9, json!({ "type": "text", "text": "of another one" }));
-        let shown = user.sees().unwrap();
-        assert_eq!(
-            (shown.title.as_str(), shown.text.as_str()),
-            ("why?", "Because")
-        );
-        assert!(shown.is_waiting);
-        user.does(DialogAction::Close);
-        assert_eq!(user.told()[0].0, ASIDE_CANCEL);
     }
 
     fn login(user: &mut User, news: &Value) {

@@ -60,7 +60,7 @@ struct Window {
     events: flume::Receiver<WinEvent>,
     /// As the core told it last, without its lines.
     config: Value,
-    cursor: Option<usize>,
+    cursors: [Option<usize>; 2],
 }
 
 pub(super) struct PluginPicker {
@@ -221,7 +221,7 @@ impl Surfaces {
             patch,
             has_focus,
             lines,
-            cursor,
+            cursors,
         } = passed_on::window(state)?;
         let mut told: Value = serde_json::from_str(state)?;
         let told = told["config"].take();
@@ -244,15 +244,15 @@ impl Surfaces {
                 commands,
                 events,
                 config: told,
-                cursor: None,
+                cursors: [None; 2],
             };
             self.windows.insert(id, window);
         }
         if let Some(window) = self.windows.get_mut(&id)
-            && window.cursor != cursor
+            && window.cursors != cursors
         {
-            window.cursor = cursor;
-            if let Some(line) = cursor {
+            window.cursors = cursors;
+            for line in cursors.into_iter().flatten() {
                 let _ = window.commands.send(WinCommand::SetCursor(line));
             }
         }
@@ -315,10 +315,16 @@ pub(super) fn seen(id: u64, view: WinView) -> ThreadAction {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
+    use test_case::test_case;
 
     use super::*;
 
     const ID: u64 = 7;
+    /// The first window that is drawn.
+    const FLOAT: u32 = 0;
 
     fn surface(name: &str, state: Option<Value>) -> Surface {
         let state = state.map(|state| serde_json::from_str(&state.to_string()).unwrap());
@@ -341,6 +347,7 @@ mod tests {
             "buffer": { "version": 1, "lines": [{ "spans": [{ "text": "a window" }] }] },
             "size": null,
             "cursor": null,
+            "cursor_before": null,
         })
     }
 
@@ -375,6 +382,66 @@ mod tests {
         );
         surfaces.show(&surface(WINDOW, None));
         assert!(!surfaces.floats.is_open() && !surfaces.floats.handle_key(key));
+    }
+
+    /// A plugin puts the cursor on both ends of what it wants in sight, and hears where the user
+    /// goes from there.
+    #[test]
+    fn a_window_shows_the_rows_its_plugin_wants_until_the_user_scrolls() {
+        const ROWS: usize = 20;
+        let mut long = window("Long");
+        let row = json!({ "spans": [{ "text": "row" }] });
+        long["buffer"]["lines"] = json!(vec![row; ROWS]);
+        let mut surfaces = Surfaces::new();
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let mut show = |surfaces: &mut Surfaces, [before, now]: [usize; 2]| {
+            long["cursor_before"] = json!(before);
+            long["cursor"] = json!(now);
+            surfaces.show(&surface(WINDOW, Some(long.clone())));
+            terminal
+                .draw(|frame| {
+                    surfaces.floats.view(frame, frame.area());
+                })
+                .unwrap();
+            surfaces.floats.scroll_line(FLOAT)
+        };
+        // It is not known how high the window is before it was drawn.
+        show(&mut surfaces, [0, 0]);
+        assert_eq!(show(&mut surfaces, [16, 19]), Some(16));
+        assert_eq!(show(&mut surfaces, [15, 18]), Some(15));
+        surfaces.window_events();
+
+        surfaces.floats.scroll_window(FLOAT, 5);
+        let acts = surfaces.window_events();
+        assert_eq!(
+            acts,
+            [touch(WINDOW, ID, &json!({ "type": "scroll", "top": 11 }))]
+        );
+        assert_eq!(show(&mut surfaces, [15, 18]), Some(10));
+    }
+
+    #[test_case(true ; "that_wants_it")]
+    #[test_case(false ; "that_does_not")]
+    fn a_click_beside_a_window_closes_one(closes: bool) {
+        let mut state = window("One");
+        state["config"]["close_on_click_outside"] = json!(closes);
+        let mut surfaces = Surfaces::new();
+        surfaces.show(&surface(WINDOW, Some(state)));
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal
+            .draw(|frame| {
+                surfaces.floats.view(frame, frame.area());
+            })
+            .unwrap();
+        surfaces.window_events();
+        assert!(
+            !surfaces.floats.click_beside(Position::new(30, 10)),
+            "inside"
+        );
+        assert_eq!(surfaces.floats.click_beside(Position::new(59, 19)), closes);
+        let acts = surfaces.window_events();
+        assert_eq!(acts == [close(WINDOW, ID)], closes, "{acts:?}");
+        assert_eq!(surfaces.floats.is_open(), !closes);
     }
 
     #[test]

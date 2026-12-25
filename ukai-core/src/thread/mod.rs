@@ -50,7 +50,7 @@ use makima_protocol::{
     acp::{SESSION_CANCEL, SESSION_PROMPT},
     hello::PROTOCOL_VERSION,
     method::{
-        ANSWERED, APPEARANCE, ASIDE_NEWS, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
+        ANSWERED, APPEARANCE, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
         COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
         JOURNAL_START, LOGIN_NEWS, MCP_LIST, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE,
         REFERENCES_EXPAND, REFERENCES_LIST, SESSION_ADMITTED, SESSION_BACKGROUND,
@@ -111,6 +111,8 @@ const ALIVE_LIMIT: Duration = Duration::from_secs(4);
 const STOP_LIMIT: Duration = Duration::from_secs(30);
 const UNCONFIRMED: &str = "The machine did not confirm the stop";
 const IDLE: &str = "idle";
+/// How long a notice may be, in characters, that goes by itself.
+const READ_AT_ONCE: usize = 100;
 /// A message joins the turn that runs.
 const JOIN: &str = "join";
 const USER: &str = "user";
@@ -812,7 +814,10 @@ impl Thread {
             }
             COMMANDS_NEWS => {
                 match read::<CommandReport>(out, method, params).map(|report| report.news) {
-                    Some(CommandNews::Ran { outcome }) => self.ran(turn, composer, outcome),
+                    Some(CommandNews::Ran { outcome }) => self.ran(turn, outcome),
+                    Some(CommandNews::Replied { command, text }) => {
+                        self.reply_of(turn, format!("{command}\n\n{text}"), true);
+                    }
                     Some(CommandNews::Failed { message }) => out.notice(message, true),
                     Some(CommandNews::Unknown) | None => {}
                 }
@@ -825,11 +830,6 @@ impl Thread {
             MCP_LIST => {
                 if let Some(servers) = read(out, method, params) {
                     self.dialogs.have_servers(servers);
-                }
-            }
-            ASIDE_NEWS => {
-                if let Some(report) = read(out, method, params) {
-                    self.dialogs.hear_aside(report);
                 }
             }
             LOGIN_NEWS => {
@@ -918,10 +918,6 @@ impl Thread {
                     match wanted {
                         Wanted::Login => dialogs.log_in(),
                         Wanted::Servers => dialogs.show_servers(),
-                        Wanted::Question(question) => {
-                            let agent = self.journal.root().unwrap_or_default();
-                            dialogs.aside(agent, None, &question);
-                        }
                         Wanted::PlanToggled => dialogs.toggle_plan(out),
                         Wanted::PlanSubmitted(agent) => dialogs.show_plan(out, agent),
                         Wanted::PlanEdited => dialogs.edit_plan(out),
@@ -1031,19 +1027,26 @@ impl Thread {
     }
 
     /// What came of a command.
-    fn ran(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, outcome: CommandOutcome) {
+    fn ran(&self, turn: &mut Turn<'_>, outcome: CommandOutcome) {
         match outcome {
-            CommandOutcome::Text { text } => self.tell(turn, text, false),
-            CommandOutcome::Aside {
-                agent,
-                incarnation,
-                question,
-            } => {
-                self.dialogs.aside(&agent, incarnation.as_ref(), &question);
-                self.do_dialogs(turn, composer);
+            CommandOutcome::Text { text } => {
+                let is_long = text.contains('\n') || text.chars().count() > READ_AT_ONCE;
+                self.reply_of(turn, text, is_long);
             }
             CommandOutcome::Unknown => {}
         }
+    }
+
+    /// Shows what a command said. It is nowhere else, so what is not read at once stays until the
+    /// user closes it.
+    fn reply_of(&self, turn: &mut Turn<'_>, text: String, is_kept: bool) {
+        let thread = self.is_left.then(|| self.id.clone());
+        turn.out.tell(Notice {
+            text,
+            is_error: false,
+            thread,
+            is_kept,
+        });
     }
 
     fn hear_question(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, question: &Question) {
@@ -1152,7 +1155,7 @@ impl Thread {
             (About::Run { .. }, Ok(outcome)) => {
                 self.queue.answered(request);
                 if let Some(outcome) = read(turn.out, COMMANDS_RUN, &outcome) {
-                    self.ran(turn, composer, outcome);
+                    self.ran(turn, outcome);
                 }
             }
             (About::Run { is_known }, Err(failure)) => {
@@ -1639,6 +1642,7 @@ impl Thread {
             session_id: &self.id,
             agent: Some(agent.as_str()).filter(|agent| !agent.is_empty()),
             input: content(&message.pictures, &message.text),
+            text_only: !self.surfaces.shows_windows(),
         };
         let run = Call::new(COMMANDS_RUN, &run);
         let Some(request) = self.ask(turn, &run, About::Run { is_known }) else {

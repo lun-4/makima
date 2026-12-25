@@ -65,7 +65,6 @@ pub enum ScrollOwner {
     Input,
     Picker(PickerId),
     Help,
-    Btw,
     Float(u32),
     Question,
 }
@@ -83,7 +82,6 @@ pub enum CompletionGrid {
 pub enum Surface {
     Picker(PickerId),
     Help,
-    Btw,
     Permission,
     Question,
     Float(u32),

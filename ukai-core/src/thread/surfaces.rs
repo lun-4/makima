@@ -8,7 +8,7 @@
 //!
 //! | Name | `id` | State | Events, by `type` |
 //! |---|---|---|---|
-//! | `window` | its own | `config`, `focus`, `buffer`, `size`, `cursor`, the first four as in `WindowOpen` | a `WindowEvent` |
+//! | `window` | its own | `config`, `focus`, `buffer`, `size`, the first four as in `WindowOpen`, `cursor`, and where that was before, `cursor_before`: a screen brings both into sight, that one first | a `WindowEvent` |
 //! | `picker` | its own | a `ListPicker` | `change`, `choice`, `delete` with an `index`, and `close` |
 //! | `menu` | 0 | `action`, a `BuiltinAction` or one of [`Screen::own_menus`](crate::Screen::own_menus), its `anchor`, and the `name` of a theme | `close` |
 //! | `splash` | 0 | a `BufferSnapshot`, while there is one | `show` with `width`, `height` and `elapsed_secs`, and `hide` |
@@ -166,8 +166,6 @@ pub(crate) enum Todo {
 pub(crate) enum Wanted {
     Login,
     Servers,
-    /// Beside the conversation.
-    Question(Raw),
     PlanToggled,
     /// By this agent, or by the one on screen.
     PlanSubmitted(Option<String>),
@@ -186,6 +184,8 @@ struct Window {
     buffer: Followed,
     size: Option<Raw>,
     cursor: Option<u64>,
+    /// Where it was before. A plugin moves it to both ends of what it wants in sight.
+    cursor_before: Option<u64>,
 }
 
 struct Picker {
@@ -296,6 +296,7 @@ struct WindowState<'a> {
     buffer: Option<Raw>,
     size: Option<&'a Raw>,
     cursor: Option<u64>,
+    cursor_before: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -502,6 +503,10 @@ impl Surfaces {
         }
     }
 
+    pub(crate) fn shows_windows(&self) -> bool {
+        self.is_rich
+    }
+
     /// After every call.
     pub(crate) fn take_todos(&mut self) -> Vec<Todo> {
         mem::take(&mut self.todos)
@@ -657,6 +662,7 @@ impl Surfaces {
             buffer,
             size: opened.size,
             cursor: None,
+            cursor_before: None,
         };
         self.windows.insert(opened.win, window);
     }
@@ -675,7 +681,7 @@ impl Surfaces {
                     }
                 }
             }
-            WindowCommand::Cursor { line } => window.cursor = Some(line),
+            WindowCommand::Cursor { line } => window.cursor_before = window.cursor.replace(line),
             WindowCommand::Visible { visible } => {
                 window.config.insert(VISIBLE.to_owned(), visible);
             }
@@ -907,11 +913,7 @@ impl Surfaces {
 
     /// What a command of the worker wants of the client that ran it.
     fn wish(&mut self, request: Raw, wish: CommandWish) {
-        let CommandWish {
-            kind,
-            name,
-            question,
-        } = wish;
+        let CommandWish { kind, name } = wish;
         let menu = match kind.as_str() {
             "open_model_picker" => Some(MODEL_PICKER),
             "open_tasks" => Some(TASKS),
@@ -920,12 +922,11 @@ impl Surfaces {
             _ => None,
         };
         let mut show = |wanted| self.todos.push(Todo::Dialog(wanted));
-        match (kind.as_str(), menu.filter(|_| self.is_rich), question) {
-            (_, Some(menu), _) => self.open_menu(menu, None, name.as_deref()),
+        match (kind.as_str(), menu.filter(|_| self.is_rich)) {
+            (_, Some(menu)) => self.open_menu(menu, None, name.as_deref()),
             ("reset_session", ..) => self.todos.push(Todo::NewThread),
             ("open_login_picker", ..) => show(Wanted::Login),
             ("open_mcp_picker", ..) => show(Wanted::Servers),
-            ("quick_question", _, Some(question)) => show(Wanted::Question(question)),
             ("theme_names", ..) => {
                 let names = json(&Names {
                     names: &self.themes,
@@ -1331,6 +1332,7 @@ impl Surfaces {
                 buffer: window.buffer.get().and_then(|buffer| buffer.styled()),
                 size: window.size.as_ref(),
                 cursor: window.cursor,
+                cursor_before: window.cursor_before,
             };
             ((WINDOW, *win), json(&state))
         });
@@ -1607,6 +1609,7 @@ mod tests {
             visible: true,
             needs_input: false,
             stack: false,
+            close_on_click_outside: true,
         }
     }
 
@@ -1714,7 +1717,9 @@ mod tests {
             WIN_COMMAND,
             &command(Command::SetVisible { visible: false }),
         );
-        worker.says(WIN_COMMAND, &command(Command::SetCursor { line: 2 }));
+        for line in [1, 2] {
+            worker.says(WIN_COMMAND, &command(Command::SetCursor { line }));
+        }
         let size = Size {
             width: 30,
             height: 4,
@@ -1734,8 +1739,8 @@ mod tests {
             to_value(snapshot(1, &["one", "it got k"])).unwrap()
         );
         assert_eq!(
-            (&shown["cursor"], &shown["size"]),
-            (&json!(2), &to_value(size).unwrap())
+            (&shown["cursor_before"], &shown["cursor"], &shown["size"]),
+            (&json!(1), &json!(2), &to_value(size).unwrap())
         );
 
         worker.says(WIN_COMMAND, &command(Command::Close));

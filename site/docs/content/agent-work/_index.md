@@ -80,7 +80,9 @@ If a turn fails, messages that had joined it stay in the conversation, and the n
 
 ## Isolated questions
 
-`/btw` asks a question using a snapshot of the selected agent's conversation. It can run while the agent is busy. It sends the same system prompt, tool list and options as the agent's last request, so the provider prompt cache covers the history. Tools are listed but never run: a call is answered with an error and the model is asked again, at most twice. It skips the message queue and leaves the conversation unchanged.
+`/btw` asks a question about the selected agent's conversation. It can run while the agent is busy, and then the question covers the running turn so far. A temporary fork of the agent answers it. The fork sends the same system prompt, tool list and options as the agent's last request, so the provider prompt cache covers the history. Tools are listed but never run: a call is answered with an error and the model is asked again, at most twice. The question skips the message queue and leaves the conversation unchanged. Its cost counts toward the agent and the session, not toward the running turn.
+
+When a request fails and is sent again, the TUI window says why and when, in the same words as the bottom bar. `Esc` closes the window and stops the retries.
 
 ## Focused controls
 

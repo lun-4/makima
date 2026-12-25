@@ -101,23 +101,22 @@ pub struct CommandRunParams {
     /// prompts the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown: Option<u64>,
+    /// The client shows no windows of plugins, so what a command has to say
+    /// should be its reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_only: bool,
 }
 
 /// A failed command answers with an error instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CommandOutcome {
+    /// Also of a command that goes on beside the conversation. What it replies
+    /// comes as [`CommandNews::Replied`].
     Completed,
     /// The command prompted the agent. All that comes of it comes later.
     Prompted {
         admission: Admission,
-    },
-    /// The client asks this next to the conversation, with
-    /// [`ASIDE`](crate::method::ASIDE).
-    Aside {
-        agent: AgentId,
-        incarnation: Incarnation,
-        question: Vec<ContentBlock>,
     },
     Text {
         text: String,
@@ -137,6 +136,12 @@ pub enum CommandNews {
     /// What came of a command that a plugin ran.
     Ran {
         outcome: CommandOutcome,
+    },
+    /// The reply of a command that went on beside the conversation.
+    Replied {
+        /// As the user ran it.
+        command: String,
+        text: String,
     },
     /// The root was switched to this model.
     ModelSelected {
@@ -182,9 +187,6 @@ pub enum FrontendRequest {
     ThemeNames,
     OpenMcpPicker,
     OpenLoginPicker,
-    QuickQuestion {
-        question: Vec<ContentBlock>,
-    },
     Exit,
     Reload,
     Trust,

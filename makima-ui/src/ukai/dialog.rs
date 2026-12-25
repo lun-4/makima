@@ -1,6 +1,6 @@
-//! What the core has open in a thread: a prompt to go back to, a plan, an answer beside the
-//! conversation, a login, MCP servers. Something to choose from is a picker, and the rest a box. A
-//! plan is below the conversation, which stays in sight.
+//! What the core has open in a thread: a prompt to go back to, a plan, a login, MCP servers.
+//! Something to choose from is a picker, and the rest a box. A plan is below the conversation, which
+//! stays in sight.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -184,9 +184,8 @@ impl Shown {
             self.input.handle_key(pressed);
             return None;
         }
-        // An answer that is still written is not closed by accident.
-        let is_read = !self.dialog.is_waiting || self.dialog.kind == DialogKind::Aside;
-        if is_read && matches!(pressed.code, KeyCode::Enter | KeyCode::Char(' ')) {
+        // What is still waited for is not closed by accident.
+        if !self.dialog.is_waiting && matches!(pressed.code, KeyCode::Enter | KeyCode::Char(' ')) {
             return self.act(DialogAction::Close);
         }
         self.scroll.handle_key(pressed);
@@ -318,20 +317,13 @@ impl Shown {
             return list.view(frame, area);
         }
         let t = theme::current();
-        let title = match self.dialog.kind {
-            DialogKind::Aside => " /btw ".to_owned(),
-            _ => format!(" {} ", self.dialog.title),
-        };
+        let title = format!(" {} ", self.dialog.title);
         let modal = Modal {
             title: &title,
             size: &mut WindowSize::new(WindowKind::Dialog),
         };
         let width = Modal::inner_width(area);
         let mut lines = Vec::new();
-        if self.dialog.kind == DialogKind::Aside {
-            let question = format!("Q: {}", self.dialog.title);
-            lines.extend([Line::styled(question, t.tool_dim), Line::default()]);
-        }
         lines.extend_from_slice(self.text.render_lines(width, theme));
         match &self.dialog.field {
             Some(field) => {

@@ -73,7 +73,7 @@ pub struct Notice {
     pub is_error: bool,
     /// The thread it is about, if that is not on screen.
     pub thread: Option<String>,
-    /// It has a text of the user that is nowhere else, so it stays until the user closes it.
+    /// It has a text that is nowhere else, so it stays until the user closes it.
     pub is_kept: bool,
 }
 
@@ -534,8 +534,6 @@ pub enum DialogKind {
     Plan,
     /// The model that implements the plan.
     Model,
-    /// A question beside the conversation. The title is what was asked, and the text the answer.
-    Aside,
     Login,
     /// MCP servers, which are switched on and off.
     Servers,
