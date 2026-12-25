@@ -27,7 +27,7 @@ mod tool_call;
 mod watchdog;
 mod worker;
 pub(crate) use self::async_task::{DeferQueue, DeferredCallback, PendingAsyncTask, TaskCall};
-pub(crate) use self::hooks::RUNTIME_ERROR_PREFIX;
+pub(crate) use self::hooks::{LUA_TRACEBACK_MARKER, RUNTIME_ERROR_PREFIX};
 pub(crate) use self::plugins::{
     LUA_MEMORY_LIMIT, LoadingPlugin, committed_plugin_generation, loading_plugin,
     loading_plugin_generation, loading_plugin_is, require_plugin_load,

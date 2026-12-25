@@ -212,17 +212,23 @@ its output, whatever the other layers say. You and the model read which plugin i
 was, and where:
 
 ```
-output held back: the layer of plugin 'makima_init.global' on tool.bash.output (global/init.lua:3) raised an error on line 5: attempt to index nil. This can happen to every output of the tool until the plugin is fixed or removed. The call may have run all the same.
+output held back: the layer of plugin 'makima_init.global' on tool.bash.output (~/.config/makima/init.lua:3) raised an error on line 5: attempt to index nil. This can happen to every output of the tool until the layer is fixed or removed and makima is reloaded with /reload. The call may have run all the same.
 ```
 
-`global/init.lua` is the one in your config directory, and `project/init.lua` the
-one in `.makima`. Fix the layer or take it out, and run `/reload`. Neither the
-message nor the log has the text of an error, since that can quote the output. The
-message names the line, and the kind of an error that comes from Lua itself.
+The first place is where the layer begins, and the line is where it broke. If that
+is in a file you `require`, the message names the file too. The text of the error
+is missing, also in the log, since it can quote the output. What a layer leaves to
+[`makima.defer_fn`](/docs/lua-api/#makima-defer_fn) or an async task is not part of
+its answer, so an error there goes to the log as it is.
 
-A call that was refused did not run, so its refusal stands: "Permission denied for
-`bash`", with what you typed for the model, but without the command. An input layer
-can have put a value into the command that only your output layer takes out.
+Two cases read differently:
+
+- A layer can run out of memory although nothing is wrong with it. All plugins share
+  512 MiB, and a layer that copies an output of some 60 MB can need more. The message
+  names the limit, and a shorter output may pass.
+- A call that was refused did not run, so its refusal stands: "Permission denied for
+  `bash`", with what you typed for the model, but without the command. An input layer
+  can have put a value into the command that only your output layer takes out.
 
 A layer that stops an output with `nil, reason` is not broken, and its reason stands
 also when a layer around it breaks. The reason goes to the model as you wrote it. So

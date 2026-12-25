@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) const RUNTIME_ERROR_PREFIX: &str = "runtime error: ";
-const LUA_TRACEBACK_MARKER: &str = "\nstack traceback:";
+pub(crate) const LUA_TRACEBACK_MARKER: &str = "\nstack traceback:";
 /// The ctx method a cancelled compaction ctx makes raise `{ kind = "cancelled" }`.
 const CTX_AGENT_METHOD: &str = "agent";
 const EVERY_PERMISSION: &str = "every permission";
