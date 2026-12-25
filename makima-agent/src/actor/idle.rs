@@ -230,6 +230,7 @@ impl AgentActorHandle {
     }
 
     pub(crate) fn prepare_rewind(&self) -> Result<ActorIdleGuard, ActorError> {
+        self.inner.state.lock_unpoisoned().end_cancelled_calls();
         self.prepare_idle()
     }
 

@@ -106,6 +106,11 @@ pub(super) async fn run_hook(
         call,
     } = run;
     let slot = slot.as_str();
+    // Nobody waits for the answer. A layer that loops would hold up all others
+    // on this thread, until the watchdog ends it.
+    if cancel.is_cancelled() {
+        return no_verdict(stage, slot);
+    }
     let args = match (json_to_lua(lua, &value), json_to_lua(lua, &call)) {
         (Ok(value), Ok(call)) => MultiValue::from_vec(vec![value, call]),
         _ => return no_verdict(stage, slot),

@@ -52,6 +52,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 28. A reusable graph cancellation captures one graph cut. Reserved descendants before the cut are cancelled when committed; descendants created after it survive.
 29. Permanent graph closure marks topology closing before invoking actor closure, preventing a child factory from committing beneath the closed branch.
 30. The first cancellation reason or permanent actor lifecycle wins. Later close/shutdown/cancel races must not rewrite an outcome already observable or emitted.
+    - No output gets past its output hooks, also not after a cancel. They get a short time from the cancel to finish, which all calls of the cut share, and an output that is not filtered by then is held back. Closing, shutting down and a further cancel by the user end that time at once, so none of them waits for a hook.
 31. Close and shutdown are idempotent, reject later admission, cancel active work, terminalize queued explicit turns, and wake the runner.
 32. Child closure never closes ancestors or siblings. Dropping ordinary handles never cancels work.
 33. A descendant's runtime cancellation is independent of the parent turn. A background child may outlive the turn that spawned it.

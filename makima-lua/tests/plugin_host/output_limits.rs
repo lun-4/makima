@@ -635,7 +635,7 @@ fn cancelled_output_hook_does_not_offload_raw_output() {
         execution_rx.recv_async().await.unwrap();
         execution_release_tx.send(()).unwrap();
         hook_rx.recv_async().await.unwrap();
-        trigger.cancel();
+        trigger.cancel_at(Instant::now() - A_MINUTE);
         futures_lite::future::race(caller, async {
             smol::Timer::after(CANCEL_TEST_TIMEOUT).await;
             panic!("cancelled output hook did not settle");
@@ -734,66 +734,200 @@ fn bodies_left(events: &flume::Receiver<Envelope>, shown: &mut HashMap<String, S
     }
 }
 
-/// The lines of a running command are on the screen before a hook can see them.
-/// They must not stay there when the command ends before its hook did.
+/// A call whose command has printed the probe and does not end by itself.
+#[cfg(unix)]
+struct Printing {
+    call: smol::Task<makima_agent::ToolDoneEvent>,
+    trigger: makima_agent::cancel::CancelTrigger,
+    events: flume::Receiver<Envelope>,
+    bufs: HashMap<String, Arc<makima_agent::SharedBuf>>,
+    dir: tempfile::TempDir,
+    _session: makima_agent::session::coordinator::SessionCoordinatorHandle,
+}
+
+#[cfg(unix)]
+fn prints_the_probe(text: &str) -> bool {
+    text.contains(BASH_PARTIAL_PROBE)
+}
+
+#[cfg(unix)]
+impl Printing {
+    fn start(
+        reg: &Arc<ToolRegistry>,
+        host: &PluginHost,
+        tool: &'static str,
+        input: fn(&str) -> Value,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, session) = offload_ctx(host, &disk_store(dir.path()));
+        ctx.config.max_output_lines = SMALL_OUTPUT_LINES;
+        ctx.registry = Arc::clone(reg);
+        ctx.turn_bindings = Arc::new(TurnToolBindings::capture(reg, &ctx.local_tools, None));
+        let (trigger, token) = CancelToken::new();
+        ctx.cancel = token;
+        let (events_tx, events) = flume::unbounded();
+        ctx.event_tx = EventSender::new(events_tx);
+        let lines = SMALL_OUTPUT_LINES * 2;
+        let input = input(&format!(
+            "for i in $(seq {lines}); do {BASH_PROBE_COMMAND}; done; kill -STOP $$"
+        ));
+        let call = smol::spawn(async move {
+            run_as(
+                OFFLOAD_HOOK_ID.to_owned(),
+                tool,
+                &input,
+                &ctx,
+                CallOrigin::Model,
+            )
+            .await
+        });
+        let mut bufs: HashMap<_, Arc<makima_agent::SharedBuf>> = HashMap::new();
+        poll_until_within(CANCEL_TEST_TIMEOUT, "bash must print", || {
+            for envelope in events.try_iter() {
+                if let AgentEvent::LiveToolBuf { call, body } = envelope.event {
+                    bufs.insert(call.id, body);
+                }
+            }
+            bufs.values()
+                .any(|buf| prints_the_probe(&buf.take().text()))
+                .then_some(())
+        });
+        Self {
+            call,
+            trigger,
+            events,
+            bufs,
+            dir,
+            _session: session,
+        }
+    }
+
+    /// Cancels the call as if that had been {at}, and returns what it answers
+    /// and the files it saved. The probe is in neither, nor on the screen.
+    fn cancel_at(self, at: Instant) -> (String, Vec<String>) {
+        self.trigger.cancel_at(at);
+        let done = block_on(self.call);
+        let mut shown = self
+            .bufs
+            .iter()
+            .map(|(id, buf)| (id.clone(), buf.take().text()))
+            .collect();
+        bodies_left(&self.events, &mut shown);
+        let files = std::fs::read_dir(self.dir.path()).unwrap();
+        let saved: Vec<_> = files
+            .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect();
+        let output = done.output.as_text().to_string();
+        for text in shown.values().chain(&saved).chain([&output]) {
+            assert!(!prints_the_probe(text), "{text}");
+        }
+        (output, saved)
+    }
+}
+
+/// Longer than an output hook gets after a cancel, by far. A Windows machine that
+/// has just started has no instant long before.
+const A_MINUTE: Duration = Duration::from_secs(60);
+
+#[cfg(unix)]
+const PROBE_HIDDEN: &str = "[hidden]";
+
+/// Takes the probe out of what bash and {tool} print, after it ran {before}.
+#[cfg(unix)]
+fn load_probe_filter(host: &PluginHost, tool: &str, before: &str) {
+    let source = format!(
+        r#"for name in pairs({{ bash = true, {tool} = true }}) do
+            makima.api.set_slot("tool." .. name .. ".output", function(prev, out, ctx)
+                {before}
+                out.text = out.text:gsub("{BASH_PARTIAL_PROBE}", "{PROBE_HIDDEN}")
+                return prev(out, ctx)
+            end)
+        end"#
+    );
+    host.load_source(HOOK_PLUGIN, &source).unwrap();
+}
+
+#[cfg(unix)]
+const WAIT_FOR_A_JOB: &str = r#"assert(makima.fn.jobwait(assert(makima.fn.jobstart("true"))))"#;
+
+/// Esc while a command runs. Its lines are on the screen before a hook can see
+/// them, and must not stay there. What the hook leaves of them is the partial
+/// output that the model reads, and all that is saved.
+#[cfg(unix)]
+#[test_case::test_case("bash", "bash", "", |command| json!({ "command": command }) ; "bash")]
+#[test_case::test_case("bash", "bash", WAIT_FOR_A_JOB, |command| json!({ "command": command }) ; "a_hook_that_waits")]
+#[test_case::test_case("batch", "bash", "", |command| json!({ "tool_calls": [{ "tool": "bash", "parameters": { "command": command } }] }) ; "a_call_in_a_batch")]
+#[test_case::test_case("batch", "batch", "", |command| json!({ "tool_calls": [{ "tool": "bash", "parameters": { "command": command } }] }) ; "the_batch_too")]
+#[test_case::test_case("code_execution", "code_execution", "", |command| json!({ "code": format!("print('X' + 'Y')\nawait bash(command={})", json!(command)) }) ; "a_script")]
+fn esc_leaves_what_the_output_hook_leaves(
+    tool: &'static str,
+    hooked: &str,
+    before: &str,
+    input: fn(&str) -> Value,
+) {
+    let (reg, host) = builtins_host();
+    load_probe_filter(&host, hooked, before);
+
+    let printing = Printing::start(&reg, &host, tool, input);
+    // However slow the machine is, the hook has the time it needs.
+    let (output, saved) = printing.cancel_at(Instant::now() + A_MINUTE);
+
+    assert!(output.contains(PROBE_HIDDEN), "{output}");
+    assert!(output.contains(BASH_PARTIAL_MARKER_HEAD), "{output}");
+    if tool == "bash" {
+        assert_eq!(saved.len(), 1, "{output}");
+        assert!(saved[0].contains(PROBE_HIDDEN), "{saved:?}");
+    }
+}
+
+/// Only guards against hangs, but ends before the window of an output hook does.
+#[cfg(unix)]
+const LUA_THREAD_WATCHDOG: Duration = Duration::from_secs(30);
+
+/// Esc while the hook itself loops for ever. The output is held back, and the
+/// plugins get their thread back.
 #[cfg(unix)]
 #[test_case::test_case("bash", |command| json!({ "command": command }) ; "bash")]
 #[test_case::test_case("batch", |command| json!({ "tool_calls": [{ "tool": "bash", "parameters": { "command": command } }] }) ; "batch")]
-#[test_case::test_case("code_execution", |command| json!({ "code": format!("await bash(command={})", json!(command)) }) ; "code_execution")]
-fn a_cancelled_call_leaves_no_unfiltered_body(tool: &'static str, input: fn(&str) -> Value) {
+fn esc_ends_an_output_hook_that_never_does(tool: &'static str, input: fn(&str) -> Value) {
     let (reg, host) = builtins_host();
-    host.load_source(
-        "probe_filter",
-        &format!(
-            r#"makima.api.set_slot("tool.bash.output", function(prev, out, ctx)
-                out.text = out.text:gsub("{BASH_PARTIAL_PROBE}", "")
-                return prev(out, ctx)
-            end)"#
-        ),
-    )
-    .unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let asked = dir.path().join("asked");
+    let hangs = format!(
+        r#"makima.fn.jobwait(makima.fn.jobstart("echo > '{}'")) while true do end"#,
+        asked.display()
+    );
+    load_probe_filter(&host, "bash", &hangs);
     let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
     ctx.registry = Arc::clone(&reg);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let next_ctx = ctx.clone();
     let (trigger, token) = CancelToken::new();
     ctx.cancel = token;
-    let (events_tx, events) = flume::unbounded();
-    ctx.event_tx = EventSender::new(events_tx);
-    let input = input(&format!("{BASH_PROBE_COMMAND}; kill -STOP $$"));
-    let call = smol::spawn(async move {
-        run_as(
-            OFFLOAD_HOOK_ID.to_owned(),
-            tool,
-            &input,
-            &ctx,
-            CallOrigin::Model,
-        )
-        .await
-    });
-    let mut bufs = HashMap::new();
-    let raw = |text: &String| text.contains(BASH_PARTIAL_PROBE);
-    poll_until_within(CANCEL_TEST_TIMEOUT, "bash must print", || {
-        for envelope in events.try_iter() {
-            if let AgentEvent::LiveToolBuf { call, body } = envelope.event {
-                bufs.insert(call.id, body);
-            }
-        }
-        bufs.values()
-            .any(|buf| raw(&buf.take().text()))
-            .then_some(())
+    let input = input(BASH_PROBE_COMMAND);
+    let id = OFFLOAD_HOOK_ID.to_owned();
+    let call = smol::spawn(async move { run_as(id, tool, &input, &ctx, CallOrigin::Model).await });
+    poll_until_within(CANCEL_TEST_TIMEOUT, "the hook must run", || {
+        asked.exists().then_some(())
     });
 
-    trigger.cancel();
-    let done = block_on(call);
+    trigger.cancel_at(Instant::now() - A_MINUTE);
 
-    let mut shown = bufs
-        .iter()
-        .map(|(id, buf)| (id.clone(), buf.take().text()))
-        .collect();
-    bodies_left(&events, &mut shown);
-    assert!(!raw(&done.output.as_text()));
-    assert!(!shown.values().any(raw), "{shown:?}");
+    let settled = async {
+        let output = call.await.output.as_text().to_string();
+        let input = json!({ "pattern": "*", "path": dir.path() });
+        let id = OFFLOAD_HOOK_ID.to_owned();
+        let next = run_as(id, "glob", &input, &next_ctx, CallOrigin::Model).await;
+        (output, next)
+    };
+    let (output, next) = smol::block_on(futures_lite::future::or(settled, async {
+        smol::Timer::after(LUA_THREAD_WATCHDOG).await;
+        panic!("the hook still holds the Lua thread");
+    }));
+    assert!(!prints_the_probe(&output), "{output}");
+    let why = format!("the output hook of plugin '{HOOK_PLUGIN}' did not finish within 2 seconds");
+    assert!(output.contains(&why), "{output}");
+    assert!(!next.is_error, "{}", next.output.as_text());
 }
 
 #[cfg(unix)]

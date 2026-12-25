@@ -27,11 +27,13 @@ use crate::tools::hook_output;
 use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
 use crate::tools::{
-    DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience, ToolContext, ToolOutputMode,
-    TurnToolRoute, canonical_tool_name, is_file_write_tool, truncate_scope,
+    DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT,
+    ToolAudience, ToolContext, ToolOutputMode, TurnToolRoute, canonical_tool_name,
+    is_file_write_tool, truncate_scope,
 };
 use crate::{
-    AgentError, AgentEvent, EventSender, ReasonedCancelToken, ToolDoneEvent, ToolOutput, ToolRun,
+    AgentError, AgentEvent, CancelToken, EventSender, ReasonedCancelToken, ToolDoneEvent,
+    ToolOutput, ToolRun,
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
@@ -45,6 +47,11 @@ const DOOM_LOOP_THRESHOLD: usize = 3;
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 /// Starts the error for a hook whose answer is no output, before its slot.
 const BAD_HOOK_OUTPUT: &str = "output held back: invalid answer from hook";
+/// Starts the error for an output whose hook a cancel cut off, before the plugins
+/// that have a layer on it.
+pub(crate) const HOOK_CUT_OFF: &str =
+    "output held back: the call was cancelled, and the output hook of plugin";
+pub(crate) const NOT_FINISHED: &str = "did not finish";
 const NO_OUTPUT_TEXT: &str = "it has no text";
 const BAD_OUTPUT_FIELDS: &str = "its diff does not parse";
 const MAY_HAVE_RUN: &str = "The call may have run all the same.";
@@ -63,6 +70,15 @@ const ERROR_CANCELLED: &str = "cancelled";
 /// parks and never comes back has to end somewhere short of "when the user
 /// gives up".
 const HOOK_CHAIN_MAX: Duration = Duration::from_secs(60);
+
+/// How long the output hooks may go on after a cancel, to filter what the calls
+/// did until then. It counts from the cancel, so all calls that it reached share
+/// it. The next turn waits for it, since its request holds the results.
+#[cfg(not(test))]
+const CANCELLED_FILTER_MAX: Duration = Duration::from_secs(2);
+/// The tests of this crate end it themselves, however slow the machine is.
+#[cfg(test)]
+pub(crate) const CANCELLED_FILTER_MAX: Duration = Duration::from_secs(60);
 
 fn doom_loop_message() -> String {
     format!(
@@ -300,12 +316,17 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         if ctx.output_mode == ToolOutputMode::Full {
             *text = opts.apply_trailer(mem::take(text));
         } else {
+            // A partial output still gets the time to be saved, as without a hook.
+            let cancel = (!ctx.cancel.is_cancelled()).then_some(&ctx.cancel);
             opts.deadline = match (deadline, opts.deadline) {
+                _ if cancel.is_none() => {
+                    Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT)
+                }
                 (Some(left), Some(right)) => Some(left.min(right)),
                 (left, right) => left.or(right),
             };
             *text = opts
-                .apply(mem::take(text), ctx.offload.clone(), Some(&ctx.cancel))
+                .apply(mem::take(text), ctx.offload.clone(), cancel)
                 .await;
         }
     }
@@ -329,7 +350,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         && let Some(turn) = &ctx.managed_turn
     {
         let access = turn.state_access();
-        let result = crate::CancelToken::with_effect(&[&ctx.cancel], || {
+        let result = CancelToken::with_effect(&[&ctx.cancel], || {
             crate::plan_state::set_written_with_access(&access, path, true)
         });
         if !matches!(result, Some(Ok(_))) {
@@ -446,9 +467,7 @@ impl<'a> Hook<'a> {
         if !self.installed.wraps(self.tool, HookStage::Input) {
             return Verdict::Unchanged;
         }
-        let cancelled = Verdict::Denied(ERROR_CANCELLED.to_owned());
-        self.fire(HookStage::Input, input.clone(), cancelled, None)
-            .await
+        self.fire(HookStage::Input, input.clone(), None).await
     }
 
     /// Makes the finished event what the hook left of it. Returns whether that
@@ -467,10 +486,7 @@ impl<'a> Hook<'a> {
         done.written_path = done.written_path().map(str::to_owned);
         let trailer = limits.as_ref().and_then(|opts| opts.trailer.as_deref());
         let given = hook_output::describe(&done.output, done.is_error, trailer);
-        let on_cancel = Verdict::Denied(ERROR_CANCELLED.to_owned());
-        let verdict = self
-            .fire(HookStage::Output, given.clone(), on_cancel, deadline)
-            .await;
+        let verdict = self.fire(HookStage::Output, given.clone(), deadline).await;
         let broken = |reason: &str| {
             let text = unfiltered(done, refusal, reason);
             (json!({ OUTPUT_TEXT: text, OUTPUT_IS_ERROR: true }), true)
@@ -523,18 +539,14 @@ impl<'a> Hook<'a> {
         }
     }
 
-    /// Cancellation outranks a hook: nobody is left to read the verdict, so
-    /// the wait ends with `on_cancel`.
-    async fn fire(
-        &self,
-        stage: HookStage,
-        value: Value,
-        on_cancel: Verdict,
-        deadline: Option<Instant>,
-    ) -> Verdict {
-        if self.ctx.cancel.is_cancelled() {
-            return on_cancel;
-        }
+    /// Asks the hook, until the deadline or a cancel ends the wait. Those are
+    /// looked at first, so an answer that comes after them does not count, and a
+    /// hook that has no time left is not asked at all.
+    async fn fire(&self, stage: HookStage, value: Value, deadline: Option<Instant>) -> Verdict {
+        let cancel = match (stage, &self.ctx.call) {
+            (HookStage::Output, Some(call)) => call.output_hooks(),
+            _ => &self.ctx.cancel,
+        };
         let call = HookCall {
             tool: self.tool,
             tool_id: self.ctx.call_id().unwrap_or_default(),
@@ -547,36 +559,72 @@ impl<'a> Hook<'a> {
             origin: self.ctx.origin(),
             output_mode: self.ctx.output_mode,
             authority: self.authority,
-            cancel: &self.ctx.cancel,
+            cancel,
             deadline: deadline.map_or_else(|| self.window(), |at| at.min(self.window())),
             promised: match stage {
                 HookStage::Input => &[],
                 HookStage::Output => &self.promised,
             },
         };
-        let run = self.installed.run(stage, value, &call);
-        let verdict = self
-            .ctx
-            .cancel
-            .race(async {
-                if call.deadline <= Instant::now() {
-                    return Verdict::Denied(DEADLINE_EXCEEDED.to_owned());
-                }
-                futures_lite::future::race(run, async {
-                    smol::Timer::at(call.deadline).await;
-                    Verdict::Denied(DEADLINE_EXCEEDED.to_owned())
-                })
-                .await
-            })
-            .await;
-        match verdict {
-            _ if self.ctx.cancel.is_cancelled() => on_cancel,
-            Err(_) => on_cancel,
-            Ok(_) if call.deadline <= Instant::now() => {
-                Verdict::Denied(DEADLINE_EXCEEDED.to_owned())
-            }
-            Ok(verdict) => verdict,
+        let expired = async {
+            smol::Timer::at(call.deadline).await;
+            Verdict::Denied(DEADLINE_EXCEEDED.to_owned())
+        };
+        let answered = async { self.installed.run(stage, value, &call).await };
+        let _limit = self.limit(stage);
+        futures_lite::future::or(
+            self.cut_off(stage, cancel),
+            futures_lite::future::or(expired, answered),
+        )
+        .await
+    }
+
+    /// Ends the wait for a hook after a cancel, with what stands then. Nobody
+    /// needs what an input hook has to say about a call that will not run. An
+    /// output hook gets [`CANCELLED_FILTER_MAX`], or less when {hooks} fires.
+    async fn cut_off(&self, stage: HookStage, hooks: &CancelToken) -> Verdict {
+        self.ctx.cancel.cancelled().await;
+        if stage == HookStage::Input {
+            return Verdict::Denied(ERROR_CANCELLED.to_owned());
         }
+        futures_lite::future::or(hooks.cancelled(), filter_time_over(&self.ctx.cancel)).await;
+        if let Some(call) = &self.ctx.call {
+            call.end_now();
+        }
+        let cancelled_at = self.ctx.cancel.cancelled_at();
+        let what = if cancelled_at.is_some_and(|at| at.elapsed() >= CANCELLED_FILTER_MAX) {
+            let limit = CANCELLED_FILTER_MAX.as_secs();
+            format!("{NOT_FINISHED} within {limit} seconds")
+        } else {
+            NOT_FINISHED.to_owned()
+        };
+        let mut plugins = self.promised.to_vec();
+        if plugins.is_empty() {
+            plugins = self.installed.layers(self.tool, stage).to_vec();
+        }
+        plugins.dedup();
+        let plugins = plugins.join("', '");
+        warn!(
+            tool = self.tool,
+            plugins, what, "output of a cancelled call held back"
+        );
+        Verdict::Broken(format!("{HOOK_CUT_OFF} '{plugins}' {what}"))
+    }
+
+    /// Ends the output hook when its time after a cancel is over. A call that a
+    /// Lua tool made is dispatched on the Lua thread, and a hook that loops holds
+    /// that up, so the limit runs elsewhere.
+    fn limit(&self, stage: HookStage) -> Option<smol::Task<()>> {
+        let call = self
+            .ctx
+            .call
+            .as_ref()
+            .filter(|_| stage == HookStage::Output)?;
+        let call = Arc::clone(call);
+        Some(smol::spawn(async move {
+            filter_time_over(call.cancel()).await;
+            call.end_now();
+        }))
     }
 
     /// Read when a stage fires, not once per call: the input chain and the tool
@@ -585,6 +633,14 @@ impl<'a> Hook<'a> {
     fn window(&self) -> Instant {
         let cap = Instant::now() + HOOK_CHAIN_MAX;
         self.ctx.deadline.instant().map_or(cap, |at| at.min(cap))
+    }
+}
+
+/// Waits until {cancel} has fired and [`CANCELLED_FILTER_MAX`] has passed since.
+async fn filter_time_over(cancel: &CancelToken) {
+    cancel.cancelled().await;
+    if let Some(at) = cancel.cancelled_at() {
+        smol::Timer::at(at + CANCELLED_FILTER_MAX).await;
     }
 }
 
@@ -1602,7 +1658,7 @@ impl DispatchedCall {
 
     /// Ends a call that nobody waits for anymore. It can run again later.
     fn abandon(&self) {
-        self.scope.end();
+        self.scope.end_now();
         self.settle(self.scope.cancelled(), true);
     }
 }

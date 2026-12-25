@@ -23,7 +23,7 @@ use super::*;
 use crate::AgentMode;
 use crate::agent::history::History;
 use crate::calls::CallOrigin;
-use crate::cancel::CancelToken;
+use crate::cancel::{CancelToken, CancelTrigger};
 use crate::journal::SessionJournal;
 use crate::mcp::test_support::{stub_session, stub_session_with_result};
 use crate::mcp::tool_names;
@@ -38,8 +38,8 @@ use crate::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadStore}
 use crate::tools::registry::{ToolRegistry, ToolSource};
 use crate::tools::schema::{JsonPath, ToolInputErrorKind};
 use crate::tools::test_support::{
-    GUARDED_TOOL_NAME, GuardedMock, ScriptedPreToolHook, mock_tool, run_as, stub_call, stub_ctx,
-    stub_ctx_with_permissions,
+    AskedHook, AskingHook, GUARDED_TOOL_NAME, GuardedMock, ScriptedPreToolHook, mock_tool, run_as,
+    stub_call, stub_ctx, stub_ctx_with_permissions,
 };
 use crate::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
@@ -945,71 +945,105 @@ fn a_stage_the_hook_declines_never_fires(wrapped: &'static [HookStage]) {
     });
 }
 
-#[test_case(&[HookStage::Input],  true, ERROR_CANCELLED.to_owned() ; "input")]
-#[test_case(&[HookStage::Output], true, ERROR_CANCELLED.to_owned() ; "output")]
-fn a_cancelled_call_does_not_wait_for_a_verdict(
-    wrapped: &'static [HookStage],
-    is_error: bool,
-    expected: String,
-) {
+#[test]
+fn a_cancelled_call_does_not_wait_for_an_input_hook() {
     smol::block_on(async {
         let mut ctx = build_ctx();
         ctx.cancel = cancelled_token();
-        let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::never_answering(wrapped));
+        let hook = RecordingHook::never_answering(&[HookStage::Input]);
+        let (ctx, _hook) = hooked_with(ctx, None, hook);
 
         let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
 
-        assert_eq!(done.is_error, is_error);
-        assert_eq!(done.output.as_text(), expected);
+        assert!(done.is_error);
+        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
     });
 }
 
-#[test_case(false; "already_cancelled")]
+fn asking_ctx() -> (ToolContext, CancelTrigger, flume::Receiver<AskedHook>) {
+    let (trigger, token) = CancelToken::new();
+    let mut ctx = build_ctx();
+    ctx.cancel = token;
+    ctx.registry = registered(Arc::new(HookMock(None)));
+    let asked = AskingHook::install(&ctx.registry);
+    pin(&mut ctx);
+    (ctx, trigger, asked)
+}
+
+/// Drives {call} until its output hook is asked.
+async fn until_asked(
+    call: &mut (impl Future<Output = ToolDoneEvent> + Unpin),
+    asked: &flume::Receiver<AskedHook>,
+) -> AskedHook {
+    futures_lite::future::or(async { asked.recv_async().await.unwrap() }, async {
+        panic!("ended before its hook: {:?}", call.await);
+    })
+    .await
+}
+
+#[test_case(false; "asked_after_the_cancel")]
 #[test_case(true; "cancelled_while_filtering")]
-fn interrupted_output_filter_denies_unfiltered_text(during_filter: bool) {
+fn an_output_hook_may_finish_after_a_cancel(during_filter: bool) {
     smol::block_on(async {
-        let (trigger, token) = CancelToken::new();
-        let mut ctx = build_ctx();
-        ctx.cancel = token;
-        let (ctx, recording) = hooked_with(
-            ctx,
-            None,
-            RecordingHook::never_answering(&[HookStage::Output]),
-        );
+        let (ctx, trigger, asked) = asking_ctx();
         let mut trigger = Some(trigger);
         if !during_filter {
-            trigger.take().unwrap().cancel();
+            drop(trigger.take());
         }
-        let resolved = resolve(&ctx, HOOK_TOOL_NAME);
-        let hook = Hook::of(&ctx, &resolved).unwrap();
-        let mut done = ToolDoneEvent {
-            call: TEST_ID.into(),
-            tool: Arc::from(HOOK_TOOL_NAME),
-            output: ToolOutput::Plain(MCP_SECRET.into()),
-            is_error: false,
-            annotation: None,
-            written_path: None,
-            run: None,
-            cut_short: false,
-            answers: Default::default(),
+        let input = call_input(HOOK_PLAIN);
+        let mut call = Box::pin(dispatch(&ctx, HOOK_TOOL_NAME, &input));
+        let hook = until_asked(&mut call, &asked).await;
+        assert_eq!(hook.text, ran(HOOK_PLAIN));
+        drop(trigger);
+
+        assert!(poll_once(&mut call).await.is_none());
+        assert!(!hook.cancel.is_cancelled(), "what the hook calls goes on");
+        hook.leaves(HOOK_OUTPUT_TEXT);
+
+        let done = call.await;
+        assert_eq!(done.output.as_text(), HOOK_OUTPUT_TEXT);
+        assert!(!done.is_error);
+    });
+}
+
+/// The cancel came so long ago that no time is left. The hook is stopped, or not
+/// asked at all.
+#[test_case(false; "not_asked_yet")]
+#[test_case(true; "still_filtering")]
+fn an_output_hook_that_is_late_after_a_cancel_holds_the_output_back(during_filter: bool) {
+    smol::block_on(async {
+        let (ctx, trigger, asked) = asking_ctx();
+        let mut trigger = Some(trigger);
+        let cancel = |trigger: &mut Option<CancelTrigger>| {
+            let long_ago = Instant::now() - CANCELLED_FILTER_MAX;
+            trigger.take().unwrap().cancel_at(long_ago);
         };
-        let denied = if during_filter {
-            let mut filtering = Box::pin(hook.filter_output(&mut done, None, None, None));
-            assert!(
-                futures_lite::future::poll_once(&mut filtering)
-                    .await
-                    .is_none()
-            );
-            assert_eq!(recording.seen().len(), 1);
-            trigger.take().unwrap().cancel();
-            filtering.await
+        if !during_filter {
+            cancel(&mut trigger);
+        }
+        let input = call_input(HOOK_PLAIN);
+        let mut call = Box::pin(dispatch(&ctx, HOOK_TOOL_NAME, &input));
+        let hook = if during_filter {
+            let hook = until_asked(&mut call, &asked).await;
+            cancel(&mut trigger);
+            Some(hook)
         } else {
-            hook.filter_output(&mut done, None, None, None).await
+            None
         };
-        assert!(denied);
+
+        let done = call.await;
+
         assert!(done.is_error);
-        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
-        assert_eq!(recording.seen().len(), usize::from(during_filter));
+        assert_eq!(
+            done.output.as_text(),
+            format!(
+                "{HOOK_CUT_OFF} '{}' {NOT_FINISHED} within {} seconds. {MAY_HAVE_RUN}",
+                AskingHook::PLUGIN,
+                CANCELLED_FILTER_MAX.as_secs()
+            )
+        );
+        assert!(hook.is_none_or(|hook| hook.cancel.is_cancelled()));
+        assert!(asked.is_empty());
     });
 }
 

@@ -94,6 +94,7 @@ impl AgentActorHandle {
         state: &mut ActorState,
         displayed: u64,
     ) -> LocalCancellationCut {
+        state.end_cancelled_calls();
         state.stop_tools("cancelled");
         state.cancel_prepared_where(|turn| turn.is_some());
         let turn_id = state
@@ -588,7 +589,7 @@ impl AgentActorHandle {
                 .collect();
             self.inner.record_changes(ended);
             for call in &state.calls {
-                call.scope.end();
+                call.scope.end_now();
             }
             // A suspended turn can still save a receipt, together with the
             // result of a call that ended before it.

@@ -221,11 +221,15 @@ is missing, also in the log, since it can quote the output. What a layer leaves 
 [`makima.defer_fn`](/docs/lua-api/#makima-defer_fn) or an async task is not part of
 its answer, so an error there goes to the log as it is.
 
-Two cases read differently:
+Three cases read differently:
 
 - A layer can run out of memory although nothing is wrong with it. All plugins share
   512 MiB, and a layer that copies an output of some 60 MB can need more. The message
   names the limit, and a shorter output may pass.
+- After a cancel there is [little time to filter](#rules). When it runs out, nothing
+  is wrong with the layer either: "the call was cancelled, and the output hook of
+  plugin 'redact' did not finish within 2 seconds". With layers of several plugins,
+  the message names them all.
 - A call that was refused did not run, so its refusal stands: "Permission denied for
   `bash`", with what you typed for the model, but without the command. An input layer
   can have put a value into the command that only your output layer takes out.
@@ -270,9 +274,20 @@ Declaring no capability does not mean a tool uses none. `batch`,
 reading undeclared as free would hand a plugin everything. Undeclared costs the
 maximum instead. See [plugin permissions](/docs/lua-api/#plugin-permissions).
 
-A layer may wait within a window. Chains are async, so a layer can read a file or run a job before returning a verdict. Cancelling the call cancels the layer too. Each stage gets the call's remaining deadline, capped at 60 seconds. A layer still running when the window closes is dropped and the result becomes a deadline error.
+A layer may wait within a window. Chains are async, so a layer can read a file or run a job before returning a verdict. Each stage gets the call's remaining deadline, capped at 60 seconds. A layer still running when the window closes is dropped and the result becomes a deadline error.
 
-Cancellation stops an input layer's call before the tool runs. Cancellation during an output layer replaces the output with a cancellation error. The tool's work is already done, but its unfiltered output is not returned or saved.
+**Cancelling ends an input layer at once, and gives output layers 2 seconds.** When
+you press Esc, a call whose input layers still run never starts. A call that ran has
+a partial output, and its output layers get to filter that, whether they had begun
+or not. What they leave is what the model reads and the session saves. What a layer
+waits for in that time, such as a job, goes on too.
+
+The 2 seconds count from the cancel, for all calls that it ended together. A `batch`
+and the calls in it share them. If a layer needs longer, the output is
+[held back](#broken-output-layers). You can type and send your next message right
+away. Its request waits for the layers, since it holds the results of the calls. To
+not wait, press Esc twice again. That holds the output back at once, and so does
+closing the session.
 
 **A broken input layer is skipped.** If it throws, or returns something that is no
 answer, the chain continues as if it had passed the value along, and the mistake
@@ -383,6 +398,7 @@ The two differ in what happens when something breaks:
 | A layer or hook throws | input: skipped, the call goes on (fail open). Output: held back (fail closed) | the call is rejected (fail closed) |
 | Bad answer, plugin host gone | input: left alone. Output: held back | the call is rejected |
 | Timeout | the call ends with a deadline error, and no output is shown | the call is rejected |
+| Cancel | input: ends at once. Output: 2 seconds to finish, then held back | the call is rejected |
 
 An input layer is an opinion about a call, so a broken one should not stop your
 work. An output layer can be what keeps a key from the model, and an agent hook is

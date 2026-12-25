@@ -141,6 +141,15 @@ impl ActorInner {
 }
 
 impl ActorState {
+    /// Ends the output hooks of a turn that was cancelled before, for somebody
+    /// who does not want to wait for them.
+    pub(crate) fn end_cancelled_calls(&self) {
+        let scopes = self.calls.iter().map(|call| &call.scope);
+        scopes
+            .filter(|scope| !scope.is_moved() && scope.cancel().is_cancelled())
+            .for_each(|scope| scope.end_now());
+    }
+
     pub(super) fn background_calls(&self) -> Vec<StoredCall> {
         self.calls
             .iter()
@@ -242,7 +251,7 @@ impl AgentActorHandle {
         moved
             .into_iter()
             .map(|call| {
-                call.scope.end();
+                call.scope.end_now();
                 call.scope
             })
             .collect()

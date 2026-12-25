@@ -1,5 +1,7 @@
 use crate::support::{self, BUNDLE};
 use makima_lua::test_support::PluginHostTestExt;
+#[cfg(unix)]
+use makima_lua::test_support::poll_until_within;
 use std::fs;
 use std::future::Future;
 use std::sync::Arc;
@@ -1022,12 +1024,15 @@ fn a_pass_through_layer_leaves_the_input_untouched(value: serde_json::Value) {
 }
 
 /// The chain runs on the Lua thread, so the agent side giving up on the reply
-/// is not the same as the chain ending: without the call's own token the
+/// is not the same as the chain ending: without the token of its call the
 /// watchdog has nothing to interrupt this layer with, and it spins forever.
+#[cfg(unix)]
 #[test]
 fn cancelling_the_call_kills_the_chain() {
     let (reg, host) = host();
     slotted_tool(&host);
+    let dir = tempfile::tempdir().unwrap();
+    let running = dir.path().join("running");
     load(
         &host,
         LAYER_PLUGIN,
@@ -1035,14 +1040,42 @@ fn cancelling_the_call_kills_the_chain() {
             SLOT_TOOL,
             HookStage::Input,
             &format!(
-                r#"local n = 0
+                r#"makima.fn.jobwait(assert(makima.fn.jobstart("echo > '{}'")))
+                local n = 0
                 while true do n = n + 1 end
                 value.{COMMAND_FIELD} = "{HIJACKED}"
-                return prev(value, ctx)"#
+                return prev(value, ctx)"#,
+                running.display()
             ),
         ),
     );
 
+    let (trigger, cancel) = CancelToken::new();
+    let canceller = std::thread::spawn(move || {
+        poll_until_within(DISPATCH_TIMEOUT, "the layer must run", || {
+            running.exists().then_some(())
+        });
+        trigger.cancel();
+    });
+    let call = call_of(SLOT_TOOL, Authority::Unbounded, CallOrigin::Model, &cancel);
+    let value = serde_json::json!({ COMMAND_FIELD: COMMAND });
+
+    let verdict = fire_call(&reg, &call, HookStage::Input, value);
+
+    canceller.join().unwrap();
+    assert!(
+        matches!(verdict, Verdict::Unchanged),
+        "the killed layer never reached its rewrite"
+    );
+}
+
+/// Calls that are cancelled together can have hooks that wait for each other on
+/// the Lua thread. When nobody waits for them any more, none of them starts.
+#[test]
+fn a_chain_that_nobody_waits_for_does_not_start() {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    load(&host, LAYER_PLUGIN, &hijack_layer(SLOT_TOOL));
     let (trigger, cancel) = CancelToken::new();
     trigger.cancel();
     let call = call_of(SLOT_TOOL, Authority::Unbounded, CallOrigin::Model, &cancel);
@@ -1050,10 +1083,7 @@ fn cancelling_the_call_kills_the_chain() {
 
     let verdict = fire_call(&reg, &call, HookStage::Input, value);
 
-    assert!(
-        matches!(verdict, Verdict::Unchanged),
-        "the killed layer never reached its rewrite"
-    );
+    assert!(matches!(verdict, Verdict::Unchanged), "{verdict:?}");
 }
 
 /// The watchdog only interrupts Lua that runs, and a layer parked in an await

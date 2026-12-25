@@ -140,6 +140,7 @@ impl ModelCall {
 
 struct CallState {
     trigger: Option<CancelTrigger>,
+    output_hooks: Option<CancelTrigger>,
     home: Option<CallHome>,
     /// The call finished before any move, so its real result answers the turn.
     foreground: bool,
@@ -171,6 +172,7 @@ pub struct CallScope {
     agent: Option<AgentId>,
     run: CancelToken,
     cancel: CancelToken,
+    output_hooks: CancelToken,
     state: Mutex<CallState>,
     moved: Event,
     moves: Option<flume::Sender<String>>,
@@ -196,7 +198,14 @@ impl CallScope {
             limits,
             agent,
             moves,
-            ..Self::with_feed(MakimaId::generate(), CallOrigin::Model, spec, feed, run)
+            ..Self::with_feed(
+                MakimaId::generate(),
+                CallOrigin::Model,
+                spec,
+                feed,
+                run,
+                None,
+            )
         }
     }
 
@@ -206,8 +215,11 @@ impl CallScope {
         spec: CallSpec,
         feed: CallFeed,
         run: &CancelToken,
+        parent: Option<&Self>,
     ) -> Self {
         let (trigger, cancel) = run.child();
+        let (hooks_trigger, output_hooks) =
+            parent.map_or_else(CancelToken::new, |parent| parent.output_hooks.child());
         Self {
             key,
             origin,
@@ -219,8 +231,10 @@ impl CallScope {
             agent: None,
             run: run.clone(),
             cancel,
+            output_hooks,
             state: Mutex::new(CallState {
                 trigger: Some(trigger),
+                output_hooks: Some(hooks_trigger),
                 home: None,
                 foreground: false,
                 receipt: false,
@@ -246,7 +260,14 @@ impl CallScope {
         let key = MakimaId::generate();
         let Some(parent) = caller else {
             let feed = CallFeed::new(CallRef::outermost(key.to_string()), None, spec.view());
-            return Arc::new(Self::with_feed(key, CallOrigin::Plugin, spec, feed, run));
+            return Arc::new(Self::with_feed(
+                key,
+                CallOrigin::Plugin,
+                spec,
+                feed,
+                run,
+                None,
+            ));
         };
         let mut family = parent.state.lock_unpoisoned();
         let public = parent.feed.is_public() && !family.settled;
@@ -265,7 +286,7 @@ impl CallScope {
             }),
             saver: parent.saver.clone().filter(|_| public),
             limits: parent.limits.clone(),
-            ..Self::with_feed(key, CallOrigin::Nested, spec, feed, run)
+            ..Self::with_feed(key, CallOrigin::Nested, spec, feed, run, Some(parent))
         });
         // Held until the call is announced, so its caller cannot end it first.
         let opening = call.state.lock_unpoisoned();
@@ -298,7 +319,7 @@ impl CallScope {
         };
         let feed = CallFeed::new(call, events, spec.view());
         let key = MakimaId::generate();
-        Arc::new(Self::with_feed(key, origin, spec, feed, run))
+        Arc::new(Self::with_feed(key, origin, spec, feed, run, None))
     }
 
     pub fn origin(&self) -> CallOrigin {
@@ -358,6 +379,12 @@ impl CallScope {
 
     pub fn cancel(&self) -> &CancelToken {
         &self.cancel
+    }
+
+    /// Fires when nobody waits for the output hooks of the call. That can be a
+    /// while after [`Self::cancel`].
+    pub fn output_hooks(&self) -> &CancelToken {
+        &self.output_hooks
     }
 
     pub fn home(&self) -> Option<CallHome> {
@@ -464,6 +491,15 @@ impl CallScope {
     pub fn end(&self) {
         let trigger = self.state.lock_unpoisoned().trigger.take();
         drop(trigger);
+    }
+
+    /// [`Self::end`] for a call whose output nobody waits for. Its output hooks
+    /// and those of the calls under it end too, so what they have not filtered
+    /// by then is held back.
+    pub(crate) fn end_now(&self) {
+        let hooks = self.state.lock_unpoisoned().output_hooks.take();
+        drop(hooks);
+        self.end();
     }
 
     /// Gives a nested call its outcome, unless it has one.
