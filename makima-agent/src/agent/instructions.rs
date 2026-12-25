@@ -106,7 +106,11 @@ pub fn build_system_prompt_with_def(
     let mut out =
         crate::prompt::assemble(crate::prompt::PromptId::System, slots, &instructions, vars);
 
-    out.push_str(&build_mode_system_prompt(vars, def, mode));
+    let mode_prompt = build_mode_system_prompt(vars, def, mode);
+    if !mode_prompt.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(mode_prompt.trim_start());
+    }
     out
 }
 
@@ -333,11 +337,14 @@ mod tests {
         assert!(prompt.contains("AUDIT_DIRECTIVE"));
     }
 
-    #[test]
-    fn after_instructions_slot_lands_between_instructions_and_plan() {
+    /// Also when an extra brings line breaks of its own.
+    #[test_case("", "- Date: {date}" ; "without_project_instructions")]
+    #[test_case("\nProject instructions here", "Project instructions here" ; "with_project_instructions")]
+    #[test_case("\nProject instructions here\n", "Project instructions here" ; "that_end_a_line")]
+    fn a_blank_line_separates_instructions_extras_and_mode(instructions: &str, last_line: &str) {
         use std::sync::Arc;
-        const INSTR: &str = "Project instructions here";
         const EXTRA: &str = "MEMORY_EXTRA";
+        const DIRECTIVE: &str = "AUDIT_DIRECTIVE";
         let vars = Vars::new().set("{cwd}", "/tmp").set("{platform}", "linux");
         let mut slots = crate::prompt::ResolvedSlots::default();
         slots.insert(
@@ -346,20 +353,27 @@ mod tests {
             crate::prompt::SlotEntry {
                 plugin: Arc::from("memory"),
                 name: "default".into(),
-                content: EXTRA.into(),
+                content: format!("\n\n{EXTRA}\n"),
             },
         );
+        let modes = crate::ModeRegistry::builtin();
+        modes
+            .define(crate::ModeDefSpec {
+                name: "audit".into(),
+                system_prompt: Some(DIRECTIVE.into()),
+                ..Default::default()
+            })
+            .unwrap();
         let prompt = build_system_prompt(
             &vars,
-            &crate::ModeRegistry::builtin(),
-            &AgentMode::Plan(PathBuf::from("plan.md")),
-            &format!("\n{INSTR}"),
+            &modes,
+            &AgentMode::Custom(crate::ModeId::Custom("audit".into())),
+            instructions,
             &slots,
         );
-        let positions = [INSTR, EXTRA, "Plan Mode"].map(|n| prompt.find(n).unwrap());
         assert!(
-            positions.is_sorted(),
-            "expected order instructions < slot extra < plan section, got {positions:?}"
+            prompt.ends_with(&format!("{last_line}\n\n{EXTRA}\n\n{DIRECTIVE}")),
+            "{prompt}"
         );
     }
 

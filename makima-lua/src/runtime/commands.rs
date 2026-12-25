@@ -7,11 +7,11 @@ use crate::api::util::command::{
 use crate::coalesced_latest::CoalescedLatest;
 use makima_agent::cancel::CancelToken;
 use makima_commands::{
-    CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture,
-    CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, CompletionContext,
-    CompletionError, CompletionItem, CompletionLifecycleEvent, CompletionSessionId, ParsedArgument,
-    Producer, ProducerPrecedence, Registration, RegistrationError, TargetCapabilities,
-    TargetCapability,
+    BackgroundCommand, CommandBehavior, CommandCompletion, CommandDocs, CommandError,
+    CommandFuture, CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec,
+    CompletionContext, CompletionError, CompletionItem, CompletionLifecycleEvent,
+    CompletionSessionId, ParsedArgument, Producer, ProducerPrecedence, Registration,
+    RegistrationError, TargetCapabilities, TargetCapability,
 };
 use makima_domain::LockExt;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub(super) const LUA_COMMAND_ATTACHMENTS: &str = "Lua commands cannot include non-text content";
+pub(super) const LUA_COMMAND_ATTACHMENTS: &str = "this command cannot include non-text content";
 const LUA_HOST_STOPPED: &str = "Lua host stopped";
 
 #[derive(Clone)]
@@ -104,8 +104,39 @@ pub(crate) struct LuaCommandBehavior {
     pub(crate) plugin: Arc<str>,
     pub(crate) command: Arc<str>,
     pub(crate) generation: u64,
+    pub(crate) images: bool,
+    pub(crate) background: bool,
     pub(crate) wakes_agent: bool,
     pub(crate) tx: flume::Sender<Request>,
+}
+
+impl LuaCommandBehavior {
+    /// Hands the handler to the Lua thread at once and resolves to its reply.
+    fn run(
+        &self,
+        invocation: CommandInvocation,
+        cancel: CancelToken,
+    ) -> impl Future<Output = Result<Option<Arc<str>>, CommandError>> + use<> {
+        let (completion, finished) = flume::bounded(1);
+        let sent = self.tx.send(Request::ExecuteCommand {
+            plugin: Arc::clone(&self.plugin),
+            command: Arc::clone(&self.command),
+            generation: self.generation,
+            invocation,
+            cancel,
+            completion,
+        });
+        async move {
+            let stopped = || CommandError::Producer(Arc::from(LUA_HOST_STOPPED));
+            sent.map_err(|_| stopped())?;
+            finished
+                .recv_async()
+                .await
+                .map_err(|_| stopped())?
+                .map(|reply| reply.map(Arc::from))
+                .map_err(|error| CommandError::Producer(Arc::from(error)))
+        }
+    }
 }
 
 impl CommandBehavior for LuaCommandBehavior {
@@ -117,29 +148,25 @@ impl CommandBehavior for LuaCommandBehavior {
         &self,
         invocation: CommandInvocation,
     ) -> CommandFuture<Result<CommandOutcome, CommandError>> {
-        if !invocation.content.attachments.is_empty() {
+        if !self.images && !invocation.content.attachments.is_empty() {
             return Box::pin(async {
                 Err(CommandError::Producer(Arc::from(LUA_COMMAND_ATTACHMENTS)))
             });
         }
-        let (completion, finished) = flume::bounded(1);
-        let sent = self.tx.send(Request::ExecuteCommand {
-            plugin: Arc::clone(&self.plugin),
-            command: Arc::clone(&self.command),
-            generation: self.generation,
-            invocation,
-            completion,
-        });
-        Box::pin(async move {
-            let stopped = || CommandError::Producer(Arc::from(LUA_HOST_STOPPED));
-            sent.map_err(|_| stopped())?;
-            finished
-                .recv_async()
-                .await
-                .map_err(|_| stopped())?
-                .map_err(|error| CommandError::Producer(Arc::from(error)))?;
-            Ok(CommandOutcome::Completed)
-        })
+        if !self.background {
+            let reply = self.run(invocation, CancelToken::none());
+            return Box::pin(async { reply.await.map(CommandOutcome::from) });
+        }
+        let behavior = self.clone();
+        let command = BackgroundCommand {
+            name: Arc::clone(&invocation.canonical_name),
+            arguments: Arc::clone(&invocation.arguments),
+            reply: Box::pin(async move {
+                let (_running, cancel) = CancelToken::new();
+                behavior.run(invocation, cancel).await
+            }),
+        };
+        Box::pin(async { Ok(CommandOutcome::Background(command)) })
     }
 }
 
@@ -438,6 +465,8 @@ pub(super) fn command_registrations(
                     plugin: Arc::clone(plugin),
                     command: Arc::clone(name),
                     generation: entry.generation,
+                    images: entry.images,
+                    background: entry.background,
                     wakes_agent: entry.wakes_agent,
                     tx: tx.clone(),
                 }),

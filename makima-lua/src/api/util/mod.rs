@@ -2,6 +2,7 @@ pub(crate) mod command;
 pub(crate) mod convert;
 pub(crate) mod ctx;
 pub(crate) mod dispatch;
+pub(crate) mod image;
 pub(crate) mod lua_serde;
 pub(crate) mod memory;
 pub(crate) mod offload_log;

@@ -25,7 +25,7 @@ pub(super) fn extract_prompt_content(blocks: &[ContentBlock]) -> Result<CommandC
             ContentBlock::Image(ImageContent {
                 data, mime_type, ..
             }) => attachments.push(CommandAttachment {
-                media_type: Arc::from(mime_type.as_str()),
+                media_type: Arc::from(image_media_type(mime_type).mime()),
                 data: Arc::from(data.as_str()),
             }),
             ContentBlock::Resource(res) => match &res.resource {
@@ -65,12 +65,16 @@ pub(super) fn append(text: &mut String, part: &str) {
 }
 
 /// Clients label images loosely, so a type makima does not know is sent as JPEG.
+fn image_media_type(mime_type: &str) -> ImageMediaType {
+    ImageMediaType::from_mime(mime_type).unwrap_or(ImageMediaType::Jpeg)
+}
+
 pub(super) fn attachment_images(attachments: &[CommandAttachment]) -> Vec<ImageSource> {
     attachments
         .iter()
         .map(|attachment| {
             ImageSource::new(
-                ImageMediaType::from_mime(&attachment.media_type).unwrap_or(ImageMediaType::Jpeg),
+                image_media_type(&attachment.media_type),
                 Arc::clone(&attachment.data),
             )
         })

@@ -107,12 +107,9 @@ impl EventLoop<'_> {
                             .submit_command_turn(turn, admission.as_deref());
                         self.dispatch(index, actions);
                     }
-                    CommandOutcome::IsolatedTurn(turn) => {
-                        let actions = self.sessions[index]
-                            .app
-                            .submit_isolated_turn(turn, admission.as_deref());
-                        self.dispatch(index, actions);
-                    }
+                    CommandOutcome::Background(command) => self.sessions[index]
+                        .app
+                        .run_background_command(target, admission, command),
                     CommandOutcome::FrontendFeedback(feedback) => {
                         self.sessions[index].app.present_frontend_feedback(feedback);
                     }

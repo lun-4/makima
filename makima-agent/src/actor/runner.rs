@@ -6,7 +6,7 @@ use std::mem;
 use std::sync::Arc;
 
 use futures_lite::future::{self};
-use makima_providers::TokenUsage;
+use makima_providers::{ConversationEnd, TokenUsage};
 use tracing::{debug, info, warn};
 
 use super::queue::{ActorQueue, InterruptQueue};
@@ -17,7 +17,9 @@ use super::{
 };
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::types::{ActorWorkIdentity, TurnCancellationReason, TurnOutcome};
-use crate::{ActorBackend, ActorLifecycle, EventSender, History, InterruptSource};
+use crate::{
+    ActorBackend, ActorLifecycle, EventSender, History, InterruptSource, end_conversation_detached,
+};
 use makima_domain::id::MakimaId;
 
 const UNEXPECTED_COMPACT_RESULT: &str = "compaction backend returned no compaction result";
@@ -113,12 +115,27 @@ impl Runner {
                 Step::Waiting => {}
                 Step::Exit => {
                     info!(agent_id = %self.inner.agent_id, "actor runner exited");
+                    if self.inner.is_temporary() {
+                        self.end_conversation();
+                    }
                     // A close can end an idle actor without a drain, and its
                     // calls with it.
                     self.inner.drained.notify(usize::MAX);
                     return;
                 }
             }
+        }
+    }
+
+    fn end_conversation(&self) {
+        if let Some(id) = self.history.kept_conversation()
+            && let Some(policy) = &self.inner.state.lock_unpoisoned().policy
+        {
+            end_conversation_detached(
+                &policy.settings.provider,
+                Arc::clone(id),
+                ConversationEnd::Closed,
+            );
         }
     }
 
