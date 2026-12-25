@@ -1420,6 +1420,47 @@ end)"#;
     }
 }
 
+/// Every client draws a window, whoever opened it.
+#[test]
+fn a_key_in_a_window_counts_for_the_client_where_it_was_pressed() {
+    const PLUGIN: &str = "asks-from-window";
+    const SOURCE: &str = r#"
+makima.keymap.set("n", "<C-y>", function()
+  local buf = makima.ui.buf()
+  local win = makima.ui.open_win(buf, { title = "a window" })
+  while true do
+    local event = win:recv()
+    if not event then return end
+    if event.type == "key" then
+      makima.ui.open_list_picker({ "alpha" }, {})
+    end
+  end
+end)"#;
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(PLUGIN, SOURCE).unwrap();
+    let worker = ServedWorker::start(&host).unwrap();
+    let [laptop, phone] = [LAPTOP, PHONE]
+        .map(|name| Frontend::connect(worker.address().clone(), name, None).unwrap());
+    let key = poll_until("the keymap", || {
+        let keymaps = laptop.surfaces().keymaps.0.load_full();
+        keymaps.entries.first().map(|entry| entry.id)
+    });
+    laptop.port().run_keybind_callback(key, None);
+    let windows = [&laptop, &phone].map(|frontend| (frontend, next_window(frontend)));
+
+    for (pressed, other) in [(1, 0), (0, 1)] {
+        let (frontend, window) = &windows[pressed];
+        let key = "enter".to_owned();
+        window.events.send(WinEvent::Key { key }).unwrap();
+        let opened = frontend.actions().recv_timeout(HANG_GUARD).unwrap();
+        assert!(matches!(opened, UiAction::OpenListPicker { .. }));
+        // The plugin waits for the answer.
+        drop(opened);
+        settle(windows[other].0);
+        assert!(windows[other].0.actions().is_empty());
+    }
+}
+
 struct Window {
     buf: Arc<SharedBuf>,
     focus: bool,

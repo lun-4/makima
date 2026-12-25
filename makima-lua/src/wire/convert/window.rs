@@ -125,6 +125,7 @@ pub(in crate::wire) fn wire_event(event: WinEvent) -> Option<window::WindowEvent
         WinEvent::Paste { text } => window::WindowEvent::Paste { text },
         WinEvent::Click { row, col } => window::WindowEvent::Click { row, col },
         WinEvent::Close => window::WindowEvent::Close,
+        WinEvent::By { event, .. } => return wire_event(*event),
     })
 }
 

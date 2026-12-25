@@ -269,7 +269,10 @@ fn window_opens_updates_and_closes_with_events_back() {
     ] {
         ui.events.send(event).unwrap();
     }
-    let next = || lua.events.recv_timeout(HANG_GUARD);
+    let next = || match lua.events.recv_timeout(HANG_GUARD) {
+        Ok(WinEvent::By { event, .. }) => Ok(*event),
+        next => next,
+    };
     assert!(matches!(next(), Ok(WinEvent::Key { key }) if key == "ctrl+x"));
     assert!(matches!(
         next(),

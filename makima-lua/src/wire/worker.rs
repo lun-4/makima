@@ -1217,7 +1217,12 @@ impl Worker {
             }
             WindowEvent::Close => self.hide_window(win, id),
             event => {
-                let _ = window.events.send(event.into());
+                let event = WinEvent::By {
+                    client: id,
+                    event: Box::new(event.into()),
+                };
+                let _ = window.events.send(event);
+                self.mark_active(id);
             }
         }
     }

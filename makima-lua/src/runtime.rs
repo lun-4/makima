@@ -35,12 +35,12 @@ pub(crate) use self::request::{
     Lane, Request, RequestLanes, RequestTx, SplashFrameRequest, reply_to,
 };
 pub(crate) use self::task::{
-    DelegatedTool, TaskCell, TaskHandle, TaskScope, acting_client, active_task, active_task_id,
-    bind_plugin_owner, command_depth, command_invocation, current_managed_turn, current_plugin,
-    delegated_tool, deny_delegated_registration, enqueue_async_task, enqueue_callback,
-    enqueue_close_callback, event_depth, in_delegated_tool, job_task_id, lock_cell, pinned_target,
-    register_cancel_hook, register_defer_close, register_defer_close_while, same_invocation,
-    validate_plugin_effect, with_jobs, with_task_bufs,
+    DelegatedTool, TaskCell, TaskHandle, TaskScope, act_for, acting_client, active_task,
+    active_task_id, bind_plugin_owner, command_depth, command_invocation, current_managed_turn,
+    current_plugin, delegated_tool, deny_delegated_registration, enqueue_async_task,
+    enqueue_callback, enqueue_close_callback, event_depth, in_delegated_tool, job_task_id,
+    lock_cell, pinned_target, register_cancel_hook, register_defer_close,
+    register_defer_close_while, same_invocation, validate_plugin_effect, with_jobs, with_task_bufs,
 };
 pub(crate) use self::tool_call::strip_traceback;
 pub(crate) use self::worker::{LuaThread, SpawnConfig, spawn};

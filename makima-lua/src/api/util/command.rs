@@ -444,11 +444,26 @@ pub struct FloatConfigPatch {
 }
 
 pub enum WinEvent {
-    Key { key: String },
-    Resize { width: u16, height: u16 },
-    Paste { text: String },
-    Click { row: u16, col: u16 },
+    Key {
+        key: String,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+    },
+    Paste {
+        text: String,
+    },
+    Click {
+        row: u16,
+        col: u16,
+    },
     Close,
+    /// The user did {event} in {client}, one of those that draw the window.
+    By {
+        client: ClientId,
+        event: Box<WinEvent>,
+    },
 }
 
 pub enum WinCommand {

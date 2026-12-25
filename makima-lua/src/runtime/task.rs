@@ -804,6 +804,13 @@ pub(crate) fn acting_client(lua: &Lua) -> Option<ClientId> {
         .and_then(|handle| lock_cell(&handle).client)
 }
 
+/// What the running task does from now on is for {client}.
+pub(crate) fn act_for(lua: &Lua, client: ClientId) {
+    if let Some(handle) = lua.app_data_ref::<TaskHandle>() {
+        lock_cell(&handle).client = Some(client);
+    }
+}
+
 pub(crate) fn command_invocation(lua: &Lua) -> Option<CommandTaskInvocation> {
     lua.app_data_ref::<TaskHandle>()
         .and_then(|handle| lock_cell(&handle).command_invocation.clone())

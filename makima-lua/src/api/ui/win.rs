@@ -9,6 +9,7 @@ use super::WinOpts;
 use crate::api::util::command::{WinCommand, WinEvent};
 use crate::api::util::lua_serde::into_lua_serde;
 use crate::docs::{FnDoc, ParamDoc};
+use crate::runtime::act_for;
 
 /// All mutable state is in `Cell`s so every Lua method takes a shared
 /// borrow and `recv` never needs to re-borrow mutably after waking.
@@ -94,6 +95,7 @@ impl From<WinEvent> for RecvEvent {
             WinEvent::Paste { text } => Self::Paste { text },
             WinEvent::Click { row, col } => Self::Click { row, col },
             WinEvent::Close => Self::Close,
+            WinEvent::By { event, .. } => Self::from(*event),
         }
     }
 }
@@ -161,6 +163,13 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
             };
             match event {
                 Ok(event) => {
+                    let event = match event {
+                        WinEvent::By { client, event } => {
+                            act_for(&lua, client);
+                            *event
+                        }
+                        event => event,
+                    };
                     match event {
                         WinEvent::Close => ud.borrow::<WinHandle>()?.closed.set(true),
                         WinEvent::Resize { width, height } => {
