@@ -269,6 +269,7 @@ pub struct SessionJournalSnapshot {
 #[derive(Clone)]
 struct GivenImages {
     draft: MakimaId,
+    agent: Option<AgentId>,
     images: Arc<[serde_json::Value]>,
 }
 
@@ -1455,7 +1456,11 @@ impl SessionJournal {
     ) {
         let text = text.filter(|text| !text.is_empty());
         let mut state = self.lock();
-        let given = &mut state.given_images;
+        let JournalState {
+            given_images: given,
+            ready,
+            ..
+        } = &mut *state;
         let known = given.iter().position(|given| given.draft == id);
         let known = known.and_then(|at| given.remove(at));
         let images: Arc<[serde_json::Value]> = match images {
@@ -1463,11 +1468,19 @@ impl SessionJournal {
             None => known.map_or_else(Arc::default, |known| known.images),
         };
         if !images.is_empty() {
-            if given.len() == MOST_GIVEN_IMAGES {
-                given.pop_front();
+            // Whoever wrote the draft that a chat has goes on to count on them.
+            let is_current = |given: &GivenImages| {
+                let draft = ready.draft(given.agent);
+                draft.is_some_and(|draft| draft.images == given.images)
+            };
+            if given.len() >= MOST_GIVEN_IMAGES
+                && let Some(oldest) = given.iter().position(|given| !is_current(given))
+            {
+                given.remove(oldest);
             }
             given.push_back(GivenImages {
                 draft: id,
+                agent,
                 images: Arc::clone(&images),
             });
         }

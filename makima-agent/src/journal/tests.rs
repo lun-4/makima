@@ -1,6 +1,6 @@
 use super::{
-    Draft, JournalChange, JournalCommit, JournalError, JournalMessage, SessionJournal,
-    SessionJournalSnapshot, restored_preview_bytes,
+    Draft, JournalChange, JournalCommit, JournalError, JournalMessage, MOST_GIVEN_IMAGES,
+    SessionJournal, SessionJournalSnapshot, restored_preview_bytes,
 };
 use crate::actor::{
     ChildDelivery, DeliveryRejection, MAX_PENDING_DELIVERIES, TurnProvenance, TurnResult,
@@ -344,6 +344,26 @@ fn whoever_subscribes_to_a_held_session_gets_what_is_held() {
             assert!(matches!(live.next().await, JournalMessage::Saved { .. }));
         }
     });
+}
+
+/// Each has an image and goes on being written.
+#[test]
+fn drafts_of_many_chats_keep_their_images() {
+    let model = ModelId::new("test", "test");
+    let journal = SessionJournal::from_session(&StoredSession::new(model, "/test")).unwrap();
+    let chats: Vec<_> = (0..=MOST_GIVEN_IMAGES)
+        .map(|chat| (MakimaId::generate(), AgentId::generate(), json!(chat)))
+        .collect();
+    for (draft, chat, image) in &chats {
+        let images = Some(vec![image.clone()]);
+        journal.set_draft(*draft, Some(*chat), Some(FIRST.into()), images);
+    }
+    for (draft, chat, image) in &chats {
+        journal.set_draft(*draft, Some(*chat), Some(SECOND.into()), None);
+        let projection = journal.projection();
+        let kept = projection.draft(Some(*chat)).unwrap();
+        assert_eq!((kept.text(), kept.images()), (SECOND, &[image.clone()][..]));
+    }
 }
 
 /// Drafts wait in the journal until it has a writer, the last one of each
