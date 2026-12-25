@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_providers::ImageSource;
+use makima_storage::input_history::Prompt;
 
 use crate::highlight::TAB_SPACES;
 
@@ -55,26 +57,43 @@ pub enum EditKind {
     Single,
 }
 
-/// A typed draft while a prompt from the history covers it.
-#[derive(Default)]
-pub struct CoveredDraft {
-    pub buffer: TextBuffer,
+/// A prompt of the history in the input, over the draft typed before it.
+pub struct Recall {
+    pub prompt: Arc<Prompt>,
+    pub draft: TextBuffer,
     pub images: Vec<ImageSource>,
 }
 
-/// What the chat input holds besides its text. Undoing a clear hands it back.
-#[derive(Default)]
-pub struct ClearedInput {
-    pub images: Vec<ImageSource>,
-    pub history_index: Option<usize>,
-    pub draft: CoveredDraft,
+impl Recall {
+    /// Whether `buffer`, which covers the draft, still has the prompt as it was
+    /// sent.
+    pub fn is_untouched_in(&self, buffer: &TextBuffer) -> bool {
+        buffer.holds(self.prompt.text())
+    }
+}
+
+/// What a step took out of the chat input besides text. Undo hands it back.
+pub enum Replaced {
+    Cleared {
+        images: Vec<ImageSource>,
+        recalled: Option<Recall>,
+    },
+    /// The prompt shown before another one.
+    Prompt(Arc<Prompt>),
+    /// The prompt that covered the draft, with its edits and undo steps. The
+    /// first `own_images` of the images are those of the draft.
+    Cover {
+        prompt: Arc<Prompt>,
+        buffer: TextBuffer,
+        own_images: usize,
+    },
 }
 
 /// The text and cursor from before an edit.
 struct UndoStep {
     lines: Vec<String>,
     cursor: (usize, usize),
-    cleared: Option<ClearedInput>,
+    replaced: Option<Replaced>,
 }
 
 pub struct TextBuffer {
@@ -100,12 +119,6 @@ pub struct LineChange {
     version: u64,
     pub first: usize,
     pub below: usize,
-}
-
-impl Default for TextBuffer {
-    fn default() -> Self {
-        Self::new(String::new())
-    }
 }
 
 impl TextBuffer {
@@ -192,18 +205,18 @@ impl TextBuffer {
         self.last_edit = Some(kind);
     }
 
-    /// Empties the text as one undo step, which keeps `cleared` for
+    /// Swaps the whole text as one undo step, which keeps `replaced` for
     /// [`Self::undo`].
-    pub fn clear_undoable(&mut self, cleared: ClearedInput) {
-        self.push_undo(self.undo_step(Some(cleared)));
-        self.replace_text("", 0);
+    pub fn replace_undoable(&mut self, text: &str, replaced: Replaced) {
+        self.push_undo(self.undo_step(Some(replaced)));
+        self.replace_text(text, 0);
     }
 
-    fn undo_step(&self, cleared: Option<ClearedInput>) -> UndoStep {
+    fn undo_step(&self, replaced: Option<Replaced>) -> UndoStep {
         UndoStep {
             lines: self.lines.clone(),
             cursor: self.position(),
-            cleared,
+            replaced,
         }
     }
 
@@ -237,16 +250,16 @@ impl TextBuffer {
     }
 
     /// Takes back the last step, `None` when there is none. The inner value is
-    /// what [`Self::clear_undoable`] kept in that step.
-    pub fn undo(&mut self) -> Option<Option<ClearedInput>> {
+    /// what [`Self::replace_undoable`] kept in that step.
+    pub fn undo(&mut self) -> Option<Option<Replaced>> {
         let UndoStep {
             lines,
             cursor: (y, x),
-            cleared,
+            replaced,
         } = self.undo.pop_back()?;
         self.replace_lines(lines);
         self.set_cursor(y, x);
-        Some(cleared)
+        Some(replaced)
     }
 
     pub fn forget_undo(&mut self) {

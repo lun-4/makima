@@ -241,7 +241,8 @@ impl App {
             self.refresh_at_ref_labels(&draft);
             self.input_box.set_draft(draft);
         } else if let Some(input) = self.parked_inputs.get_mut(&chat) {
-            input.set_draft(draft);
+            self.input_box
+                .with_parked(input, |input| input.set_draft(draft));
         }
         self.pending_dirty |= Dirty::YES;
     }

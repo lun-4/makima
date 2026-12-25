@@ -15,6 +15,7 @@ use smol::Task;
 use makima_agent::login::{LoginOutcome, LoginRequest, drive_login};
 use makima_config::providers::file_path;
 use makima_domain::ModelPolicy;
+use makima_lua::{WindowKind, WindowSize};
 use makima_providers::login::{ChoiceOption, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{AgentError, ModelId, ProviderRegistry};
@@ -24,7 +25,7 @@ use crate::click::{ClickTarget, HitTarget, PickerId};
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::list_view::SearchLine;
-use crate::components::modal::{Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -267,6 +268,16 @@ impl LoginPicker {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_for_test(&mut self) {
+        self.step = Step::Waiting;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ask_for_test(&mut self, request: InteractionRequest) {
+        self.handle_event(LoginEvent::Prompt(request, flume::unbounded().0));
+    }
+
     pub fn handle_paste(&mut self, text: &str) -> bool {
         match &mut self.step {
             Step::Input { input, .. } => {
@@ -376,15 +387,15 @@ impl LoginPicker {
         }
     }
 
-    pub fn scroll_line(&self) -> Option<u16> {
+    pub fn scroll_line(&self) -> Option<u32> {
         self.choice_picker().map(ListPicker::scroll_line)
     }
 
-    pub fn content_len(&self) -> Option<u16> {
+    pub fn content_len(&self) -> Option<u32> {
         self.choice_picker().and_then(ListPicker::content_len)
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         if let Some(picker) = self.choice_picker_mut() {
             picker.scroll_to_line(line);
         }
@@ -417,7 +428,9 @@ impl LoginPicker {
                     .collect();
                 let (popup, inner, scroll) = notes_modal(frame, area, lines);
                 let row = crate::wrap::total_rows(&above, inner.width).saturating_sub(scroll);
-                if row < inner.height {
+                if let Ok(row) = u16::try_from(row)
+                    && row < inner.height
+                {
                     self.input_area = Rect::new(inner.x, inner.y + row, inner.width, 1);
                 }
                 popup
@@ -461,19 +474,20 @@ fn placeholder_line(text: &str) -> Line<'static> {
 /// rows scrolled off the top. Lines that do not fit scroll off the top, so
 /// the last line, where an input or the outcome sits, always shows. Wrapping
 /// keeps leading spaces so the rows drawn match the rows measured.
-fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect, u16) {
+fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect, u32) {
     let modal = Modal {
         title: TITLE,
-        size: ModalSize::PICKER,
+        size: &mut WindowSize::new(WindowKind::Dialog),
     };
-    let rows = crate::wrap::total_rows(&lines, modal.inner_width(area));
+    let rows = crate::wrap::total_rows(&lines, Modal::inner_width(area));
     let (popup, inner) = modal.render(frame, area, rows);
-    let scroll = rows.saturating_sub(inner.height);
+    let scroll = rows.saturating_sub(u32::from(inner.height));
+    let (visible, skip) = crate::wrap::window(&lines, inner.width, scroll, inner.height);
     frame.render_widget(
-        ratatui::widgets::Paragraph::new(lines)
+        ratatui::widgets::Paragraph::new(visible.to_vec())
             .style(Style::new().bg(theme::current().background))
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
+            .scroll((skip, 0)),
         inner,
     );
     (popup, inner, scroll)
@@ -676,6 +690,43 @@ mod tests {
         picker.close();
         assert!(!picker.click_input(Position::new(rect.x, rect.y)));
         assert!(picker.hits().is_empty());
+    }
+
+    #[test]
+    fn every_login_step_is_a_new_window() {
+        let state = TempDir::new().unwrap();
+        let mut picker = LoginPicker::new(
+            Arc::new(ProviderRegistry::default()),
+            StateDir::from_path(state.path().to_path_buf()),
+            Arc::new(ModelPolicy::default()),
+        );
+        let choice = |options: usize| InteractionRequest::Choice {
+            prompt: KEY_PROMPT.into(),
+            options: vec![
+                ChoiceOption {
+                    id: KEY.into(),
+                    label: KEY.into(),
+                    section: None,
+                    detail: None,
+                };
+                options
+            ],
+        };
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+        let mut height = |picker: &mut LoginPicker| {
+            let mut popup = Rect::default();
+            terminal
+                .draw(|frame| popup = picker.view(frame, frame.area()))
+                .unwrap();
+            popup.height
+        };
+        picker.ask_for_test(choice(100));
+        assert_eq!(height(&mut picker), 35);
+        picker.wait_for_test();
+        assert_eq!(height(&mut picker), 3);
+        picker.ask_for_test(choice(2));
+        assert_eq!(height(&mut picker), 20);
     }
 
     #[test_case(80, 24 ; "wide")]

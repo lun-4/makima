@@ -109,6 +109,7 @@ The rules:
 | [`makima.host`](#makima-host) | Actions on the host machine: opening a browser, reading the keyring. |
 | [`makima.image`](#makima-image) | Small building blocks for working with images: probe metadata, decode |
 | [`makima.image.Image`](#makima-image-Image) | A decoded image you can inspect, resize, and re-encode. |
+| [`makima.input_history`](#makima-input_history) | The prompts and slash commands the user sent. |
 | [`makima.interpreter`](#makima-interpreter) | Run Python code in a memory-safe, time-limited sandbox. |
 | [`makima.json`](#makima-json) | JSON encoding, decoding, and schema validation. |
 | [`makima.json.SchemaValidator`](#makima-json-SchemaValidator) | A compiled JSON Schema validator. |
@@ -4622,6 +4623,107 @@ local bytes = img:encode("png")
 ```
 
 
+## makima.input_history {#makima-input_history}
+
+The prompts and slash commands the user sent.
+
+The up arrow in the input goes through the same ones.
+[`storage.input_history_size`](/docs/configuration/#storage) sets how
+many are kept.
+
+Every function returns `nil, "no interactive UI attached"` without a
+UI. Tool handlers cannot use them, since the history holds prompts from
+every session and project.
+
+The bundled `history` plugin builds `/history` on it.
+
+---
+
+### `makima.input_history.list()` {#makima-input_history-list}
+
+```lua
+makima.input_history.list()
+```
+
+Lists the stored prompts of every session and project, newest first. Read
+in the background, so a slow disk never blocks the UI.
+
+`time` is when the prompt was sent, a timestamp for `makima.time.ago`. It
+is nil for a prompt from an older makima, which kept no times.
+
+**Returns:** (`table?`, `string?`) Array of `{id, text, time}`, or nil and an error.
+
+**Example:**
+
+```lua
+local prompts = assert(makima.input_history.list())
+makima.notify(#prompts .. " prompts in the history")
+```
+
+---
+
+### `makima.input_history.recall()` {#makima-input_history-recall}
+
+```lua
+makima.input_history.recall({ctx?}, {id})
+```
+
+Puts the prompt with {id} in the input without sending it, as if the user
+had reached it with the up arrow: the arrow keys go on from it, and the
+text it replaces comes back after the newest prompt, or with undo.
+
+Every chat has an input of its own. When the chat of {ctx} is not in front,
+the user sees a notice that names it. It is an error when that chat has a
+message waiting for its agent to wake, or when it is behind another chat and
+its subagent has closed.
+
+**Parameters:**
+
+- `{ctx?}` ([`LuaCtx?`](#LuaCtx)) Trusted context. The prompt goes to the input of the chat of its agent. A command or keymap gets nil while the chat in front has no running agent; pass that on and the prompt goes to the chat in front.
+- `{id}` (`integer`) Prompt id from the latest `list()`.
+
+**Returns:** (`boolean?`, `string?`) True once the prompt is in the input, or nil and an error.
+
+**Example:**
+
+```lua
+makima.keymap.set("n", "<C-y>", function(_, ctx)
+  local prompts = assert(makima.input_history.list())
+  for _, prompt in ipairs(prompts) do
+    if prompt.text:find("deploy", 1, true) then
+      assert(makima.input_history.recall(ctx, prompt.id))
+      break
+    end
+  end
+end)
+```
+
+---
+
+### `makima.input_history.remove()` {#makima-input_history-remove}
+
+```lua
+makima.input_history.remove({id})
+```
+
+Deletes the prompt with {id} from the history, in every session of this
+makima. The text itself can live on in other places, see
+[Prompt history](/docs/commands/#prompt-history).
+
+**Parameters:**
+
+- `{id}` (`integer`) Prompt id from `list()`.
+
+**Returns:** (`boolean?`, `string?`) Whether there was such a prompt, or nil and an error.
+
+**Example:**
+
+```lua
+local prompts = assert(makima.input_history.list())
+assert(makima.input_history.remove(prompts[1].id))
+```
+
+
 ## makima.interpreter {#makima-interpreter}
 
 Run Python code in a memory-safe, time-limited sandbox.
@@ -8424,8 +8526,11 @@ Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 `"plan_toggle"`, `"plan_editor"`, `"plan_submit"`, `"edit_input"`,
 `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
 `"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
-`"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`. The
-thinking actions affect the focused chat's transcript.
+`"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`,
+`"history_prev"`, `"history_next"`. The thinking actions affect the
+focused chat's transcript. The history actions replace the input with the
+prompt sent before or after the one it shows, like the up and down arrows
+from the first and last line.
 
 The menu actions open the menu next to `opts.anchor`, one of your
 `makima.ui.bar` items. When that item is not on screen, or you name
@@ -8544,10 +8649,17 @@ Opens a floating or split window that displays the contents of {buf}.
 Returns a Win handle you can use to receive events, update layout,
 and close the window when you are done.
 
+A window to browse, pick or read something should name its `kind`. The
+host then sizes it to its buffer and centers it by the same rule as the
+built-in windows, also when the buffer or the terminal changes. `width`,
+`height`, `row`, `col` and `anchor` have no effect on it.
+
 **Parameters:**
 
 - `{buf}` ([`Buf`](#makima-ui-Buf)) Buffer to display.
 - `{opts}` (`table`) Float configuration. Fields:
+  - `kind` (`string?`) what the floating window is. "list": rows to browse or pick from, at least 40% and at most 70% of the terminal height, and never shorter than it was since it opened, so typing a filter does not move it. "dialog": anything else, as tall as its content and at most 70%. Both are 65% of the terminal width. Any other name is an error.
+  - `content_rows` (`integer`) with `kind`, rows to make room for while the buffer has fewer, for example because it is filled after the window opens. Default 0.
   - `width` (`integer|string`) window width. Integer for absolute columns; "N%" for percent of terminal width. Default "60%".
   - `height` (`integer|string`) window height. Integer for absolute rows; "N%" for percent of terminal height. Default "70%".
   - `row` (`integer?`) row offset from the anchor corner. Negative values move up.
@@ -8559,8 +8671,8 @@ and close the window when you are done.
   - `footer` (`table`) key-hint pairs shown in the bottom border. Each entry is {key, label}.
   - `zindex` (`integer`) stacking order. Default 50.
   - `cursor_line` (`boolean`) highlight the focused row. Default false.
-  - `reserved_top` (`integer`) rows reserved at the top of the content area. Default 0.
-  - `reserved_bottom` (`integer`) rows reserved at the bottom of the content area. Default 0.
+  - `reserved_top` (`integer`) how many of the first rows stay at the top while the others scroll. Default 0.
+  - `reserved_bottom` (`integer`) how many of the last rows stay at the bottom while the others scroll. In a window too short for all reserved rows, one row is left to scroll, the bottom goes before the top, and of a part that is cut the last rows stay. Default 0.
   - `split` (`string`) dock the window to an edge instead of floating. One of "above", "below", "left", "right", "panel", or "" (floating, default).
   - `order` (`integer`) paint order among split windows at the same edge. Default 50.
   - `focus` (`boolean`) whether the window takes keyboard focus on open. Default true.
@@ -8576,8 +8688,7 @@ local buf = makima.ui.buf()
 buf:line("Pick an option:")
 local win = makima.ui.open_win(buf, {
   title = "Menu",
-  width = "50%",
-  height = 10,
+  kind = "list",
   cursor_line = true,
   footer = { { "q", "quit" }, { "Enter", "select" } },
 })
@@ -8684,8 +8795,9 @@ Handle to a floating or split window. You get one from
 `makima.ui.open_win()`. Use `recv()` in a loop to handle keyboard
 input, and call `close()` when done.
 
-Fields: `width`, `height` (initial content dimensions in columns/rows),
-`visible` (current visibility).
+Fields: `width`, `height` (content dimensions in columns/rows, as of the
+last event you received, so they follow every resize), `visible` (current
+visibility).
 
 ```lua
 local win = makima.ui.open_win(buf, { title = "Demo" })
@@ -8708,9 +8820,9 @@ Waits for the next event from this window. Call this in a loop to build an inter
 
 Event tables by type:
 - `{type="key", key}` -- keypress. Key is a string like "q", "j", or "esc".
-- `{type="resize", width, height}` -- terminal was resized.
+- `{type="resize", width, height}` -- the content area has a new size, because the window was drawn for the first time, the terminal was resized, or the window grew or shrank. `win.width` and `win.height` have the new size from then on.
 - `{type="paste", text}` -- bracketed paste.
-- `{type="click", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer.
+- `{type="click", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer or an empty row below the content.
 - `{type="close"}` -- window was closed externally.
 - `{type="timeout"}` -- no event arrived within {timeout_ms}.
 
@@ -8744,6 +8856,10 @@ Win:set_config({opts})
 Updates the window layout on the fly. Only the fields you include in
 {opts} are changed, everything else stays the same.
 
+`kind`, `row`, `col`, `focus` and `visible` have no effect here, since only
+`makima.ui.open_win` reads them. To hide a window and bring it back, use
+`hide()` and `show()`.
+
 **Parameters:**
 
 - `{opts}` (`table`) Partial float config. Accepted fields:
@@ -8752,11 +8868,13 @@ Updates the window layout on the fly. Only the fields you include in
   - `footer` (`table`) key-hint pairs `{{key, label}, ...}` shown in the bottom border.
   - `border` (`string`) "rounded", "single", "double", or "none".
   - `anchor` (`string`) corner origin, "NW", "NE", "SW", or "SE".
+  - `content_rows` (`integer`) with a `kind`, rows to make room for while the buffer has fewer.
   - `width` (`integer|string`) new width; integer or "N%".
   - `height` (`integer|string`) new height; integer or "N%".
   - `zindex` (`integer`) stacking order.
   - `cursor_line` (`boolean`) highlight the focused row.
-  - `reserved_top` (`integer`) rows reserved at the top of the content area.
+  - `reserved_top` (`integer`) how many of the first rows stay at the top while the others scroll.
+  - `reserved_bottom` (`integer`) how many of the last rows stay at the bottom while the others scroll.
   - `split` (`string`) edge docking, "above", "below", "left", "right", "panel", or "".
   - `order` (`integer`) paint order among split windows.
   - `needs_input` (`boolean`) whether the window means the session needs user input.
@@ -9535,6 +9653,25 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 function M.replace(content, old_string, new_string, replace_all, max_line_bytes)
 ```
 
+### `require("makima.held_key")`
+
+```lua
+-- Tells a key that is held down from one that is pressed again. A terminal
+-- sends the same event for both, so only the time between presses differs.
+function HeldKey.new()
+
+-- Call this when the key did something that holding it must not do again.
+function HeldKey:watch()
+
+-- Call this for every other key.
+function HeldKey:release()
+
+-- Whether this press of a watched key comes from holding it. The first repeat
+-- comes after a pause, so it looks like a new press. Only the one after it
+-- tells, and the caller then takes back what the first one started.
+function HeldKey:is_repeat()
+```
+
 ### `require("makima.lines")`
 
 ```lua
@@ -9568,14 +9705,21 @@ function M.trim(text)
 function ListPicker.render_header(win, lines, input, prefix, inner)
 
 -- Open a fuzzy-filter picker in a floating window and block until the user
--- decides. {items} is a list of strings or { label, detail?, age? } tables,
--- where `age` is a timestamp from `makima.time.now` or `makima.time.at` and
--- refreshes once per displayed second while the dialog is open.
+-- decides. {items} is a list of strings or
+-- { label, detail?, age?, filter_text? } tables, where `age` is a timestamp
+-- from `makima.time.now` or `makima.time.at` and refreshes once per displayed
+-- second while the dialog is open. Set `age` to false when the time is not
+-- known, and the row still lines up with the ones that have an age. The filter
+-- searches `filter_text` instead of the label, for a label that shows only a
+-- part of it.
 -- {opts}:
 -- title, footer, cursor (initial index), submit_keys (extra submit keys
--- besides enter), action_keys (keys that close the picker and report
+-- besides enter), next_keys (extra keys that move to the next row besides
+-- down), action_keys (keys that close the picker and report
 -- themselves, like { "R" } for a refresh binding. Use uppercase keys, since
--- lowercase ones keep feeding the filter). Returns
+-- lowercase ones keep feeding the filter), on_delete (function called with the
+-- index of the item to delete. The picker then stays open, and removes the item
+-- from {items} when the function returns true). Returns
 -- { type = "choice"|"delete", index }, { type = "key", key, index? } or
 -- { type = "close" }.
 function ListPicker.open(items, opts)

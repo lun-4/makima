@@ -503,7 +503,7 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single(key::UNDO.label),
-        description: "Undo the last edit or clear",
+        description: "Undo the last edit, clear or recall",
         context: KeybindContext::Editing,
         platform: Platform::All,
     },

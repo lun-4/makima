@@ -1869,6 +1869,53 @@ fn each_chat_gets_its_own_input_back() {
 }
 
 #[test]
+fn a_recall_over_a_draft_comes_back_with_its_chat() {
+    let mut app = app_with_subagent();
+    app.input_box.record_and_discard(STORED_PROMPT.into());
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.update(Msg::Key(key(KeyCode::Left)));
+    with_image(&mut app);
+    let cursor = app.input_box.buffer.cursor_byte_offset();
+    app.update(Msg::Key(key(KeyCode::Up)));
+
+    app.run_builtin(BuiltinAction::NextChat);
+    assert!(app.input_box.is_empty());
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert!(app.input_box.is_empty(), "the draft of another chat");
+    app.update(Msg::Paste(UNSENT_DRAFT.into()));
+    app.run_builtin(BuiltinAction::PrevChat);
+
+    assert_eq!(app.input_box.buffer.value(), STORED_PROMPT);
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert_eq!(app.input_box.buffer.value(), TYPED_DRAFT);
+    assert_eq!(app.input_box.buffer.cursor_byte_offset(), cursor);
+    assert_eq!(app.input_box.take_pending_images().len(), 1);
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert_eq!(app.input_box.buffer.value(), "");
+}
+
+/// Its agent took a while to wake, and the user went on in another chat.
+#[test]
+fn a_recall_sent_from_a_parked_chat_brings_its_draft_back() {
+    let mut app = app_with_subagent();
+    app.input_box.record_and_discard(STORED_PROMPT.into());
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.update(Msg::Key(key(KeyCode::Up)));
+    app.run_builtin(BuiltinAction::NextChat);
+    app.update(Msg::Paste(UNSENT_DRAFT.into()));
+
+    let sent = Submission {
+        text: STORED_PROMPT.into(),
+        images: Vec::new(),
+    };
+    app.accept_submission_in(None, &sent);
+
+    assert_eq!(app.input_box.buffer.value(), UNSENT_DRAFT);
+    app.run_builtin(BuiltinAction::PrevChat);
+    assert_eq!(app.input_box.buffer.value(), TYPED_DRAFT);
+}
+
+#[test]
 fn switching_chats_closes_the_command_palette() {
     let mut app = app_with_subagent();
     type_slash(&mut app);
@@ -2427,9 +2474,12 @@ fn recalled_prompt_is_the_draft_only_once_edited(edit: Option<char>, draft: &str
     app.refresh_session_projection();
     assert_eq!(app.session_projection().draft(None), Some(draft));
 
+    let shown = app.input_box.buffer.value();
     app.run_builtin(BuiltinAction::NextChat);
+    app.persist_input();
+    assert!(!app.refresh_session_projection(), "a switch wrote a draft");
     app.run_builtin(BuiltinAction::PrevChat);
-    assert_eq!(app.input_box.buffer.value(), draft);
+    assert_eq!(app.input_box.buffer.value(), shown);
 }
 
 #[test]

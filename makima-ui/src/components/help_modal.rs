@@ -3,11 +3,12 @@ use crate::components::Overlay;
 use crate::components::keybindings::{
     ALT_SEP, KEYBINDS, KeybindContext, ResolvedLabel, all_contexts, key,
 };
-use crate::components::modal::{Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use makima_lua::{WindowKind, WindowSize};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -105,7 +106,7 @@ impl HelpModal {
         self.scroll.scroll(delta);
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         self.scroll.scroll_to(line);
     }
 
@@ -113,11 +114,11 @@ impl HelpModal {
         self.scrollbar_hit
     }
 
-    pub fn content_len(&self) -> u16 {
+    pub fn content_len(&self) -> u32 {
         self.scroll.content_len()
     }
 
-    pub fn scroll_line(&self) -> u16 {
+    pub fn scroll_line(&self) -> u32 {
         self.scroll.offset()
     }
 
@@ -219,20 +220,20 @@ impl HelpModal {
             }
         }
 
-        let total = lines.len() as u16;
+        let total = lines.len() as u32;
         let modal = Modal {
             title: TITLE,
-            size: ModalSize::HELP,
+            size: &mut WindowSize::new(WindowKind::List),
         };
         let (popup, inner) = modal.render(frame, area, total);
         let viewport_h = inner.height;
         self.scroll.update_dimensions(total, viewport_h);
         let scroll = self.scroll.offset();
 
-        let paragraph = Paragraph::new(lines).scroll((scroll, 0));
+        let paragraph = Paragraph::new(lines.split_off(scroll as usize));
         frame.render_widget(paragraph, inner);
 
-        if total > viewport_h {
+        if total > u32::from(viewport_h) {
             self.scrollbar_hit = render_vertical_scrollbar(frame, inner, total, scroll);
         }
 

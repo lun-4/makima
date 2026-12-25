@@ -1,3 +1,4 @@
+local HeldKey = require("makima.held_key")
 local TextInput = require("makima.text_input")
 
 local ListPicker = {}
@@ -85,8 +86,20 @@ local function item_label(item)
   return type(item) == "string" and item or item.label
 end
 
+local function item_filter_text(item)
+  return type(item) == "table" and item.filter_text or item_label(item)
+end
+
 local function item_section(item)
   return type(item) == "table" and item.section or nil
+end
+
+local function key_set(keys)
+  local set = {}
+  for _, key in ipairs(keys or {}) do
+    set[key] = true
+  end
+  return set
 end
 
 local function next_section(item, prev)
@@ -125,7 +138,8 @@ local function filter_items(items, query)
   local filtered, indices = {}, {}
   for i, item in ipairs(items) do
     local section = item_section(item)
-    local hay = section and (item_label(item) .. " " .. section) or item_label(item)
+    local text = item_filter_text(item)
+    local hay = section and (text .. " " .. section) or text
     if matches(hay, words) then
       filtered[#filtered + 1] = item
       indices[#indices + 1] = i
@@ -195,11 +209,11 @@ local function render_lines(items, selected, width, query, reference)
 
     item_lines[i] = #lines + 1
 
-    local age = type(item) == "table" and item.age and makima.time.ago(item.age, reference) or nil
-    if age then
+    if type(item) == "table" and item.age ~= nil then
+      local age = item.age and makima.time.ago(item.age, reference) or ""
       local title_min = math.min(TITLE_MIN_WIDTH, math.max(width - 2 - DETAIL_RIGHT_PAD, 0))
       local right_room = math.max(width - 2 - title_min - DETAIL_RIGHT_PAD - COLUMN_SEPARATOR_WIDTH, 0)
-      local right = detail and (detail .. " " .. age) or age
+      local right = detail and age ~= "" and (detail .. " " .. age) or detail or age
       if dispw(right) > right_room then
         right = age
       end
@@ -266,31 +280,29 @@ function ListPicker.render_header(win, lines, input, prefix, inner)
 end
 
 -- Open a fuzzy-filter picker in a floating window and block until the user
--- decides. {items} is a list of strings or { label, detail?, age? } tables,
--- where `age` is a timestamp from `makima.time.now` or `makima.time.at` and
--- refreshes once per displayed second while the dialog is open.
+-- decides. {items} is a list of strings or
+-- { label, detail?, age?, filter_text? } tables, where `age` is a timestamp
+-- from `makima.time.now` or `makima.time.at` and refreshes once per displayed
+-- second while the dialog is open. Set `age` to false when the time is not
+-- known, and the row still lines up with the ones that have an age. The filter
+-- searches `filter_text` instead of the label, for a label that shows only a
+-- part of it.
 -- {opts}:
 -- title, footer, cursor (initial index), submit_keys (extra submit keys
--- besides enter), action_keys (keys that close the picker and report
+-- besides enter), next_keys (extra keys that move to the next row besides
+-- down), action_keys (keys that close the picker and report
 -- themselves, like { "R" } for a refresh binding. Use uppercase keys, since
--- lowercase ones keep feeding the filter). Returns
+-- lowercase ones keep feeding the filter), on_delete (function called with the
+-- index of the item to delete. The picker then stays open, and removes the item
+-- from {items} when the function returns true). Returns
 -- { type = "choice"|"delete", index }, { type = "key", key, index? } or
 -- { type = "close" }.
 function ListPicker.open(items, opts)
   opts = opts or {}
-  local submit_keys = { enter = true }
-  if opts.submit_keys then
-    for _, k in ipairs(opts.submit_keys) do
-      submit_keys[k] = true
-    end
-  end
-  local action_keys = {}
-  if opts.action_keys then
-    for _, k in ipairs(opts.action_keys) do
-      action_keys[k] = true
-    end
-  end
-  local width
+  local submit_keys = key_set(opts.submit_keys)
+  submit_keys.enter = true
+  local next_keys = key_set(opts.next_keys)
+  local action_keys = key_set(opts.action_keys)
   local input = TextInput.new()
   local filtered, original_indices = filter_items(items, "")
   local age_secs, age_visible
@@ -329,10 +341,10 @@ function ListPicker.open(items, opts)
       content = { { { NO_MATCHES_LABEL, "dim" } } }
       item_lines = {}
     else
-      content, item_lines = render_lines(filtered, cursor, width, input:value(), reference)
+      content, item_lines = render_lines(filtered, cursor, win.width, input:value(), reference)
     end
     input_start = #content
-    input_render = input:render("\xe2\x9d\xaf ", nil, width)
+    input_render = input:render("\xe2\x9d\xaf ", nil, win.width)
     for _, ln in ipairs(input_render.lines) do
       content[#content + 1] = ln
     end
@@ -342,20 +354,16 @@ function ListPicker.open(items, opts)
 
   local buf = makima.ui.buf()
 
-  local border_chrome = 2
-  local content_h = #items + section_rows(items) + 1
-  local total_h = content_h + border_chrome
-
   win = makima.ui.open_win(buf, {
+    kind = "list",
+    content_rows = #items + section_rows(items) + 1,
     title = opts.title,
     footer = opts.footer,
-    height = total_h,
     reserved_bottom = 1,
   })
 
-  width = win.width
-  local height = win.height
   local confirming = nil
+  local delete_key = HeldKey.new()
 
   local function move_cursor(to)
     if #filtered > 0 then
@@ -369,7 +377,7 @@ function ListPicker.open(items, opts)
   end
 
   local function page_size()
-    return math.max(height - 2, 1)
+    return math.max(win.height - 2, 1)
   end
 
   buf:set_lines(build_lines())
@@ -393,8 +401,6 @@ function ListPicker.open(items, opts)
         buf:set_lines(build_lines())
       end
     elseif ev.type == "resize" then
-      width = ev.width
-      height = ev.height
       move_cursor(cursor)
     elseif ev.type == "click" then
       if ev.row > input_start and ev.row <= input_start + #input_render.lines then
@@ -419,9 +425,12 @@ function ListPicker.open(items, opts)
       filtered, original_indices = filter_items(items, input:value())
       move_cursor(1)
     elseif ev.type == "key" then
+      if ev.key ~= "ctrl+d" then
+        delete_key:release()
+      end
       if ev.key == "up" then
         move_cursor((cursor - 2) % math.max(#filtered, 1) + 1)
-      elseif ev.key == "down" then
+      elseif ev.key == "down" or next_keys[ev.key] then
         move_cursor(cursor % math.max(#filtered, 1) + 1)
       elseif ev.key == "pageup" then
         move_cursor(cursor - page_size())
@@ -431,10 +440,25 @@ function ListPicker.open(items, opts)
         win:close()
         return { type = "close" }
       elseif ev.key == "ctrl+d" then
-        if #filtered > 0 then
+        if delete_key:is_repeat() then
+          confirming = nil
+        elseif #filtered > 0 then
           if confirming == cursor then
-            win:close()
-            return { type = "delete", index = original_indices[cursor] }
+            local index = original_indices[cursor]
+            if not opts.on_delete then
+              win:close()
+              return { type = "delete", index = index }
+            end
+            if opts.on_delete(index) then
+              table.remove(items, index)
+              if #items == 0 then
+                win:close()
+                return { type = "close" }
+              end
+              filtered, original_indices = filter_items(items, input:value())
+            end
+            delete_key:watch()
+            move_cursor(cursor)
           else
             confirming = cursor
             makima.notify("Press Ctrl+D again to delete")

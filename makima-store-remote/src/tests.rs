@@ -25,6 +25,7 @@ use serde_json::Value;
 use smol::channel::{self, Sender};
 use smol::net::{TcpListener, TcpStream};
 use tempfile::TempDir;
+use test_case::test_case;
 
 use crate::client::{ConnectError, Endpoint, RemoteStore};
 use crate::protocol::{
@@ -40,6 +41,8 @@ const THIEF_PID: u32 = 12;
 const SESSION: &str = "CNK1hV6GWoysH3KQMm5wu";
 const CWD: &str = "/work/project";
 const OTHER_VERSION: &str = "0.0.1-other";
+/// The version of a build with #468, whose messages differ from ours.
+const OTHER_CHANGE_PROTOCOL: u32 = 2;
 const WRONG_TOKEN: &str = "not-the-token";
 /// Bounds every wait on a notification; reaching it fails the test.
 const TEST_WAIT: Duration = Duration::from_secs(30);
@@ -252,11 +255,11 @@ fn rejects_bad_token() {
     running.stop();
 }
 
-#[test]
-fn rejects_protocol_mismatch_with_both_versions() {
+#[test_case(PROTOCOL_VERSION + 1 ; "newer")]
+#[test_case(OTHER_CHANGE_PROTOCOL ; "of_another_change")]
+fn rejects_protocol_mismatch_with_both_versions(other_protocol: u32) {
     let harness = Harness::new();
     let running = harness.start();
-    let other_protocol = PROTOCOL_VERSION + 1;
     let hello = Request::Hello {
         token: harness.token.clone(),
         protocol_version: other_protocol,
