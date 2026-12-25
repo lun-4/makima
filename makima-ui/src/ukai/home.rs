@@ -298,6 +298,12 @@ impl Home {
         }
         for happened in happened {
             match happened {
+                Happened::Anew => {
+                    if let Some(mut open) = self.thread.take() {
+                        open.end();
+                        self.thread = Some(self.blank(open.id));
+                    }
+                }
                 Happened::Notice(notice) => {
                     // More than a line is something to read, or a text that is nowhere else.
                     if notice.text.trim_end().contains('\n') {
@@ -622,9 +628,12 @@ impl Home {
 
     fn open(&mut self, thread: String) {
         self.said = None;
-        let themes = Arc::clone(&self.themes);
-        self.thread = Some(Open::new(thread.clone(), ui_config(), themes));
+        self.thread = Some(self.blank(thread.clone()));
         self.act(Action::Open { thread });
+    }
+
+    fn blank(&self, thread: String) -> Open {
+        Open::new(thread, ui_config(), Arc::clone(&self.themes))
     }
 
     /// Whether the key brings back the folder of the thread on screen.

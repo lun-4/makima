@@ -358,6 +358,34 @@ fn a_message_is_written_and_sent() {
     assert_eq!(screen.told(), [ThreadAction::Compose(recall)]);
 }
 
+/// The next core is a real one, and shows the thread from the beginning.
+#[test]
+fn nothing_stays_on_screen_of_a_core_that_ended() {
+    const LIVE: &str = "half an answer";
+    const SCOPE: &str = "rm -r *";
+    let mut screen = opened();
+    screen.part(ThreadPart::Live(view::Live {
+        text: LIVE.to_owned(),
+        ..view::Live::default()
+    }));
+    assert!(screen.text().contains(LIVE));
+    screen.part(ThreadPart::Asks(vec![Ask::Permission {
+        id: "ask".to_owned(),
+        from: None,
+        tool: "bash".to_owned(),
+        scope: SCOPE.to_owned(),
+        choices: Vec::new(),
+    }]));
+    assert!(screen.text().contains(SCOPE));
+    screen.home.shell().break_core();
+    screen.home.catch_up();
+    let shown = screen.text();
+    assert!(
+        !shown.contains(LIVE) && !shown.contains(SCOPE) && shown.contains("Alt+Q"),
+        "{shown}"
+    );
+}
+
 #[test_case("y", PermissionChoice::AllowOnce)]
 #[test_case("sy", PermissionChoice::AllowThread)]
 #[test_case("ay", PermissionChoice::AllowProject)]

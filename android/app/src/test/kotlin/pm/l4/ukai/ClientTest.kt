@@ -6,16 +6,19 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import net.ln4.ukai.core.Action
+import net.ln4.ukai.core.Ask
 import net.ln4.ukai.core.Attached
 import net.ln4.ukai.core.ComposeAction
 import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.CoreInterface
 import net.ln4.ukai.core.Draft
 import net.ln4.ukai.core.Field
+import net.ln4.ukai.core.Live
 import net.ln4.ukai.core.NewThreadAction
 import net.ln4.ukai.core.Place
 import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadAction
+import net.ln4.ukai.core.ThreadLink
 import net.ln4.ukai.core.ThreadPart
 import net.ln4.ukai.core.ThreadState
 import net.ln4.ukai.core.View
@@ -103,6 +106,26 @@ class ClientTest {
         show(View.NewThread(null), View.Go(Place.Thread(THREAD)))
         assertNull(client.form)
         assertEquals(Place.Thread(THREAD), place)
+    }
+
+    @Test
+    fun nothing_stays_of_a_core_that_ended() {
+        val opened = client.open(THREAD)
+        fun tell(vararg parts: ThreadPart) = show(*parts.map { View.Thread(THREAD, it) }.toTypedArray())
+        fun live(text: String) = ThreadPart.Live(Live(false, text, "", null, emptyList(), null))
+        val ask = Ask.Other("a", null, "look there")
+        show(View.NewThread(EMPTY), View.Warning("update it"), View.Contact(Contact.Connected("m", true)))
+        tell(ThreadPart.Link(ThreadLink.Ready), live("half an "), ThreadPart.Asks(listOf(ask)))
+        tell(ThreadPart.Draft(Draft(Field(2u, "typed", 5u), emptyList(), emptyList(), false)))
+        client.beginAnew()
+        assertNull(client.form)
+        assertEquals(emptyList<Ask>(), opened.asks)
+        assertEquals(ThreadLink.Opening, opened.link)
+        // The next core counts from the beginning too.
+        tell(live("half an answer"), ThreadPart.Draft(Draft(Field(2u, "saved", 5u), emptyList(), emptyList(), false)))
+        assertEquals("half an answer", opened.live.text)
+        assertEquals("saved", opened.writing.value.text)
+        assertNull(client.world?.warning)
     }
 
     @Test

@@ -70,7 +70,7 @@ use self::{
     items::Items,
     journal::{Cursor, Journal},
     live::Lives,
-    queue::Queue,
+    queue::{Queue, Way},
     setup::Setups,
     surfaces::{Surfaces, Todo, Wanted},
     writers::Writer,
@@ -1191,7 +1191,7 @@ impl Thread {
                 answer_picture(turn, question, picture);
             }
             ThreadAction::Compose(act) => self.compose(turn, composer, act),
-            ThreadAction::Stop => self.stop(turn),
+            ThreadAction::Stop => self.stop(turn, composer),
             ThreadAction::Background => {
                 if self.is_ready() {
                     let call = Call::new(SESSION_BACKGROUND, &self.session());
@@ -1387,7 +1387,7 @@ impl Thread {
             let expand = ExpandParams { text: text.clone() };
             let request = self.ask(turn, &Call::new(REFERENCES_EXPAND, &expand), about);
             if let Some(request) = request {
-                self.queue.sends(request, agent, message, false);
+                self.queue.sends(request, agent, message, Way::Expanding);
             }
         } else {
             self.prompt(turn, agent, message, &text);
@@ -1468,7 +1468,8 @@ impl Thread {
         // answers this it has the command.
         let sync = Call::new(SESSION_SYNC, &self.session());
         self.ask(turn, &sync, About::Ran(request));
-        self.queue.sends(request, agent, message, !is_known);
+        let way = if is_known { Way::Sent } else { Way::Doubtful };
+        self.queue.sends(request, agent, message, way);
     }
 
     /// `text` is that of the message, with what plugins made of its references. The user gets the
@@ -1490,7 +1491,7 @@ impl Thread {
             agent: agent.clone(),
         };
         if let Some(request) = self.ask(turn, &prompt, about) {
-            self.queue.sends(request, agent, message, false);
+            self.queue.sends(request, agent, message, Way::Sent);
         }
     }
 
@@ -1524,7 +1525,7 @@ impl Thread {
     }
 
     /// Whatever waits would end with the turn, and nobody would have it.
-    fn stop(&mut self, turn: &mut Turn<'_>) {
+    fn stop(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
         let Some(agent) = self.agent().filter(|_| self.is_ready()) else {
             return;
         };
@@ -1549,9 +1550,8 @@ impl Thread {
             let request = self.remove(turn, &agent, &id, About::Stop);
             asked.extend(request.map(|request| (request, waits)));
         }
-        if !asked.is_empty() {
-            self.queue.takes_back(asked);
-        }
+        let messages = self.queue.stops(&agent, asked);
+        composer.take_back(turn.known, messages);
         let cancel = CancelOf {
             session_id: &self.id,
             meta: CancelMeta {

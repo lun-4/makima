@@ -22,6 +22,11 @@ class Writing(private val write: (Written) -> Unit) {
         write(Written(revision, value.text, caret.toUInt()))
     }
 
+    /** The first that another core writes takes the place of what is there. */
+    fun beginAnew() {
+        revision = 0u
+    }
+
     fun take(field: Field) {
         if (field.revision == revision) return
         revision = field.revision

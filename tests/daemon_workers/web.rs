@@ -686,6 +686,35 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     desk.stop();
 }
 
+/// The address only changes what is behind the `#` of the page that is there.
+#[test]
+fn an_address_lets_in_the_page_that_is_open_and_all_tabs_forget_together() {
+    const IS_EMPTY: &str = "localStorage['ukai.core'] === undefined";
+    let mut desk = Machine::new();
+    let address: String = desk.ask(&Request::LogInBrowser {});
+    let browser = Browser::start();
+    let page = browser.open(&format!("http://{}/", desk.web()), Screen::Desktop);
+    page.wait_for_text("not logged in");
+    page.eval(&format!("void (location.href = {})", json!(address)));
+    page.wait_for_text("No threads yet");
+    assert_eq!(page.eval("location.hash"), "");
+
+    let other = browser.open(&format!("http://{}/", desk.web()), Screen::Desktop);
+    other.wait_for_text("No threads yet");
+    page.click("Machines");
+    page.click("Forget this browser");
+    page.click("Forget");
+    for tab in [&page, &other] {
+        tab.wait_for_text("not logged in");
+        tab.wait_until(IS_EMPTY);
+        assert_quiet(tab);
+    }
+    other.reload();
+    other.wait_for_text("not logged in");
+    drop(browser);
+    desk.stop();
+}
+
 /// A thread whose folder is gone can be read, and goes on once the folder is back.
 #[test]
 fn a_thread_without_its_folder_is_read_in_the_browser() {

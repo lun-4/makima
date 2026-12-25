@@ -2,8 +2,8 @@
 //! phones that were enrolled before read as they are. Browsers had a slot for each thing: those are
 //! read once, and deleted when the new slot is safe.
 //!
-//! Two tabs of a browser are two cores with the same slots. Each writes all drafts at once, so it
-//! takes in what the other one saved first: see [`Drafts::merge`].
+//! Two tabs of a browser are two cores with the same slots. Each writes a whole slot at once, so it
+//! takes in what the other one saved first: see [`Drafts::merge`] and [`Stored::follow`].
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -125,7 +125,7 @@ impl Stored {
         }
     }
 
-    fn read(text: &str) -> Result<Self, String> {
+    pub(crate) fn read(text: &str) -> Result<Self, String> {
         let mut stored: Self = serde_json::from_str(text).map_err(|error| error.to_string())?;
         if stored.version > VERSION {
             return Err(NEWER.to_owned());
@@ -134,6 +134,24 @@ impl Stored {
             stored.name = stored.device.as_ref().map(|device| device.name.clone());
         }
         Ok(stored)
+    }
+
+    /// Whether both are the same device, or neither is one.
+    pub(crate) fn is_same_device(&self, other: &Self) -> bool {
+        let key = |stored: &Self| stored.device.as_ref().map(|device| device.key);
+        key(self) == key(other)
+    }
+
+    /// What the user decided in another core of the same device. What machines told stays: each core
+    /// hears that itself. So does the key of an enrollment that goes on here.
+    pub(crate) fn follow(&mut self, theirs: Self) {
+        if let (Some(ours), Some(theirs)) = (&mut self.device, theirs.device) {
+            ours.name = theirs.name;
+        }
+        self.name = theirs.name;
+        // One that was refused there may only have been too old a page.
+        self.token = theirs.token.or(self.token.take());
+        self.enrolling = self.enrolling.take().or(theirs.enrolling);
     }
 
     pub(crate) fn text(&self) -> String {

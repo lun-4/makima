@@ -153,8 +153,11 @@ private fun AnswerSheet(navigation: Navigation, thread: OpenThread) {
     val asks = thread.asks
     val ask = asks.firstOrNull()
     var hadOne by remember(thread) { mutableStateOf(false) }
-    LaunchedEffect(thread, ask == null) {
+    val isOpening = thread.link == ThreadLink.Opening
+    LaunchedEffect(thread, ask == null, isOpening) {
         if (ask != null) hadOne = true
+        // The core began anew, and nobody answered.
+        else if (isOpening) hadOne = false
         if (hadOne && ask == null) {
             delay(LINGER_MS)
             navigation.stopAnswering()

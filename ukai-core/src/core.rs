@@ -188,6 +188,7 @@ impl Core {
                 }
                 self.threads.drafts_changed(&self.known);
             }
+            Input::Stored { slot, text } if slot == SLOT => self.follow(now, text.as_deref()),
             Input::Stored { .. } => {}
             Input::Drawn => self.is_drawing = false,
             // Its timer is gone, also when it came too early.
@@ -230,7 +231,8 @@ impl Core {
             }
             Action::Forget => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
-                self.network.forget(&mut turn);
+                self.network.begin_anew(&mut turn, Stored::default());
+                turn.known.must_save = true;
                 self.forget(now);
             }
             Action::Revoke(act) => {
@@ -260,8 +262,46 @@ impl Core {
         }
     }
 
+    /// Another core of this device wrote what the device is, or deleted it. One that is no device
+    /// follows nobody: what it hears may have been written before the other one knew.
+    fn follow(&mut self, now: Time, text: Option<&str>) {
+        let ours = &mut self.known.stored;
+        if *ours == Stored::default() {
+            return;
+        }
+        let theirs = match text.map(Stored::read).transpose() {
+            Ok(theirs) => theirs,
+            Err(problem) => {
+                let text = format!("another tab saved something that cannot be read: {problem}");
+                return self.out.log(text);
+            }
+        };
+        match theirs {
+            Some(theirs) if ours.is_same_device(&theirs) => {
+                ours.follow(theirs);
+                self.saved = Some(ours.clone());
+            }
+            Some(_) if ours.device.is_none() => {}
+            theirs => {
+                // Without any, what this core may have written since is deleted again.
+                if theirs.is_some() {
+                    self.saved.clone_from(&theirs);
+                }
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.network
+                    .begin_anew(&mut turn, theirs.unwrap_or_default());
+                self.let_go(now);
+            }
+        }
+    }
+
     fn forget(&mut self, now: Time) {
         self.known.drafts.forget();
+        self.let_go(now);
+    }
+
+    /// Of all that came from a daemon.
+    fn let_go(&mut self, now: Time) {
         let (mut turn, parts) = self.split(now);
         for part in parts {
             part.forgot(&mut turn);
@@ -574,6 +614,57 @@ mod tests {
         assert_eq!(!Replay::opened(&effects).is_empty(), tries_again);
         let is_refused = matches!(contact(&effects), Some(Contact::Refused { .. }));
         assert_eq!(is_refused, !tries_again);
+    }
+
+    /// A tab that saves before it hears that the other one forgot everything.
+    #[test]
+    fn no_tab_brings_back_what_another_one_forgot() {
+        let text = json!({ "token": TOKEN }).to_string();
+        let mut start = served("", None);
+        start.stored.insert(SLOT.to_owned(), text);
+        let tab = || Replay::new(start.clone());
+        let (mut one, mut other) = (tab(), tab());
+        let saved = |effects: &[Effect]| {
+            let saves = Replay::saves(effects).into_iter();
+            let mut texts = saves.filter(|(_, slot, _)| slot == SLOT);
+            texts.next().map(|(_, _, text)| text)
+        };
+        let stored = |text| Input::Stored {
+            slot: SLOT.to_owned(),
+            text,
+        };
+        let forgets = one.give(Input::Act(Action::Forget));
+        assert_eq!(saved(&forgets), Some(None));
+        let name = "my browser".to_owned();
+        let late = saved(&other.give(Input::Act(Action::Rename { name })));
+        let late = late.unwrap();
+        assert!(late.is_some());
+        assert_eq!(saved(&one.give(stored(late))), None);
+        assert_eq!(saved(&other.give(stored(None))), Some(None));
+        assert_eq!(saved(&one.give(stored(None))), None);
+        for mut tab in [one, other] {
+            assert_eq!(Replay::opened(&tab.give(Input::Awake)), []);
+        }
+    }
+
+    /// Neither of them answers, so they do not go on forever.
+    #[test]
+    fn a_tab_has_the_name_and_the_token_that_another_one_saved() {
+        const NAME: &str = "my browser";
+        let mut replay = connected();
+        let text = json!({ "version": 2, "name": NAME, "token": CODE }).to_string();
+        let slot = SLOT.to_owned();
+        let effects = replay.give(Input::Stored {
+            slot,
+            text: Some(text),
+        });
+        assert!(Replay::saves(&effects).is_empty());
+        assert!(Replay::views(&effects).contains(&View::Name(NAME.to_owned())));
+        replay.give(Input::Asleep);
+        let effects = replay.give(Input::Awake);
+        let stream = Replay::opened(&effects)[0];
+        let hello = &Replay::written(&effects, stream)[0];
+        assert_eq!(hello["params"]["token"], CODE);
     }
 
     #[test]
