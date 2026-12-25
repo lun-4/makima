@@ -69,6 +69,7 @@ const TEST_PLUGIN: &str = "test";
 pub(super) const HOOK_TOOL_NAME: &str = "hook_probe";
 const HOOK_FIELD: &str = "command";
 const HOOK_PLAIN: &str = "ls";
+const HOOK_PLUGIN: &str = "recording_hook";
 const HOOK_REWRITTEN_FROM: &str = "grep -r x .";
 const HOOK_REWRITTEN_TO: &str = "rg x";
 const HOOK_DENIED: &str = "sudo rm -rf /";
@@ -621,8 +622,9 @@ impl RecordingHook {
 }
 
 impl ToolHook for RecordingHook {
-    fn wraps(&self, _tool: &str, stage: HookStage) -> bool {
-        self.wrapped.contains(&stage)
+    fn layers(&self, _tool: &str, stage: HookStage) -> Layers {
+        let wrapped = self.wrapped.iter().filter(|wrapped| **wrapped == stage);
+        wrapped.map(|_| Arc::from(HOOK_PLUGIN)).collect()
     }
 
     fn run<'a>(
@@ -1710,6 +1712,16 @@ fn answering_ctx(text: &str) -> ToolContext {
     ctx
 }
 
+/// [`many_lines`] at the limits of [`answering_ctx`], and why it is not saved.
+fn cut_without_saving(reason: &str) -> String {
+    let kept = many_lines()
+        .lines()
+        .take(SMALL_OUTPUT_LINES - 2)
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{kept}\n\n{FILE_TRUNCATED_MARKER} (full output not saved: {reason})")
+}
+
 struct GatedOffloadBackend {
     dir: PathBuf,
     saved: Arc<Mutex<Vec<u8>>>,
@@ -1785,8 +1797,8 @@ fn mcp_offload_deadline_returns_while_worker_is_blocked() {
         assert!(futures_lite::future::poll_once(&mut call).await.is_none());
         gate.entered().await;
         let done = call.await;
-        assert!(done.is_error);
-        assert_eq!(done.output.as_text(), DEADLINE_EXCEEDED);
+        assert!(!done.is_error);
+        assert_eq!(done.output.as_text(), cut_without_saving(DEADLINE_EXCEEDED));
         assert!(saved.lock().unwrap().is_empty());
         drop(ctx);
         assert!(
@@ -1828,8 +1840,8 @@ fn mcp_offload_cancellation_returns_while_worker_is_blocked() {
         gate.entered().await;
         cancel.cancel();
         let done = call.await;
-        assert!(done.is_error);
-        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
+        assert!(!done.is_error);
+        assert_eq!(done.output.as_text(), cut_without_saving(ERROR_CANCELLED));
         assert!(saved.lock().unwrap().is_empty());
         drop(ctx);
         assert!(store.upgrade().is_some());
@@ -3099,7 +3111,7 @@ use std::time::Duration;
 
 use crate::CompactionOutcome;
 use crate::tools::file_locks::SAME_PATH_MUTATION_IN_PROGRESS;
-use crate::tools::{DEADLINE_EXCEEDED, Deadline};
+use crate::tools::{DEADLINE_EXCEEDED, Deadline, FILE_TRUNCATED_MARKER};
 
 struct Gate {
     entered: flume::Sender<()>,

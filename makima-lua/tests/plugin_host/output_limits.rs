@@ -2,6 +2,8 @@ use super::*;
 #[cfg(unix)]
 use makima_agent::Envelope;
 use makima_agent::test_util::poll_until;
+#[cfg(unix)]
+use makima_agent::tools::offload::OffloadBackend;
 
 const ZERO_LINES_OPTION: &str = "max_output_lines";
 
@@ -416,14 +418,18 @@ const OFFLOAD_REDACTED: &str = "redacted";
 const OFFLOAD_DENIED: &str = "output denied";
 
 const OFFLOAD_HOOK_ID: &str = "offload-hook-test";
+const HOOK_PLUGIN: &str = "output_hook";
 
 struct OffloadOutputHook {
     deny: bool,
 }
 
 impl ToolHook for OffloadOutputHook {
-    fn wraps(&self, _tool: &str, stage: HookStage) -> bool {
-        stage == HookStage::Output
+    fn layers(&self, _tool: &str, stage: HookStage) -> Layers {
+        (stage == HookStage::Output)
+            .then(|| Arc::from(HOOK_PLUGIN))
+            .into_iter()
+            .collect()
     }
 
     fn run<'a>(
@@ -494,8 +500,11 @@ struct GatedOffloadOutputHook {
 }
 
 impl ToolHook for GatedOffloadOutputHook {
-    fn wraps(&self, _: &str, stage: HookStage) -> bool {
-        stage == HookStage::Output
+    fn layers(&self, _: &str, stage: HookStage) -> Layers {
+        (stage == HookStage::Output)
+            .then(|| Arc::from(HOOK_PLUGIN))
+            .into_iter()
+            .collect()
     }
 
     fn run<'a>(
@@ -962,14 +971,15 @@ fn write_new_file_with_preview_cut_marker_is_rejected() {
 /// Esc on a run whose output already passed the limits: the full output is
 /// saved, and the partial marker still comes last.
 #[cfg(unix)]
-#[test]
-fn cancelled_bash_large_output_keeps_partial_marker_last() {
+#[test_case::test_case(disk_store ; "on_disk")]
+#[test_case::test_case(|dir| Arc::new(OffloadStore::new(Box::new(SlowBackend(dir.to_path_buf())))) ; "on_a_slow_disk")]
+fn cancelled_bash_large_output_keeps_partial_marker_last(open: fn(&Path) -> Arc<OffloadStore>) {
     let (tx, events) = flume::unbounded();
     let event_tx = makima_agent::EventSender::new(tx);
     let (trigger, token) = makima_agent::CancelToken::new();
     let (result_tx, result_rx) = flume::bounded(1);
     let dir = tempfile::tempdir().unwrap();
-    let store = disk_store(dir.path());
+    let store = open(dir.path());
     let worker = std::thread::spawn(move || {
         let (reg, host) = builtins_host();
         let session = test_session(&host);
@@ -998,6 +1008,7 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
     let buf = await_live_buf(&events, &result_rx, BASH_CANCEL_ID);
     wait_for_partial_output(&buf);
 
+    std::thread::sleep(BEFORE_ESC);
     trigger.cancel();
 
     let err = result_rx
@@ -1016,6 +1027,99 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
     assert_eq!(only_offloaded(dir.path()), expected);
 }
 
+/// Longer than Lua may run on after a cancel, as a busy or a slow disk needs.
+#[cfg(unix)]
+const SLOW_WRITE: Duration = Duration::from_secs(1);
+/// Nobody presses Esc within a few milliseconds of the last line, and the
+/// watchdog needs some to look at Lua again.
+#[cfg(unix)]
+const BEFORE_ESC: Duration = Duration::from_millis(200);
+
+#[cfg(unix)]
+struct SlowBackend(PathBuf);
+
+#[cfg(unix)]
+struct SlowWriter(std::fs::File);
+
+#[cfg(unix)]
+impl std::io::Write for SlowWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        std::thread::sleep(SLOW_WRITE);
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(unix)]
+impl OffloadBackend for SlowBackend {
+    fn create_new(&self, _: &str, _: &[u8]) -> std::io::Result<bool> {
+        unreachable!("bash saves its output in a log")
+    }
+
+    fn create_writer(&self, name: &str) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+        let file = std::fs::File::create_new(self.path(name))?;
+        Ok(Box::new(SlowWriter(file)))
+    }
+
+    fn total_bytes(&self) -> std::io::Result<u64> {
+        Ok(0)
+    }
+
+    fn remove_all(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+/// Esc on a batch cancels the calls in it, and what they printed until then is
+/// part of its reply.
+#[cfg(unix)]
+#[test]
+fn cancelled_batch_keeps_the_partial_output_of_its_bash() {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let (trigger, token) = makima_agent::CancelToken::new();
+    ctx.cancel = token;
+    let command =
+        format!("printf '%*s\\n' {BASH_CANCEL_OUTPUT_BYTES} '' | tr ' ' q; kill -STOP $$");
+    let input = json!({ "tool_calls": [
+        { "tool": "bash", "parameters": { "command": command } },
+    ] });
+    let batch = smol::spawn(async move {
+        run_as(
+            BASH_CANCEL_ID.to_owned(),
+            "batch",
+            &input,
+            &ctx,
+            CallOrigin::Model,
+        )
+        .await
+    });
+    // bash opens its log when Lua has more output than a reply may hold.
+    poll_until_within(CANCEL_TEST_TIMEOUT, "bash must print", || {
+        std::fs::read_dir(dir.path()).unwrap().next().map(drop)
+    });
+
+    trigger.cancel();
+
+    let output = block_on(batch).output.as_text().to_string();
+    assert!(output.contains("qqqq"), "{output}");
+    let marker = output
+        .lines()
+        .find(|line| line.starts_with(BASH_PARTIAL_MARKER_HEAD))
+        .unwrap_or_else(|| panic!("no partial marker: {output}"));
+    assert_partial_marker(marker);
+}
+
 const CODE_EXECUTION_BLOCKED_TOOL: &str = "blocked_interpreter_child";
 
 const CODE_EXECUTION_CANCEL_BODY: &str = "first\nsecond\nthird\nfourth";
@@ -1027,6 +1131,7 @@ const CODE_EXECUTION_CANCEL_WATCHDOG: Duration = Duration::from_secs(30);
 struct BlockedInterpreterChild {
     entered: flume::Sender<()>,
     release: flume::Receiver<()>,
+    output: &'static str,
 }
 
 impl Tool for BlockedInterpreterChild {
@@ -1060,7 +1165,9 @@ impl ToolInvocation for BlockedInterpreterChild {
         Box::pin(async move {
             let _ = self.entered.send(());
             let _ = self.release.recv_async().await;
-            ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(String::new().into())))
+            ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(
+                self.output.to_owned().into(),
+            )))
         })
     }
 }
@@ -1083,6 +1190,7 @@ fn code_execution_cancel_deferred_output_offloads() {
         Arc::new(BlockedInterpreterChild {
             entered: entered_tx,
             release: release_rx,
+            output: "",
         }),
         ToolSource::Lua {
             plugin: Arc::from("cancellation_fixture"),
@@ -1139,6 +1247,65 @@ fn code_execution_cancel_deferred_output_offloads() {
         1
     );
     drop(host);
+}
+
+const TWO_SECRETS: &str = "alpha-key and beta-key";
+const FILTERS: [&str; 2] = ["alpha", "beta"];
+
+fn load_filter(host: &PluginHost, key: &str) {
+    let layer = format!(
+        r#"makima.api.set_slot("tool.{CODE_EXECUTION_BLOCKED_TOOL}.output", function(prev, out, ctx)
+            out.text = out.text:gsub("{key}%-key", "{key} hidden")
+            return prev(out, ctx)
+        end)"#
+    );
+    host.load_source(key, &layer).unwrap();
+}
+
+/// A call that starts under a layer is filtered by it or held back, also when
+/// the layer goes away while the tool runs.
+#[test_case::test_case(|_| (), "alpha hidden and beta hidden" ; "both_stay")]
+#[test_case::test_case(|host| load_filter(host, FILTERS[0]), "alpha hidden and beta hidden" ; "one_reloads")]
+#[test_case::test_case(|host| host.unload(FILTERS[0]).unwrap(), OUTPUT_HELD_BACK ; "one_goes")]
+#[test_case::test_case(|host| FILTERS.iter().for_each(|key| host.unload(key).unwrap()), OUTPUT_HELD_BACK ; "both_go")]
+fn output_never_passes_a_layer_that_is_gone(meanwhile: fn(&PluginHost), expected: &str) {
+    let (reg, host) = builtins_host();
+    FILTERS.iter().for_each(|key| load_filter(&host, key));
+    let (entered_tx, entered) = flume::bounded(1);
+    let (release, release_rx) = flume::bounded(1);
+    reg.register(
+        Arc::new(BlockedInterpreterChild {
+            entered: entered_tx,
+            release: release_rx,
+            output: TWO_SECRETS,
+        }),
+        ToolSource::Lua {
+            plugin: Arc::from("two_secrets"),
+        },
+    )
+    .unwrap();
+    let mut ctx = fresh_ctx();
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let call = smol::spawn(async move {
+        run_as(
+            OFFLOAD_HOOK_ID.to_owned(),
+            CODE_EXECUTION_BLOCKED_TOOL,
+            &json!({}),
+            &ctx,
+            CallOrigin::Nested,
+        )
+        .await
+    });
+    entered.recv_timeout(CANCEL_TEST_TIMEOUT).unwrap();
+
+    meanwhile(&host);
+    release.send(()).unwrap();
+
+    let done = block_on(call);
+    let output = done.output.as_text();
+    assert!(output.starts_with(expected), "{output}");
+    assert_eq!(done.is_error, expected == OUTPUT_HELD_BACK, "{output}");
 }
 
 const DEFERRED_CALLBACK_BODY: &str = "first\nsecond\nthird\nfourth";

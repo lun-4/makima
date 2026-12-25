@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use flume::Sender;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::tools::hook::{
-    HOOK_FAILED_REJECTION, HookCall, HookStage, PreToolCall, PreToolCallHook, PreToolVerdict,
-    ToolHook, Verdict,
+    HOOK_FAILED_REJECTION, HookCall, HookStage, Layers, PreToolCall, PreToolCallHook,
+    PreToolVerdict, ToolHook, Verdict,
 };
 use makima_agent::tools::registry::BoxFuture;
 use makima_agent::{AgentId, WeakAgentManagerHandle};
@@ -23,7 +23,7 @@ use crate::api::util::ctx::LuaCtx;
 use crate::orchestration::PluginAuthority;
 use crate::runtime::{HookRun, PreToolHookRun, Request};
 
-const OUTPUT_HELD_BACK: &str = "output held back: the layers on";
+pub const OUTPUT_HELD_BACK: &str = "output held back: the layers on";
 const NO_VERDICT: &str = "gave no answer";
 
 pub(crate) struct SlotHook {
@@ -32,8 +32,8 @@ pub(crate) struct SlotHook {
 }
 
 impl ToolHook for SlotHook {
-    fn wraps(&self, tool: &str, stage: HookStage) -> bool {
-        self.layered.wraps(tool, stage)
+    fn layers(&self, tool: &str, stage: HookStage) -> Layers {
+        self.layered.layers(tool, stage)
     }
 
     fn run<'a>(
@@ -51,6 +51,7 @@ impl ToolHook for SlotHook {
                 authority: call.authority,
                 cancel: call.cancel.clone(),
                 deadline: call.deadline,
+                promised: call.promised.into(),
                 caller: call.agent.clone(),
                 value,
                 // The `ctx` table a layer receives.

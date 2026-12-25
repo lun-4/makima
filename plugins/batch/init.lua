@@ -16,6 +16,9 @@ local DISCARDED_ERROR = string.format("maximum of %d tools per batch", MAX_BATCH
 local SECTION_FMT = "## %s\n"
 local SUMMARY_MIXED_FMT = "Executed %d/%d successfully. %d failed."
 local SUMMARY_ALL_OK_FMT = "All %d tools executed successfully."
+local SUMMARY_CUT_FMT = "[batch %s, %d of %d calls had finished]"
+local CUT_BY_USER = "cancelled by user"
+local CUT_BY = { timeout = "timed out" }
 local RESETTLE_FMT = "batch: child %s settled twice (%s -> %s)"
 
 local STATUS = { PENDING = "pending", RUNNING = "running", SUCCESS = "success", ERROR = "error" }
@@ -130,8 +133,19 @@ local function prepare_children(tool_calls)
   return children
 end
 
+-- A batch that was cut short says so, even when every call ended well.
+local function cut_summary(children, reason)
+  local finished = 0
+  for _, c in ipairs(children) do
+    if not c.cut and not c.refused then
+      finished = finished + 1
+    end
+  end
+  return string.format(SUMMARY_CUT_FMT, CUT_BY[reason] or CUT_BY_USER, finished, #children)
+end
+
 -- batch_policy.rs pins this exact llm format; keep it byte-identical.
-local function render_llm(children)
+local function render_llm(children, cut_reason)
   local out = {}
   local total = #children
   local failed = 0
@@ -145,7 +159,9 @@ local function render_llm(children)
     end
     out[#out + 1] = "\n\n"
   end
-  if failed > 0 then
+  if cut_reason then
+    out[#out + 1] = cut_summary(children, cut_reason)
+  elseif failed > 0 then
     out[#out + 1] = string.format(SUMMARY_MIXED_FMT, total - failed, total, failed)
   else
     out[#out + 1] = string.format(SUMMARY_ALL_OK_FMT, total)
@@ -157,11 +173,14 @@ local Batch = {}
 Batch.__index = Batch
 
 -- A child the sweep settled may be settled once more, when its own call
--- comes back with the partial output the sweep could not know about.
+-- comes back and says how it really ended.
 function Batch:settle(c, status, output)
   if TERMINAL[c.status] and not c.swept then
     error(string.format(RESETTLE_FMT, c.tool, c.status, status))
   end
+  -- After the sweep a call that failed on its own looks like one that was cut
+  -- short, so an error counts as cut.
+  c.cut = c.swept and status == STATUS.ERROR
   c.swept = nil
   c.status = status
   c.output = output
@@ -184,25 +203,22 @@ function Batch:run_child(c, ctx)
     -- for hands its own full mode down.
     output_mode = ctx:output_mode(),
   })
-  -- The sweep may have settled this child mid-call, and the call knows
-  -- nothing about that, so its result is moot. Unless it came back with
-  -- more than the sweep's bare reason: that partial output is worth
-  -- keeping.
-  if TERMINAL[c.status] then
-    if err and c.swept and err ~= c.output then
-      self:settle(c, STATUS.ERROR, err)
-    end
-    return
-  end
+  -- The sweep may have settled this child mid-call. How the call ended is
+  -- worth more than the sweep's bare reason: it brings the partial output, or
+  -- a success that must not read as work that was never done.
+  local swept = c.swept
   if err then
     self:settle(c, STATUS.ERROR, err)
   else
     self:settle(c, STATUS.SUCCESS, text)
   end
+  if swept then
+    ctx:finish(self:reply())
+  end
 end
 
 function Batch:reply()
-  return { llm_output = render_llm(self.children), is_error = self.cancelled }
+  return { llm_output = render_llm(self.children, self.cut_reason), is_error = self.cut_reason ~= nil }
 end
 
 -- Whatever is still non-terminal becomes a {reason} child, so the output
@@ -211,7 +227,7 @@ function Batch:sweep_cancelled(reason)
   for _, c in ipairs(self.children) do
     if not TERMINAL[c.status] then
       self:settle(c, STATUS.ERROR, c.refused or reason)
-      c.swept = true
+      c.swept, c.cut = true, true
     end
   end
 end
@@ -225,10 +241,10 @@ function Batch:run(ctx)
   end
   -- The finish covers the case where the host gives up on the whole handler:
   -- the model still gets per-child results rather than a bare "cancelled".
+  -- Each child that comes back later replaces it with a fuller one.
   -- The reason is the model's only clue why the children stopped: a
   -- deadline must not read as an Esc it can never retry its way out of.
   makima.async.on_cancel(function(reason)
-    self.cancelled = true
     self.cut_reason = reason
     self:sweep_cancelled(reason)
     ctx:finish(self:reply())
@@ -236,7 +252,7 @@ function Batch:run(ctx)
   makima.async.gather(funs)
   -- A child that never yields is shot inside this slice, so `gather` can
   -- return before the hook ever ran: the token still knows.
-  self.cancelled = self.cancelled or ctx:cancelled()
+  self.cut_reason = self.cut_reason or ctx:cancelled() and tool_text.CANCELLED or nil
   self:sweep_cancelled(self.cut_reason or tool_text.CANCELLED)
 end
 
