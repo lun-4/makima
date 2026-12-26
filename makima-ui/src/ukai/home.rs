@@ -523,6 +523,16 @@ impl Home {
     }
 
     #[cfg(test)]
+    pub(super) fn set_early_enter(&mut self, at: Option<Instant>) {
+        self.thread.as_mut().unwrap().set_early_enter(at);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_enter_early(&self) -> bool {
+        self.thread.as_ref().unwrap().early_enter().is_some()
+    }
+
+    #[cfg(test)]
     pub(super) fn pass_a_moment(&mut self) {
         (self.came_up, self.wrote) = (None, None);
         self.catch_up();
@@ -1209,7 +1219,14 @@ impl Home {
         if matches!(event, Event::Key(_) | Event::Paste(_)) {
             self.duck();
         }
+        let had_box = self.above.is_some();
         let go = self.handle_event(event);
+        if had_box
+            && self.above.is_none()
+            && let Some(thread) = &mut self.thread
+        {
+            thread.pause_enter();
+        }
         // What opened just now is what the user asked for.
         self.came_up = None;
         go

@@ -764,14 +764,12 @@ fn an_empty_thread_has_a_splash() {
     assert_eq!(events(&mut screen), ["hide"]);
 }
 
-#[test]
-fn a_question_is_answered() {
-    let mut screen = opened();
+fn question() -> Ask {
     let option = |label: &str| view::QuestionOption {
         label: label.to_owned(),
         description: None,
     };
-    screen.part(ThreadPart::Asks(vec![Ask::Question {
+    Ask::Question {
         id: "ask".to_owned(),
         from: None,
         questions: vec![view::Question {
@@ -779,13 +777,89 @@ fn a_question_is_answered() {
             takes_many: false,
             options: vec![option("left"), option("right")],
         }],
-    }]));
+    }
+}
+
+fn answer(label: &str) -> ThreadAction {
+    ThreadAction::Answer {
+        ask: "ask".to_owned(),
+        answers: Some(vec![vec![label.to_owned()]]),
+    }
+}
+
+#[test]
+fn a_question_is_answered() {
+    let mut screen = opened();
+    screen.part(ThreadPart::Asks(vec![question()]));
     assert!(screen.text().contains("Which way?"));
     screen.key(KeyCode::Down);
     screen.key(KeyCode::Enter);
-    let ask = "ask".to_owned();
-    let answers = Some(vec![vec!["right".to_owned()]]);
-    assert_eq!(screen.told(), [ThreadAction::Answer { ask, answers }]);
+    assert_eq!(screen.told(), [answer("right")]);
+}
+
+impl Screen {
+    /// Presses Enter where it is too early to mean the question, however slow the machine is.
+    fn early_enter(&mut self) {
+        self.home
+            .set_early_enter(Some(Instant::now() + Duration::from_secs(3_600)));
+        self.key(KeyCode::Enter);
+        assert_eq!(self.told(), []);
+    }
+
+    fn enter_after_a_moment(&mut self) {
+        self.home
+            .set_early_enter(Some(Instant::now() - view::MOMENT));
+        self.key(KeyCode::Enter);
+    }
+}
+
+/// A terminal does not say that a key is held.
+#[test]
+fn an_enter_held_since_before_a_question_does_not_answer_it() {
+    let mut screen = opened();
+    screen.part(ThreadPart::Asks(vec![question()]));
+    screen.part(ThreadPart::Answers(Answers::Early));
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.told(), [ThreadAction::Compose(ComposeAction::Send)]);
+    screen.part(ThreadPart::Answers(Answers::Taken));
+    assert!(screen.home.is_enter_early(), "it may be held");
+    screen.early_enter();
+    screen.enter_after_a_moment();
+    assert_eq!(screen.told(), [answer("left")]);
+}
+
+#[test_case(question() ; "a_question")]
+#[test_case(permission() ; "a_permission")]
+fn what_is_above_an_ask_has_the_keys(ask: Ask) {
+    let mut screen = opened();
+    let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(search));
+    screen.told();
+    screen.part(ThreadPart::Asks(vec![ask]));
+    screen.keys("y1");
+    screen.key(KeyCode::Down);
+    assert_eq!(screen.told(), []);
+    assert!(screen.text().contains("y1"), "{}", screen.text());
+    screen.key(KeyCode::Esc);
+    assert!(screen.home.is_enter_early());
+    screen.early_enter();
+}
+
+#[test]
+fn an_enter_right_after_what_was_above_a_question_does_not_answer_it() {
+    let mut screen = opened();
+    screen.part(ThreadPart::Asks(vec![question()]));
+    screen.part(ThreadPart::Dialog(Some(dialog(
+        DialogKind::Rewind,
+        &["one"],
+    ))));
+    screen.key(KeyCode::Down);
+    screen.part(ThreadPart::Dialog(None));
+    screen.told();
+    assert!(screen.home.is_enter_early(), "the core closed it");
+    screen.early_enter();
+    screen.enter_after_a_moment();
+    assert_eq!(screen.told(), [answer("left")]);
 }
 
 #[test]

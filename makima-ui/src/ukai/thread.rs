@@ -20,7 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use ukai_core_host::view::{
-    Agent, Answers, Ask, Draft, Field, Setup, Status, ThreadLink, ThreadPart, Waiting,
+    Agent, Answers, Ask, Draft, Field, MOMENT, Setup, Status, ThreadLink, ThreadPart, Waiting,
 };
 use ukai_core_host::{ComposeAction, PermissionChoice, ThreadAction};
 
@@ -157,6 +157,9 @@ pub(super) struct Open {
     answers: Answers,
     /// The user writes first.
     is_deferred: bool,
+    /// The last Enter that came too early for an answer, or when what was above the ask went. A
+    /// terminal does not tell a held key from a new press.
+    early_enter: Option<Instant>,
     status: Status,
     waiting: Waiting,
     draft: Draft,
@@ -273,6 +276,7 @@ impl Open {
             asking: None,
             answers: Answers::default(),
             is_deferred: false,
+            early_enter: None,
             status: Status::default(),
             waiting: Waiting::default(),
             draft: Draft::default(),
@@ -335,6 +339,10 @@ impl Open {
     // What the core shows
 
     pub(super) fn take(&mut self, part: ThreadPart) {
+        self.uncovering(|open| open.show(part));
+    }
+
+    fn show(&mut self, part: ThreadPart) {
         match part {
             ThreadPart::Link(link) => {
                 self.link = link;
@@ -806,12 +814,62 @@ impl Open {
     // Keys
 
     pub(super) fn handle(&mut self, event: Event) {
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
-            Event::Paste(text) => self.paste(&text),
-            Event::Mouse(mouse) => self.handle_mouse(mouse),
+        self.uncovering(|open| match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => open.handle_key(key),
+            Event::Paste(text) => open.paste(&text),
+            Event::Mouse(mouse) => open.handle_mouse(mouse),
             _ => {}
+        });
+    }
+
+    /// Does what may leave the ask with the keys that something above it had.
+    fn uncovering(&mut self, act: impl FnOnce(&mut Self)) {
+        let was_covered = self.is_ask_covered();
+        act(self);
+        if was_covered && !self.is_ask_covered() {
+            self.pause_enter();
         }
+    }
+
+    /// From now on an Enter answers only after a moment.
+    pub(super) fn pause_enter(&mut self) {
+        self.early_enter = Some(Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(super) fn early_enter(&self) -> Option<Instant> {
+        self.early_enter
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_early_enter(&mut self, at: Option<Instant>) {
+        self.early_enter = at;
+    }
+
+    /// Whether the keys belong to something above the ask. A permission goes before the windows of
+    /// plugins, as in the sessions of makima.
+    fn is_ask_covered(&self) -> bool {
+        match &self.asking {
+            None => false,
+            Some(Asking::Permission { .. }) => self.is_above_windows(),
+            Some(_) => self.is_above_windows() || self.surfaces.floats.popup_focused(),
+        }
+    }
+
+    /// Whether this is an Enter that was hardly meant for what is asked, like the repeats of one that
+    /// was held before that came up. Each begins the moment again.
+    fn is_enter_early(&mut self, key: KeyEvent) -> bool {
+        let is_plan = self.dialog.as_ref().is_some_and(Shown::is_plan);
+        let is_asked = self.asks_now().is_some() || is_plan;
+        if key.code != KeyCode::Enter || !key.modifiers.is_empty() || !is_asked {
+            return false;
+        }
+        let is_taken = self.answers == Answers::Taken;
+        let is_early = !is_taken || self.early_enter.is_some_and(|at| at.elapsed() < MOMENT);
+        if is_early {
+            self.pause_enter();
+        }
+        is_early && is_taken
     }
 
     /// The ask that is on screen, in place of the field.
@@ -859,7 +917,11 @@ impl Open {
             self.is_deferred = !self.is_deferred;
             return;
         }
-        if self.answers_now().is_some() {
+        let is_covered = self.is_ask_covered();
+        if !is_covered && self.is_enter_early(key) {
+            return;
+        }
+        if !is_covered && self.answers_now().is_some() {
             return self.answer_key(key);
         }
         if self.theme_picker.is_open() {
@@ -1193,7 +1255,8 @@ impl Open {
 
     fn paste(&mut self, text: &str) {
         let is_early = self.is_plan_early();
-        match self.answers_now() {
+        let is_covered = self.is_ask_covered();
+        match self.answers_now().filter(|_| !is_covered) {
             Some(Asking::Permission { prompt, .. }) => {
                 prompt.handle_paste(text);
                 return;
