@@ -88,3 +88,7 @@ harness = false
 [[bench]]
 name = "save"
 harness = false
+
+[[bench]]
+name = "open"
+harness = false
