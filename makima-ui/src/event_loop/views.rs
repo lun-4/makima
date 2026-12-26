@@ -46,6 +46,10 @@ impl SessionRuntime {
         if mem::replace(&mut self.restoring, restoring) != restoring {
             self.view_dirty = true;
         }
+        // The worker does the same for what it loaded itself.
+        if !restoring && self.handles.events.is_empty() {
+            self.handles.events.release_load_memory();
+        }
     }
 }
 

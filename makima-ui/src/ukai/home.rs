@@ -676,6 +676,11 @@ impl Home {
     pub(super) fn drawn(&mut self) {
         if let Some(thread) = &mut self.thread {
             thread.drawn();
+            if thread.is_ready()
+                && let Some(shell) = &mut self.shell
+            {
+                shell.release_load_memory();
+            }
         }
         self.follow_thread();
     }
@@ -1217,11 +1222,6 @@ impl Home {
         (!is_known && !is_home).then_some(self.cwd.as_path())
     }
 
-    pub(super) fn handle(&mut self, event: Event) -> Option<Go> {
-        let event = match event {
-            Event::Paste(text) => Event::Paste(pasted_lines(&text)),
-            event => event,
-        };
     /// Before a frame of {size}.
     pub(super) fn resized(&mut self, Size { width, height }: Size) {
         if self.size.replace((width, height)) != Some((width, height)) {
@@ -1229,6 +1229,11 @@ impl Home {
         }
     }
 
+    pub(super) fn handle(&mut self, event: Event) -> Option<Go> {
+        let event = match event {
+            Event::Paste(text) => Event::Paste(pasted_lines(&text)),
+            event => event,
+        };
         if self.is_enter_of_a_box(&event) {
             self.box_closed = Some(Instant::now());
             return None;

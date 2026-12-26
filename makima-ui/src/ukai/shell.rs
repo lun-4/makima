@@ -17,6 +17,7 @@ use std::{fs, io, thread};
 
 use flume::{Receiver, Sender};
 use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt};
+use makima_agent::memory::release_after_load;
 use makima_storage::lock::Lock;
 use makima_storage::{StateDir, StorageError, atomic_write_owner_only, now_millis};
 use smol::net::TcpStream;
@@ -202,9 +203,11 @@ pub(super) struct Shell {
     last_question: u32,
     /// The thread on screen, which the next core has to open as well.
     open: Option<String>,
-    world: Arc<World>,
     /// How large the screen is, for the next core too.
     size: Option<Action>,
+    /// How much came for the thread that was opened last, until it is drawn.
+    loaded: Option<usize>,
+    world: Arc<World>,
     happened: Vec<Happened>,
 }
 
@@ -270,8 +273,9 @@ impl Shell {
             slow,
             last_question: 0,
             open: None,
-            world: Arc::default(),
             size: None,
+            loaded: None,
+            world: Arc::default(),
             happened: Vec::new(),
         }
     }
@@ -314,13 +318,16 @@ impl Shell {
 
     pub(super) fn act(&mut self, action: Action) {
         match &action {
-            Action::Open { thread } => self.open = Some(thread.clone()),
+            Action::Open { thread } => {
+                self.open = Some(thread.clone());
+                self.loaded = Some(0);
+            }
             Action::Leave { .. } => self.open = None,
+            Action::Resize { .. } => self.size = Some(action.clone()),
             _ => {}
         }
         #[cfg(test)]
         if let Core::Played(acted) = &mut self.core {
-            Action::Resize { .. } => self.size = Some(action.clone()),
             return acted.push(action);
         }
         self.give(Input::Act(action));
@@ -345,6 +352,13 @@ impl Shell {
         question
     }
 
+    /// Once all of the thread is drawn. The core keeps what it took itself.
+    pub(super) fn release_load_memory(&mut self) {
+        if let Some(loaded) = self.loaded.take() {
+            release_after_load(loaded);
+        }
+    }
+
     fn begin(&mut self, session: Result<Session, Fault>) {
         match session {
             Ok(session) => self.core = Core::Running(Box::new(session)),
@@ -354,6 +368,9 @@ impl Shell {
             self.give(Input::Token(token));
         }
         self.give(Input::Awake);
+        if let Some(size) = self.size.clone() {
+            self.give(Input::Act(size));
+        }
         if let Some(thread) = self.open.clone() {
             self.give(Input::Act(Action::Open { thread }));
         }
@@ -365,9 +382,6 @@ impl Shell {
             let answers = session.questions.iter().map(|question| Happened::Answer {
                 question: *question,
                 answer: Err(fault.to_string()),
-        if let Some(size) = self.size.clone() {
-            self.give(Input::Act(size));
-        }
             });
             self.happened.extend(answers);
         }
@@ -387,6 +401,9 @@ impl Shell {
         while let Some(input) = inputs.pop_front() {
             if let Input::Token(token) = &input {
                 self.token = Some(token.clone());
+            }
+            if let (Input::Received { bytes, .. }, Some(loaded)) = (&input, &mut self.loaded) {
+                *loaded += bytes.len();
             }
             let Core::Running(session) = &mut self.core else {
                 return;

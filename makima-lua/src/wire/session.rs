@@ -8,7 +8,7 @@ mod direct;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use makima_agent::journal::{
     SessionJournalSnapshot, SubscribeError,
 };
 use makima_agent::manager::AgentIncarnation;
+use makima_agent::memory::release_after_load;
 use makima_agent::session::{SessionEvent as PumpEvent, SessionSubscription};
 use makima_agent::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, AgentRef, Envelope, HistorySnapshot,
@@ -927,6 +928,9 @@ pub(super) struct Mirror {
     models: Mutex<Option<Arc<ModelListing>>>,
     /// A replay that mends the replica is on its way.
     mending: AtomicBool,
+    /// The size of the records that were replayed since the memory which that
+    /// took was given back.
+    loaded_bytes: AtomicUsize,
 }
 
 impl Mirror {
@@ -1392,6 +1396,7 @@ impl SessionReceiver {
         &mut self,
         method: &str,
         params: Value,
+        bytes: usize,
     ) -> Result<Option<SessionCall>, CodecError> {
         self.started |= method == JOURNAL_START;
         if !self.started {
@@ -1399,7 +1404,14 @@ impl SessionReceiver {
         }
         match method {
             JOURNAL_START => return Ok(self.start(read::<JOURNAL_START>(params)?)),
-            JOURNAL => return Ok(self.record(read::<JOURNAL>(params)?)),
+            JOURNAL => {
+                let event = read::<JOURNAL>(params)?;
+                if !event.live {
+                    let loaded = &self.mirror.loaded_bytes;
+                    loaded.fetch_add(bytes, Ordering::Relaxed);
+                }
+                return Ok(self.record(event));
+            }
             JOURNAL_SAVED => return Ok(self.saved(&read::<JOURNAL_SAVED>(params)?)),
             SESSION_EVENT => self.event(read::<SESSION_EVENT>(params)?)?,
             SESSION_ROOT => self.root(read::<SESSION_ROOT>(params)?)?,
@@ -1683,6 +1695,12 @@ impl SessionClient {
             }
             true
         })
+    }
+
+    /// Once what was loaded is drawn. Tells whether it was enough for that.
+    pub fn release_load_memory(&self) -> bool {
+        let loaded = &self.0.mirror.loaded_bytes;
+        release_after_load(loaded.swap(0, Ordering::Relaxed))
     }
 
     pub fn projection(&self) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {

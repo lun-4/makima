@@ -51,6 +51,9 @@ fn load_memory_is_released_once_when_the_restore_ended(still_draws: bool) {
             restoring.store(still_draws, Ordering::Relaxed);
             event_loop.sessions[0].poll_restoring();
             event_loop.publish_views();
+            let client = &event_loop.sessions[0].handles.events;
+            assert_eq!(client.release_load_memory(), still_draws);
+            assert!(!client.release_load_memory());
             let session = Arc::clone(&event_loop.sessions[0].handles.live.session);
             let synced = event_loop.sessions[0].app.lua_event_handle.sync();
             synced.unwrap().recv_timeout(HANG_GUARD).unwrap();

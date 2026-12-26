@@ -661,14 +661,20 @@ impl Client {
         Ok(())
     }
 
-    fn on_session_notification(&mut self, method: &str, params: Value) -> Result<(), CodecError> {
+    /// {bytes} long.
+    fn on_session_notification(
+        &mut self,
+        method: &str,
+        params: Value,
+        bytes: usize,
+    ) -> Result<(), CodecError> {
         let Some((session, (_, receiver))) = params["session_id"]
             .as_str()
             .and_then(|session| Some((session.to_owned(), self.sessions.get_mut(session)?)))
         else {
             return Ok(());
         };
-        match receiver.on_notification(method, params)? {
+        match receiver.on_notification(method, params, bytes)? {
             Some(call) => self.call_session(&session, call),
             None => Ok(()),
         }
@@ -743,7 +749,7 @@ impl Client {
         match Message::decode(line)? {
             Message::Notification(notification) => {
                 let method = notification.method.clone();
-                match self.on_notification(notification) {
+                match self.on_notification(notification, line.len()) {
                     // Without its beginning nothing of a session can be read.
                     Err(error) if method != JOURNAL_START => {
                         tracing::warn!(%error, method, "skipped what the worker told");
@@ -771,7 +777,11 @@ impl Client {
         }
     }
 
-    fn on_notification(&mut self, notification: Notification) -> Result<(), CodecError> {
+    fn on_notification(
+        &mut self,
+        notification: Notification,
+        bytes: usize,
+    ) -> Result<(), CodecError> {
         let Notification { method, params, .. } = notification;
         match method.as_str() {
             BAR => {
@@ -852,7 +862,9 @@ impl Client {
                 }
             },
             name => match method::find(name).map(|method| method.route) {
-                Some(Route::FromSession) => return self.on_session_notification(name, params),
+                Some(Route::FromSession) => {
+                    return self.on_session_notification(name, params, bytes);
+                }
                 _ => tracing::warn!(%method, "unknown worker notification"),
             },
         }

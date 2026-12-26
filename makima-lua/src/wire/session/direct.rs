@@ -55,7 +55,7 @@ impl DirectSession {
                 }
             }
             message => {
-                if let Some(call) = deliver(&mut self.receiver, message)? {
+                if let Some(call) = deliver(&mut self.receiver, message, line.len())? {
                     self.call(call)?;
                 }
             }
@@ -93,10 +93,11 @@ impl DirectSession {
 fn deliver(
     receiver: &mut SessionReceiver,
     message: Message,
+    bytes: usize,
 ) -> Result<Option<SessionCall>, CodecError> {
     match message {
         Message::Notification(Notification { method, params, .. }) => {
-            receiver.on_notification(&method, params)
+            receiver.on_notification(&method, params, bytes)
         }
         Message::Response(response) => {
             receiver.on_response(response);
@@ -139,7 +140,7 @@ impl SessionClient {
         );
         let (stream, head) = SessionStream::open(session_id.clone(), sources, None, &(), |line| {
             let message = Message::decode(&line).expect("a stored record is a message");
-            deliver(&mut receiver, message).expect("a stored record decodes");
+            deliver(&mut receiver, message, line.len()).expect("a stored record decodes");
         })
         .await
         .map_err(|error| error.to_string())?;

@@ -334,6 +334,10 @@ impl Open {
         self.link == ThreadLink::ReadOnly
     }
 
+    pub(super) fn is_ready(&self) -> bool {
+        self.link == ThreadLink::Ready
+    }
+
     /// Something on screen moves by itself.
     pub(super) fn is_moving(&self) -> bool {
         self.status.is_working
