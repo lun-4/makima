@@ -117,6 +117,13 @@ impl JournalReplica {
                 if let Some(records) = self.replay.take() {
                     let session: StoredSession = load_values(records, REPLAY_NAME)?;
                     self.snapshot = SessionJournal::from_session(&session)?.projection();
+                    // The log has numbers of commits too, and the journal may still
+                    // give the last of those to a record. Whoever looks for what is
+                    // new after this one would miss that record.
+                    let snapshot = Arc::make_mut(&mut self.snapshot);
+                    let state = snapshot.state.iter().map(|record| record.seq);
+                    let agents = snapshot.agent_revisions.iter().map(|(seq, _)| *seq);
+                    snapshot.seq = state.chain(agents).max().unwrap_or_default();
                     self.fresh = true;
                 }
                 self.log_version = log_version;

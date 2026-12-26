@@ -30,7 +30,7 @@ use super::{
     JournalChange, JournalCommit, JournalMessage, JournalReplica, JournalSubscription,
     SessionJournal, SessionJournalSnapshot,
 };
-use crate::message_labels::MessageConfigs;
+use crate::message_labels::{ConfigSeq, JournalMark, MessageConfigs};
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::test_util::{GateCall, GateStore};
 use crate::{HistorySnapshot, Post, ToolOutput};
@@ -435,6 +435,8 @@ struct Subscriber {
     replica: JournalReplica,
     live: Option<JournalSubscription>,
     shown: Arc<SessionJournalSnapshot>,
+    /// Of `shown`, moved on from what was shown before.
+    labels: MessageConfigs,
 }
 
 fn crossed(message: JournalMessage) -> JournalMessage<Value, Value> {
@@ -458,6 +460,7 @@ impl Subscriber {
             replica: JournalReplica::default(),
             live: None,
             shown: SessionJournal::default().projection(),
+            labels: MessageConfigs::default(),
         }
     }
 
@@ -493,9 +496,27 @@ impl Subscriber {
 
     fn assert_shows(&mut self, journal: &SessionJournal) {
         self.drain();
+        let seen = JournalMark::from(&*self.shown);
         self.replica.refresh(&mut self.shown).unwrap();
         assert_same(&journal.projection(), &self.shown);
+        // As the TUI does with each projection that it gets.
+        self.labels.update(seen, &self.shown);
+        assert_eq!(
+            labels(&self.labels, &self.shown),
+            labels(&MessageConfigs::project(&self.shown), &self.shown)
+        );
     }
+}
+
+/// The config of every message, and of what each agent writes next.
+fn labels(configs: &MessageConfigs, shown: &SessionJournalSnapshot) -> Vec<Option<ConfigSeq>> {
+    let agents = shown.histories.iter().flat_map(|(agent, history)| {
+        let messages = history.ids.iter();
+        messages
+            .map(|id| configs.message(*agent, *id))
+            .chain([configs.live(*agent)])
+    });
+    agents.collect()
 }
 
 fn assert_same(live: &SessionJournalSnapshot, replica: &SessionJournalSnapshot) {
@@ -583,6 +604,22 @@ proptest! {
             }
         });
     }
+}
+
+/// The log numbers its commits, and the one without a record for the agents has
+/// the number that the next such record gets.
+#[test]
+fn a_config_right_after_a_replay_is_not_missed() {
+    smol::block_on(async {
+        let mut fixture = Fixture::new(true);
+        fixture.run(Op::Message { agent: 0, count: 1 }).await;
+        fixture.journal.flush().await.unwrap();
+        let mut subscriber = Subscriber::new();
+        subscriber.attach(&fixture.journal).await;
+        subscriber.assert_shows(&fixture.journal);
+        fixture.run(Op::Config(0)).await;
+        subscriber.assert_shows(&fixture.journal);
+    });
 }
 
 /// The worker writes the ends of cleared turns after the fork, and may die
