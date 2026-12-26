@@ -301,7 +301,7 @@ impl SessionHost {
         let (model_slot, provider_changes) = ProviderSlot::new(model, provider);
         let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
         let (mcp_handle, mcp_config_errors) =
-            smol::block_on(mcp::start(&cwd, project_config.clone(), commands.clone()));
+            smol::block_on(mcp::prepare(&cwd, project_config.clone(), commands.clone()));
         let orchestration = Arc::new(AgentOrchestration::default().with_catalog(catalog.clone()));
         catalog.attach(&orchestration);
         let blocked_in = mcp_handle.clone();

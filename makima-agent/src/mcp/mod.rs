@@ -502,6 +502,8 @@ impl McpSnapshotReader {
 }
 
 pub enum McpCommand {
+    /// Connects to the servers, if nobody said so yet.
+    Begin,
     Toggle {
         server: String,
         enabled: bool,
@@ -514,6 +516,13 @@ pub enum McpCommand {
     Shutdown {
         ack: flume::Sender<()>,
     },
+}
+
+impl McpCommand {
+    /// Whoever turns a server on or off wants them to run.
+    fn begins(&self) -> bool {
+        !matches!(self, Self::Shutdown { .. })
+    }
 }
 
 #[derive(Clone)]
@@ -946,13 +955,24 @@ pub async fn start(
     project_config: ProjectConfig,
     registry: CommandRegistry,
 ) -> (Option<McpHandle>, McpConfigErrors) {
+    let (handle, errors) = prepare(cwd, project_config, registry).await;
+    if let Some(handle) = &handle {
+        handle.send(McpCommand::Begin);
+    }
+    (handle, errors)
+}
+
+/// As [`start`], but no server runs before [`McpCommand::Begin`]: some can only
+/// run once, and the one before may still be there.
+pub async fn prepare(
+    cwd: &Path,
+    project_config: ProjectConfig,
+    registry: CommandRegistry,
+) -> (Option<McpHandle>, McpConfigErrors) {
     tracing::info!(cwd = %cwd.display(), "starting MCP");
     let cwd = cwd.to_owned();
     let (config, config_errors) = smol::unblock(move || load_config(&cwd, project_config)).await;
-    (
-        start_with_config_inner(config, Some(registry)),
-        config_errors,
-    )
+    (prepare_with_config(config, Some(registry)), config_errors)
 }
 
 /// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
@@ -999,6 +1019,12 @@ fn start_with_config_inner(
     config: McpConfig,
     commands: Option<CommandRegistry>,
 ) -> Option<McpHandle> {
+    let handle = prepare_with_config(config, commands)?;
+    handle.send(McpCommand::Begin);
+    Some(handle)
+}
+
+fn prepare_with_config(config: McpConfig, commands: Option<CommandRegistry>) -> Option<McpHandle> {
     if config.is_empty() {
         tracing::info!("no MCP servers configured, skipping");
         return None;
@@ -1049,11 +1075,7 @@ async fn run(
     ready_tx: flume::Sender<Infallible>,
 ) {
     let (connected_tx, connected_rx) = flume::unbounded();
-    for (index, entry) in inner.entries.iter_mut().enumerate() {
-        if entry.status == McpServerStatus::Connecting {
-            begin_connect(entry, index, &connected_tx);
-        }
-    }
+    let mut has_begun = false;
     let mut ready = Some(ready_tx);
 
     let mut ack: Option<flume::Sender<()>> = None;
@@ -1075,7 +1097,16 @@ async fn run(
         )
         .await;
 
+        if !has_begun && matches!(step, Step::Command(ref command) if command.begins()) {
+            has_begun = true;
+            for (index, entry) in inner.entries.iter_mut().enumerate() {
+                if entry.status == McpServerStatus::Connecting {
+                    begin_connect(entry, index, &connected_tx);
+                }
+            }
+        }
         match step {
+            Step::Command(McpCommand::Begin) => {}
             Step::Connected(connected) => apply_connected(&mut inner, connected),
             Step::Command(McpCommand::Toggle { server, enabled }) => {
                 handle_toggle(&mut inner, &published, &connected_tx, &server, enabled).await;

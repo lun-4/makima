@@ -340,6 +340,26 @@ fn reload_goes_on_in_a_new_worker() {
     home.provider.next_turn();
 }
 
+/// Of a server that has a port or a file for itself, a second one cannot run.
+#[test]
+fn a_reload_ends_the_mcp_servers_before_it_starts_new_ones() {
+    const EXCLUSIVE: &str = "[mcp.srv]
+command = ['sh', '-c', 'exec 9>lock; flock -n 9 || echo twice >> log; echo began >> log; exec cat']
+";
+    let home = Home::new();
+    let config = home.path().join(".config").join(APP_DIR);
+    fs::write(config.join("mcp.toml"), EXCLUSIVE).unwrap();
+    let log = || fs::read_to_string(home.project().join("log")).unwrap_or_default();
+    let mut tui = open_tui(&home, &[]);
+    tui.wait_for_word(PROMPT_MARK);
+    wait_for("the server", || (log() == "began\n").then_some(()));
+    tui.type_keys(b"/reload\r");
+    wait_for("the server of the new worker", || {
+        (log().lines().count() > 1).then_some(())
+    });
+    assert_eq!(log(), "began\nbegan\n");
+}
+
 /// The worker asks before it reads what a project brings along, and the TUI
 /// shows the question. A no lasts for this run, or until `/trust`.
 #[test_case(b"t", false; "trusted at once")]

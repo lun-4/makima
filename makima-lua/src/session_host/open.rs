@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use makima_agent::AgentId;
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
+use makima_agent::mcp::McpCommand;
 use makima_agent::plan_state::working_plan;
 use makima_agent::session::recovery::OpenSessionError;
 use makima_agent::session::writer::StoredSession;
@@ -271,6 +272,10 @@ impl SessionHost {
         &self,
         open: impl FnOnce(&Self) -> Result<OpenedSession, Refusal> + Send + 'static,
     ) -> BoxFuture<'static, Result<OpenedSession, Refusal>> {
+        // After a reload, those of the worker before this one are gone by now.
+        if let Some(mcp) = self.0.ctx.as_ref().and_then(|ctx| ctx.mcp_handle.as_ref()) {
+            mcp.send(McpCommand::Begin);
+        }
         let (reply, opened) = flume::bounded(1);
         let host = self.clone();
         let mut tasks = self.0.tasks.lock_unpoisoned();
