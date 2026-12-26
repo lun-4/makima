@@ -79,8 +79,15 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
     let mut home = Home::new(shell, themes, cwd);
     name_window(WINDOW_TITLE);
     loop {
-        let shown = show(&mut home, &mut terminal, &input, &stop);
-        match shown.inspect_err(|_| stop.check_terminal())? {
+        let go = match show(&mut home, &mut terminal, &input, &stop) {
+            Ok(go) => go,
+            Err(error) => {
+                stop.check_terminal();
+                home.close();
+                return Err(error);
+            }
+        };
+        match go {
             Go::Quit => {
                 home.close();
                 return Ok(());
