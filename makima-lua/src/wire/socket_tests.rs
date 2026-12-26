@@ -903,6 +903,9 @@ fn what_is_written_after_the_editor_returned_is_saved() {
             (fs::read_to_string(&editor.file).unwrap() == text).then_some(())
         });
     }
+    poll_until("the client to hear that it is saved", || {
+        unsaved_edits().is_empty().then_some(())
+    });
     let told: Vec<_> = client.actions().try_iter().collect();
     let is_about_it = |action: &UiAction| matches!(action, UiAction::Notice { text, level: NoticeLevel::Info } if text.contains("plan.md"));
     assert!(!told.is_empty() && told.iter().all(is_about_it));
