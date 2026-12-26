@@ -43,6 +43,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     mem,
+    time::Duration,
 };
 
 use makima_protocol::{
@@ -102,6 +103,8 @@ const MENUS: [&str; 6] = [
     HELP,
 ];
 const VISIBLE: &str = "visible";
+/// As in the makima TUI.
+const HEARD_LIMIT: Duration = Duration::from_secs(2);
 const FALSE: &str = "false";
 const NULL: &str = "null";
 const NOTHING: &str = "{}";
@@ -192,6 +195,8 @@ struct Window {
     /// How often the user scrolled that the plugin did not hear of yet. Until then the cursor is
     /// where it wants it for another place of the view.
     unheard_scrolls: u32,
+    /// Until when that is waited for. A plugin that reads no events never hears of it.
+    hears_until: Option<Time>,
 }
 
 struct Picker {
@@ -608,7 +613,7 @@ impl Surfaces {
             }
             WIN_COMMAND => {
                 if let Some(told) = read(out, method, params) {
-                    self.command(told);
+                    self.command(now, told);
                 }
             }
             TOAST => {
@@ -695,11 +700,12 @@ impl Surfaces {
             cursor_before: None,
             moves: 0,
             unheard_scrolls: 0,
+            hears_until: None,
         };
         self.windows.insert(opened.win, window);
     }
 
-    fn command(&mut self, WindowTold { win, command }: WindowTold) {
+    fn command(&mut self, now: Time, WindowTold { win, command }: WindowTold) {
         let Some(window) = self.windows.get_mut(&win) else {
             return;
         };
@@ -714,6 +720,9 @@ impl Surfaces {
                 }
             }
             WindowCommand::Cursor { line } => {
+                if window.hears_until.is_some_and(|until| until <= now) {
+                    (window.unheard_scrolls, window.hears_until) = (0, None);
+                }
                 let before = window.cursor.replace(line);
                 let has_moved = before != Some(line) && window.unheard_scrolls == 0;
                 if has_moved {
@@ -1014,6 +1023,7 @@ impl Surfaces {
                     Some(Handled::Scroll) => {
                         if let Some(window) = self.windows.get_mut(&id) {
                             window.unheard_scrolls += 1;
+                            window.hears_until = Some(now.after(HEARD_LIMIT));
                         }
                     }
                     Some(Handled::Unknown) | None => {}
@@ -1871,6 +1881,12 @@ mod tests {
         assert_eq!(cursor(&mut worker, 1), (json!(1), json!(1)));
         worker.says(WIN_COMMAND, &command(Command::ScrollHeard));
         assert_eq!(cursor(&mut worker, 0), (json!(0), json!(2)));
+        // One that reads no events never says so.
+        worker.user(WINDOW, WIN, &UserEvent::Scroll { top: 1 });
+        worker.wait(1_999);
+        assert_eq!(cursor(&mut worker, 1), (json!(1), json!(2)));
+        worker.wait(1);
+        assert_eq!(cursor(&mut worker, 0), (json!(0), json!(3)));
     }
 
     #[test_case(PickerResult::Choice { index: 1 } ; "a_choice")]

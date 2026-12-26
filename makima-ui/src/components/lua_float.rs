@@ -1,4 +1,8 @@
-use std::{mem, sync::Arc};
+use std::{
+    mem,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crossterm::event::KeyEvent;
 use makima_agent::{SharedBuf, SnapshotLine, SpanStyle};
@@ -27,6 +31,8 @@ use crate::theme;
 use unicode_width::UnicodeWidthStr;
 
 /// Blank rows kept between two windows of the same stack.
+/// How long the cursor of a window waits for its plugin to hear of a scroll.
+const HEARD_LIMIT: Duration = Duration::from_secs(2);
 const STACK_GAP: u16 = 1;
 
 /// A top band, a bottom band, and the scrollable middle. When the window is too
@@ -90,8 +96,10 @@ struct FloatWindow {
     pinned_bot: Rect,
     scrollbar_hit: Option<ScrollbarHit>,
     cursor: usize,
-    /// How often the user scrolled that the plugin did not hear of yet.
+    /// How often the user scrolled that the plugin did not hear of yet, and
+    /// until when that is waited for: one that reads no events never does.
     unheard_scrolls: usize,
+    hears_until: Option<Instant>,
     visible: bool,
     /// An agent opened it to get an answer from the user.
     awaited: bool,
@@ -169,6 +177,12 @@ impl FloatWindow {
     /// A plugin moves the cursor to show a row. One that does not know yet
     /// where the user scrolled to would take the view away from there.
     fn set_cursor(&mut self, row: usize) {
+        if self
+            .hears_until
+            .is_some_and(|until| until <= Instant::now())
+        {
+            (self.unheard_scrolls, self.hears_until) = (0, None);
+        }
         let cursor_moved = row != self.cursor && self.unheard_scrolls == 0;
         self.cursor = row;
         self.bring_cursor_into_view(cursor_moved);
@@ -297,6 +311,7 @@ impl FloatManager {
             scrollbar_hit: None,
             cursor: 0,
             unheard_scrolls: 0,
+            hears_until: None,
             visible,
             awaited: false,
             event_tx,
@@ -531,6 +546,7 @@ impl FloatManager {
             let top = saturating_u32(1 + win.layout().reserved_top + win.scroll_offset);
             if win.event_tx.try_send(WinEvent::Scroll { top }).is_ok() {
                 win.unheard_scrolls += 1;
+                win.hears_until = Some(Instant::now() + HEARD_LIMIT);
             }
         }
     }
@@ -1441,6 +1457,20 @@ mod tests {
             commands.send(WinCommand::ScrollHeard(None)).unwrap();
         }
         commands.send(WinCommand::SetCursor(ROWS - 5)).unwrap();
+        commands.send(WinCommand::SetCursor(ROWS - 1)).unwrap();
+        let _ = mgr.tick();
+        assert_eq!(mgr.scroll_line(0), Some(15));
+    }
+
+    /// Such as a log that only writes lines and marks the last one.
+    #[test]
+    fn a_window_whose_plugin_reads_no_events_follows_its_cursor_again() {
+        const ROWS: usize = 20;
+        let mut mgr = FloatManager::new();
+        let (_events, commands) = open_with_lines(&mut mgr, &["row"; ROWS]);
+        mgr.windows[0].refresh_layout(5);
+        mgr.scroll_window(0, -3);
+        mgr.windows[0].hears_until = Some(Instant::now());
         commands.send(WinCommand::SetCursor(ROWS - 1)).unwrap();
         let _ = mgr.tick();
         assert_eq!(mgr.scroll_line(0), Some(15));
@@ -2459,6 +2489,7 @@ mod tests {
             scrollbar_hit: None,
             cursor: 0,
             unheard_scrolls: 0,
+            hears_until: None,
             visible: true,
             awaited: false,
             event_tx,
