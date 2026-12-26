@@ -1,6 +1,5 @@
 use crate::support::BUNDLE;
 use std::fs;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -16,6 +15,7 @@ use makima_lua::PluginHost;
 use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::InMemoryFs;
 use makima_lua::test_support::PluginHostTestExt;
+use makima_lua::test_support::REFUSED_ADDR;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::spawn_host;
 use makima_providers::login::{AuthState, InteractionRequest, InteractionService};
@@ -55,7 +55,6 @@ const PLAN_PROVIDER_KEY_ENV: &str = "ZHIPU_API_KEY";
 const PLAN_LOGIN_URL: &str = "https://z.ai/manage-apikey/apikey-list";
 const LOCAL_MODEL: &str = "llama-cpp/local-model";
 const LOCAL_HOST_ENV: &str = "LLAMA_CPP_HOST";
-const LOOPBACK: &str = "127.0.0.1:0";
 const CONVERSATION: &str = "conversation";
 const MALFORMED_PROVIDER: &str = "broken-custom";
 const VALID_CUSTOM_PROVIDER: &str = "valid-custom";
@@ -477,12 +476,9 @@ fn malformed_provider_config_remains_fatal_during_bundled_registration() {
 /// server that is not running draws from the bounded connect budget.
 #[test]
 fn bundled_stream_errors_carry_a_retry_class() {
-    let listener = TcpListener::bind(LOOPBACK).unwrap();
-    let host = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
     // SAFETY: nextest runs each test in its own process, so no other thread
     // reads the environment. A shared-process runner (`cargo test`) would race.
-    unsafe { std::env::set_var(LOCAL_HOST_ENV, host) };
+    unsafe { std::env::set_var(LOCAL_HOST_ENV, format!("http://{REFUSED_ADDR}")) };
     let fixture = Fixture::with_plugin(BUNDLED_PLUGIN, BUNDLED_SOURCE);
     let model = fixture
         .registry
