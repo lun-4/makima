@@ -26,17 +26,32 @@ return plugin.provider<<unknown, spawner.Service>> {
   build = function(_context, _settings)
     return {
       spec = function(_self: spawner.Service, request: spawner.Request): spawner.Spec
-        local argv = { 'bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp' }
-        for _, path in request.paths do
-          for _, argument in { '--bind-try', path, path } do
+        local argv = { 'bwrap', '--unshare-pid', '--unshare-ipc' }
+        -- No `--die-with-parent`: it ends the worker when a thread of the daemon ends.
+        local function add(...: string)
+          for _, argument in { ... } do
             table.insert(argv, argument)
           end
         end
-        table.insert(argv, '--')
-        for _, argument in request.argv do
-          table.insert(argv, argument)
+        add('--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc')
+        add('--tmpfs', '/tmp', '--tmpfs', '/run/user')
+        for _, mount in request.mounts do
+          if mount.access == 'none' then
+            add('--tmpfs', mount.path)
+          elseif mount.access == 'write' then
+            add('--bind', mount.path, mount.path)
+          else
+            add('--ro-bind', mount.path, mount.path)
+          end
         end
-        return { argv = argv, env = request.env, cwd = request.cwd, mounts = request.paths, network = 'host' }
+        -- What is written into a hidden folder would be lost without a word.
+        for _, mount in request.mounts do
+          if mount.access == 'none' then
+            add('--remount-ro', mount.path)
+          end
+        end
+        add('--', request.program, table.unpack(request.argv, 2))
+        return { argv = argv, env = request.env, cwd = request.cwd, mounts = request.mounts, network = 'host' }
       end,
     }
   end,
@@ -64,7 +79,25 @@ makima ukai plugins    # what runs in the daemon, and what is wrong with it
 
 The next worker starts in the sandbox. Workers that run already stay as they are.
 
-The daemon checks every spec before it starts anything. The launcher has to be in `allowed_launchers`, `mounts` has to cover every path of the request, and `network` has to be `host`. That catches a mistake in what your plugin says. It cannot see what `bwrap` really does.
+The request lists every folder with what a worker may do there:
+
+| `access` | Folders |
+|----------|---------|
+| `write` | The folder of the thread, the output of its tools, logins, plans, notes, the cache and the logs |
+| `read` | Your makima config with `ukai.luau` and the plugins, and the makima program |
+| `none` | The state of makima and of ukai: every session, and the tokens of the daemon and the store |
+
+So the agent cannot take its own sandbox away. The daemon checks that before it starts anything: `mounts` has to say the same about each of these folders, the launcher has to be in `allowed_launchers`, and `network` has to be `host`. You can add mounts, for example `{ path = '/home/me/.ssh', access = 'none' }` together with a `--tmpfs` for it. A thread that works in your config folder, or in a folder far above it like your home, is refused, because it could put another config in its place. All this catches a mistake in what your plugin says. It cannot see what `bwrap` really does.
+
+### What this sandbox does not hold back
+
+- **Reading.** The agent can read what you can read, apart from the folders with `none` and your logins of running services in `/run/user`. That includes your SSH keys, unless you hide them.
+- **The network.** It is that of your machine, and a worker needs it. A command can talk to everything that listens there, also to the daemon and the store. Both answer only to whoever has their token, which is not in the sandbox. Other programs may be less strict: a database without a password, `sshd` with a key that the agent can read, an X server, or Docker if you may use its socket.
+- **Your logins.** The worker sends requests to the model, so it has the logins of makima, and may write them.
+- **What it leaves behind.** Scripts, git hooks and the `.makima` folder in the project run outside once you run them there. The notes of `memory` reach later threads.
+- **You.** A client that shows the thread does what the worker asks about other threads, like renaming one.
+
+In the sandbox, "always allow" for all projects, `/theme` and other choices that go into your config are not saved.
 
 ## What `ukai.luau` can say
 

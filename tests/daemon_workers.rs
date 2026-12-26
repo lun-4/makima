@@ -54,9 +54,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
-    Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, NO_PROVIDER,
-    NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE, PluginOptions, Relay,
-    STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web, Wish, WorkerOptions,
+    Access, Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, Mount,
+    NO_PROVIDER, NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE,
+    PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web, Wish,
+    WorkerOptions,
 };
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_makima");
@@ -599,12 +600,13 @@ impl Host {
             },
             workers: WorkerOptions {
                 program: PROGRAM.into(),
+                program_file: PROGRAM.into(),
                 store: Endpoint {
                     url: format!("ws://{address}{STORE_PATH}"),
                     token: token.clone(),
                 },
                 state: state.path().to_owned(),
-                paths: vec![place.config()],
+                mounts: vec![Mount::new(place.config(), Access::Read)],
                 env: place.env(),
                 spawner: Arc::new(InPlace {
                     env: place.env(),

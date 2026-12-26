@@ -24,8 +24,8 @@ use smol::channel;
 use tracing::error;
 use ukai_client::Failure;
 use ukai_daemon::{
-    Client, ClientError, Daemon, NativeSpawner, Network, Options, PATIENCE, PluginOptions, Relay,
-    Web, WorkerOptions,
+    Access, Client, ClientError, Daemon, Mount, NativeSpawner, Network, Options, PATIENCE,
+    PluginOptions, Relay, Web, WorkerOptions,
 };
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
@@ -77,6 +77,8 @@ const NOT_APPLIED: &str =
 /// How often `reload-plugins --watch` looks at the files.
 const WATCH_POLL: Duration = Duration::from_millis(300);
 const PROJECTS_DIR: &str = "projects";
+/// Of the state directory. The notes of `memory` are there, by project.
+const PROJECT_STATE_DIR: &str = "projects";
 const SCRATCH_DIR: &str = "scratch";
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M";
 /// Progress is printed once per this many percent.
@@ -192,23 +194,31 @@ fn worker_options(state: &StateDir, serving: &Serving) -> Result<WorkerOptions> 
         true => PathBuf::from(NIX_STORE),
         false => binary.clone(),
     };
-    let dirs = [
-        paths::config_dir(),
-        paths::data_dir(),
-        paths::cache_dir(),
-        paths::logs_dir(),
+    let mut mounts = vec![
+        Mount::new(runs_on, Access::Read),
+        // The tokens of the daemon and the store, and every session.
+        Mount::new(state.path(), Access::None),
+        Mount::new(ukai_dir(state), Access::None),
     ];
-    let mut needed = vec![
-        runs_on,
-        state.path().join(AUTH_DIR),
-        state.path().join(PLANS_DIR),
+    let of_the_user = [
+        (paths::config_dir(), Access::Read),
+        (paths::cache_dir(), Access::Write),
+        (paths::logs_dir(), Access::Write),
     ];
-    needed.extend(dirs.into_iter().flatten());
+    let of_the_user = of_the_user.into_iter();
+    mounts.extend(of_the_user.filter_map(|(path, access)| Some(Mount::new(path.ok()?, access))));
+    for name in [AUTH_DIR, PLANS_DIR, PROJECT_STATE_DIR] {
+        mounts.push(Mount::new(state.ensure_subdir(name)?, Access::Write));
+    }
     Ok(WorkerOptions {
-        program: if running.exists() { running } else { binary },
+        program: match running.exists() {
+            true => running,
+            false => binary.clone(),
+        },
+        program_file: binary,
         store: serving.endpoint(),
         state: state.path().to_owned(),
-        paths: needed,
+        mounts,
         env: BTreeMap::new(),
         spawner: Arc::new(NativeSpawner),
         idle_poll: IDLE_POLL,

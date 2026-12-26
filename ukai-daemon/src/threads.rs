@@ -6,7 +6,7 @@
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -45,7 +45,7 @@ use ukai_protocol::{Ask, OfferedThread, Takeover};
 use crate::{
     activity::{Activity, Attached, CutOff},
     channel::{Incoming, Outgoing, Pipe},
-    launch::{LaunchRequest, Spawner, SpecError, check},
+    launch::{Access, LaunchRequest, Mount, Spawner, SpecError, check, mounts_for},
     plugins::{Plugins, Served},
     projects,
     state::{State, StateError},
@@ -107,6 +107,8 @@ pub enum ThreadError {
     },
     #[error("the providers of {0} did not list their models in time")]
     ModelsTimeout(String),
+    #[error("the folder for the output of its tools was not made: {0}")]
+    Offload(#[from] io::Error),
     #[error("the spawner failed: {0}")]
     Spawner(String),
     #[error("the spawner '{entry}' cannot be used: {error}")]
@@ -136,14 +138,16 @@ pub(crate) enum AdoptionError {
 
 /// How the daemon starts its workers.
 pub struct WorkerOptions {
-    /// The makima program.
+    /// The makima program, as it runs now.
     pub program: PathBuf,
+    /// Its file, which an update may have replaced.
+    pub program_file: PathBuf,
     /// The store of the sessions, which the daemon serves.
     pub store: Endpoint,
     /// makima's state directory.
     pub state: PathBuf,
-    /// What every worker needs besides its project and its session's files.
-    pub paths: Vec<PathBuf>,
+    /// What every worker needs besides its project and its session's files, and what is kept from it.
+    pub mounts: Vec<Mount>,
     /// What every worker gets on top of the daemon's own environment.
     pub env: BTreeMap<String, String>,
     /// The entry `spawner`, unless `ukai.luau` replaces it.
@@ -859,7 +863,7 @@ impl Threads {
         }
         let workers = &self.0.workers;
         let plugins = &self.0.plugins;
-        let request = launch_request(workers, cwd, session_id, project, flags);
+        let request = launch_request(workers, cwd, session_id, project, flags)?;
         let Served { entry, value: spec } = plugins
             .launch_spec(&request)
             .await
@@ -1233,7 +1237,7 @@ fn launch_request(
     session_id: Option<&str>,
     project: Option<&str>,
     flags: &[String],
-) -> LaunchRequest {
+) -> Result<LaunchRequest, ThreadError> {
     let store = format!("--storage-server={}", workers.store.url);
     let argv = [workers.program.as_os_str(), store.as_ref()]
         .into_iter()
@@ -1241,18 +1245,22 @@ fn launch_request(
         .chain(["worker", "--owned"].map(OsStr::new))
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    let mut paths = workers.paths.clone();
-    paths.push(cwd.to_owned());
-    // A worker that only lists models has no session.
-    paths.extend(session_id.map(|id| {
-        let offload = workers.state.join(SESSIONS_DIR).join(OFFLOAD_DIR);
-        offload.join(id)
-    }));
-    LaunchRequest {
+    let mut mounts = workers.mounts.clone();
+    if let Some(id) = session_id {
+        let offload = workers.state.join(SESSIONS_DIR).join(OFFLOAD_DIR).join(id);
+        // A sandbox can only mount what is there.
+        fs::create_dir_all(&offload)?;
+        mounts.push(Mount::new(offload, Access::Write));
+    }
+    // A worker that only lists models has no session, and works nowhere.
+    let (mounts, exposed) = mounts_for(&mounts, session_id.map(|_| cwd));
+    Ok(LaunchRequest {
         argv,
+        program: workers.program_file.clone(),
         env: workers.env.clone(),
         cwd: cwd.to_owned(),
         project: project.map(str::to_owned),
-        paths,
-    }
+        mounts,
+        exposed,
+    })
 }

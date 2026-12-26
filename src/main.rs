@@ -69,9 +69,11 @@ fn main() {
     makima_storage::paths::init().expect("storage paths must be initialized exactly once");
     color_eyre::install().ok();
     let cli = Cli::parse();
-    if cli.is_owned_worker() {
-        // SAFETY: single-threaded at startup, before any thread or async runtime
-        unsafe { storage_setup::take_owned_token() };
+    if cli.is_owned_worker()
+        && let Err(error) = storage_setup::take_owned_token()
+    {
+        print_error(&error.into());
+        std::process::exit(1);
     }
     let result = cmd::dispatch(cli);
     flush_defaults();

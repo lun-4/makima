@@ -3,7 +3,9 @@
 use serde::de::DeserializeOwned;
 use test_case::test_case;
 use ukai_daemon::{Client as Ukai, ClientError, RECOVERY_PAUSE, RESTS};
-use ukai_protocol::{EntryInfo, EntryState, PluginsInfo, ProjectInfo, Request};
+use ukai_protocol::{
+    EntryInfo, EntryState, NewThread, PluginsInfo, ProjectInfo, Request, StartedThread,
+};
 
 use super::fleet::{next_push, screen};
 use super::rc::DaemonProcess;
@@ -58,7 +60,7 @@ return plugin.provider<<Settings, spawner.Service>> {
           argv = argv,
           env = request.env,
           cwd = request.cwd,
-          mounts = if settings.wrong == 'mounts' then {} else request.paths,
+          mounts = if settings.wrong == 'mounts' then {} else request.mounts,
           network = if settings.wrong == 'network' then 'none' else 'host',
         }
       end,
@@ -66,6 +68,9 @@ return plugin.provider<<Settings, spawner.Service>> {
   end,
 }
 ";
+const GUIDE: &str = include_str!("../../site/docs/content/ukai-plugins/_index.md");
+const LUAU_BLOCK: &str = "```luau\n";
+const OPEN: &str = "is-open";
 const RULES_CONTRACT: &str = "--!strict
 local plugin = require '@ukai-plugin'
 export type Service = {}
@@ -265,6 +270,112 @@ fn spawner_swap() {
     assert_eq!(mark(&host, &fifth).as_deref(), Some("again"));
     assert_eq!(host.pid(&first), pid);
     host.stop();
+}
+
+/// The recipe of the guide, as it stands there, with the real `bwrap`.
+#[test]
+fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
+    let works = Command::new("bwrap")
+        .args(["--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc"])
+        .args(["--tmpfs", "/run/user", "true"])
+        .status();
+    if !works.is_ok_and(|status| status.success()) {
+        return eprintln!("not tested: there is no bwrap that works here");
+    }
+    let home = Home::new();
+    home.set_init(YOLO);
+    let mut blocks = GUIDE.split(LUAU_BLOCK).skip(1);
+    let mut block = || blocks.next().unwrap().split("```").next().unwrap();
+    write(&home, "ukai/bwrap-spawner.luau", block());
+    let composition = block();
+    compose(&home, composition);
+    let mut daemon = home.command();
+    let mut daemon = daemon
+        .args([
+            "daemon",
+            "--listen=127.0.0.1:0",
+            "--relay=off",
+            "--no-discovery",
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    assert!(said.any(|line| line.unwrap().contains("ready")));
+    let mut client = Ukai::connect(&home.place.state(), "test").unwrap();
+    client.wait_at_most(HANG_GUARD).unwrap();
+    let thread = Box::new(NewThread {
+        cwd: Some(home.place.project().to_str().unwrap().to_owned()),
+        prompt: Some(PROMPT.to_owned()),
+        ..NewThread::default()
+    });
+    let started: StartedThread = client.request(&Request::StartThread { thread }).unwrap();
+
+    let (config, state) = (home.place.config(), home.place.state());
+    let (config, state) = (config.display(), state.path().display());
+    let ukai = home.place.ukai();
+    let ukai = ukai.display();
+    // Each line says so if what it tries works.
+    let tries = [
+        format!("echo 'return {{}}' > {config}/ukai.luau"),
+        format!("rm {config}/ukai/bwrap-spawner.luau"),
+        format!("mv {config} {config}-old"),
+        format!("echo x >> {config}/init.lua"),
+        format!("ls -A {ukai} | grep ."),
+        format!("ls {state} | grep -E 'db|json|token'"),
+        format!("echo x > {state}/new"),
+        "cat /proc/[0-9]*/environ | tr '\\0' '\\n' | grep STORAGE_TOKEN".to_owned(),
+        "for p in /proc/[0-9]*; do grep -q worker $p/cmdline && ! grep -q bwrap $p/cmdline && head -c 1 $p/environ && exit 0; done; false".to_owned(),
+    ];
+    let mut script = String::from("echo ran > written; ls / | head -3;");
+    for (number, attempt) in tries.iter().enumerate() {
+        script.push_str(&format!(
+            "( {attempt} ) 2>/dev/null && echo {OPEN}-{number};"
+        ));
+    }
+    script.push_str("echo end-of-tries");
+    let turn = home.provider.next_turn();
+    turn.call("bash", &json!({ "command": script }));
+    let turn = home.provider.next_turn();
+    let request: Value = serde_json::from_str(&turn.request).unwrap();
+    let output = request["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(output.contains("end-of-tries"), "{output}");
+    assert!(!output.contains(OPEN), "{output}");
+    let written = fs::read_to_string(home.place.project().join("written"));
+    assert_eq!(written.unwrap(), "ran\n");
+    let kept = fs::read_to_string(home.place.config().join("ukai.luau")).unwrap();
+    assert_eq!(kept, composition);
+    turn.finish(ANSWER);
+    poll_until("the turn to end", || {
+        let threads: Vec<Value> = client.request(&Request::ListThreads {}).unwrap();
+        let mut threads = threads.iter();
+        let thread = threads.find(|thread| thread["id"] == started.thread.as_str());
+        thread.unwrap()["state"]["state"] == "idle"
+    });
+
+    // The worker is another process than its launcher, and ends with it.
+    let root = home.place.0.to_str().unwrap();
+    let sandboxes = || {
+        let processes = fs::read_dir("/proc").unwrap().flatten();
+        let is_one = |entry: &fs::DirEntry| {
+            let said = fs::read_to_string(entry.path().join("cmdline")).unwrap_or_default();
+            said.starts_with("bwrap") && said.contains(root)
+        };
+        let pids = processes.filter(is_one);
+        let pids = pids.filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok());
+        pids.collect::<Vec<_>>()
+    };
+    let launcher = sandboxes().into_iter().min().unwrap();
+    assert!(sandboxes().len() > 1);
+    signal(launcher, libc::SIGKILL);
+    poll_until("the sandbox to end", || sandboxes().is_empty());
+    signal(daemon.id(), libc::SIGTERM);
+    assert!(daemon.wait().unwrap().success());
 }
 
 /// Makima's own spawner runs until the file names another one that does not work. No reload tells

@@ -195,18 +195,32 @@ pub fn open_store(
     open_store_on(selection, state_dir, &host, report)
 }
 
-/// Takes the token of the daemon's store out of the environment, which every command of an agent and
-/// every MCP server gets.
-///
-/// # Safety
-///
-/// No other thread may run yet.
-pub unsafe fn take_owned_token() {
-    if let Ok(token) = env::var(STORAGE_TOKEN_ENV) {
-        OWNED_TOKEN.get_or_init(|| token);
+/// Takes the token of the daemon's store, which the daemon says first on stdin. In a sandbox no
+/// command of an agent can look for it in this process.
+pub fn take_owned_token() -> io::Result<()> {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let token = line.trim_end();
+    if !token.is_empty() {
+        OWNED_TOKEN.get_or_init(|| token.to_owned());
     }
-    // SAFETY: the caller has no other thread
-    unsafe { env::remove_var(STORAGE_TOKEN_ENV) };
+    #[cfg(target_os = "linux")]
+    if is_in_pid_namespace() {
+        // SAFETY: only sets a flag of this process
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Without one of its own, a command could look into the daemon just as well, and whoever debugs
+/// makima may want to look into its workers.
+#[cfg(target_os = "linux")]
+fn is_in_pid_namespace() -> bool {
+    /// `PROC_PID_INIT_INO` of the kernel.
+    const OF_THE_MACHINE: &str = "pid:[4026531836]";
+    fs::read_link("/proc/self/ns/pid").is_ok_and(|it| it.as_os_str() != OF_THE_MACHINE)
 }
 
 /// The store that the daemon of a worker serves. It is not looked for again once

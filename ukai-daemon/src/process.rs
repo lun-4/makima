@@ -1,6 +1,9 @@
 //! Worker processes, whoever starts them.
 
-use std::{io, process::Command};
+use std::{
+    io,
+    process::{Command, ExitStatus},
+};
 
 /// Has the process live on when the terminal of this one closes, and not hear an interrupt in it.
 pub fn detach(command: &mut Command) {
@@ -20,6 +23,26 @@ pub fn detach(command: &mut Command) {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
+}
+
+/// Ends what is left of a process that began with [`detach`]: the launcher of a sandbox may be gone
+/// and the worker in it not.
+pub(crate) fn end_group(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pid) = to_pid(pid) {
+        // Most often nothing is left.
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Whether something ended it by force.
+pub(crate) fn was_killed(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::process::ExitStatusExt::signal(&status).is_some();
+    #[cfg(not(unix))]
+    return !status.success();
 }
 
 /// A process that another one started, so nobody here can wait for it as a child.

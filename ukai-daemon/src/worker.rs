@@ -43,7 +43,6 @@ use makima_protocol::{
     subscribe::{SessionParams, SubscribeParams},
     ui::NoticeLevel,
 };
-use makima_store_remote::discovery::STORAGE_TOKEN_ENV;
 use serde_json::Value;
 use smol::{
     Timer,
@@ -56,7 +55,7 @@ use ukai_protocol::Ask;
 use crate::{
     activity::{Activity, Work},
     launch::LaunchSpec,
-    process::{Stranger, detach},
+    process::{Stranger, detach, end_group, was_killed},
 };
 
 /// For [`WorkerOptions::patience`](crate::WorkerOptions::patience). A worker gives its own agents,
@@ -146,7 +145,7 @@ impl Worker {
         activity: Arc<Activity>,
     ) -> Result<Self, WorkerError> {
         let not_started = |error: String| WorkerError::NotStarted(error);
-        let mut child = command(spec, store_token)
+        let mut child = command(spec)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -154,11 +153,15 @@ impl Worker {
             .spawn()
             .map_err(|error| not_started(format!("{}: {error}", spec.argv[0])))?;
         let pid = child.id();
-        let (Some(stdin), Some(stdout), Some(stderr)) =
+        let (Some(mut stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             return Err(not_started("it has no pipes".to_owned()));
         };
+        // The environment of a process can be read by what runs beside it in its sandbox. One that
+        // ended already says why below.
+        let _ = stdin.write_all(format!("{store_token}\n").as_bytes()).await;
+        let _ = stdin.flush().await;
         let printed = Arc::new(Mutex::new(VecDeque::new()));
         smol::spawn(keep_last_lines(stderr, pid, Arc::clone(&printed))).detach();
         let started = match within(START_TIMEOUT, started(stdout)).await {
@@ -468,12 +471,11 @@ fn named(session_id: &str) -> SessionParams {
     }
 }
 
-fn command(spec: &LaunchSpec, store_token: &str) -> Command {
+fn command(spec: &LaunchSpec) -> Command {
     let mut command = std::process::Command::new(&spec.argv[0]);
     command
         .args(&spec.argv[1..])
         .envs(&spec.env)
-        .env(STORAGE_TOKEN_ENV, store_token)
         .current_dir(&spec.cwd);
     detach(&mut command);
     command.into()
@@ -532,10 +534,15 @@ fn watch(mut child: Child, pid: u32, activity: Arc<Activity>) -> Watched {
             }
             pending().await
         };
-        let ended = over
-            .or(killing)
-            .await
-            .map_or_else(|error| error.to_string(), |status| status.to_string());
+        let ended = match over.or(killing).await {
+            Ok(status) => {
+                if was_killed(status) {
+                    end_group(pid);
+                }
+                status.to_string()
+            }
+            Err(error) => error.to_string(),
+        };
         tracing::info!(pid, status = ended, "session worker exited");
         *known.lock_unpoisoned() = Some(ended);
         activity.worker_ended();

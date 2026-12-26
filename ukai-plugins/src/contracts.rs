@@ -22,13 +22,29 @@ shared! {
     pub struct Request {
         /// Runs the worker without a sandbox. The program comes first.
         argv: List<String>,
+        /// The file of the program. The one in `argv` is the very program that the daemon runs, also
+        /// after an update, but a sandbox may not reach that.
+        program: String,
         /// On top of the daemon's own environment.
         env: BTreeMap<String, String>,
         cwd: String,
-        /// Everything the worker reads or writes, apart from the store, which it reaches over loopback.
-        paths: List<String>,
+        /// What the worker needs, and what has to be kept from it. A folder comes before what is in
+        /// it, and what is said of the innermost one counts. It reaches the store over loopback.
+        mounts: List<Mount>,
         /// The project's id. A scratch thread has none.
         project: Option<String>,
+    }
+}
+
+shared! {
+    /// What a worker may do with a folder or file. With `none` it does not see what is in it.
+    pub enum Access { Write = "write", Read = "read", None = "none" }
+}
+
+shared! {
+    pub struct Mount {
+        path: String,
+        access: Access,
     }
 }
 
@@ -39,12 +55,13 @@ shared! {
 
 shared! {
     /// How to start a worker. The daemon checks it: the launcher has to be allowed, and `mounts` has to
-    /// cover every path of the request.
+    /// give the worker every path of the request as it says there, no less and no more. Others may be
+    /// added.
     pub struct Spec {
         argv: List<String>,
         env: Option<BTreeMap<String, String>>,
         cwd: String,
-        mounts: List<String>,
+        mounts: List<Mount>,
         network: Network,
     }
 }

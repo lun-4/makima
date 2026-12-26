@@ -172,12 +172,13 @@ impl Machine {
     fn no_workers(&self) -> WorkerOptions {
         WorkerOptions {
             program: "makima".into(),
+            program_file: "makima".into(),
             store: Endpoint {
                 url: String::new(),
                 token: STORE_TOKEN.to_owned(),
             },
             state: self.state().path().to_owned(),
-            paths: Vec::new(),
+            mounts: Vec::new(),
             env: BTreeMap::new(),
             spawner: Arc::clone(&self.spawner),
             idle_poll: NEVER,
