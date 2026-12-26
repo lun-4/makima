@@ -5,6 +5,7 @@ local REFRESH_SECONDS = 30
 local MODAL_TICK_MS = 500
 
 local active = false
+local refreshed_at = 0
 local modal = nil
 local generation = 0
 local shown = { spans = {} }
@@ -33,8 +34,17 @@ local function fetch(force)
   end
 end
 
+-- Every tab runs this plugin, and one that is behind another shows no quota.
+local function refresh()
+  if makima.ui.session_view() and os.time() - refreshed_at >= REFRESH_SECONDS then
+    refreshed_at = os.time()
+    fetch(false)
+  end
+end
+
 local function activate()
   if active then
+    makima.async.run(refresh)
     return
   end
   active = true
@@ -48,12 +58,11 @@ local function activate()
   if state then
     repaint_status(state)
   end
+  refreshed_at = os.time()
   makima.async.run(function()
     fetch(false)
   end)
-  makima.timer.set(REFRESH_SECONDS, function()
-    fetch(false)
-  end)
+  makima.timer.set(REFRESH_SECONDS, refresh)
 end
 
 local function close_modal(expected_generation)
@@ -177,7 +186,6 @@ makima.api.register_command({
 })
 
 makima.api.create_autocmd("SessionFocusChanged", {
-  once = true,
   callback = activate,
 })
 
