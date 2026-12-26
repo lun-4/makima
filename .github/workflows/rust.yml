@@ -48,7 +48,11 @@ jobs:
               - ".github/workflows/rust.yml"
               - ".github/workflows/web.yml"
             android:
+              - "Cargo.toml"
               - "Cargo.lock"
+              - "patches/**"
+              - "justfile"
+              - ".github/workflows/web.yml"
               - "android/**"
               - "makima-domain/**"
               - "makima-protocol/**"
