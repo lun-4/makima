@@ -70,6 +70,15 @@ impl AgentManagerHandle {
         }
     }
 
+    /// Ends the output hooks that still filter what cancelled calls did, for who
+    /// does not want to wait for them, nor for the Lua thread that they can hold.
+    pub fn end_cancelled_calls(&self) {
+        let calls = self.actors().into_iter().flat_map(|actor| actor.calls());
+        calls
+            .filter(|call| call.cancel().is_cancelled())
+            .for_each(|call| call.end_now());
+    }
+
     /// The background calls that did not end yet, in the order they started.
     pub fn background_calls(&self) -> Vec<StoredCall> {
         let mut calls = self.running_calls();

@@ -1924,14 +1924,17 @@ impl SessionClient {
         self.0.link.respond(line);
     }
 
-    /// Resolves with the plan that {agent} works on, as its file is now.
+    /// Resolves with the plan that {agent} works on, as its file is now. One
+    /// that the user {submits} is ready for review in the projection then.
     pub fn read_plan(
         &self,
         agent: AgentId,
+        submits: bool,
     ) -> impl Future<Output = Result<PlanContent, String>> + Send + 'static + use<> {
         let params = PlanReadParams {
             session_id: self.0.session_id.clone(),
             agent,
+            submits,
         };
         self.request::<PLAN_READ>(&params)
     }

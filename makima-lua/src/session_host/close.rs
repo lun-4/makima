@@ -75,6 +75,7 @@ pub(super) fn drain_tool_lifecycles<'a>(sessions: impl IntoIterator<Item = &'a S
     // Cut every root before waiting on the first Lua writer.
     let mut drains = Vec::new();
     for session in sessions {
+        session.manager.end_cancelled_calls();
         let root = session.root();
         for entry in session.manager.close_tool_lifecycles(root.id(), None) {
             drains.push((root.clone(), entry));

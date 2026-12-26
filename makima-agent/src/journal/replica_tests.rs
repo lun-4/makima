@@ -16,7 +16,6 @@ use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredOptions,
     StoredTurnOrigin, StoredTurnResult,
 };
-use makima_storage::sessions::context_entries;
 use makima_storage::store::StoreError;
 use makima_storage::store::fault::FaultStore;
 use makima_storage::test_util::test_record;
@@ -544,8 +543,8 @@ fn assert_same(live: &SessionJournalSnapshot, replica: &SessionJournalSnapshot) 
     }
     for agent in live.histories.keys() {
         assert_eq!(
-            context_entries(live.context_events(), *agent).unwrap(),
-            context_entries(replica.context_events(), *agent).unwrap()
+            live.context_events().entries(*agent).unwrap(),
+            replica.context_events().entries(*agent).unwrap()
         );
         let [live, replica] = [live, replica].map(|side| {
             let labels = MessageConfigs::project(side);

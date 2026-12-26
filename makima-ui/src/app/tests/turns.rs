@@ -868,11 +868,13 @@ fn search_reaches_output_that_lands_while_the_modal_is_open(status: Status) {
     );
 }
 
-/// The word that a hook held the output back comes after the cancel, when the
-/// run it is about is over.
-#[test_case(false; "outermost")]
-#[test_case(true; "in_a_batch")]
-fn a_body_that_is_cleared_after_the_cancel_leaves_the_screen(nested: bool) {
+/// What a hook made of the output comes after the cancel, when the run it is about
+/// is over. It takes the place of what the call drew. Without a hook that stays.
+#[test_case(false, true; "outermost")]
+#[test_case(true, true; "in_a_batch")]
+#[test_case(false, false; "without_a_hook")]
+fn what_a_hook_left_after_the_cancel_replaces_the_body(nested: bool, hooked: bool) {
+    const LEFT: &str = "key=[hidden]";
     let mut app = streaming_app();
     let run = app.run_id;
     let outer = CallRef::outermost("outer");
@@ -891,13 +893,21 @@ fn a_body_that_is_cleared_after_the_cancel_leaves_the_screen(nested: bool) {
     assert!(rendered(&mut app).contains(DRAWN_SECRET));
 
     cancel_app(&mut app);
-    let cleared = AgentEvent::ToolBodyCleared { call };
-    app.update(agent_msg_with_run_id(cleared, run));
-    body.append(SnapshotLine::plain(DRAWN_SECRET.into()));
+    if hooked {
+        let cleared = AgentEvent::ToolBodyCleared { call: call.clone() };
+        app.update(agent_msg_with_run_id(cleared, run));
+        body.append(SnapshotLine::plain(DRAWN_SECRET.into()));
+    }
+    let done = ToolDoneEvent::failed(call, BASH_TOOL_NAME, LEFT);
+    app.update(agent_msg_with_run_id(
+        AgentEvent::ToolDone(Box::new(done)),
+        run,
+    ));
     let _ = app.tick_at(Instant::now());
 
     let screen = rendered(&mut app);
-    assert!(!screen.contains(DRAWN_SECRET), "{screen}");
+    assert_eq!(screen.contains(DRAWN_SECRET), !hooked, "{screen}");
+    assert_eq!(screen.contains(LEFT), hooked, "{screen}");
 }
 
 #[test_case(done(); "stale_done")]

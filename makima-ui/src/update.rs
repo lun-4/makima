@@ -55,7 +55,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use makima_lua::test_support::refused_addr;
+    use makima_lua::test_support::REFUSED_ADDR;
     use test_case::test_case;
 
     use super::*;
@@ -107,9 +107,8 @@ mod tests {
 
     #[test]
     fn unreachable_server_publishes_nothing() {
-        let refused = refused_addr();
         let latest = LatestVersion::isolated();
-        smol::block_on(check(latest, &format!("http://{}/", refused.addr)));
+        smol::block_on(check(latest, &format!("http://{REFUSED_ADDR}/")));
         assert_eq!(latest.get(), None);
     }
 }

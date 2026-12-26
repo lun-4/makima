@@ -182,9 +182,8 @@ pub enum Action {
     UnassignTier(ModelId, ModelTier),
     RefreshModels,
     ToggleMcp(String, bool),
-    /// Opens the plan of this agent.
-    /// Shows the agent's plan as it is now, for the user to approve.
-    ReadPlan(AgentId),
+    /// Submits the agent's plan as it is now, for the user to approve.
+    SubmitPlan(AgentId),
     /// Runs a slash command on the selected agent.
     RunCommand {
         text: String,
@@ -302,6 +301,8 @@ pub struct DisplayMessage {
     pub cut_short: bool,
     /// What a running call draws into, until the panel watches it.
     pub live_body: Option<Arc<SharedBuf>>,
+    /// An output hook took what the call drew, and its output is still to come.
+    pub awaits_output: bool,
     /// The call left its turn.
     pub backgrounded: bool,
 }
@@ -335,6 +336,7 @@ impl DisplayMessage {
             children: None,
             cut_short: false,
             live_body: None,
+            awaits_output: false,
             backgrounded: false,
         }
     }

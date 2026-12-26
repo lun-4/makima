@@ -50,6 +50,7 @@ use super::socket_tests::Cable;
 use super::*;
 #[cfg(unix)]
 use crate::ShellNews;
+use crate::plan_approval::NOT_SUBMITTED;
 use crate::test_support::{HANG_GUARD, hostless_handle};
 use crate::{
     Admission, AgentLifecycle, ConfigureChange, GoesIn, InputState, Interrupted, PlanChange,
@@ -949,23 +950,61 @@ fn a_plan_change_is_in_the_projection_with_its_answer(wire: bool) {
 fn a_plan_is_read_from_where_its_agent_works(wire: bool) {
     let fixture = Fixture::new(wire);
     let (client, root) = (&fixture.client, fixture.root.id());
-    assert!(in_time(client.read_plan(root)).is_err());
+    assert!(in_time(client.read_plan(root, false)).is_err());
 
     let dir = TempDir::new().unwrap();
     let plan = dir.path().join(PLAN_FILE);
-    let mode = AgentMode::Plan(plan.clone());
+    plan_in(&fixture, &plan);
+    assert!(
+        in_time(client.read_plan(root, false)).is_err(),
+        "no such file yet"
+    );
+    fs::write(&plan, FIRST).unwrap();
+    let read = in_time(client.read_plan(root, false)).unwrap();
+    assert_eq!(read.content, FIRST);
+    assert_eq!(Path::new(&read.path), plan);
+    assert!(in_time(client.read_plan(AgentId::generate(), false)).is_err());
+}
+
+/// No file tool wrote it, so nothing else says that it is ready.
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn a_plan_that_the_user_submits_is_ready_with_the_answer(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let (client, root) = (&fixture.client, fixture.root.id());
+    let dir = TempDir::new().unwrap();
+    let plan = dir.path().join(PLAN_FILE);
+    let is_ready = || {
+        let projection = client.projection().unwrap();
+        plan_state::saved_plan(&projection, root, &plan).is_some_and(|saved| saved.written)
+    };
+    plan_in(&fixture, &plan);
+    for (content, submits, ready) in [
+        ("", true, false),
+        (FIRST, false, false),
+        (FIRST, true, true),
+    ] {
+        fs::write(&plan, content).unwrap();
+        let read = in_time(client.read_plan(root, submits)).unwrap();
+        assert_eq!((read.content.as_str(), is_ready()), (content, ready));
+    }
+
+    let elsewhere = dir.path().join("other.md");
+    fs::write(&elsewhere, FIRST).unwrap();
+    plan_in(&fixture, &elsewhere);
+    let refused = in_time(client.read_plan(root, true)).unwrap_err();
+    assert!(refused.starts_with(NOT_SUBMITTED), "{refused}");
+}
+
+/// Has the root plan in {plan}.
+fn plan_in(fixture: &Fixture, plan: &Path) {
+    let mode = AgentMode::Plan(plan.to_owned());
     let change = fixture.actor.reserve_prepared_operation(None).unwrap();
     in_time(change.commit_when_ready(Some(ConfigChange::Mode {
         mode_def: Some(ModeRegistry::builtin().current(&mode)),
         mode,
     })))
     .unwrap();
-    assert!(in_time(client.read_plan(root)).is_err(), "no such file yet");
-    fs::write(&plan, FIRST).unwrap();
-    let read = in_time(client.read_plan(root)).unwrap();
-    assert_eq!(read.content, FIRST);
-    assert_eq!(Path::new(&read.path), plan);
-    assert!(in_time(client.read_plan(AgentId::generate())).is_err());
 }
 
 #[test_case(false; "direct")]

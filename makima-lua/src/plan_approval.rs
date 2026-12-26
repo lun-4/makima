@@ -53,6 +53,7 @@ pub const IMPLEMENT_PARALLEL_HINT: &str = " Use batch+task to parallelize, assig
 const APPROVAL_UNAVAILABLE: &str = "Implementation cannot start";
 const PREPARE_TIMED_OUT: &str = "session operation timed out";
 const NO_PLAN: &str = "the agent works on no plan";
+pub(crate) const NOT_SUBMITTED: &str = "The plan was not submitted, try again";
 const IMPLEMENTATION_CORRELATION: &str = "plan-implementation";
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -516,15 +517,22 @@ fn idle_error_message(error: ManagerError) -> String {
     }
 }
 
-/// Reads the plan that {target} works on, wherever its path starts from.
+/// Reads the plan that {target} works on, wherever its path starts from. One
+/// that the user {submits} is ready for review from then on.
 pub(crate) fn plan_of(
     target: &AgentRef,
+    submits: bool,
 ) -> Result<impl Future<Output = Result<PlanContent, String>> + Send + 'static, String> {
     let config = target.effective_config().map_err(message)?.ok_or(NO_PLAN)?;
     let path = config.mode.plan_path().ok_or(NO_PLAN)?.to_path_buf();
     let absolute = config.context.cwd().join(&path);
+    let submitted = submits.then(|| target.clone());
     Ok(async move {
         let read = smol::unblock(move || read_plan(&absolute)).await?;
+        if let Some(target) = submitted.filter(|_| !read.content.trim().is_empty()) {
+            plan_state::mark_submitted(&target, &path, &read.content)
+                .map_err(|error| format!("{NOT_SUBMITTED}: {error}"))?;
+        }
         Ok(PlanContent {
             path: path.display().to_string(),
             ..read

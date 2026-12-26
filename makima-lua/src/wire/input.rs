@@ -818,8 +818,9 @@ impl SessionInput {
                 let PlanReadParams {
                     session_id: _,
                     agent,
+                    submits,
                 } = read::<PLAN_READ>(params)?;
-                match plan_of(&self.root.manager().reference(agent)) {
+                match plan_of(&self.root.manager().reference(agent), submits) {
                     Ok(reading) => {
                         self.answer_later(
                             async move { encode_outcome::<PLAN_READ>(id, reading.await) },

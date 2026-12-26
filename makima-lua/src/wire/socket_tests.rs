@@ -2,7 +2,6 @@
 //! vanishing client costs the others, and what a client has again once it is
 //! back.
 
-use makima_storage::sessions::context_entries;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -1069,8 +1068,8 @@ fn a_client_that_comes_back_mid_turn_has_every_record_once() {
     // It began before the session was stored, so its records before that are
     // written another way.
     assert_eq!(
-        context_entries(shown.context_events(), root).unwrap(),
-        context_entries(live.context_events(), root).unwrap()
+        shown.context_events().entries(root).unwrap(),
+        live.context_events().entries(root).unwrap()
     );
     assert_eq!(shown.fold().unwrap(), live.fold().unwrap());
 }

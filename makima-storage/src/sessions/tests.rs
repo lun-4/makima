@@ -100,7 +100,7 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
         events
             .iter()
             .take(historical_events.len())
-            .eq(&historical_events)
+            .eq(historical_events.iter())
     };
     let previous = session.meta.conversation.clone();
     session.fork(Some(first_id), NOTE.into()).unwrap();
@@ -225,21 +225,79 @@ fn a_compaction_keeps_the_notes_whose_ids_it_keeps() {
             "messages": [message, message, message]}),
     ]
     .map(Arc::new);
-    let expected = |id| ContextEntry::Message {
-        id,
-        d: message.clone(),
-    };
+    let expected = |id| ContextEntry::Message { id, d: &message };
     assert_eq!(
         context_entries(&events, agent).unwrap(),
         [
             expected(prompt),
             ContextEntry::Note {
                 id: note,
-                note: NOTE.into()
+                note: NOTE
             },
             expected(copy)
         ]
     );
+}
+
+/// Compares after each event of a log in which the agents take turns.
+#[test]
+fn entries_of_an_agent_match_a_replay_of_the_whole_log() {
+    const NOTE: &str = "rewound";
+    let agents @ [first, second, _] = [(); 3].map(|_| AgentId::generate());
+    let [prompt, reply, note, summary, redo] = [(); 5].map(|_| MakimaId::generate());
+    let msg = |agent: AgentId, id: MakimaId| serde_json::json!({"t": "msg", "agent": agent, "id": id, "d": user_message(&id.to_string())});
+    let fork = |agent: AgentId, target: MakimaId, id: MakimaId| serde_json::json!({"t": "fork", "agent": agent, "target": target, "note_id": id, "note": NOTE});
+    let log = [
+        msg(first, prompt),
+        msg(second, MakimaId::generate()),
+        msg(first, reply),
+        serde_json::json!({"t": "history", "agent": second, "compacted": false}),
+        fork(first, prompt, note),
+        serde_json::json!({"t": "msg", "id": MakimaId::generate(), "d": user_message(NOTE)}),
+        serde_json::json!({"t": "compaction", "agent": first, "ids": [summary, note],
+            "messages": [user_message(NOTE), user_message(NOTE)]}),
+        msg(second, MakimaId::generate()),
+        fork(first, reply, redo),
+        fork(second, prompt, MakimaId::generate()),
+    ];
+    let mut events = ContextEvents::default();
+    for event in log {
+        events.push_back(Arc::new(event));
+        for agent in agents {
+            let [indexed, whole] = [events.entries(agent), context_entries(events.iter(), agent)]
+                .map(|entries| entries.map_err(|error| error.to_string()));
+            assert_eq!(indexed, whole);
+        }
+    }
+    assert_eq!(events.message_ids(first), [prompt, reply, redo]);
+    assert!(matches!(
+        events.entries(second),
+        Err(SessionError::InvalidForkTarget { target }) if target == prompt
+    ));
+}
+
+#[test_case(false; "new_session")]
+#[test_case(true; "legacy_log")]
+fn events_of_the_root_follow_it_to_its_new_id(legacy: bool) {
+    let mut session = if legacy {
+        let header = serde_json::json!({"t": "header", "v": 2, "id": FIXTURE_ID, "model": "p/m", "cwd": "/project", "created_at": 1});
+        let message = serde_json::json!({"t": "msg", "d": user_message(POST_TEXT)});
+        load_jsonl(format!("{header}\n{message}\n").as_bytes(), FIXTURE_ID).unwrap()
+    } else {
+        let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
+        session.push_message(user_message(POST_TEXT));
+        session
+    };
+    let recorded = session.message_agent();
+    let ids = session.chat_message_ids(None);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(session.context_events().message_ids(recorded), ids);
+
+    let root = AgentId::generate();
+    session.bind_root_id(root).unwrap();
+
+    assert_eq!(session.context_events().message_ids(root), ids);
+    assert_eq!(session.context_events().message_ids(recorded), []);
 }
 
 #[test]
@@ -2717,7 +2775,7 @@ fn replay_and_listing_expand_group_in_order() {
     let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.chat_message_ids(None), vec![first, second]);
     assert_eq!(
-        super::context_message_ids(loaded.context_events(), agent),
+        loaded.context_events().message_ids(agent),
         vec![first, second]
     );
     assert_eq!(loaded.agent_revisions()[0].0, revision_seq);

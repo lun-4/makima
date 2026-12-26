@@ -10,14 +10,15 @@ use super::state::{ActorOperation, ActorState};
 use super::test_support::ActorCheckpoint;
 use super::types::{ActorLifecycle, ActorStatus, TurnAdmission};
 use super::{
-    ActorEvent, ActorWork, AgentActorHandle, delivery, drive_operations, lifecycle_error,
-    run_correlation, settle_deferred,
+    ActorEvent, ActorInner, ActorWork, AgentActorHandle, delivery, drive_operations,
+    lifecycle_error, run_correlation, settle_deferred,
 };
 use crate::CancelTrigger;
 use crate::cancel::{CancelToken, PublicationGuard, ReasonedCancelToken, ReasonedCancelTrigger};
+use crate::journal::JournalChange;
 use crate::types::{TurnCancellationReason, TurnId};
 use makima_domain::LockExt;
-use makima_storage::session_state::StoredCallOp;
+use makima_storage::session_state::{StateChange, StoredCallOp};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -88,6 +89,52 @@ impl ActiveCancel {
     }
 }
 
+impl ActorInner {
+    /// Saves that the user cancels the turn that runs, which then still waits for
+    /// its calls and their output hooks. After a crash in that time, recovery
+    /// would go on with the turn. What the turn saves at its end replaces this.
+    ///
+    /// Not before the turn took its input, which would be lost with it, and not
+    /// for a subagent, since its parent has to hear of the end too. A stop of the
+    /// whole thread needs none: its hold says it, and what joined the turn would
+    /// go with this.
+    fn save_user_cancel(&self, state: &ActorState) {
+        let ActorStatus::Running(turn) = state.status else {
+            return;
+        };
+        let managed = self.managed_admission.as_ref();
+        let has_parent = managed.is_some_and(|managed| managed.parent_delivery.is_some());
+        if state.active.is_none()
+            || state.pre_input_turn() == Some(turn)
+            || !self.persist_turn_results
+            || has_parent
+        {
+            return;
+        }
+        let ticket = self.tickets.lock_unpoisoned().get(&turn).cloned();
+        let session = self
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.session_id());
+        let Some((ticket, session)) = ticket.zip(session) else {
+            return;
+        };
+        let outcome = cancelled_outcome(self.agent_id, turn, TurnCancellationReason::User);
+        match ticket.interim_result(outcome).to_stored(session, None) {
+            Ok(result) => {
+                self.record_changes(vec![JournalChange {
+                    agent: Some(self.agent_id),
+                    generation: 0,
+                    change: StateChange::Turn { turn, result },
+                }]);
+            }
+            Err(error) => {
+                tracing::warn!(%error, agent_id = %self.agent_id, %turn, "cancel could not be saved");
+            }
+        }
+    }
+}
+
 impl AgentActorHandle {
     pub(crate) fn mark_dropped(&self, turn: TurnId) {
         if let Some(ticket) = self.inner.tickets.lock_unpoisoned().get(&turn) {
@@ -136,6 +183,7 @@ impl AgentActorHandle {
     /// and what waits is held until somebody writes again, also a turn that the
     /// runner has and that did not start.
     pub(crate) fn capture_stop(&self, state: &mut ActorState) -> Option<TurnId> {
+        state.end_cancelled_calls();
         state.hold_every_turn(&self.inner);
         state.stop_tools("cancelled");
         let turn_id = Self::mark_cancelled(state);
@@ -152,6 +200,7 @@ impl AgentActorHandle {
         state: &mut ActorState,
         displayed: u64,
     ) -> LocalCancellationCut {
+        state.end_cancelled_calls();
         state.stop_tools("cancelled");
         state.cancel_prepared_where(|turn| turn.is_some());
         let turn_id = Self::mark_cancelled(state);
@@ -174,6 +223,7 @@ impl AgentActorHandle {
             ActorOperation::Prepared(pending) => pending.turn.is_none(),
             _ => true,
         });
+        self.inner.save_user_cancel(state);
         Self::fire_active(state, turn_id);
         let drained = self.inner.queue.drain_except(|work| {
             !matches!(work,
@@ -283,6 +333,7 @@ impl AgentActorHandle {
                 .get_or_insert(TurnCancellationReason::User);
         }
         let deferred = state.drain_work();
+        self.inner.save_user_cancel(&state);
         let active = state.active.take();
         let drained = self.inner.queue.drain_all();
         self.inner.settle_drained_compacts(
@@ -367,6 +418,9 @@ impl AgentActorHandle {
         {
             state.stop_tools("cancelled");
         }
+        if running && reason == TurnCancellationReason::User {
+            self.inner.save_user_cancel(state);
+        }
         if running && let Some(active) = state.active.take() {
             active.fire(reason);
         }
@@ -430,6 +484,9 @@ impl AgentActorHandle {
             ActorStatus::Running(turn_id) if matched_active => Some(turn_id),
             ActorStatus::Running(_) | ActorStatus::Idle | ActorStatus::Compacting(_) => None,
         };
+        if matched_active && reason == TurnCancellationReason::User {
+            self.inner.save_user_cancel(state);
+        }
         if matched_active && let Some(active) = state.active.take() {
             active.fire(reason);
         }
@@ -647,7 +704,7 @@ impl AgentActorHandle {
                 .collect();
             self.inner.record_changes(ended);
             for call in &state.calls {
-                call.scope.end();
+                call.scope.end_now();
             }
             // A suspended turn can still save a receipt, together with the
             // result of a call that ended before it.

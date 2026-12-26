@@ -169,7 +169,7 @@ pub(crate) const RECALLED_PREFIX: &str = "The prompt is in the input of ";
 const FLASH_NO_AGENT_CHAT: &str = "Agent chat is unavailable";
 const PLAN_EDIT_RUNS: &str = "The edited plan is not saved yet";
 const FLASH_NO_PLAN: &str = "No plan file";
-const FLASH_NO_PLAN_BODY: &str = "Plan file is empty or unreadable";
+const FLASH_NO_PLAN_BODY: &str = "Plan file is empty";
 const PLAN_SUBMIT_TOOL: &str = "plan_submit";
 const SESSION_PICKER_REQUESTED_EVENT: &str = "SessionPickerRequested";
 const THEME_APPLIED_PREFIX: &str = "Theme";
@@ -2271,7 +2271,7 @@ impl App {
             return vec![];
         }
         match agent.or_else(|| self.selected_agent_id()) {
-            Some(agent) => vec![Action::ReadPlan(agent)],
+            Some(agent) => vec![Action::SubmitPlan(agent)],
             None => vec![],
         }
     }
@@ -2285,14 +2285,16 @@ impl App {
     ) {
         let plan = match read {
             Ok(plan) if !plan.content.trim().is_empty() => plan,
-            _ => return self.notify(Notice::warn(FLASH_NO_PLAN_BODY)),
+            Ok(_) => return self.notify(Notice::warn(FLASH_NO_PLAN_BODY)),
+            Err(error) => return self.notify(Notice::error(error)),
         };
         let key = self.chat_key(agent);
         if key.is_none() {
             self.state.plan.mark_ready();
         }
+        let typing = self.loaded_chat == key && self.is_busy();
         if let Some((form, _)) = self.plan_form_entry(key) {
-            form.on_plan_ready();
+            form.on_plan_submitted(typing);
         }
         if let Some(chat) = self
             .chats
@@ -3254,6 +3256,14 @@ impl App {
         self.adopt_actor_presentation(&envelope);
         let presentation = envelope.presentation();
         if envelope.subagent.is_none() && presentation != Some(self.run_id) {
+            // A hook took what the call drew, also after a cancel. What it left,
+            // or why it left nothing, goes there.
+            if let AgentEvent::ToolDone(done) = &envelope.event
+                && self.chats[0].awaits_output(&done.call.id)
+            {
+                self.chats[0].handle_event(envelope.event, None);
+                return vec![];
+            }
             // A cancelled run's compaction still spent: only its presentation
             // is stale, so its cost is counted.
             if let AgentEvent::CompactionDone { cost, .. } = &envelope.event {
@@ -4298,6 +4308,7 @@ impl App {
         // `float_mgr.tick` above may have closed the active question float; the
         // promote call reconciles that, then pops the queue head when idle.
         dirty |= self.promote_deferred_if_ready();
+        dirty |= self.open_waiting_plan_form();
         dirty |= self.tick_middle_scroll_at(now);
         dirty
     }
@@ -4305,6 +4316,14 @@ impl App {
     /// Stops the splash until the next frame draws it again.
     pub(crate) fn hide_splash(&mut self) {
         self.chats.iter_mut().for_each(Chat::hide_splash);
+    }
+
+    fn open_waiting_plan_form(&mut self) -> Dirty {
+        if !self.plan_form.is_waiting() || self.is_busy() {
+            return Dirty::NO;
+        }
+        self.plan_form.open();
+        Dirty::YES
     }
 
     fn tick_chats(&mut self) -> Dirty {
@@ -4392,6 +4411,10 @@ impl App {
                     && self.input_queue.front().is_some_and(|demand| {
                         !demand.hold_until_submit && !self.waits_for_popup(demand.kind)
                     }),
+                Cadence::after(self.defer_remaining()),
+            ),
+            Cadence::when(
+                self.plan_form.is_waiting(),
                 Cadence::after(self.defer_remaining()),
             ),
         ])

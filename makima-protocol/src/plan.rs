@@ -41,6 +41,10 @@ pub enum PlanChange {
 pub struct PlanReadParams {
     pub session_id: String,
     pub agent: AgentId,
+    /// The user submits the plan with it. Unless it is empty, it is marked as
+    /// ready for review before the answer.
+    #[serde(default)]
+    pub submits: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -78,7 +78,8 @@ impl AgentRef {
         })?;
         let projection = journal.projection();
         let events = projection.context_events();
-        let active = context_entries(events, self.id())
+        let active = events
+            .entries(self.id())
             .map_err(|error| RewindError::Context(error.to_string()))?;
         let active: HashSet<_> = active.iter().map(ContextEntry::id).collect();
         let mut targets = Vec::new();
@@ -86,10 +87,7 @@ impl AgentRef {
         // Each prompt's message and every copy compactions made of it, in
         // journal order.
         let mut copies: Vec<Vec<MakimaId>> = Vec::new();
-        for event in events {
-            if event["agent"] != serde_json::json!(self.id()) {
-                continue;
-            }
+        for event in events.of(self.id()) {
             match event["t"].as_str() {
                 Some("msg") => {
                     let Ok(prompt) = serde_json::from_value::<Message>(event["d"].clone()) else {

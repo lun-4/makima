@@ -167,14 +167,14 @@ impl EventLoop<'_> {
         }
     }
 
-    /// Reads {agent}'s plan off the loop, for the user to approve.
-    pub(super) fn read_plan(&self, idx: usize, agent: AgentId) {
+    /// Submits {agent}'s plan and reads it off the loop, for the user to approve.
+    pub(super) fn submit_plan(&self, idx: usize, agent: AgentId) {
         let SessionRuntime {
             generation: runtime,
             handles,
             ..
         } = &self.sessions[idx];
-        let (runtime, reading) = (*runtime, handles.events.read_plan(agent));
+        let (runtime, reading) = (*runtime, handles.events.read_plan(agent, true));
         let tx = self.internal_tx.clone();
         smol::spawn(async move {
             let result = reading.await;

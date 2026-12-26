@@ -3,12 +3,15 @@ use crate::BUNDLE;
 use crate::app::session::DRAFT_SAVE_PAUSE;
 use crate::components::SessionReplacementKind;
 use makima_agent::journal::Draft;
+use makima_agent::plan_state;
 use makima_lua::{InputPrefix, PlanContent};
 use test_case::test_case;
 
 /// Long enough that a second Esc always lands in the double-Esc window.
 const LONG_FLASH_MS: u64 = 3_600_000;
 const EDITED_STORED_PROMPT: &str = "a prompt from an earlier run!";
+const APPROVED_PLAN: &str = "# Plan";
+const REFINED_PLAN: &str = "# Refined plan";
 
 #[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
 #[test_case(Mode::Build, false ; "build_mode_tooldone_no_form")]
@@ -70,11 +73,15 @@ fn plan_submit_builtin_shows_form_marks_ready_pushes_message() {
     let plan_path = dir.path().join("plan.md");
     const PLAN_BODY: &str = "# My Plan\n\n- Step 1";
 
+    std::fs::write(&plan_path, PLAN_BODY).unwrap();
     let mut app = test_app();
     set_root_mode(&mut app, Mode::Plan);
+    let root = selected_agent(&app);
+    commit_target_plan_path(&mut app, &root, plan_path.to_str().unwrap(), true);
     app.state.plan = PlanState::Drafting(plan_path);
 
-    submit_plan(&mut app, Ok(PLAN_BODY));
+    submit_plan_file(&mut app);
+    app.sync_focused_plan_form();
     assert!(app.plan_form.is_visible());
     assert!(app.state.plan.is_ready());
     assert_eq!(app.main_chat().last_message_text(), PLAN_BODY);
@@ -90,6 +97,110 @@ fn plan_submit_builtin_shows_form_marks_ready_pushes_message() {
             ))),
         "plan body must not enter the model session context (display-only)"
     );
+}
+
+#[test_case(|_, _| {}, true ; "while_the_form_is_open")]
+#[test_case(|app, _| { app.update(Msg::Key(key(KeyCode::Esc))); }, false ; "after_esc")]
+#[test_case(|app, _| { app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event())); }, false ; "after_the_toggle_key")]
+#[test_case(|app, path| {
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    std::fs::write(path, REFINED_PLAN).unwrap();
+}, false ; "after_refine")]
+#[test_case(|app, _| app.transition_plan(PlanTrigger::InteractivePrompt), false ; "after_a_question")]
+fn a_repeated_plan_submit_leaves_the_form_open(between: fn(&mut App, &Path), open_between: bool) {
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, "# Plan").unwrap();
+    let mut app = test_app();
+    set_root_mode(&mut app, Mode::Plan);
+    ready_root_plan(&mut app, plan_path.to_str().unwrap());
+
+    between(&mut app, &plan_path);
+    app.sync_focused_plan_form();
+    assert_eq!(app.plan_form.is_visible(), open_between);
+
+    app.last_input = None;
+    submit_plan_file(&mut app);
+    app.sync_focused_plan_form();
+    assert!(app.plan_form.is_visible());
+}
+
+#[test_case(APPROVED_PLAN, Some(APPROVED_PLAN) ; "of_the_approved_plan")]
+#[test_case(REFINED_PLAN, None ; "of_a_plan_changed_since")]
+fn a_repeated_plan_submit_keeps_only_a_current_approval(submitted: &str, kept: Option<&str>) {
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, submitted).unwrap();
+    let mut app = test_app();
+    set_root_mode(&mut app, Mode::Plan);
+    ready_root_plan(&mut app, plan_path.to_str().unwrap());
+    let root = selected_agent(&app);
+    let approval =
+        plan_state::approval_edit(&root, &plan_path, APPROVED_PLAN.into(), Default::default());
+    root.manager()
+        .journal()
+        .commit(JournalCommit {
+            state_edits: vec![approval.unwrap()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    submit_plan_file(&mut app);
+    let access = root.state_access();
+    let plans = plan_state::slot(&access).unwrap().get(&access).unwrap();
+    let approved = plans.value.unwrap()[&root.id()].approved.clone();
+    assert_eq!(approved.map(|plan| plan.content).as_deref(), kept);
+}
+
+#[test]
+fn a_repeated_plan_submit_waits_until_the_user_stops_typing() {
+    const TYPED: [&str; 2] = ["drop ", "step two"];
+    let type_text = |app: &mut App, text: &str| {
+        for char in text.chars() {
+            app.update(Msg::Key(key(KeyCode::Char(char))));
+        }
+    };
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, "# Plan").unwrap();
+    let mut app = test_app();
+    set_root_mode(&mut app, Mode::Plan);
+    ready_root_plan(&mut app, plan_path.to_str().unwrap());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+
+    type_text(&mut app, TYPED[0]);
+    submit_plan_file(&mut app);
+    submit_plan_file(&mut app);
+    app.sync_focused_plan_form();
+    type_text(&mut app, TYPED[1]);
+    let _ = app.tick();
+    assert!(!app.plan_form.is_visible());
+    assert!(!app.plan_form.parallel());
+    assert_eq!(app.input_box.buffer.value(), TYPED.concat());
+    assert!(app.cadence().frame().is_some(), "wakes up to open the form");
+
+    app.last_input = Some(Instant::now() - IDLE_AGE);
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(app.plan_form.is_visible());
+}
+
+#[test]
+fn a_plan_submit_of_a_subagent_behind_another_chat_opens_its_form() {
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, "# Plan").unwrap();
+    let mut app = test_app();
+    let (child, _input) =
+        spawn_input_child_with_mode(&mut app, TASK_ID, SUBAGENT_NAME, AgentMode::Plan(plan_path));
+
+    let submission = app.submit_plan(Some(child.id()));
+    submit_to_worker(&mut app, submission);
+    app.sync_focused_plan_form();
+    assert!(!app.plan_form.is_visible());
+
+    focus_chat(&mut app, 1, &child);
+    app.sync_focused_plan_form();
+    assert!(app.plan_form.is_visible());
 }
 
 /// The worker saves an edit, so the file may still be the one before it.
@@ -114,11 +225,24 @@ fn a_plan_is_not_submitted_before_its_edit_is_saved() {
     assert_eq!(app.main_chat().last_message_text(), PLAN_BODY);
 }
 
+fn submit_plan_file(app: &mut App) {
+    let submission = app.run_builtin(BuiltinAction::PlanSubmit);
+    submit_to_worker(app, submission);
+}
+
+fn submit_to_worker(app: &mut App, submission: Vec<Action>) {
+    let [Action::SubmitPlan(agent)] = submission[..] else {
+        panic!("the plan was not submitted");
+    };
+    let read = app.queue.session().unwrap().read_plan(agent, true);
+    app.show_submitted_plan(agent, smol::block_on(read));
+}
+
 /// Submits the root's plan, which the worker reads as {read}.
 fn submit_plan(app: &mut App, read: Result<&str, &str>) {
     let root = app.chats[0].agent_id.unwrap();
     let actions = app.run_builtin(BuiltinAction::PlanSubmit);
-    assert!(matches!(&actions[..], [Action::ReadPlan(agent)] if *agent == root));
+    assert!(matches!(&actions[..], [Action::SubmitPlan(agent)] if *agent == root));
     let path = app.state.plan.path().unwrap().display().to_string();
     let read = read.map_err(str::to_owned).map(|content| PlanContent {
         path,

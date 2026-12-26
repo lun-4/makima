@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
-    AgentLimits, AgentManagerHandle,
+    AgentLimits, AgentManagerHandle, TurnCancellationReason, TurnOutcome,
+    actor::{TurnProvenance, TurnResult},
     agent::History,
     calls::{INTERRUPTED_TEXT, saved_end},
-    journal::{JournalChange, JournalCommit},
+    journal::{Head, JournalChange, JournalCommit, JournalMessage, JournalReplica},
     message_labels::MessageConfigs,
     test_util::stored_records,
 };
@@ -14,10 +15,12 @@ use makima_storage::{
     StateDir, calls::CallEnd, calls::CallOp, checkpoint::CheckpointClaim,
     checkpoint::CheckpointPublication, plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION,
     plans::PlanEntry, plans::PlanSlot, session_state::StoredAgentConfig, session_state::StoredCall,
-    session_state::StoredJoinedInput, session_state::StoredTurnOrigin, sessions::encode_records,
-    sessions::journal_records, sessions::load_jsonl, store::CwdKey, store::NewSession,
+    session_state::StoredJoinedInput, session_state::StoredTurnOrigin,
+    sessions::context_events_read, sessions::encode_records, sessions::journal_records,
+    sessions::load_jsonl, store::CwdKey, store::NewSession,
 };
 use serde_json::json;
+use std::iter;
 use tempfile::TempDir;
 use test_case::test_case;
 
@@ -497,6 +500,91 @@ fn fixture() -> (StoredSession, AgentId, AgentId, TurnId, TurnId) {
     (session, root, child, root_turn, child_turn)
 }
 
+fn recovered(log: &[u8]) -> Arc<SessionJournalSnapshot> {
+    let loaded: StoredSession = load_jsonl(log, CWD).unwrap();
+    let candidate = RecoveryCandidate::prepare(loaded).unwrap();
+    candidate.journal.projection()
+}
+
+fn replayed(log: &[u8]) -> Arc<SessionJournalSnapshot> {
+    let mut replica = JournalReplica::default();
+    let stored = str::from_utf8(log).unwrap().lines().map(|line| {
+        let record = serde_json::from_str(line).unwrap();
+        JournalMessage::Stored { ord: None, record }
+    });
+    let start = JournalMessage::Start { after_ord: None };
+    let end = JournalMessage::CaughtUp(Head::default());
+    for message in iter::once(start).chain(stored).chain([end]) {
+        replica.receive(message).unwrap();
+    }
+    replica.projection().unwrap()
+}
+
+/// Reading the whole log for every agent would cost agents times messages. The
+/// worker opens a session, and each client replays it.
+#[test_case(recovered; "in_the_worker")]
+#[test_case(replayed; "in_a_client")]
+fn opening_reads_only_the_events_of_an_agent_for_it(
+    open: fn(&[u8]) -> Arc<SessionJournalSnapshot>,
+) {
+    const CHILDREN: usize = 40;
+    const NOTE: &str = "rewound";
+    const READS_PER_EVENT: usize = 8;
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let (mut session, _, child, ..) = fixture();
+    let mut forks = Vec::new();
+    for _ in 0..CHILDREN {
+        let seq = session.next_state_seq();
+        let mut record = session.agents()[&child].clone();
+        record.id = AgentId::generate();
+        record.transcript_key = record.id.to_string();
+        record.created_seq = seq;
+        record.updated_seq = seq;
+        let history = HistorySnapshot::new(vec![Message::user(DRAFT.into()); 2]);
+        forks.push(SessionRecord::<Message, TokenUsage, ToolOutput>::Fork {
+            agent: record.id,
+            target: Some(history.ids[0]),
+            note_id: MakimaId::generate(),
+            note: NOTE.into(),
+            conversation: ConversationState::fresh(None),
+            input_draft: None,
+            cleared_turns: Vec::new(),
+        });
+        session.push_agent_revision(seq, record.clone());
+        session.adopt_subagent_history(record.transcript_key, &history);
+    }
+    session.save(&storage).unwrap();
+    let mut log = stored_payloads(&storage, session.id)
+        .join("\n")
+        .into_bytes();
+    log.push(b'\n');
+    log.extend(encode_records(&forks).unwrap());
+
+    let before = context_events_read();
+    let projection = open(&log);
+    let read = context_events_read() - before;
+
+    let events = projection.context_events().len();
+    let expected = events..=events * READS_PER_EVENT;
+    assert!(expected.contains(&read), "{read} of {events}");
+    for fork in &forks {
+        let SessionRecord::Fork {
+            agent,
+            target,
+            note_id,
+            ..
+        } = fork
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            *projection.histories[agent].ids,
+            [target.unwrap(), *note_id]
+        );
+    }
+}
+
 fn claim() -> CheckpointClaim {
     Arc::new(|publication| {
         publication
@@ -574,6 +662,66 @@ fn restart_policy_preserves_admissions_and_inflight_calls(continue_turns: bool) 
         assert_eq!(restored.ids, original.ids);
         assert!(candidate.records.is_empty());
     }
+}
+
+/// A crash can leave calls open in a turn whose cancel is saved. They are closed,
+/// so that the next turn does not run them. A turn that goes on needs its open
+/// calls, and only the user's cancel says that nobody wants them any more.
+#[test_case(TurnCancellationReason::User, &[], true; "nothing_goes_on")]
+#[test_case(TurnCancellationReason::User, &[false], true; "a_message_waits")]
+#[test_case(TurnCancellationReason::User, &[false, true], false; "another_turn_goes_on")]
+#[test_case(TurnCancellationReason::Shutdown, &[], false; "not_by_the_user")]
+fn open_calls_of_a_cancelled_turn_are_closed(
+    reason: TurnCancellationReason,
+    later_turns_started: &[bool],
+    closed: bool,
+) {
+    let (mut session, root, _, turn, _) = fixture();
+    let original = session.history_snapshot();
+    let cancelled = TurnResult {
+        outcome: TurnOutcome::cancelled(root, turn, TokenUsage::default(), 0, reason),
+        text: String::new(),
+        output: Vec::new(),
+        provenance: TurnProvenance::default(),
+        duration_ms: 1,
+        background_calls: Vec::new(),
+    };
+    let result = cancelled.to_stored(session.id, None).unwrap();
+    let mut changes = vec![StateChange::Turn { turn, result }];
+    for started in later_turns_started {
+        let turn = TurnId::generate();
+        let origin = StoredTurnOrigin::User;
+        changes.push(StateChange::Admitted { turn, origin });
+        if !started {
+            let input = AgentInput::new(DRAFT.into(), Vec::new());
+            changes.push(StateChange::TurnInput {
+                turn,
+                input: Some(serde_json::to_value(input).unwrap()),
+                promoted: None,
+                preambles: Vec::new(),
+                after_message: None,
+                policy_generation: None,
+            });
+        }
+    }
+    for change in changes {
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: Some(root),
+            generation: 0,
+            change,
+        });
+    }
+
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, true).unwrap();
+
+    let history = candidate.session().history_snapshot();
+    let answered = history.messages.iter().flat_map(|message| &message.content);
+    let answered = answered.into_iter().any(|block| {
+        matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == TOOL)
+    });
+    assert_eq!(answered, closed);
+    assert_eq!(history.epoch != original.epoch, closed);
 }
 
 #[test_case(false; "continuation_disabled")]

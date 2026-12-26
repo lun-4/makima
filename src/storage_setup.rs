@@ -552,6 +552,7 @@ pub(crate) mod tests {
 
     use clap::Parser;
     use makima_domain::id::MakimaId;
+    use makima_lua::test_support::REFUSED_ADDR;
     use makima_storage::store::sqlite::DB_FILE;
     use makima_storage::store::{CwdKey, NewSession, RecordIn};
     use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH, generate_token};
@@ -1191,10 +1192,7 @@ pub(crate) mod tests {
     fn foreign_discovery_unreachable_is_hard_error() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = state_dir(&tmp);
-        let url = {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("ws://{}{STORE_PATH}", listener.local_addr().unwrap())
-        };
+        let url = format!("ws://{REFUSED_ADDR}{STORE_PATH}");
         discovery::write(&dir, &discovery_file(&url, "token", OTHER_HOSTNAME, BOOT)).unwrap();
 
         let error = open_store_on(&StorageServer::Auto, &dir, &host(None), &mut Vec::new())

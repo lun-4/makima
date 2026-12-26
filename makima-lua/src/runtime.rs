@@ -118,8 +118,8 @@ pub(crate) struct HookRun {
     pub stage: HookStage,
     pub slot: String,
     pub authority: Authority,
-    /// The filtered call's own cancellation and window, so a layer that parks
-    /// does not outlive the call it filters.
+    /// Until when somebody waits for the chain, so a layer that parks does not
+    /// outlive the call it filters.
     pub cancel: CancelToken,
     pub deadline: Instant,
     /// Plugins that must still have a layer on {slot}.

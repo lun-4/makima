@@ -609,6 +609,7 @@ impl MessagesPanel {
         }
         msg.tool_output = Some(Arc::new(event.output));
         msg.live_output = None;
+        msg.awaits_output = false;
         msg.cut_short = event.cut_short;
         self.redraw_call(&event.call.id);
     }
@@ -643,7 +644,14 @@ impl MessagesPanel {
     pub fn clear_tool_body(&mut self, tool_id: &str) {
         self.live_bufs.remove(tool_id);
         self.stop_watching(tool_id);
-        self.update_tool(tool_id, |msg| msg.render_snapshot = None);
+        self.update_tool(tool_id, |msg| {
+            msg.render_snapshot = None;
+            msg.awaits_output = true;
+        });
+    }
+
+    pub fn awaits_output(&self, tool_id: &str) -> bool {
+        self.find_call(tool_id).is_some_and(|msg| msg.awaits_output)
     }
 
     pub fn tool_header_snapshot(

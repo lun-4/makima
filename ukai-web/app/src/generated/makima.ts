@@ -767,7 +767,7 @@ export type PlanChange =
   | { type: "reopened" }
   | { type: "staged"; selection: ModelSelectionPatch; model_picked: boolean };
 
-export type PlanReadParams = { session_id: string; agent: AgentId };
+export type PlanReadParams = { session_id: string; agent: AgentId; submits: boolean };
 
 export type PlanContent = { path: string; content: string };
 

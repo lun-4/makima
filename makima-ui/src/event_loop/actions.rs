@@ -339,7 +339,7 @@ impl EventLoop<'_> {
                 });
                 rt.handles.events.run_shell(target, id, command, visible);
             }
-            Action::ReadPlan(agent) => self.read_plan(idx, agent),
+            Action::SubmitPlan(agent) => self.submit_plan(idx, agent),
             Action::RunCommand { text, images } => {
                 let target = self.sessions[idx].app.selected_activation();
                 self.run_command(idx, target, text, images);

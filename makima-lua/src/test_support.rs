@@ -4,9 +4,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-#[cfg(not(target_os = "linux"))]
-use std::net::TcpListener;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,10 +26,6 @@ use makima_providers::{
     RegisteredProvider,
 };
 use mlua::Lua;
-#[cfg(target_os = "linux")]
-use rustix::fd::OwnedFd;
-#[cfg(target_os = "linux")]
-use rustix::net::{AddressFamily, SocketType, bind, getsockname, socket};
 use serde_json::{Map, Value};
 
 use crate::api::agent::SessionProviderPreparer;
@@ -67,6 +60,10 @@ pub const TEST_STATE_DIR: &str = "/makima-test-state";
 /// Only turns a hang into a failure: a working wait settles long before it,
 /// and it is generous so a loaded runner cannot trip it.
 pub const HANG_GUARD: Duration = Duration::from_secs(30);
+/// Where every connect fails at once. Port 0 asks `bind` for a free port, so
+/// no listener ever holds it, unlike a port that a test bound and released.
+/// Linux refuses the connect; macOS and Windows reject the address.
+pub const REFUSED_ADDR: &str = "127.0.0.1:0";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub use crate::api::compaction::{RESERVED_STRATEGY_ERROR, UNKNOWN_STRATEGY_ERROR};
@@ -1053,34 +1050,5 @@ impl EventHandleTestExt for LuaPort {
 
     fn wait_for_splash_frame(&self, needle: Option<&str>) -> SplashFrame {
         self.host_for_test().wait_for_splash_frame(needle)
-    }
-}
-
-/// A loopback address whose connects are refused for as long as it lives.
-/// Linux keeps the port with a bound socket that never listens. macOS drops
-/// connects to such a socket instead of refusing them, so elsewhere the port
-/// is released, and only an immediate reuse by the kernel could serve it.
-pub struct RefusedAddr {
-    pub addr: SocketAddr,
-    #[cfg(target_os = "linux")]
-    _socket: OwnedFd,
-}
-
-pub fn refused_addr() -> RefusedAddr {
-    let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-    #[cfg(target_os = "linux")]
-    {
-        let socket = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
-        bind(&socket, &loopback).unwrap();
-        let addr = SocketAddr::try_from(getsockname(&socket).unwrap()).unwrap();
-        RefusedAddr {
-            addr,
-            _socket: socket,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let addr = TcpListener::bind(loopback).unwrap().local_addr().unwrap();
-        RefusedAddr { addr }
     }
 }

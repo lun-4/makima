@@ -307,6 +307,11 @@ impl SessionHost {
             beside,
             previous,
         } = params;
+        if let Some(id) = in_place_of
+            && let Some(replaced) = self.0.runtimes.lock_unpoisoned().get(&id)
+        {
+            replaced.session.manager.end_cancelled_calls();
+        }
         match session {
             OpenSession::New { .. } if reason == OpenReason::Reset => {
                 self.open_reset(ctx, in_place_of.ok_or(NOT_LIVE_ERR)?)

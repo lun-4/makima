@@ -1,4 +1,4 @@
-use super::{REWIND_NOTE, RewindError, RewindOutcome, RewindTargetId, context_entries};
+use super::{REWIND_NOTE, RewindError, RewindOutcome, RewindTargetId};
 use crate::SubmitWhen;
 use crate::agent::CANCEL_MARKER;
 use crate::test_util::{GateCall, HANG_GUARD, gated_writer};
@@ -313,8 +313,12 @@ fn durable_fork_restores_history_and_input(redo: bool) {
             reopened.meta.input_draft.as_deref()
         );
         assert_eq!(
-            context_entries(journal.projection().context_events(), root.id()).unwrap(),
-            context_entries(reopened.context_events(), root.id()).unwrap()
+            journal
+                .projection()
+                .context_events()
+                .entries(root.id())
+                .unwrap(),
+            reopened.context_events().entries(root.id()).unwrap()
         );
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         writer.append(Vec::new()).await.unwrap();
@@ -438,8 +442,8 @@ fn fork_note_lists_only_graph_descendants(rewind_child: bool) {
             assert_eq!(actual, expected);
             let reopened = StoredSession::load(session.id, &state).unwrap();
             assert!(matches!(
-                context_entries(reopened.context_events(), agent.id()).unwrap().as_slice(),
-                [ContextEntry::Note { note: stored, .. }] if stored == note
+                reopened.context_events().entries(agent.id()).unwrap().as_slice(),
+                [ContextEntry::Note { note: stored, .. }] if *stored == note
             ));
         }
         assert_eq!(actor.snapshot().queued, 1);

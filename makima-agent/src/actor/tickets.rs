@@ -73,6 +73,15 @@ struct OutputState {
     terminal_sender: Option<crate::EventSender>,
 }
 
+impl OutputState {
+    fn run_ms(&self) -> u64 {
+        self.started.map_or(0, |start| {
+            let elapsed = u64::try_from(start.elapsed().as_millis());
+            elapsed.unwrap_or(u64::MAX).max(MIN_RUN_MS)
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TurnOutput(Arc<Mutex<OutputState>>);
 
@@ -304,6 +313,19 @@ impl TurnTicket {
             && !self.has_started()
     }
 
+    /// The result of a turn that still runs, when {outcome} is all that is known
+    /// of its end.
+    pub(crate) fn interim_result(&self, outcome: TurnOutcome) -> TurnResult {
+        TurnResult {
+            outcome,
+            text: String::new(),
+            output: Vec::new(),
+            provenance: self.provenance.clone(),
+            duration_ms: self.output.0.lock_unpoisoned().run_ms(),
+            background_calls: Vec::new(),
+        }
+    }
+
     /// Freezes the result for [`Self::peek_result`] without waking waiters.
     pub(crate) fn seal(&self, outcome: &TurnOutcome, background_calls: Vec<StoredCall>) {
         let mut state = self.output.0.lock_unpoisoned();
@@ -314,10 +336,7 @@ impl TurnTicket {
                 text: take(&mut state.text),
                 output: take(&mut state.output),
                 provenance: self.provenance.clone(),
-                duration_ms: state.started.map_or(0, |start| {
-                    let elapsed = u64::try_from(start.elapsed().as_millis());
-                    elapsed.unwrap_or(u64::MAX).max(MIN_RUN_MS)
-                }),
+                duration_ms: state.run_ms(),
                 background_calls,
             });
         }

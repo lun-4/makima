@@ -4,9 +4,12 @@
 //! same lines a JSONL log holds. Complete records, including replaced
 //! contexts, remain in the journal.
 
+#[cfg(any(test, feature = "test-support"))]
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, ErrorKind, Write};
 use std::mem;
+use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Arc;
@@ -25,7 +28,7 @@ use crate::store::{
     AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, NewSession, RecordIn, Store,
     StoreError, WRITE_BATCH_BYTES, settings,
 };
-use imbl::Vector;
+use imbl::{OrdMap, Vector};
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::normalize_title;
@@ -743,15 +746,106 @@ pub fn encode_records<R: Serialize>(records: &[R]) -> Result<Vec<u8>, SessionErr
 /// The conversation records of a session in log order. Clones share the
 /// events and the list nodes, so an append beside a held clone costs the same
 /// in a session of any length.
-pub type ContextEvents = Vector<Arc<serde_json::Value>>;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ContextEntry {
-    Message { id: MakimaId, d: serde_json::Value },
-    Note { id: MakimaId, note: String },
+///
+/// The records of each agent are also listed on their own. What is done for
+/// every agent, as when a session opens, has to read them with [`Self::of`]: a
+/// walk over the whole log for each agent costs agents times messages.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContextEvents {
+    log: Vector<Arc<serde_json::Value>>,
+    by_agent: OrdMap<AgentId, Vector<Arc<serde_json::Value>>>,
 }
 
-impl ContextEntry {
+impl ContextEvents {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Arc<serde_json::Value>> {
+        self.log.iter().inspect(|_| count_event_read())
+    }
+
+    /// The events of {agent} alone, in log order.
+    pub fn of(&self, agent: AgentId) -> impl DoubleEndedIterator<Item = &Arc<serde_json::Value>> {
+        self.by_agent
+            .get(&agent)
+            .into_iter()
+            .flatten()
+            .inspect(|_| count_event_read())
+    }
+
+    pub fn entries(&self, agent: AgentId) -> Result<Vec<ContextEntry<'_>>, SessionError> {
+        context_entries(self.of(agent), agent)
+    }
+
+    fn message_ids(&self, agent: AgentId) -> Vec<MakimaId> {
+        self.entries(agent)
+            .map(|entries| entries.iter().map(ContextEntry::id).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.log.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.log.is_empty()
+    }
+
+    pub fn push_back(&mut self, event: Arc<serde_json::Value>) {
+        if let Some(agent) = event["agent"].as_str().and_then(|agent| agent.parse().ok()) {
+            self.by_agent
+                .entry(agent)
+                .or_default()
+                .push_back(Arc::clone(&event));
+        }
+        self.log.push_back(event);
+    }
+
+    fn rewrite(&mut self, mut edit: impl FnMut(&mut Arc<serde_json::Value>)) {
+        self.by_agent = OrdMap::new();
+        for mut event in mem::take(&mut self.log) {
+            edit(&mut event);
+            self.push_back(event);
+        }
+    }
+}
+
+impl Index<usize> for ContextEvents {
+    type Output = Arc<serde_json::Value>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        count_event_read();
+        &self.log[index]
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static EVENTS_READ: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many context events this thread has read so far. Tests compare it with
+/// the length of the log, to see that no agent makes the others be read again.
+#[cfg(any(test, feature = "test-support"))]
+pub fn context_events_read() -> usize {
+    EVENTS_READ.get()
+}
+
+fn count_event_read() {
+    #[cfg(any(test, feature = "test-support"))]
+    EVENTS_READ.set(EVENTS_READ.get() + 1);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ContextEntry<'a> {
+    Message {
+        id: MakimaId,
+        d: &'a serde_json::Value,
+    },
+    Note {
+        id: MakimaId,
+        note: &'a str,
+    },
+}
+
+impl ContextEntry<'_> {
     pub fn id(&self) -> MakimaId {
         match self {
             Self::Message { id, .. } | Self::Note { id, .. } => *id,
@@ -759,14 +853,14 @@ impl ContextEntry {
     }
 
     fn into_message<M: DeserializeOwned>(self) -> Result<M, serde_json::Error> {
-        serde_json::from_value(match self {
-            Self::Message { d, .. } => d,
-            Self::Note { note, .. } => serde_json::json!({
+        match self {
+            Self::Message { d, .. } => M::deserialize(d),
+            Self::Note { note, .. } => serde_json::from_value(serde_json::json!({
                 "role": "user",
                 "kind": "observation",
                 "content": [{"type": "text", "text": note}],
-            }),
-        })
+            })),
+        }
     }
 }
 
@@ -774,7 +868,7 @@ impl ContextEntry {
 pub fn context_entries<'a>(
     events: impl IntoIterator<Item = &'a Arc<serde_json::Value>>,
     agent: AgentId,
-) -> Result<Vec<ContextEntry>, SessionError> {
+) -> Result<Vec<ContextEntry<'a>>, SessionError> {
     let agent = serde_json::json!(agent);
     let mut nodes: Vec<(Option<usize>, ContextEntry)> = Vec::new();
     let mut head = None;
@@ -784,8 +878,8 @@ pub fn context_entries<'a>(
             continue;
         }
         if event["t"] == "fork" {
-            let target: Option<MakimaId> =
-                serde_json::from_value(event["target"].clone()).map_err(StorageError::from)?;
+            let target =
+                Option::<MakimaId>::deserialize(&event["target"]).map_err(StorageError::from)?;
             head = target
                 .map(|target| {
                     lines
@@ -794,9 +888,8 @@ pub fn context_entries<'a>(
                         .ok_or(SessionError::InvalidForkTarget { target })
                 })
                 .transpose()?;
-            let id =
-                serde_json::from_value(event["note_id"].clone()).map_err(StorageError::from)?;
-            let note = serde_json::from_value(event["note"].clone()).map_err(StorageError::from)?;
+            let id = MakimaId::deserialize(&event["note_id"]).map_err(StorageError::from)?;
+            let note = Deserialize::deserialize(&event["note"]).map_err(StorageError::from)?;
             nodes.push((head, ContextEntry::Note { id, note }));
             head = Some(nodes.len() - 1);
             lines.insert(id, nodes.len() - 1);
@@ -804,30 +897,23 @@ pub fn context_entries<'a>(
         }
         match event["t"].as_str() {
             Some("msg") => {
-                let id = serde_json::from_value(event["id"].clone()).map_err(StorageError::from)?;
-                nodes.push((
-                    head,
-                    ContextEntry::Message {
-                        id,
-                        d: event["d"].clone(),
-                    },
-                ));
+                let id = MakimaId::deserialize(&event["id"]).map_err(StorageError::from)?;
+                nodes.push((head, ContextEntry::Message { id, d: &event["d"] }));
                 head = Some(nodes.len() - 1);
                 lines.insert(id, nodes.len() - 1);
             }
             Some("compaction") => {
                 head = None;
-                let ids: Vec<MakimaId> =
-                    serde_json::from_value(event["ids"].clone()).map_err(StorageError::from)?;
+                let ids =
+                    Vec::<MakimaId>::deserialize(&event["ids"]).map_err(StorageError::from)?;
                 if let Some(messages) = event["messages"].as_array() {
                     for (id, d) in ids.into_iter().zip(messages) {
                         // The note of a rewind stays one while its id does.
                         let entry = lines
                             .get(&id)
-                            .map(|line| &nodes[*line].1)
+                            .map(|line| nodes[*line].1)
                             .filter(|entry| matches!(entry, ContextEntry::Note { .. }))
-                            .cloned()
-                            .unwrap_or_else(|| ContextEntry::Message { id, d: d.clone() });
+                            .unwrap_or(ContextEntry::Message { id, d });
                         nodes.push((head, entry));
                         head = Some(nodes.len() - 1);
                         lines.insert(id, nodes.len() - 1);
@@ -839,9 +925,9 @@ pub fn context_entries<'a>(
     }
     let mut entries = Vec::new();
     while let Some(index) = head {
-        let (previous, entry) = &nodes[index];
-        entries.push(entry.clone());
-        head = *previous;
+        let (previous, entry) = nodes[index];
+        entries.push(entry);
+        head = previous;
     }
     entries.reverse();
     Ok(entries)
@@ -853,7 +939,8 @@ fn context_messages<M: DeserializeOwned>(
     events: &ContextEvents,
     agent: AgentId,
 ) -> Result<(Vec<MakimaId>, Vec<M>), SessionError> {
-    context_entries(events, agent)?
+    events
+        .entries(agent)?
         .into_iter()
         .map(|entry| {
             Ok((
@@ -899,12 +986,6 @@ pub fn clear_turns(
             _ => true,
         }
     });
-}
-
-pub fn context_message_ids(events: &ContextEvents, agent: AgentId) -> Vec<MakimaId> {
-    context_entries(events, agent)
-        .map(|entries| entries.iter().map(ContextEntry::id).collect())
-        .unwrap_or_default()
 }
 
 fn meta_record<M, U, T>(session: &Session<M, U, T>) -> Result<Vec<u8>, SessionError>
@@ -985,7 +1066,7 @@ where
             )?;
         }
     } else {
-        for event in &session.context_events {
+        for event in session.context_events.iter() {
             append_record(&mut buf, event)?;
         }
     }
@@ -1299,7 +1380,7 @@ where
     let mut created_at = 0u64;
     let mut messages: Vec<M> = Vec::new();
     let mut message_ids = Vec::new();
-    let mut context_events = ContextEvents::new();
+    let mut context_events = ContextEvents::default();
     let mut cleared_turns = HashSet::new();
     let mut forked_agents = BTreeSet::new();
     let mut agent_messages: BTreeMap<AgentId, Vec<M>> = BTreeMap::new();
@@ -1641,7 +1722,7 @@ where
         message_ids = agent_message_ids.remove(&root).unwrap_or_default();
     }
     let root_value = serde_json::json!(root);
-    for event in &context_events {
+    for event in context_events.iter() {
         match event["t"].as_str() {
             Some("fork") if event["agent"] == root_value => {
                 meta.compacted = false;
@@ -1722,7 +1803,8 @@ where
         let old_root = root;
         let root = migrated_root;
         let mut root_index = 0;
-        for event in session.context_events.iter_mut().map(Arc::make_mut) {
+        session.context_events.rewrite(|event| {
+            let event = Arc::make_mut(event);
             if event["agent"] == serde_json::json!(old_root) {
                 event["agent"] = serde_json::json!(root);
             }
@@ -1731,7 +1813,7 @@ where
                 event["agent"] = serde_json::json!(root);
                 root_index += 1;
             }
-        }
+        });
     }
     session.restore_loaded_history_epochs(&history_epochs);
     (session.model, session.cwd) = session.header_cache()?;
@@ -1819,7 +1901,7 @@ impl<M, U, T> Session<M, U, T> {
         let Some(agent) = self.child_agent(key) else {
             return Vec::new();
         };
-        context_message_ids(&self.context_events, agent)
+        self.context_events.message_ids(agent)
     }
 
     pub fn context_events(&self) -> &ContextEvents {
@@ -2089,9 +2171,7 @@ impl<M, U, T> Session<M, U, T> {
                 Some(LegacyPostAnchor::Position(position)) => {
                     position.checked_sub(1).and_then(|index| match agent {
                         None => self.message_id(index),
-                        Some(agent) => context_message_ids(&self.context_events, agent)
-                            .get(index)
-                            .copied(),
+                        Some(agent) => self.context_events.message_ids(agent).get(index).copied(),
                     })
                 }
                 None => None,
@@ -2206,7 +2286,7 @@ where
             model,
             messages: Arc::default(),
             message_ids: Vec::new(),
-            context_events: ContextEvents::new(),
+            context_events: ContextEvents::default(),
             history_error: None,
             token_usage: U::default(),
             calls: SavedCalls::default(),
@@ -2246,11 +2326,11 @@ where
     fn rebind_message_agent(&mut self, id: AgentId) {
         let previous = self.message_agent();
         let previous_value = serde_json::json!(previous);
-        for event in self.context_events.iter_mut() {
+        self.context_events.rewrite(|event| {
             if event["agent"] == previous_value {
                 Arc::make_mut(event)["agent"] = serde_json::json!(id);
             }
-        }
+        });
         for stored in &mut self.posts {
             if stored.agent == Some(previous) {
                 stored.agent = Some(id);
@@ -2583,15 +2663,10 @@ where
             cleared_turns: Vec::new(),
         })
         .map_err(StorageError::from)?;
-        self.context_events.push_back(Arc::new(event));
-        let rebuilt = context_messages(&self.context_events, self.message_agent());
-        let (ids, messages) = match rebuilt {
-            Ok(context) => context,
-            Err(error) => {
-                self.context_events.pop_back();
-                return Err(error);
-            }
-        };
+        let mut events = self.context_events.clone();
+        events.push_back(Arc::new(event));
+        let (ids, messages) = context_messages(&events, self.message_agent())?;
+        self.context_events = events;
         self.message_ids = ids;
         self.messages = Arc::new(messages);
         self.meta.compacted = false;
@@ -2661,11 +2736,9 @@ where
         self.subagent_messages.get(id).map(|messages| {
             let agent = self.child_agent(id);
             let history = agent.and_then(|agent| {
-                let agent = serde_json::json!(agent);
-                self.context_events.iter().rev().find(|event| {
-                    event["agent"] == agent
-                        && matches!(event["t"].as_str(), Some("history" | "fork"))
-                })
+                self.context_events
+                    .of(agent)
+                    .rfind(|event| matches!(event["t"].as_str(), Some("history" | "fork")))
             });
             HistorySnapshot {
                 epoch: self
@@ -2700,7 +2773,7 @@ where
         let Some(agent) = self.child_agent(&id) else {
             return false;
         };
-        let previous = context_message_ids(&self.context_events, agent);
+        let previous = self.context_events.message_ids(agent);
         let same_epoch = self.subagent_history_epochs.get(&id) == Some(&snapshot.epoch);
         self.record_snapshot(agent, &previous, same_epoch, snapshot);
         self.subagent_history_epochs
@@ -2778,8 +2851,9 @@ where
         };
         match result {
             Ok(records) => {
-                self.context_events
-                    .extend(records.into_iter().map(Arc::new));
+                for record in records {
+                    self.context_events.push_back(Arc::new(record));
+                }
                 match serde_json::to_value(SessionRecord::<M, U, T>::History {
                     agent,
                     compacted: snapshot.compacted,
