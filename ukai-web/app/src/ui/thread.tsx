@@ -601,7 +601,8 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
     return () => shell.leave(id);
   }, [shell, id]);
   const covers = (["window", "picker", "menu", "editor"] as const).flatMap((name) => surfaces<typeof name>(thread, name));
-  useKeymaps(here, own !== undefined || thread.dialog !== null || covers.length > 0);
+  const isCovered = own !== undefined || covers.length > 0;
+  useKeymaps(here, isCovered || thread.dialog !== null);
   const title = thread.title || info?.title || "Thread";
   useTitle(surface(thread, "title") || title);
   const { agents, shown, link } = thread;
@@ -639,6 +640,8 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
         )}
       </header>
       <Bar here={here} row="top" />
+  // It comes up by itself, and takes the keys neither from a message nor from what is above it.
+  const waits = thread.dialog?.kind === "plan" && (isCovered || thread.answers === "writing");
       <Trouble here={here} ask={ask} />
       <div className="toasts">
         <Toasts here={here} />
@@ -647,7 +650,12 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
       <Conversation key={shown} here={here} />
       <Asks here={here} />
       {!isReadOnly && <Queue here={here} />}
-      {thread.dialog && <CoreDialog key={thread.dialog.id} here={here} dialog={thread.dialog} />}
+      {waits && (
+        <p className="note" role="status">
+          The plan is complete. Pause, and you can decide about it.
+        </p>
+      )}
+      {thread.dialog && !waits && <CoreDialog key={thread.dialog.id} here={here} dialog={thread.dialog} />}
       <Hints thread={thread} />
       {!isReadOnly && <Composer here={here} />}
       <Bar here={here} row="bottom" />

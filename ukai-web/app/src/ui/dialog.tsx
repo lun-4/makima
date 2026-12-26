@@ -55,11 +55,12 @@ function isPage(url: string): boolean {
 }
 
 export function CoreDialog({ here, dialog }: { here: Here; dialog: Shown }) {
-  const { id, title, text, url, field, options, is_waiting } = dialog;
+  const { id, kind, title, text, url, field, options, is_waiting } = dialog;
+  const listens = kind !== "plan" || here.thread.answers === "taken";
   const act = (act: DialogAction) => here.tell({ dialog: { id, act } });
   const close = () => act("close");
   return (
-    <Dialog title={title} close={close} wide>
+    <Dialog title={title} close={close} listens={listens} wide>
       {text && <Markdown text={text} />}
       {url && isPage(url) && (
         <p>
@@ -69,14 +70,14 @@ export function CoreDialog({ here, dialog }: { here: Here; dialog: Shown }) {
         </p>
       )}
       {options.length > 0 && (
-        <div className="options">
+        <fieldset className="options" disabled={!listens}>
           {options.map((option, index) => (
             <div key={index}>
               {option.section && option.section !== options[index - 1]?.section && <h3>{option.section}</h3>}
               <Option option={option} choose={() => !is_waiting && act({ choose: { option: index } })} />
             </div>
           ))}
-        </div>
+        </fieldset>
       )}
       {field && <Field field={field} write={(text) => act({ write: { text } })} close={close} />}
       {is_waiting && (

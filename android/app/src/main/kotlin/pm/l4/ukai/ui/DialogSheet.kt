@@ -25,9 +25,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import net.ln4.ukai.core.Answers
 import net.ln4.ukai.core.Dialog
 import net.ln4.ukai.core.DialogAction
 import net.ln4.ukai.core.DialogField
+import net.ln4.ukai.core.DialogKind
 import pm.l4.ukai.OpenThread
 
 /** What the core has open, one step after the other. It draws whatever is there, of any kind. */
@@ -37,6 +39,7 @@ fun DialogPanel(dialog: Dialog, thread: OpenThread, tallest: Dp) {
     val browser = LocalUriHandler.current
     val answer = { action: DialogAction -> thread.answer(dialog, action) }
     val close = { answer(DialogAction.Close) }
+    val listens = dialog.kind != DialogKind.PLAN || thread.answers == Answers.TAKEN
     BackHandler(onBack = close)
     key(dialog.id) {
         Column(Modifier.padding(horizontal = SIDE), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -50,7 +53,7 @@ fun DialogPanel(dialog: Dialog, thread: OpenThread, tallest: Dp) {
                     if (option.section != null && option.section != dialog.options.getOrNull(index - 1)?.section) {
                         Text(option.section.orEmpty(), style = Look.label, color = colors.dim)
                     }
-                    Option(option.label, option.detail, option.isOn == true, option.isOn != null, !dialog.isWaiting) {
+                    Option(option.label, option.detail, option.isOn == true, option.isOn != null, listens && !dialog.isWaiting) {
                         answer(DialogAction.Choose(index.toUInt()))
                     }
                 }

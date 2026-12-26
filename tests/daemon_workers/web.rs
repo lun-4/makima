@@ -411,6 +411,61 @@ fn a_dialog_of_the_core_is_used_in_the_page() {
     desk.stop();
 }
 
+/// The rest of the sentence would be typed at its buttons, and the keys of a window as well.
+#[test]
+fn a_plan_that_comes_up_takes_no_focus_from_what_is_written() {
+    const FIELD: &str = "document.querySelector('[aria-label=Message]')";
+    const PAUSE: &str = "Pause, and you can decide";
+    let mut desk = Machine::new();
+    desk.home.set_init(YOLO);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    page.click("[BUILD]");
+    page.click("[PLAN]");
+    page.wait_until("document.querySelector('[role=dialog]') === null");
+    page.wait_for_text("[PLAN]");
+    send(&page, "think first");
+    let turn = desk.home.provider.next_turn();
+    let path = plan_path(&turn.request).to_owned();
+    let write = json!({ "path": path, "content": "# First the tests" });
+    turn.call("write", &write);
+    let turn = desk.home.provider.next_turn();
+
+    page.eval(&format!("{FIELD}.focus()"));
+    page.write("half a");
+    turn.finish("it is written");
+    page.wait_for_text(PAUSE);
+    page.write(" message");
+    let is_whole = format!("{FIELD}.value === 'half a message'");
+    page.wait_until(&is_whole);
+    page.wait_until("document.activeElement.matches('[role=dialog] .option')");
+    assert_eq!(page.eval(&is_whole), true);
+    page.click("Refine the plan");
+    page.wait_until(&format!("document.activeElement === {FIELD}"));
+
+    page.press("Enter");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("half a message"));
+    send(&page, "/btw why is that?");
+    desk.home.provider.next_turn().finish("because of the milk");
+    page.wait_for_text("because of the milk");
+    turn.finish("it is written again");
+    page.wait_for_text(PAUSE);
+    assert_eq!(
+        page.eval("document.activeElement.closest('.window') !== null"),
+        true
+    );
+    page.press("Escape");
+    page.wait_until("document.activeElement.matches('[role=dialog] .option')");
+    page.wait_for_text("First the tests");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// `/btw` is a plugin, and its window follows the answer until the user scrolls.
 #[test]
 fn a_plugin_answers_in_its_window_during_a_turn() {

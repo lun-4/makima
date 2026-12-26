@@ -67,8 +67,10 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import net.ln4.ukai.core.Answers
 import net.ln4.ukai.core.Attached
 import net.ln4.ukai.core.Contact
+import net.ln4.ukai.core.DialogKind
 import net.ln4.ukai.core.Item
 import net.ln4.ukai.core.Live
 import net.ln4.ukai.core.Thread
@@ -466,9 +468,11 @@ private fun LiveThought(live: Live) {
 private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk: Dp, pick: () -> Unit) {
     val colors = Look.colors
     val asks = thread.asks
-    val ask = asks.firstOrNull()
     val inset = Modifier.navigationBarsPadding().imePadding()
-    val dialog = thread.dialog
+    // What comes up by itself does not take the field away in the middle of a word.
+    val isWriting = thread.answers == Answers.WRITING
+    val ask = asks.firstOrNull().takeUnless { isWriting }
+    val dialog = thread.dialog?.takeUnless { isWriting && it.kind == DialogKind.PLAN }
     if (ask != null || dialog != null) {
         val shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
         // A border on the upper side only, along the round corners.
@@ -483,6 +487,7 @@ private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk
         if (thread.link == ThreadLink.ReadOnly) {
             Text("The folder of this thread is gone, so it can only be read.", Modifier.padding(SIDE), style = Look.small, color = colors.dim)
         } else {
+            if (isWriting) Banner("The agent waits for you. Pause, and you can answer.", isLive = true)
             if (copying != null) Banner("The project is on its way. Messages wait for it.", isLive = true)
             Composer(client, thread, pick)
         }

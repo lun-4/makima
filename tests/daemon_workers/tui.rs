@@ -402,18 +402,6 @@ fn a_plan_is_implemented_from_the_tui() {
     desk.stop();
 }
 
-/// Where the agent was told to write its plan.
-fn plan_path(request: &str) -> &str {
-    let end = request.find(".md").into_iter().chain(
-        request
-            .match_indices("/plans/")
-            .filter_map(|(at, _)| Some(at + request[at..].find(".md")?)),
-    );
-    let end = end.last().unwrap() + ".md".len();
-    let begin = request[..end].rfind(|letter: char| " `\"\\'(".contains(letter));
-    &request[begin.unwrap() + 1..end]
-}
-
 /// The question goes to every client, and its form is the one of the makima TUI.
 #[test]
 fn a_question_is_answered_in_the_tui() {

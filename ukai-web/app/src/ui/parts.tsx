@@ -38,15 +38,19 @@ export function isKey(event: KeyboardEvent, key: string): boolean {
   return event.key === key && !event.nativeEvent.isComposing;
 }
 
-/** Something above everything else. Escape and a tap beside it close it. */
+/** Something above everything else. Escape and a tap beside it close it. One that came up by itself
+ * leaves the focus where it is until it `listens`. */
 export function Dialog(props: {
   title: string;
   close: () => void;
   children: ReactNode;
   wide?: boolean;
+  listens?: boolean;
 }) {
+  const { listens = true } = props;
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    if (!listens) return;
     const before = document.activeElement;
     // The button that closes it comes first in the page, and Enter is not to press that.
     const all = box.current?.querySelectorAll<HTMLElement>("[data-first], input, textarea, button");
@@ -54,7 +58,7 @@ export function Dialog(props: {
     const first = inside.find((element) => element.matches("[data-first]")) ?? inside[0];
     (first ?? box.current)?.focus();
     return () => (before instanceof HTMLElement ? before.focus() : undefined);
-  }, []);
+  }, [listens]);
   const key = (event: KeyboardEvent) => {
     if (isKey(event, "Escape")) {
       event.stopPropagation();
