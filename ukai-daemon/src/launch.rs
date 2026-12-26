@@ -395,19 +395,24 @@ mod tests {
     #[test_case("home/.config/makima/ukai", Some("home/.config/makima") ; "inside_of_the_config")]
     #[test_case("home/.config", None ; "right_around_it")]
     #[test_case("home/app", None ; "beside_it")]
-    #[test_case("links", Some("links/makima") ; "with_a_link_to_it")]
     fn a_thread_cannot_replace_what_is_kept_from_it(cwd: &str, exposed: Option<&str>) {
+        cannot_replace(cwd, "home/.config/makima", exposed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_cannot_replace_a_link_to_what_is_kept_from_it() {
+        cannot_replace("links", "links/makima", Some("links/makima"));
+    }
+
+    fn cannot_replace(cwd: &str, config: &str, exposed: Option<&str>) {
         let root = tempfile::tempdir().unwrap();
         let at = |path: &str| root.path().join(path);
         for folder in ["home/.config/makima/ukai", "home/app", "links"] {
             std::fs::create_dir_all(at(folder)).unwrap();
         }
-        let mut config = "home/.config/makima";
         #[cfg(unix)]
-        if cwd == "links" {
-            std::os::unix::fs::symlink(at(config), at("links/makima")).unwrap();
-            config = "links/makima";
-        }
+        std::os::unix::fs::symlink(at("home/.config/makima"), at("links/makima")).unwrap();
         let kept = [Mount::new(at(config), Access::Read)];
         let (mounts, found) = mounts_for(&kept, Some(&at(cwd)));
         assert_eq!(found, exposed.map(at));
