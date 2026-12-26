@@ -77,7 +77,7 @@ export const OPENED: Followed = {
   asks: [],
   answers: "taken",
   status: { is_working: false, failure: null },
-  waiting: { sending: [], queued: [] },
+  waiting: { sending: [], queued: [], is_moving: false },
   draft: { field: { revision: 0, text: "", caret: 0 }, choices: [], pictures: [], is_held: false },
   setup: { config: null, allows_everything: false, thinking: [], modes: [], models: [], tiers: [] },
   dialog: null,

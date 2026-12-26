@@ -1824,11 +1824,13 @@ impl Thread {
         let of_link = of_link.chain(self.stopped_by);
         let of_screen = self.surfaces.deadline().into_iter();
         let of_screen = of_screen.chain(self.attention.deadline());
+        let of_screen = of_screen.chain(self.queue.deadline());
         of_link.chain(of_screen).min()
     }
 
     fn late(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
         self.attention.late(turn.now);
+        self.queue.late(turn.now);
         let is_over = |at: Time| at <= turn.now;
         if self.alive_by.is_some_and(is_over) {
             let info = turn.known.thread(&self.id);
@@ -1859,6 +1861,8 @@ impl Thread {
             is_covered: self.surfaces.has_the_keys() || self.dialogs.has_other_than_plan(),
         };
         self.attention.raise(now, raised);
+        let agent = self.items.agent(&self.journal);
+        self.queue.look_up(now, agent);
     }
 
     fn link(&self) -> ThreadLink {

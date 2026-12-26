@@ -450,6 +450,9 @@ pub struct Waiting {
     pub sending: Vec<String>,
     /// In the order they go in.
     pub queued: Vec<Queued>,
+    /// The rows moved just now, so a click may be meant for the one that was there before. What is
+    /// done with a pointer counts again once this is over.
+    pub is_moving: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

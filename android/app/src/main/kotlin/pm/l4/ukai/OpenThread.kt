@@ -52,7 +52,7 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
         private set
     var status by mutableStateOf(Status(false, null))
         private set
-    var waiting by mutableStateOf(Waiting(emptyList(), emptyList()))
+    var waiting by mutableStateOf(Waiting(emptyList(), emptyList(), false))
         private set
 
     /** What the core has open: a plan, a prompt to go back to, a login. */
@@ -109,7 +109,7 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
         asks = emptyList()
         answers = Answers.TAKEN
         status = Status(false, null)
-        waiting = Waiting(emptyList(), emptyList())
+        waiting = Waiting(emptyList(), emptyList(), false)
         dialog = null
         choices = emptyList()
         pictures = emptyList()

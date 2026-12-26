@@ -127,7 +127,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Queue and stop
 
 - **queue-1** Listed in the order of the worker, without what is `already_displayed`, with the words of `makima-protocol/src/queue.rs`. A message that the worker's queue has is not listed as on its way too, though the worker confirms it only after that: another row for a moment moves the others under the finger.
-- **queue-2** Delete. If it was too late, a notice says so.
+- **queue-2** Delete. If it was too late, a notice says so. After a row came or went, the others lie elsewhere, and the second click of a double one would hit another message: for 450 ms `Waiting::is_moving` is set, and a screen with a pointer takes no click on what deletes or edits. Keys name the message that is marked, so they go on.
 - **queue-3** Edit takes it back with its pictures, only into an empty field. *A loses the pictures.*
 - **queue-4** If the link breaks while something is taken back, it is in the field anyway: twice is better than not at all. *W may lose it.*
 - **stop-1** A stop takes the waiting messages out first, then cancels, without waiting for the answers. The worker throws away what waits. **ASK LUNA (5).** *A does this. W and T lose the messages.*

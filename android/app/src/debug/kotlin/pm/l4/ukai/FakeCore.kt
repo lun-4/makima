@@ -213,7 +213,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
                 ThreadPart.Agents(agents, "main"),
                 ThreadPart.Items(items.size.toUInt(), 0u, items.toList()),
                 ThreadPart.Status(Status(works, failure)),
-                ThreadPart.Waiting(Waiting(emptyList(), queued)),
+                ThreadPart.Waiting(Waiting(emptyList(), queued, false)),
                 ThreadPart.Asks(asks),
                 ThreadPart.Link(link),
             )
@@ -262,9 +262,9 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
 
         private suspend fun send(text: String) {
             write("")
-            tell(ThreadPart.Waiting(Waiting(listOf(text), queued)))
+            tell(ThreadPart.Waiting(Waiting(listOf(text), queued, false)))
             delay(ANSWER_MS * 2)
-            tell(ThreadPart.Waiting(Waiting(emptyList(), queued)))
+            tell(ThreadPart.Waiting(Waiting(emptyList(), queued, false)))
             if ("refuse" in text) {
                 write(text)
                 return notice("the thread runs in another client", isError = true)
@@ -285,7 +285,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
             val gone = queued.find { it.id == id }
             if (gone == null) notice("Too late: the agent has this already")
             queued = queued.filter { it.id != id }
-            tell(ThreadPart.Waiting(Waiting(emptyList(), queued)))
+            tell(ThreadPart.Waiting(Waiting(emptyList(), queued, false)))
             return gone?.text
         }
 
@@ -351,7 +351,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
 
         private fun rest() {
             queued = emptyList()
-            tell(ThreadPart.Status(Status(false, null)), ThreadPart.Waiting(Waiting(emptyList(), queued)))
+            tell(ThreadPart.Status(Status(false, null)), ThreadPart.Waiting(Waiting(emptyList(), queued, false)))
             setState(id, ThreadState.Idle)
         }
     }

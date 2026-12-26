@@ -255,7 +255,7 @@ export type QuestionOption = { label: string; description: string | null };
 
 export type Status = { is_working: boolean; failure: string | null };
 
-export type Waiting = { sending: Array<string>; queued: Array<Queued> };
+export type Waiting = { sending: Array<string>; queued: Array<Queued>; is_moving: boolean };
 
 export type Queued = { id: string; text: string; pictures: number; goes_in: string | null };
 

@@ -445,8 +445,8 @@ private fun Waiting(thread: OpenThread, maxHeight: Dp) {
                     val notes = listOfNotNull(entry.goesIn, imageCount(entry.pictures.toInt()))
                     if (notes.isNotEmpty()) Text(notes.joinToString(", "), style = Look.label, color = colors.dim)
                 }
-                IconAction(Icons.edit, "Edit: $spoken") { thread.edit(entry) }
-                IconAction(Icons.delete, "Delete: $spoken") { thread.delete(entry) }
+                IconAction(Icons.edit, "Edit: $spoken", enabled = !thread.waiting.isMoving) { thread.edit(entry) }
+                IconAction(Icons.delete, "Delete: $spoken", enabled = !thread.waiting.isMoving) { thread.delete(entry) }
             }
         }
     }

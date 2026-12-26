@@ -286,7 +286,9 @@ function Conversation({ here }: { here: Here }) {
   );
 }
 
-function Waiting({ queued: { id, text, pictures, goes_in }, tell }: { queued: Queued; tell: Tell }) {
+function Waiting(props: { queued: Queued; isMoving: boolean; tell: Tell }) {
+  const { isMoving, tell } = props;
+  const { id, text, pictures, goes_in } = props.queued;
   const about = [goes_in, pictures > 0 && `images: ${pictures}`].filter(Boolean).join(", ");
   return (
     <li>
@@ -294,12 +296,18 @@ function Waiting({ queued: { id, text, pictures, goes_in }, tell }: { queued: Qu
         <span className="pre">{text}</span>
         <span className="dim">{about}</span>
       </div>
-      <button type="button" aria-label={`Edit: ${text}`} onClick={() => tell({ edit_queued: { id } })}>
+      <button
+        type="button"
+        disabled={isMoving}
+        aria-label={`Edit: ${text}`}
+        onClick={() => tell({ edit_queued: { id } })}
+      >
         Edit
       </button>
       <button
         type="button"
         className="bad"
+        disabled={isMoving}
         aria-label={`Delete: ${text}`}
         onClick={() => tell({ delete_queued: { id } })}
       >
@@ -311,12 +319,12 @@ function Waiting({ queued: { id, text, pictures, goes_in }, tell }: { queued: Qu
 
 /** Right above the field, where the conversation does not move it away. */
 function Queue({ here: { thread, tell } }: { here: Here }) {
-  const { sending, queued } = thread.waiting;
+  const { sending, queued, is_moving } = thread.waiting;
   if (!sending.length && !queued.length) return null;
   return (
     <ul className="queue" aria-label="Waiting">
       {queued.map((entry) => (
-        <Waiting key={entry.id} queued={entry} tell={tell} />
+        <Waiting key={entry.id} queued={entry} isMoving={is_moving} tell={tell} />
       ))}
       {sending.map((text, index) => (
         <li key={index}>

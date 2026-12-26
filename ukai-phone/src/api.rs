@@ -742,6 +742,7 @@ pub struct Status {
 pub struct Waiting {
     pub sending: Vec<String>,
     pub queued: Vec<Queued>,
+    pub is_moving: bool,
 }
 
 #[uniffi::remote(Record)]

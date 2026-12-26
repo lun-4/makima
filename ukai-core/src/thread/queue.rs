@@ -23,8 +23,9 @@ use makima_protocol::queue::{
 
 use crate::{
     thread::composer::{Message, Picture},
+    time::Time,
     values::Raw,
-    view::{Queued, ThreadPart, Waiting},
+    view::{MOMENT, Queued, ThreadPart, Waiting},
     wire::{Queueing, Standing},
 };
 
@@ -103,6 +104,10 @@ pub(crate) struct Queue {
     /// What one edit or stop takes back, in the order it waited.
     removing: Vec<Vec<Removing>>,
     told: Waiting,
+    /// As they were after the last input.
+    rows: Waiting,
+    /// When a click on one of them is meant for it again.
+    moves_until: Option<Time>,
 }
 
 impl Queueing {
@@ -386,8 +391,42 @@ impl Queue {
         self.told = Waiting::default();
     }
 
+    /// After everything that may have changed the rows of `agent`, which is on screen.
+    pub(crate) fn look_up(&mut self, now: Time, agent: &str) {
+        let rows = self.rows_of(agent);
+        let ids = |rows: &Waiting| -> Vec<String> {
+            let ids = rows.queued.iter().map(|queued| queued.id.clone());
+            ids.collect()
+        };
+        let has_moved =
+            ids(&rows) != ids(&self.rows) || rows.sending.len() != self.rows.sending.len();
+        if has_moved {
+            self.moves_until = Some(now.after(MOMENT));
+        }
+        self.rows = rows;
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Time> {
+        self.moves_until
+    }
+
+    pub(crate) fn late(&mut self, now: Time) {
+        self.moves_until.take_if(|until| *until <= now);
+    }
+
     /// What changed of `agent`, which is on screen.
     pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
+        let waiting = Waiting {
+            is_moving: self.moves_until.is_some(),
+            ..self.rows_of(agent)
+        };
+        if waiting != self.told {
+            self.told.clone_from(&waiting);
+            parts.push(ThreadPart::Waiting(waiting));
+        }
+    }
+
+    fn rows_of(&self, agent: &str) -> Waiting {
         let sending = self.sent.values();
         let sending =
             sending.filter(|sent| !sent.is_queued && !sent.is_confirmed && sent.agent == agent);
@@ -396,13 +435,10 @@ impl Queue {
             let entries = standing.queue.iter();
             entries.filter_map(|entry| entry.queued(standing.is_held))
         });
-        let waiting = Waiting {
+        Waiting {
             sending: sending.map(|sent| sent.message.text.clone()).collect(),
             queued: queued.collect(),
-        };
-        if waiting != self.told {
-            self.told.clone_from(&waiting);
-            parts.push(ThreadPart::Waiting(waiting));
+            is_moving: false,
         }
     }
 }
@@ -580,6 +616,29 @@ mod tests {
         assert_eq!(stands(&mut queue, &[entry(1), entry(2)]), (1, 2));
         assert_eq!(stands(&mut queue, &[entry(2), entry(3)]), (0, 2));
         assert_eq!(queue.lost().messages, [message("@first")]);
+    }
+
+    /// The second click of a double one would delete the message that took its place.
+    #[test]
+    fn rows_that_moved_take_no_click_for_a_moment() {
+        let entry = |id| json!({ "id": { "submission": id }, "type": "message", "text": FIRST });
+        let mut queue = Queue::default();
+        let mut is_moving = |now: u64, entries: &[serde_json::Value]| {
+            let standing =
+                json!({ "agent": ROOT, "status": "running", "presentation": 3, "queue": entries });
+            queue.stands(from_str(&standing.to_string()).unwrap());
+            queue.late(Time(now));
+            queue.look_up(Time(now), ROOT);
+            queue.show(ROOT, &mut Vec::new());
+            queue.told.is_moving
+        };
+        let both = [entry(1), entry(2)];
+        assert!(is_moving(0, &both));
+        assert!(!is_moving(450, &both));
+        assert!(is_moving(500, &both[1..]), "one is gone");
+        assert!(is_moving(949, &both[1..]));
+        assert!(!is_moving(950, &both[1..]));
+        assert!(is_moving(960, &both), "one came");
     }
 
     #[test]

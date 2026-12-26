@@ -1001,6 +1001,7 @@ fn what_waits_can_be_deleted_and_edited() {
     });
     screen.part(ThreadPart::Waiting(Waiting {
         sending: Vec::new(),
+        is_moving: false,
         queued: queued.into(),
     }));
     assert!(screen.row("first").contains("goes in later"));
@@ -1024,6 +1025,7 @@ fn waiting(texts: &[&str]) -> ThreadPart {
     });
     ThreadPart::Waiting(Waiting {
         sending: Vec::new(),
+        is_moving: false,
         queued: queued.collect(),
     })
 }
