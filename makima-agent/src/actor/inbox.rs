@@ -127,6 +127,11 @@ impl InstructionInbox {
         }
     }
 
+    /// Whether a message has not reached the model yet.
+    pub fn has_waiting(&self) -> bool {
+        self.initial.is_some() || !self.pending.is_empty()
+    }
+
     pub fn outstanding(&self) -> (usize, usize) {
         (
             self.pending.len() + self.drained.len(),

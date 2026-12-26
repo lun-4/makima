@@ -4,7 +4,7 @@ use super::{
 };
 use crate::calls::{CallSaver, ModelCall};
 use crate::cancel::CancelToken;
-use crate::journal::{JournalChange, JournalCommit, SessionJournal};
+use crate::journal::{JournalChange, JournalCommit, NESTED_CALL_DELAY, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
 use crate::{CallScope, EventSender, ToolDoneEvent, ToolOutput};
 use futures_lite::future::{or, poll_once};
@@ -318,20 +318,17 @@ fn drain_behind_a_retried_write_reports_the_failure(atomic: bool) {
 #[test]
 fn drain_while_the_journal_head_is_unreadable_reports_the_failure() {
     smol::block_on(async {
+        const AFTER: &str = "after";
         let tmp = tempfile::tempdir().unwrap();
+        let session = stored_session(tmp.path());
         let broken = Arc::new(AtomicBool::new(false));
         let gate_broken = Arc::clone(&broken);
-        let (writer, _store) =
-            gated_writer(
-                tmp.path(),
-                &stored_session(tmp.path()),
-                move |call| match call {
-                    GateCall::Head | GateCall::Append(_) if gate_broken.load(Ordering::SeqCst) => {
-                        Err(injected())
-                    }
-                    _ => Ok(()),
-                },
-            );
+        let (writer, store) = gated_writer(tmp.path(), &session, move |call| match call {
+            GateCall::Head | GateCall::Append(_) if gate_broken.load(Ordering::SeqCst) => {
+                Err(injected())
+            }
+            _ => Ok(()),
+        });
         writer.append(Vec::new()).await.unwrap();
         broken.store(true, Ordering::SeqCst);
         let error = writer.append_fork(fork()).await.unwrap_err();
@@ -341,7 +338,12 @@ fn drain_while_the_journal_head_is_unreadable_reports_the_failure() {
 
         assert!(error.contains(INJECTED), "{error}");
         broken.store(false, Ordering::SeqCst);
-        writer.append(vec![output("after")]).await.unwrap();
+        // A read that began before still fails, and answers this append. The
+        // record stays and is written with the next attempt.
+        let _ = writer.append(vec![output(AFTER)]).await;
+        writer.settle().await.unwrap();
+        let records = stored_records(&*store, &session, 0);
+        assert_eq!(outputs(&records).last().unwrap()["id"], AFTER);
     });
 }
 
@@ -2041,6 +2043,7 @@ fn the_calls_of_a_script_are_saved_in_few_writes() {
             &run,
         ));
         let mut writes = 0;
+        let start = Instant::now();
         for _ in 0..CALLS {
             let spec = ModelCall::stub(SCRIPT, SCRIPT).spec;
             let call = CallScope::nested(Some(&script), spec, &EventSender::unheard(), &run);
@@ -2056,7 +2059,9 @@ fn the_calls_of_a_script_are_saved_in_few_writes() {
         };
         poll_until(HANG_GUARD, saved).await.expect(NEVER_DURABLE);
         writes += appends.len();
-        assert!(writes < CALLS / 10, "{writes} writes for {CALLS} calls");
+        // One for each delay, and those of the start and the end of the script.
+        let most = start.elapsed().div_duration_f64(NESTED_CALL_DELAY) as usize + 2;
+        assert!(writes <= most, "{writes} writes, expected {most} at most");
     });
 }
 

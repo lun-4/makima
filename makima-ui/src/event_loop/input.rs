@@ -1,12 +1,20 @@
-use crossterm::event::{
-    Event, KeyEventKind, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
-};
+use std::time::{Duration, Instant};
 
-use crate::app::{App, Msg};
+use crossterm::event::{
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent,
+    MouseEventKind,
+};
+use makima_domain::id::MakimaId;
+
+use crate::app::{App, Msg, QuestionId};
 
 use crate::terminal;
 
 use super::EventLoop;
+
+/// How long a question must have had the keys, on screen, before an Enter
+/// answers it. An Enter before that was likely meant for what had them before.
+pub(super) const ENTER_PAUSE: Duration = Duration::from_millis(500);
 
 pub(super) fn assign_session_focus(outgoing: &mut App, focused: &mut usize, next: usize) {
     if *focused != next {
@@ -87,7 +95,9 @@ impl EventLoop<'_> {
         while let Some(ev) = pending.take() {
             self.sync_plan_forms();
             let (msg, leftover) = self.translate(ev);
-            if let Some(msg) = msg {
+            if let Some(msg) = msg
+                && !self.ignores_early_enter(&msg)
+            {
                 let actions = self.sessions[self.focused].update(msg);
                 self.dispatch(self.focused, actions);
                 if self.sessions[self.focused].app.take_pending_bell() {
@@ -96,6 +106,38 @@ impl EventLoop<'_> {
             }
             pending = leftover;
         }
+    }
+
+    fn question_with_keys(&self) -> Option<(MakimaId, QuestionId)> {
+        let runtime = &self.sessions[self.focused];
+        Some((runtime.id(), runtime.app.question_with_keys()?))
+    }
+
+    /// Called after each frame, so a slow one does not use up the pause.
+    pub(super) fn note_drawn_question(&mut self) {
+        let question = self.question_with_keys();
+        if self.drawn_question.map(|(drawn, _)| drawn) != question {
+            self.drawn_question = question.map(|question| (question, Instant::now()));
+        }
+    }
+
+    /// Whether {msg} is an Enter for a question that has not had the keys for
+    /// [`ENTER_PAUSE`]. Such an Enter starts the pause again, or the repeats of
+    /// a held key would answer as soon as it is over. A key whose first repeat
+    /// comes later than that looks like a new press.
+    fn ignores_early_enter(&mut self, msg: &Msg) -> bool {
+        let is_enter = matches!(
+            msg,
+            Msg::Key(key) if key.code == KeyCode::Enter && key.modifiers.is_empty()
+        );
+        let question = self.question_with_keys();
+        if !is_enter || question.is_none() {
+            return false;
+        }
+        self.drawn_question = self
+            .drawn_question
+            .filter(|(drawn, since)| Some(*drawn) == question && since.elapsed() >= ENTER_PAUSE);
+        self.drawn_question.is_none()
     }
 
     pub(super) fn translate(&mut self, raw: Event) -> (Option<Msg>, Option<Event>) {

@@ -339,7 +339,11 @@ impl ActorState {
         queue: &ActorQueue,
         presentation: SubmissionPresentation,
     ) -> bool {
-        presentation.after.is_some() && !self.input_held && !self.compaction_pending(queue)
+        let messages_wait = || self.instructions.values().any(|inbox| inbox.has_waiting());
+        presentation.after.is_some()
+            && !self.input_held
+            && !self.compaction_pending(queue)
+            && !messages_wait()
     }
 
     pub(super) fn compaction_pending(&self, queue: &ActorQueue) -> bool {

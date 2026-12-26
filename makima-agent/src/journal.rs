@@ -60,7 +60,7 @@ pub use replica::{JournalReplica, ReplicaError};
 mod replica_tests;
 
 /// Longest that a crash can take the record of a call inside another with it.
-const NESTED_CALL_DELAY: Duration = Duration::from_millis(100);
+pub(crate) const NESTED_CALL_DELAY: Duration = Duration::from_millis(100);
 const CONVERSION_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(200)];
 /// Clients that never come back leave them behind.

@@ -342,6 +342,11 @@ impl FloatManager {
         self.windows.iter().any(|w| w.visible && w.is_form())
     }
 
+    pub fn focused_form(&self) -> Option<u32> {
+        self.focused_id
+            .filter(|id| self.windows.iter().any(|w| w.id == *id && w.is_form()))
+    }
+
     /// Promotes the below-split input window to focused (used on deferral
     /// promotion). No-op if none exists.
     pub fn focus_input_window(&mut self) {

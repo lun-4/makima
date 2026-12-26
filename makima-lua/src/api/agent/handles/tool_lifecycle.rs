@@ -170,7 +170,7 @@ pub(super) const tool_transition__doc: FnDoc = FnDoc {
 pub(super) const wake_with_tool__doc: FnDoc = FnDoc {
     name: "wake_with_tool",
     args: "{ctx}, {wake}, {message}",
-    desc: "Ask the TUI to admit an idle turn for a lifecycle-controlled attachment. The host first gives ordinary input and child delivery priority, then checks the exact settled turn, attachment, policy, and history fence. Busy or stale wakes are dropped, not queued. A successful return means only that the TUI received the request for consideration.",
+    desc: "Ask the TUI to admit an idle turn for a lifecycle-controlled attachment. The host first gives ordinary input and child delivery priority, then checks the exact settled turn, attachment, policy, and history fence. Busy or stale wakes are dropped, not queued. Messages the user sends join the turn, as they join a turn of their own. A successful return means only that the TUI received the request for consideration.",
     params: &[
         ParamDoc {
             name: "{ctx}",

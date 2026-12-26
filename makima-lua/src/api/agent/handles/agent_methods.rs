@@ -1030,7 +1030,7 @@ impl SendOptions {
 /// A failed reactivation admits no turn.
 /// @param ctx LuaCtx Invocation context.
 /// @param message string User message text.
-/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
+/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation, and lets later messages join the new turn, which a plain "idle" turn does not. The ticket then stands for those messages too: `wait` returns the answer to all of them, and `cancel` drops them. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
 /// @return (AgentTurn?, string?) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 #[lua_fn(name = "send")]
 async fn agent_send(

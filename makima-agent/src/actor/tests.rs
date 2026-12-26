@@ -4,6 +4,8 @@
 
 #[path = "config_tests.rs"]
 mod config_tests;
+#[path = "follow_up_tests.rs"]
+mod follow_up_tests;
 #[path = "removal_tests.rs"]
 mod removal_tests;
 

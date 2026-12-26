@@ -191,7 +191,7 @@ fn shows(app: &mut App, text: &str) -> bool {
     })
 }
 
-fn click(event_loop: &mut EventLoop<'_>, x: u16, y: u16) {
+pub(super) fn click(event_loop: &mut EventLoop<'_>, x: u16, y: u16) {
     for kind in [MouseEventKind::Down, MouseEventKind::Up] {
         event_loop.handle_input(Event::Mouse(CtMouseEvent {
             kind: kind(MouseButton::Left),

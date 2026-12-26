@@ -360,6 +360,15 @@ pub(crate) struct OpenQuestion {
     form: QuestionForm,
 }
 
+/// Tells one question of a session from the next.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuestionId {
+    /// Of the `question` tool.
+    Asked(AnswerKey),
+    /// A plugin asks in a window of its own.
+    Window(u32),
+}
+
 /// One entry in the input-arbitration queue. FIFO: only the head can activate.
 pub(crate) struct InputDemand {
     kind: InputKind,
@@ -3953,6 +3962,20 @@ impl App {
         self.active_input == Some(InputKind::Question)
             && self.question.is_none()
             && self.float_mgr.below_is_input()
+    }
+
+    /// The question that gets the next key. `None` when what
+    /// [`Self::dispatch_overlay`] asks first gets it.
+    pub(crate) fn question_with_keys(&self) -> Option<QuestionId> {
+        let asked_first =
+            self.phase.is_rewinding() || self.rewind_picker.is_open() || self.help_modal.is_open();
+        if asked_first || !self.question_active() {
+            return None;
+        }
+        match &self.question {
+            Some(question) => Some(QuestionId::Asked(question.ask)),
+            None => self.float_mgr.focused_form().map(QuestionId::Window),
+        }
     }
 
     pub(crate) fn any_input_active(&self) -> bool {

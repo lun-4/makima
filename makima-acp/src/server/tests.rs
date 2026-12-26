@@ -5287,20 +5287,61 @@ fn compact_prompt_cancellation_completes_once() {
     });
 }
 
-/// The turn that handles the report of a subagent has no prompt of its own. A
-/// prompt that joins it gets one answer, after everything the turn says.
-#[test_case(false; "completed")]
-#[test_case(true; "cancelled")]
-fn a_prompt_that_joins_the_turn_of_a_report_is_answered_when_it_ends(cancel: bool) {
-    const REPORT: &str = "report of the subagent";
-    const PROMPT: &str = "typed while the report is handled";
+/// What starts a turn that no prompt asked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Unprompted {
+    Report,
+    /// A turn that a plugin starts after the latest one.
+    FollowUp,
+}
+
+impl Unprompted {
+    const TEXT: &str = "text of the turn that nobody asked for";
+
+    fn start(self, turns: &RootTurns) {
+        match self {
+            Self::Report => turns.actor.receive_report(Self::TEXT).unwrap(),
+            Self::FollowUp => drop(turns.actor.follow_up(Self::TEXT).unwrap()),
+        }
+    }
+}
+
+/// A server whose first prompt is answered, so that a follow-up can start.
+async fn server_after_a_prompt() -> (Server, Receiver<Value>, RootTurns) {
+    const FIRST: &str = "first prompt";
+    const FIRST_ID: i64 = 50;
+    const NO_ANSWER: &str = "the first prompt got no answer";
+    let (mut srv, _, out, turns) = server_awaiting_answer();
+    attach_parked_event_pump(&mut srv);
+    dispatch_prompt(&mut srv, FIRST, false, &RequestId::Number(FIRST_ID))
+        .await
+        .unwrap();
+    turns.next().await;
+    turns.release();
+    while within(out.recv_async(), NO_ANSWER).await.unwrap()["id"] != FIRST_ID {}
+    within(turns.actor.runtime_barrier(), NO_ANSWER)
+        .await
+        .unwrap();
+    (srv, out, turns)
+}
+
+/// A turn that no prompt asked for can still be joined by one. That prompt
+/// gets one answer, after everything the turn says.
+#[test_case(Unprompted::Report, false; "turn_of_a_report_completed")]
+#[test_case(Unprompted::Report, true; "turn_of_a_report_cancelled")]
+#[test_case(Unprompted::FollowUp, false; "follow_up_completed")]
+#[test_case(Unprompted::FollowUp, true; "follow_up_cancelled")]
+fn a_prompt_that_joins_an_unprompted_turn_is_answered_when_it_ends(
+    unprompted: Unprompted,
+    cancel: bool,
+) {
+    const PROMPT: &str = "typed while the turn works";
     const PROMPT_ID: i64 = 51;
     const NO_ANSWER: &str = "the joined prompt got no answer";
     smol::block_on(async {
-        let (mut srv, _, out, turns) = server_awaiting_answer();
-        attach_parked_event_pump(&mut srv);
-        turns.actor.receive_report(REPORT).unwrap();
-        assert!(turns.next_text().await.contains(REPORT));
+        let (mut srv, out, turns) = server_after_a_prompt().await;
+        unprompted.start(&turns);
+        assert!(turns.next_text().await.contains(Unprompted::TEXT));
         let turn = turns.latest();
 
         dispatch_prompt(&mut srv, PROMPT, false, &RequestId::Number(PROMPT_ID))
@@ -5345,10 +5386,12 @@ fn a_prompt_that_joins_the_turn_of_a_report_is_answered_when_it_ends(cancel: boo
 /// The provider fails while a prompt waits for the next request of the turn.
 /// The prompt gets that error as its one answer, and its text is saved, so
 /// the next prompt sends it along.
-#[test_case(true; "turn_of_a_report")]
-#[test_case(false; "turn_of_a_prompt")]
-fn a_prompt_that_waits_when_the_provider_fails_is_answered_once_and_kept(report: bool) {
-    const REPORT: &str = "report of the subagent";
+#[test_case(Some(Unprompted::Report); "turn_of_a_report")]
+#[test_case(Some(Unprompted::FollowUp); "follow_up")]
+#[test_case(None; "turn_of_a_prompt")]
+fn a_prompt_that_waits_when_the_provider_fails_is_answered_once_and_kept(
+    unprompted: Option<Unprompted>,
+) {
     const FIRST_ID: i64 = 60;
     const WAITING_ID: i64 = 61;
     const NEXT_ID: i64 = 62;
@@ -5357,13 +5400,12 @@ fn a_prompt_that_waits_when_the_provider_fails_is_answered_once_and_kept(report:
     const NEXT: &str = "prompt after the failure";
     const NO_ANSWER: &str = "a prompt got no answer";
     smol::block_on(async {
-        let (mut srv, _, out, turns) = server_awaiting_answer();
-        attach_parked_event_pump(&mut srv);
+        let (mut srv, out, turns) = server_after_a_prompt().await;
         let session = srv.session.as_ref().unwrap();
         let stored_id = session.handle.session_id.id();
         let journal = session.manager().journal();
-        if report {
-            turns.actor.receive_report(REPORT).unwrap();
+        if let Some(unprompted) = unprompted {
+            unprompted.start(&turns);
         } else {
             dispatch_prompt(&mut srv, FIRST, false, &RequestId::Number(FIRST_ID))
                 .await
@@ -5391,7 +5433,7 @@ fn a_prompt_that_waits_when_the_provider_fails_is_answered_once_and_kept(report:
             }
         }
         let mut expected = vec![(WAITING_ID, false), (NEXT_ID, true)];
-        if !report {
+        if unprompted.is_none() {
             expected.insert(0, (FIRST_ID, false));
         }
         assert_eq!(answers, expected);
@@ -5415,19 +5457,18 @@ fn a_prompt_that_waits_when_the_provider_fails_is_answered_once_and_kept(report:
     });
 }
 
-/// A turn that handles a report has nothing to say before it starts. A prompt
-/// that joined it by then is answered all the same when it is cancelled, and
-/// the session takes the next prompt.
-#[test]
-fn a_prompt_that_joined_a_turn_cancelled_before_it_starts_is_answered_once() {
-    const REPORT: &str = "report of the subagent";
+/// A turn that no prompt asked for has nothing to say before it starts. A
+/// prompt that joined it by then is answered all the same when it is
+/// cancelled, and the session takes the next prompt.
+#[test_case(Unprompted::Report; "turn_of_a_report")]
+#[test_case(Unprompted::FollowUp; "follow_up")]
+fn a_prompt_that_joined_a_turn_cancelled_before_it_starts_is_answered_once(unprompted: Unprompted) {
     const PROMPTS: [(i64, &str); 2] = [(52, "typed before the start"), (53, "typed after it")];
     const NO_ANSWER: &str = "a joined prompt got no answer";
     smol::block_on(async {
-        let (mut srv, _, out, turns) = server_awaiting_answer();
-        attach_parked_event_pump(&mut srv);
+        let (mut srv, out, turns) = server_after_a_prompt().await;
         let (popped, start) = turns.actor.checkpoints().pause(ActorCheckpoint::AfterPop);
-        turns.actor.receive_report(REPORT).unwrap();
+        unprompted.start(&turns);
         within(popped.recv_async(), NO_ANSWER).await.unwrap();
         let turn = turns.latest();
         let [(id, prompt), (next_id, next_prompt)] = PROMPTS;
@@ -5458,12 +5499,17 @@ fn a_prompt_that_joined_a_turn_cancelled_before_it_starts_is_answered_once() {
         };
         answer().await;
 
-        // The report was not taken, so it starts another turn.
-        assert!(turns.next_text().await.contains(REPORT));
+        let restarts = unprompted == Unprompted::Report;
+        if restarts {
+            // The report was not taken, so it starts another turn.
+            assert!(turns.next_text().await.contains(Unprompted::TEXT));
+        }
         dispatch_prompt(&mut srv, next_prompt, false, &RequestId::Number(next_id))
             .await
             .unwrap();
-        turns.release();
+        if restarts {
+            turns.release();
+        }
         assert!(turns.next_text().await.contains(next_prompt));
         turns.release();
         answer().await;
