@@ -9,7 +9,8 @@ use makima_lua::orchestration::OrchestrationServices;
 use makima_lua::session_snapshot::STATUS_NEEDS_INPUT;
 use makima_lua::test_support::PluginHostTestExt;
 use makima_lua::{
-    AnswerKey, AskNews, Asked, AskedFor, Asker, FloatConfig, Split, WinCommand, WinEvent,
+    AnswerKey, AskNews, Asked, AskedFor, Asker, FloatConfig, PickerConfig, PickerItemSpec,
+    PickerResult, Split, WinCommand, WinEvent,
 };
 use makima_providers::StopReason;
 use test_case::test_case;
@@ -327,7 +328,7 @@ fn a_question_held_back_by_typing_is_announced_from_the_background() {
 /// The two ends of a window that its plugin holds. The window closes with them.
 struct PluginWindow {
     events: flume::Receiver<WinEvent>,
-    _commands: flume::Sender<WinCommand>,
+    commands: flume::Sender<WinCommand>,
 }
 
 impl PluginWindow {
@@ -355,10 +356,43 @@ fn open_window(event_loop: &mut EventLoop<'_>, tab: usize, config: FloatConfig) 
         cmd_rx,
     };
     render(event_loop, window);
-    PluginWindow {
-        events,
-        _commands: commands,
-    }
+    PluginWindow { events, commands }
+}
+
+/// A plugin closes its window and opens a list. Both arrive after the windows
+/// were looked at, and the user presses a key as soon as the list is drawn.
+#[test]
+fn a_list_has_the_first_key_when_a_window_closed_before_it() {
+    const ITEMS: [&str; 2] = ["alpha", "beta"];
+    with_event_loop(|event_loop| {
+        let window = open_window(event_loop, 0, FloatConfig::default());
+        let _ = event_loop.tick();
+        window.commands.send(WinCommand::Close).unwrap();
+        let (reply_tx, reply) = flume::bounded(1);
+        let items = ITEMS.map(|label| PickerItemSpec {
+            label: label.into(),
+            ..Default::default()
+        });
+        render(
+            event_loop,
+            UiAction::OpenListPicker {
+                asker: None,
+                id: 1,
+                items: items.into(),
+                config: PickerConfig::default(),
+                reply_tx,
+            },
+        );
+        event_loop.paint().unwrap();
+
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            event_loop.handle_input(Event::Key(key(code)));
+            let _ = event_loop.tick();
+        }
+
+        assert_eq!(window.keys(), Vec::<String>::new());
+        assert_eq!(reply.try_recv(), Ok(PickerResult::Choice(1)));
+    });
 }
 
 fn ask(event_loop: &mut EventLoop<'_>) -> PluginWindow {

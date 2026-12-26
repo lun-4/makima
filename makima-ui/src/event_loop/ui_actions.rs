@@ -6,6 +6,7 @@ use makima_storage::store::StoreStatus;
 
 use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
+use crate::repaint::Dirty;
 
 use crate::terminal;
 
@@ -195,6 +196,11 @@ impl EventLoop<'_> {
         } else {
             idx
         };
+        // A window that the plugin closed before this would take the keys for
+        // what comes now, which the next frame shows.
+        for runtime in &mut self.sessions {
+            runtime.view_dirty |= runtime.app.float_mgr.tick() == Dirty::YES;
+        }
         Tab {
             event_loop: self,
             idx,
