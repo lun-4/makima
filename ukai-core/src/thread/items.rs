@@ -92,6 +92,15 @@ impl Items {
         self.wants_earlier = false;
     }
 
+    /// On a new screen, which has nothing yet, and begins with the main agent.
+    pub(crate) fn opens(&mut self) {
+        *self = Self {
+            writers: mem::take(&mut self.writers),
+            has_new_calls: true,
+            ..Self::default()
+        };
+    }
+
     /// After every record.
     pub(crate) fn recorded(&mut self, journal: &Journal, change: &Change) {
         for (agent, kept) in &change.kept {

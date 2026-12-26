@@ -228,6 +228,11 @@ impl Lives {
         self.fences.clear();
     }
 
+    /// On a new screen, which has nothing yet.
+    pub(crate) fn opens(&mut self) {
+        self.told = Told::default();
+    }
+
     /// There is no worker any more, and `journal` is all there is.
     pub(crate) fn rests(&mut self, journal: &Journal) {
         self.working.clear();

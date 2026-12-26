@@ -177,7 +177,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **dialog-6** A login goes on in the background for 10 minutes, as the user goes to a browser for it. One that ends with the link is told.
 - **shell-1** `!make` runs in a shell of the machine, and the agent reads the output with the next message. It does not with `!!make`. Stop ends both.
 - **shell-2** They are in no journal, so they are on screen only while the thread is open. One that the link was lost for has failed.
-- **shell-3** One that runs when the user leaves the thread goes on, and its link stays until it is over.
+- **shell-3** One that runs when the user leaves the thread goes on, and its link stays until it is over. Whoever comes back meanwhile gets that link again, with the command on screen, so that Stop ends it. While nobody looks, the link takes in all that happens but tells nothing. An ask of the agent waits there as on any other client, and what a plugin asks is refused with `-32010` at once, or it would wait for as long as the command runs. If the link breaks, a notice says that the command ended with it.
 
 ## Failures
 
@@ -228,7 +228,7 @@ Found bugs worth a fix in today's clients, if the core takes long: stop-1 and se
 
 ## The scenarios
 
-158 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
+163 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
 
 The messages are recordings of real daemons and workers (`tests/daemon_workers`), some with one field changed. Records, ids and order are as they came. The Rust types read all of them and write them back the same, but for the four that are unknown on purpose (`from_the_future`). That check was a throwaway test.
 

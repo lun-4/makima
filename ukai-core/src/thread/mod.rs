@@ -60,6 +60,7 @@ use makima_protocol::{
     },
     queue::{FIELD_IN_USE, RAN_ALREADY},
     reference::ExpandParams,
+    rpc::NO_CLIENT_ATTACHED_CODE,
     subscribe::{SessionParams, SubscribeParams},
 };
 use serde::Serialize;
@@ -134,7 +135,17 @@ const NO_AGENT: &str = "The agent is not there yet";
 const LOGIN_LOST: &str =
     "The connection broke, and the login ended with it. Begin it again with /login.";
 const SHELL_LOST: &str = "The link broke while this ran";
+const SHELL_LOST_BEHIND: &str =
+    "The link broke, and the command that you left running in this thread ended with it";
 const SHELL_STOPPED: &str = "Stopped";
+/// What counts for somebody who left a thread. The link waits for some of it.
+const OF_WHOEVER_LEFT: [&str; 4] = [
+    SESSION_ADMITTED,
+    SESSION_CANCELLED,
+    SHELL_NEWS,
+    COMMANDS_NEWS,
+];
+const LEFT: &str = "The user left the thread";
 const ONLY_CD: &str = "Only /cd can change the working directory";
 
 /// What an answer of the worker is about.
@@ -303,6 +314,23 @@ impl Thread {
         }
     }
 
+    /// On a new screen, after it was left and its link stayed.
+    fn opens(&mut self) {
+        self.is_left = false;
+        self.stopped_by = None;
+        self.wanted = None;
+        self.told = Told::default();
+        self.attention = Attention::default();
+        self.items.opens();
+        self.lives.opens();
+        self.calls.opens();
+        self.setups.opens();
+        self.surfaces.opens();
+        self.dialogs.opens();
+        self.asks.opens();
+        self.queue.opens();
+    }
+
     fn is_ready(&self) -> bool {
         matches!(self.step, Step::Ready)
     }
@@ -466,6 +494,9 @@ impl Thread {
             self.tell(turn, LOGIN_LOST.to_owned(), true);
         }
         self.dialogs.lost();
+        if self.is_left && !self.shells.is_empty() {
+            self.tell(turn, SHELL_LOST_BEHIND.to_owned(), true);
+        }
         for (id, _) in mem::take(&mut self.shells) {
             self.end_shell(&id, SHELL_LOST.to_owned(), true);
         }
@@ -679,18 +710,17 @@ impl Thread {
                 }
             }
             Heard::Notice { method, params } => {
-                // Whoever left only waits until the worker has everything, and its commands are over.
-                if !self.is_left
-                    || [SESSION_ADMITTED, SESSION_CANCELLED, SHELL_NEWS].contains(&method.as_str())
-                {
-                    self.hear_notice(turn, composer, &method, &params);
+                if !self.is_left || OF_WHOEVER_LEFT.contains(&method.as_str()) {
+                    return self.hear_notice(turn, composer, &method, &params);
                 }
+                // The user may come back while the link is there, but is told nothing until then.
+                let told = turn.out.take_notices();
+                self.hear_notice(turn, composer, &method, &params);
+                self.wanted = None;
+                turn.out.take_notices();
+                told.into_iter().for_each(|notice| turn.out.tell(notice));
             }
-            Heard::Question(question) => {
-                if !self.is_left {
-                    self.hear_question(turn, composer, &question);
-                }
-            }
+            Heard::Question(question) => self.hear_question(turn, composer, &question),
             Heard::Answer {
                 request,
                 about,
@@ -1064,6 +1094,10 @@ impl Thread {
     fn hear_question(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, question: &Question) {
         let Question { id, method, params } = question;
         let (out, now) = (&mut *turn.out, turn.now);
+        if self.is_left && !asks::is_ask(method) {
+            let reply = Reply::Refusal(NO_CLIENT_ATTACHED_CODE, LEFT.to_owned());
+            return self.reply(turn, id, reply);
+        }
         if self.surfaces.asked(out, now, id.clone(), method, params) {
             return self.do_todos(turn, composer);
         }
@@ -1986,14 +2020,26 @@ impl Threads {
         let composer = composer.or_insert_with(|| Composer::new(id.clone(), turn.known));
         composer.opens();
         turn.known.open_threads.insert(id.clone());
-        let mut thread = Thread::new(id.clone(), &self.screen);
-        thread.cells = self.cells;
+        // One with a command that runs goes on over its link, as only that can stop the command.
+        let mut leaving = self.leaving.iter();
+        let kept = leaving.position(|it| it.id == id && it.is_ready() && !it.shells.is_empty());
+        let thread = match kept {
+            Some(kept) => {
+                let mut thread = self.leaving.remove(kept);
+                thread.opens();
+                thread
+            }
+            None => Thread {
+                cells: self.cells,
+                ..Thread::new(id.clone(), &self.screen)
+            },
+        };
         self.open.insert(id, thread);
     }
 
     /// Tool output is drawn in another way, also what is on screen already.
     pub(crate) fn appear(&mut self, turn: &mut Turn<'_>, appearance: Raw) {
-        for thread in self.open.values_mut() {
+        for thread in self.open.values_mut().chain(&mut self.leaving) {
             thread.appearance.clone_from(&appearance);
             if thread.is_ready() {
                 thread.notify(turn, &Call::new(APPEARANCE, &appearance));

@@ -281,6 +281,11 @@ impl Calls {
         self.ask_body(journal, call)
     }
 
+    /// On a new screen, which looks at nothing yet.
+    pub(crate) fn opens(&mut self) {
+        self.looked.clear();
+    }
+
     fn ask_body(&self, journal: &Journal, call: &str) -> Option<Call> {
         let looked = self
             .looked

@@ -269,6 +269,12 @@ impl Setups {
             .then(|| Call::new(AUTOCMD, &focused))
     }
 
+    /// On a new screen, which has nothing yet. The thread is in front again.
+    pub(crate) fn opens(&mut self) {
+        self.told_views.clear();
+        self.is_changed = true;
+    }
+
     pub(crate) fn lost(&mut self) {
         self.told_views.clear();
         // The journal may have more by the time it is back.

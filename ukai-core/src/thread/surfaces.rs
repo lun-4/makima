@@ -1355,6 +1355,12 @@ impl Surfaces {
 
     // What the screen has
 
+    /// On a new one, which has nothing yet.
+    pub(crate) fn opens(&mut self) {
+        self.told.clear();
+        self.is_changed = true;
+    }
+
     /// What changed, while `agent` is on screen.
     pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
         if self.told_agent != agent {

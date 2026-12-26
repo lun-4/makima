@@ -381,6 +381,11 @@ impl Queue {
         self.standings.clear();
     }
 
+    /// On a new screen, which has nothing yet.
+    pub(crate) fn opens(&mut self) {
+        self.told = Waiting::default();
+    }
+
     /// What changed of `agent`, which is on screen.
     pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
         let sending = self.sent.values();

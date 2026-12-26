@@ -121,7 +121,7 @@ The web client and the Android app can do the same. **Go back** and **Plan** are
 A few things are different from a session:
 
 - **A plan starts with the context it was written in.** A session can also clear the context first. A thread cannot, because that begins a new session, and a thread is one session for good. Start a new thread and give it the plan instead.
-- **The output of `!` is gone once you leave the thread.** The agent still knows it, unless you wrote `!!`. A command that runs when you leave goes on to its end, as long as the client is there.
+- **The output of `!` is gone once you leave the thread.** The agent still knows it, unless you wrote `!!`. A command that runs when you leave goes on to its end, as long as the client is there. Come back meanwhile, and it is on screen again and can be stopped.
 - **The splash stands still**, because each of its frames would have to cross the network.
 - **The list of models** has no recent ones on top. Thinking has a menu of its own.
 - **`/sessions` lists the threads of all projects and machines.** Each row says where its thread is. A thread cannot delete itself from there.

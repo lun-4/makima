@@ -1053,6 +1053,11 @@ impl Dialogs {
         })
     }
 
+    /// On a new screen, which has nothing yet.
+    pub(crate) fn opens(&mut self) {
+        self.told = None;
+    }
+
     pub(crate) fn show(&mut self, parts: &mut Vec<ThreadPart>) {
         let now = self.view();
         if now != self.told {

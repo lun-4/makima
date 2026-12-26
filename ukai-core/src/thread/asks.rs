@@ -95,6 +95,11 @@ fn id(ask: &Ask) -> &str {
     }
 }
 
+/// Whether a request of the worker is for the user, whichever client they answer it on.
+pub(crate) fn is_ask(method: &str) -> bool {
+    [SESSION_REQUEST_PERMISSION, QUESTION, AUTH_REQUIRED].contains(&method)
+}
+
 /// What a request of the worker asks the user. `machine` is the name of the one it runs on. `None`
 /// if it is no ask, or none that can be read.
 pub(crate) fn ask(out: &mut Out, method: &str, params: &Raw, machine: &str) -> Option<Ask> {
@@ -331,6 +336,11 @@ impl Asks {
     /// There is no worker any more.
     pub(crate) fn rest(&mut self) {
         self.keep(|_| false);
+    }
+
+    /// On a new screen, which has nothing yet.
+    pub(crate) fn opens(&mut self) {
+        self.is_changed = true;
     }
 
     pub(crate) fn show(&mut self, parts: &mut Vec<ThreadPart>) {
