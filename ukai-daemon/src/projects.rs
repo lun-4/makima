@@ -1,9 +1,12 @@
 //! Project records: which folder on which machine is a project's primary, and where its copies are.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use makima_storage::paths::canonicalize_clean;
+use futures_lite::FutureExt;
+use makima_storage::paths::{canonicalize_clean, normalize_path};
 use makima_store_remote::protocol::generate_token;
+use smol::Timer;
 use thiserror::Error;
 use ukai_directory::{Body, Copy, Directory, Key, Location, NodeId, Project};
 use ukai_protocol::{CopyInfo, Place, ProjectInfo};
@@ -15,6 +18,8 @@ const PROJECT_ID_CHARS: usize = 12;
 const SHORT_ID_CHARS: usize = 8;
 /// File systems allow 255 for a whole name.
 const MAX_NAME_BYTES: usize = 100;
+/// How long the folders of projects are looked at.
+const LOOK_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -126,8 +131,49 @@ pub(crate) fn at(state: &State, path: &str) -> Option<ProjectInfo> {
 }
 
 /// The project that a folder of this machine is in. Of several, the innermost.
-pub(crate) fn around(state: &State, folder: &Path) -> Option<String> {
-    let folder = canonicalize_clean(folder);
+///
+/// A folder on a drive that hangs never answers, and somebody may wait who has given a lease away.
+/// So after [`LOOK_LIMIT`] what is known by then counts: first the paths as they are written, then
+/// with the links in `folder` followed, and then with those in the paths of the projects too, which
+/// had none when they were added.
+pub(crate) async fn around(state: &State, folder: &Path) -> Option<String> {
+    around_by(state, folder, canonicalize_clean).await
+}
+
+async fn around_by(
+    state: &State,
+    folder: &Path,
+    resolve: impl Fn(&Path) -> PathBuf + Send + 'static,
+) -> Option<String> {
+    let mut places = places_here(state);
+    let mut project = innermost(&places, &normalize_path(folder));
+    let folder = folder.to_owned();
+    let (tell, news) = flume::unbounded();
+    smol::unblock(move || {
+        let folder = resolve(&folder);
+        let _ = tell.send(innermost(&places, &folder));
+        let resolved = places.iter().map(|(id, path)| (id.clone(), resolve(path)));
+        let resolved: Vec<_> = resolved.collect();
+        places.extend(resolved);
+        let _ = tell.send(innermost(&places, &folder));
+    })
+    .detach();
+    let mut limit = Timer::after(LOOK_LIMIT);
+    loop {
+        let next = async { news.recv_async().await.ok() };
+        let late = async {
+            (&mut limit).await;
+            tracing::warn!("a folder of a project does not answer");
+            None
+        };
+        let Some(found) = next.or(late).await else {
+            return project;
+        };
+        project = found;
+    }
+}
+
+fn places_here(state: &State) -> Vec<(String, PathBuf)> {
     let here = state.node.to_string();
     let places = list(state).into_iter().flat_map(|project| {
         let copies = project.copies.into_iter().map(|copy| copy.place);
@@ -137,10 +183,14 @@ pub(crate) fn around(state: &State, folder: &Path) -> Option<String> {
     });
     places
         .filter(|(_, place)| place.machine == here)
-        .map(|(id, place)| (id, canonicalize_clean(Path::new(&place.path))))
-        .filter(|(_, path)| folder.starts_with(path))
-        .max_by_key(|(_, path)| path.components().count())
-        .map(|(id, _)| id)
+        .map(|(id, place)| (id, place.path.into()))
+        .collect()
+}
+
+fn innermost(places: &[(String, PathBuf)], folder: &Path) -> Option<String> {
+    let around = places.iter().filter(|(_, path)| folder.starts_with(path));
+    let innermost = around.max_by_key(|(_, path)| path.components().count());
+    innermost.map(|(id, _)| id.clone())
 }
 
 fn project_key(id: &str) -> Key {
@@ -411,7 +461,48 @@ mod tests {
             id if id == lib.id => "lib",
             _ => "elsewhere",
         };
-        assert_eq!(around(&state, &at(folder)).map(name), expected);
+        let found = smol::block_on(around(&state, &at(folder)));
+        assert_eq!(found.map(name), expected);
+    }
+
+    /// As one on a network drive whose server is away.
+    #[test]
+    fn a_project_that_hangs_does_not_keep_the_others() {
+        let root = tempfile::tempdir().unwrap();
+        let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
+        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
+        let folders = ["app", "away"].map(|name| root.path().join(name));
+        let [app, _] = folders.each_ref().map(|folder| {
+            std::fs::create_dir(folder).unwrap();
+            add(&state, folder, None).unwrap()
+        });
+        let away = canonicalize_clean(&folders[1]);
+        let (answers, server) = flume::bounded::<()>(0);
+        let resolve = move |path: &Path| {
+            if path == away {
+                let _ = server.recv();
+            }
+            canonicalize_clean(path)
+        };
+        let found = smol::block_on(around_by(&state, &folders[0], resolve));
+        assert_eq!(found, Some(app.id));
+        drop(answers);
+    }
+
+    /// The folder of the project moved, and a link took its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_behind_a_new_link_is_still_in_its_project() {
+        let root = tempfile::tempdir().unwrap();
+        let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
+        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
+        let (before, now) = (root.path().join("app"), root.path().join("moved"));
+        std::fs::create_dir(&before).unwrap();
+        let app = add(&state, &before, None).unwrap();
+        std::fs::rename(&before, &now).unwrap();
+        std::os::unix::fs::symlink(&now, &before).unwrap();
+        let found = smol::block_on(around(&state, &now));
+        assert_eq!(found, Some(app.id));
     }
 
     #[test_case("app", "app-0123abcd" ; "plain")]

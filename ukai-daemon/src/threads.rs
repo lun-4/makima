@@ -61,7 +61,8 @@ pub const MODELS_LIFETIME: Duration = Duration::from_secs(60);
 const LONGEST_RETRY: Duration = Duration::from_secs(10 * 60);
 /// A turn that a crash cut off goes on by itself, unless another crash was less than this ago.
 pub const RECOVERY_PAUSE: Duration = Duration::from_secs(60 * 60);
-/// How long an adoption waits for whoever starts or stops a worker of the thread. With the time to
+/// How long an adoption waits for whoever starts or stops a worker of the thread. With the look at
+/// the projects (`projects::LOOK_LIMIT`) and the time to
 /// connect, that is shorter than the worker waits for the answer: it leaves then, and a refusal
 /// would leave the session to nobody.
 const ADOPTION_GATE_LIMIT: Duration = Duration::from_secs(3);
@@ -571,7 +572,7 @@ impl Threads {
             lease_pid,
             flags,
         } = offered;
-        let project = projects::around(&self.0.state, Path::new(&cwd));
+        let project = projects::around(&self.0.state, Path::new(&cwd)).await;
         let owned = OwnedSession {
             session_id: session.clone(),
             project,
