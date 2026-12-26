@@ -1300,6 +1300,7 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
         machine: node.clone(),
         thread: thread.clone(),
         worker_protocol: PROTOCOL_VERSION,
+        by_user: true,
     };
     device.send_request(&open).unwrap();
     device.wait_at_most(HANG_GUARD).unwrap();
@@ -1320,7 +1321,7 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
     assert!(matches!(over, ClientError::Closed), "{over}");
     halt.go_on();
 
-    let opened = owner.open(&node, &thread);
+    let opened = owner.open(&node, &thread, true);
     assert!(opened.is_ok(), "{}", opened.err().unwrap());
     laptop.stop();
 }
@@ -1349,7 +1350,7 @@ fn revoke_ends_open_channels() {
         .finish(&format!("{big} {ANSWER}"));
     far.wait_record(ANSWER);
     let stalled = connect(&laptop.home.place, "stalled");
-    let (_reader, mut writer) = stalled.open(&desk.node, &id).unwrap();
+    let (_reader, mut writer) = stalled.open(&desk.node, &id, true).unwrap();
     let subscribe =
         json!({ "jsonrpc": "2.0", "id": 1, "method": SUBSCRIBE, "params": { "session_id": id } });
     writer
@@ -1414,7 +1415,7 @@ fn a_client_that_does_not_read_stalls_only_itself() {
     let id = laptop.start(new).unwrap().thread;
     let turn = desk.home.provider.next_turn();
     let stuck = connect(&laptop.home.place, "stuck");
-    let (_reader, mut writer) = stuck.open(&desk.node, &id).unwrap();
+    let (_reader, mut writer) = stuck.open(&desk.node, &id, true).unwrap();
     let subscribe =
         json!({ "jsonrpc": "2.0", "id": 1, "method": SUBSCRIBE, "params": { "session_id": id } });
     writer
@@ -2164,7 +2165,7 @@ fn a_thread_whose_copy_failed_tries_again_with_the_next_message() {
     laptop.wait_state(&started.thread, "the copy to fail", |thread| {
         matches!(thread.state, State::Failed { .. })
     });
-    let opened = connect(&laptop.home.place, "early").open(&laptop.node, &started.thread);
+    let opened = connect(&laptop.home.place, "early").open(&laptop.node, &started.thread, true);
     let refused = opened.err().unwrap().to_string();
     assert!(refused.contains("Send a message to try again"), "{refused}");
     fs::remove_file(&root).unwrap();

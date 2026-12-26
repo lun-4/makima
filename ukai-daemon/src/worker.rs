@@ -122,6 +122,8 @@ type Answer = Result<Value, RpcError>;
 struct Control {
     last_request: AtomicI64,
     waiting: Arc<Waiting>,
+    /// Closes once everything that the worker said is known, and that it is gone.
+    heard: flume::Receiver<Infallible>,
 }
 
 /// Who waits for a line of the worker. Emptied when the connection ends, which tells them.
@@ -398,7 +400,8 @@ impl Worker {
         Ok(stream)
     }
 
-    /// Has the worker save its sessions and exit, and kills it when it does not.
+    /// Has the worker save its sessions and exit, and kills it when it does not. Nothing that it did
+    /// comes to the activity of its thread afterwards, which is the next worker's.
     pub(crate) async fn stop(&self) -> Vec<String> {
         self.stopping.store(true, Ordering::Release);
         let saved = within(self.patience, self.control.request::<SHUTDOWN>(&()));
@@ -415,6 +418,7 @@ impl Worker {
         self.control.waiting.hang_up();
         let over = async {
             self.ended().await;
+            let _ = self.control.heard.recv_async().await;
             true
         };
         if over.or(after(self.patience)).await {
@@ -534,8 +538,8 @@ fn watch(mut child: Child, pid: u32, activity: Arc<Activity>) -> Watched {
             .map_or_else(|error| error.to_string(), |status| status.to_string());
         tracing::info!(pid, status = ended, "session worker exited");
         *known.lock_unpoisoned() = Some(ended);
-        drop(going);
         activity.worker_ended();
+        drop(going);
     })
     .detach();
     (kill, gone, status)
@@ -570,8 +574,8 @@ fn watch_stranger(
         over.or(killing).await;
         tracing::info!(pid, "adopted session worker exited");
         *known.lock_unpoisoned() = Some(ENDED.to_owned());
-        drop(going);
         activity.worker_ended();
+        drop(going);
     })
     .detach();
     (kill, gone, status)
@@ -677,6 +681,7 @@ impl Control {
             ..Waiting::default()
         });
         let known = Arc::clone(&waiting);
+        let (hearing, heard) = flume::bounded(0);
         smol::spawn(async move {
             while let Ok(line) = from_worker.recv_async().await {
                 if let Err(error) = known.on_line(&line, &activity) {
@@ -685,11 +690,13 @@ impl Control {
             }
             known.end();
             activity.worker_ended();
+            drop::<flume::Sender<Infallible>>(hearing);
         })
         .detach();
         Self {
             last_request: AtomicI64::new(0),
             waiting,
+            heard,
         }
     }
 
@@ -879,6 +886,7 @@ mod tests {
             control: Control {
                 last_request: AtomicI64::new(0),
                 waiting: Arc::clone(&waiting),
+                heard: flume::bounded(0).1,
             },
         };
         let taken = std::thread::spawn(move || {
@@ -910,6 +918,7 @@ mod tests {
                 lines: Mutex::new(Some(to_worker)),
                 ..Waiting::default()
             }),
+            heard: flume::bounded(0).1,
         };
         assert!(control.send(String::new()).is_ok());
         assert!(!control.waiting.over.load(Ordering::Acquire));

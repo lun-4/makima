@@ -48,7 +48,7 @@ use ukai_protocol::{
 };
 
 use crate::{
-    asks::Errand,
+    asks::{Errand, Opening},
     channel::{self, Incoming, Outgoing, Pipe},
     copies::{Copies, CopyError},
     fleet::{Fleet, Parts},
@@ -708,9 +708,15 @@ async fn converse(
                             machine,
                             thread,
                             worker_protocol,
+                            by_user,
                         } = asked;
-                        let (fleet, client) = (&shared.fleet, &guest.name);
-                        match fleet.open(&machine, &thread, client, worker_protocol).await {
+                        let opening = Opening {
+                            thread,
+                            client: guest.name.clone(),
+                            worker_protocol,
+                            by_user,
+                        };
+                        match shared.fleet.open(&machine, opening).await {
                             Ok(pipe) => return Ok(Some((id, pipe))),
                             Err(error) => Some(respond(Some(id), Err(error))),
                         }
@@ -766,12 +772,14 @@ fn asks_for_channel(line: &str) -> Option<(RequestId, ask::OpenThread)> {
             machine,
             thread,
             worker_protocol,
+            by_user,
         }) => Some((
             request.id,
             ask::OpenThread {
                 machine,
                 thread,
                 worker_protocol,
+                by_user,
             },
         )),
         _ => None,

@@ -2,7 +2,7 @@
 
 use serde::de::DeserializeOwned;
 use test_case::test_case;
-use ukai_daemon::{Client as Ukai, ClientError, RECOVERY_PAUSE};
+use ukai_daemon::{Client as Ukai, ClientError, RECOVERY_PAUSE, RESTS};
 use ukai_protocol::{EntryInfo, EntryState, PluginsInfo, ProjectInfo, Request};
 
 use super::fleet::{next_push, screen};
@@ -615,6 +615,56 @@ fn a_turn_goes_on_after_one_crash_and_the_user_hears_of_the_next() {
     host.stop();
 }
 
+/// A client that has the thread open comes back by itself, and before the daemon looks.
+#[test]
+fn a_client_that_comes_back_does_not_keep_a_turn_crashing() {
+    let home = Home::new();
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let rarely = Pace {
+        idle_poll: NEVER,
+        ..Pace::default()
+    };
+    let host = Host::start_paced(
+        store,
+        &home.place,
+        NetworkAccess::Host,
+        Relay::Off,
+        None,
+        rarely,
+    );
+    let (session, turn) = host.asking(&home);
+    let come_back = || {
+        host.wait_for(&session, "the crash", |state| {
+            matches!(state, ThreadState::Failed { .. })
+        });
+        host.attach_as(&session, Wish::Look)
+    };
+    let _phone = host.attach(&session);
+    host.crash(&session, &turn);
+    let _phone = come_back();
+    let turn = home.provider.next_turn();
+    host.wait_working(&session);
+    host.crash(&session, &turn);
+
+    let phone = come_back();
+    let mut unseen = vec![PROMPT, RESTS];
+    phone.wait_for("the thread, and why it rests", |message| {
+        let message = message.to_string();
+        unseen.retain(|text| !message.contains(text));
+        unseen.is_empty()
+    });
+    signal(host.pid(&session), libc::SIGKILL);
+    let _phone = come_back();
+    assert!(!home.provider.has_turn());
+
+    host.prompt(&session, "try again");
+    let turn = home.provider.next_turn();
+    assert!(turn.request.contains("try again"), "{}", turn.request);
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
+    host.stop();
+}
+
 /// Waits for the news that a crashed turn does not go on by itself.
 fn wait_given_up(client: &mut Ukai) {
     while !next_push(client).title.contains("failed") {}
@@ -679,8 +729,9 @@ fn crashes_count_across_daemons() {
 }
 
 /// What a turn does may be what ends the whole daemon, and a supervisor starts it again and again.
-#[test]
-fn a_turn_that_ends_its_daemon_twice_is_given_up() {
+#[test_case(false ; "and goes on once somebody opens it")]
+#[test_case(true ; "also with a client that comes back by itself")]
+fn a_turn_that_ends_its_daemon_twice_is_given_up(comes_back: bool) {
     let home = Home::new();
     let doomed = Doomed::start(&home.place);
     let session = doomed.session.clone();
@@ -693,6 +744,15 @@ fn a_turn_that_ends_its_daemon_twice_is_given_up() {
     turn.assert_cancelled();
 
     let host = Host::start(&home.place);
+    if comes_back {
+        let phone = host.attach_as(&session, Wish::Look);
+        phone.wait_for("why it rests", |message| {
+            message.to_string().contains(RESTS)
+        });
+        assert!(!home.provider.has_turn());
+        host.stop();
+        return;
+    }
     host.wait_for(&session, "why it rests", |state| {
         matches!(state, ThreadState::Failed { .. })
     });

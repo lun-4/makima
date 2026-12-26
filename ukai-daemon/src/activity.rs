@@ -59,6 +59,14 @@ impl Work {
     }
 }
 
+/// What ended in the middle of a turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CutOff {
+    Worker,
+    /// The last daemon, and every worker with it.
+    Daemon,
+}
+
 struct Doing {
     /// Every agent that has some.
     work: HashMap<AgentId, Work>,
@@ -70,8 +78,8 @@ struct Doing {
     idle_since_ms: u64,
     /// What agents wait for the user with, by the key of the ask.
     asks: Vec<(String, Ask)>,
-    /// A worker ended in the middle of a turn, and nobody looked into it yet.
-    cut_off: bool,
+    /// Nobody looked into it yet.
+    cut_off: Option<CutOff>,
     /// The worker has records that it could not save, and nobody else has them.
     has_unsaved: bool,
     /// The user stops the thread, and does not have to be told that its turn is over.
@@ -101,7 +109,7 @@ impl Activity {
             clients: Vec::new(),
             idle_since_ms: now(),
             asks: Vec::new(),
-            cut_off: false,
+            cut_off: None,
             has_unsaved: false,
             is_stopping: false,
         };
@@ -183,7 +191,9 @@ impl Activity {
         self.change(|doing| {
             doing.has_unsaved = false;
             doing.is_stopping = false;
-            doing.cut_off |= doing.has_turn();
+            if doing.has_turn() {
+                doing.cut_off = Some(CutOff::Worker);
+            }
             doing.work.clear();
             doing.asks.clear();
             // The next worker counts from the start again.
@@ -192,8 +202,16 @@ impl Activity {
         });
     }
 
-    /// Whether a turn was cut off since the last call.
-    pub(crate) fn take_cut_off(&self) -> bool {
+    pub(crate) fn cuts_off(&self, by: CutOff) {
+        self.doing().cut_off = Some(by);
+    }
+
+    pub(crate) fn cut_off(&self) -> Option<CutOff> {
+        self.doing().cut_off
+    }
+
+    /// What cut a turn off since the last call.
+    pub(crate) fn take_cut_off(&self) -> Option<CutOff> {
         mem::take(&mut self.doing().cut_off)
     }
 
@@ -374,14 +392,14 @@ mod tests {
         let agent = AgentId::generate();
         activity.agent(agent, A_JOB);
         activity.worker_ended();
-        assert!(!activity.take_cut_off());
+        assert_eq!(activity.take_cut_off(), None);
 
         activity.agent(agent, A_TURN);
         // The end of the connection, and that of the process.
         activity.worker_ended();
         activity.worker_ended();
-        assert!(activity.take_cut_off());
-        assert!(!activity.take_cut_off());
+        assert_eq!(activity.take_cut_off(), Some(CutOff::Worker));
+        assert_eq!(activity.take_cut_off(), None);
     }
 
     #[test]

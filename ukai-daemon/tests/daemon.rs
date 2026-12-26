@@ -737,6 +737,7 @@ fn a_thread_is_not_opened_in_another_worker_protocol(is_away: bool) {
         machine: machine.welcome.node.clone(),
         thread: SESSION.to_owned(),
         worker_protocol: WORKER_PROTOCOL_VERSION + 1,
+        by_user: true,
     };
     let refused = at_desk.request::<Value>(&open).unwrap_err().to_string();
     let says = format!(
@@ -858,6 +859,7 @@ fn a_client_that_leaves_does_not_end_a_try_to_deliver() {
         machine: at_desk.welcome.node.clone(),
         thread: SESSION.to_owned(),
         worker_protocol: makima_protocol::hello::PROTOCOL_VERSION,
+        by_user: true,
     };
     let mut looks = desk.client();
     looks.send_request(&open).unwrap();

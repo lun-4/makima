@@ -3,6 +3,7 @@
 
 use std::{
     io::{self, BufRead, BufReader, Write},
+    ops::Not,
     sync::Arc,
 };
 
@@ -35,18 +36,24 @@ pub(crate) enum Ask {
     /// Answered with a [`Told`] now and on every change, until the asker hangs up.
     Watch,
     /// Once this is answered, the stream is a channel to the thread's worker.
-    Open {
-        thread: String,
-        /// What the other clients call this one.
-        client: String,
-        /// The version that the client speaks.
-        worker_protocol: u32,
-    },
+    Open(Opening),
     /// From a node that only shows threads. The stream goes on as the connection of a local client
     /// does, from its hello on, which needs no token here.
     Client,
     #[serde(untagged)]
     Once(Errand),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Opening {
+    pub(crate) thread: String,
+    /// What the other clients call this one.
+    pub(crate) client: String,
+    /// The version that the client speaks.
+    pub(crate) worker_protocol: u32,
+    /// As in [`OpenThread`](ukai_protocol::Request::OpenThread).
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub(crate) by_user: bool,
 }
 
 /// What a machine does for whoever asks, itself or another, and answers with one line.
@@ -298,6 +305,9 @@ mod tests {
     #[test_case(r#"{"type":"read","thread":"t","after_ord":7}"#)]
     #[test_case(r#"{"type":"models","refresh":true}"#)]
     #[test_case(r#"{"type":"open","thread":"t","client":"desk","worker_protocol":1}"#)]
+    #[test_case(
+        r#"{"type":"open","thread":"t","client":"desk","worker_protocol":1,"by_user":true}"#
+    )]
     #[test_case(r#"{"type":"client"}"#)]
     fn an_ask_is_written_as_it_always_was(line: &str) {
         let ask: Ask = serde_json::from_str(line).unwrap();

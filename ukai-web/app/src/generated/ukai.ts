@@ -45,7 +45,7 @@ export type Requests = {
   "_ukai/threads/rename": { machine: string; thread: string; title: string };
   "_ukai/threads/read": { machine: string; thread: string; after_ord: number | null };
   "_ukai/threads/route": { message: Message };
-  "_ukai/thread/open": { machine: string; thread: string; worker_protocol: number };
+  "_ukai/thread/open": { machine: string; thread: string; worker_protocol: number; by_user: boolean };
   "_ukai/models/list": { machine: string | null; refresh: boolean };
   "_ukai/threads/offer": { session: string };
   "_ukai/threads/adopt": { thread: OfferedThread };

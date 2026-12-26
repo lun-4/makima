@@ -28,6 +28,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **link-8** A daemon that refuses this client (`-32001`) ends it as well: only a new login helps.
 - **link-9** A line that is no JSON costs only itself. *W loses what came in the same chunk.*
 - **link-10** An unknown notice is passed over. An unknown request is refused with `-32601`, so that nobody waits for it.
+- **link-11** The request that opens a thread says whether the user opened it (`by_user`). Only the first one for a thread on screen does, whatever became of it: a client that comes back by itself never has a turn go on that was given up after crashes.
 
 ## Lists
 

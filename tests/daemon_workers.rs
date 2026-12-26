@@ -56,7 +56,7 @@ use test_case::test_case;
 use ukai_daemon::{
     Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, NO_PROVIDER,
     NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE, PluginOptions, Relay,
-    STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web, WorkerOptions,
+    STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web, Wish, WorkerOptions,
 };
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_makima");
@@ -508,6 +508,22 @@ impl Spawner for InPlace {
     }
 }
 
+struct Pace {
+    /// A worker that leaves a request unanswered for longer is taken for stuck.
+    patience: Duration,
+    /// How often the daemon looks after its workers.
+    idle_poll: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            patience: PATIENCE,
+            idle_poll: OFTEN,
+        }
+    }
+}
+
 /// A daemon with the store that it serves.
 struct Host {
     daemon: Arc<Daemon>,
@@ -543,17 +559,16 @@ impl Host {
         relay: Relay,
         phone_page: Option<String>,
     ) -> Self {
-        Self::start_patient(store, place, network, relay, phone_page, PATIENCE)
+        Self::start_paced(store, place, network, relay, phone_page, Pace::default())
     }
 
-    /// Takes a worker for stuck that leaves a request unanswered for longer than `patience`.
-    fn start_patient(
+    fn start_paced(
         store: Arc<SqliteStore>,
         place: &Place,
         network: NetworkAccess,
         relay: Relay,
         phone_page: Option<String>,
-        patience: Duration,
+        pace: Pace,
     ) -> Self {
         let state = place.state();
         // Another daemon of this process may start a worker right now, and until that runs its program
@@ -595,8 +610,8 @@ impl Host {
                     env: place.env(),
                     network,
                 }),
-                idle_poll: OFTEN,
-                patience,
+                idle_poll: pace.idle_poll,
+                patience: pace.patience,
             },
             plugins: place.plugins(),
             web: Web {
@@ -763,7 +778,11 @@ impl Host {
     }
 
     fn attach(&self, session: &str) -> Client {
-        let attachment = smol::block_on(self.threads.attach(session, PHONE)).unwrap();
+        self.attach_as(session, Wish::GoOn)
+    }
+
+    fn attach_as(&self, session: &str, wish: Wish) -> Client {
+        let attachment = smol::block_on(self.threads.attach(session, PHONE, wish)).unwrap();
         let client = Client {
             to_worker: attachment.to_worker().clone(),
             from_worker: attachment.from_worker().clone(),
@@ -1463,8 +1482,11 @@ fn a_thread_that_is_not_continued_can_be_stopped() {
 fn a_stuck_worker_does_not_hold_up_the_others(is_used: bool) {
     let home = Home::new();
     let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
-    let impatient = Duration::from_secs(2);
-    let host = Host::start_patient(
+    let impatient = Pace {
+        patience: Duration::from_secs(2),
+        ..Pace::default()
+    };
+    let host = Host::start_paced(
         store,
         &home.place,
         NetworkAccess::Host,

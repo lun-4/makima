@@ -140,16 +140,19 @@ impl Client {
         }
     }
 
-    /// Makes this connection a channel to a thread. What the thread sent already is in the reader.
+    /// Makes this connection a channel to a thread, which the user opens unless the client only
+    /// comes back to it. What the thread sent already is in the reader.
     pub fn open(
         mut self,
         machine: &str,
         thread: &str,
+        by_user: bool,
     ) -> Result<(BufReader<TcpStream>, TcpStream), ClientError> {
         self.request(ask::OpenThread {
             machine: machine.to_owned(),
             thread: thread.to_owned(),
             worker_protocol: WORKER_PROTOCOL_VERSION,
+            by_user,
         })?;
         Ok((self.reader, self.writer))
     }

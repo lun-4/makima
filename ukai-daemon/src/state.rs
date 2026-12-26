@@ -186,11 +186,14 @@ impl State {
         Ok(self.store.owned_sessions()?)
     }
 
-    /// Whether the last daemon ended in order. From here on this one did not, until [`Self::ends`].
-    pub(crate) fn begins(&self) -> Result<bool, StateError> {
-        let was_orderly = self.store.ended_in_order()?;
-        self.store.set_ended_in_order(false)?;
-        Ok(was_orderly)
+    /// Whether the last daemon ended in order, until [`Self::begins`].
+    pub(crate) fn ended_in_order(&self) -> Result<bool, StateError> {
+        Ok(self.store.ended_in_order()?)
+    }
+
+    /// From here on this one did not end in order, until [`Self::ends`].
+    pub(crate) fn begins(&self) -> Result<(), StateError> {
+        Ok(self.store.set_ended_in_order(false)?)
     }
 
     pub(crate) fn ends(&self) -> Result<(), StateError> {

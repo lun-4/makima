@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::io::BufReader;
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use makima_domain::LockExt;
@@ -71,6 +72,7 @@ impl LocalDaemon {
             machine: thread.machine,
             thread: id,
             here: Mutex::new(Some(here)),
+            was_asked: AtomicBool::new(false),
         };
         let frontend = Frontend::through(Arc::new(way), gone).map_err(|error| error.to_string())?;
         Ok(Some(DaemonThread {
@@ -97,12 +99,17 @@ struct Way {
     machine: String,
     thread: String,
     here: Mutex<Option<flume::Sender<Infallible>>>,
+    /// The user opens a thread once. After that the tab comes back by itself.
+    was_asked: AtomicBool,
 }
 
 impl Passage for Way {
     fn open(&self) -> Result<(BufReader<TcpStream>, TcpStream), String> {
         Client::connect(&self.state, CLIENT_NAME)
-            .and_then(|client| client.open(&self.machine, &self.thread))
+            .and_then(|client| {
+                let by_user = !self.was_asked.swap(true, Ordering::AcqRel);
+                client.open(&self.machine, &self.thread, by_user)
+            })
             .map_err(|error| {
                 self.here.lock_unpoisoned().take();
                 error.to_string()

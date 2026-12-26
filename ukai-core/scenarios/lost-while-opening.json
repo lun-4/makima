@@ -1,17 +1,17 @@
 {
   "about": "the link breaks before the worker answers",
-  "behaviour": ["follow-5", "link-3"],
+  "behaviour": ["follow-5", "link-3", "link-11"],
   "steps": [
     {"include": "parts/lists.json"},
     {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
     {"see": {"thread": {"link": {"state": "opening"}}}},
-    {"on": "thread", "expect": {"method": "_ukai/thread/open", "params": {"thread": "CiM7Wiw1Z99zn1uHHFCRj"}}, "as": "open"},
+    {"on": "thread", "expect": {"method": "_ukai/thread/open", "params": {"thread": "CiM7Wiw1Z99zn1uHHFCRj", "by_user": true}}, "as": "open"},
     {"on": "thread", "cut": "the machine hung up"},
     {"see": {"thread": {"link": {"state": "lost"}}}},
     {"wait": 200},
     {"on": "thread", "never": {"method": "_ukai/thread/open"}},
     {"wait": 50},
-    {"on": "thread", "expect": {"method": "_ukai/thread/open", "params": {"machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "thread": "CiM7Wiw1Z99zn1uHHFCRj"}}, "as": "open"},
+    {"on": "thread", "expect": {"method": "_ukai/thread/open", "params": {"machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "thread": "CiM7Wiw1Z99zn1uHHFCRj", "by_user": false}}, "as": "open"},
     {"on": "thread", "answer": "open", "result": null},
     {"on": "thread", "expect": {"method": "_makima/subscribe", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj"}}, "as": "sub", "without": ["params.after_ord", "params.log_version"]},
     {"on": "thread", "say": [

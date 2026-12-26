@@ -62,7 +62,7 @@ pub struct LocalDoor {
 
 impl Door for LocalDoor {
     fn open(&mut self) -> Result<(BufReader<TcpStream>, TcpStream), ClientError> {
-        Client::connect(&self.state, &self.client)?.open(&self.machine, &self.thread)
+        Client::connect(&self.state, &self.client)?.open(&self.machine, &self.thread, true)
     }
 }
 

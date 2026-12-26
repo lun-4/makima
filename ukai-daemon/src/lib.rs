@@ -32,7 +32,7 @@ pub use self::{
     state::Now,
     threads::{
         Attachment, BUSY, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, RECOVERY_PAUSE,
-        SHUTTING_DOWN, ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
+        RESTS, SHUTTING_DOWN, ThreadError, ThreadInfo, ThreadState, Threads, Wish, WorkerOptions,
     },
     web::{CONTENT_POLICY, LOGIN_LIFETIME, SERVER, WRONG_HOST, WRONG_ORIGIN},
     worker::{PATIENCE, STUCK, WorkerError},

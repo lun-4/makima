@@ -242,6 +242,8 @@ struct Thread {
     step: Step,
     connection: Option<Connection<About>>,
     lost: Option<(Time, String)>,
+    /// The user opens a thread once. After that the link comes back by itself.
+    was_asked: bool,
     pauses: Pauses,
     alive_by: Option<Time>,
     /// The link of a thread that was left ends then, if a stop is not confirmed.
@@ -287,6 +289,7 @@ impl Thread {
             step: Step::Unreachable,
             connection: None,
             lost: None,
+            was_asked: false,
             pauses: Pauses::default(),
             alive_by: None,
             stopped_by: None,
@@ -699,6 +702,7 @@ impl Thread {
                     machine: &machine.unwrap_or_default(),
                     thread: &self.id,
                     worker_protocol: PROTOCOL_VERSION,
+                    by_user: !mem::replace(&mut self.was_asked, true),
                 };
                 self.ask(turn, &Call::new(OPEN_THREAD, &of), About::Open);
             }

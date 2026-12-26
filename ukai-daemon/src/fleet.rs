@@ -28,7 +28,7 @@ use ukai_protocol::{
 };
 
 use crate::{
-    asks::{Ask, Errand, LineReader, Peers, Told, send_line},
+    asks::{Ask, Errand, LineReader, Opening, Peers, Told, send_line},
     channel::{self, Incoming, Outgoing, Pipe},
     copies::Copies,
     mesh::Mesh,
@@ -37,7 +37,7 @@ use crate::{
     server::Clients,
     starting::Starter,
     state::{State, StateError},
-    threads::{self, ThreadError, Threads},
+    threads::{self, ThreadError, Threads, Wish},
 };
 
 /// Before a node that is there and does not tell of its threads is asked again.
@@ -609,22 +609,12 @@ impl Fleet {
     }
 
     /// Opens a channel to a thread, wherever it is.
-    pub(crate) async fn open(
-        &self,
-        machine: &str,
-        thread: &str,
-        client: &str,
-        worker_protocol: u32,
-    ) -> Answer<Pipe> {
+    pub(crate) async fn open(&self, machine: &str, opening: Opening) -> Answer<Pipe> {
         let node = self.mesh.node(machine).map_err(failed)?;
         if node == self.state.node {
-            return self.open_here(thread, client, worker_protocol).await;
+            return self.open_here(&opening).await;
         }
-        let ask = Ask::Open {
-            thread: thread.to_owned(),
-            client: client.to_owned(),
-            worker_protocol,
-        };
+        let ask = Ask::Open(opening);
         let peers = self.peers.clone();
         let ByteStream { reader, writer } = smol::unblock(move || peers.open(node, &ask)).await?;
         let mut lines = LineReader::new(reader);
@@ -640,16 +630,27 @@ impl Fleet {
 
     /// The channel carries what the client and the worker say as it is, so they have to speak the
     /// same version.
-    async fn open_here(&self, thread: &str, client: &str, worker_protocol: u32) -> Answer<Pipe> {
-        if worker_protocol != WORKER_PROTOCOL_VERSION {
+    async fn open_here(&self, opening: &Opening) -> Answer<Pipe> {
+        let Opening {
+            thread,
+            client,
+            worker_protocol,
+            by_user,
+        } = opening;
+        if *worker_protocol != WORKER_PROTOCOL_VERSION {
             return Err(failed(ThreadError::OtherProtocol {
                 machine: self.state.name.clone(),
                 ours: WORKER_PROTOCOL_VERSION,
-                client: worker_protocol,
+                client: *worker_protocol,
             }));
         }
         self.starter.started(thread).await?;
-        self.threads.open(thread, client).await.map_err(failed)
+        let wish = match by_user {
+            true => Wish::GoOn,
+            false => Wish::Look,
+        };
+        let opened = self.threads.open(thread, client, wish);
+        opened.await.map_err(failed)
     }
 
     /// What a message says about where it goes, on top of what the user chose.
@@ -733,11 +734,7 @@ impl Fleet {
         let answered = match ask {
             Ask::Client => return Some((Incoming::node(reader, read), Outgoing::Node(writer))),
             Ask::Watch => self.tell(ByteStream { reader, writer }).await,
-            Ask::Open {
-                thread,
-                client,
-                worker_protocol,
-            } => match self.open_here(&thread, &client, worker_protocol).await {
+            Ask::Open(opening) => match self.open_here(&opening).await {
                 Ok(worker) => {
                     if send_line(&writer, &Ok::<_, RpcError>(())).await.is_ok() {
                         let node = Pipe {

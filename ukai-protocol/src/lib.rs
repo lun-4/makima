@@ -64,14 +64,16 @@ pub enum Refusal {
 }
 
 macro_rules! requests {
-    ($($method:literal => $name:ident { $($field:ident: $ty:ty),* $(,)? } -> $answer:ty
+    ($($method:literal => $name:ident {
+        $($(#[$meta:meta])* $field:ident: $ty:ty),* $(,)?
+    } -> $answer:ty
         $(, $mark:ident)*;)*) => {
         #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
         #[serde(tag = "method", content = "params")]
         pub enum Request {
             $(
                 #[serde(rename = $method)]
-                $name { $($field: $ty),* },
+                $name { $($(#[$meta])* $field: $ty),* },
             )*
         }
 
@@ -194,8 +196,15 @@ requests! {
     "_ukai/threads/route" => RouteMessage { message: Box<Message> } -> Route, Slow;
     // Makes the connection a channel, see above. The machine of the thread refuses a client that
     // speaks another version of the worker protocol.
-    "_ukai/thread/open" => OpenThread { machine: String, thread: String, worker_protocol: u32 }
-        -> (), Slow;
+    "_ukai/thread/open" => OpenThread {
+        machine: String,
+        thread: String,
+        worker_protocol: u32,
+        // The user opens it, and it is no client that comes back by itself. Only then a turn goes on
+        // that was given up after crashes.
+        #[serde(default)]
+        by_user: bool,
+    } -> (), Slow;
     // Of this machine without `machine`.
     "_ukai/models/list" => ListModels { machine: Option<String>, refresh: bool }
         -> Vec<ModelInfo>, Slow;
