@@ -1696,6 +1696,7 @@ impl Thread {
         };
         if let Some(request) = self.ask(turn, &prompt, about) {
             self.queue.sends(request, agent, message, Way::Sent);
+            self.queue.expanded(request, text);
         }
     }
 

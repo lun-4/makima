@@ -1,7 +1,8 @@
 //! Messages that the agent does not have yet: those on their way, and those in the worker's queue.
 //!
 //! ```text
-//! sent --> Sending -- SESSION_ADMITTED, or SESSION_SYNC for a command --> Confirmed
+//! sent --> Sending -- SESSION_INPUT has it --> listed as queued, and not once more as sent
+//!             +-- SESSION_ADMITTED, or SESSION_SYNC for a command --> Confirmed
 //!             +-- an error, link lost --> back to the composer, with the reason
 //! Confirmed -- answered: a stop or a rewind dropped it --> back to the composer
 //!       +-- answered, link lost --> gone from here
@@ -42,7 +43,11 @@ pub(crate) enum Way {
 struct Sent {
     agent: String,
     message: Message,
+    /// What the worker's queue calls it.
+    label: String,
     way: Way,
+    /// The worker's queue has it, which it says just before it confirms it.
+    is_queued: bool,
     is_confirmed: bool,
 }
 
@@ -152,11 +157,20 @@ impl Queue {
     pub(crate) fn sends(&mut self, request: i64, agent: String, message: Message, way: Way) {
         let sent = Sent {
             agent,
+            label: message.text.clone(),
             message,
             way,
+            is_queued: false,
             is_confirmed: false,
         };
         self.sent.insert(request, sent);
+    }
+
+    /// Plugins made `text` of it.
+    pub(crate) fn expanded(&mut self, request: i64, text: &str) {
+        if let Some(sent) = self.sent.get_mut(&request) {
+            text.clone_into(&mut sent.label);
+        }
     }
 
     /// The worker has it.
@@ -178,8 +192,27 @@ impl Queue {
         self.sent.remove(&request).map(|sent| sent.message)
     }
 
-    /// `SESSION_INPUT`.
+    /// `SESSION_INPUT`. A message that is listed twice, as queued and as sent, would move the others
+    /// under the finger of a user who is about to delete one.
     pub(crate) fn stands(&mut self, standing: Standing) {
+        let before = self.standings.get(&standing.agent);
+        let before = before.map_or(&[][..], |it| &it.queue);
+        let is_new = |entry: &&Queueing| before.iter().all(|it| it.id() != entry.id());
+        let listed = standing.queue.iter().filter(is_new);
+        for entry in listed.filter(|entry| entry.queued(standing.is_held).is_some()) {
+            let label = entry.label();
+            let mut sent = self.sent.values_mut();
+            let is_it = |sent: &&mut Sent| {
+                sent.way != Way::Expanding
+                    && !sent.is_queued
+                    && !sent.is_confirmed
+                    && sent.agent == standing.agent
+                    && sent.label == label
+            };
+            if let Some(sent) = sent.find(is_it) {
+                sent.is_queued = true;
+            }
+        }
         self.standings.insert(standing.agent.clone(), standing);
     }
 
@@ -224,7 +257,7 @@ impl Queue {
     /// The user took it out of the worker's queue, so it does not come back once more when its
     /// request is answered.
     pub(crate) fn taken_out(&mut self, waiting: &Waits) {
-        let is_it = |sent: &Sent| sent.is_confirmed && sent.message.text == waiting.text;
+        let is_it = |sent: &Sent| sent.is_confirmed && sent.label == waiting.text;
         let known = self.sent.iter().find(|(_, sent)| is_it(sent));
         if let Some(request) = known.map(|(request, _)| *request) {
             self.sent.remove(&request);
@@ -318,7 +351,8 @@ impl Queue {
     /// What changed of `agent`, which is on screen.
     pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
         let sending = self.sent.values();
-        let sending = sending.filter(|sent| !sent.is_confirmed && sent.agent == agent);
+        let sending =
+            sending.filter(|sent| !sent.is_queued && !sent.is_confirmed && sent.agent == agent);
         let standing = self.standings.get(agent).into_iter();
         let queued = standing.flat_map(|standing| {
             let entries = standing.queue.iter();
@@ -456,6 +490,32 @@ mod tests {
         }
         assert_eq!(queue.answered(1), Some(message(FIRST)));
         assert_eq!(queue.answered(2), None);
+    }
+
+    /// The worker has the first one of two that are the same, and did not confirm it yet.
+    #[test]
+    fn what_the_worker_has_is_not_listed_as_sent_too() {
+        let entry = |id| json!({ "id": { "submission": id }, "type": "message", "text": FIRST });
+        let stands = |queue: &mut Queue, entries: &[serde_json::Value]| {
+            let standing =
+                json!({ "agent": ROOT, "status": "running", "presentation": 3, "queue": entries });
+            queue.stands(from_str(&standing.to_string()).unwrap());
+            let mut parts = Vec::new();
+            queue.show(ROOT, &mut parts);
+            (queue.told.sending.len(), queue.told.queued.len())
+        };
+        let mut queue = Queue::default();
+        assert_eq!(stands(&mut queue, &[entry(1)]), (0, 1));
+        for request in [1, 2] {
+            queue.sends(request, ROOT.to_owned(), message("@first"), Way::Sent);
+            queue.expanded(request, FIRST);
+        }
+        assert_eq!(stands(&mut queue, &[entry(1)]), (2, 1));
+        assert_eq!(stands(&mut queue, &[entry(1), entry(2)]), (1, 2));
+        queue.confirmed(1);
+        assert_eq!(stands(&mut queue, &[entry(1), entry(2)]), (1, 2));
+        assert_eq!(stands(&mut queue, &[entry(2), entry(3)]), (0, 2));
+        assert_eq!(queue.lost().messages, [message("@first")]);
     }
 
     #[test]

@@ -125,7 +125,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 ## Queue and stop
 
-- **queue-1** Listed in the order of the worker, without what is `already_displayed`, with the words of `makima-protocol/src/queue.rs`.
+- **queue-1** Listed in the order of the worker, without what is `already_displayed`, with the words of `makima-protocol/src/queue.rs`. A message that the worker's queue has is not listed as on its way too, though the worker confirms it only after that: another row for a moment moves the others under the finger.
 - **queue-2** Delete. If it was too late, a notice says so.
 - **queue-3** Edit takes it back with its pictures, only into an empty field. *A loses the pictures.*
 - **queue-4** If the link breaks while something is taken back, it is in the field anyway: twice is better than not at all. *W may lose it.*
