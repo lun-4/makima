@@ -494,7 +494,7 @@ impl SessionJournalSnapshot {
             parent: None,
             root: None,
             rootless_history: None,
-            context_events: ContextEvents::new(),
+            context_events: ContextEvents::default(),
             seed_meta: Arc::default(),
             drafts: OrdMap::new(),
             drafts_changed: false,

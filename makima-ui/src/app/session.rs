@@ -15,7 +15,7 @@ use makima_agent::{AgentId, AgentRef, HistorySnapshot};
 use makima_domain::id::MakimaId;
 use makima_providers::estimate_message_tokens;
 use makima_storage::session_state::{StoredAgentLifecycle, StoredScopeState};
-use makima_storage::sessions::{ContextEntry, StoredPost, context_entries};
+use makima_storage::sessions::{ContextEntry, StoredPost};
 
 use crate::AppSession;
 use makima_providers::ModelSettings;
@@ -177,11 +177,11 @@ impl App {
 
     fn fork_notes(&self, agent: Option<AgentId>) -> HashMap<MakimaId, String> {
         agent
-            .and_then(|agent| context_entries(self.state.projection.context_events(), agent).ok())
+            .and_then(|agent| self.state.projection.context_events().entries(agent).ok())
             .unwrap_or_default()
             .into_iter()
             .filter_map(|entry| match entry {
-                ContextEntry::Note { id, note } => Some((id, note)),
+                ContextEntry::Note { id, note } => Some((id, note.to_owned())),
                 ContextEntry::Message { .. } => None,
             })
             .collect()

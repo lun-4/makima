@@ -159,6 +159,8 @@ History epochs are opaque identities with an order within one history namespace.
 
 Context replay applies the agent's `Msg`, `Compaction`, and `Fork` records in log order. A fork selects the context prefix ending at its target, then adds its note. An earlier branch or pre-compaction context remains selectable because the log retains those events. For the same reason the note counts as content (`SessionJournalSnapshot::has_content`), so a session rewound to its first prompt is kept and offered for resume like any other.
 
+`ContextEvents` also lists the records of each agent on their own, so a replay reads no others. What runs for every agent, as when a session opens, must not walk the whole log each time, or the cost is agents times messages.
+
 Clear-context plan approval creates a separate implementation session with a durable `ParentLink`. The root picker can follow that link as a separate navigation action. It suspends the implementation session and opens the planning session without appending a fork to either log.
 
 ### Resend

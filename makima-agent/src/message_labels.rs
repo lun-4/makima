@@ -79,7 +79,7 @@ impl MessageConfigs {
         for record in snapshot.state.iter() {
             projected.read_state(record);
         }
-        for event in snapshot.context_events() {
+        for event in snapshot.context_events().iter() {
             projected.read_event(event);
         }
         projected

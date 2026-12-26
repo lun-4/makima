@@ -1,5 +1,5 @@
 use super::*;
-use makima_storage::sessions::load_jsonl;
+use makima_storage::sessions::{context_events_read, load_jsonl};
 use test_case::test_case;
 
 #[test]
@@ -895,6 +895,33 @@ fn history_replacement_preserves_live_child_navigation() {
         row,
     ));
     assert_eq!(app.active_chat, index);
+}
+
+/// Reading the whole log for every chat would cost chats times messages.
+#[test]
+fn restore_reads_only_the_events_of_an_agent_for_its_chat() {
+    const CHILDREN: usize = 40;
+    const READS_PER_EVENT: usize = 2;
+    let mut app = test_app();
+    let root = bind_test_session_root(&mut app);
+    let children: Vec<_> = (0..CHILDREN).map(|_| AgentId::generate()).collect();
+    for &child in &children {
+        register_restored_child(&mut app, child, root, &child.to_string(), "research");
+    }
+    app.edit_session_fixture(|session| {
+        for child in &children {
+            let history = HistorySnapshot::new(vec![Message::user(POST_TEXT.into()); 2]);
+            session.adopt_subagent_history(child.to_string(), &history);
+        }
+    });
+
+    let before = context_events_read();
+    app.restore_display();
+    let read = context_events_read() - before;
+
+    let events = app.state.projection.context_events().len();
+    let expected = CHILDREN * 2..=events * READS_PER_EVENT;
+    assert!(expected.contains(&read), "{read} of {events}");
 }
 
 #[test_case(false; "main")]

@@ -19,7 +19,7 @@ use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, ParentLink, StateChange, StoredAgentConfig, StoredDelivery,
     StoredDeliveryOp, StoredModeSnapshot, StoredOptions, StoredPayload, StoredTurnOrigin,
 };
-use makima_storage::sessions::{DEFAULT_TITLE, Session, context_entries};
+use makima_storage::sessions::{DEFAULT_TITLE, Session};
 use makima_storage::test_util::test_record;
 use serde_json::json;
 use std::mem;
@@ -39,6 +39,8 @@ const SHORT_SESSION: usize = 100;
 const LONG_SESSION: usize = 5_000;
 /// The most events one node of the list holds, so the most an append copies.
 const EVENTS_PER_NODE: usize = 64;
+/// The log and the list of its agent each point to an event.
+const LISTS_PER_EVENT: usize = 2;
 
 #[test_case(false; "retained_draft")]
 #[test_case(true; "cleared_draft")]
@@ -153,8 +155,8 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
         );
         assert_eq!(view, replayed.fold().unwrap());
         assert_eq!(
-            context_entries(live.context_events(), root).unwrap(),
-            context_entries(replayed.context_events(), root).unwrap()
+            live.context_events().entries(root).unwrap(),
+            replayed.context_events().entries(root).unwrap()
         );
         assert_eq!(
             live.root_history().unwrap().ids,
@@ -674,13 +676,13 @@ fn save_under_a_held_projection_shares_the_old_events(messages: usize) {
     assert!(
         held.context_events()
             .iter()
-            .zip(current.context_events())
+            .zip(current.context_events().iter())
             .all(|(old, new)| Arc::ptr_eq(old, new))
     );
     let copied = held
         .context_events()
         .iter()
-        .filter(|event| Arc::strong_count(event) > 1)
+        .filter(|event| Arc::strong_count(event) > LISTS_PER_EVENT)
         .count();
     assert!(copied <= EVENTS_PER_NODE, "{copied} pointers copied");
 }
