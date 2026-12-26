@@ -696,7 +696,7 @@ fn record_submission(agent: &AgentRef) -> Result<(), String> {
         .and_then(|config| config.mode.plan_path())
         .ok_or(NO_PLAN_FILE_ERR)?;
     match fs::read_to_string(path) {
-        Ok(plan) if !plan.trim().is_empty() => plan_state::mark_submitted(agent, path)
+        Ok(plan) if !plan.trim().is_empty() => plan_state::mark_submitted(agent, path, &plan)
             .map_err(|error| format!("{NOT_SUBMITTED_ERR}: {error}")),
         _ => Err(format!("{NO_PLAN_ERR}: {}", path.display())),
     }

@@ -8,6 +8,7 @@ use test_case::test_case;
 /// Long enough that a second Esc always lands in the double-Esc window.
 const LONG_FLASH_MS: u64 = 3_600_000;
 const EDITED_STORED_PROMPT: &str = "a prompt from an earlier run!";
+const APPROVED_PLAN: &str = "# Plan";
 const REFINED_PLAN: &str = "# Refined plan";
 
 #[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
@@ -127,12 +128,12 @@ fn a_repeated_plan_submit_leaves_the_form_open(between: fn(&mut App, &Path), ope
     assert!(app.plan_form.is_visible());
 }
 
-#[test]
-fn a_repeated_plan_submit_keeps_the_approved_content() {
-    const APPROVED: &str = "# Plan";
+#[test_case(APPROVED_PLAN, Some(APPROVED_PLAN) ; "of_the_approved_plan")]
+#[test_case(REFINED_PLAN, None ; "of_a_plan_changed_since")]
+fn a_repeated_plan_submit_keeps_only_a_current_approval(submitted: &str, kept: Option<&str>) {
     let dir = TempDir::new().unwrap();
     let plan_path = dir.path().join("plan.md");
-    std::fs::write(&plan_path, APPROVED).unwrap();
+    std::fs::write(&plan_path, submitted).unwrap();
     let mut app = test_app();
     set_root_mode(&mut app, Mode::Plan);
     ready_root_plan(&mut app, plan_path.to_str().unwrap());
@@ -141,7 +142,7 @@ fn a_repeated_plan_submit_keeps_the_approved_content() {
         .target_agent(&app.command_target)
         .unwrap();
     let approval =
-        plan_state::approval_edit(&root, &plan_path, APPROVED.into(), Default::default());
+        plan_state::approval_edit(&root, &plan_path, APPROVED_PLAN.into(), Default::default());
     root.manager()
         .journal()
         .commit(JournalCommit {
@@ -154,7 +155,7 @@ fn a_repeated_plan_submit_keeps_the_approved_content() {
     let access = root.state_access();
     let plans = plan_state::slot(&access).unwrap().get(&access).unwrap();
     let approved = plans.value.unwrap()[&root.id()].approved.clone();
-    assert_eq!(approved.unwrap().content, APPROVED);
+    assert_eq!(approved.map(|plan| plan.content).as_deref(), kept);
 }
 
 #[test]

@@ -2519,7 +2519,7 @@ impl App {
             }
         };
         if let Some(target) = agent.cloned().or_else(|| self.focused_plan_agent())
-            && let Err(error) = makima_agent::plan_state::mark_submitted(&target, &path)
+            && let Err(error) = makima_agent::plan_state::mark_submitted(&target, &path, &content)
         {
             self.notify(Notice::error(format!("{FLASH_NOT_SUBMITTED}: {error}")));
             return vec![];
