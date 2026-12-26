@@ -886,6 +886,33 @@ fn a_daemon_whose_terminal_closes_ends_in_order() {
     assert!(daemon.wait().unwrap().success());
 }
 
+/// The shell passes the hangup on, and the kernel sends another one once the shell is gone.
+#[test]
+fn a_daemon_outlives_the_shell_of_a_closed_terminal_until_it_has_saved() {
+    let home = Home::new();
+    let (said, pid) = (home.place.0.join("said"), home.place.0.join("pid"));
+    let script = format!(
+        "sh -c 'echo $$ >{pid}; exec {PROGRAM} daemon --listen 127.0.0.1:0 --web off \
+         --relay off --no-discovery --no-local-discovery 2>{said}'\n",
+        pid = pid.display(),
+        said = said.display(),
+    );
+    let mut shell = Command::new("bash");
+    shell.args(["--norc", "--noprofile", "-i"]);
+    shell.env_clear().envs(home.place.env());
+    let (mut window, mut shell) = terminal::spawn_in_terminal(shell);
+    window.write_all(script.as_bytes()).unwrap();
+    let says = |text| fs::read_to_string(&said).is_ok_and(|said| said.contains(text));
+    poll_until("the daemon", || says("ukai daemon ready"));
+    let daemon = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+
+    drop(window);
+
+    shell.wait().unwrap();
+    poll_until("the daemon to end", || !is_running(daemon));
+    assert!(says("ukai daemon stopped"), "it was cut short");
+}
+
 /// A daemon that can be killed, with one thread that has a prompt.
 struct Doomed {
     process: Child,

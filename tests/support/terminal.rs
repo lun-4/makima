@@ -63,20 +63,8 @@ pub struct Tui {
 }
 
 impl Tui {
-    pub fn open(mut command: Command) -> Self {
-        let (terminal, inside) = open_terminal();
-        let stdio = || Stdio::from(inside.try_clone().unwrap());
-        command.stdin(stdio()).stdout(stdio()).stderr(stdio());
-        // SAFETY: both calls are async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn().unwrap();
+    pub fn open(command: Command) -> Self {
+        let (terminal, child) = spawn_in_terminal(command);
         let screen = Arc::new(Mutex::new(Vec::new()));
         let mut output = terminal.try_clone().unwrap();
         let shown = Arc::clone(&screen);
@@ -190,6 +178,23 @@ impl Drop for Tui {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Starts the leader of a new session, with a terminal that nobody reads. To close that hangs it up.
+pub fn spawn_in_terminal(mut command: Command) -> (File, Child) {
+    let (terminal, inside) = open_terminal();
+    let stdio = || Stdio::from(inside.try_clone().unwrap());
+    command.stdin(stdio()).stdout(stdio()).stderr(stdio());
+    // SAFETY: both calls are async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    (terminal, command.spawn().unwrap())
 }
 
 fn size(columns: u16) -> libc::winsize {

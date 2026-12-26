@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_signal::{Signal, Signals};
 use color_eyre::eyre::{Context, bail};
@@ -42,6 +42,7 @@ pub const DAEMON_READY_MSG: &str = "ukai daemon ready, node";
 const STOPPING_MSG: &str =
     "stopping, and saving what the threads do; press Ctrl-C again to stop at once";
 const EXIT_CUT_SHORT: i32 = 130;
+const REPEAT_AFTER: Duration = Duration::from_secs(1);
 pub const DAEMON_STOPPED_MSG: &str = "ukai daemon stopped";
 pub const NO_PROJECTS_MSG: &str = "no projects yet; add one with `makima ukai project add`";
 pub const FORGOT_MSG: &str = "forgot the project; its folders are untouched";
@@ -134,15 +135,25 @@ pub fn daemon(
     let folders = Folders { projects, config };
     run_daemon(state, listen, advertise, reach, folders, async move {
         signals.next().await;
+        let asked = Instant::now();
         say(STOPPING_MSG);
         smol::spawn(async move {
-            signals.next().await;
-            process::exit(EXIT_CUT_SHORT);
+            while let Some(signal) = signals.next().await {
+                if signal.is_ok_and(|signal| insists(signal, asked.elapsed())) {
+                    process::exit(EXIT_CUT_SHORT);
+                }
+            }
         })
         .detach();
     })?;
     say(DAEMON_STOPPED_MSG);
     Ok(())
+}
+
+/// Whether a signal is a second request, `since` the first one. A closing terminal sends SIGHUP
+/// from the kernel and from the shell, and some supervisors signal a process and then its group.
+fn insists(signal: Signal, since: Duration) -> bool {
+    signal != Signal::Hup && since >= REPEAT_AFTER
 }
 
 /// The terminal may be gone already.
