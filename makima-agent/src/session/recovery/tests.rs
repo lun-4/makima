@@ -15,8 +15,9 @@ use makima_storage::{
     StateDir, calls::CallEnd, calls::CallOp, checkpoint::CheckpointClaim,
     checkpoint::CheckpointPublication, plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION,
     plans::PlanEntry, plans::PlanSlot, session_state::StoredAgentConfig, session_state::StoredCall,
-    session_state::StoredJoinedInput, session_state::StoredTurnOrigin, sessions::encode_records,
-    sessions::journal_records, sessions::load_jsonl, store::CwdKey, store::NewSession,
+    session_state::StoredJoinedInput, session_state::StoredTurnOrigin,
+    sessions::context_events_read, sessions::encode_records, sessions::journal_records,
+    sessions::load_jsonl, store::CwdKey, store::NewSession,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -496,6 +497,68 @@ fn fixture() -> (StoredSession, AgentId, AgentId, TurnId, TurnId) {
     }
     session.meta.input_draft = Some(DRAFT.into());
     (session, root, child, root_turn, child_turn)
+}
+
+/// Reading the whole log for every agent would cost agents times messages.
+#[test]
+fn opening_reads_only_the_events_of_an_agent_for_it() {
+    const CHILDREN: usize = 40;
+    const NOTE: &str = "rewound";
+    const READS_PER_EVENT: usize = 8;
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let (mut session, _, child, ..) = fixture();
+    let mut forks = Vec::new();
+    for _ in 0..CHILDREN {
+        let seq = session.next_state_seq();
+        let mut record = session.agents()[&child].clone();
+        record.id = AgentId::generate();
+        record.transcript_key = record.id.to_string();
+        record.created_seq = seq;
+        record.updated_seq = seq;
+        let history = HistorySnapshot::new(vec![Message::user(DRAFT.into()); 2]);
+        forks.push(SessionRecord::<Message, TokenUsage, ToolOutput>::Fork {
+            agent: record.id,
+            target: Some(history.ids[0]),
+            note_id: MakimaId::generate(),
+            note: NOTE.into(),
+            conversation: ConversationState::fresh(None),
+            input_draft: None,
+            cleared_turns: Vec::new(),
+        });
+        session.push_agent_revision(seq, record.clone());
+        session.adopt_subagent_history(record.transcript_key, &history);
+    }
+    session.save(&storage).unwrap();
+    let mut log = stored_payloads(&storage, session.id)
+        .join("\n")
+        .into_bytes();
+    log.push(b'\n');
+    log.extend(encode_records(&forks).unwrap());
+
+    let before = context_events_read();
+    let loaded: StoredSession = load_jsonl(&log, CWD).unwrap();
+    let candidate = RecoveryCandidate::prepare(loaded).unwrap();
+    let read = context_events_read() - before;
+
+    let projection = candidate.journal.projection();
+    let events = projection.context_events().len();
+    assert!(read <= events * READS_PER_EVENT, "{read} of {events}");
+    for fork in &forks {
+        let SessionRecord::Fork {
+            agent,
+            target,
+            note_id,
+            ..
+        } = fork
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            *projection.histories[agent].ids,
+            [target.unwrap(), *note_id]
+        );
+    }
 }
 
 fn claim() -> CheckpointClaim {
