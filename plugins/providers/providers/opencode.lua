@@ -200,7 +200,11 @@ function M.provider(cache, member)
       end,
     }
     http.use_pool(instance, pool, function(call_ctx)
-      return (access(call_ctx, config, member, entry() or FALLBACK_ENTRY))
+      local found = access(call_ctx, config, member, entry() or FALLBACK_ENTRY)
+      if not found then
+        return nil, gated_error(id)
+      end
+      return found
     end)
     if member.usage then
       function instance.fetch_usage(call_ctx)
