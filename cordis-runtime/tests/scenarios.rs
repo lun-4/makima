@@ -373,6 +373,58 @@ fn the_next_edit_after_a_failed_cleanup_waits_for_the_release(took_over: bool, e
 }
 
 #[test]
+fn a_new_source_beside_one_that_is_stuck_is_tried_again() {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("uptime", &["clock"], &[])
+        .package("uptime-2", &["clock"], &[]);
+    host.broken_inverse.insert("uptime");
+    host.broken_init.insert("uptime-2");
+    host.compose(&[plugin("clock"), plugin("uptime")]);
+    host.runtime.reload("clock").unwrap();
+    host.settle();
+    assert_eq!(host.state("uptime"), LifecycleState::Quarantined);
+    host.compose(&[plugin("clock"), Entry::plugin("uptime", "uptime-2", 0)]);
+
+    host.broken_init.clear();
+    host.runtime.retry("uptime").unwrap();
+    host.settle();
+    assert_eq!(host.state("uptime"), LifecycleState::Active);
+}
+
+/// To try the new source again retires the old one, and its children in the same moment.
+#[test]
+fn a_child_that_goes_with_its_entry_does_not_keep_others_from_being_tried() {
+    let mut host = Host::new();
+    host.package("port", &[], &["port"])
+        .package("port-2", &[], &["port"])
+        .package("web", &[], &[]);
+    host.declarations.get_mut("port-2").unwrap().exclusive = true;
+    host.broken_init.extend(["port-2", "web"]);
+    host.compose(&[plugin("port"), plugin("web")]);
+    host.compose(&[Entry::plugin("port", "port-2", 0), plugin("web")]);
+    assert_eq!(host.serving("port", None), Some("port"));
+    let mut of_port = host.names.iter().filter(|(_, name)| *name == "port");
+    let parent = *of_port.next_back().unwrap().0;
+    host.runtime
+        .install_child(parent, "child", Declaration::default())
+        .unwrap();
+    let Some(Step::Load { activation, .. }) = host.runtime.next_step(host.now).unwrap() else {
+        panic!("the child loads");
+    };
+    let failed = Err(INIT_ERROR.to_owned());
+    host.runtime
+        .finish_load(activation, failed, host.now)
+        .unwrap();
+
+    host.broken_init.clear();
+    host.runtime.retry_failed().unwrap();
+    host.settle();
+    assert_eq!(host.serving("port", None), Some("port-2"));
+    assert_eq!(host.state("web"), LifecycleState::Active);
+}
+
+#[test]
 fn a_release_of_an_earlier_source_clears_what_it_said() {
     let mut host = Host::new();
     host.package("clock", &[], &["clock"])

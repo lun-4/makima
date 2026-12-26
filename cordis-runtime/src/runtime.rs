@@ -899,7 +899,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     }
 
     /// Gives up on a replacement that failed: the old instance keeps its place, or its source runs
-    /// again.
+    /// again. One without either is what the entry runs from then on, to be tried again.
     fn settle_failed(&mut self, entry: &str, instance: InstanceId) -> Result<(), RuntimeError> {
         let failed = matches!(
             self.graph.state(instance),
@@ -911,20 +911,25 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         if !failed {
             return Ok(());
         }
-        let Some(mut successor) = fiber
-            .successor
-            .take_if(|successor| successor.instance == instance && successor.previous.is_some())
-        else {
+        let old = fiber.current.instance;
+        let is_old_wanted = self
+            .graph
+            .intent(old)
+            .is_ok_and(|intent| intent.enabled && !intent.retired);
+        let Some(mut successor) = fiber.successor.take_if(|successor| {
+            successor.instance == instance && (successor.previous.is_some() || !is_old_wanted)
+        }) else {
             return Ok(());
         };
-        let old = fiber.current.instance;
-        if self.is_wanted(old) {
+        let Some(previous) = successor.previous.take() else {
+            fiber.current = successor;
+            self.others.insert(old, Other::leaving(entry));
+            return Ok(());
+        };
+        if is_old_wanted {
             self.others.insert(instance, Other::leaving(entry));
             return self.retire(instance);
         }
-        let Some(previous) = successor.previous.take() else {
-            return Ok(());
-        };
         self.others.insert(instance, Other::leaving(entry));
         self.others.insert(old, Other::leaving(entry));
         self.retire(instance)?;
@@ -1033,7 +1038,10 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             .map(|(instance, _)| *instance);
         let failed: Vec<InstanceId> = children
             .chain([own])
-            .filter(|instance| self.graph.state(*instance) == Ok(LifecycleState::Failed))
+            .filter(|instance| {
+                self.is_wanted(*instance)
+                    && self.graph.state(*instance) == Ok(LifecycleState::Failed)
+            })
             .collect();
         for instance in failed {
             match self.graph.request(Intent::Reload(instance)) {
@@ -1049,10 +1057,11 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         Ok(())
     }
 
-    /// [`Self::retry`] for every entry.
+    /// [`Self::retry`] for every entry. One that cannot be tried does not keep the others.
     pub fn retry_failed(&mut self) -> Result<(), RuntimeError> {
         let entries: Vec<String> = self.fibers.keys().cloned().collect();
-        entries.iter().try_for_each(|entry| self.retry(entry))
+        let tried = entries.iter().map(|entry| self.retry(entry));
+        tried.fold(Ok(()), Result::and)
     }
 
     /// Clears a quarantined entry. It stays idle until its source or the composition changes, and
