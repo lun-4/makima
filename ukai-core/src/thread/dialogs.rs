@@ -451,7 +451,8 @@ impl Dialogs {
                     LoginNotice::Unknown => return,
                 };
                 notes.push(note);
-                *url = link.or(url.take());
+                // A client opens it by itself, whatever a provider sends.
+                *url = link.filter(|link| is_page(link)).or(url.take());
                 return;
             }
             LoginNews::Done {
@@ -1081,6 +1082,12 @@ fn staged(plan: &PlanEntry) -> Option<String> {
     Some(format!("{}/{}", model.provider, model.id))
 }
 
+fn is_page(url: &str) -> bool {
+    ["http://", "https://"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -1092,6 +1099,13 @@ mod tests {
     const PATH: &str = "/plans/one.md";
     const PLAN: &str = "# A plan";
     const REASON: &str = "it does not rest";
+
+    #[test_case("https://example.com/device", true ; "a_page")]
+    #[test_case("file:///etc/passwd", false ; "a_file")]
+    #[test_case("steam://run/1", false ; "another_program")]
+    fn only_a_page_is_opened(url: &str, opens: bool) {
+        assert_eq!(is_page(url), opens);
+    }
 
     struct User {
         dialogs: Dialogs,
