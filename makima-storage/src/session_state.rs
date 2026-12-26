@@ -694,9 +694,10 @@ impl StoredScopeState {
                 input: input.clone(),
             }),
         });
+        // A stop held more than this, and that stays so.
         let hold = StateChange::InputHold {
             held: true,
-            every_origin: false,
+            every_origin: self.hold_every_origin,
         };
         start.into_iter().chain(joined).chain([hold]).collect()
     }
@@ -1278,13 +1279,32 @@ mod tests {
         ContextMeasurement, HistoryTip, MAX_PLUGIN_VALUE_BYTES, MAX_PLUGIN_VALUE_DEPTH,
         MAX_STORED_TURN_RESULTS, MeasuredTip, SessionStateView, StateChange, StateFoldError,
         StoredAgentConfig, StoredAgentRecord, StoredBackgroundCall, StoredCallResult,
-        StoredCallStatus, StoredDelivery, StoredDeliveryOp, StoredStateRecord, StoredTurnResult,
+        StoredCallStatus, StoredDelivery, StoredDeliveryOp, StoredJoinedInput, StoredScopeState,
+        StoredStateRecord, StoredTurnResult,
     };
     use makima_domain::id::{AgentId, MakimaId, TurnId};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
     use test_case::test_case;
+
+    /// Else opening a stopped thread would have the turns of plugins run.
+    #[test_case(true ; "after_a_stop")]
+    #[test_case(false ; "after_a_failed_turn")]
+    fn a_message_that_joined_does_not_weaken_the_hold(hold_every_origin: bool) {
+        let turn = TurnId::generate();
+        let input = StoredJoinedInput { input: json!({}) };
+        let scope = StoredScopeState {
+            hold_every_origin,
+            joined_inputs: [(turn, [(MakimaId::generate(), input)].into())].into(),
+            ..StoredScopeState::default()
+        };
+        let hold = scope.hold_joined_input(&turn).pop();
+        assert!(matches!(
+            hold,
+            Some(StateChange::InputHold { held: true, every_origin }) if every_origin == hold_every_origin
+        ));
+    }
 
     const SLOT: &str = "test.slot";
     fn config() -> Value {
