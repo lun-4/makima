@@ -7,7 +7,9 @@ mod call_ids;
 mod call_saver;
 mod call_scope;
 mod child_guard;
+mod gate;
 mod mailbox;
+mod running;
 mod saved_end;
 
 pub use call_feed::{Answers, CallFeed, CallRef, CallStatus, CallView};
@@ -19,5 +21,8 @@ pub use call_scope::{
     CallGuard, CallHome, CallOrigin, CallScope, CallSpec, ModelCall, MoveError, MovedBy,
 };
 pub use child_guard::ChildGuard;
+pub(crate) use gate::ToolPass;
+pub use gate::{ToolGate, ToolHold};
 pub use mailbox::{MailboxError, PreparedSessionMailbox, SessionMailbox};
+pub use running::{RunningCall, RunningCalls};
 pub use saved_end::{INTERRUPTED_TEXT, NOT_SAVED_TEXT, saved_end};

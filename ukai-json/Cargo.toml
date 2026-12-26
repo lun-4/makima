@@ -1,0 +1,15 @@
+[package]
+name = "ukai-json"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A small JSON reader for what ukai's clients get over the wire"
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }
+test-case = { workspace = true }

@@ -1,14 +1,14 @@
 use super::manager_error::ManagerError;
 #[cfg(debug_assertions)]
 use super::test_support::ManagerCheckpoint;
-use super::types::{AgentIncarnation, AgentResidency, GraphLifecycle, ShutdownReport};
+use super::types::{AgentIncarnation, AgentResidency, GraphLifecycle, LocalCancel, ShutdownReport};
 use super::work::WorkLedger;
 use super::{
     AgentManagerHandle, CapturedNodeSnapshot, DeliveryWork, GraphState, Node,
     SHUTDOWN_POLL_INTERVAL,
 };
-use crate::actor::ActorCloseCut;
 use crate::actor::calls::change;
+use crate::actor::{ActorCloseCut, ActorState};
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::{
     ActorError, ActorLifecycle, AgentActorHandle, AgentId, TurnCancellationReason, TurnId,
@@ -20,46 +20,82 @@ use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredCallOp, StoredDeliveryOp,
 };
 use std::collections::HashSet;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{info, warn};
 
 impl AgentManagerHandle {
+    /// Ends the turn of every agent as a cancel by the user does. Nothing starts
+    /// after that before the user writes again, and what waits is not lost.
+    pub fn stop_turns(&self) {
+        let agents: Vec<_> = self.lock_graph().nodes.keys().copied().collect();
+        for agent in agents {
+            // One that is not live has no turn.
+            let _ = self.cut_local(agent, |actor, state| (actor.capture_stop(state), ()));
+        }
+    }
+
     /// Cuts local work and its managed authority without closing descendants.
     pub fn local_cancel(
         &self,
         agent_id: AgentId,
         displayed: u64,
     ) -> Result<(Option<TurnId>, u64), ManagerError> {
-        let (actor, cut) = {
-            let mut graph = self.lock_graph();
-            let node = graph
-                .nodes
-                .get(&agent_id)
-                .ok_or(ManagerError::UnknownAgent(agent_id))?;
-            if !node.lifecycle.consumes_capacity() {
-                return Err(ManagerError::NonLiveAgent(agent_id));
-            }
-            let actor = node
-                .actor
-                .clone()
-                .ok_or(ManagerError::NonLiveAgent(agent_id))?;
-            let mut state = actor.inner.state.lock_unpoisoned();
-            if state.lifecycle != ActorLifecycle::Open {
-                return Err(ManagerError::NonLiveAgent(agent_id));
-            }
-            let cut = actor.capture_local_cancel(&mut state, displayed);
-            if let Some(turn_id) = cut.turn_id {
-                graph.active_turns.remove(&(agent_id, turn_id));
-                self.0.journal.revoke_state_turn(agent_id, turn_id);
-            }
-            drop(state);
-            (actor, cut)
+        let cancelled = self.cancel_by_user(agent_id, displayed)?;
+        Ok((cancelled.turn_id, cancelled.fence))
+    }
+
+    /// As [`Self::local_cancel`], for somebody who gives back what nobody else
+    /// hears of.
+    pub fn cancel_by_user(
+        &self,
+        agent_id: AgentId,
+        displayed: u64,
+    ) -> Result<LocalCancel, ManagerError> {
+        let (actor, mut cut) = self.cut_local(agent_id, |actor, state| {
+            let cut = actor.capture_local_cancel(state, displayed);
+            (cut.turn_id, cut)
+        })?;
+        let captured = LocalCancel {
+            turn_id: cut.turn_id,
+            fence: cut.fence,
+            unheard: mem::take(&mut cut.unheard),
         };
-        let captured = (cut.turn_id, cut.fence);
         actor.settle_local_cancel(cut);
         Ok(captured)
+    }
+
+    /// `capture` says which turn it ended.
+    fn cut_local<T>(
+        &self,
+        agent_id: AgentId,
+        capture: impl FnOnce(&AgentActorHandle, &mut ActorState) -> (Option<TurnId>, T),
+    ) -> Result<(AgentActorHandle, T), ManagerError> {
+        let mut graph = self.lock_graph();
+        let node = graph
+            .nodes
+            .get(&agent_id)
+            .ok_or(ManagerError::UnknownAgent(agent_id))?;
+        if !node.lifecycle.consumes_capacity() {
+            return Err(ManagerError::NonLiveAgent(agent_id));
+        }
+        let actor = node
+            .actor
+            .clone()
+            .ok_or(ManagerError::NonLiveAgent(agent_id))?;
+        let mut state = actor.inner.state.lock_unpoisoned();
+        if state.lifecycle != ActorLifecycle::Open {
+            return Err(ManagerError::NonLiveAgent(agent_id));
+        }
+        let (turn_id, cut) = capture(&actor, &mut state);
+        if let Some(turn_id) = turn_id {
+            graph.active_turns.remove(&(agent_id, turn_id));
+            self.0.journal.revoke_state_turn(agent_id, turn_id);
+        }
+        drop(state);
+        Ok((actor, cut))
     }
 
     pub fn cancel_agent(&self, agent_id: AgentId) -> Result<(), ManagerError> {

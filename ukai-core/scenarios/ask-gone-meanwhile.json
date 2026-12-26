@@ -1,0 +1,30 @@
+{
+  "about": "an ask that does not come again was settled while the link was gone",
+  "behaviour": ["asks-7"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "id": "ask-2", "method": "session/request_permission", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "toolCall": {"toolCallId": "call_1", "title": "bash echo one echo two"}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow for the rest of this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject from now on", "kind": "reject_always"}], "_meta": {"ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7Wjmrbk8ZCWNJAB3wB"}, "tool": "bash", "scopes": ["echo one", "echo two"]}}},
+      {"jsonrpc": "2.0", "id": "ask-5", "method": "_makima/question", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7WkHN7fLLE6aTi8PKe"}, "id": "call_2", "questions": [{"multiple": false, "header": "Pick", "options": [{"description": "the left one", "label": "left"}, {"description": "the right one", "label": "right"}], "question": "Which one?"}]}}
+    ]},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"wait": 250},
+    {"on": "thread", "expect": {"method": "_ukai/thread/open", "params": {"machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "thread": "CiM7Wiw1Z99zn1uHHFCRj"}}, "as": "open"},
+    {"on": "thread", "answer": "open", "result": null},
+    {"on": "thread", "expect": {"method": "_makima/subscribe", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "after_ord": 8, "log_version": 4}}, "as": "sub"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/commands/list", "params": {"commands": [{"name": "/rename", "description": "Rename the current session", "arguments": {"type": "raw", "required": true}}, {"name": "/compact", "description": "Summarize and compact conversation history", "argument_hint": "[instructions]", "arguments": {"type": "raw", "required": false, "name": "instructions"}}, {"name": "/help", "description": "Show keybindings", "arguments": {"type": "positional", "arguments": []}}, {"name": "/model", "description": "Switch model", "argument_hint": "[model] [thinking=value] [fast=true|false]", "arguments": {"type": "positional", "arguments": [{"name": "model", "kind": {"type": "model"}, "optional": true, "variadic": false, "completes": true}]}}]}},
+      {"jsonrpc": "2.0", "method": "_makima/journal/start", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "after_ord": 8}},
+      {"jsonrpc": "2.0", "method": "_makima/session/state", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "yolo": false}},
+      {"jsonrpc": "2.0", "method": "_makima/session/config", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "config": {"generation": 0, "model": {"id": {"provider": "mock", "id": "slow"}, "context_window": 128000, "thinking": "yes", "vision": false}, "settings": {"thinking": "off", "fast": false}, "workflow": false, "mode": {"id": "build", "label": "[BUILD]"}, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj"}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 1, "background_calls": 0}}
+    ]},
+    {"on": "thread", "answer": "sub", "result": {"log_version": 4, "next_ord": 9}},
+    {"on": "thread", "expect": {"method": "_makima/session/sync", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj"}}, "as": "settled"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-9", "method": "_makima/question", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7WkHN7fLLE6aTi8PKe"}, "id": "call_2", "questions": [{"multiple": false, "header": "Pick", "options": [{"description": "the left one", "label": "left"}, {"description": "the right one", "label": "right"}], "question": "Which one?"}]}}},
+    {"on": "thread", "answer": "settled", "result": null},
+    {"see": {"thread": {"link": {"state": "ready"}, "asks": [{"kind": "question"}]}}},
+    {"see": {"notices": []}}
+  ]
+}

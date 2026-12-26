@@ -9,10 +9,9 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 
 use makima_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
-use makima_agent::session::AnswerKey;
-#[cfg(test)]
-use makima_agent::{AgentId, session::AnswerRouter};
 use makima_config::ToolKey;
+use makima_domain::id::{AgentId, MakimaId};
+use makima_lua::AnswerKey;
 
 use crate::click::{ClickTarget, HitTarget};
 use crate::components::Overlay;
@@ -211,8 +210,22 @@ impl PermissionPrompt {
 
     #[cfg(test)]
     pub fn open(&mut self, tool: ToolKey, scopes: Vec<String>) {
-        let pending = AnswerRouter::default().register(AgentId::generate());
-        self.open_request(pending.key(), tool, scopes);
+        let ask = AnswerKey {
+            agent_id: AgentId::generate(),
+            ask_id: MakimaId::generate(),
+        };
+        self.open_request(ask, tool, scopes);
+    }
+
+    /// For a thread of ukai, whose core knows the ask by a name of its own.
+    pub(crate) fn of_ukai(tool: ToolKey, scopes: Vec<String>) -> Self {
+        let ask = AnswerKey {
+            agent_id: AgentId::generate(),
+            ask_id: MakimaId::generate(),
+        };
+        let mut prompt = Self::Closed;
+        prompt.open_request(ask, tool, scopes);
+        prompt
     }
 
     pub(crate) fn open_request(&mut self, ask: AnswerKey, tool: ToolKey, scopes: Vec<String>) {
@@ -242,9 +255,9 @@ impl PermissionPrompt {
         }
     }
 
-    pub(crate) fn answer_key(&self) -> Option<&AnswerKey> {
+    pub(crate) fn answer_key(&self) -> Option<AnswerKey> {
         match self {
-            Self::Open { ask, .. } => Some(ask),
+            Self::Open { ask, .. } => Some(*ask),
             Self::Closed => None,
         }
     }

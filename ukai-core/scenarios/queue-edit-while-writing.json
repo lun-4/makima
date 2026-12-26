@@ -1,0 +1,16 @@
+{
+  "about": "what was written while a message came back stays, and nothing is lost",
+  "behaviour": ["queue-3", "send-5"],
+  "taste": "or it stays in the notice, as in the terminal",
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits", "goes_in": "next_step"}, {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}], "background_calls": 0}}},
+    {"see": {"thread": {"waiting": [{"text": "first waits", "goes_in": "Goes in at the next step"}, {"text": "second waits"}]}}},
+    {"user": "edit_queued", "entry": {"submission": 4}},
+    {"on": "thread", "expect": {"method": "_makima/queue/remove", "params": {"id": {"submission": 4}}}, "as": "gone"},
+    {"user": "type", "text": "new"},
+    {"on": "thread", "answer": "gone", "result": {"removed": {"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits"}}},
+    {"see": {"thread": {"draft": {"text": "first waits\n\nnew"}}}}
+  ]
+}

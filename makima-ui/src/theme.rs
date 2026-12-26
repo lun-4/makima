@@ -4,8 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
+use makima_lua::parse_hex_color;
 use makima_storage::StateDir;
 use makima_storage::ordered_saves::OrderedSaves;
+use makima_storage::theme::persist_theme_name;
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 use syntect::highlighting::{
@@ -13,6 +15,7 @@ use syntect::highlighting::{
 };
 
 const DEFAULT_THEME: &str = "makima";
+const THEME_NOT_SAVED: &str = "failed to persist theme name";
 /// How far `status_yolo` fades the error colour toward the background.
 const YOLO_DIM_FACTOR: f32 = 0.15;
 const RESERVED_KEYS: &[&str] = &["palette", "ui", "inherits"];
@@ -188,7 +191,7 @@ pub(crate) trait ThemesProvider: Send + Sync {
     fn persisted_name(&self) -> Option<String>;
     /// Remember the active theme in memory, without writing to disk.
     fn select(&self, name: &str);
-    /// Remember the active theme and persist it.
+    /// Remember the active theme and store its name off the calling thread.
     fn persist(&self, name: &str);
     /// Install `name` as the active theme and advance [`Self::generation`].
     fn install(&self, name: &str) -> Result<(), String>;
@@ -229,8 +232,8 @@ pub(crate) fn default_provider() -> &'static Arc<DiskThemesProvider> {
     &DEFAULT_PROVIDER
 }
 
-/// Today's behaviour, parameterised: the config themes root and the app's
-/// `StateDir`.
+/// The theme files are this client's, because they describe its terminal. So
+/// is the store that keeps the picked name.
 pub(crate) struct DiskThemesProvider {
     storage: Option<StateDir>,
     themes_root: PathBuf,
@@ -238,6 +241,7 @@ pub(crate) struct DiskThemesProvider {
     /// The saved name, read from the store once (at startup, by the first
     /// theme) and kept current by `persist`, so the UI loop never reads it.
     persisted: Mutex<Option<Option<String>>>,
+    /// Quick picks land in the order they were made.
     saves: OrderedSaves,
 }
 
@@ -325,11 +329,15 @@ impl ThemesProvider for DiskThemesProvider {
     fn persist(&self, name: &str) {
         self.select(name);
         *self.persisted.lock().unwrap() = Some(Some(name.to_owned()));
-        if let Some(dir) = self.storage.clone() {
-            let name = name.to_owned();
-            self.saves
-                .queue(move || makima_storage::theme::persist_theme_name(&dir, &name));
-        }
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        let name = name.to_owned();
+        self.saves.queue(move || {
+            if let Err(error) = persist_theme_name(&storage, &name) {
+                tracing::warn!(%error, "{THEME_NOT_SAVED}");
+            }
+        });
     }
 
     fn install(&self, name: &str) -> Result<(), String> {
@@ -434,86 +442,90 @@ pub(crate) fn theme_test_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub fn style_by_name(name: &str) -> Style {
-    let t = current();
-    match name {
-        "dim" | "tool_dim" => t.tool_dim,
-        "status_dim" => t.status_dim,
-        "path" | "tool_path" => t.tool_path,
-        "tool" => t.tool,
-        "tool_prefix" => t.tool_prefix,
-        "tool_success" => t.tool_success,
-        "tool_error" => t.tool_error,
-        "tool_annotation" => t.tool_annotation,
-        "spinner" => t.spinner,
-        "error" => t.error,
-        "bold" => t.bold,
-        "italic" => t.italic,
-        "bold_italic" => t.bold_italic,
-        "inline_code" => t.inline_code,
-        "strikethrough" => t.strikethrough,
-        "heading" => t.heading,
-        "list_marker" => t.list_marker,
-        "link" => t.link,
-        "link_target" => t.tool_dim,
-        "horizontal_rule" => t.horizontal_rule,
-        "code_gutter" => t.code_gutter,
-        "quote_bar" => t.quote_bar(),
-        "table_border" => t.table_border,
-        "keyword" | "index_keyword" => t.index_keyword,
-        "section" | "index_section" => t.index_section,
-        "line_nr" | "index_line_nr" => t.index_line_nr,
-        "diff_old" => t.diff_old,
-        "diff_new" => t.diff_new,
-        "item" => t.item,
-        "item_desc" => t.item_desc,
-        "item_selected" | "selected" => t.item_selected,
-        "item_match" | "match" => t.item_match,
-        "item_match_selected" | "match_selected" => t.item_match_selected,
-        "cursor" => t.cursor,
-        "cursor_unfocused" => t.cursor_unfocused,
-        "foreground" => Style::new().fg(t.foreground),
-        "accent" => t.accent,
-        "active" => t.active,
-        "keybind_key" => t.keybind_key,
-        "keybind_desc" => t.keybind_desc,
-        "keybind_section" => t.keybind_section,
-        "success" | "todo_completed" => t.todo_completed,
-        "warning" | "todo_in_progress" => t.todo_in_progress,
-        "todo_pending" | "pending" => t.todo_pending,
-        "todo_cancelled" | "cancelled" => t.todo_cancelled,
-        "status_notice" => t.status_notice,
-        "status_retry_error" => t.status_retry_error,
-        "status_retry_info" => t.status_retry_info,
-        "status_yolo" => dim_style(t.error, YOLO_DIM_FACTOR),
-        "mode_bash" => mode_label_style(t.mode_bash),
-        "mode_build" => mode_label_style(t.mode_build),
-        "mode_plan" => mode_label_style(t.mode_plan),
-        "mode_custom" => mode_label_style(t.mode_custom),
-        "completion.file" | "completion_file" => {
-            t.completion_kinds.get("file").copied().unwrap_or(t.item)
+    current().style(name)
+}
+
+impl Theme {
+    /// The theme that makima comes with.
+    pub(crate) fn bundled_default() -> Result<Self, String> {
+        load_bundled(DEFAULT_THEME)
+    }
+
+    pub(crate) fn style(&self, name: &str) -> Style {
+        let t = self;
+        match name {
+            "dim" | "tool_dim" => t.tool_dim,
+            "status_dim" => t.status_dim,
+            "path" | "tool_path" => t.tool_path,
+            "tool" => t.tool,
+            "tool_prefix" => t.tool_prefix,
+            "tool_success" => t.tool_success,
+            "tool_error" => t.tool_error,
+            "tool_annotation" => t.tool_annotation,
+            "spinner" => t.spinner,
+            "error" => t.error,
+            "bold" => t.bold,
+            "italic" => t.italic,
+            "bold_italic" => t.bold_italic,
+            "inline_code" => t.inline_code,
+            "strikethrough" => t.strikethrough,
+            "heading" => t.heading,
+            "list_marker" => t.list_marker,
+            "link" => t.link,
+            "link_target" => t.tool_dim,
+            "horizontal_rule" => t.horizontal_rule,
+            "code_gutter" => t.code_gutter,
+            "quote_bar" => t.quote_bar(),
+            "table_border" => t.table_border,
+            "keyword" | "index_keyword" => t.index_keyword,
+            "section" | "index_section" => t.index_section,
+            "line_nr" | "index_line_nr" => t.index_line_nr,
+            "diff_old" => t.diff_old,
+            "diff_new" => t.diff_new,
+            "item" => t.item,
+            "item_desc" => t.item_desc,
+            "item_selected" | "selected" => t.item_selected,
+            "item_match" | "match" => t.item_match,
+            "item_match_selected" | "match_selected" => t.item_match_selected,
+            "cursor" => t.cursor,
+            "cursor_unfocused" => t.cursor_unfocused,
+            "foreground" => Style::new().fg(t.foreground),
+            "accent" => t.accent,
+            "active" => t.active,
+            "keybind_key" => t.keybind_key,
+            "keybind_desc" => t.keybind_desc,
+            "keybind_section" => t.keybind_section,
+            "success" | "todo_completed" => t.todo_completed,
+            "warning" | "todo_in_progress" => t.todo_in_progress,
+            "todo_pending" | "pending" => t.todo_pending,
+            "todo_cancelled" | "cancelled" => t.todo_cancelled,
+            "status_notice" => t.status_notice,
+            "status_retry_error" => t.status_retry_error,
+            "status_retry_info" => t.status_retry_info,
+            "status_yolo" => dim_style(t.error, YOLO_DIM_FACTOR),
+            "mode_bash" => mode_label_style(t.mode_bash),
+            "mode_build" => mode_label_style(t.mode_build),
+            "mode_plan" => mode_label_style(t.mode_plan),
+            "mode_custom" => mode_label_style(t.mode_custom),
+            "completion.file" | "completion_file" => {
+                t.completion_kinds.get("file").copied().unwrap_or(t.item)
+            }
+            "completion.skill" | "completion_skill" => {
+                t.completion_kinds.get("skill").copied().unwrap_or(t.item)
+            }
+            "completion.subagent" | "completion_subagent" => t
+                .completion_kinds
+                .get("subagent")
+                .copied()
+                .unwrap_or(t.item),
+            "completion.model" | "completion_model" => {
+                t.completion_kinds.get("model").copied().unwrap_or(t.item)
+            }
+            _ if let Some((r, g, b)) = parse_hex_color(name) => {
+                Style::new().fg(Color::Rgb(r, g, b))
+            }
+            _ => Style::default(),
         }
-        "completion.skill" | "completion_skill" => {
-            t.completion_kinds.get("skill").copied().unwrap_or(t.item)
-        }
-        "completion.subagent" | "completion_subagent" => t
-            .completion_kinds
-            .get("subagent")
-            .copied()
-            .unwrap_or(t.item),
-        "completion.model" | "completion_model" => {
-            t.completion_kinds.get("model").copied().unwrap_or(t.item)
-        }
-        _ if let Some(hex) = name.strip_prefix('#')
-            && hex.len() == 6
-            && let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            ) =>
-        {
-            Style::new().fg(Color::Rgb(r, g, b))
-        }
-        _ => Style::default(),
     }
 }
 
@@ -624,19 +636,8 @@ fn helix_to_textmate_scope(key: &str) -> &str {
     key
 }
 
-fn parse_hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
-    let hex = s.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some((r, g, b))
-}
-
 fn parse_hex(s: &str) -> Option<Color> {
-    let (r, g, b) = parse_hex_rgb(s)?;
+    let (r, g, b) = parse_hex_color(s)?;
     Some(Color::Rgb(r, g, b))
 }
 
@@ -646,7 +647,7 @@ fn parse_syn_color(s: &str, palette: &HashMap<String, String>) -> Option<SynColo
     } else {
         palette.get(s)?.as_str()
     };
-    let (r, g, b) = parse_hex_rgb(resolved)?;
+    let (r, g, b) = parse_hex_color(resolved)?;
     Some(SynColor { r, g, b, a: 0xFF })
 }
 
@@ -1881,7 +1882,7 @@ background = \"#000000\"
         const SAVED: &str = "gruvbox";
         let (_tmp, p) = disk_provider_fixture();
         let dir = p.storage.clone().unwrap();
-        makima_storage::theme::persist_theme_name(&dir, SAVED);
+        makima_storage::theme::persist_theme_name(&dir, SAVED).unwrap();
         install(
             &dir,
             Arc::new(GateStore::new(dir.store().unwrap(), |_| Ok(()))),

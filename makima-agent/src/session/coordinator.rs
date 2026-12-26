@@ -760,14 +760,16 @@ impl SessionCoordinatorHandle {
             .ok_or(SessionCoordinatorError::StaleSession(session_id))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn rebind_checkpoint_writer(
         &self,
         checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>>,
-    ) -> Result<(), SessionCoordinatorError> {
+    ) -> Result<Arc<dyn CheckpointWriter<SessionCheckpoint>>, SessionCoordinatorError> {
         self.ensure_live()?;
-        *self.read.checkpoint.lock_unpoisoned() = checkpoint;
-        Ok(())
+        Ok(std::mem::replace(
+            &mut *self.read.checkpoint.lock_unpoisoned(),
+            checkpoint,
+        ))
     }
 
     pub fn read(&self) -> SessionReadHandle {
@@ -1582,23 +1584,6 @@ impl PreparedSessionCoordinator {
     }
 
     pub fn activate(self) -> Result<SessionCoordinatorHandle, SessionCoordinatorError> {
-        self.activate_inner(None)
-    }
-
-    pub fn activate_replacing(
-        self,
-        current: &SessionCoordinatorHandle,
-    ) -> Result<SessionCoordinatorHandle, SessionCoordinatorError> {
-        if self.handle.session_id != current.session_id {
-            return Err(SessionCoordinatorError::StaleSession(current.session_id));
-        }
-        self.activate_inner(Some(current.generation))
-    }
-
-    fn activate_inner(
-        self,
-        replaced_generation: Option<u64>,
-    ) -> Result<SessionCoordinatorHandle, SessionCoordinatorError> {
         let Self {
             handle,
             catalog_revision,
@@ -1606,22 +1591,12 @@ impl PreparedSessionCoordinator {
             rx,
         } = self;
         let mut directory = DIRECTORY.lock_unpoisoned();
-        let retired = match (directory.get(&handle.session_id), replaced_generation) {
-            (None, None) => None,
-            (Some(entry), Some(generation)) if entry.handle.generation == generation => {
-                Some(entry.handle.clone())
-            }
-            (Some(_), None) => {
-                return Err(SessionCoordinatorError::DuplicateSession(handle.session_id));
-            }
-            _ => return Err(SessionCoordinatorError::StaleSession(handle.session_id)),
-        };
+        if directory.contains_key(&handle.session_id) {
+            return Err(SessionCoordinatorError::DuplicateSession(handle.session_id));
+        }
         let mut catalog_state = handle.catalog.state.lock_unpoisoned();
         if catalog_revision != catalog_state.revision {
             reconcile_options(&handle.read.options, &catalog_state.definitions)?;
-        }
-        if let Some(entry) = directory.get(&handle.session_id) {
-            entry.handle.publication_lifetime.cancel();
         }
         directory.insert(
             handle.session_id,
@@ -1640,10 +1615,6 @@ impl PreparedSessionCoordinator {
         drop(catalog_state);
         drop(directory);
         smol::spawn(run(handle.clone(), rx)).detach();
-        if let Some(retired) = retired {
-            let (reply, _) = flume::bounded(1);
-            let _ = retired.tx.try_send(Operation::Close { reply });
-        }
         Ok(handle)
     }
 }

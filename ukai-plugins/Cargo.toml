@@ -1,0 +1,21 @@
+[package]
+name = "ukai-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "ukai's contracts, its bundled plugins, and the composition that ukai.luau changes"
+license.workspace = true
+
+[dependencies]
+cordis-runtime = { workspace = true }
+include_dir = { workspace = true }
+luau-check = { workspace = true }
+makima-storage = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ukai-lua = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+test-case = { workspace = true }

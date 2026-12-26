@@ -11,9 +11,8 @@ use makima_domain::{
 use makima_providers::{Message, TokenUsage};
 use makima_storage::{
     session_state::ParentLink, sessions::ContextEntry, sessions::RetainedMessage,
-    sessions::SessionRecord, sessions::context_entries, sessions::next_epoch,
+    sessions::SessionRecord, sessions::context_entries,
 };
-use serde::Deserialize;
 use std::{collections::HashSet, sync::Arc};
 use thiserror::Error;
 use tracing::warn;
@@ -233,27 +232,8 @@ impl RewindGuard {
             .map_err(|error| RewindError::Context(error.to_string()))?;
         let mut events = self.journal.context_events();
         events.push_back(Arc::clone(&event));
-        let entries = events
-            .entries(agent)
+        let history = HistorySnapshot::forked(&events, agent, conversation)
             .map_err(|error| RewindError::Context(error.to_string()))?;
-        let mut messages = Vec::new();
-        let mut ids = Vec::new();
-        for entry in entries {
-            ids.push(entry.id());
-            messages.push(match entry {
-                ContextEntry::Message { d, .. } => Message::deserialize(d)
-                    .map_err(|error| RewindError::Context(error.to_string()))?,
-                ContextEntry::Note { note, .. } => Message::observation(note.to_owned()),
-            });
-        }
-        let mut history = self.idle.rewind_history();
-        history.epoch = next_epoch();
-        history.messages = Arc::new(messages);
-        history.ids = Arc::new(ids);
-        history.compacted = false;
-        history.covered = None;
-        history.retained = Arc::default();
-        history.conversation = Some(conversation);
         let prepared = self
             .journal
             .prepare(JournalCommit {
@@ -276,6 +256,7 @@ impl RewindGuard {
         prepared.install_fork(agent, event)?;
         self.idle.install_rewind(history.clone());
         for turn in cleared_turns {
+            actor.mark_dropped(turn);
             if let Err(error) = actor.remove(turn) {
                 warn!(%turn, %error, "rewind could not remove a cleared turn");
             }

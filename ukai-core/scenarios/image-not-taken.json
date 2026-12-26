@@ -1,0 +1,11 @@
+{
+  "about": "a model that takes no images gets none",
+  "behaviour": ["image-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "attach", "image": {"name": "one.png", "type": "image/png", "data": "iVBORw0KGgo="}},
+    {"see": {"thread": {"draft": {"pictures": 0}}}},
+    {"see": {"notices": [{"text": {"has": "images"}, "is_error": true}]}}
+  ]
+}

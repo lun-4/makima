@@ -893,16 +893,15 @@ impl UserData for LuaCtx {
             };
             try_pair!(this.validate_origin(lua));
             let mode = match agent.question_mode {
-                QuestionMode::Tui => "tui",
                 QuestionMode::Elicitation => "elicitation",
                 QuestionMode::Headless => "headless",
             };
             Ok((Some(lua.create_string(mode)?), None))
         });
 
-        // Asks the host for structured input (ACP `elicitation/create` form).
-        // Only available when the run was spawned with elicitation support;
-        // otherwise answers `(nil, err)` so the caller can fail gracefully.
+        // Asks whoever is attached to the session for structured input: a form
+        // in the TUI, an `elicitation/create` form over ACP. Only available
+        // when the run was spawned with somebody to ask; otherwise answers `(nil, err)` so the caller can fail gracefully.
         methods.add_async_method("ask", |lua, this, questions: LuaValue| async move {
             let Some(agent) = this.agent().cloned() else {
                 return Ok(this.cap_err_pair("ask"));

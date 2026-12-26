@@ -1,4 +1,6 @@
 use super::*;
+use crate::components::SessionReplacementKind;
+use makima_agent::journal::Draft;
 use makima_storage::sessions::{context_events_read, load_jsonl};
 use test_case::test_case;
 
@@ -203,9 +205,9 @@ fn resumed_compacted_session_shows_only_the_checkpoint() {
             ])
         });
     });
-    app.session_fixture().save(&app.storage).unwrap();
-    let loaded = AppSession::load(app.session_projection().id, &app.storage).unwrap();
-    let mut resumed = build_app(app.storage.clone(), None);
+    app.session_fixture().save(&app.storage()).unwrap();
+    let loaded = AppSession::load(app.session_projection().id, &app.storage()).unwrap();
+    let mut resumed = build_app(app.storage(), None);
     resumed.apply_loaded_session(loaded, &test_model());
     let screen = rendered(&mut resumed);
     assert!(screen.contains(CHECKPOINT_SUMMARY), "{screen}");
@@ -474,7 +476,7 @@ fn restored_notice_keeps_durable_target(nested: bool, missing: bool) {
 #[test]
 fn unmatched_completion_items_keep_session_until_dismissal() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let registry = makima_commands::CommandRegistry::new();
     let _producer = register_test_lua_command(
         &registry,
@@ -510,14 +512,14 @@ fn unmatched_completion_items_keep_session_until_dismissal() {
         "completion result was not applied",
     );
 
-    assert!(app.command_palette.completion_session_id().is_some());
+    assert!(app.command_palette.completion_id().is_some());
     assert_eq!(
         probe.try_finish_command_argument_lifecycle(NO_COMMAND_WINDOW),
         None
     );
 
     app.update(Msg::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-    assert!(app.command_palette.completion_session_id().is_none());
+    assert!(app.command_palette.completion_id().is_none());
     assert_eq!(
         probe.try_finish_command_argument_lifecycle(SETTLE_TIMEOUT),
         Some(("cancel", None, true))
@@ -560,7 +562,7 @@ fn session_switch_cancels_completion_lifecycle_once() {
 #[test]
 fn reset_session_request_defers_autocmd_and_names_ended_session() {
     let mut app = test_app();
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
     let ended_id = app.session_projection().id;
 
@@ -568,14 +570,10 @@ fn reset_session_request_defers_autocmd_and_names_ended_session() {
 
     assert!(probe.try_recv_autocmd().is_none());
     assert_eq!(app.session_projection().id, ended_id);
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
-    assert_eq!(
-        request.kind,
-        crate::components::SessionReplacementKind::Reset { ended_id }
-    );
-    assert_ne!(request.session.id, ended_id);
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Reset)]
+    ));
 }
 
 #[test]
@@ -638,7 +636,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
     }
     app.update(Msg::Key(kb::TASKS.to_key_event()));
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.active_chat, 1);
     assert!(app.active_subagent_closed());
     let main_messages = app.chats[0].message_count();
@@ -648,7 +646,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
                 .is_empty()
         );
     }
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(app.input_box.buffer.value(), INPUT);
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.chats[0].message_count(), main_messages);
@@ -659,7 +657,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
     ));
     const SHELL_INPUT: &str = "!pwd";
     app.input_box.set_input(SHELL_INPUT.into());
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(app.input_box.buffer.value(), SHELL_INPUT);
 }
 
@@ -788,19 +786,27 @@ fn observation_history_does_not_set_the_session_title() {
 fn restore_resumed_session_keeps_recovered_draft_inactive() {
     const DRAFT: &str = "q1\n\nq2";
     let mut app = test_app();
-    app.journal().unwrap().set_draft(None, Some(DRAFT.into()));
+    app.journal().unwrap().set_draft(
+        makima_domain::id::MakimaId::generate(),
+        None,
+        Some(DRAFT.into()),
+        None,
+    );
 
     app.restore_resumed_session();
     assert!(app.queue.is_empty());
     assert_eq!(app.input_box.buffer.value(), DRAFT);
 
-    assert_eq!(app.session_projection().draft(None), Some(DRAFT));
+    assert_eq!(
+        app.session_projection().draft(None).map(Draft::text),
+        Some(DRAFT)
+    );
 }
 
 #[test]
 fn startup_session_picker_emits_plugin_request() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let app = build_app_with_handle(dir.clone(), None, handle);
 
     app.open_startup_session_picker();

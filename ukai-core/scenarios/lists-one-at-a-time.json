@@ -1,0 +1,21 @@
+{
+  "about": "changes that come while a list is asked for make one more request, after the answer",
+  "behaviour": ["lists-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"on": "main", "say": {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "threads_changed"}}},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "one"},
+    {"on": "main", "say": [
+      {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "threads_changed"}},
+      {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "threads_changed"}},
+      {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "threads_changed"}}
+    ]},
+    {"on": "main", "never": {"method": "_ukai/threads/list"}},
+    {"on": "main", "answer": "one", "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "project": null, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj", "title": "New session", "updated_at": 1798140965, "state": {"state": "working"}, "attached": 0, "jobs": 0, "online": true, "folder_missing": false}]},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "two"},
+    {"on": "main", "never": {"method": "_ukai/threads/list"}},
+    {"on": "main", "answer": "two", "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "project": null, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj", "title": "New session", "updated_at": 1798140965, "state": {"state": "idle"}, "attached": 0, "jobs": 0, "online": true, "folder_missing": false}]},
+    {"on": "main", "never": {"method": "_ukai/threads/list"}},
+    {"see": {"threads": [{"state": "idle"}]}}
+  ]
+}

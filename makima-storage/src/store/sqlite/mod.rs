@@ -10,6 +10,8 @@ mod journal;
 mod migrations;
 mod spending;
 mod state;
+mod ukai;
+mod upgrade;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -31,6 +33,7 @@ use self::journal::{
 };
 pub use self::spending::read_spending;
 pub(crate) use self::state::StateTx;
+pub use self::ukai::{OwnedSession, UkaiStore};
 use crate::lock::Lock;
 use crate::offload_cleanup::Root;
 use crate::plugin_session::PLUGIN_STATE_DIR;
@@ -162,6 +165,11 @@ fn unleased(
 #[cfg(test)]
 pub(crate) type ChunkHook = Box<dyn FnMut() + Send>;
 
+/// The newest `makima.db` schema this build can use.
+pub fn supported_schema() -> u32 {
+    migrations::version_after(migrations::MIGRATIONS)
+}
+
 pub struct SqliteStore {
     root: PathBuf,
     clock: Clock,
@@ -174,6 +182,8 @@ pub struct SqliteStore {
     /// Fails every rewrite step while set, as a failing disk would.
     #[cfg(any(test, feature = "test-support"))]
     rewrite_fault: Mutex<Option<StoreError>>,
+    #[cfg(any(test, feature = "test-support"))]
+    claim_fault: Mutex<Option<StoreError>>,
     #[cfg(test)]
     durable_hook: Mutex<Option<ChunkHook>>,
     /// The `synchronous` level each durable commit ran at.
@@ -181,9 +191,27 @@ pub struct SqliteStore {
     durable_commits: Mutex<Vec<i64>>,
 }
 
+/// The database, what it was before an upgrade, and what was imported into it.
+fn keep_sessions_private(root: &Path, database: &Path) -> Result<(), StoreError> {
+    ukai::keep_files_private(database)?;
+    let archive = root.join(SESSIONS_DIR).join(ARCHIVE_DIR);
+    let paths = upgrade::snapshots(database).into_iter().chain([archive]);
+    paths.into_iter().try_for_each(|path| {
+        let metadata = fs::symlink_metadata(&path);
+        ukai::close_to_others(&path, metadata)
+    })
+}
+
 impl SqliteStore {
     pub fn open(root: &Path) -> Result<Self, StoreError> {
         Self::open_with_clock(root, system_clock())
+    }
+
+    /// Marks the file as migrated by a newer makima.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pretend_newer_schema(&self) -> Result<(), StoreError> {
+        let conn = self.write.lock_unpoisoned();
+        Ok(conn.pragma_update(None, "user_version", supported_schema() + 1)?)
     }
 
     /// Opens or creates `makima.db` under `root`, brings it to this build's
@@ -191,8 +219,13 @@ impl SqliteStore {
     pub fn open_with_clock(root: &Path, clock: Clock) -> Result<Self, StoreError> {
         fs::create_dir_all(root)?;
         let path = root.join(DB_FILE);
+        ukai::create_private_file(&path)?;
+        // Everything that was ever said is in there, and what tools printed.
+        if let Err(error) = keep_sessions_private(root, &path) {
+            warn!(%error, "other users may read the sessions");
+        }
         let mut write = connection::open(&path, Role::Write)?;
-        migrations::migrate(&mut write)?;
+        migrations::migrate(&mut write, migrations::MIGRATIONS)?;
         let store = Self {
             root: root.to_path_buf(),
             clock,
@@ -204,6 +237,8 @@ impl SqliteStore {
             chunk_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             rewrite_fault: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            claim_fault: Mutex::new(None),
             #[cfg(test)]
             durable_hook: Mutex::new(None),
             #[cfg(test)]
@@ -281,6 +316,10 @@ impl SqliteStore {
         previous: Option<&LeaseToken>,
         holder: &str,
     ) -> Result<Option<LeaseToken>, StoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(error) = self.claim_fault.lock_unpoisoned().clone() {
+            return Err(error);
+        }
         self.finish_if_rewriting(session_id)?;
         self.write(|tx| journal::claim(tx, session_id, pid, previous, holder, self.now()))
     }
@@ -298,6 +337,12 @@ impl SqliteStore {
             journal::claim(tx, session_id, pid, None, LOCAL_HOLDER, self.now())?
                 .ok_or(StoreError::OpenElsewhere)
         })
+    }
+
+    /// Whether nobody released the session, however old its lease is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_lease(&self, session_id: &str) -> Result<bool, StoreError> {
+        Ok(journal::lease_row(&self.read()?, session_id)?.is_some())
     }
 
     /// `release` of a lease only while `holder` claimed it last.
@@ -488,6 +533,25 @@ impl SqliteStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_rewrite_steps(&self, error: Option<StoreError>) {
         *self.rewrite_fault.lock_unpoisoned() = error;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_claims(&self, error: Option<StoreError>) {
+        *self.claim_fault.lock_unpoisoned() = error;
+    }
+
+    /// Whether every attempt to save a record with `text` fails from now on, whoever makes it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_saving(&self, text: &str, fails: bool) -> Result<(), StoreError> {
+        let sql = match fails {
+            true => format!(
+                "CREATE TRIGGER out_of_order BEFORE INSERT ON records
+                 WHEN instr(NEW.payload, '{text}')
+                 BEGIN SELECT RAISE(ABORT, 'out of order'); END"
+            ),
+            false => "DROP TRIGGER out_of_order".to_owned(),
+        };
+        self.write(|tx| Ok(tx.execute_batch(&sql)?))
     }
 
     /// Runs a begun rewrite to its end in chunk transactions.
@@ -681,6 +745,10 @@ impl Store for SqliteStore {
     fn latest(&self, cwd: &CwdKey) -> Result<Option<String>, StoreError> {
         self.finish_stale_rewrites()?;
         journal::latest(&self.read()?, cwd)
+    }
+
+    fn schema_version(&self) -> Result<u32, StoreError> {
+        Ok(migrations::user_version(&self.read()?)?)
     }
 
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {

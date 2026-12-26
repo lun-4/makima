@@ -1,0 +1,15 @@
+{
+  "about": "an editor that returned at once writes into the file later",
+  "behaviour": ["editor-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 1, "method": "_makima/ui/action", "params": {"type": "open_editor", "edit": "CiM73hctC74tVpBE38bvV", "path": "/tmp/note.txt", "file_name": "note.txt", "content": "before"}}},
+    {"user": "touch", "surface": "editor", "id": 1, "event": {"type": "save"}},
+    {"on": "thread", "expect": {"id": 1, "result": {}}},
+    {"user": "touch", "surface": "editor", "id": 1, "event": {"type": "late", "text": "after"}},
+    {"on": "thread", "expect": {"method": "_makima/ui/editor/save", "params": {"edit": "CiM73hctC74tVpBE38bvV", "content": "after"}}, "as": "save"},
+    {"on": "thread", "answer": "save", "result": null},
+    {"see": {"notices": [{"text": "/tmp/note.txt has now what you wrote after your editor returned", "is_error": false}]}}
+  ]
+}

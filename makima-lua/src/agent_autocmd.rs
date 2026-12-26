@@ -1,11 +1,19 @@
 //! One place that turns agent events into autocmds. Lifecycle and compaction
-//! events come from the graph itself ([`observe`]), tool events from the
-//! envelopes a frontend reads ([`dispatch`]), so a plugin sees the same events
-//! for every agent, children included, whichever way makima was started.
+//! events come from the graph itself, tool events from the session's stream,
+//! so a plugin sees the same events for every agent, children included,
+//! whichever way makima was started. [`observe`] merges the two for a session
+//! with a frontend; a headless run reads its stream itself and calls
+//! [`dispatch`].
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
+
+use futures_lite::future::or;
+use makima_agent::manager::GraphEvents;
+use makima_agent::session::{SessionEvent, SessionSubscription};
 use makima_agent::{
-    ActorEvent, AgentEvent, AgentManagerHandle, AgentRef, Answers, CallRef, DoneReason, Envelope,
-    TurnOutcome,
+    ActorEvent, AgentEvent, AgentId, AgentManagerHandle, AgentRef, Answers, CallRef, DoneReason,
+    Envelope, TurnId, TurnOutcome,
 };
 use serde_json::{Value, json};
 
@@ -15,6 +23,7 @@ use crate::EventHandle;
 use crate::api::agent::{origin_json, result_json, selection_json};
 use crate::runtime::{HostId, Request, RequestTx};
 use crate::session_snapshot::messages_json;
+use crate::tool_calls::ToolCallLog;
 
 pub const TURN_START_EVENT: &str = "TurnStart";
 pub const TURN_END_EVENT: &str = "TurnEnd";
@@ -34,44 +43,238 @@ const BACKGROUND_KEY: &str = "background";
 
 /// Fires the autocmd for one envelope a frontend read from {root}'s graph.
 pub fn dispatch(handle: &EventHandle, root: &AgentRef, envelope: &Envelope) {
-    let agent = match &envelope.subagent {
-        Some(subagent) => root.manager().reference(subagent.agent_id),
-        None => root.clone(),
-    };
     if let Some((event, data)) = envelope_autocmd(&envelope.event) {
-        handle.fire_agent_autocmd(event, agent, data);
+        handle.fire_agent_autocmd(event, envelope_agent(root, envelope), data);
     }
 }
 
-/// Fires the lifecycle autocmds of every agent in {manager}'s graph until
-/// the graph is dropped or the host stops. Observing a graph twice is a no-op.
-pub(crate) fn observe(lua: &Lua, manager: &AgentManagerHandle) {
+fn envelope_agent(root: &AgentRef, envelope: &Envelope) -> AgentRef {
+    match &envelope.subagent {
+        Some(subagent) => root.manager().reference(subagent.agent_id),
+        None => root.clone(),
+    }
+}
+
+/// The stream of the session that {root} leads.
+pub(crate) struct ToolEvents {
+    pub(crate) root: AgentRef,
+    pub(crate) events: SessionSubscription,
+    pub(crate) log: ToolCallLog,
+}
+
+/// Fires the autocmds of every agent in {manager}'s graph until the graph is
+/// dropped or the host stops: those of its lifecycle, and with {tools} those
+/// of its tools too. Observing a graph twice is a no-op.
+pub(crate) fn observe(lua: &Lua, manager: &AgentManagerHandle, tools: Option<ToolEvents>) {
     let (Some(host), Some(tx)) = (
         lua.app_data_ref::<HostId>(),
         lua.app_data_ref::<RequestTx>(),
     ) else {
         return;
     };
-    let Some(events) = manager.subscribe_events(host.0) else {
+    let graph = manager.subscribe_events(host.0);
+    if graph.is_none() && tools.is_none() {
         return;
-    };
+    }
     let tx = tx.0.clone();
     smol::spawn(async move {
-        while let Some((agent, event)) = events.recv().await {
-            let Some((name, data)) = actor_autocmd(event) else {
-                continue;
-            };
-            let request = Request::FireAutocmd {
-                event: name.to_owned(),
-                data,
-                agent: Some(agent),
-            };
-            if tx.send_async(request).await.is_err() {
-                break;
+        let mut feed = Feed {
+            graph,
+            tools,
+            merge: Merge::default(),
+        };
+        while let Some(events) = feed.next().await {
+            for (agent, event) in events {
+                let fired = match event {
+                    Observed::Actor(event) => actor_autocmd(*event),
+                    Observed::Tool(event) => envelope_autocmd(&event),
+                };
+                let Some((name, data)) = fired else {
+                    continue;
+                };
+                let request = Request::FireAutocmd {
+                    event: name.to_owned(),
+                    data,
+                    agent: Some(agent),
+                };
+                if tx.send_async(request).await.is_err() {
+                    return;
+                }
             }
         }
     })
     .detach();
+}
+
+enum Observed {
+    Actor(Box<ActorEvent>),
+    Tool(Box<AgentEvent>),
+}
+
+struct Feed {
+    /// `None` when the lifecycle autocmds of the graph fire already, because a
+    /// plugin listened to one of its agents before the session was opened.
+    graph: Option<GraphEvents>,
+    tools: Option<ToolEvents>,
+    merge: Merge,
+}
+
+impl Feed {
+    /// The next events in the order they happened, or `None` once the graph
+    /// is gone.
+    async fn next(&mut self) -> Option<Vec<(AgentRef, Observed)>> {
+        enum Woken {
+            Graph(Option<(AgentRef, ActorEvent)>),
+            Tools(Option<SessionEvent>),
+        }
+        let Self {
+            graph,
+            tools,
+            merge,
+        } = self;
+        let woken = match (&*graph, &*tools) {
+            (Some(graph), Some(tools)) => {
+                or(async { Woken::Graph(graph.recv().await) }, async {
+                    Woken::Tools(tools.events.next().await)
+                })
+                .await
+            }
+            (Some(graph), None) => Woken::Graph(graph.recv().await),
+            (None, Some(tools)) => Woken::Tools(tools.events.next().await),
+            (None, None) => return None,
+        };
+        match woken {
+            Woken::Graph(event) => merge.graph.push_back(event?),
+            Woken::Tools(Some(SessionEvent::Agent(envelope))) => {
+                if let Some(tools) = tools {
+                    merge.push_tool(tools, envelope);
+                }
+            }
+            Woken::Tools(None) => *tools = None,
+        }
+        Some(merge.settle(
+            || graph.as_ref()?.try_recv(),
+            || {
+                let tools = tools.as_ref()?;
+                let SessionEvent::Agent(envelope) = tools.events.try_next()?;
+                Some((tools, envelope))
+            },
+        ))
+    }
+}
+
+struct ToolEvent {
+    agent: AgentRef,
+    turn: Option<TurnId>,
+    event: Box<AgentEvent>,
+}
+
+/// Puts the events of a graph and of its session's stream in one order. The
+/// two are separate queues, but a turn starts in the graph before anything of
+/// it is streamed, and ends there only after.
+#[derive(Default)]
+struct Merge {
+    graph: VecDeque<(AgentRef, ActorEvent)>,
+    tools: Vec<ToolEvent>,
+    started: HashSet<TurnId>,
+    latest: HashMap<AgentId, TurnId>,
+}
+
+impl Merge {
+    fn push_tool(&mut self, tools: &ToolEvents, envelope: Envelope) {
+        let journal = tools.root.manager().journal();
+        tools.log.record(&envelope.event, &journal.projection());
+        if !fires(&envelope.event) {
+            return;
+        }
+        self.tools.push(ToolEvent {
+            agent: envelope_agent(&tools.root, &envelope),
+            turn: envelope
+                .identity
+                .and_then(|identity| identity.kind.turn_id()),
+            event: Box::new(envelope.event),
+        });
+    }
+
+    fn settle<'a>(
+        &mut self,
+        mut graph: impl FnMut() -> Option<(AgentRef, ActorEvent)>,
+        mut tools: impl FnMut() -> Option<(&'a ToolEvents, Envelope)>,
+    ) -> Vec<(AgentRef, Observed)> {
+        // The graph goes first, so what was streamed before one of its
+        // events is in the other queue by then.
+        self.graph.extend(std::iter::from_fn(&mut graph));
+        let mut due = self.graph.len();
+        while let Some((source, envelope)) = tools() {
+            self.push_tool(source, envelope);
+        }
+        // A turn may have started and streamed between the two.
+        if self.tools.iter().any(|tool| !self.has_started(tool)) {
+            self.graph.extend(std::iter::from_fn(&mut graph));
+            due = due.max(
+                self.graph
+                    .iter()
+                    .rposition(|(_, event)| {
+                        matches!(event, ActorEvent::Start { turn_id, .. }
+                    if self.tools.iter().any(|tool| tool.turn == Some(*turn_id)))
+                    })
+                    .map_or(0, |last| last + 1),
+            );
+        }
+
+        let mut ordered = Vec::new();
+        self.take_started(&mut ordered);
+        for (agent, event) in self.graph.drain(..due).collect::<Vec<_>>() {
+            let start = match &event {
+                ActorEvent::Start { turn_id, .. } => Some(*turn_id),
+                _ => None,
+            };
+            if let Some(turn) = start {
+                self.started.insert(turn);
+                self.latest.insert(agent.id(), turn);
+            }
+            ordered.push((agent, Observed::Actor(Box::new(event))));
+            if start.is_some() {
+                self.take_started(&mut ordered);
+            }
+        }
+        // Of turns that nobody announced, such as a temporary agent's.
+        ordered.extend(
+            self.tools
+                .drain(..)
+                .map(|tool| (tool.agent, Observed::Tool(tool.event))),
+        );
+        ordered
+    }
+
+    fn has_started(&self, tool: &ToolEvent) -> bool {
+        tool.turn.is_none_or(|turn| self.started.contains(&turn))
+    }
+
+    /// Moves out what belongs to turns already started, except for leftovers
+    /// of a turn the agent has moved on from.
+    fn take_started(&mut self, ordered: &mut Vec<(AgentRef, Observed)>) {
+        let (started, waiting): (Vec<_>, Vec<_>) = mem::take(&mut self.tools)
+            .into_iter()
+            .partition(|tool| self.has_started(tool));
+        self.tools = waiting;
+        ordered.extend(
+            started
+                .into_iter()
+                .filter(|tool| {
+                    tool.turn
+                        .is_none_or(|turn| self.latest.get(&tool.agent.id()) == Some(&turn))
+                })
+                .map(|tool| (tool.agent, Observed::Tool(tool.event))),
+        );
+    }
+}
+
+fn fires(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::ToolStart(_) | AgentEvent::ToolDone(_) | AgentEvent::CompactionStarted { .. }
+    )
 }
 
 fn add_parent(data: &mut Value, call: &CallRef) {
@@ -199,10 +402,12 @@ fn turn_end_reason(reason: DoneReason) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use makima_agent::session::SessionEventPump;
+    use makima_agent::test_util::MockBackend;
     use makima_agent::{
-        ActorWorkIdentity, ActorWorkKind, AgentId, CompactionStatus, ToolDoneEvent, ToolOutput,
-        ToolRun, ToolStartEvent, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
-        TurnProvenance, TurnResult,
+        ActorWorkIdentity, ActorWorkKind, AgentId, AgentLimits, CompactionStatus, ToolDoneEvent,
+        ToolOutput, ToolRun, ToolStartEvent, TurnCancellationReason, TurnFailure, TurnFailureKind,
+        TurnId, TurnProvenance, TurnResult,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -383,13 +588,13 @@ mod tests {
         let call = CallRef::outermost(PARENT_ID).child(TOOL_ID.into());
         let done = ToolDoneEvent {
             answers: Answers::Background,
-            ..ToolDoneEvent::failed(call.clone(), TOOL_NAME.into(), TOOL_OUTPUT)
+            ..ToolDoneEvent::failed(call.clone(), TOOL_NAME, TOOL_OUTPUT)
         };
         let (_, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(done))).unwrap();
         assert_eq!(data[PARENT_TOOL_ID_KEY], PARENT_ID);
         assert_eq!(data[BACKGROUND_KEY], true);
 
-        let done = ToolDoneEvent::failed(TOOL_ID, TOOL_NAME.into(), TOOL_OUTPUT);
+        let done = ToolDoneEvent::failed(TOOL_ID, TOOL_NAME, TOOL_OUTPUT);
         let (_, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(done))).unwrap();
         assert!(data.get(PARENT_TOOL_ID_KEY).is_none());
         assert!(data.get(BACKGROUND_KEY).is_none());
@@ -442,6 +647,183 @@ mod tests {
         .unwrap();
         assert_eq!(name, TURN_START_EVENT);
         assert_eq!(data["text"], PROMPT);
+    }
+
+    struct Streams {
+        tools: ToolEvents,
+        graph: VecDeque<(AgentRef, ActorEvent)>,
+        streamed: VecDeque<Envelope>,
+        merge: Merge,
+    }
+
+    impl Streams {
+        fn new() -> Self {
+            let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+            let root = smol::block_on(manager.create_root(
+                Vec::new(),
+                None,
+                Box::new(MockBackend::STRICT),
+            ))
+            .unwrap();
+            let (_, raw) = flume::unbounded();
+            Self {
+                tools: ToolEvents {
+                    root,
+                    events: SessionEventPump::new(raw).subscribe(),
+                    log: ToolCallLog::default(),
+                },
+                graph: VecDeque::new(),
+                streamed: VecDeque::new(),
+                merge: Merge::default(),
+            }
+        }
+
+        fn started(&self, turn_id: TurnId) -> (AgentRef, ActorEvent) {
+            let agent = self.tools.root.clone();
+            let event = ActorEvent::Start {
+                agent_id: agent.id(),
+                turn_id,
+                provenance: TurnProvenance::default(),
+                config: None,
+                text: PROMPT.into(),
+            };
+            (agent, event)
+        }
+
+        fn ended(&self) -> (AgentRef, ActorEvent) {
+            (self.tools.root.clone(), completed_turn(DoneReason::EndTurn))
+        }
+
+        fn called(&self, turn_id: TurnId, id: &str) -> [Envelope; 2] {
+            let identity = Some(ActorWorkIdentity::new(
+                self.tools.root.id(),
+                ActorWorkKind::Turn {
+                    operation_id: 0,
+                    turn_id,
+                },
+                0,
+            ));
+            let start = AgentEvent::ToolStart(Box::new(ToolStartEvent {
+                call: id.into(),
+                tool: TOOL_NAME.into(),
+                summary: String::new(),
+                render_header: None,
+                annotation: None,
+                input: None,
+                raw_input: None,
+                output: None,
+                children: None,
+            }));
+            let done = AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+                is_error: false,
+                ..ToolDoneEvent::failed(id, TOOL_NAME, TOOL_OUTPUT)
+            }));
+            [start, done].map(|event| Envelope {
+                event,
+                subagent: None,
+                identity,
+            })
+        }
+
+        /// The autocmds of all that is queued, with the call of a tool's.
+        fn settle(&mut self) -> Vec<String> {
+            let Self {
+                tools,
+                graph,
+                streamed,
+                merge,
+            } = self;
+            names(merge.settle(
+                || graph.pop_front(),
+                || Some((&*tools, streamed.pop_front()?)),
+            ))
+        }
+    }
+
+    fn names(events: Vec<(AgentRef, Observed)>) -> Vec<String> {
+        events
+            .into_iter()
+            .filter_map(|(_, event)| {
+                let (name, data) = match event {
+                    Observed::Actor(event) => actor_autocmd(*event),
+                    Observed::Tool(event) => envelope_autocmd(&event),
+                }?;
+                Some(match data["tool_id"].as_str() {
+                    Some(id) => format!("{name} {id}"),
+                    None => name.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// Two whole turns that nobody has looked at yet still come out in the
+    /// order they ran.
+    #[test]
+    fn tool_autocmds_stay_inside_their_turn() {
+        let mut streams = Streams::new();
+        for id in ["a", "b"] {
+            let turn = TurnId::generate();
+            let start = streams.started(turn);
+            let end = streams.ended();
+            streams.graph.extend([start, end]);
+            let calls = streams.called(turn, id);
+            streams.streamed.extend(calls);
+        }
+        assert_eq!(
+            streams.settle(),
+            [
+                "TurnStart",
+                "ToolStart a",
+                "ToolDone a",
+                "TurnEnd",
+                "TurnStart",
+                "ToolStart b",
+                "ToolDone b",
+                "TurnEnd",
+            ]
+        );
+    }
+
+    /// The turn starts and streams after the graph was read, before the
+    /// stream is.
+    #[test]
+    fn a_turn_that_starts_while_reading_still_starts_first() {
+        let mut streams = Streams::new();
+        let turn = TurnId::generate();
+        let mut late = Some(streams.started(turn));
+        let mut reads = 0;
+        let mut calls = VecDeque::from(streams.called(turn, "a"));
+        let ordered = streams.merge.settle(
+            || {
+                reads += 1;
+                if reads == 1 { None } else { late.take() }
+            },
+            || Some((&streams.tools, calls.pop_front()?)),
+        );
+        assert_eq!(names(ordered), ["TurnStart", "ToolStart a", "ToolDone a"]);
+    }
+
+    #[test]
+    fn a_leftover_of_an_earlier_turn_fires_nothing() {
+        let mut streams = Streams::new();
+        let (earlier, current) = (TurnId::generate(), TurnId::generate());
+        for turn in [earlier, current] {
+            let start = streams.started(turn);
+            streams.graph.push_back(start);
+        }
+        assert_eq!(streams.settle(), ["TurnStart", "TurnStart"]);
+        let stale = streams.called(earlier, "stale");
+        streams.streamed.extend(stale);
+        assert_eq!(streams.settle(), Vec::<String>::new());
+    }
+
+    /// Temporary agents stay out of the graph's events.
+    #[test]
+    fn a_tool_of_an_unannounced_turn_still_fires() {
+        let mut streams = Streams::new();
+        let calls = streams.called(TurnId::generate(), "a");
+        streams.streamed.extend(calls);
+        assert_eq!(streams.settle(), ["ToolStart a", "ToolDone a"]);
     }
 
     /// Idle after a config-only commit settles no work.

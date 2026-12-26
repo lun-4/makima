@@ -1,0 +1,13 @@
+{
+  "about": "an error that a plugin posts looks like one",
+  "behaviour": ["items-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "post", "d": {"agent": "CiM7WjYTqWDzhkpJRaNin", "post": {"text": "a hint", "level": "info"}}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "post", "d": {"agent": "CiM7WjYTqWDzhkpJRaNin", "post": {"text": "it broke", "level": "error"}}}}}
+    ]},
+    {"see": {"thread": {"items": [{}, {"note": "a hint", "is_error": false}, {"note": "it broke", "is_error": true}]}}}
+  ]
+}

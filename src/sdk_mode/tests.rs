@@ -1879,6 +1879,75 @@ fn input_end_exits_once_the_output_is_gone(stuck: bool) {
     smol::block_on(coordinator.close()).unwrap();
 }
 
+/// Stdout is already gone when the session opens: it was published, so it
+/// must close rather than keep its id and lease.
+#[test]
+fn a_failed_start_closes_the_published_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().to_path_buf();
+    let storage = StateDir::from_path(cwd.clone());
+    let id = MakimaId::generate();
+    let mut params = reset_sdk_params(cwd);
+    params.cli = Cli::parse_from(["makima", "--session-id", &id.to_string()]);
+    let (out_tx, out_rx) = flume::unbounded();
+    drop(out_rx);
+    assert!(SdkSession::new(params, storage.clone(), out_tx).is_err());
+    assert!(SessionCoordinatorHandle::resolve(id).is_err());
+    storage
+        .store()
+        .unwrap()
+        .claim(&id.to_string(), FAKE_PID, None)
+        .unwrap()
+        .expect("the lease is released");
+}
+
+/// A session with one runtime that a reset retired but did not close yet.
+fn session_with_a_retired_runtime(
+    directory: &tempfile::TempDir,
+) -> (Arc<SdkSession>, Arc<SdkRuntime>, Receiver<String>) {
+    let cwd = directory.path().to_path_buf();
+    let (out_tx, out_rx) = flume::unbounded();
+    let session = SdkSession::new(
+        reset_sdk_params(cwd.clone()),
+        StateDir::from_path(cwd.clone()),
+        out_tx,
+    )
+    .unwrap();
+    let seed = ResetSeed::new(model_id(RESET_MODEL), &cwd);
+    let retired = smol::block_on(SdkRuntime::prepare(&session, Some(seed))).unwrap();
+    session.retired.lock_unpoisoned().push(Arc::clone(&retired));
+    (session, retired, out_rx)
+}
+
+/// Once the output is gone the dispatcher is dropped, which else closes the
+/// runtimes that resets retired.
+#[test]
+fn session_end_closes_retired_runtimes_after_output_loss() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, retired, _out_rx) = session_with_a_retired_runtime(&directory);
+    let current = session.current();
+    close_output(&current.shared);
+    end_session(session, std::future::pending()).unwrap();
+    for runtime in [current, retired] {
+        let id = runtime.handle.session_id.id();
+        assert!(SessionCoordinatorHandle::resolve(id).is_err());
+    }
+}
+
+/// The stdout writer ends once every sender is gone, so a close that fails
+/// must still close the rest and let go of the output.
+#[test]
+fn a_failed_close_still_ends_the_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, retired, out_rx) = session_with_a_retired_runtime(&directory);
+    let current_id = session.current().handle.session_id.id();
+    smol::block_on(retired.handle.writer().unwrap().close()).unwrap();
+    drop(retired);
+    assert!(end_session(session, async { Ok(()) }).is_err());
+    assert!(SessionCoordinatorHandle::resolve(current_id).is_err());
+    assert!(out_rx.is_disconnected());
+}
+
 /// A plugin's run_command reaches the agent it pinned, at its hop depth,
 /// as in the TUI, rather than the root at depth zero.
 #[test]
@@ -3550,11 +3619,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     smol::block_on(child_checkpoint.bind_journal(handle.manager.journal())).unwrap();
     let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
     let services = Arc::new_cyclic(|weak| {
-        let persistence = makima_lua::orchestration::child_persistence(
-            "SDK",
-            weak.clone(),
-            Arc::clone(&child_checkpoint),
-        );
+        let persistence = makima_lua::orchestration::child_persistence("SDK", weak.clone());
         let persist = persistence.1;
         makima_lua::orchestration::frontend_root(
             trusted_root.clone(),

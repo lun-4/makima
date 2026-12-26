@@ -1,6 +1,6 @@
 use super::{
-    ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN,
-    PANICKED, Record, STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
+    ABANDONED, CLOSED, DELETED, Failure, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN,
+    PANICKED, Record, STALLED, SessionWriter, StoredSession, Target, WriterStatus, failure, forget,
 };
 use crate::calls::{CallSaver, ModelCall};
 use crate::cancel::CancelToken;
@@ -14,15 +14,16 @@ use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
 use makima_providers::test_util::noise_image;
 use makima_providers::{ContentBlock, ImageSource, Message, Role, TokenUsage, compress_image};
-use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointError;
 use makima_storage::session_lock::{self, LockBeat, STALE_AFTER};
 use makima_storage::session_state::StateChange;
+use makima_storage::sessions::SessionError;
 use makima_storage::sessions::{LegacyPlan, SESSIONS_DIR, SessionMeta, StoredPost, load_jsonl};
 use makima_storage::store::{
     CwdKey, LeaseToken, NewSession, RecordIn, SqliteStore, Store, StoreError, StoreStatus,
     WRITE_BATCH_BYTES, contract::ManualClock, fault::FaultStore, install,
 };
+use makima_storage::{StateDir, StorageError};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -1402,6 +1403,21 @@ fn session_deleted_while_its_owner_stalled_is_lost_and_dropped() {
     });
 }
 
+/// An error that came through the state files is the same error.
+#[test_case(StoreError::Disconnected, Failure::Unreachable; "disconnected")]
+#[test_case(StoreError::Timeout, Failure::Unreachable; "timeout")]
+#[test_case(StoreError::Busy, Failure::Unreachable; "busy")]
+#[test_case(injected(), Failure::Transient; "io")]
+#[test_case(StoreError::OpenElsewhere, Failure::Transient; "open elsewhere")]
+#[test_case(StoreError::LeaseLost { session_id: String::new() }, Failure::Terminal; "lease lost")]
+#[test_case(StoreError::AppendConflict { session_id: String::new(), ord: 0 }, Failure::Terminal; "conflict")]
+#[test_case(StoreError::TooLarge { bytes: 2, limit: 1 }, Failure::Terminal; "too large")]
+#[test_case(StoreError::NotFound(String::new()), Failure::Deleted; "not found")]
+fn a_store_error_is_retried_alike_however_it_arrives(error: StoreError, expected: Failure) {
+    assert!(failure(&SessionError::Store(error.clone())) == expected);
+    assert!(failure(&SessionError::Storage(StorageError::Store(error))) == expected);
+}
+
 /// A close during a retry's backoff stops the writer at once.
 #[test_case(StoreError::Disconnected; "unreachable")]
 #[test_case(injected(); "transient")]
@@ -1431,6 +1447,57 @@ fn close_ends_backoff(error: StoreError) {
         .await
         .unwrap();
         assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// Whoever only asks how it went, such as a checkpoint, does not wait until the store is back.
+#[test]
+fn a_drain_during_backoff_hears_of_the_failure() {
+    smol::block_on(async {
+        const NEVER_TOLD: &str = "the drain waited for the retry";
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let (gate, _appends) = failing_appends(usize::MAX, injected());
+        let writer = SessionWriter::spawn(
+            HANG_GUARD,
+            ENDLESS_BACKOFF,
+            Target {
+                store: Arc::new(GateStore::new(inner, gate)),
+                state: None,
+                session: session.clone(),
+            },
+        );
+        writer.append(Vec::new()).await.unwrap();
+        assert!(writer.append(vec![output("retried")]).await.is_err());
+
+        let told = or(writer.drained(), async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{NEVER_TOLD}");
+        });
+        assert!(told.await.is_err());
+        assert_eq!(writer.status().unsaved_records, 1);
+        writer.close().await.unwrap();
+    });
+}
+
+/// The writer's thread may be on its way out still.
+#[test]
+fn whatever_comes_right_after_a_close_is_refused() {
+    const ROUNDS: usize = 100;
+    const NEVER_ANSWERED: &str = "an append after the close got no answer";
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        for _ in 0..ROUNDS {
+            let (writer, _store) = gated_writer(tmp.path(), &session(), |_| Ok(()));
+            writer.append(Vec::new()).await.unwrap();
+            writer.close().await.unwrap();
+            let refused = or(writer.append(vec![output("late")]), async {
+                smol::Timer::after(HANG_GUARD).await;
+                panic!("{NEVER_ANSWERED}");
+            });
+            assert_eq!(refused.await.unwrap_err().message.as_ref(), CLOSED);
+        }
     });
 }
 
@@ -2032,6 +2099,8 @@ fn journal_round_trip_all_record_kinds() {
                 Record::Draft {
                     agent: None,
                     text: Some("draft".into()),
+                    images: Vec::new(),
+                    keeps_images: false,
                 },
                 Record::Usage {
                     token_usage: TokenUsage::default(),

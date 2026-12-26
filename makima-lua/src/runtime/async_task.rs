@@ -14,6 +14,7 @@ use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{AgentRef, CallFeed, CurrentManagedTurn, SharedBuf};
 use makima_domain::LockExt;
+use makima_protocol::hello::ClientId;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
 use std::future::Future;
 use std::rc::Rc;
@@ -61,6 +62,8 @@ pub(crate) enum TaskCall {
         event: Arc<str>,
         depth: u8,
         incarnation: Option<Result<AgentIncarnation, String>>,
+        /// Whose key or click led to the event.
+        client: Option<ClientId>,
     },
 }
 
@@ -330,8 +333,9 @@ pub(super) fn spawn_async_task(
         cell.command_invocation = task.command_invocation;
         cell.pinned_target = task.pinned_target;
         cell.caller = task.caller;
-        if let TaskCall::Event { depth, .. } = &task.call {
+        if let TaskCall::Event { depth, client, .. } = &task.call {
             cell.event_depth = *depth;
+            cell.client = *client;
         }
         if let Some(owner) = &task.owner {
             let owner_handle = Arc::clone(&owner.0);
@@ -339,6 +343,7 @@ pub(super) fn spawn_async_task(
             if owner.delegated_tool.is_some() {
                 cell.mutation_owner = Some(Arc::clone(&owner_handle));
             }
+            cell.client = owner.client;
             cell.set_plugin_origin(owner.plugin_origin.clone());
             cell.plugin_owner = owner.plugin_owner.clone();
         }

@@ -5,6 +5,7 @@ use super::calls::change;
 use super::delivery::{ChildDelivery, DeliveryEvent, DeliveryStatus};
 use super::finalize::{cancelled_outcome, finalize_turn, terminalize_work};
 use super::history_edit::HistoryEditWork;
+use super::inbox::{PendingQueueEntry, PendingSubmission};
 use super::state::{ActorOperation, ActorState};
 #[cfg(debug_assertions)]
 use super::test_support::ActorCheckpoint;
@@ -33,6 +34,9 @@ pub(crate) struct ActorCloseCut {
 pub(crate) struct LocalCancellationCut {
     pub(crate) turn_id: Option<TurnId>,
     pub(crate) fence: u64,
+    /// Messages of the user that were thrown away and whose sender is not here
+    /// to hear of it.
+    pub(crate) unheard: Vec<PendingSubmission>,
     pub(super) deferred: Vec<ActorOperation>,
     pub(super) drained: Vec<ActorWork>,
 }
@@ -95,7 +99,9 @@ impl ActorInner {
     /// would go on with the turn. What the turn saves at its end replaces this.
     ///
     /// Not before the turn took its input, which would be lost with it, and not
-    /// for a subagent, since its parent has to hear of the end too.
+    /// for a subagent, since its parent has to hear of the end too. A stop of the
+    /// whole thread needs none: its hold says it, and what joined the turn would
+    /// go with this.
     fn save_user_cancel(&self, state: &ActorState) {
         let ActorStatus::Running(turn) = state.status else {
             return;
@@ -134,14 +140,38 @@ impl ActorInner {
 }
 
 impl AgentActorHandle {
-    pub(crate) fn capture_local_cancel(
-        &self,
-        state: &mut ActorState,
-        displayed: u64,
-    ) -> LocalCancellationCut {
-        state.end_cancelled_calls();
-        state.stop_tools("cancelled");
-        state.cancel_prepared_where(|turn| turn.is_some());
+    pub(crate) fn mark_dropped(&self, turn: TurnId) {
+        if let Some(ticket) = self.inner.tickets.lock_unpoisoned().get(&turn) {
+            ticket.mark_dropped();
+        }
+    }
+
+    /// Gives the user back what joined {turn} and goes with it, before its inbox
+    /// is cut. A turn that did not take its input yet takes that too.
+    fn drop_joined(&self, state: &mut ActorState, turn: TurnId) {
+        if state.pre_input_turn() != Some(turn) {
+            self.inner.drop_user_input(state, turn);
+        }
+    }
+
+    /// Messages of the user that wait and that no sender waits for.
+    fn unheard(&self, state: &ActorState) -> Vec<PendingSubmission> {
+        let messages = self.queue_of(state).into_iter();
+        let messages = messages.filter_map(|entry| match entry {
+            PendingQueueEntry::Message(message) => Some(message),
+            PendingQueueEntry::Compact { .. } => None,
+        });
+        let is_unheard = |message: &PendingSubmission| {
+            let inbox = state.instructions.get(&message.turn_id);
+            message.is_users()
+                && !message.already_displayed
+                && !inbox.is_some_and(|inbox| inbox.ticket.is_awaited(message.id))
+        };
+        messages.filter(is_unheard).collect()
+    }
+
+    /// The turn that the runner has.
+    fn mark_cancelled(state: &mut ActorState) -> Option<TurnId> {
         let turn_id = state
             .processing
             .as_ref()
@@ -157,12 +187,53 @@ impl AgentActorHandle {
                 .cancellation_reason
                 .get_or_insert(TurnCancellationReason::User);
         }
+        turn_id
+    }
+
+    fn fire_active(state: &mut ActorState, turn_id: Option<TurnId>) {
+        let compacting = matches!(state.status, ActorStatus::Compacting(_));
+        if (turn_id.is_some() || compacting)
+            && let Some(active) = state.active.take()
+        {
+            active.fire(TurnCancellationReason::User);
+        }
+    }
+
+    /// Cancels the turn under way alone. What joined it goes into its history,
+    /// and what waits is held until somebody writes again, also a turn that the
+    /// runner has and that did not start.
+    pub(crate) fn capture_stop(&self, state: &mut ActorState) -> Option<TurnId> {
+        state.end_cancelled_calls();
+        state.hold_every_turn(&self.inner);
+        state.stop_tools("cancelled");
+        let turn_id = Self::mark_cancelled(state);
+        if let Some(inbox) = turn_id.and_then(|id| state.instructions.get_mut(&id)) {
+            inbox.outlives_cancel = true;
+        }
+        state.cancellation_generation = state.cancellation_generation.wrapping_add(1);
+        Self::fire_active(state, turn_id);
+        turn_id
+    }
+
+    pub(crate) fn capture_local_cancel(
+        &self,
+        state: &mut ActorState,
+        displayed: u64,
+    ) -> LocalCancellationCut {
+        let mut unheard = self.unheard(state);
+        state.end_cancelled_calls();
+        state.stop_tools("cancelled");
+        state.cancel_prepared_where(|turn| turn.is_some());
+        let turn_id = Self::mark_cancelled(state);
         let deliveries: HashSet<_> = state
             .delivery_runs
             .keys()
             .copied()
             .filter(|id| Some(*id) != turn_id)
             .collect();
+        if let Some(turn) = turn_id {
+            self.drop_joined(state, turn);
+        }
         state.cut_inboxes(|id| !deliveries.contains(&id));
         for id in &deliveries {
             self.inner.drop_user_input(state, *id);
@@ -173,19 +244,27 @@ impl AgentActorHandle {
             ActorOperation::Prepared(pending) => pending.turn.is_none(),
             _ => true,
         });
-        let compacting = matches!(state.status, ActorStatus::Compacting(_));
         self.inner.save_user_cancel(state);
-        if (turn_id.is_some() || compacting)
-            && let Some(active) = state.active.take()
-        {
-            active.fire(TurnCancellationReason::User);
-        }
+        Self::fire_active(state, turn_id);
         let drained = self.inner.queue.drain_except(|work| {
             !matches!(work,
             ActorWork::Turn(admission) if !deliveries.contains(&admission.turn_id))
         });
+        for work in &deferred {
+            if let ActorOperation::Turn { ticket, .. } = work {
+                ticket.mark_dropped();
+            }
+        }
+        for work in &drained {
+            if let ActorWork::Turn(admission) = work {
+                self.mark_dropped(admission.turn_id);
+            }
+        }
+        let kept: HashSet<_> = self.unheard(state).iter().map(|it| it.id).collect();
+        unheard.retain(|message| !kept.contains(&message.id));
         drive_operations(&self.inner, state);
         LocalCancellationCut {
+            unheard,
             turn_id,
             fence: state.reserve_presentation(displayed),
             deferred,
@@ -266,6 +345,10 @@ impl AgentActorHandle {
         let mut state = self.inner.state.lock_unpoisoned();
         state.cancel_prepared_where(|turn| turn.is_some());
         state.stop_tools("cancelled");
+        let turns: Vec<_> = state.instructions.keys().copied().collect();
+        for turn in turns {
+            self.drop_joined(&mut state, turn);
+        }
         state.cut_inboxes(|_| true);
         state.cancellation_generation = state.cancellation_generation.wrapping_add(1);
         if let Some(processing) = &mut state.processing {
@@ -340,6 +423,9 @@ impl AgentActorHandle {
         turn_id: TurnId,
         reason: TurnCancellationReason,
     ) -> TurnCancelCut {
+        if reason == TurnCancellationReason::User {
+            self.drop_joined(state, turn_id);
+        }
         state.cut_inbox(turn_id);
         let running = state.status == ActorStatus::Running(turn_id);
         if let Some(processing) = &mut state.processing

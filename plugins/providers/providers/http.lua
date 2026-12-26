@@ -118,21 +118,42 @@ function M.api_keys(ctx, config, env_var)
 end
 
 -- Round-robin over {keys}, for an instance's `key_count` and `rotate_key`.
+-- `replace` puts other keys in their place.
 function M.key_pool(keys)
   local index = 1
-  return {
-    count = #keys,
-    current = function()
-      return keys[index]
-    end,
-    rotate = function()
-      if #keys < 2 then
-        return false
-      end
-      index = index % #keys + 1
-      return true
-    end,
-  }
+  local pool = { count = #keys }
+  function pool.current()
+    return keys[index]
+  end
+  function pool.rotate()
+    if #keys < 2 then
+      return false
+    end
+    index = index % #keys + 1
+    return true
+  end
+  function pool.replace(others)
+    keys, index, pool.count = others, 1, #others
+  end
+  return pool
+end
+
+-- Gives {instance} what the host asks of one that sends the keys of {pool}.
+-- {read} reads the keys again, for a user who logged in anew.
+function M.use_pool(instance, pool, read)
+  function instance.key_count()
+    return pool.count
+  end
+  function instance.rotate_key()
+    return pool.rotate()
+  end
+  function instance.reload_auth(ctx)
+    local keys, err = read(ctx)
+    if not keys then
+      return nil, err
+    end
+    pool.replace(keys)
+  end
 end
 
 -- Expands `${VAR}` from the environment, like `makima_config::expand_env`. An

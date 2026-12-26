@@ -63,6 +63,16 @@ cargo install --locked --git https://github.com/lun-4/makima.git makima
 
 Add `--tag v0.7.0` to build a release instead of the latest commit.
 
+A makima from `cargo install` lacks two parts of [ukai](/docs/ukai/): the core that `makima ukai` runs on, and the web client. `makima ukai` then ends with a message that says so. The daemon and commands such as `makima ukai thread` work without them. To have both, build from a clone:
+
+```sh
+git clone https://github.com/lun-4/makima && cd makima
+just web-all
+cargo build --release
+```
+
+`just web-all` needs node and a few wasm tools, and [CONTRIBUTING.md](https://github.com/lun-4/makima/blob/mistress/CONTRIBUTING.md) lists them. The prebuilt binaries and the Nix package have both already.
+
 ### With Nix
 
 ```sh

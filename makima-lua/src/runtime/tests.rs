@@ -12,8 +12,7 @@ use super::gate::{
     validate_fs_mutation,
 };
 use super::hooks::run_pre_tool_call_hook;
-use super::modules::install_compiler;
-use super::plugins::{PluginMap, PluginOwner, ToolKeys};
+use super::plugins::{PluginMap, PluginOwner};
 use super::request::Request;
 use super::restore::RestoreReply;
 use super::task::{
@@ -22,12 +21,9 @@ use super::task::{
     enqueue_async_task, job_task_id, lock_cell, register_cancel_hook, register_defer_close,
     with_jobs, with_task_bufs,
 };
-use super::test_util::reply_from_lua;
+use super::test_util::{Watchdog, reply_from_lua, store_interrupt};
 use super::tool_call::{compute_mutable_path, dispatch_async, run_tool_call};
-use super::watchdog::{
-    INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, WATCHDOG_POLL_INTERVAL, Watchdog,
-    store_interrupt, watchdog_interrupt,
-};
+use super::watchdog::INTERRUPT_CANCELLED_MSG;
 use super::worker::{LuaThread, SpawnConfig, spawn, splash_frame};
 use super::*;
 use crate::agent_errors::AgentApiError;
@@ -35,7 +31,7 @@ use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
 #[cfg(unix)]
 use crate::api::r#fn::JobCommand;
 use crate::api::r#fn::{JobCallbacks, JobOwner, JobSpawn};
-use crate::api::tool::ToolCallReply;
+use crate::api::tool::{ToolCallReply, ToolKeys};
 use crate::api::ui::buf::{BufHandle, BufferStore, click_fn};
 use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::ctx::LuaCtx;
@@ -51,6 +47,10 @@ use flume::Sender;
 use futures::future::LocalBoxFuture;
 use futures_lite::future::{pending, poll_once};
 use include_dir::Dir;
+use luau_host::{
+    INTERRUPT_DEADLINE_MSG, INTERRUPT_SHUTDOWN_MSG, KILL_GRACE, WATCHDOG_POLL_INTERVAL,
+    install_compiler, watchdog_interrupt,
+};
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
 use makima_agent::tools::test_support::stub_ctx;
@@ -635,10 +635,10 @@ fn tool_reply_waits_for_abandoned_blocking_mutation(deadline: bool) {
     let plugins: PluginMap = Rc::new(RefCell::new(HashMap::from([(
         Arc::from(PLUGIN),
         PluginOwner {
+            generation: GENERATION,
             tools: HashMap::from([(
                 Arc::from(PLUGIN),
                 ToolKeys {
-                    generation: GENERATION,
                     handler: lua.create_registry_value(handler).unwrap(),
                     header: None,
                     restore: None,
@@ -744,10 +744,10 @@ fn parked_mutable_path_deadline_stops_the_live_callback() {
     let plugins: PluginMap = Rc::new(RefCell::new(HashMap::from([(
         Arc::from(PLUGIN),
         PluginOwner {
+            generation: GENERATION,
             tools: HashMap::from([(
                 Arc::from(PLUGIN),
                 ToolKeys {
-                    generation: GENERATION,
                     handler: lua.create_registry_value(handler).unwrap(),
                     header: None,
                     restore: None,

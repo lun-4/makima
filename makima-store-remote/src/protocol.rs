@@ -135,6 +135,7 @@ requests! {
     "session.records" => Records { session_id: String, after_ord: Option<u64>, limit_bytes: usize },
     "session.list" => List { filter: ListFilter },
     "session.latest" => Latest { cwd: CwdKey },
+    "schema_version" => SchemaVersion {},
     "session.delete" => DeleteSession { session_id: String, own: Option<LeaseToken> },
     "lease.claim" => Claim { session_id: String, pid: u32, previous: Option<LeaseToken> },
     "lease.heartbeat" => Heartbeat { lease: LeaseToken },
@@ -294,6 +295,7 @@ impl RpcResponse {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use test_case::test_case;
 
     use super::*;
@@ -347,6 +349,34 @@ mod tests {
         assert_eq!(wire.code, STORE_ERROR);
         assert_eq!(wire.message, error.to_string());
         assert_eq!(wire.into_store_error(), error);
+    }
+
+    /// Makimas of other versions have these.
+    #[test_case(StoreError::Sqlite("e".into()), "makima.db: e", json!({"Sqlite": "e"}))]
+    #[test_case(StoreError::Busy, "makima.db is busy: another makima kept it locked", json!("Busy"))]
+    #[test_case(StoreError::Io("e".into()), "storage: e", json!({"Io": "e"}))]
+    #[test_case(StoreError::SchemaTooNew { found: 3, supported: 2 }, "makima.db was upgraded by a newer makima (schema 3, this build supports 2); update makima", json!({"SchemaTooNew": {"found": 3, "supported": 2}}))]
+    #[test_case(StoreError::NoSpace { path: "p".into(), needed: 1 << 20, free: 0 }, "p has to be upgraded, which needs about 1 MiB of free disk space, and 0 MiB are free; nothing was changed. Free some space and start makima again", json!({"NoSpace": {"path": "p", "needed": 1 << 20, "free": 0}}))]
+    #[test_case(StoreError::LeaseLost { session_id: "s".into() }, "session s lease is held by another makima", json!({"LeaseLost": {"session_id": "s"}}))]
+    #[test_case(StoreError::OpenElsewhere, "session is open in another terminal; close it there first", json!("OpenElsewhere"))]
+    #[test_case(StoreError::AppendConflict { session_id: "s".into(), ord: 4 }, "session s journal conflicts at record 4", json!({"AppendConflict": {"session_id": "s", "ord": 4}}))]
+    #[test_case(StoreError::NotFound("s".into()), "session s not found", json!({"NotFound": "s"}))]
+    #[test_case(StoreError::InvalidSessionId("s".into()), "\"s\" is not a makima session id", json!({"InvalidSessionId": "s"}))]
+    #[test_case(StoreError::Disconnected, "storage disconnected", json!("Disconnected"))]
+    #[test_case(StoreError::Timeout, "storage call timed out; its outcome is unknown", json!("Timeout"))]
+    #[test_case(StoreError::Protocol("e".into()), "storage protocol: e", json!({"Protocol": "e"}))]
+    #[test_case(StoreError::TooLarge { bytes: 2, limit: 1 }, "a 2 byte storage message exceeds the 1 byte limit", json!({"TooLarge": {"bytes": 2, "limit": 1}}))]
+    #[test_case(StoreError::NetworkFilesystem { path: "p".into(), fstype: "nfs".into() }, "state dir p is on a shared mount (nfs); run `makima storage serve` on the host so this makima connects to it, or keep the state dir on a local disk", json!({"NetworkFilesystem": {"path": "p", "fstype": "nfs"}}))]
+    fn a_store_error_is_written_as_it_always_was(error: StoreError, message: &str, data: Value) {
+        let frame = RpcResponse::new(Some(7), Err(RpcError::from(&error)));
+        assert_eq!(
+            serde_json::to_value(frame).unwrap(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "error": {"code": -32000, "message": message, "data": data},
+            })
+        );
     }
 
     #[test]

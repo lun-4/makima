@@ -7,7 +7,7 @@ group = "Reference"
 
 # Commands
 
-Type `/` in the TUI input box to open the command palette. A leading slash command is also recognized in `--print`, SDK stream mode, and ACP. Command names use exact ASCII-insensitive matching. Unknown and unavailable slash-prefixed text is rejected with an error instead of becoming a prompt. Prefix a literal message that starts with `/` with another slash to send it as text: `//lmao` sends `/lmao`. Text sent programmatically (`Agent:send`, subagent chat) is not parsed as a command. A known available command with invalid arguments returns an error instead of becoming a prompt.
+Type `/` in the TUI input box to open the command palette. A leading slash command is also recognized in `--print`, SDK stream mode, ACP, and the [web client of ukai](/docs/ukai/#in-a-browser). Command names use exact ASCII-insensitive matching. Unknown and unavailable slash-prefixed text is rejected with an error instead of becoming a prompt. Prefix a literal message that starts with `/` with another slash to send it as text: `//lmao` sends `/lmao`. Text sent programmatically (`Agent:send`, subagent chat) is not parsed as a command. A known available command with invalid arguments returns an error instead of becoming a prompt.
 
 The active registry combines built-ins, custom Markdown commands, MCP prompts, and Lua commands. Lua commands have the highest collision priority, followed by MCP prompts, custom commands, and built-ins. Each frontend advertises its capabilities, and the registry omits commands that require unavailable capabilities. Registrations can change when plugins reload or MCP servers reconnect. The palette and protocol command lists show the current target-scoped winners. Root CLI subcommands such as `makima auth` are separate from slash commands.
 
@@ -20,7 +20,7 @@ The active registry combines built-ins, custom Markdown commands, MCP prompts, a
 | `/new` | Start a new session | none |  | all |
 | `/clear` | Alias for `/new` | none |  | all |
 | `/help` | Show keybindings | none |  | TUI only |
-| `/queue` | Remove items from queue | none |  | TUI only |
+| `/queue` | Delete or edit messages that wait | none |  | TUI only |
 | `/model` | Switch model | typed | [model] [thinking=value] [fast=true\|false] | all |
 | `/theme` | Switch color theme | typed | [theme] | TUI only |
 | `/mcp` | Configure MCP servers | none |  | TUI only |
@@ -50,6 +50,7 @@ Bundled Lua plugins register these commands at startup. Plugin commands have hig
 | `/memory` | View, edit, and delete memory files | none |  | TUI only |
 | `/options` | Browse and change session options | none |  | TUI only |
 | `/plan` | Switch to plan mode (analyse and write only the plan file) | none |  | all |
+| `/rc` | Hand this session to the ukai daemon, or call that off while it waits | none |  | TUI only |
 | `/rename` | Rename the current session | raw (required) |  | TUI only |
 | `/resend` | Send the last request again with the current model and options | none |  | TUI only |
 | `/sessions` | Browse and switch sessions | typed | [query] | TUI only |
@@ -93,7 +94,13 @@ With no model typed yet, `/model` lists the models you used before at the top of
 
 ## Sessions
 
-Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here. When a background session finishes or needs input, Makima shows a toast. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open.
+Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here, but one that the ukai daemon of this machine runs opens as a tab of its thread. When a background session finishes or needs input, Makima shows a toast. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open.
+
+`/rc` hands the session to the ukai daemon of this machine, where it goes on after you quit makima. See [Hand a session to the daemon](/docs/cli/#hand-a-session-to-the-daemon-with-rc).
+
+Each open session runs in a process of its own, with its own plugins and MCP servers. It ends with the TUI: when you quit, close the terminal or the TUI crashes, the running turn is cancelled and the session is saved and free to resume. If the process of one session dies, the others go on. That session says so, and `Enter` starts it again.
+
+A new session reads the config as it is on disk at that moment. The sessions that are open already see a change after `/reload`.
 
 ## Prompt history
 
@@ -117,7 +124,7 @@ If you sent a password or a key by accident, the model provider has it too. Repl
 - **`/fast`**: toggle fast mode when the selected model reports support for it. Availability can depend on the provider, model, and signed-in account. Config: `always_fast = true`.
 - **`/workflow`**: let `code_execution` call the task tools (and other workflow-only tools) from inside the Python sandbox. Config: `always_workflow = true`.
 - **Plan / build**: not a slash command. Press `Shift+Tab` in the input to toggle plan mode (plan-file writes only).
-- **`/reload`**: rebuild plugins and config without leaving the app.
+- **`/reload`**: rebuild plugins and config for every open session without leaving the app. When the new config does not load, you see why and everything goes on with the old one.
 - **`/btw`**: one-shot side question that never runs tools and leaves no trace in the history.
 - **`/resend`** (`Alt+R`): get a new answer to the last request, for example after a model change. See [Resend](/docs/agent-work/#resend).
 - **`/memory`**: open the memory file picker (view / edit / delete). See the `memory` tool under [Tools](/docs/tools/).

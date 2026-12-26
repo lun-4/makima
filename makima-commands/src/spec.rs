@@ -108,7 +108,6 @@ pub enum BuiltinId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompletionKey {
-    Model,
     Theme,
 }
 
@@ -405,10 +404,7 @@ const THEME_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument 
     optional: true,
     variadic: false,
 }];
-const MODEL_COMPLETIONS: &[Option<StaticArgumentCompletion>] = &[Some(StaticArgumentCompletion {
-    key: CompletionKey::Model,
-    policy: CompletionPolicy::Replace,
-})];
+const MODEL_COMPLETIONS: &[Option<StaticArgumentCompletion>] = &[None];
 const THEME_COMPLETIONS: &[Option<StaticArgumentCompletion>] = &[Some(StaticArgumentCompletion {
     key: CompletionKey::Theme,
     policy: CompletionPolicy::Replace,
@@ -457,7 +453,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         Queue,
         "/queue",
         &[],
-        "Remove items from queue",
+        "Delete or edit messages that wait",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
         INTERACTIVE,

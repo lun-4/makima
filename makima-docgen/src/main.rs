@@ -17,7 +17,10 @@ mod gen_lua_api;
 mod gen_plugins;
 mod gen_providers;
 mod gen_tools;
+mod gen_ukai;
+mod gen_web;
 mod lua_util;
+mod samples;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,7 +36,10 @@ const CONTENT_DIR: &str = "site/docs/content";
 
 type Page = (&'static str, fn() -> Result<String>);
 
-const PAGES: [Page; 8] = [
+/// What the web client takes from the Rust side.
+const WEB_DIR: &str = "ukai-web/app/src/generated";
+
+const PAGES: [Page; 15] = [
     ("tools", || Ok(gen_tools::generate())),
     ("plugins", || Ok(gen_plugins::generate())),
     ("providers", || Ok(gen_providers::generate())),
@@ -42,9 +48,19 @@ const PAGES: [Page; 8] = [
     ("keybindings", || Ok(gen_keybindings::generate())),
     ("commands", gen_commands::generate),
     ("folder-trust", || Ok(gen_folder_trust::generate())),
+    ("ukai-contracts", || Ok(gen_ukai::generate())),
+    ("makima.ts", gen_web::worker_protocol),
+    ("ukai.ts", gen_web::ukai_protocol),
+    ("records.ts", gen_web::records),
+    ("look.ts", gen_web::look),
+    ("core.ts", gen_web::core),
+    ("core.samples.ts", gen_web::core_samples),
 ];
 
 fn page_path(section: &str) -> PathBuf {
+    if section.contains('.') {
+        return Path::new(WEB_DIR).join(section);
+    }
     Path::new(CONTENT_DIR).join(section).join("_index.md")
 }
 

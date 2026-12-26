@@ -1,0 +1,14 @@
+{
+  "about": "a text that begins with a slash is for the worker to read, and what comes of it is told",
+  "behaviour": ["slash-1", "slash-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "/rename a new name"},
+    {"on": "thread", "expect": {"method": "_makima/commands/run", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "input": [{"type": "text", "text": "/rename a new name"}]}}, "as": "run"},
+    {"on": "thread", "never": {"method": "session/prompt"}},
+    {"see": {"thread": {"draft": {"text": ""}}}},
+    {"on": "thread", "answer": "run", "result": {"type": "text", "text": "renamed"}},
+    {"see": {"notices": [{"text": "renamed", "is_error": false}]}}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "about": "a code is found alone and in a command",
+  "behaviour": ["enrol-1", "enrol-2"],
+  "over": "net",
+  "steps": [
+    {"user": "read_code", "text": "makima daemon enroll ukai11c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3e145edc9aab9a1b76149ea6352dbe6f0https://relay.example/,192.168.1.2:4000\n"},
+    {"see": {"code": {"ok": true}}}
+  ]
+}

@@ -164,6 +164,7 @@ pub struct ConfigChangeTicket<'a> {
     >,
     queued: Option<QueuedChange>,
     state_edits: Vec<StateEdit>,
+    unasked: bool,
     reserved: Option<(ConfigMutation, PreparedOperationTicket)>,
 }
 
@@ -193,6 +194,7 @@ impl<'a> ConfigChangeTicket<'a> {
             reserve: Box::new(reserve),
             queued: None,
             state_edits: Vec::new(),
+            unasked: false,
             reserved: None,
         };
         if waiting(&actor).is_empty() {
@@ -209,8 +211,21 @@ impl<'a> ConfigChangeTicket<'a> {
         let operation = actor.reserve_prepared_operation(None)?;
         let mutation = (self.reserve)(self.publication.clone())?;
         operation.register_publication(&self.publication)?;
+        if self.unasked {
+            operation.mark_unasked()?;
+        }
         self.reserved = Some((mutation, operation));
         Ok(())
+    }
+
+    /// For a change that nobody asked for, such as new facts about the model:
+    /// messages sent after it still join the work before it.
+    pub fn unasked(mut self) -> Result<Self, ConfigChangeError> {
+        self.unasked = true;
+        if let Some((_, operation)) = &self.reserved {
+            operation.mark_unasked()?;
+        }
+        Ok(self)
     }
 
     async fn reserved(&mut self) -> Result<&PreparedOperationTicket, ConfigChangeError> {

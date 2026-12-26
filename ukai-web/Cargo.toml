@@ -1,0 +1,12 @@
+[package]
+name = "ukai-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The web client of ukai, built from app/ and net/"
+license.workspace = true
+
+[dependencies]
+
+[build-dependencies]
+sha2 = { workspace = true }

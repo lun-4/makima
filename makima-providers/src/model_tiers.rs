@@ -12,7 +12,32 @@ use crate::model::ModelTier;
 /// previous holder.
 pub type TierOverrides = BTreeMap<ModelTier, ModelId>;
 
-type Persist = Box<dyn Fn(&TierOverrides) + Send + Sync>;
+/// What the user changed about one tier.
+#[derive(Clone)]
+pub struct TierChange {
+    tier: ModelTier,
+    model: ModelId,
+    assigned: bool,
+}
+
+impl TierChange {
+    pub fn apply(&self, overrides: &mut TierOverrides) {
+        if self.assigned {
+            overrides.insert(self.tier, self.model.clone());
+        } else if overrides.get(&self.tier) == Some(&self.model) {
+            overrides.remove(&self.tier);
+        }
+    }
+}
+
+/// Where the assignments are kept, and may be changed by other processes too.
+pub trait TierStore: Send + Sync {
+    fn save(&self, change: &TierChange);
+
+    /// What is saved once every change so far is. `None` when that cannot be
+    /// told. Blocks nobody.
+    fn read(&self) -> flume::Receiver<Option<TierOverrides>>;
+}
 
 /// The user's tier assignments, shared by every clone. Built once per process
 /// and handed to the provider registry; the default value holds no assignment
@@ -22,77 +47,105 @@ pub struct ModelTiers(Arc<Shared>);
 
 #[derive(Default)]
 struct Shared {
-    overrides: RwLock<TierOverrides>,
-    persist: Option<Persist>,
+    known: RwLock<Known>,
+    store: Option<Box<dyn TierStore>>,
+}
+
+#[derive(Default)]
+struct Known {
+    overrides: TierOverrides,
+    changes: u64,
 }
 
 impl ModelTiers {
-    /// Starts from {overrides} and hands every later change to {persist}.
-    pub fn new(
-        overrides: TierOverrides,
-        persist: impl Fn(&TierOverrides) + Send + Sync + 'static,
-    ) -> Self {
+    /// Starts from {overrides} and hands every later change to {store}.
+    pub fn new(overrides: TierOverrides, store: impl TierStore + 'static) -> Self {
         Self(Arc::new(Shared {
-            overrides: RwLock::new(overrides),
-            persist: Some(Box::new(persist)),
+            known: RwLock::new(Known {
+                overrides,
+                changes: 0,
+            }),
+            store: Some(Box::new(store)),
         }))
+    }
+
+    /// Takes over what other processes assigned meanwhile, and tells whether
+    /// that is news.
+    pub async fn refresh(&self) -> bool {
+        let Some(store) = &self.0.store else {
+            return false;
+        };
+        loop {
+            let changes = self.0.known.read_unpoisoned().changes;
+            let Ok(Some(saved)) = store.read().recv_async().await else {
+                return false;
+            };
+            let mut known = self.0.known.write_unpoisoned();
+            // The user assigned something here that {saved} may not have.
+            if known.changes == changes {
+                let is_news = known.overrides != saved;
+                known.overrides = saved;
+                return is_news;
+            }
+        }
     }
 
     /// The model the user assigned to `tier`, whatever its provider.
     pub fn tier_override(&self, tier: ModelTier) -> Option<ModelId> {
-        self.0.overrides.read_unpoisoned().get(&tier).cloned()
+        self.0.known.read_unpoisoned().overrides.get(&tier).cloned()
     }
 
     /// The models that hold a tier, one entry per tier.
     pub fn assigned_models(&self) -> Vec<ModelId> {
-        let overrides = self.0.overrides.read_unpoisoned();
-        overrides.values().cloned().collect()
+        let known = self.0.known.read_unpoisoned();
+        known.overrides.values().cloned().collect()
     }
 
     /// Whether the user assigned a tier to a model of `provider`.
     pub fn uses_provider(&self, provider: &str) -> bool {
-        let overrides = self.0.overrides.read_unpoisoned();
-        overrides.values().any(|model| *model.provider == *provider)
+        let known = self.0.known.read_unpoisoned();
+        let mut assigned = known.overrides.values();
+        assigned.any(|model| *model.provider == *provider)
     }
 
     /// Tiers whose override points at `model`, in descending tier order.
     pub fn override_tiers(&self, model: &ModelId) -> Vec<ModelTier> {
-        override_tiers_in(&self.0.overrides.read_unpoisoned(), model)
+        override_tiers_in(&self.0.known.read_unpoisoned().overrides, model)
     }
 
     /// A model may hold several tiers; the strongest agent tier wins, and
     /// Compaction only when it is the sole assignment. Without an override the
     /// descriptor's tier stands, else Medium.
     pub fn tier_for(&self, model: &ModelId, declared: Option<ModelTier>) -> ModelTier {
-        tier_for_in(&self.0.overrides.read_unpoisoned(), model, declared)
+        tier_for_in(&self.0.known.read_unpoisoned().overrides, model, declared)
     }
 
     pub fn assign(&self, model: ModelId, tier: ModelTier) {
-        self.update(|overrides| {
-            overrides.insert(tier, model);
+        self.update(&TierChange {
+            tier,
+            model,
+            assigned: true,
         });
     }
 
     pub fn unassign(&self, model: &ModelId, tier: ModelTier) {
-        self.update(|overrides| unset(overrides, model, tier));
+        self.update(&TierChange {
+            tier,
+            model: model.clone(),
+            assigned: false,
+        });
     }
 
-    /// Persisting must never run while holding the lock.
-    fn update(&self, update: impl FnOnce(&mut TierOverrides)) {
-        let snapshot = {
-            let mut overrides = self.0.overrides.write_unpoisoned();
-            update(&mut overrides);
-            overrides.clone()
-        };
-        if let Some(persist) = &self.0.persist {
-            persist(&snapshot);
+    /// Saving must never run while holding the lock.
+    fn update(&self, change: &TierChange) {
+        {
+            let mut known = self.0.known.write_unpoisoned();
+            change.apply(&mut known.overrides);
+            known.changes += 1;
         }
-    }
-}
-
-fn unset(overrides: &mut TierOverrides, model: &ModelId, tier: ModelTier) {
-    if overrides.get(&tier) == Some(model) {
-        overrides.remove(&tier);
+        if let Some(store) = &self.0.store {
+            store.save(change);
+        }
     }
 }
 
@@ -153,7 +206,12 @@ mod tests {
     #[test_case("a", ModelTier::Weak, false ; "mismatched_tier_kept")]
     fn unset_removes_only_a_matching_override(id: &str, tier: ModelTier, removed: bool) {
         let mut overrides = overrides_of(&[(ModelTier::Strong, "a")]);
-        unset(&mut overrides, &model(id), tier);
+        let change = TierChange {
+            tier,
+            model: model(id),
+            assigned: false,
+        };
+        change.apply(&mut overrides);
         assert_eq!(overrides.is_empty(), removed);
     }
 }

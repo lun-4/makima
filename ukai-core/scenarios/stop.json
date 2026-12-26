@@ -1,0 +1,28 @@
+{
+  "about": "a stop takes the waiting messages of the user back first, as the worker would throw them away",
+  "behaviour": ["stop-1", "stop-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits", "goes_in": "next_step"}, {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}, {"id": {"submission": 6}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "from the main agent", "by_others": true, "goes_in": "next_step"}], "background_calls": 0}}},
+    {"see": {"thread": {"waiting": [{"text": "first waits", "goes_in": "Goes in at the next step"}, {"text": "second waits"}, {"text": "from the main agent"}]}}},
+    {"user": "type", "text": "typed"},
+    {"user": "stop"},
+    {"on": "thread", "expect": {"method": "_makima/queue/remove", "params": {"id": {"submission": 4}}}, "as": "one"},
+    {"on": "thread", "expect": {"method": "_makima/queue/remove", "params": {"id": {"submission": 5}}}, "as": "two"},
+    {"on": "thread", "expect": {"method": "session/cancel", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "_meta": {"displayed": 3}}}},
+    {"on": "thread", "never": {"method": "_makima/queue/remove", "params": {"id": {"submission": 6}}}},
+    {"on": "thread", "answer": "two", "result": {"removed": {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}}},
+    {"on": "thread", "answer": "one", "result": {"removed": {"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits", "goes_in": "next_step"}}},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 4, "background_calls": 0}},
+      {"jsonrpc": "2.0", "method": "_makima/session/cancelled", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"fence": 4}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7WxVpp1HZvunfWytJj", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "user", "content": [{"type": "text", "text": "[Cancelled by user]"}], "display_text": ""}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "history", "agent": "CiM7WjYTqWDzhkpJRaNin", "compacted": false, "conversation": {"id": "CiM7WxVpp1HZvupw198xW", "previous": {"id": "CiM7WjbwiVLPeHKbwKeA4", "relation": "continues", "shared": 5, "cancelled": true}}}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 4, "background_calls": 0}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "state", "d": {"seq": 28, "agent": "CiM7WjYTqWDzhkpJRaNin", "generation": 0, "change": {"kind": "turn", "turn": "CiM7WuRHtToRBDvwQBfhk", "result": {"outcome": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "usage": {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0}, "num_turns": 0, "cost": null, "list_cost": null, "context_size": 7345, "context_window": 128000, "status": "cancelled", "reason": "user"}, "text": {"storage": "inline", "value": ""}, "output": {"storage": "inline", "value": []}, "provenance": {"origin": "user", "plugin": null, "plugin_generation": null, "source_agent": null, "source_turn": null}, "duration_ms": 718}}}}}}
+    ]},
+    {"see": {"thread": {"is_working": false, "draft": {"text": "first waits\n\nsecond waits\n\ntyped"}}}},
+    {"see": {"notices": []}}
+  ]
+}

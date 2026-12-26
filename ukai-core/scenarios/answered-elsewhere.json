@@ -1,0 +1,15 @@
+{
+  "about": "an ask that another client answered goes, and a notice says who it was",
+  "behaviour": ["asks-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-5", "method": "_makima/question", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7WkHN7fLLE6aTi8PKe"}, "id": "call_2", "questions": [{"multiple": false, "header": "Pick", "options": [{"description": "the left one", "label": "left"}, {"description": "the right one", "label": "right"}], "question": "Which one?"}]}}},
+    {"see": {"thread": {"asks": [{"kind": "question"}]}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/answered", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7WkHN7fLLE6aTi8PKe"}, "client": "laptop"}}},
+    {"see": {"thread": {"asks": []}}},
+    {"see": {"notices": [{"text": "answered on laptop", "is_error": false}]}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/answered", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7WkHN7fLLE6aTi8PKe"}, "client": "laptop"}}},
+    {"see": {"notices": []}}
+  ]
+}

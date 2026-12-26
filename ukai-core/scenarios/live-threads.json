@@ -1,0 +1,24 @@
+{
+  "about": "a plugin that asks what runs here hears of this project on this machine only, one that asks for all hears of every machine, and none can delete the thread that it is in",
+  "behaviour": ["plugin-3"],
+  "steps": [
+    {"on": "main", "expect": {"method": "_ukai/nodes/list", "params": {}}, "as": "nodes"},
+    {"on": "main", "answer": "nodes", "result": [{"id": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "name": "desk", "online": true, "this": true, "client_only": false}, {"id": "other-machine", "name": "attic", "online": true, "this": false, "client_only": false}]},
+    {"on": "main", "expect": {"method": "_ukai/projects/list", "params": {}}, "as": "projects"},
+    {"on": "main", "answer": "projects", "result": [{"id": "prj_one", "name": "app", "primary": {"machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "path": "/work"}, "copies": [], "missing": []}]},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "threads"},
+    {"on": "main", "answer": "threads", "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "project": "prj_one", "cwd": "/work", "title": "CRj", "updated_at": 1798140965, "state": {"state": "idle"}, "attached": 0, "jobs": 0, "online": true, "folder_missing": false}, {"id": "CiM72kr4c6mc7jweUKkGA", "machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "project": "prj_one", "cwd": "/work", "title": "kGA", "updated_at": 1798140965, "state": {"state": "working"}, "attached": 0, "jobs": 0, "online": true, "folder_missing": false}, {"id": "CiM73hctC74tVpBE38bvV", "machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "project": "prj_one", "cwd": "/work", "title": "bvV", "updated_at": 1798140965, "state": {"state": "resting"}, "attached": 0, "jobs": 0, "online": true, "folder_missing": false}, {"id": "CiM7Wjmrbk8ZCWNJAB3wB", "machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "project": "prj_other", "cwd": "/work", "title": "3wB", "updated_at": 1798140965, "state": {"state": "working"}, "attached": 0, "jobs": 0, "online": true, "folder_missing": false}, {"id": "CiM72dssrYGaSQSJso3ZU", "machine": "other-machine", "project": "prj_one", "cwd": "/work", "title": "3ZU", "updated_at": 1798140965, "state": {"state": "working"}, "attached": 0, "jobs": 0, "online": true, "folder_missing": false}]},
+    {"see": {"contact": {"state": "connected"}}},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 1, "method": "_makima/ui/action", "params": {"type": "session", "request": {"type": "live"}}}},
+    {"on": "thread", "expect": {"id": 1, "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "focused": true}, {"id": "CiM72kr4c6mc7jweUKkGA", "focused": false, "status": "working"}]}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 2, "method": "_makima/ui/action", "params": {"type": "session", "request": {"type": "list"}}}},
+    {"on": "thread", "expect": {"id": 2, "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "open_elsewhere": false}, {"id": "CiM72kr4c6mc7jweUKkGA"}, {"id": "CiM73hctC74tVpBE38bvV"}]}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 3, "method": "_makima/ui/action", "params": {"type": "session", "request": {"type": "delete", "id": "CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"on": "thread", "expect": {"id": 3, "error": {"message": {"has": "cannot be deleted"}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 4, "method": "_makima/ui/action", "params": {"type": "session", "request": {"type": "list_all"}}}},
+    {"on": "thread", "expect": {"id": 4, "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "machine_name": "desk", "project_name": "app"}, {"id": "CiM72kr4c6mc7jweUKkGA"}, {"id": "CiM73hctC74tVpBE38bvV"}, {"id": "CiM7Wjmrbk8ZCWNJAB3wB"}, {"id": "CiM72dssrYGaSQSJso3ZU", "machine_name": "attic", "project_name": "app"}]}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 5, "method": "_makima/ui/action", "params": {"type": "session", "request": {"type": "delete", "id": "CiM72dssrYGaSQSJso3ZU"}}}},
+    {"on": "errand", "expect": {"method": "_ukai/threads/delete", "params": {"machine": "other-machine", "thread": "CiM72dssrYGaSQSJso3ZU"}}}
+  ]
+}

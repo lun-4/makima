@@ -1,0 +1,897 @@
+//! What is known of tool calls besides the journal: headers, output, bodies and the buffers of calls
+//! that run.
+//!
+//! In: tool events, buffer updates, and which calls somebody looks at. Out: which calls look
+//! different, and [`ThreadPart::Body`](crate::view::ThreadPart::Body). A diff that does not fit asks
+//! for a snapshot. A body is asked for once somebody looks, and again after a lost link.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+    ops::Not,
+};
+
+use makima_protocol::method::{TOOL_BODY, TOOL_BUF_RESYNC, TOOL_CLICK, TOOL_HEADERS};
+use serde::Serialize;
+use ukai_json::{FromJson, Read, Reader, from_str};
+
+use crate::{
+    connection::Call,
+    thread::{
+        buffer::Followed,
+        journal::{Change, Journal, Piece, ToolCall},
+    },
+    values::Raw,
+    view::{Item, ThreadPart, ToolState},
+    wire::{Body, Buffer, BufferNews, Happening, Headers, Maybe, ToolRun},
+};
+
+const SHOWN_LINES: usize = 5;
+const SHOWN_CHARS: usize = 400;
+const DESCRIPTION: &str = "description";
+const ANNOTATION: &str = " · ";
+const BODY: &str = "body";
+const US_PER_MS: u64 = 1000;
+/// Of `makima_protocol::event::CallAnswers`: the call had left its turn.
+const BACKGROUND: &str = "background";
+/// Of the calls that a call made, in its body.
+const SHOWN_MADE: usize = 100;
+
+#[derive(Default)]
+struct Seen {
+    header: Option<String>,
+    annotation: Option<String>,
+    /// What it draws while it runs.
+    buffer: Followed,
+    /// What it prints, if it draws nothing.
+    output: Option<String>,
+    /// Once it is over.
+    has_failed: Option<bool>,
+    duration_ms: Option<u64>,
+    is_header_asked: bool,
+}
+
+/// A call whose whole body is on screen.
+#[derive(Default)]
+struct Looked {
+    agent: String,
+    /// As the worker drew it once the call was over.
+    body: Option<Buffer>,
+    /// Since the call was over, the oldest first. They change what is drawn.
+    clicks: Vec<Clicked>,
+    is_changed: bool,
+}
+
+pub(crate) struct Calls {
+    is_rich: bool,
+    seen: BTreeMap<String, Seen>,
+    looked: BTreeMap<String, Looked>,
+    /// Commands of the user, of which the worker draws nothing.
+    shells: BTreeSet<String>,
+    /// Since they were [taken](Self::take_changed).
+    changed: BTreeSet<String>,
+}
+
+#[derive(Serialize)]
+struct BodyParams<'a> {
+    id: &'a str,
+    agent: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    clicks: &'a [Clicked],
+}
+
+#[derive(Serialize)]
+struct HeadersParams<'a> {
+    session_id: &'a str,
+    ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ResyncParams<'a> {
+    session_id: &'a str,
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Clicked {
+    Header,
+    /// Counts from 1.
+    Body(u32),
+}
+
+#[derive(Serialize)]
+struct ClickParams<'a> {
+    id: &'a str,
+    target: Clicked,
+    agent: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    clicks: &'a [Clicked],
+    #[serde(skip_serializing_if = "Not::not")]
+    detached: bool,
+    /// Bodies come in names of colours, so there is only one.
+    theme: u64,
+}
+
+impl Calls {
+    /// `is_rich` as in [`Screen`](crate::Screen).
+    pub(crate) fn new(is_rich: bool) -> Self {
+        Self {
+            is_rich,
+            seen: BTreeMap::new(),
+            looked: BTreeMap::new(),
+            shells: BTreeSet::new(),
+            changed: BTreeSet::new(),
+        }
+    }
+
+    /// The user runs a command beside the agent.
+    pub(crate) fn shell_started(&mut self, id: &str, command: &str) {
+        self.shells.insert(id.to_owned());
+        self.seen(id.to_owned()).header = Some(command.to_owned());
+    }
+
+    pub(crate) fn shell_printed(&mut self, id: String, content: String) {
+        self.seen(id).output = Some(content);
+    }
+
+    /// Its outcome is in the journal.
+    pub(crate) fn shell_ended(&mut self, id: &str) {
+        self.mark(id);
+    }
+
+    fn mark(&mut self, call: &str) {
+        self.changed.insert(call.to_owned());
+        if let Some(looked) = self.looked.get_mut(call) {
+            looked.is_changed = true;
+        }
+    }
+
+    fn seen(&mut self, call: String) -> &mut Seen {
+        self.mark(&call);
+        self.seen.entry(call).or_default()
+    }
+
+    /// `SESSION_EVENT`.
+    pub(crate) fn happened(&mut self, journal: &mut Journal, happening: Happening) {
+        match happening {
+            Happening::CallStarted {
+                id,
+                summary,
+                annotation,
+                ..
+            } => {
+                let seen = self.seen(id);
+                seen.header = Some(summary);
+                seen.annotation = annotation.or(seen.annotation.take());
+            }
+            Happening::CallShows { id, buffer } => self.seen(id).buffer.draw(buffer),
+            Happening::CallDrawn { id, snapshot } => {
+                let body = Some(snapshot);
+                self.drawn(&id, Body { body });
+            }
+            Happening::CallDone {
+                id,
+                is_error,
+                annotation,
+                run,
+                answers,
+            } => {
+                if answers == BACKGROUND {
+                    journal.job_ended(&id);
+                }
+                self.done(id, is_error, annotation, run);
+            }
+            Happening::CallUndrawn { id } => {
+                self.seen(id.clone()).buffer = Followed::default();
+                if let Some(looked) = self.looked.get_mut(&id) {
+                    looked.body = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn done(
+        &mut self,
+        id: String,
+        is_error: bool,
+        annotation: Option<String>,
+        run: Option<ToolRun>,
+    ) {
+        let seen = self.seen(id);
+        seen.has_failed = Some(is_error);
+        seen.annotation = annotation.or(seen.annotation.take());
+        seen.duration_ms = run.map(|ToolRun { duration_us }| duration_us / US_PER_MS);
+    }
+
+    /// `TOOL_BUF`. Gives a notice to the worker if only a snapshot helps.
+    pub(crate) fn updated(&mut self, session: &str, news: BufferNews) -> Option<Call> {
+        let BufferNews {
+            id,
+            agent,
+            part,
+            update,
+        } = news;
+        if part != BODY {
+            return None;
+        }
+        let params = ResyncParams {
+            session_id: session,
+            id: &id,
+            agent: agent.as_deref(),
+        };
+        let does_fit = !self.seen(id.clone()).buffer.update(update);
+        (!does_fit).then(|| Call::new(TOOL_BUF_RESYNC, &params))
+    }
+
+    /// After every record.
+    pub(crate) fn recorded(&mut self, change: &Change) {
+        for call in &change.calls {
+            self.mark(call);
+        }
+    }
+
+    /// Asks how calls are headed that nobody named yet.
+    pub(crate) fn ask_headers(
+        &mut self,
+        session: &str,
+        calls: impl Iterator<Item = String>,
+    ) -> Option<Call> {
+        let mut is_new = |call: &String| {
+            let seen = self.seen.entry(call.clone()).or_default();
+            seen.header.is_none() && !mem::replace(&mut seen.is_header_asked, true)
+        };
+        let ids: Vec<String> = calls.filter(|call| is_new(call)).collect();
+        let params = HeadersParams {
+            session_id: session,
+            ids,
+        };
+        (!params.ids.is_empty()).then(|| Call::new(TOOL_HEADERS, &params))
+    }
+
+    /// The answer to that. What a call said of itself when it started is at least as good.
+    pub(crate) fn headed(&mut self, Headers { headers }: Headers) {
+        for header in headers {
+            let seen = self.seen(header.id);
+            if seen.header.is_none() {
+                seen.header = Some(header.text);
+                seen.annotation = seen.annotation.take().or(header.annotation);
+            }
+        }
+    }
+
+    /// Whether the whole body is on screen. May ask the worker for it.
+    pub(crate) fn look(
+        &mut self,
+        journal: &Journal,
+        agent: &str,
+        call: &str,
+        is_seen: bool,
+    ) -> Option<Call> {
+        if !is_seen {
+            self.looked.remove(call);
+            return None;
+        }
+        let looked = self.looked.entry(call.to_owned()).or_default();
+        agent.clone_into(&mut looked.agent);
+        looked.is_changed = true;
+        self.ask_body(journal, call)
+    }
+
+    /// On a new screen, which looks at nothing yet.
+    pub(crate) fn opens(&mut self) {
+        self.looked.clear();
+    }
+
+    fn ask_body(&self, journal: &Journal, call: &str) -> Option<Call> {
+        let looked = self
+            .looked
+            .get(call)
+            .filter(|_| !self.shells.contains(call))?;
+        let is_drawn = !self.is_over(journal, call) && self.buffer(call).is_some();
+        let params = BodyParams {
+            id: call,
+            agent: &looked.agent,
+            clicks: &looked.clicks,
+        };
+        (!is_drawn).then(|| Call::new(TOOL_BODY, &params))
+    }
+
+    /// On the header of a call whose body is on screen, or on a line of that. What it did comes as a
+    /// change of the buffer while the call runs, and as `TOOL_REDRAWN` after that.
+    pub(crate) fn click(
+        &mut self,
+        journal: &Journal,
+        call: &str,
+        line: Option<u32>,
+    ) -> Option<Call> {
+        let is_over = self.is_over(journal, call);
+        let is_shell = self.shells.contains(call);
+        let looked = self.looked.get_mut(call).filter(|_| !is_shell)?;
+        let target = line.map_or(Clicked::Header, Clicked::Body);
+        if is_over {
+            looked.clicks.push(target);
+        }
+        let params = ClickParams {
+            id: call,
+            target,
+            agent: &looked.agent,
+            clicks: &looked.clicks,
+            detached: is_over,
+            theme: 0,
+        };
+        Some(Call::new(TOOL_CLICK, &params))
+    }
+
+    /// The answer to that, by the call, or `TOOL_REDRAWN`.
+    pub(crate) fn drawn(&mut self, call: &str, Body { body }: Body) {
+        if let Some(looked) = self.looked.get_mut(call)
+            && body.is_some()
+        {
+            looked.body = body;
+            looked.is_changed = true;
+        }
+    }
+
+    /// The link is gone, with everything that was asked.
+    pub(crate) fn lost(&mut self) {
+        for seen in self.seen.values_mut() {
+            seen.buffer.lost();
+            seen.is_header_asked = false;
+        }
+    }
+
+    /// What to ask once a link is there again: bodies, each with its call.
+    pub(crate) fn ask_again(&self, journal: &Journal) -> Vec<(String, Call)> {
+        let calls = self.looked.keys();
+        let asked = calls.filter_map(|call| Some((call.clone(), self.ask_body(journal, call)?)));
+        asked.collect()
+    }
+
+    /// The calls that do not look as they did.
+    pub(crate) fn take_changed(&mut self) -> BTreeSet<String> {
+        mem::take(&mut self.changed)
+    }
+
+    /// The screen had no room for it yet.
+    pub(crate) fn put_off(&mut self, call: &str) {
+        self.changed.insert(call.to_owned());
+    }
+
+    fn buffer(&self, call: &str) -> Option<&Buffer> {
+        self.seen.get(call)?.buffer.get()
+    }
+
+    fn is_over(&self, journal: &Journal, call: &str) -> bool {
+        let seen = self.seen.get(call);
+        let has_ended = journal.has_ended(call);
+        has_ended || (!journal.is_job(call) && seen.is_some_and(|seen| seen.has_failed.is_some()))
+    }
+
+    pub(crate) fn item(&self, journal: &Journal, piece: &Piece) -> Item {
+        match piece {
+            Piece::User { text, pictures } => Item::User {
+                text: text.clone(),
+                pictures: u32::try_from(pictures.len()).unwrap_or(u32::MAX),
+            },
+            Piece::Answer {
+                text, is_thinking, ..
+            } => {
+                let (text, writer) = (text.clone(), None);
+                if *is_thinking {
+                    Item::Thinking { text, writer }
+                } else {
+                    Item::Agent { text, writer }
+                }
+            }
+            Piece::Note { text, is_error } => Item::Note {
+                text: text.clone(),
+                is_error: *is_error,
+            },
+            Piece::Call(call) => self.call(journal, call),
+        }
+    }
+
+    fn call(&self, journal: &Journal, call: &ToolCall) -> Item {
+        let unseen = Seen::default();
+        let seen = self.seen.get(&call.id).unwrap_or(&unseen);
+        let outcome = journal.outcome(&call.id);
+        let has_failed = outcome.map(|outcome| outcome.is_error);
+        let has_failed = has_failed.or(seen.has_failed);
+        // A worker that does not have the tool, or not yet, only says its name.
+        let header = seen.header.clone().filter(|header| *header != call.name);
+        let header = header.unwrap_or_else(|| summary(&call.input));
+        Item::Tool {
+            call: call.id.clone(),
+            name: call.name.clone(),
+            header: match &seen.annotation {
+                Some(annotation) => format!("{header}{ANNOTATION}{annotation}"),
+                None => header,
+            },
+            state: match has_failed {
+                _ if !self.is_over(journal, &call.id) => ToolState::Running,
+                Some(true) => ToolState::Failed,
+                _ => ToolState::Done,
+            },
+            lines: match outcome {
+                Some(outcome) => outcome.content.lines().take(SHOWN_LINES).map(cut).collect(),
+                None => last_lines(&printed(journal, &call.id, Some(seen))),
+            },
+            duration_ms: seen.duration_ms,
+        }
+    }
+
+    /// The bodies that changed and are on screen.
+    pub(crate) fn show(&mut self, journal: &Journal, parts: &mut Vec<ThreadPart>) {
+        let mut looked = mem::take(&mut self.looked);
+        for (call, looked) in &mut looked {
+            if mem::take(&mut looked.is_changed) {
+                parts.push(self.body(journal, call, looked));
+            }
+        }
+        self.looked = looked;
+    }
+
+    fn body(&self, journal: &Journal, call: &str, looked: &Looked) -> ThreadPart {
+        let is_over = self.is_over(journal, call);
+        // Of a job that began before the thread was opened, the worker may have drawn only that.
+        let is_drawn = !is_over && self.buffer(call).is_some();
+        let buffer = looked.body.as_ref().filter(|_| !is_drawn);
+        let outcome = journal.outcome(call).filter(|_| buffer.is_none());
+        let buffer = buffer.or_else(|| self.buffer(call).filter(|_| outcome.is_none()));
+        let buffer = buffer.filter(|buffer| !buffer.is_blank());
+        let printed = || printed(journal, call, self.seen.get(call));
+        let text = buffer.map(Buffer::plain);
+        let text = text.or_else(|| journal.outcome(call).map(|outcome| outcome.content.clone()));
+        ThreadPart::Body {
+            call: call.to_owned(),
+            text: text.unwrap_or_else(printed),
+            styled: buffer.filter(|_| self.is_rich).and_then(Buffer::styled),
+        }
+    }
+}
+
+impl Seen {
+    fn printed(&self) -> String {
+        let drawn = self.buffer.get().filter(|buffer| !buffer.is_blank());
+        let drawn = drawn.map(Buffer::plain);
+        drawn.or_else(|| self.output.clone()).unwrap_or_default()
+    }
+}
+
+/// What a call that runs shows without a body: what it prints, or else the calls that it made.
+fn printed(journal: &Journal, call: &str, seen: Option<&Seen>) -> String {
+    let printed = seen.map(Seen::printed).unwrap_or_default();
+    if !printed.is_empty() {
+        return printed;
+    }
+    let made: Vec<String> = journal
+        .made_by(call)
+        .take(SHOWN_MADE)
+        .map(|made| {
+            let state = match made.has_failed {
+                None => " ...",
+                Some(true) => ": failed",
+                Some(false) => ": done",
+            };
+            format!("{}{state}", made.what.trim_end())
+        })
+        .collect();
+    made.into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
+fn last_lines(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let last = &lines[lines.len().saturating_sub(SHOWN_LINES)..];
+    last.iter().copied().map(cut).collect()
+}
+
+fn cut(line: &str) -> String {
+    line.chars().take(SHOWN_CHARS).collect()
+}
+
+/// What the input of a call says of it, without blank texts.
+#[derive(Default)]
+struct Summary {
+    description: Option<String>,
+    first: Option<String>,
+}
+
+impl<'json> FromJson<'json> for Summary {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        let mut summary = Self::default();
+        reader.object(&mut |reader, key| {
+            let Maybe(text) = Maybe::<String>::read(reader)?;
+            let text = text.filter(|text| !text.trim().is_empty());
+            if key == DESCRIPTION {
+                summary.description.clone_from(&text);
+            }
+            summary.first = summary.first.take().or(text);
+            Ok(())
+        })?;
+        Ok(summary)
+    }
+}
+
+/// For a call that no worker named: what the agent says of it, or else its first text.
+fn summary(input: &Raw) -> String {
+    let summary: Summary = from_str(input.text()).unwrap_or_default();
+    let text = summary.description.or(summary.first).unwrap_or_default();
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    cut(lines.next().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use makima_protocol::tool::{
+        ToolBodyParams, ToolBufResync, ToolClick, ToolClickTarget, ToolHeadersParams,
+    };
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::*;
+    use crate::out::Out;
+
+    const CALL: &str = "c1";
+    const SESSION: &str = "session";
+    const AGENT: &str = "CiM7WjYTqWDzhkpJRaNin";
+    const COMMAND: &str = "make";
+    const NAME: &str = "bash";
+
+    fn apply(journal: &mut Journal, record: &Value) -> Change {
+        journal.read(&mut Out::default(), &record.to_string())
+    }
+
+    fn journal(input: &Value) -> Journal {
+        let call = json!({ "type": "tool_use", "id": CALL, "name": NAME, "input": input });
+        let mut journal = Journal::default();
+        let message = json!({ "role": "assistant", "content": [call] });
+        apply(
+            &mut journal,
+            &json!({ "t": "msg", "id": "1", "agent": AGENT, "d": message }),
+        );
+        journal
+    }
+
+    fn result(content: &str, is_error: bool) -> Value {
+        let result = json!([{ "type": "tool_result", "tool_use_id": CALL, "content": content, "is_error": is_error }]);
+        json!({ "t": "msg", "id": "2", "agent": AGENT, "d": { "role": "user", "content": result } })
+    }
+
+    fn lines(texts: &[&str]) -> Value {
+        let line =
+            |text: &&str| json!({ "spans": [{ "text": text, "style": { "named": "dim" } }] });
+        texts.iter().map(line).collect()
+    }
+
+    fn hear(calls: &mut Calls, journal: &mut Journal, event: &Value) {
+        calls.happened(journal, from_str(&event.to_string()).unwrap());
+    }
+
+    fn shows(calls: &mut Calls, texts: &[&str]) {
+        let buffer = json!({ "version": 1, "lines": lines(texts) });
+        let event = json!({ "type": "live_tool_buf", "id": CALL, "buffer": buffer });
+        hear(calls, &mut Journal::default(), &event);
+    }
+
+    fn update(calls: &mut Calls, update: &Value) -> Option<Call> {
+        let news = json!({ "id": CALL, "agent": AGENT, "part": BODY, "update": update });
+        calls.updated(SESSION, from_str(&news.to_string()).unwrap())
+    }
+
+    fn diff(base: u64, splices: &[(u32, u32, &[&str])]) -> Value {
+        let splices = splices.iter().map(|(start, delete, insert)| {
+            json!({ "start": start, "delete": delete, "insert": lines(insert) })
+        });
+        let splices: Value = splices.collect();
+        json!({ "type": "diff", "base": base, "version": base + 1, "splices": splices })
+    }
+
+    fn only(calls: &Calls, journal: &Journal) -> (String, ToolState, Vec<String>, Option<u64>) {
+        let piece = journal.pieces(AGENT, 0).next().unwrap();
+        match calls.item(journal, piece) {
+            Item::Tool {
+                header,
+                state,
+                lines,
+                duration_ms,
+                ..
+            } => (header, state, lines, duration_ms),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn body(calls: &mut Calls, journal: &Journal) -> Option<(String, Option<Raw>)> {
+        let mut parts = Vec::new();
+        calls.show(journal, &mut parts);
+        parts.pop().map(|part| match part {
+            ThreadPart::Body { text, styled, .. } => (text, styled),
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[test]
+    fn a_call_is_shown_as_it_goes_on() {
+        let mut calls = Calls::new(false);
+        let mut journal = journal(&json!({ "timeout": 3, "command": "make\ntest" }));
+        let expected = (COMMAND.to_owned(), ToolState::Running, vec![], None);
+        assert_eq!(only(&calls, &journal), expected);
+
+        let started = json!({ "type": "tool_start", "id": CALL, "summary": "Run tests" });
+        hear(&mut calls, &mut journal, &started);
+        shows(&mut calls, &["0", "1", "2", "3", "4", "5", "6"]);
+        let (header, state, shown, _) = only(&calls, &journal);
+        assert_eq!((header.as_str(), state), ("Run tests", ToolState::Running));
+        assert_eq!(shown, ["2", "3", "4", "5", "6"]);
+
+        let done = json!({ "type": "tool_done", "id": CALL, "is_error": true,
+            "annotation": "exit 1", "run": { "duration_us": 1_500_000 } });
+        hear(&mut calls, &mut journal, &done);
+        assert_eq!(only(&calls, &journal).1, ToolState::Failed);
+        assert_eq!(calls.take_changed(), BTreeSet::from([CALL.to_owned()]));
+        apply(&mut journal, &result("a\nb", true));
+        let (header, state, shown, duration) = only(&calls, &journal);
+        assert_eq!(header, "Run tests · exit 1");
+        assert_eq!((state, duration), (ToolState::Failed, Some(1500)));
+        assert_eq!(shown, ["a", "b"]);
+    }
+
+    #[test_case(false ; "while_it_runs")]
+    #[test_case(true ; "once_it_is_over")]
+    fn a_click_goes_to_the_worker(is_over: bool) {
+        let (mut calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        assert_eq!(calls.click(&journal, CALL, None), None);
+        shows(&mut calls, &["a"]);
+        calls.look(&journal, AGENT, CALL, true);
+        if is_over {
+            apply(&mut journal, &result("", false));
+        }
+        calls.click(&journal, CALL, None);
+        let sent = calls.click(&journal, CALL, Some(2)).unwrap();
+        let clicks = vec![ToolClickTarget::Header, ToolClickTarget::Body(2)];
+        let clicks = if is_over { clicks } else { Vec::new() };
+        let expected = ToolClick {
+            id: CALL.to_owned(),
+            target: ToolClickTarget::Body(2),
+            agent: AGENT.parse().ok(),
+            clicks: clicks.clone(),
+            detached: is_over,
+            theme: 0,
+        };
+        assert_eq!(sent, Call::new(TOOL_CLICK, &expected));
+        // After a lost link they are done again.
+        if let Some((_, asked)) = calls.ask_again(&journal).pop() {
+            let params = ToolBodyParams {
+                id: CALL.to_owned(),
+                agent: AGENT.parse().ok(),
+                clicks,
+                header_only: false,
+            };
+            assert_eq!(asked, Call::new(TOOL_BODY, &params));
+        }
+    }
+
+    #[test_case(&json!({ "t": "out", "id": CALL, "d": {} }), ToolState::Done ; "its_output")]
+    #[test_case(&json!({ "t": "call", "id": CALL, "d": { "op": "ended" } }), ToolState::Done ; "its_record")]
+    #[test_case(&result("", false), ToolState::Done ; "its_result")]
+    #[test_case(&result("", true), ToolState::Failed ; "a_result_that_is_an_error")]
+    fn a_call_is_over_with(record: &Value, expected: ToolState) {
+        let mut journal = journal(&json!({}));
+        apply(&mut journal, record);
+        assert_eq!(only(&Calls::new(false), &journal).1, expected);
+    }
+
+    fn made(op: &Value) -> Value {
+        json!({ "t": "call", "id": "nested", "d": op })
+    }
+
+    #[test_case("a_buffer" ; "unless_it_draws")]
+    #[test_case("" ; "if_it_draws_nothing")]
+    fn a_running_call_lists_those_that_it_made(drawn: &str) {
+        let (mut calls, mut journal) = (Calls::new(false), journal(&json!({})));
+        shows(&mut calls, &[drawn]);
+        let opened =
+            json!({ "op": "opened", "parent": CALL, "tool": "read", "summary": "notes.txt" });
+        let steps = [
+            (&opened, "read notes.txt ..."),
+            (&json!({ "op": "ended" }), "read notes.txt: done"),
+            // It runs again.
+            (&opened, "read notes.txt ..."),
+            (
+                &json!({ "op": "ended", "is_error": true }),
+                "read notes.txt: failed",
+            ),
+        ];
+        for (op, expected) in steps {
+            let change = apply(&mut journal, &made(op));
+            assert!(change.calls.iter().any(|call| call == CALL));
+            let expected = if drawn.is_empty() { expected } else { drawn };
+            assert_eq!(only(&calls, &journal).2, [expected]);
+        }
+    }
+
+    fn job(change: &Value) -> Value {
+        let mut state = json!({ "kind": "background_call", "id": "job" });
+        let fields = change.as_object().unwrap().clone();
+        state.as_object_mut().unwrap().extend(fields);
+        json!({ "t": "state", "d": { "agent": AGENT, "change": state } })
+    }
+
+    #[test_case("finished", "went", ToolState::Done, "went" ; "that_worked")]
+    #[test_case("failed", "exit 1", ToolState::Failed, "exit 1" ; "that_failed")]
+    #[test_case("lost", "panicked", ToolState::Failed, "Background task lost: panicked" ; "that_got_lost")]
+    #[test_case("interrupted", "", ToolState::Failed, "Background task interrupted: makima stopped" ; "that_was_interrupted")]
+    fn a_replay_shows_a_job_as_it_was_shown_live(
+        status: &str,
+        text: &str,
+        expected: ToolState,
+        line: &str,
+    ) {
+        let moved = job(&json!({ "op": "moved", "call": { "tool_use_id": CALL } }));
+        let ended = json!({ "status": status, "text": text });
+        let finished = job(&json!({ "op": "finished", "result": ended }));
+        let receipt = result("Running in the background.", false);
+        // It may end before its receipt is written.
+        for records in [[&moved, &receipt, &finished], [&moved, &finished, &receipt]] {
+            let (mut live, mut journal) = (Calls::new(false), journal(&json!({})));
+            let mut replayed = self::journal(&json!({}));
+            for record in records {
+                let change = apply(&mut journal, record);
+                live.recorded(&change);
+                apply(&mut replayed, record);
+                let shown = only(&live, &journal);
+                assert_eq!(shown, only(&Calls::new(false), &replayed));
+                // Its receipt is not its end.
+                let is_over = journal.outcome(CALL).is_some();
+                assert_eq!(shown.1 == ToolState::Running, !is_over);
+            }
+            let is_error = expected == ToolState::Failed;
+            let event = json!({ "type": "tool_done", "id": CALL, "is_error": is_error, "answers": BACKGROUND });
+            hear(&mut live, &mut journal, &event);
+            let shown = only(&live, &journal);
+            assert_eq!(shown, only(&Calls::new(false), &replayed));
+            assert_eq!((shown.1, shown.2), (expected, vec![line.to_owned()]));
+        }
+    }
+
+    #[test]
+    fn a_job_runs_until_something_says_that_it_ended() {
+        let moved = job(&json!({ "op": "moved", "call": { "tool_use_id": CALL } }));
+        let receipt = result("Running in the background.", false);
+        let begun = || {
+            let mut journal = journal(&json!({}));
+            apply(&mut journal, &moved);
+            apply(&mut journal, &receipt);
+            let mut calls = Calls::new(false);
+            shows(&mut calls, &["line 1"]);
+            let shown = only(&calls, &journal);
+            assert_eq!(
+                (shown.1, shown.2),
+                (ToolState::Running, vec!["line 1".to_owned()])
+            );
+            (calls, journal)
+        };
+        // Its record could not be saved.
+        let (mut calls, mut journal) = begun();
+        let done =
+            json!({ "type": "tool_done", "id": CALL, "is_error": false, "answers": BACKGROUND });
+        hear(&mut calls, &mut journal, &done);
+        let shown = only(&calls, &journal);
+        assert_eq!(
+            (shown.1, shown.2),
+            (ToolState::Done, vec!["line 1".to_owned()])
+        );
+        // Its agent was closed.
+        let (calls, mut journal) = begun();
+        apply(&mut journal, &job(&json!({ "op": "dropped" })));
+        assert_eq!(only(&calls, &journal).1, ToolState::Failed);
+    }
+
+    #[test_case(json!({ "command": COMMAND, "description": "Build it" }), "Build it" ; "described")]
+    #[test_case(json!({ "description": " ", "command": COMMAND }), COMMAND ; "not_described")]
+    #[test_case(json!({ "ids": [1], "deep": { "a": "b" } }), "" ; "without_a_text")]
+    #[test_case(json!(null), "" ; "without_an_input")]
+    fn a_call_that_the_worker_only_names_speaks_for_itself(input: Value, expected: &str) {
+        let mut calls = Calls::new(false);
+        let headers = json!({ "headers": [{ "id": CALL, "text": NAME }] });
+        calls.headed(from_str(&headers.to_string()).unwrap());
+        assert_eq!(only(&calls, &journal(&input)).0, expected);
+    }
+
+    #[test]
+    fn headers_are_asked_for_once_on_each_link() {
+        let mut calls = Calls::new(false);
+        let mut ask = |is_lost: bool| {
+            if is_lost {
+                calls.lost();
+            }
+            calls.ask_headers(SESSION, [CALL.to_owned()].into_iter())
+        };
+        let params = ToolHeadersParams {
+            session_id: SESSION.to_owned(),
+            ids: Some(vec![CALL.to_owned()]),
+        };
+        assert_eq!(ask(false), Some(Call::new(TOOL_HEADERS, &params)));
+        assert_eq!(ask(false), None);
+        assert!(ask(true).is_some());
+        let headers = json!({ "headers": [{ "id": CALL, "text": "Build it" }] });
+        calls.headed(from_str(&headers.to_string()).unwrap());
+        calls.lost();
+        assert_eq!(
+            calls.ask_headers(SESSION, [CALL.to_owned()].into_iter()),
+            None
+        );
+    }
+
+    #[test_case(&[(0, 0, &["new"])], &["new", "a", "b", "c"] ; "at_the_beginning")]
+    #[test_case(&[(0, 1, &["x", "y"]), (2, 1, &[])], &["x", "y", "b"] ; "in_two_places")]
+    #[test_case(&[(3, 0, &["d"])], &["a", "b", "c", "d"] ; "at_the_end")]
+    fn a_change_fits(splices: &[(u32, u32, &[&str])], expected: &[&str]) {
+        let (mut calls, journal) = (Calls::new(false), journal(&json!({})));
+        shows(&mut calls, &["a", "b", "c"]);
+        assert_eq!(update(&mut calls, &diff(1, splices)), None);
+        assert_eq!(only(&calls, &journal).2, expected);
+    }
+
+    #[test_case(7, &[] ; "another_version")]
+    #[test_case(1, &[(3, 1, &[])] ; "past_the_end")]
+    #[test_case(1, &[(1, 2, &[]), (2, 0, &[])] ; "overlapping")]
+    fn a_change_that_does_not_fit_asks_for_everything_once(
+        base: u64,
+        splices: &[(u32, u32, &[&str])],
+    ) {
+        let (mut calls, journal) = (Calls::new(false), journal(&json!({})));
+        shows(&mut calls, &["a", "b", "c"]);
+        let params = ToolBufResync {
+            session_id: SESSION.to_owned(),
+            id: CALL.to_owned(),
+            agent: AGENT.parse().ok(),
+        };
+        let expected = Call::new(TOOL_BUF_RESYNC, &params);
+        assert_eq!(update(&mut calls, &diff(base, splices)), Some(expected));
+        assert_eq!(update(&mut calls, &diff(base + 1, &[])), None);
+        assert_eq!(only(&calls, &journal).2, ["a", "b", "c"]);
+        let snapshot = json!({ "type": "snapshot", "version": 8, "lines": lines(&["all"]) });
+        update(&mut calls, &snapshot);
+        assert_eq!(update(&mut calls, &diff(8, &[(1, 0, &["more"])])), None);
+        assert_eq!(only(&calls, &journal).2, ["all", "more"]);
+    }
+
+    #[test]
+    fn a_body_follows_the_call_while_somebody_looks() {
+        let (mut calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        shows(&mut calls, &["a"]);
+        assert_eq!(body(&mut calls, &journal), None);
+        // It draws itself, so there is nothing to ask for.
+        assert_eq!(calls.look(&journal, AGENT, CALL, true), None);
+        let (text, styled) = body(&mut calls, &journal).unwrap();
+        let expected = json!({ "version": 1, "lines": lines(&["a"]) });
+        let styled: Value = serde_json::from_str(styled.unwrap().text()).unwrap();
+        assert_eq!((text.as_str(), styled), ("a", expected));
+        assert_eq!(body(&mut calls, &journal), None);
+
+        let change = apply(&mut journal, &result("the result", false));
+        calls.recorded(&change);
+        assert_eq!(body(&mut calls, &journal).unwrap().0, "the result");
+        let (call, asked) = calls.ask_again(&journal).remove(0);
+        assert_eq!(call, CALL);
+        let params = ToolBodyParams {
+            id: CALL.to_owned(),
+            agent: AGENT.parse().ok(),
+            clicks: Vec::new(),
+            header_only: false,
+        };
+        assert_eq!(asked, Call::new(TOOL_BODY, &params));
+        let answer = json!({ "body": { "version": 0, "lines": lines(&["drawn"]) } });
+        let answer: Body = from_str(&answer.to_string()).unwrap();
+        calls.drawn(CALL, answer);
+        assert_eq!(body(&mut calls, &journal).unwrap().0, "drawn");
+
+        calls.look(&journal, AGENT, CALL, false);
+        calls.recorded(&change);
+        assert_eq!(body(&mut calls, &journal), None);
+    }
+}

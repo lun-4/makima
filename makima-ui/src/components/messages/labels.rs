@@ -9,9 +9,9 @@ use std::sync::Arc;
 use flume::TryRecvError;
 use makima_agent::AgentId;
 use makima_agent::journal::SessionJournalSnapshot;
-use makima_agent::message_labels::{ConfigSeq, MessageConfigs, RecordedConfig};
+use makima_agent::message_labels::{ConfigSeq, JournalMark, MessageConfigs, RecordedConfig};
 use makima_domain::{ModelSelection, ModelSettings};
-use makima_lua::{EventHandle, MessageLabel, MessageLabelAgent, MessageLabelContext};
+use makima_lua::{LuaPort, MessageLabel, MessageLabelAgent, MessageLabelContext};
 use makima_providers::ModelReport;
 
 use crate::components::tool_display::{
@@ -26,8 +26,10 @@ struct PendingLabel {
 }
 
 pub(crate) struct MessageLabels {
-    lua: EventHandle,
+    lua: LuaPort,
     projection: Option<Arc<SessionJournalSnapshot>>,
+    /// How far `configs` have read the journal.
+    observed: Option<JournalMark>,
     configs: MessageConfigs,
     /// `None` keeps the default: no policy, or it errored or returned nil.
     resolved: HashMap<LabelKey, Option<Arc<str>>>,
@@ -39,10 +41,11 @@ pub(crate) struct MessageLabels {
 }
 
 impl MessageLabels {
-    pub(crate) fn new(lua: EventHandle) -> Self {
+    pub(crate) fn new(lua: LuaPort) -> Self {
         Self {
             lua,
             projection: None,
+            observed: None,
             configs: MessageConfigs::default(),
             resolved: HashMap::new(),
             pending: Vec::new(),
@@ -67,12 +70,10 @@ impl MessageLabels {
     /// Moves the message configs on when the journal moved since the last
     /// look.
     pub(crate) fn observe(&mut self, projection: &Arc<SessionJournalSnapshot>) {
-        let changed = match &self.projection {
-            Some(seen)
-                if seen.epoch == projection.epoch && seen.revision == projection.revision =>
-            {
-                return;
-            }
+        self.hold(projection);
+        let mark = JournalMark::from(&**projection);
+        let changed = match self.observed.replace(mark) {
+            Some(seen) if seen == mark => return,
             Some(seen) => self.configs.update(seen, projection),
             None => {
                 self.configs = MessageConfigs::project(projection);
@@ -87,6 +88,15 @@ impl MessageLabels {
             }
             None => self.version += 1,
         }
+    }
+
+    /// Lets go of the projection, so that whoever holds it can change it in
+    /// place, until [`Self::hold`].
+    pub(crate) fn release(&mut self) {
+        self.projection = None;
+    }
+
+    pub(crate) fn hold(&mut self, projection: &Arc<SessionJournalSnapshot>) {
         self.projection = Some(Arc::clone(projection));
     }
 

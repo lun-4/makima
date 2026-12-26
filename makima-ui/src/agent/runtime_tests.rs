@@ -18,6 +18,7 @@ use makima_agent::headless::{FrontendProfile, HeadlessBackend, HeadlessBackendOp
 use makima_agent::journal::SessionJournal;
 use makima_agent::manager::ResidentAgent;
 use makima_agent::permissions::PermissionManager;
+use makima_agent::session::SessionEventPump;
 use makima_agent::tools::{
     FileReadTracker, FileWriteLocks, QuestionMode, ToolAudience, ToolRegistry,
 };
@@ -29,9 +30,9 @@ use makima_agent::{
 };
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::id::SessionRef;
-use makima_lua::UiAction;
 use makima_lua::orchestration::TrustedTarget;
 use makima_lua::test_support::run_command;
+use makima_lua::{SessionSource, UiAction};
 use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, RequestDelivery, Role, TokenUsage,
 };
@@ -42,6 +43,7 @@ use test_case::test_case;
 use super::shared_queue::{QueueItem, actor_queue};
 
 const TEST_CWD: &str = "/tmp";
+const SESSION: &str = "session";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -150,6 +152,7 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                         presentation: SubmissionPresentation {
                             id: Some(RUN_ID - 1),
                             already_displayed: true,
+                            ..Default::default()
                         },
                         ..Default::default()
                     },
@@ -1141,8 +1144,12 @@ fn ui_submission_fires_one_turn_start() {
             "#,
         )
         .unwrap();
-        app.lua_event_handle = host.event_handle();
-        app.lua_event_handle.observe_agents(&manager);
+        app.lua_event_handle = host.event_handle().into();
+        let (_stream, raw) = flume::unbounded();
+        app.lua_event_handle.serve_for_test(
+            SESSION.into(),
+            SessionSource::new(manager.root().unwrap(), &SessionEventPump::new(raw)),
+        );
         host.wait_for_worker_barrier_for_test();
         app.update(crate::app::Msg::Paste(PROMPT.into()));
         let actions = app.update(crate::app::Msg::Key(crate::components::key(
@@ -2280,7 +2287,7 @@ impl BackendFixture {
             subagent_cancels: Arc::default(),
             registry: Arc::clone(ToolRegistry::global()),
             audience: ToolAudience::MAIN,
-            question_mode: QuestionMode::Tui,
+            question_mode: QuestionMode::Elicitation,
             interactive_reauth: true,
             model_policy: Arc::default(),
             providers: Arc::default(),

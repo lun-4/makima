@@ -4,6 +4,7 @@ mod arguments;
 mod completion;
 mod completion_providers;
 mod dispatch;
+mod menu;
 mod registry;
 mod spec;
 
@@ -29,6 +30,7 @@ pub use dispatch::{
     InputDispatch, PromptReference, RegistrationError, ResolutionError, ResolvedCommand,
     ResolvedInput, SlashClass, classify_input,
 };
+pub use menu::{CommandMenu, MenuCommand};
 pub use registry::{
     CommandRegistry, PreparedTarget, PresentedCommand, Producer, ProducerPrecedence,
     RegistrySnapshot, RegistrySubscription, TargetHandle, validate_registrations,

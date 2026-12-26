@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -8,9 +8,9 @@ use serde_json::Value;
 use tracing::debug;
 
 use crate::lock::{Lock, LockError};
-use crate::{StateDir, StorageError, atomic_write_owner_only};
+use crate::{StateDir, StorageError, atomic_write_owner_only, now_millis};
 
-const AUTH_DIR: &str = "auth";
+pub const AUTH_DIR: &str = "auth";
 /// The dir under `auth/` that holds plugin stores, apart from provider files.
 pub const PLUGIN_STORES_DIR: &str = "plugins";
 const REFRESH_BUFFER_SECS: u64 = 60;
@@ -62,13 +62,6 @@ pub fn lock_tokens(dir: &StateDir, name: &str) -> Result<Lock, LockError> {
         LOCK_WAIT,
         LOCK_POLL,
     )
-}
-
-pub fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 fn auth_path(dir: &StateDir, filename: &str) -> PathBuf {

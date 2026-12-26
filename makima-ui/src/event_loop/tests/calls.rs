@@ -184,7 +184,7 @@ impl Plugins {
         session: AppSession,
         test: impl FnOnce(&mut EventLoop<'_>),
     ) -> RuntimeHarness {
-        harness.ctx.as_mut().unwrap().lua_event_handle = self.host.event_handle();
+        harness.change_host(|ctx| ctx.events = self.host.event_handle());
         harness.set_startup_yolo();
         let prepared = PreparedProvider {
             model: crate::components::test_model(),
@@ -198,7 +198,7 @@ impl Plugins {
         let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
         self.host
             .event_handle()
-            .install_orchestration_services(event_loop.orchestration.clone());
+            .install_orchestration_services(event_loop.ctx.orchestration.clone());
         event_loop.sync_orchestration();
         test(&mut event_loop);
         let runtime = event_loop.sessions.pop().unwrap();
@@ -459,41 +459,46 @@ fn what_an_output_hook_takes_out_is_gone_everywhere() {
     assert!(told.contains("be nice"), "instructions stay: {told}");
 }
 
-/// After Esc the output hook of a call may go on for a while. Who leaves the
-/// session does not wait for it, nor for the Lua thread that it can hold.
-#[test_case(|event_loop| event_loop.request_replacement(0, lock::reset_request(event_loop)); "new_session")]
-#[test_case(|event_loop| {
-    drain_session_tool_lifecycles(std::iter::once(&event_loop.sessions[0].handles));
-}; "close_or_quit")]
-fn leaving_the_session_ends_an_output_hook(leave: fn(&mut EventLoop<'_>)) {
-    const PARK: &str = "park";
-    const HOOK: &str = r#"
-        makima.api.set_slot("tool.park.output", function(prev, out, ctx)
-            makima.async.await(1, function() end)
+/// The run is over for the TUI by the time that the worker tells what the hook
+/// left of a call that Esc ended. A slow machine can give the hook no time, and
+/// then the screen has to say that.
+#[test]
+fn what_an_output_hook_leaves_after_esc_is_on_the_screen() {
+    const DOZE: &str = "doze";
+    const HOOKED: &str = r#"
+        makima.api.register_tool({
+            name = "doze",
+            description = "doze",
+            schema = { type = "object", properties = {} },
+            handler = function() makima.async.sleep(3600000) end,
+        })
+        makima.api.set_slot("tool.doze.output", function(prev, out, ctx)
+            out.text = "left by the hook"
             return prev(out, ctx)
         end)
     "#;
     let harness = RuntimeHarness::new();
     let session = harness.session();
-    let call = ContentBlock::tool_use("t1", PARK, json!({}));
+    let call = ContentBlock::tool_use("t1", DOZE, json!({}));
     let provider = Scripted::new([reply(call, StopReason::ToolUse)], []);
     let plugins = Plugins::load(provider);
-    plugins.host.load_source("hangs", HOOK).unwrap();
+    plugins.host.load_source("redact", HOOKED).unwrap();
     plugins.run(harness, session, |event_loop| {
         plugins.prompt(event_loop);
         pump_until(event_loop, |event_loop| {
-            outline(&event_loop.sessions[0].app.chats[0]) == "park runs\n"
+            outline(&event_loop.sessions[0].app.chats[0]) == "doze runs\n"
         });
-        let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
-        let (_, call) = manager.running_calls().pop().unwrap();
         for _ in 0..2 {
             event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Esc)));
         }
-        assert!(call.cancel().is_cancelled());
-
-        leave(event_loop);
-
-        assert!(call.output_hooks().is_cancelled());
+        plugins.settle(event_loop);
+        event_loop.sessions[0].app.refresh_session_projection();
+        let saved = &event_loop.sessions[0].app.state.projection.calls;
+        let (_, call) = saved.iter().next().unwrap();
+        let left = format!("doze failed {}\n", call.output().unwrap().as_text());
+        assert_eq!(outline(&event_loop.sessions[0].app.chats[0]), left);
+        event_loop.sessions[0].app.restore_display();
+        assert_eq!(outline(&event_loop.sessions[0].app.chats[0]), left);
     });
 }
 

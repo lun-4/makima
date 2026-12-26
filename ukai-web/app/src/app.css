@@ -1,0 +1,1043 @@
+:root {
+  color-scheme: dark;
+  --line: color-mix(in srgb, var(--foreground) 18%, var(--background));
+  --raised: color-mix(in srgb, var(--foreground) 7%, var(--background));
+  --high: color-mix(in srgb, var(--foreground) 14%, var(--background));
+  --dim: color-mix(in srgb, var(--foreground) 65%, var(--background));
+  --accent: #ff9e80;
+  --good: #7ccf8a;
+  --bad: #ff6b6b;
+  --wait: #ffc46b;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+  font-size: inherit;
+}
+
+h1 {
+  font-size: 1.05rem;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.45rem 0.75rem;
+}
+
+input,
+textarea {
+  width: 100%;
+  min-width: 0;
+}
+
+textarea {
+  resize: none;
+}
+
+button {
+  /* Never in the middle of a word, unlike the text around it. */
+  overflow-wrap: break-word;
+  cursor: pointer;
+  text-align: left;
+}
+
+button:hover:not(:disabled) {
+  background: var(--high);
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+button.quiet {
+  background: none;
+  border-color: transparent;
+}
+
+button.good {
+  border-color: var(--good);
+}
+
+button.bad {
+  border-color: var(--bad);
+}
+
+a {
+  color: var(--accent);
+}
+
+code,
+pre,
+kbd,
+.lines,
+.grid,
+.cell {
+  font-family: var(--mono);
+  font-size: 0.86rem;
+}
+
+pre {
+  margin: 0;
+  overflow-x: auto;
+}
+
+.pre {
+  white-space: pre-wrap;
+}
+
+.dim {
+  color: var(--dim);
+}
+
+.bad-text {
+  color: var(--bad);
+}
+
+/* The page */
+
+.app {
+  display: grid;
+  grid-template-columns: minmax(17rem, 24rem) minmax(0, 1fr);
+  height: 100dvh;
+}
+
+.side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+}
+
+.main {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
+.main > * {
+  flex: 1;
+  min-width: 0;
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  padding-top: max(0.5rem, env(safe-area-inset-top));
+  border-bottom: 1px solid var(--line);
+}
+
+.tabs {
+  display: flex;
+  flex: 1;
+  gap: 0.15rem;
+}
+
+.tabs button {
+  background: none;
+  border-color: transparent;
+  padding-inline: 0.55rem;
+}
+
+.tabs [aria-selected="true"] {
+  background: var(--high);
+}
+
+.scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.empty {
+  margin: auto;
+  padding: 2rem 1rem;
+  color: var(--dim);
+  text-align: center;
+}
+
+.gate {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  max-width: 30rem;
+  margin: 0 auto;
+  padding: 15vh 1.25rem 2rem;
+}
+
+.gate h1 {
+  font-size: 1.6rem;
+}
+
+.gate button {
+  text-align: center;
+}
+
+.trouble,
+.warning,
+.problem {
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid var(--wait);
+  background: var(--raised);
+}
+
+.problem {
+  border-color: var(--bad);
+}
+
+.trouble button {
+  margin-top: 0.5rem;
+}
+
+/* Lists */
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.rows li {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+}
+
+.rows li.at {
+  background: var(--high);
+}
+
+.rows li.away {
+  opacity: 0.55;
+}
+
+.row-main {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 0.75rem;
+  min-width: 0;
+  padding: 0.55rem 0.75rem;
+  background: none;
+  border: 0;
+  border-radius: 0;
+}
+
+.row-main > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-main .name {
+  grid-column: 1;
+}
+
+.row-main .path {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.row-main .age {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.row-main .state {
+  grid-column: 2;
+  justify-self: end;
+  color: var(--dim);
+  max-width: 11rem;
+}
+
+li.works .state {
+  color: var(--accent);
+}
+
+li.waits .state {
+  color: var(--wait);
+  font-weight: 600;
+}
+
+li.bad .state {
+  color: var(--bad);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.rows .actions {
+  flex-direction: column;
+  gap: 0;
+}
+
+.rows .actions button {
+  padding: 0.1rem 0.6rem;
+  color: var(--dim);
+  font-size: 0.85rem;
+}
+
+.cards {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.75rem;
+}
+
+.card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.card > header,
+.place {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  padding: 0.5rem 0.75rem;
+}
+
+.card > header h3 {
+  flex: 1;
+}
+
+.place {
+  border-top: 1px solid var(--line);
+}
+
+.place .path {
+  width: 100%;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+}
+
+.path {
+  font-family: var(--mono);
+}
+
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.line {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+}
+
+label.line {
+  align-items: center;
+  white-space: nowrap;
+}
+
+/* A new thread */
+
+.new {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  overflow-y: auto;
+}
+
+.new > :not(.top) {
+  max-width: 48rem;
+  margin-inline: 0.75rem;
+}
+
+.new textarea {
+  width: auto;
+}
+
+/* In the page and not above it: there is no room over the field, and a phone's keyboard is below. */
+.new .completions {
+  position: static;
+  flex-shrink: 0;
+  max-height: 14rem;
+}
+
+.fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+/* A thread */
+
+.thread {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.title {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.title > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.back {
+  display: none;
+  padding: 0 0.6rem;
+  font-size: 1.6rem;
+  line-height: 1.6;
+}
+
+.conversation {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.column {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: 0.75rem;
+}
+
+.user {
+  align-self: flex-end;
+  max-width: 85%;
+  padding: 0.5rem 0.8rem;
+  border-radius: 12px;
+  background: var(--high);
+}
+
+.user img,
+.pictures img {
+  display: block;
+  max-width: 100%;
+  max-height: 16rem;
+  border-radius: 8px;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown pre,
+.markdown blockquote,
+.markdown .table,
+.markdown .heading {
+  margin: 0.5rem 0;
+}
+
+.markdown li > .markdown,
+.markdown li > p {
+  margin: 0;
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 1.5rem;
+}
+
+.markdown p {
+  white-space: pre-wrap;
+}
+
+.markdown .heading {
+  font-weight: 700;
+}
+
+.markdown [aria-level="1"],
+.markdown [aria-level="2"] {
+  font-size: 1.15rem;
+}
+
+.markdown code {
+  color: var(--accent);
+}
+
+.markdown pre {
+  padding: 0.6rem 0.75rem;
+  border-radius: 8px;
+  background: var(--raised);
+}
+
+.markdown pre code {
+  color: inherit;
+}
+
+.markdown blockquote {
+  padding-left: 0.75rem;
+  border-left: 3px solid var(--line);
+}
+
+.markdown hr {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.table {
+  overflow-x: auto;
+}
+
+table {
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+
+.thinking {
+  color: var(--dim);
+  font-size: 0.92rem;
+}
+
+.note {
+  color: var(--dim);
+  text-align: center;
+}
+
+.writer {
+  color: var(--dim);
+  font-size: 0.85rem;
+}
+
+.hints {
+  margin: 0;
+  padding: 0.25rem 0.75rem;
+  font-family: var(--mono, monospace);
+  font-size: 0.85rem;
+}
+
+p.works {
+  color: var(--accent);
+}
+
+p.works::after {
+  content: "…";
+}
+
+.queue {
+  flex-shrink: 0;
+  max-height: 30dvh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+
+.queue li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.75rem;
+}
+
+.queue li > div {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.queue .pre {
+  max-height: 3lh;
+  overflow: hidden;
+}
+
+.tool {
+  min-width: 0;
+  border-left: 2px solid var(--line);
+  padding-left: 0.6rem;
+}
+
+.tool.runs {
+  border-color: var(--accent);
+}
+
+.tool.failed {
+  border-color: var(--bad);
+}
+
+.tool .head {
+  width: 100%;
+  padding: 0;
+  opacity: 1;
+  font-family: var(--mono);
+  font-size: 0.86rem;
+}
+
+.tool .output,
+.lines {
+  overflow-x: auto;
+  padding-top: 0.25rem;
+  color: var(--dim);
+}
+
+.lines .row,
+.grid .row {
+  white-space: pre;
+}
+
+/* Asks and the composer */
+
+.ask {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 0.6rem;
+  max-height: 60dvh;
+  padding: 0.75rem;
+  overflow-y: auto;
+  border-top: 2px solid var(--wait);
+  background: var(--raised);
+}
+
+.ask h3 {
+  color: var(--wait);
+}
+
+.scopes {
+  max-height: 9rem;
+  overflow: auto;
+}
+
+.scopes pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.scopes pre + pre {
+  margin-top: 0.6rem;
+}
+
+/* One bar for each line, so that the rest of a long one does not pass for the next. */
+.scopes pre > div {
+  padding-left: 0.6rem;
+  border-left: 2px solid var(--line);
+}
+
+.scopes pre > div + div {
+  margin-top: 0.2rem;
+}
+
+fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+legend {
+  padding: 0;
+}
+
+.option {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 1rem;
+  width: 100%;
+  border-color: transparent;
+  background: none;
+}
+
+.option.at {
+  background: var(--high);
+}
+
+.composer {
+  position: relative;
+  flex-shrink: 0;
+  padding: 0.5rem 0.75rem;
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+}
+
+.composer textarea {
+  max-height: 40dvh;
+}
+
+.composer textarea::placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.completions {
+  position: absolute;
+  right: 0.75rem;
+  bottom: 100%;
+  left: 0.75rem;
+  max-height: 45dvh;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--background);
+}
+
+.completions .dim {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reading {
+  margin: 0;
+  font-size: 0.9em;
+}
+
+.pictures {
+  display: flex;
+  gap: 0.5rem;
+  padding-bottom: 0.5rem;
+  overflow-x: auto;
+}
+
+.pictures button {
+  flex-shrink: 0;
+  padding: 0.2rem;
+}
+
+.pictures img {
+  height: 4rem;
+}
+
+.bar {
+  display: flex;
+  flex-shrink: 0;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.2rem 0.75rem;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  white-space: pre;
+  scrollbar-width: none;
+}
+
+.bar > div {
+  display: flex;
+  gap: 1ch;
+}
+
+.bar button {
+  padding: 0;
+  border: 0;
+}
+
+/* Above everything */
+
+.shade {
+  position: fixed;
+  z-index: 10;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.75rem;
+  background: rgb(0 0 0 / 55%);
+}
+
+.dialog,
+.window {
+  display: flex;
+  flex-direction: column;
+  max-width: 100%;
+  max-height: 100%;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--background);
+}
+
+.dialog {
+  gap: 0.75rem;
+  width: 34rem;
+  padding: 0.9rem;
+}
+
+.dialog.wide {
+  width: 70rem;
+  height: 100%;
+}
+
+.dialog header,
+.window header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.invitation {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.qr {
+  flex-shrink: 0;
+  align-self: center;
+  width: min(100%, 22rem);
+  aspect-ratio: 1;
+}
+
+.invitation .command {
+  flex-shrink: 0;
+  user-select: all;
+}
+
+.checks {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.25rem;
+}
+
+.check input {
+  flex-shrink: 0;
+  width: 1.15rem;
+  height: 1.15rem;
+}
+
+.editor {
+  flex: 1;
+  font-family: var(--mono);
+  font-size: 0.86rem;
+}
+
+.pick {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 0;
+}
+
+.pick .options {
+  overflow-y: auto;
+}
+
+.section {
+  padding: 0.5rem 0.75rem 0.1rem;
+  color: var(--accent);
+  font-size: 0.85rem;
+}
+
+.window header {
+  padding: 0.25rem 0.25rem 0.25rem 0.75rem;
+}
+
+.grid {
+  flex: 1;
+  min-height: 0;
+  max-width: 100%;
+  overflow: auto;
+  margin: 0 0.75rem;
+  line-height: 1.35;
+}
+
+.grid .at {
+  background: var(--high);
+}
+
+.cell {
+  position: absolute;
+  visibility: hidden;
+}
+
+.keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 0.5rem 0.75rem;
+}
+
+.keys button {
+  padding: 0.15rem 0.55rem;
+}
+
+.touch {
+  display: none;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.typing {
+  flex: 1 1 7rem;
+}
+
+/* Takes no room itself, and what is above it stays readable. */
+.toasts {
+  position: relative;
+  z-index: 11;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-end;
+  align-self: flex-end;
+  width: min(28rem, calc(100% - 1.5rem));
+  height: 0;
+  margin-right: 0.75rem;
+}
+
+.toast,
+.said {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+}
+
+.toast.error,
+.said.bad {
+  border-color: var(--bad);
+}
+
+.toast.warn {
+  border-color: var(--wait);
+}
+
+.notices {
+  position: fixed;
+  z-index: 12;
+  bottom: 5rem;
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: center;
+  width: max-content;
+  max-width: calc(100vw - 1.5rem);
+  max-height: 50dvh;
+  overflow-y: auto;
+  transform: translateX(-50%);
+}
+
+.said {
+  max-width: 100%;
+}
+
+@media (width < 50rem) {
+  .app {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .side {
+    border: 0;
+  }
+
+  .app:not(.opened) .main,
+  .app.opened .side {
+    display: none;
+  }
+
+  .back {
+    display: block;
+  }
+
+  .window-room {
+    align-items: flex-end;
+    padding: 0.25rem;
+  }
+
+  /* Smaller text makes Safari zoom in on a field. */
+  input,
+  textarea {
+    font-size: 16px;
+  }
+}
+
+@media (pointer: coarse) {
+  button {
+    min-height: 2.6rem;
+  }
+
+  .rows .actions button,
+  .keys button {
+    min-height: 2.2rem;
+  }
+
+  .bar button,
+  .tool .head {
+    min-height: 0;
+  }
+
+  .touch {
+    display: flex;
+    width: 100%;
+  }
+}

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
 use crate::paths::{canonicalize_clean, normalize_path};
@@ -15,7 +15,7 @@ const RESET_HINT: &str = "delete the file and makima asks about each folder agai
 const DOCUMENT_VERSION: u32 = 2;
 pub const LOCK_FILE: &str = "trusted-folders.lock";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalFolder {
     path: PathBuf,
     entry: String,

@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    Event, KeyCode, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent,
+    MouseEventKind,
 };
 use makima_domain::id::MakimaId;
 
-use crate::app::{App, Msg};
+use crate::app::{App, Msg, QuestionId};
 
 use crate::terminal;
 
@@ -19,6 +20,7 @@ pub(super) fn assign_session_focus(outgoing: &mut App, focused: &mut usize, next
     if *focused != next {
         let dirty = outgoing.cancel_middle_scroll();
         outgoing.pending_dirty |= dirty;
+        outgoing.hide_splash();
         *focused = next;
     }
 }
@@ -81,13 +83,17 @@ pub(super) fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
     }
 }
 
+fn is_sideways(mouse: &CtMouseEvent) -> bool {
+    mouse.modifiers.contains(KeyModifiers::SHIFT)
+}
+
 impl EventLoop<'_> {
     /// Handles one input event plus any leftover produced while coalescing
     /// bursts of scroll/drag events.
     pub(super) fn handle_input(&mut self, raw: Event) {
         let mut pending = Some(raw);
         while let Some(ev) = pending.take() {
-            self.sync_orchestration();
+            self.sync_plan_forms();
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg
                 && !self.ignores_early_enter(&msg)
@@ -102,7 +108,7 @@ impl EventLoop<'_> {
         }
     }
 
-    fn question_with_keys(&self) -> Option<(MakimaId, u32)> {
+    fn question_with_keys(&self) -> Option<(MakimaId, QuestionId)> {
         let runtime = &self.sessions[self.focused];
         Some((runtime.id(), runtime.app.question_with_keys()?))
     }
@@ -161,6 +167,14 @@ impl EventLoop<'_> {
 
     pub(super) fn translate_mouse(&mut self, mouse: CtMouseEvent) -> (Option<Msg>, Option<Event>) {
         match mouse.kind {
+            // Few devices scroll sideways themselves.
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if is_sideways(&mouse) => {
+                let kind = match mouse.kind {
+                    MouseEventKind::ScrollUp => MouseEventKind::ScrollLeft,
+                    _ => MouseEventKind::ScrollRight,
+                };
+                (Some(Msg::Mouse(CtMouseEvent { kind, ..mouse })), None)
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let scroll_lines = self.focused_app().ui_config.mouse_scroll_lines;
                 let (msg, leftover) = self.aggregate_scroll(mouse, scroll_lines);
@@ -189,7 +203,7 @@ impl EventLoop<'_> {
                     if matches!(
                         m.kind,
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    ) =>
+                    ) && !is_sideways(&m) =>
                 {
                     delta += scroll_delta(m.kind, scroll_lines);
                 }

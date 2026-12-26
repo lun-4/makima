@@ -1,7 +1,9 @@
 //! `makima.agent` exposes subagent primitives to Lua plugins. Policy (retries,
 //! validation, concurrency) lives in the task plugin, not here.
 
+use futures_lite::future::or;
 use makima_providers::PreparedProvider;
+use smol::Timer;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -195,6 +197,14 @@ async fn model_for_tier(
     tier: ModelTier,
 ) -> (Model, Option<String>) {
     let deadline = Instant::now() + TIER_CHECK_BOUND;
+    // The user may have assigned it in another tab or thread.
+    let refresh = async {
+        providers.tiers().refresh().await;
+    };
+    or(refresh, async {
+        Timer::at(deadline).await;
+    })
+    .await;
     let mut passed_over = Vec::new();
     let mut found = None;
     for step in tier.up_to(own.tier) {

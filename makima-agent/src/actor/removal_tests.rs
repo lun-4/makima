@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use makima_domain::{LockExt, ModelId};
+use makima_domain::ModelId;
 use makima_providers::Message;
 use makima_storage::session_state::StateChange;
 use test_case::test_case;

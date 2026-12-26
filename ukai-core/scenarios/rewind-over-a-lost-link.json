@@ -1,0 +1,17 @@
+{
+  "about": "with the link, the worker forgets what it had offered, and so does the client",
+  "behaviour": ["dialog-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "rewind"},
+    {"see": {"thread": {"dialog": {"kind": "rewind", "is_waiting": true}}}},
+    {"on": "thread", "expect": {"method": "_makima/session/wake", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin"}}, "as": "wake"},
+    {"on": "thread", "answer": "wake", "result": null},
+    {"on": "thread", "expect": {"method": "_makima/session/rewind", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin"}}, "as": "rewind"},
+    {"on": "thread", "answer": "rewind", "result": {"rewind": 7, "targets": [{"type": "prompt", "text": "first"}, {"type": "prompt", "text": "second"}]}},
+    {"see": {"thread": {"dialog": {"kind": "rewind", "is_waiting": false, "options": [{"label": "second"}, {"label": "first"}]}}}},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"see": {"thread": {"link": {"state": "lost"}, "dialog": null}}}
+  ]
+}

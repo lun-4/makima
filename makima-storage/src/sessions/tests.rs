@@ -452,7 +452,12 @@ fn drafts_are_replayed_as_their_build_meant_them(
                     };
                 }
             };
-            SessionRecord::Draft { agent, text }
+            SessionRecord::Draft {
+                agent,
+                text,
+                images: Vec::new(),
+                keeps_images: false,
+            }
         })
         .collect();
     append_jsonl(&dir, session.id, &encode_records(&records).unwrap());
@@ -461,6 +466,20 @@ fn drafts_are_replayed_as_their_build_meant_them(
     let child_drafts = meta.child_drafts.get(&child);
     assert_eq!(meta.input_draft.as_deref().unwrap_or_default(), main);
     assert_eq!(child_drafts.map_or("", String::as_str), child_draft);
+}
+
+#[test_case(serde_json::json!([]); "none")]
+#[test_case(serde_json::json!([FIXTURE_ID]); "too few")]
+fn a_compaction_whose_ids_do_not_match_gets_new_ones(ids: Value) {
+    let records = encode_records(&[
+        serde_json::json!({"t":"header", "v":LOG_FORMAT_VERSION, "id":FIXTURE_ID, "model":model_id("model"), "cwd":"/tmp", "created_at":1}),
+        serde_json::json!({"t":"compaction", "agent":FIXTURE_ID, "messages":["first", "second"], "ids":ids}),
+    ])
+    .unwrap();
+    let session: TestSession = load_jsonl(&records, "").unwrap();
+    assert_eq!(session.messages().len(), 2);
+    let [first, second] = [0, 1].map(|index| session.message_id(index).unwrap());
+    assert_ne!(first, second);
 }
 
 #[test]
@@ -1936,6 +1955,8 @@ fn compacted_history_metadata_round_trips_and_survives_draft_update() {
     let draft = SessionRecord::<Value, Value, Value>::Draft {
         agent: None,
         text: Some(PENDING_DRAFT.into()),
+        images: Vec::new(),
+        keeps_images: false,
     };
     append_jsonl(&dir, session.id, &encode_records(&[draft]).unwrap());
 
@@ -2852,6 +2873,15 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
         SessionRecord::Draft {
             agent: None,
             text: Some(DRAFT.into()),
+            images: vec![serde_json::json!({ "data": DRAFT })],
+            keeps_images: false,
+        },
+        // The text changed, and the images did not.
+        SessionRecord::Draft {
+            agent: None,
+            text: Some(DRAFT.into()),
+            images: Vec::new(),
+            keeps_images: true,
         },
         SessionRecord::Title {
             title: TITLE.into(),
@@ -2861,6 +2891,8 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
         updates.push(SessionRecord::Draft {
             agent: None,
             text: None,
+            images: Vec::new(),
+            keeps_images: false,
         });
     }
     append_jsonl(&dir, session.id, &encode_records(&updates).unwrap());
@@ -2869,6 +2901,16 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
         restored.meta.input_draft.as_deref(),
         (!clear).then_some(DRAFT)
     );
+    assert_eq!(restored.meta.draft_images.is_empty(), clear);
+    // A record that says nothing of images has none, also one of an older makima.
+    append_jsonl(
+        &dir,
+        session.id,
+        format!("{{\"t\":\"draft\",\"text\":\"{PROMPT}\"}}\n").as_bytes(),
+    );
+    let by_an_older_one = TestSession::load(session.id, &dir).unwrap();
+    assert_eq!(by_an_older_one.meta.input_draft.as_deref(), Some(PROMPT));
+    assert!(by_an_older_one.meta.draft_images.is_empty());
     assert_eq!(restored.title, TITLE);
     assert_eq!(restored.messages(), session.messages());
     assert_eq!(restored.state(), session.state());

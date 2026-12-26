@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use async_lock::Mutex;
+use async_lock::Mutex as AsyncMutex;
 
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufReadExt, AsyncWriteExt};
+use makima_domain::LockExt;
 use serde_json::Value;
 use smol::channel;
 use tracing::{debug, info, warn};
@@ -19,13 +20,25 @@ use super::transport::{BoxFuture, McpTransport};
 
 type PendingMap = HashMap<u64, channel::Sender<Result<Value, McpError>>>;
 
+/// Forgets a request once nobody waits for its answer.
+struct PendingRequest<'a> {
+    pending: &'a Mutex<PendingMap>,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.pending.lock_unpoisoned().remove(&self.id);
+    }
+}
+
 const LINE_DELIMITER: u8 = b'\n';
 
 use crate::ChildGuard;
 
 pub struct StdioTransport {
     name: Arc<str>,
-    stdin: Mutex<async_process::ChildStdin>,
+    stdin: Arc<AsyncMutex<async_process::ChildStdin>>,
     pending: Arc<Mutex<PendingMap>>,
     next_id: AtomicU64,
     timeout: Duration,
@@ -90,7 +103,8 @@ impl StdioTransport {
                     warn!(server = &*name, error = %e, "MCP reader loop ended");
                 }
                 alive.store(false, Ordering::Release);
-                for (_, sender) in pending.lock().await.drain() {
+                let unanswered = std::mem::take(&mut *pending.lock_unpoisoned());
+                for (_, sender) in unanswered {
                     let _ = sender
                         .send(Err(McpError::ServerDied {
                             server: (*name).into(),
@@ -122,7 +136,7 @@ impl StdioTransport {
 
         Ok(Self {
             name,
-            stdin: Mutex::new(stdin),
+            stdin: Arc::new(AsyncMutex::new(stdin)),
             pending,
             next_id: AtomicU64::new(1),
             timeout,
@@ -162,7 +176,8 @@ impl StdioTransport {
             match serde_json::from_str::<JsonRpcResponse>(trimmed) {
                 Ok(resp) => {
                     if let Some(id) = resp.id {
-                        if let Some(sender) = pending.lock().await.remove(&id) {
+                        let sender = pending.lock_unpoisoned().remove(&id);
+                        if let Some(sender) = sender {
                             let result = if let Some(err) = resp.error {
                                 Err(McpError::RpcError {
                                     server: (**name).into(),
@@ -191,19 +206,27 @@ impl StdioTransport {
         (*self.name).into()
     }
 
-    async fn write_line(&self, line: &[u8]) -> Result<(), McpError> {
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(line)
+    /// A caller that gives up while others write sends nothing. After that a
+    /// task of its own writes: half a line would garble the next request.
+    async fn write_line(&self, line: Vec<u8>) -> Result<(), McpError> {
+        let mut stdin = self.stdin.lock_arc().await;
+        let (written_tx, written) = channel::bounded(1);
+        smol::spawn(async move {
+            let result = match stdin.write_all(&line).await {
+                Ok(()) => stdin.flush().await,
+                Err(e) => Err(e),
+            };
+            let _ = written_tx.send(result).await;
+        })
+        .detach();
+        written
+            .recv()
             .await
+            .map_err(|_| self.server_died())?
             .map_err(|e| McpError::WriteFailed {
                 server: self.server(),
                 reason: e.to_string(),
-            })?;
-        stdin.flush().await.map_err(|e| McpError::WriteFailed {
-            server: self.server(),
-            reason: e.to_string(),
-        })
+            })
     }
 
     fn server_died(&self) -> McpError {
@@ -238,12 +261,13 @@ impl McpTransport for StdioTransport {
             let req = JsonRpcRequest::new(id, method, params);
 
             let (tx, rx) = smol::channel::bounded(1);
-            self.pending.lock().await.insert(id, tx);
+            self.pending.lock_unpoisoned().insert(id, tx);
+            let _pending = PendingRequest {
+                pending: &self.pending,
+                id,
+            };
 
-            if let Err(e) = self.write_line(&self.serialize(&req)?).await {
-                self.pending.lock().await.remove(&id);
-                return Err(e);
-            }
+            self.write_line(self.serialize(&req)?).await?;
 
             let result = futures_lite::future::race(
                 async { rx.recv().await.unwrap_or(Err(self.server_died())) },
@@ -257,9 +281,7 @@ impl McpTransport for StdioTransport {
             )
             .await;
 
-            if result.is_err() {
-                self.pending.lock().await.remove(&id);
-            } else {
+            if result.is_ok() {
                 info!(server = %self.server(), method, id, duration_ms = start.elapsed().as_millis() as u64, "MCP stdio response");
             }
 
@@ -274,7 +296,7 @@ impl McpTransport for StdioTransport {
     ) -> BoxFuture<'a, Result<(), McpError>> {
         Box::pin(async move {
             let notif = JsonRpcNotification::new(method, params);
-            self.write_line(&self.serialize(&notif)?).await
+            self.write_line(self.serialize(&notif)?).await
         })
     }
 
@@ -290,10 +312,6 @@ impl McpTransport for StdioTransport {
 
     fn server_name(&self) -> &Arc<str> {
         &self.name
-    }
-
-    fn transport_kind(&self) -> &'static str {
-        "stdio"
     }
 
     fn child_pids(&self) -> Vec<u32> {
@@ -312,7 +330,7 @@ mod tests {
         let name: Arc<str> = Arc::from("test");
 
         let (tx, rx) = channel::bounded(1);
-        pending.lock().await.insert(1, tx);
+        pending.lock_unpoisoned().insert(1, tx);
 
         let mut reader = BufReader::new(Cursor::new(input.as_bytes().to_vec()));
         let _ = StdioTransport::reader_loop(&name, &mut reader, &pending).await;
@@ -330,6 +348,62 @@ mod tests {
     fn reader_parses_valid_response(input: &str) {
         smol::block_on(async {
             assert!(read_single_response(input).await.is_ok());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_request_leaves_nothing_pending() {
+        const SILENT_SERVER: &str = "cat >/dev/null";
+        const TIMEOUT: Duration = Duration::from_secs(600);
+
+        smol::block_on(async {
+            let transport = StdioTransport::spawn(
+                "silent",
+                "sh",
+                &["-c".into(), SILENT_SERVER.into()],
+                &HashMap::new(),
+                TIMEOUT,
+            )
+            .unwrap();
+            let mut request = transport.send_request("tools/call", None);
+            assert!(
+                futures_lite::future::poll_once(&mut request)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(transport.pending.lock_unpoisoned().len(), 1);
+            drop(request);
+            assert!(transport.pending.lock_unpoisoned().is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_dropped_while_others_write_is_never_sent() {
+        const FIRST_LINE_IS_THE_RESULT: &str = r#"read -r line; printf '{"jsonrpc":"2.0","id":2,"result":%s}\n' "$line"; cat >/dev/null"#;
+        const TIMEOUT: Duration = Duration::from_secs(30);
+
+        smol::block_on(async {
+            let transport = StdioTransport::spawn(
+                "echo",
+                "sh",
+                &["-c".into(), FIRST_LINE_IS_THE_RESULT.into()],
+                &HashMap::new(),
+                TIMEOUT,
+            )
+            .unwrap();
+            let writing = transport.stdin.lock_arc().await;
+            let mut dropped = transport.send_request("dropped", None);
+            assert!(
+                futures_lite::future::poll_once(&mut dropped)
+                    .await
+                    .is_none()
+            );
+            drop(dropped);
+            drop(writing);
+            let first = transport.send_request("sent", None).await.unwrap();
+            assert_eq!(first["method"], "sent");
         });
     }
 

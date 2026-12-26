@@ -3,6 +3,7 @@
 //! `SqliteStore`, the `RemoteStore` client, and the discovery file that
 //! points makimas sharing a state dir at the server.
 
+pub mod announce;
 pub mod client;
 pub mod discovery;
 pub mod protocol;

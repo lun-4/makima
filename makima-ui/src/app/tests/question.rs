@@ -1,0 +1,333 @@
+use super::input_demand::{keys_in, open_popup};
+use super::*;
+use crate::app::view::QUESTION_WAITS;
+use makima_lua::{Answered, AskNews};
+use serde_json::from_str;
+use test_case::test_case;
+
+const QUESTION: &str = "Which colour?";
+const FIRST: &str = "Blue";
+const SECOND: &str = "Red";
+const OWN: &str = "by hand";
+const OTHER_CLIENT: &str = "phone";
+const PLAN: &str = "test-plan.md";
+const MANY_OPTIONS: usize = 40;
+
+fn question_event(pending: &PendingAnswer, questions: Value) -> AgentEvent {
+    AgentEvent::Question {
+        call: "question-1".into(),
+        ask: pending.key(),
+        questions,
+    }
+}
+
+fn colours(multiple: bool) -> Value {
+    json!([{
+        "question": QUESTION,
+        "multiSelect": multiple,
+        "options": [{ "label": FIRST }, { "label": SECOND }],
+    }])
+}
+
+fn ask_colour(app: &mut App, multiple: bool) -> PendingAnswer {
+    let pending = register_root_answer(app);
+    ask(app, question_event(&pending, colours(multiple)), None);
+    pending
+}
+
+fn press(app: &mut App, codes: &[KeyCode]) {
+    for &code in codes {
+        assert!(app.update(Msg::Key(key(code))).is_empty());
+    }
+}
+
+fn answer_to(pending: &PendingAnswer) -> Value {
+    from_str(&pending.try_recv().unwrap()).unwrap()
+}
+
+/// Esc in it would dismiss the question, and Enter would answer it.
+#[test]
+fn a_popup_over_the_form_has_the_keys_until_it_closes() {
+    let mut app = test_app();
+    let pending = ask_colour(&mut app, false);
+    let (popup_events, popup) = open_popup(&mut app);
+    press(&mut app, &[KeyCode::Down, KeyCode::Enter, KeyCode::Esc]);
+    app.update(Msg::Paste("pasted".into()));
+    assert!(pending.try_recv().is_err(), "the popup has the keys");
+    assert_eq!(keys_in(&popup_events), 3);
+    assert_eq!(app.question_with_keys(), None);
+
+    popup.send(makima_lua::WinCommand::Close).unwrap();
+    let _ = app.tick();
+    assert!(app.question_with_keys().is_some());
+    press(&mut app, &[KeyCode::Esc]);
+    assert!(pending.try_recv().is_ok());
+}
+
+/// Where {text} is on screen.
+fn find(app: &mut App, text: &str) -> (u16, u16) {
+    rendered_area(app)
+        .iter()
+        .enumerate()
+        .find_map(|(y, row)| {
+            let before = row.find(text)?;
+            Some((row[..before].chars().count() as u16, y as u16))
+        })
+        .unwrap_or_else(|| panic!("{text} is not on screen"))
+}
+
+fn idle_tick(app: &mut App) {
+    stop_typing(app);
+    let _ = app.tick();
+}
+
+#[test_case(false, &[KeyCode::Enter], json!({ "answers": [[FIRST]] }); "single")]
+#[test_case(false, &[KeyCode::Down, KeyCode::Enter], json!({ "answers": [[SECOND]] }); "second_option")]
+#[test_case(
+    true,
+    &[KeyCode::Enter, KeyCode::Down, KeyCode::Enter, KeyCode::Tab, KeyCode::Enter],
+    json!({ "answers": [[FIRST, SECOND]] });
+    "multi"
+)]
+#[test_case(true, &[KeyCode::Tab, KeyCode::Enter], json!({ "answers": [[]] }); "skipped")]
+#[test_case(false, &[KeyCode::Esc], json!({ "dismissed": true }); "dismissed")]
+fn keys_answer_the_question(multiple: bool, keys: &[KeyCode], expected: Value) {
+    let mut app = test_app();
+    let pending = ask_colour(&mut app, multiple);
+    assert!(app.question_active());
+    press(&mut app, keys);
+    assert_eq!(answer_to(&pending), expected);
+    assert!(!app.question_active());
+    assert!(!app.awaiting_input());
+}
+
+#[test]
+fn an_own_answer_takes_typed_and_pasted_text() {
+    let mut app = test_app();
+    let pending = ask_colour(&mut app, false);
+    app.update(Msg::Paste(OWN.into()));
+    press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+    app.update(Msg::Paste(OWN.into()));
+    press(&mut app, &[KeyCode::Char('!'), KeyCode::Enter]);
+    assert_eq!(answer_to(&pending), json!({ "answers": [["by hand!"]] }));
+    assert_eq!(app.input_box.buffer.value(), "", "the form took it all");
+}
+
+/// Esc and Enter are for the window that the user is in.
+#[test]
+fn a_question_waits_until_the_focused_popup_closes() {
+    let mut app = test_app();
+    let (popup_events, popup) = open_popup(&mut app);
+    let pending = ask_colour(&mut app, false);
+    assert!(app.take_pending_bell(), "the user may be away");
+    idle_tick(&mut app);
+    assert!(!app.question_active() && app.awaiting_input());
+    find(&mut app, QUESTION_WAITS);
+    press(&mut app, &[KeyCode::Esc]);
+    assert_eq!(keys_in(&popup_events), 1);
+    assert!(pending.is_empty());
+
+    popup.send(makima_lua::WinCommand::Close).unwrap();
+    let _ = app.tick();
+    assert!(app.question_active());
+    find(&mut app, QUESTION);
+}
+
+#[test]
+fn an_open_question_takes_the_keyboard_and_asks_for_attention() {
+    let mut app = test_app();
+    set_root_mode(&mut app, Mode::Plan);
+    ready_root_plan(&mut app, PLAN);
+    let pending = ask_colour(&mut app, false);
+    assert!(!app.state.plan.is_ready(), "the plan is not final yet");
+    assert!(app.take_pending_bell());
+    assert_eq!(app.attention(), Some(Notification::QuestionRequested));
+    assert!(app.awaiting_input());
+    press(&mut app, &[KeyCode::Char('x'), KeyCode::Tab]);
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.question_active());
+    assert!(pending.is_empty());
+    find(&mut app, QUESTION);
+}
+
+#[test]
+fn a_question_asked_while_the_user_types_waits_until_they_pause() {
+    let mut app = test_app();
+    keep_typing(&mut app);
+    let _pending = ask_colour(&mut app, false);
+    assert!(!app.question_active());
+    assert!(!app.awaiting_input());
+    assert!(!app.take_pending_bell());
+    assert!(!rendered(&mut app).contains(QUESTION));
+    press(&mut app, &[KeyCode::Char('x')]);
+    assert_eq!(app.input_box.buffer.value(), "x");
+    idle_tick(&mut app);
+    assert!(app.question_active());
+    assert!(app.take_pending_bell());
+}
+
+#[test]
+fn a_deferred_question_keeps_what_was_typed() {
+    let mut app = test_app();
+    let pending = ask_colour(&mut app, false);
+    press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+    app.update(Msg::Paste(OWN.into()));
+    app.update(Msg::Key(alt_m()));
+    assert!(!app.question_active());
+    assert!(app.held_input_pending());
+    assert!(!rendered(&mut app).contains(QUESTION));
+    idle_tick(&mut app);
+    assert!(!app.question_active(), "it waits for the user");
+    app.update(Msg::Key(alt_m()));
+    assert!(app.question_active());
+    press(&mut app, &[KeyCode::Enter]);
+    assert_eq!(answer_to(&pending), json!({ "answers": [[OWN]] }));
+}
+
+#[test]
+fn a_click_picks_an_option() {
+    let mut app = test_app();
+    let pending = ask_colour(&mut app, false);
+    let (x, y) = find(&mut app, SECOND);
+    for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+        app.update(mouse_event(kind(MouseButton::Left), x, y));
+    }
+    assert_eq!(answer_to(&pending), json!({ "answers": [[SECOND]] }));
+}
+
+#[test]
+fn the_wheel_and_the_scrollbar_move_a_long_form() {
+    let mut app = test_app();
+    let pending = register_root_answer(&mut app);
+    let options: Vec<Value> = (0..MANY_OPTIONS)
+        .map(|index| json!({ "label": format!("option {index}") }))
+        .collect();
+    let questions = json!([{ "question": QUESTION, "options": options }]);
+    ask(&mut app, question_event(&pending, questions), None);
+    let (column, row) = find(&mut app, "option 1");
+    app.update(Msg::Scroll {
+        column,
+        row,
+        delta: -3,
+    });
+    assert_eq!(app.scroll_line(ScrollOwner::Question), 3);
+    rendered(&mut app);
+    let bar = ClickTarget::Scrollbar(ScrollOwner::Question);
+    let bar = app.hits.rect_of(bar).unwrap();
+    let bottom = bar.bottom() - 1;
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        bar.x,
+        bottom,
+    ));
+    assert!(app.scroll_line(ScrollOwner::Question) > 3);
+    assert!(pending.is_empty());
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Permission,
+    Question,
+}
+
+fn ask_kind(app: &mut App, kind: Kind) -> PendingAnswer {
+    match kind {
+        Kind::Question => ask_colour(app, false),
+        Kind::Permission => {
+            let pending = register_root_answer(app);
+            ask(app, permission_request_event(pending.key()), None);
+            pending
+        }
+    }
+}
+
+#[test_case(Kind::Permission, false; "active_permission")]
+#[test_case(Kind::Permission, true; "deferred_permission")]
+#[test_case(Kind::Question, false; "active_question")]
+#[test_case(Kind::Question, true; "deferred_question")]
+fn an_ask_that_is_over_closes(kind: Kind, deferred: bool) {
+    for elsewhere in [false, true] {
+        let mut app = test_app();
+        let pending = ask_kind(&mut app, kind);
+        if deferred {
+            app.update(Msg::Key(alt_m()));
+        }
+        assert_eq!(app.any_input_active(), !deferred);
+        if elsewhere {
+            app.update(Msg::Ask(AskNews::Answered(Answered {
+                session_id: app.session_projection().id.to_string(),
+                ask: shown_key(&pending),
+                client: OTHER_CLIENT.into(),
+            })));
+        } else {
+            drop(pending);
+            deliver_news(&mut app);
+        }
+        assert!(!app.any_input_active());
+        assert!(app.input_queue.is_empty());
+        assert!(!app.held_input_pending());
+        let notice = elsewhere.then(|| format!("answered on {OTHER_CLIENT}"));
+        assert_eq!(app.last_notice(), notice.as_deref());
+    }
+}
+
+/// The child goes on while the root stops, and it waits for good without an
+/// answer.
+#[test_case(false; "active")]
+#[test_case(true; "deferred")]
+fn a_child_permission_survives_a_root_cancel(deferred: bool) {
+    let mut app = app_with_subagent();
+    let child = register_answer(&app, app.chats[1].agent_id.unwrap());
+    let root = register_root_answer(&mut app);
+    let info = subagent_info(TASK_ID, "research");
+    ask(&mut app, permission_request_event(child.key()), Some(info));
+    ask(&mut app, permission_request_event(root.key()), None);
+    if deferred {
+        app.update(Msg::Key(alt_m()));
+    }
+    app.handle_cancel();
+    drop(root);
+    deliver_news(&mut app);
+
+    idle_tick(&mut app);
+    if !app.permission_active() {
+        app.update(Msg::Key(alt_m()));
+    }
+    assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&child)));
+    press(&mut app, &[KeyCode::Char('y')]);
+    assert_eq!(
+        child.try_recv().unwrap(),
+        PermissionAnswer::AllowOnce.encode()
+    );
+    assert!(app.input_queue.is_empty());
+}
+
+#[test]
+fn a_plugin_window_waits_behind_the_question() {
+    let mut app = test_app();
+    let pending = ask_colour(&mut app, false);
+    let (active, events, _commands) = open_question_win(&mut app, true);
+    assert!(!active);
+    find(&mut app, QUESTION);
+    press(&mut app, &[KeyCode::Enter]);
+    assert_eq!(answer_to(&pending), json!({ "answers": [[FIRST]] }));
+    idle_tick(&mut app);
+    assert!(app.question_active());
+    assert!(!app.form_active());
+    press(&mut app, &[KeyCode::Char('y')]);
+    assert!(
+        events
+            .drain()
+            .any(|event| matches!(event, WinEvent::Key { .. }))
+    );
+}
+
+#[test]
+fn a_question_that_cannot_be_shown_is_left_for_another_client() {
+    let mut app = test_app();
+    let pending = register_root_answer(&mut app);
+    ask(&mut app, question_event(&pending, json!([])), None);
+    assert!(!app.any_input_active());
+    assert!(app.last_notice().unwrap().starts_with(UNSHOWABLE_QUESTION));
+    assert!(pending.is_empty());
+}

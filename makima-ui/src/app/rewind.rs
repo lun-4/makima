@@ -1,9 +1,10 @@
+use super::phase::Rewind;
 use super::{App, Notice};
 use crate::components::Action;
 use crate::components::list_picker::{PickerAction, PickerItem};
 use crate::repaint::Dirty;
 use crossterm::event::KeyEvent;
-use makima_agent::rewind::{RewindGuard, RewindTarget, RewindTargetId};
+use makima_lua::{RewindOffer, RewindTarget};
 use makima_providers::IMAGE_PLACEHOLDER;
 
 pub(super) const REWIND_WARNING: &str =
@@ -44,28 +45,27 @@ pub(super) fn rewind_entries(targets: &[RewindTarget]) -> Vec<RewindEntry> {
     let (planning, prompts): (Vec<_>, Vec<_>) = targets
         .iter()
         .enumerate()
-        .partition(|(_, target)| target.id == RewindTargetId::PlanningSession);
+        .partition(|(_, target)| **target == RewindTarget::PlanningSession);
     prompts
         .into_iter()
         .rev()
         .chain(planning)
         .map(|(index, target)| {
-            let planning = target.id == RewindTargetId::PlanningSession;
+            let (label, section, planning) = match target {
+                RewindTarget::Prompt { text, cut_off } => {
+                    let section = if *cut_off {
+                        REWOUND_SECTION
+                    } else {
+                        CURRENT_SECTION
+                    };
+                    (text.as_deref().unwrap_or(IMAGE_PLACEHOLDER), section, false)
+                }
+                RewindTarget::PlanningSession => (PLANNING_LABEL, PLANNING_SECTION, true),
+            };
             RewindEntry {
                 index,
-                label: match &target.prompt {
-                    Some(prompt) => prompt.user_text().unwrap_or(IMAGE_PLACEHOLDER),
-                    None => PLANNING_LABEL,
-                }
-                .to_owned(),
-                section: if planning {
-                    PLANNING_SECTION
-                } else if target.cut_off {
-                    REWOUND_SECTION
-                } else {
-                    CURRENT_SECTION
-                }
-                .into(),
+                label: label.to_owned(),
+                section: section.into(),
                 planning,
             }
         })
@@ -73,30 +73,30 @@ pub(super) fn rewind_entries(targets: &[RewindTarget]) -> Vec<RewindEntry> {
 }
 
 impl App {
-    pub(crate) fn show_rewind(&mut self, guard: RewindGuard) {
-        let entries = rewind_entries(guard.targets());
-        self.rewind_guard = Some(guard);
+    pub(crate) fn show_rewind(&mut self, offer: RewindOffer) {
+        let entries = rewind_entries(offer.targets());
+        self.rewind_offer = Some(offer);
         self.rewind_picker.open(entries, REWIND_WARNING);
         self.pending_dirty |= Dirty::YES;
     }
 
     pub(super) fn open_rewind(&mut self) -> Vec<Action> {
-        if self.coordinator.is_none() {
+        if self.session_client.is_none() {
             self.notify(Notice::warn(NO_REWIND_SESSION));
             return vec![];
         }
-        self.rewind_pending = true;
+        self.phase.rewind(Rewind::Looks);
         vec![Action::BeginRewind]
     }
 
     pub(super) fn handle_rewind_key(&mut self, key: KeyEvent) -> Vec<Action> {
         match self.rewind_picker.handle_key(key) {
             PickerAction::Select(entry) => {
-                self.rewind_pending = true;
+                self.phase.rewind(Rewind::Commits);
                 vec![Action::CommitRewind(entry.index)]
             }
             PickerAction::Close => {
-                self.rewind_guard = None;
+                self.rewind_offer = None;
                 vec![]
             }
             _ => vec![],

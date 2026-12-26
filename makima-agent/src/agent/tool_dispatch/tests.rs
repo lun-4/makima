@@ -25,7 +25,7 @@ use crate::agent::history::History;
 use crate::calls::{CallGuard, CallOrigin};
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::journal::SessionJournal;
-use crate::mcp::test_support::{stub_session, stub_session_with_result};
+use crate::mcp::test_support::{silent_session, stub_session, stub_session_with_result};
 use crate::mcp::tool_names;
 use crate::permissions::{
     PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionError, PermissionManager,
@@ -42,9 +42,9 @@ use crate::tools::test_support::{
     stub_call, stub_ctx, stub_ctx_with_permissions,
 };
 use crate::tools::{
-    BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
-    PermissionScopes, RequestTools, TOOL_NAME_FIELD, Tool, ToolAudience, ToolExecResult,
-    ToolFilter, ToolHook, local_tool,
+    BoxFuture, DescriptionContext, ExecFuture, FileWriteLocks, HeaderFuture, HeaderResult,
+    ParseError, PermissionScopes, RequestTools, TOOL_NAME_FIELD, Tool, ToolAudience,
+    ToolExecResult, ToolFilter, ToolHook, local_tool,
 };
 use crate::types::tool_results;
 use crate::{
@@ -1861,6 +1861,34 @@ fn calling_deferred_mcp_tool_marks_it_loaded() {
             vec![PROBE_WIRE],
             "called tool must join the next request"
         );
+    });
+}
+
+#[test]
+fn cancel_ends_an_unanswered_mcp_call() {
+    smol::block_on(async {
+        let (called_tx, called) = flume::unbounded();
+        let mut ctx = mcp_ctx(&silent_session(&[(PROBE_QUALIFIED, "")], called_tx));
+        let (trigger, cancel) = CancelToken::new();
+        ctx.cancel = cancel;
+        let input = json!({});
+        let mut call = Box::pin(dispatch_pinned(&ctx, PROBE_WIRE, &input));
+        let reached = async {
+            called.recv_async().await.unwrap();
+            None
+        };
+        let early = futures_lite::future::or(async { Some((&mut call).await) }, reached).await;
+        assert!(early.is_none(), "the server never answers");
+
+        trigger.cancel();
+        let done = futures_lite::future::or(async { Some(call.await) }, async {
+            smol::Timer::after(HANG_GUARD).await;
+            None
+        })
+        .await
+        .expect("the call must end with the cancel");
+        assert!(done.is_error);
+        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
     });
 }
 
@@ -3729,6 +3757,17 @@ async fn dispatch_gated(
     .await
 }
 
+/// Runs {second} up to the lock that the first call holds.
+async fn queue_behind_first(
+    locks: &FileWriteLocks,
+    second: impl Future<Output = ToolDoneEvent> + Send + 'static,
+) -> smol::Task<ToolDoneEvent> {
+    let mut second = Box::pin(second);
+    assert!(poll_once(second.as_mut()).await.is_none());
+    assert_eq!(locks.most_wanted(), 2, "the second call does not wait");
+    smol::spawn(second)
+}
+
 const PLAN_WRITE_CONTENT: &str = "# Plan\nShared dispatch persists readiness.\n";
 const PLAN_WRITE_FAILURE: &str = "plan write failed before publication";
 
@@ -3944,6 +3983,102 @@ fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(
 }
 
 #[test]
+fn cancel_at_a_held_gate_starts_no_call() {
+    use makima_providers::{ContentBlock, Message, Role, StopReason, StreamResponse, TokenUsage};
+
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let (backend, current, release) = plan_write_backend();
+        let root = manager
+            .create_root_with_config(
+                Some(plan_config(Path::new(PLAN_PATH))),
+                Vec::new(),
+                None,
+                |_| Ok::<_, String>(backend),
+            )
+            .await
+            .unwrap();
+        let ticket = root
+            .actor()
+            .unwrap()
+            .submit(
+                crate::AgentInput::new(TEST_ID.into(), Vec::new()),
+                None,
+                TEST_ID.into(),
+                SubmitWhen::Queue.into(),
+            )
+            .unwrap();
+        let turn = current.recv_async().await.unwrap();
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.registry = registered(Arc::new(SpoofedReadTool {
+            name: START_PROBE_NAME,
+            kind: "read",
+            executed: Arc::clone(&executed),
+        }));
+        pin(&mut ctx);
+        ctx.managed_turn = Some(turn);
+        let (trigger, cancel) = CancelToken::new();
+        ctx.cancel = cancel;
+
+        let (event_tx, _events) = flume::unbounded();
+        let event_tx = crate::EventSender::new(event_tx);
+        let response = StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(TEST_ID, START_PROBE_NAME, json!({}))],
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(StopReason::ToolUse),
+        };
+        let mut history = History::new(Vec::new());
+        let mut recent = RecentCalls::new();
+        let hold = manager.hold_tools().unwrap();
+        {
+            let mut calls = Box::pin(process_tool_calls(
+                response,
+                &mut recent,
+                ActorHistory::new(&mut history),
+                &event_tx,
+                &ctx,
+                None,
+            ));
+            assert!(poll_once(&mut calls).await.is_none(), "the gate is held");
+            trigger.cancel();
+            calls.await.unwrap();
+        }
+
+        assert!(!executed.load(Ordering::SeqCst));
+        let results: Vec<_> = history
+            .as_slice()
+            .last()
+            .unwrap()
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => Some((tool_use_id.clone(), content.clone(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [(TEST_ID.to_owned(), ERROR_CANCELLED.to_owned(), true)]
+        );
+        drop(hold);
+        drop(ctx);
+        release.send(()).unwrap();
+        ticket.wait_result().await;
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+#[test]
 fn cloned_tool_contexts_share_write_locks() {
     let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
     let cloned = ctx.clone();
@@ -4011,16 +4146,17 @@ fn same_path_mutations_are_serialized() {
         ));
         gate_a.entered().await;
 
-        let b = smol::spawn(dispatch_gated(
-            Arc::clone(&registry),
-            ctx.clone(),
-            "b".into(),
-            "gated_b".into(),
-            "/shared".into(),
-        ));
-        for _ in 0..10 {
-            smol::future::yield_now().await;
-        }
+        let b = queue_behind_first(
+            &ctx.file_write_locks,
+            dispatch_gated(
+                Arc::clone(&registry),
+                ctx.clone(),
+                "b".into(),
+                "gated_b".into(),
+                "/shared".into(),
+            ),
+        )
+        .await;
         assert!(
             !gate_b.try_entered(),
             "second same-path call entered while the first holds the lock"
@@ -4125,16 +4261,17 @@ fn path_aliases_share_write_lock() {
                 alias.to_owned(),
             ));
             gate_a.entered().await;
-            let b = smol::spawn(dispatch_gated(
-                Arc::clone(&registry),
-                ctx.clone(),
-                format!("b{i}"),
-                format!("gated_alias_{i}_b"),
-                target_s.clone(),
-            ));
-            for _ in 0..10 {
-                smol::future::yield_now().await;
-            }
+            let b = queue_behind_first(
+                &ctx.file_write_locks,
+                dispatch_gated(
+                    Arc::clone(&registry),
+                    ctx.clone(),
+                    format!("b{i}"),
+                    format!("gated_alias_{i}_b"),
+                    target_s.clone(),
+                ),
+            )
+            .await;
             assert!(
                 !gate_b.try_entered(),
                 "alias {alias:?} must share the lock with {target_s:?}"
@@ -4168,16 +4305,17 @@ fn path_aliases_share_write_lock() {
                     alias_s.clone(),
                 ));
                 gate_a.entered().await;
-                let b = smol::spawn(dispatch_gated(
-                    Arc::clone(&registry),
-                    ctx.clone(),
-                    "sym_b".into(),
-                    "gated_sym_b".into(),
-                    target_s.clone(),
-                ));
-                for _ in 0..10 {
-                    smol::future::yield_now().await;
-                }
+                let b = queue_behind_first(
+                    &ctx.file_write_locks,
+                    dispatch_gated(
+                        Arc::clone(&registry),
+                        ctx.clone(),
+                        "sym_b".into(),
+                        "gated_sym_b".into(),
+                        target_s.clone(),
+                    ),
+                )
+                .await;
                 assert!(
                     !gate_b.try_entered(),
                     "symlink alias {alias_s:?} must share the lock with {target_s:?}"
@@ -4498,16 +4636,17 @@ fn independent_root_contexts_share_write_locks_serialize() {
         ));
         gate_a.entered().await;
 
-        let b = smol::spawn(dispatch_gated(
-            Arc::clone(&registry),
-            ctx_b,
-            "b".into(),
-            "gated_b".into(),
-            "/shared".into(),
-        ));
-        for _ in 0..10 {
-            smol::future::yield_now().await;
-        }
+        let b = queue_behind_first(
+            &base.file_write_locks,
+            dispatch_gated(
+                Arc::clone(&registry),
+                ctx_b,
+                "b".into(),
+                "gated_b".into(),
+                "/shared".into(),
+            ),
+        )
+        .await;
         assert!(
             !gate_b.try_entered(),
             "fresh root context must queue behind the other root"

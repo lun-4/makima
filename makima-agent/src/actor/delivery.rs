@@ -1,4 +1,3 @@
-use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use std::collections::BTreeMap;
 use std::io;
@@ -20,10 +19,7 @@ use super::{
     TurnResult, TurnTicket, calls, drive_operations,
 };
 use crate::calls::CallScope;
-use crate::journal::{
-    DeliveryInboxUsage, JournalChange, JournalCommit, JournalError, JournalIncarnation,
-    with_history_changes,
-};
+use crate::journal::{DeliveryInboxUsage, JournalChange, JournalIncarnation, with_history_changes};
 use crate::tools::offload::OffloadStore;
 use crate::types::{ActorWorkIdentity, ActorWorkKind};
 use crate::{AgentInput, TurnCancellationReason, TurnId, TurnOutcome};
@@ -618,20 +614,6 @@ pub(crate) fn change(
 }
 
 impl ActorInner {
-    /// Saves {changes} in one commit.
-    pub(super) fn commit_changes(&self, changes: Vec<JournalChange>) -> Result<(), JournalError> {
-        let Some(journal) = self.journal.as_ref().filter(|_| !changes.is_empty()) else {
-            return Ok(());
-        };
-        journal
-            .commit(JournalCommit {
-                incarnations: self.journal_incarnation.clone().into_iter().collect(),
-                changes,
-                ..Default::default()
-            })
-            .map(drop)
-    }
-
     /// Saves {changes} in one commit. A refusal is logged and returns `false`.
     pub(super) fn record_changes(&self, changes: Vec<JournalChange>) -> bool {
         self.commit_changes(changes)

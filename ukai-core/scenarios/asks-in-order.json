@@ -1,0 +1,18 @@
+{
+  "about": "several asks wait in the order they came, and one that comes again is there once",
+  "behaviour": ["asks-8"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "id": "ask-2", "method": "session/request_permission", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "toolCall": {"toolCallId": "call_1", "title": "bash echo one echo two"}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow for the rest of this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject from now on", "kind": "reject_always"}], "_meta": {"ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7Wjmrbk8ZCWNJAB3wB"}, "tool": "bash", "scopes": ["echo one", "echo two"]}}},
+      {"jsonrpc": "2.0", "id": "ask-5", "method": "_makima/question", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7WkHN7fLLE6aTi8PKe"}, "id": "call_2", "questions": [{"multiple": false, "header": "Pick", "options": [{"description": "the left one", "label": "left"}, {"description": "the right one", "label": "right"}], "question": "Which one?"}]}}
+    ]},
+    {"see": {"thread": {"asks": [{"kind": "permission"}, {"kind": "question"}]}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-8", "method": "session/request_permission", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "toolCall": {"toolCallId": "call_1", "title": "bash echo one echo two"}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow for the rest of this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject from now on", "kind": "reject_always"}], "_meta": {"ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7Wjmrbk8ZCWNJAB3wB"}, "tool": "bash", "scopes": ["echo one", "echo two"]}}}},
+    {"see": {"thread": {"asks": [{"kind": "permission"}, {"kind": "question"}]}}},
+    {"user": "answer", "permission": "deny"},
+    {"on": "thread", "expect": {"id": "ask-8", "result": {"_meta": {"answer": {"type": "deny"}}}}},
+    {"see": {"thread": {"asks": [{"kind": "question"}]}}}
+  ]
+}

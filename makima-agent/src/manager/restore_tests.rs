@@ -357,6 +357,41 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
     });
 }
 
+/// Somebody who closes an agent and retires it right after must not depend on how fast it leaves.
+#[test]
+fn an_agent_retires_once_its_detach_is_over() {
+    smol::block_on(async {
+        let records = records();
+        let journal = journal(&records);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        manager
+            .ensure_resident_with(records[0].id, |_| async { Ok(resident()) })
+            .await
+            .unwrap();
+        let id = records[1].id;
+        let child = manager
+            .ensure_resident_with(id, |_| async { Ok(resident()) })
+            .await
+            .unwrap();
+        let binding = journal.incarnation(id);
+        let mut token = journal.prepare(publication_commit(&binding)).await.unwrap();
+        let incarnation = manager.incarnation(id).unwrap();
+        manager.detach_incarnation(&incarnation).unwrap();
+
+        let mut retired = Box::pin(manager.retire_trusted(&child));
+        assert!(poll_once(retired.as_mut()).await.is_none());
+        token.install().unwrap();
+        drop(token);
+
+        retired.await.unwrap();
+        assert_eq!(
+            journal.agent(id).unwrap().lifecycle,
+            StoredAgentLifecycle::Retired
+        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
 #[test]
 fn initializer_rollback_waits_for_prepared_publication_to_finalize() {
     smol::block_on(async {

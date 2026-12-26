@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use futures_lite::future::{or, poll_once};
 use makima_domain::RetryPolicy;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
@@ -22,7 +23,7 @@ use crate::actor::{AgentContextSnapshot, EffectiveAgentConfig, PendingSubmission
 use crate::agent::admission::resolve_prompt_inputs;
 use crate::agent::compaction::CompactionStatus;
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
-use crate::agent::test_support::{Captured, Ended, MockProvider, text_response};
+use crate::agent::test_support::{Captured, Ended, MockProvider, dyn_provider, text_response};
 use crate::agent::{
     CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource, RunSettings,
     SharedMessages, TurnPromptInputs, TurnSetup,
@@ -34,11 +35,12 @@ use crate::permissions::PermissionManager;
 use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use crate::session::AnswerRouter;
 use crate::session::writer::{Record, SessionWriter, StoredSession};
-use crate::test_util::stored_records;
+use crate::test_util::{GateCall, HANG_GUARD, gated_writer, stored_records};
 use crate::{ActorWorkIdentity, ActorWorkKind, Envelope};
 use makima_providers::ThinkingConfig;
 use makima_storage::StateDir;
 use makima_storage::sessions::load_jsonl;
+use makima_storage::store::StoreError;
 
 const TEST_CWD: &str = "/tmp";
 const TEST_PLAN_PATH: &str = "/tmp/plan.md";
@@ -207,6 +209,8 @@ impl Provider for ConversationProbe {
 }
 
 const PROVIDER_FAILED: &str = "provider failed";
+const STORE_FAILED: &str = "store failed";
+const SENT_UNSAVED: &str = "the request went out before its prompt was saved";
 
 /// Marks delivery or not, optionally reports the mark and waits to be
 /// released, then fails for good.
@@ -379,6 +383,7 @@ impl TurnInbox for FinishRaceInbox {
                     text: input.message.clone(),
                     images: input.images.clone(),
                     already_displayed: true,
+                    origin: None,
                 };
                 (presentation, input)
             })
@@ -483,6 +488,7 @@ fn input_gate_precedes_consumption(joined: bool) {
                 text: input.message,
                 images: input.images,
                 already_displayed: false,
+                origin: None,
             })
         }
         fn drain_instructions(&self) -> Vec<AgentInput> {
@@ -609,7 +615,7 @@ fn interactive_reauth_waits_for_its_own_answer() {
             Ok(text_response(StopReason::EndTurn)),
         ]);
         let mut history = History::new(Vec::new());
-        let (agent, events) = make_agent(provider, &mut history);
+        let (agent, events) = make_agent(dyn_provider(&provider), &mut history);
         let answers = AnswerRouter::default();
         let unrelated = answers.register(agent.agent_id);
         let mut agent = agent.with_answers(Some(answers.clone()));
@@ -639,6 +645,8 @@ fn interactive_reauth_waits_for_its_own_answer() {
         answers.answer(ask, String::new()).unwrap();
         let outcome = run.await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        // The new login is on disk, and only the refresh of what is known there would miss it.
+        assert_eq!(*provider.renewed.lock().unwrap(), ["reload", "refresh"]);
     });
 }
 
@@ -823,6 +831,7 @@ fn steering_capture_freshness(observation_only: bool) {
                         text: input.message.clone(),
                         images: input.images.clone(),
                         already_displayed: true,
+                        origin: None,
                     };
                     (presentation, input)
                 })
@@ -1407,7 +1416,7 @@ fn test_params(provider: Arc<dyn Provider>) -> AgentParams {
         subagent_cancels: Arc::new(crate::cancel::CancelMap::new()),
         registry: Arc::new(crate::tools::ToolRegistry::new()),
         audience: ToolAudience::MAIN,
-        question_mode: crate::tools::QuestionMode::Tui,
+        question_mode: crate::tools::QuestionMode::Elicitation,
         interactive_reauth: true,
         model_policy: Arc::new(ModelPolicy::default()),
         providers: Arc::default(),
@@ -1445,8 +1454,17 @@ fn default_input() -> AgentInput {
     }
 }
 
-#[test]
-fn connecting_server_notice_reaches_model_and_display() {
+fn image() -> ImageSource {
+    ImageSource::new(ImageMediaType::Png, Arc::from("abc123"))
+}
+
+#[test_case("hello", Vec::new(), "hello" ; "text")]
+#[test_case("", vec![image()], IMAGE_PLACEHOLDER ; "image_only")]
+fn connecting_server_notice_reaches_model_and_display(
+    text: &str,
+    images: Vec<ImageSource>,
+    shown: &str,
+) {
     smol::block_on(async {
         let (connecting, _publish, _commands) = gated_session(&[]);
         let notice = format!("[system: 1 {MCP_SERVERS_NOT_READY}]");
@@ -1457,12 +1475,17 @@ fn connecting_server_notice_reaches_model_and_display() {
         );
         agent.mcp = Some(connecting);
         admit(&mut agent);
+        let input = AgentInput {
+            message: text.into(),
+            images,
+            ..default_input()
+        };
 
-        agent.run(TurnId::generate(), default_input()).await;
+        agent.run(TurnId::generate(), input).await;
         drop(agent);
 
         let message = history.as_slice().first().unwrap();
-        assert_eq!(message.user_text(), Some(&*format!("hello\n{notice}")));
+        assert_eq!(message.user_text(), Some(&*format!("{shown}\n{notice}")));
         assert!(matches!(
             message.content.last(),
             Some(ContentBlock::Text { text }) if *text == notice
@@ -1687,6 +1710,109 @@ fn reused_agent_reports_per_turn_usage_and_turn_count() {
         assert_eq!(second.usage().input, 22);
         assert_eq!(first.num_turns(), 1);
         assert_eq!(second.num_turns(), 1);
+    });
+}
+
+/// A crash during the request would lose the prompt otherwise. A store that
+/// fails is no reason to stop.
+#[test_case(false; "store is slow")]
+#[test_case(true; "store fails")]
+fn a_prompt_is_saved_before_its_request(fails: bool) {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = StoredSession::new(default_model().id, TEST_CWD);
+        let root = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let input = default_input();
+        let prompt = input.message.clone();
+        let (entered, saving) = flume::unbounded();
+        let (release, gate) = flume::bounded::<()>(1);
+        let (writer, _store) = gated_writer(dir.path(), &session, move |call| {
+            let GateCall::Append(records) = call else {
+                return Ok(());
+            };
+            if !records
+                .iter()
+                .any(|record| record.payload.contains(&prompt))
+            {
+                return Ok(());
+            }
+            let _ = entered.send(());
+            let _ = gate.recv_timeout(HANG_GUARD);
+            match fails {
+                true => Err(StoreError::Io(STORE_FAILED.into())),
+                false => Ok(()),
+            }
+        });
+        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+        journal.bind_writer(writer).unwrap();
+        let mut history = History::new(Vec::new()).with_journal(root, journal);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let (mut agent, _events) = make_agent(dyn_provider(&provider), &mut history);
+
+        let mut run = pin!(run_admitted(&mut agent, TurnId::generate(), input));
+        let early = or(async { Some((&mut run).await) }, async {
+            saving.recv_async().await.unwrap();
+            None
+        });
+        assert!(early.await.is_none(), "{SENT_UNSAVED}");
+        assert!(poll_once(&mut run).await.is_none(), "{SENT_UNSAVED}");
+        assert!(provider.requests.is_empty(), "{SENT_UNSAVED}");
+
+        drop(release);
+        assert!(matches!(run.await, TurnOutcome::Completed { .. }));
+        assert_eq!(provider.requests.len(), 1);
+    });
+}
+
+/// The report counts as delivered and never comes again.
+#[test]
+fn a_cancel_while_a_report_is_saved_keeps_it_for_a_resend() {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = StoredSession::new(default_model().id, TEST_CWD);
+        let root = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let (entered, saving) = flume::unbounded();
+        let (release, gate) = flume::bounded::<()>(1);
+        let (writer, _store) = gated_writer(dir.path(), &session, move |call| {
+            if let GateCall::Append(records) = call
+                && records
+                    .iter()
+                    .any(|record| record.payload.contains(LATE_REPORT))
+            {
+                let _ = entered.send(());
+                let _ = gate.recv_timeout(HANG_GUARD);
+            }
+            Ok(())
+        });
+        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+        journal.bind_writer(writer).unwrap();
+        let mut history = History::new(Vec::new()).with_journal(root, journal);
+        let inbox = LateReportInbox::new(false);
+        *inbox.refused.lock().unwrap() = true;
+        let (trigger, cancel) = CancelToken::new();
+        let (agent, _events) = make_agent(MockProvider::replying(Vec::new()), &mut history);
+        let mut agent = agent
+            .with_cancel(cancel)
+            .with_turn_inbox(Some(Arc::new(inbox)));
+
+        let run = run_admitted(&mut agent, TurnId::generate(), default_input());
+        let (outcome, ()) = futures_lite::future::zip(run, async {
+            saving.recv_async().await.unwrap();
+            trigger.cancel();
+        })
+        .await;
+        drop(release);
+
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        let history = agent.history.snapshot();
+        let report = history
+            .messages
+            .iter()
+            .position(|message| format!("{message:?}").contains(LATE_REPORT))
+            .unwrap();
+        assert_eq!(outcome.request_end(), Some(history.ids[report]));
     });
 }
 
@@ -2697,6 +2823,7 @@ struct JoiningProvider {
     inbox: Arc<FinishRaceInbox>,
     joins: bool,
     requests: Arc<AtomicUsize>,
+    reply: fn() -> Result<StreamResponse, AgentError>,
 }
 
 impl Provider for JoiningProvider {
@@ -2719,7 +2846,7 @@ impl Provider for JoiningProvider {
                 input.message = STEERING_MESSAGE.into();
                 self.inbox.pending.lock().unwrap().push(input);
             }
-            Ok(measured_reply())
+            (self.reply)()
         })
     }
 }
@@ -2741,6 +2868,7 @@ fn failed_in_turn_compaction_keeps_joined_instruction(joins_during_reply: bool) 
             inbox: Arc::clone(&inbox),
             joins: joins_during_reply,
             requests: Arc::clone(&requests),
+            reply: || Ok(measured_reply()),
         });
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(provider, &mut history);
@@ -2765,6 +2893,45 @@ fn failed_in_turn_compaction_keeps_joined_instruction(joins_during_reply: bool) 
                 .first_text_content()
                 .is_some_and(|text| text.contains(STEERING_MESSAGE))
         }));
+    });
+}
+
+/// What joined a turn outlives its failure, and only a cancel discards it.
+#[test_case(|| Err(AgentError::Config { message: PROVIDER_FAILED.into() }), true ; "failed_request_keeps_joined_instruction")]
+#[test_case(|| Err(AgentError::Cancelled), false ; "cancelled_request_discards_joined_instruction")]
+fn joined_instruction_after_unfinished_request(
+    reply: fn() -> Result<StreamResponse, AgentError>,
+    kept: bool,
+) {
+    smol::block_on(async {
+        let inbox = Arc::new(FinishRaceInbox {
+            pending: Mutex::default(),
+            inject_on_finish: Mutex::new(false),
+            submitted: Mutex::new(false),
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(JoiningProvider {
+            inbox: Arc::clone(&inbox),
+            joins: true,
+            requests: Arc::clone(&requests),
+            reply,
+        });
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(provider, &mut history);
+        let mut agent = agent.with_turn_inbox(Some(inbox));
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        assert_eq!(matches!(outcome, TurnOutcome::Failed { .. }), kept);
+        assert_eq!(matches!(outcome, TurnOutcome::Cancelled { .. }), !kept);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let joined = history
+            .as_slice()
+            .iter()
+            .filter_map(Message::first_text_content)
+            .filter(|text| text.contains(STEERING_MESSAGE))
+            .count();
+        assert_eq!(joined, usize::from(kept));
     });
 }
 

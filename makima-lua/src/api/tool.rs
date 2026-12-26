@@ -141,46 +141,46 @@ pub(crate) enum PermissionScopeKind {
     Callback,
 }
 
-pub(crate) enum PermissionScopeSpec {
-    Field(Arc<str>),
-    Callback(RegistryKey),
-}
-
 /// How a tool declares the primary path it mutates when dispatched. A
 /// schema field name reads the raw input value; a callback computes the
 /// resolved target from the full input and the plugin environment (e.g. a
 /// path relative to a tool-specific directory). The callback receives the
 /// input table and returns the path string, or nil when the call does not
-/// mutate.
-pub(crate) enum MutablePathSpec {
-    Field(Arc<str>),
-    Callback(RegistryKey),
-}
-
-/// Cloneable projection of `MutablePathSpec`. The callback's registry key
-/// lives in the runtime plugin map; tool and invocation copies only need the
-/// marker to trigger the round trip.
+/// mutate. Its registry key lives in [`ToolKeys`]; tool and invocation copies
+/// only need the marker to trigger the round trip.
 #[derive(Clone)]
 pub(crate) enum MutablePathKind {
     Field(Arc<str>),
     Callback,
 }
 
-impl MutablePathSpec {
-    pub(crate) fn kind(&self) -> MutablePathKind {
-        match self {
-            Self::Field(f) => MutablePathKind::Field(Arc::clone(f)),
-            Self::Callback(_) => MutablePathKind::Callback,
-        }
-    }
+/// The registry keys of a tool's Lua callbacks, from registration to unload.
+pub(crate) struct ToolKeys {
+    pub(crate) handler: RegistryKey,
+    pub(crate) header: Option<RegistryKey>,
+    pub(crate) restore: Option<RegistryKey>,
+    pub(crate) start: Option<RegistryKey>,
+    pub(crate) permission_scopes: Option<RegistryKey>,
+    pub(crate) mutable_path: Option<RegistryKey>,
+    pub(crate) describe: Option<RegistryKey>,
+    pub(crate) lifecycle: Option<RegistryKey>,
 }
 
-impl PermissionScopeSpec {
-    pub(crate) fn kind(&self) -> PermissionScopeKind {
-        match self {
-            Self::Field(f) => PermissionScopeKind::Field(Arc::clone(f)),
-            Self::Callback(_) => PermissionScopeKind::Callback,
-        }
+impl ToolKeys {
+    pub(crate) fn into_keys(self) -> impl Iterator<Item = RegistryKey> {
+        std::iter::once(self.handler).chain(
+            [
+                self.header,
+                self.restore,
+                self.start,
+                self.permission_scopes,
+                self.mutable_path,
+                self.describe,
+                self.lifecycle,
+            ]
+            .into_iter()
+            .flatten(),
+        )
     }
 }
 
@@ -193,47 +193,16 @@ pub(crate) struct PendingTool {
     pub(crate) resumable: bool,
     pub(crate) children: Option<ChildCalls>,
     pub(crate) kind: Option<Arc<str>>,
-    pub(crate) handler_key: RegistryKey,
-    pub(crate) header_key: Option<RegistryKey>,
-    pub(crate) restore_key: Option<RegistryKey>,
-    pub(crate) start_key: Option<RegistryKey>,
-    pub(crate) permission_scopes: Option<PermissionScopeSpec>,
+    pub(crate) keys: ToolKeys,
+    pub(crate) permission_scope_kind: Option<PermissionScopeKind>,
     pub(crate) permission: Option<Permission>,
-    pub(crate) mutable_path: Option<MutablePathSpec>,
+    pub(crate) mutable_path: Option<MutablePathKind>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) start_annotation: Option<StartAnnotation>,
     pub(crate) examples: Option<Value>,
-    pub(crate) describe_key: Option<RegistryKey>,
-    pub(crate) lifecycle_key: Option<RegistryKey>,
 }
 
 pub(crate) type PendingTools = Arc<Mutex<Vec<PendingTool>>>;
-
-impl PendingTool {
-    pub(crate) fn into_keys(self) -> impl Iterator<Item = RegistryKey> {
-        let permission_scopes = match self.permission_scopes {
-            Some(PermissionScopeSpec::Callback(key)) => Some(key),
-            _ => None,
-        };
-        let mutable_path = match self.mutable_path {
-            Some(MutablePathSpec::Callback(key)) => Some(key),
-            _ => None,
-        };
-        std::iter::once(self.handler_key).chain(
-            [
-                self.header_key,
-                self.restore_key,
-                self.start_key,
-                permission_scopes,
-                mutable_path,
-                self.describe_key,
-                self.lifecycle_key,
-            ]
-            .into_iter()
-            .flatten(),
-        )
-    }
-}
 
 pub(crate) struct PendingRule {
     pub(crate) tool: Arc<str>,
@@ -1127,15 +1096,13 @@ fn register_tool_from_lua(lua: &Lua, spec: ToolSpec, pending: PendingTools) -> L
     let LuaJson(schema_val) = fields.schema;
     let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
 
-    let mutable_path = match mutable_path {
-        None => None,
+    let (mutable_path, mutable_path_fn) = match mutable_path {
+        None => (None, None),
         Some(FieldOrCallback::Field(field)) => {
             check_schema_field(&schema_val, "mutable_path", &field, "string")?;
-            Some(MutablePathSpec::Field(Arc::from(field)))
+            (Some(MutablePathKind::Field(Arc::from(field))), None)
         }
-        Some(FieldOrCallback::Callback(f)) => {
-            Some(MutablePathSpec::Callback(lua.create_registry_value(f)?))
-        }
+        Some(FieldOrCallback::Callback(f)) => (Some(MutablePathKind::Callback), Some(f)),
     };
     let permission = match fields.permission {
         Some(ref key) => Some(Permission::from_key(key).ok_or_else(|| {
@@ -1159,15 +1126,13 @@ fn register_tool_from_lua(lua: &Lua, spec: ToolSpec, pending: PendingTools) -> L
         )));
     }
 
-    let permission_scopes = match permission_scopes {
-        None => None,
+    let (permission_scope_kind, permission_scopes_fn) = match permission_scopes {
+        None => (None, None),
         Some(FieldOrCallback::Field(field)) => {
             check_schema_field(&schema_val, "permission_scopes", &field, "string")?;
-            Some(PermissionScopeSpec::Field(Arc::from(field)))
+            (Some(PermissionScopeKind::Field(Arc::from(field))), None)
         }
-        Some(FieldOrCallback::Callback(f)) => {
-            Some(PermissionScopeSpec::Callback(lua.create_registry_value(f)?))
-        }
+        Some(FieldOrCallback::Callback(f)) => (Some(PermissionScopeKind::Callback), Some(f)),
     };
 
     let enabled_by_default = fields.enabled_by_default.unwrap_or(true);
@@ -1198,18 +1163,22 @@ fn register_tool_from_lua(lua: &Lua, spec: ToolSpec, pending: PendingTools) -> L
         resumable: fields.resumable,
         children: fields.children,
         kind: fields.kind.map(Arc::from),
-        handler_key: lua.create_registry_value(handler)?,
-        header_key: register(header)?,
-        restore_key: register(restore)?,
-        start_key: register(start)?,
-        permission_scopes,
+        keys: ToolKeys {
+            handler: lua.create_registry_value(handler)?,
+            header: register(header)?,
+            restore: register(restore)?,
+            start: register(start)?,
+            permission_scopes: register(permission_scopes_fn)?,
+            mutable_path: register(mutable_path_fn)?,
+            describe: register(describe)?,
+            lifecycle: register(lifecycle)?,
+        },
+        permission_scope_kind,
         permission,
         mutable_path,
         timeout: fields.timeout.0,
         start_annotation,
         examples,
-        describe_key: register(describe)?,
-        lifecycle_key: register(lifecycle)?,
     });
 
     Ok(())

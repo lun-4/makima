@@ -31,6 +31,8 @@ The docs are sorted by what you came here to do:
     <a class="card" href="/docs/headless/"><span class="card-title">Headless Mode</span><span class="card-desc">--print for scripts and CI. Output is Claude Code compatible.</span></a>
     <a class="card" href="/docs/acp/"><span class="card-title">ACP</span><span class="card-desc">Drive Makima from your editor, like Zed, over the Agent Client Protocol.</span></a>
     <a class="card" href="/docs/storage/"><span class="card-title">Storage</span><span class="card-desc">makima.db, upgrading old sessions, and sharing state with VMs.</span></a>
+    <a class="card" href="/docs/ukai/"><span class="card-title">ukai</span><span class="card-desc">Run threads on any of your machines, and use them from all of them.</span></a>
+    <a class="card" href="/docs/ukai-plugins/"><span class="card-title">ukai Plugins</span><span class="card-desc">Sandbox workers, set copy rules, and change what the daemon decides.</span></a>
   </div>
 </div>
 

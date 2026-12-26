@@ -1,4 +1,14 @@
 # Keep docs and embedded plugin sources LF so makima-docgen output is
 # identical on Windows (core.autocrlf) and Unix.
 *.lua text eol=lf
+*.luau text eol=lf
 site/docs/content/** text eol=lf
+# ukai-web/build.rs compares their checksums with those of a build elsewhere.
+ukai-web/** text eol=lf
+Cargo.toml text eol=lf
+makima-domain/** text eol=lf
+makima-protocol/** text eol=lf
+ukai-core/** text eol=lf
+ukai-core-wasm/** text eol=lf
+ukai-json/** text eol=lf
+ukai-protocol/** text eol=lf

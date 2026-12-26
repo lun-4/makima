@@ -32,6 +32,9 @@
 //! temp dir, which is not how Windows finds its config.
 #![cfg(unix)]
 
+#[path = "support/programs.rs"]
+mod programs;
+
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -378,6 +381,7 @@ fn unregistrable_provider_reaches_the_log(
         loads,
         "stderr:\n{stderr}\nlog:\n{log}"
     );
+    programs::assert_no_provider_cli(home.path());
 }
 
 /// Runs one turn through {frontend} with an isolated home and {flags}, and
@@ -2292,7 +2296,7 @@ fn makima_command(home: &Path, work: &Path, args: Vec<String>) -> Command {
         .args(args)
         .current_dir(work)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", programs::path())
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_STATE_HOME", home.join(".local/state"))

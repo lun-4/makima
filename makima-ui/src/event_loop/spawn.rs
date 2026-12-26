@@ -1,363 +1,231 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 
-use arc_swap::ArcSwap;
-use makima_agent::actor::ConfigCommit;
-use makima_agent::headless::{FrontendProfile, InteractiveParams};
-use makima_agent::permissions::PermissionManager;
-use makima_agent::session::coordinator::ModelPreparer;
-use makima_agent::session::defaults as session_defaults;
-use makima_agent::session::recovery::OpenModel;
-use makima_agent::session::{
-    self, Durability, FrontendServices, OpenRequest, PrepareOptions, ResetSeed, SessionSource,
-};
-use makima_agent::tools::FileWriteLocks;
-use makima_agent::{AgentConfig, CancelToken, McpConfigErrors, McpHandle, McpSnapshotReader};
+use makima_agent::AgentConfig;
+use makima_config::UiConfig;
+use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
-use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
-use makima_domain::Timeouts;
-use makima_domain::{ModelPolicy, StoredThinking};
-use makima_lua::orchestration::ModelCatalog;
-use makima_lua::{BarReader, EventHandle, HintReader, KeymapReader, ToastReader};
-use makima_providers::provider::{BoxFuture, Provider};
-use makima_providers::{Model, ModelId, PreparedProvider, ProviderRegistry};
-use makima_storage::StateDir;
+use makima_domain::{ModelId, ModelPolicy};
+use makima_lua::session_host::Refusal;
+use makima_lua::{
+    BarReader, CloseReason, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
+    OpenedSession, SessionClient, ToastReader, ToolHeader,
+};
+use tracing::warn;
 
-use crate::AppSession;
-use crate::agent::pending::PendingProvider;
-use crate::agent::{ProviderSlot, SystemPromptOverride, shared_queue::actor_queue};
+use crate::agent::RuntimeChannels;
+#[cfg(test)]
+use crate::agent::live::LiveSession;
 use crate::app::App;
 use crate::command_runtime::CommandRuntime;
-use crate::model_capabilities::ModelCapabilityCache;
+use crate::components::arg_completion::ThemeCompletion;
+use crate::workers::{TabWorker, WorkerLink, WorkerSetup};
 
-use super::{
-    LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, NOT_LIVE_ERR,
-    PreparedSessionRuntime, SessionLockState, SessionRuntime,
-};
+use super::SessionRuntime;
+#[cfg(test)]
+use super::tests::WorkerFixture;
 
-/// Everything needed to bring up a new session runtime after startup.
+const NO_CONFIG_ERR: &str = "the worker did not describe the session it opened";
+
+/// What a tab is made with: its worker, and what that read for the tab.
 #[derive(Clone)]
-pub(super) struct SpawnCtx {
-    pub(super) initial_model_override: bool,
-    pub(super) workspace_cwd: String,
-    pub(super) file_write_locks: Arc<FileWriteLocks>,
-    pub(super) prepare_provider: ModelPreparer,
-    pub(super) providers: Arc<ProviderRegistry>,
-    pub(super) storage: StateDir,
+pub(super) struct TabCtx {
     pub(super) config: AgentConfig,
     pub(super) ui_config: UiConfig,
+    pub(super) env: ClientEnv,
     pub(super) input_history_size: usize,
-    /// Prototype only: every runtime forks its own manager so session
-    /// rules stay per-session.
-    pub(super) permissions: Arc<PermissionManager>,
-    pub(super) timeouts: Timeouts,
     pub(super) keymap_reader: KeymapReader,
     pub(super) hint_reader: HintReader,
     pub(super) bar_reader: BarReader,
     pub(super) toast_reader: ToastReader,
-    pub(super) lua_event_handle: EventHandle,
-    pub(super) mcp_handle: Option<McpHandle>,
-    pub(super) mcp_config_errors: McpConfigErrors,
-    pub(super) model_slot: Arc<ProviderSlot>,
-    pub(super) catalog: ModelCatalog,
+    pub(super) mcp_reader: McpReader,
+    pub(super) lua_event_handle: LuaPort,
     pub(super) model_policy: Arc<ModelPolicy>,
-    pub(super) session_defaults: SessionDefaults,
-    pub(super) project_config: ProjectConfig,
-    pub(super) system_prompt: SystemPromptOverride,
     pub(super) command_runtime: Arc<CommandRuntime>,
-    pub(super) model_capabilities: Arc<ModelCapabilityCache>,
     pub(super) trust_question: Option<TrustQuestion>,
+    pub(super) worker: WorkerLink,
+    #[cfg(test)]
+    pub(super) fixture: Option<WorkerFixture>,
 }
 
-pub(super) struct UiSessionServices;
+/// A session this client follows, before it has a tab.
+struct Followed {
+    opened: OpenedSession,
+    client: SessionClient,
+    headers: Vec<ToolHeader>,
+}
 
-impl FrontendServices for UiSessionServices {}
+/// What a worker has to tell when it starts.
+pub(super) struct Greeting {
+    pub(super) needs_login: bool,
+    pub(super) notice: Option<String>,
+    pub(super) warnings: Vec<String>,
+}
 
-impl SpawnCtx {
-    pub(super) fn prepare_replacement_runtime(
-        &self,
-        session: AppSession,
-        provider: Option<PreparedProvider>,
-        current: &SessionRuntime,
-    ) -> Result<PreparedSessionRuntime, String> {
-        let mut options = PrepareOptions {
-            permission_base: Some(Arc::clone(&current.app.permissions)),
-            ..Default::default()
+/// Starts a worker for another tab, which starts blank sessions on the given
+/// model when the user saved none. Blocks until it is there.
+pub(super) type StartWorker =
+    Arc<dyn Fn(Option<ModelId>) -> Result<(TabCtx, Greeting), String> + Send + Sync>;
+
+impl TabCtx {
+    pub(super) fn new(worker: TabWorker) -> (Self, Greeting) {
+        let TabWorker {
+            frontend,
+            setup,
+            process,
+        } = worker;
+        let WorkerSetup {
+            config,
+            ui_config,
+            input_history_size,
+            env,
+            model_policy,
+            trust_question,
+            needs_login,
+            notice,
+            warnings,
+            handover,
+        } = setup;
+        let surfaces = frontend.surfaces();
+        let port = frontend.port();
+        port.set_clock_format(crate::clock::resolved(ui_config.clock_format));
+        let themes = Arc::new(ThemeCompletion::new(
+            crate::theme::default_provider().clone(),
+        ));
+        let worker = WorkerLink::new(frontend, process);
+        worker.state().handover = handover;
+        let ctx = Self {
+            config,
+            ui_config,
+            env,
+            input_history_size,
+            keymap_reader: surfaces.keymaps,
+            hint_reader: surfaces.hints,
+            bar_reader: surfaces.bars,
+            toast_reader: surfaces.toasts,
+            mcp_reader: surfaces.mcp,
+            lua_event_handle: port,
+            model_policy: Arc::new(model_policy),
+            command_runtime: Arc::new(CommandRuntime::new(surfaces.commands, themes)),
+            trust_question,
+            worker,
+            #[cfg(test)]
+            fixture: None,
         };
-        if session.id == current.id() {
-            if current.lock_lost {
-                return Err(LOCK_LOST_REPLACEMENT_ERR.into());
-            }
-            let guard = current
-                .session_lock
-                .as_ref()
-                .and_then(SessionLockState::publication_guard)
-                .ok_or(LOCK_UNAVAILABLE_REPLACEMENT_ERR)?;
-            options.reuse = Some(
-                current
-                    .handles
-                    .session
-                    .reuse(guard, session.clone())
-                    .map_err(|error| error.to_string())?,
-            );
-        } else {
-            options.expected_cwd = Some(self.workspace_cwd.clone());
-        }
-        self.prepare_runtime_with_options(session, provider, options, None)
-            .map_err(|error| error.to_string())
-    }
-
-    pub(super) fn usable_model(&self, saved: Option<ModelId>) -> Option<Model> {
-        session_defaults::usable_model(saved, &self.providers, &self.model_policy)
-    }
-
-    /// A reset starts on the saved model and thinking like a blank tab, `-m`
-    /// included. Without a usable saved model, or a prepared provider for it,
-    /// it keeps the carried model.
-    pub(super) fn on_saved_defaults(
-        &self,
-        seed: ResetSeed,
-        current: &ModelId,
-        provider: Option<&PreparedProvider>,
-        saved_thinking: Option<StoredThinking>,
-    ) -> ResetSeed {
-        let startup = self.model_slot.load();
-        let candidates = [
-            provider.map(|prepared| (prepared.model.clone(), Arc::clone(&prepared.provider))),
-            Some((
-                startup.model.clone(),
-                Arc::clone(&startup.provider) as Arc<dyn Provider>,
-            )),
-        ];
-        let prepared = candidates
-            .into_iter()
-            .flatten()
-            .find(|(model, _)| model.id == *current)
-            .map(|(model, provider)| PreparedProvider { model, provider });
-        let thinking = saved_thinking.or(self.session_defaults.thinking);
-        seed.with_defaults(prepared, thinking)
-    }
-
-    pub(super) fn open_model<'a>(&'a self, startup: &'a Model) -> OpenModel<'a> {
-        OpenModel {
-            startup,
-            explicit: self.initial_model_override,
-            providers: &self.providers,
-            policy: &self.model_policy,
-        }
-    }
-
-    pub(super) fn prepare_runtime_with_provider(
-        &self,
-        session: AppSession,
-        provider: Option<PreparedProvider>,
-    ) -> Result<PreparedSessionRuntime> {
-        self.prepare_runtime_with_options(
-            session,
-            provider,
-            PrepareOptions {
-                expected_cwd: Some(self.workspace_cwd.clone()),
-                ..Default::default()
-            },
-            None,
-        )
-    }
-
-    pub(super) fn prepare_runtime_with_options(
-        &self,
-        mut session: AppSession,
-        provider: Option<PreparedProvider>,
-        mut options: PrepareOptions,
-        pending: Option<Arc<PendingProvider>>,
-    ) -> Result<PreparedSessionRuntime> {
-        let startup = self.model_slot.load();
-        let fallback = PreparedProvider {
-            model: startup.model.clone(),
-            provider: Arc::clone(&startup.provider) as Arc<dyn Provider>,
+        let greeting = Greeting {
+            needs_login,
+            notice,
+            warnings,
         };
-        drop(startup);
-        let model_slot = ProviderSlot::with_change_tx(
-            fallback.model.clone(),
-            Arc::clone(&fallback.provider),
-            self.model_slot.change_tx(),
-        );
-        let supplied = provider;
-        let deferred = pending.is_some();
-        options.startup = Some(fallback.clone());
-        let supplied_model = supplied.as_ref().map(|p| p.model.clone());
-        let prepare_provider = Arc::clone(&self.prepare_provider);
-        let track_slot = Arc::clone(&model_slot);
-        let prepare = Box::new(move |model: Model| -> BoxFuture<'static, _> {
-            Box::pin(async move {
-                let prepared = if let Some(prepared) = supplied.filter(|p| p.model.id == model.id) {
-                    prepared
-                } else if fallback.model.id == model.id {
-                    fallback
-                } else if let Some(provider) = pending {
-                    PreparedProvider { model, provider }
-                } else {
-                    prepare_provider(model.id).await.map_err(|error| {
-                        makima_providers::AgentError::Config {
-                            message: error.to_string(),
-                        }
-                    })?
-                };
-                Ok(track_slot.track_model(prepared))
-            })
-        });
-        let cwd = Arc::new(ArcSwap::from_pointee(PathBuf::from(&session.cwd)));
-        options
-            .permission_base
-            .get_or_insert_with(|| Arc::clone(&self.permissions));
-        options.model_prepare =
-            Some(model_slot.track_preparation(Arc::clone(&self.prepare_provider)));
-        options.project_config = Some(Arc::new({
-            let model_slot = Arc::clone(&model_slot);
-            let cwd = Arc::clone(&cwd);
-            move |commit: &ConfigCommit| {
-                model_slot.project(
-                    commit.config.model.clone(),
-                    Arc::clone(&commit.config.provider),
-                );
-                cwd.store(Arc::new(commit.config.context.cwd().to_path_buf()));
-            }
-        }));
-        options.file_write_locks = Some(Arc::clone(&self.file_write_locks));
-        let initial_wd = PathBuf::from(&session.cwd);
-        // A new tab can be seeded from its focused tab rather than the startup model.
-        let model = if !session.checkpoint_required() {
-            supplied_model.inspect(|model| session.model = model.id.clone())
-        } else {
-            None
-        }
-        .unwrap_or_else(|| self.model_slot.load().model.clone());
-        let source = if session.checkpoint_required() {
-            SessionSource::Existing(session.id)
-        } else {
-            SessionSource::ExistingOrNew(session)
+        (ctx, greeting)
+    }
+
+    pub(super) fn publish_appearance(&self) {
+        self.worker
+            .publish_appearance(&self.lua_event_handle, &self.ui_config);
+        self.worker.publish_screen(&self.lua_event_handle);
+    }
+
+    /// Has the worker open a session, and resolves with all that its first
+    /// frame needs. Its agents wait until [`SessionRuntime::activate_deferred`].
+    pub(super) fn open(
+        &self,
+        params: OpenParams,
+    ) -> impl Future<Output = Result<Box<SessionRuntime>, Refusal>> + Send + 'static + use<> {
+        self.publish_appearance();
+        let opening = self.lua_event_handle.open_session(params);
+        let ctx = self.clone();
+        async move { ctx.attach(opening.await?).await }
+    }
+
+    pub(super) async fn attach(
+        self,
+        opened: OpenedSession,
+    ) -> Result<Box<SessionRuntime>, Refusal> {
+        let id = opened.session_id;
+        let port = self.lua_event_handle.clone();
+        let attached = match self.follow(opened).await {
+            // Reading a long transcript takes a while, so it is done here.
+            Ok(followed) => smol::unblock(move || self.runtime(followed)).await,
+            Err(error) => Err(eyre!(error)),
         };
-        let (_, init_cancel) = CancelToken::new();
-        let mut prepared = smol::block_on(session::prepare(
-            OpenRequest {
-                params: InteractiveParams {
-                    model,
-                    config: self.config.clone(),
-                    permissions_config: Default::default(),
-                    timeouts: self.timeouts,
-                    prompt_slots: self.lua_event_handle.prompt_slot_source(),
-                    profile: FrontendProfile::tui(self.ui_config.tool_output_lines, init_cancel),
-                    mcp_handle: self.mcp_handle.clone(),
-                    initial_wd,
-                    session_id: None,
-                    root_id: None,
-                    journal: None,
-                    initial_history: Vec::new(),
-                    yolo: false,
-                    system_prompt_override: self.system_prompt.override_text.clone(),
-                    append_system_prompt: self.system_prompt.append_text.clone(),
-                    defaults: self.session_defaults,
-                    model_policy: Arc::clone(&self.model_policy),
-                    providers: Arc::clone(&self.providers),
-                    modes: self.lua_event_handle.mode_registry(),
-                    registry: Arc::clone(self.lua_event_handle.tool_registry()),
-                    plugin_rules: Arc::default(),
-                    project_config: self.project_config.clone(),
-                    local_tools: Arc::default(),
-                    state_dir: Some(self.storage.path().to_path_buf()),
-                    answers: true,
-                },
-                durability: Durability::Persistent {
-                    storage: &self.storage,
-                    source: Box::new(source),
-                    explicit_model: self.initial_model_override,
-                    require_matching_cwd: options.expected_cwd.is_some(),
-                    skip_startup_if_children_continue: true,
-                },
-                options: self.lua_event_handle.session_option_catalog(),
-                model_options: self.catalog.listed(),
-                prepare,
-                services: &mut UiSessionServices,
-            },
-            options,
-        ))?;
-        let root = prepared.session().root();
-        let actor = root.actor()?;
-        let config_commits = actor.subscribe_config_commits();
-        let actor_rx = actor.subscribe_events();
-        let config = actor
-            .effective_config()
-            .ok_or_else(|| eyre!(NOT_LIVE_ERR))?;
-        let startup_provider: Arc<dyn Provider> = self.model_slot.load().provider.clone();
-        let provider =
-            (!deferred && !Arc::ptr_eq(&config.provider, &startup_provider)).then(|| {
-                PreparedProvider {
-                    model: config.model.clone(),
-                    provider: Arc::clone(&config.provider),
-                }
-            });
-        model_slot.project(config.model.clone(), Arc::clone(&config.provider));
-        cwd.store(Arc::new(config.context.cwd().to_path_buf()));
-        let queue = actor_queue(Arc::new(actor));
+        attached.map(Box::new).map_err(|error| {
+            drop(port.close_session(id, CloseReason::Unused));
+            error.to_string().into()
+        })
+    }
+
+    async fn follow(&self, opened: OpenedSession) -> Result<Followed, String> {
+        let port = &self.lua_event_handle;
+        let client = port.subscribe(opened.session_id.to_string()).await?;
+        let headers = if opened.resumed {
+            let headers = client.tool_headers(None).await;
+            headers
+                .inspect_err(|error| warn!(%error, "tool calls are headed by their names"))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Ok(Followed {
+            opened,
+            client,
+            headers,
+        })
+    }
+
+    fn runtime(&self, followed: Followed) -> Result<SessionRuntime> {
+        let Followed {
+            opened,
+            client,
+            headers,
+        } = followed;
+        let OpenedSession {
+            session_id,
+            root,
+            resumed: _,
+            plan_missing,
+            warnings,
+            lease: _,
+        } = opened;
+        let projection = client.projection()?;
+        let config = client.config(root).ok_or_else(|| eyre!(NO_CONFIG_ERR))?;
         let mut app = App::prepare(
-            (*config).clone(),
+            config,
             &self.config,
-            prepared.stored().expect("persistent session seed").clone(),
-            self.storage.clone(),
-            self.catalog.clone(),
-            self.mcp_handle
-                .as_ref()
-                .map(McpHandle::reader)
-                .unwrap_or_else(McpSnapshotReader::empty),
-            self.mcp_config_errors.clone(),
+            projection,
+            plan_missing,
+            self.mcp_reader.clone(),
             self.keymap_reader.clone(),
             self.hint_reader.clone(),
             self.bar_reader.clone(),
             self.toast_reader.clone(),
             self.ui_config.clone(),
             self.input_history_size,
-            Arc::clone(&prepared.session().permissions),
             self.lua_event_handle.clone(),
             Arc::clone(&self.model_policy),
-            Arc::clone(&self.providers),
             crate::theme::default_provider().clone(),
             Arc::clone(&self.command_runtime),
-            Arc::clone(&self.model_capabilities),
         )?;
-        app.app
-            .state
-            .warnings
-            .extend_from_slice(prepared.warnings());
-        app.app.trust_question = self.trust_question.clone();
-        let resumed = !app.app.is_blank();
-        let lease = prepared.take_lease();
-        Ok(PreparedSessionRuntime {
-            app,
-            lease,
-            prepared,
-            model_slot,
-            config_commits,
-            actor_rx,
-            queue,
-            cwd,
-            mcp_handle: self.mcp_handle.clone(),
-            provider,
-            resumed,
+        app.trust_question.clone_from(&self.trust_question);
+        app.worker = Arc::clone(&self.worker.state);
+        app.know_tool_headers(headers);
+        let handles = RuntimeChannels {
+            events: client,
+            root,
             #[cfg(test)]
-            before_publish: None,
-        })
-    }
-
-    /// A runtime whose runner waits for `activate_deferred`, which
-    /// `push_runtime` calls once it holds a tab.
-    pub(super) fn spawn_runtime(
-        &self,
-        session: AppSession,
-        provider: Option<PreparedProvider>,
-    ) -> Result<SessionRuntime> {
-        self.prepare_runtime_with_provider(session, provider)?
-            .activate(&self.model_slot, None)
+            live: LiveSession::of(self.host(), session_id),
+        };
+        let resumed = !app.is_blank();
+        handles.apply_to_app(&mut app);
+        Ok(SessionRuntime::new(
+            session_id,
+            self.clone(),
+            app,
+            handles,
+            resumed,
+            warnings,
+        ))
     }
 }

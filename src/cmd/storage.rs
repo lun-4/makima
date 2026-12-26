@@ -3,32 +3,33 @@
 use std::fs;
 use std::future::Future;
 use std::io::{self, BufRead, BufWriter, ErrorKind, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::process;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_signal::{Signal, Signals};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use futures_lite::StreamExt;
 use makima_storage::StateDir;
-use makima_storage::lock::{Lock, LockError};
+use makima_storage::lock::LockError;
 use makima_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
 use makima_storage::store::netfs::{UNKNOWN_MOUNT_WARNING, probe};
 use makima_storage::store::{self, LOAD_PAGE_BYTES, SqliteStore, StoreError};
-use makima_store_remote::discovery::{self, DiscoveryFile, HostId, SERVER_LOCK_FILE};
+use makima_store_remote::announce::{Announcement, kept_token};
+use makima_store_remote::discovery::{self, DiscoveryFile, HostId, SERVER_LOCK_FILE, TOKEN_FILE};
 use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH};
-use makima_store_remote::serve_blocking;
-use tracing::warn;
+use makima_store_remote::{Endpoint, serve_blocking};
+use makima_ui::format_size;
 
 use super::subcmd::print_lines;
 use crate::storage_setup::{import, write_warnings};
 
 pub const UNSPECIFIED_LISTEN_ERR: &str =
     "listening on every interface needs --advertise with the ws:// url clients connect to";
-pub const ALREADY_SERVING_ERR: &str = "a storage server already runs on this state dir";
+pub const ALREADY_SERVING_ERR: &str =
+    "a `makima daemon` or a storage server already runs on this state dir";
 pub const REMOTE_PRUNE_ERR: &str =
     "this makima uses a storage server; run `makima storage prune-archive` on the host";
 pub const SERVING_MSG: &str = "serving makima.db at";
@@ -38,38 +39,20 @@ pub const PRUNE_PROMPT: &str = "delete it? [y/N] ";
 pub const PRUNE_DECLINED_MSG: &str = "kept the archive";
 pub const PRUNED_MSG: &str = "deleted the archive, freed";
 const YES_ANSWERS: [&str; 2] = ["y", "yes"];
-/// A makima probing the server lock holds it for a moment; wait that out
-/// instead of calling it a second server.
-const SERVER_LOCK_WAIT: Duration = Duration::from_secs(1);
-const SERVER_LOCK_POLL: Duration = Duration::from_millis(50);
-const SIZE_UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-const SIZE_STEP: f64 = 1024.0;
 #[cfg(unix)]
-const SHUTDOWN_SIGNALS: [Signal; 2] = [Signal::Int, Signal::Term];
+pub(super) const SHUTDOWN_SIGNALS: [Signal; 2] = [Signal::Int, Signal::Term];
 #[cfg(windows)]
-const SHUTDOWN_SIGNALS: [Signal; 1] = [Signal::Int];
+pub(super) const SHUTDOWN_SIGNALS: [Signal; 1] = [Signal::Int];
 
 /// A server that imported, bound and announced itself; [`Serving::run`]
-/// serves it. Holds the server lock until dropped, and removes the server
-/// file before it lets the lock go.
+/// serves it.
 pub struct Serving {
     store: Arc<SqliteStore>,
     listener: TcpListener,
+    /// What processes on this machine reach it by, whatever others are told.
+    local_url: String,
     token: String,
-    _file: ServerFile,
-    _lock: Lock,
-}
-
-/// `storage-server.json`, removed when dropped: a serve that fails or stops
-/// leaves no file naming a server that is not running.
-struct ServerFile(StateDir);
-
-impl Drop for ServerFile {
-    fn drop(&mut self) {
-        if let Err(error) = discovery::remove(&self.0) {
-            warn!(%error, "storage server file not removed");
-        }
-    }
+    _announcement: Announcement,
 }
 
 /// `serve` with signals: runs until SIGINT or SIGTERM (Ctrl-C on Windows).
@@ -105,12 +88,8 @@ pub fn prepare_serve(
         Ok(None) => {}
         Err(error) => write_warnings(&[format!("{UNKNOWN_MOUNT_WARNING}: {error}")], report)?,
     }
-    let lock = match Lock::acquire_within(
-        &dir.path().join(SERVER_LOCK_FILE),
-        SERVER_LOCK_WAIT,
-        SERVER_LOCK_POLL,
-    ) {
-        Ok(lock) => lock,
+    let mut announcement = match Announcement::lock(&dir.path().join(SERVER_LOCK_FILE)) {
+        Ok(announcement) => announcement,
         Err(LockError::Held { .. }) => match discovery::read(dir).ok().flatten() {
             Some(running) => bail!(
                 "{ALREADY_SERVING_ERR} (pid {}, {})",
@@ -124,14 +103,15 @@ pub fn prepare_serve(
     let store = store::local(dir)?;
     write_warnings(&import(&store, dir, report)?, report)?;
     let listener = TcpListener::bind(listen).with_context(|| format!("listen on {listen}"))?;
-    let url = match advertise {
-        Some(url) => url,
-        None => format!("ws://{}{STORE_PATH}", listener.local_addr()?),
-    };
-    let token = discovery::server_token(dir)?;
-    let file = ServerFile(dir.clone());
-    discovery::write(
-        dir,
+    let mut local = listener.local_addr()?;
+    if local.ip().is_unspecified() {
+        local.set_ip(Ipv4Addr::LOCALHOST.into());
+    }
+    let local_url = format!("ws://{local}{STORE_PATH}");
+    let url = advertise.unwrap_or_else(|| local_url.clone());
+    let token = kept_token(&dir.path().join(TOKEN_FILE))?;
+    announcement.publish(
+        discovery::path(dir),
         &DiscoveryFile {
             url: url.clone(),
             token: token.clone(),
@@ -144,13 +124,24 @@ pub fn prepare_serve(
     Ok(Serving {
         store,
         listener,
+        local_url,
         token,
-        _file: file,
-        _lock: lock,
+        _announcement: announcement,
     })
 }
 
 impl Serving {
+    pub fn store(&self) -> Arc<SqliteStore> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            url: self.local_url.clone(),
+            token: self.token.clone(),
+        }
+    }
+
     /// Serves until `shutdown` resolves, then removes the server file.
     pub fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         Ok(serve_blocking(
@@ -210,7 +201,7 @@ pub fn prune_archive(
         out.flush()?;
         let mut answer = String::new();
         input.read_line(&mut answer)?;
-        if !YES_ANSWERS.contains(&answer.trim().to_lowercase().as_str()) {
+        if !is_yes(&answer) {
             writeln!(out, "{PRUNE_DECLINED_MSG}")?;
             return Ok(());
         }
@@ -220,6 +211,10 @@ pub fn prune_archive(
     Ok(())
 }
 
+pub(super) fn is_yes(answer: &str) -> bool {
+    YES_ANSWERS.contains(&answer.trim().to_lowercase().as_str())
+}
+
 /// Bytes under `path`, without following symlinks.
 fn tree_size(path: &Path) -> io::Result<u64> {
     let metadata = fs::symlink_metadata(path)?;
@@ -227,20 +222,6 @@ fn tree_size(path: &Path) -> io::Result<u64> {
         return Ok(metadata.len());
     }
     fs::read_dir(path)?.try_fold(0, |total, entry| Ok(total + tree_size(&entry?.path())?))
-}
-
-fn format_size(bytes: u64) -> String {
-    let mut size = bytes as f64;
-    let mut unit = 0;
-    while size >= SIZE_STEP && unit + 1 < SIZE_UNITS.len() {
-        size /= SIZE_STEP;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} {}", SIZE_UNITS[0])
-    } else {
-        format!("{size:.1} {}", SIZE_UNITS[unit])
-    }
 }
 
 #[cfg(test)]
@@ -526,13 +507,5 @@ mod tests {
                 .unwrap()
                 .ends_with(&format!("{PRUNE_DECLINED_MSG}\n"))
         );
-    }
-
-    #[test_case(0 => "0 B")]
-    #[test_case(1023 => "1023 B")]
-    #[test_case(1536 => "1.5 KiB")]
-    #[test_case(5 << 30 => "5.0 GiB")]
-    fn format_size_cases(bytes: u64) -> String {
-        format_size(bytes)
     }
 }

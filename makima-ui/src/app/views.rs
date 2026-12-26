@@ -7,10 +7,10 @@ use std::fmt::{Display, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use makima_agent::EffectiveAgentConfig;
-use makima_agent::actor::ActorStatus;
+use makima_domain::LockExt;
 use makima_lua::{
-    AgentStatus, AgentView, InputPrefix, ModeView, RetryView, SessionView, StorageView,
+    AgentLifecycle, AgentStatus, AgentView, DaemonStatus, DaemonView, Handover, InputPrefix,
+    ModeView, RetryView, SessionClient, SessionView, ShownConfig, StorageView, TurnStatus,
 };
 use makima_storage::store::StoreStatus;
 
@@ -105,21 +105,41 @@ impl App {
             &mut view.active_agent,
             self.chats[self.active_chat].agent_id,
         );
-        view.yolo = self.permissions.is_yolo();
+        let shared = self.queue.session().map(SessionClient::state);
+        view.yolo = shared.as_ref().is_some_and(|shared| shared.yolo);
         view.restricted = self.trust_question.is_some();
         let StorageView {
             connected,
             since_ms,
             refusal,
         } = &mut view.storage;
-        (*connected, *since_ms) = match self.storage_status {
+        let worker = self.worker.lock_unpoisoned();
+        (*connected, *since_ms) = match worker.storage {
             StoreStatus::Connected => (true, None),
             StoreStatus::Disconnected { since_ms } => (false, Some(since_ms)),
         };
-        set_opt_text(refusal, self.storage_refusal.as_deref());
-        set_opt_text(&mut view.save_error, self.writer_warning.as_deref());
-        set_text(&mut view.cwd, &self.git_branch.cwd().to_string_lossy());
-        set_opt_text(&mut view.branch, self.git_branch.branch());
+        set_opt_text(refusal, worker.refusal.as_deref());
+        view.daemon = match &worker.handover {
+            Handover::None => None,
+            Handover::Pending { waiting_for } => Some(DaemonView {
+                status: DaemonStatus::Pending,
+                waiting_for: waiting_for.clone(),
+            }),
+            Handover::Done => Some(DaemonView {
+                status: DaemonStatus::Attached,
+                waiting_for: Vec::new(),
+            }),
+        };
+        set_opt_text(
+            &mut view.save_error,
+            shared
+                .as_ref()
+                .and_then(|shared| shared.save_error.as_deref()),
+        );
+        match self.focused_config() {
+            Some(config) => set_text(&mut view.cwd, &config.cwd.to_string_lossy()),
+            None => set_text(&mut view.cwd, self.state.projection.cwd()),
+        }
         view.total_cost = self.session_cost();
         view.chat_count = self.chats.len();
         view.input_prefix = self.is_bash_input().then_some(InputPrefix::Bash);
@@ -128,40 +148,32 @@ impl App {
     }
 
     /// The live config of chat {index}'s agent; a dormant one has none.
-    pub(super) fn chat_config(&self, index: usize) -> Option<Arc<EffectiveAgentConfig>> {
-        let agent = self.chats[index].agent_id?;
-        self.root_agent
-            .as_ref()?
-            .manager()
-            .effective_config(agent)
-            .ok()
-            .flatten()
+    pub(super) fn chat_config(&self, index: usize) -> Option<Arc<ShownConfig>> {
+        self.agent_config(self.chats[index].agent_id?)
     }
 
     pub(super) fn chat_streaming(&self, index: usize) -> bool {
-        if let Some(actor) = self.chats[index]
+        let live = self.chats[index]
             .agent_id
-            .and_then(|id| self.root_agent.as_ref()?.manager().actor(id).ok())
-        {
-            return matches!(
-                actor.status(),
-                ActorStatus::Running(_) | ActorStatus::Compacting(_)
-            );
+            .and_then(|id| self.agent_input(id))
+            .filter(|input| input.lifecycle == AgentLifecycle::Live);
+        match live {
+            Some(input) => match input.status {
+                TurnStatus::Running | TurnStatus::Compacting => true,
+                TurnStatus::Idle => false,
+            },
+            None => *self.status_for_chat(index) == Status::Streaming,
         }
-        *self.status_for_chat(index) == Status::Streaming
     }
 
-    fn fill_mode(&self, index: usize, config: Option<&EffectiveAgentConfig>, view: &mut ModeView) {
+    fn fill_mode(&self, index: usize, config: Option<&ShownConfig>, view: &mut ModeView) {
         match config {
             Some(config) => {
                 let id = config.mode.id();
                 set_text(&mut view.id, id.key());
                 set_text(
                     &mut view.label,
-                    config
-                        .mode_def
-                        .as_ref()
-                        .map_or_else(|| id.key(), |mode| &mode.label),
+                    config.mode_label.as_deref().unwrap_or_else(|| id.key()),
                 );
             }
             None => {
@@ -171,10 +183,7 @@ impl App {
                     Mode::Build
                 };
                 set_text(&mut view.id, mode.id_key());
-                set_text(
-                    &mut view.label,
-                    &mode.label(&self.lua_event_handle.mode_registry()),
-                );
+                set_text(&mut view.label, &mode.label(&self.lua_event_handle.modes()));
             }
         }
     }

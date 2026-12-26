@@ -9,13 +9,13 @@ use std::path::PathBuf;
 use makima_storage::{StateDir, StorageError, atomic_write_owner_only};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{TOKEN_BYTES, generate_token};
-
 pub const DISCOVERY_FILE: &str = "storage-server.json";
 /// Held by the running server for its whole life.
 pub const SERVER_LOCK_FILE: &str = "storage-server.lock";
 /// The server token, kept across restarts; deleting it rotates the token.
 pub const TOKEN_FILE: &str = "storage-server.token";
+/// Has the token for a client that cannot read the file.
+pub const STORAGE_TOKEN_ENV: &str = "MAKIMA_STORAGE_TOKEN";
 
 /// The machine and boot a server runs in. A boot id that no OS provides is
 /// empty, which leaves the server lock as the only liveness signal.
@@ -88,25 +88,6 @@ pub fn read(dir: &StateDir) -> io::Result<Option<DiscoveryFile>> {
 /// Readable by the owner only: the file holds the server token.
 pub fn write(dir: &StateDir, file: &DiscoveryFile) -> Result<(), StorageError> {
     atomic_write_owner_only(&path(dir), &serde_json::to_vec_pretty(file)?)
-}
-
-/// The same token on every start, so makimas still connected to a restarted
-/// server reconnect with the token they already hold.
-pub fn server_token(dir: &StateDir) -> Result<String, StorageError> {
-    let path = dir.path().join(TOKEN_FILE);
-    match fs::read_to_string(&path) {
-        Ok(stored) if is_token(stored.trim()) => return Ok(stored.trim().to_owned()),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let token = generate_token();
-    atomic_write_owner_only(&path, token.as_bytes())?;
-    Ok(token)
-}
-
-fn is_token(candidate: &str) -> bool {
-    candidate.len() == TOKEN_BYTES * 2 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub fn remove(dir: &StateDir) -> io::Result<()> {
@@ -237,23 +218,6 @@ mod tests {
             pid: 7,
             host_id,
         }
-    }
-
-    #[test]
-    fn server_token_is_stable_until_deleted() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let first = server_token(&dir).unwrap();
-
-        assert_eq!(server_token(&dir).unwrap(), first);
-
-        fs::write(dir.path().join(TOKEN_FILE), "not a token").unwrap();
-        let replaced = server_token(&dir).unwrap();
-        assert_ne!(replaced, first);
-        assert!(is_token(&replaced));
-
-        fs::remove_file(dir.path().join(TOKEN_FILE)).unwrap();
-        assert_ne!(server_token(&dir).unwrap(), replaced);
     }
 
     #[test_case(host("vm", BOOT), ServerLock::Free, Discovery::Foreign; "other_hostname_is_foreign")]

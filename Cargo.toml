@@ -29,6 +29,13 @@ makima-store-remote = { workspace = true }
 makima-lua = { workspace = true }
 makima-markdown = { workspace = true }
 makima-plugins = { workspace = true }
+makima-protocol = { workspace = true }
+ukai-client = { workspace = true }
+ukai-daemon = { workspace = true }
+ukai-plugins = { workspace = true }
+ukai-protocol = { workspace = true }
+ukai-web = { workspace = true }
+flate2 = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
 crossterm = { workspace = true }
@@ -43,7 +50,7 @@ tempfile = { workspace = true }
 isahc = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 flume = { workspace = true }
 event-listener = { workspace = true }
 open = { workspace = true }
@@ -54,9 +61,18 @@ makima-storage = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
+async-tungstenite = { workspace = true }
+base64 = { workspace = true }
+qrcode = { workspace = true }
+ukai-net = { workspace = true, features = ["test-support"] }
+ukai-phone = { workspace = true }
 
 [workspace]
 members = [
+  "cordis-graph",
+  "cordis-runtime",
+  "luau-check",
+  "luau-host",
   "makima-acp",
   "makima-domain",
   "makima-agent",
@@ -69,13 +85,28 @@ members = [
   "makima-markdown",
   "makima-match",
   "makima-plugins",
+  "makima-protocol",
   "makima-providers",
   "makima-storage",
   "makima-store-remote",
   "makima-config-macro",
   "makima-lua-macro",
   "makima-ui",
+  "ukai-client",
+  "ukai-core",
+  "ukai-core-host",
+  "ukai-daemon",
+  "ukai-directory",
+  "ukai-json",
+  "ukai-lua",
+  "ukai-net",
+  "ukai-phone",
+  "ukai-plugins",
+  "ukai-protocol",
+  "ukai-transfer",
+  "ukai-web",
 ]
+exclude = ["ukai-core-wasm", "ukai-web/net"]
 resolver = "3"
 
 [workspace.package]
@@ -90,12 +121,17 @@ repository = "https://github.com/lun-4/makima"
 rust-version = "1.98"
 
 [workspace.dependencies]
+cordis-graph = { path = "cordis-graph" }
+luau-check = { path = "luau-check" }
+luau-host = { path = "luau-host" }
+cordis-runtime = { path = "cordis-runtime" }
 makima-agent = { path = "makima-agent" }
 makima-domain = { path = "makima-domain" }
 makima-acp = { path = "makima-acp" }
 makima-config = { path = "makima-config" }
 makima-commands = { path = "makima-commands" }
 makima-interpreter = { path = "makima-interpreter" }
+makima-protocol = { path = "makima-protocol" }
 makima-providers = { path = "makima-providers" }
 makima-storage = { path = "makima-storage" }
 makima-store-remote = { path = "makima-store-remote" }
@@ -107,12 +143,27 @@ makima-highlight = { path = "makima-highlight" }
 makima-markdown = { path = "makima-markdown" }
 makima-match = { path = "makima-match" }
 makima-plugins = { path = "makima-plugins" }
+ukai-client = { path = "ukai-client" }
+ukai-core = { path = "ukai-core" }
+ukai-core-host = { path = "ukai-core-host" }
+ukai-daemon = { path = "ukai-daemon" }
+ukai-directory = { path = "ukai-directory" }
+ukai-json = { path = "ukai-json" }
+ukai-lua = { path = "ukai-lua" }
+ukai-net = { path = "ukai-net" }
+ukai-phone = { path = "ukai-phone" }
+ukai-plugins = { path = "ukai-plugins" }
+ukai-protocol = { path = "ukai-protocol" }
+ukai-transfer = { path = "ukai-transfer" }
+ukai-web = { path = "ukai-web" }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 bs58 = "0.5"
-uuid = { version = "1", default-features = false, features = ["std", "v7"] }
+uuid = { version = "1", default-features = false, features = ["std"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
-crossterm = { version = "0.29", features = ["osc52"] }
+# `use-dev-tty` polls the terminal by level. The default reader drops keys or a resize when both come
+# at once, and the keys stay unread until the next one is pressed.
+crossterm = { version = "0.29", features = ["osc52", "use-dev-tty"] }
 color-eyre = { version = "0.6", default-features = false, features = ["track-caller"] }
 termini = "1"
 thiserror = "2"
@@ -120,6 +171,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = { version = "0.10", default-features = false }
+ed25519-dalek = "3"
+# Exact: nodes of one mesh must speak the same wire protocol.
+iroh = "=1.7.0"
+iroh-mdns-address-lookup = "=0.6.1"
+iroh-relay = { version = "=1.7.0", features = ["server"] }
+uniffi = "0.33"
+jni = "0.21"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "time"] }
 hmac = { version = "0.12", default-features = false }
 base64 = "0.22"
 url = "2"
@@ -127,6 +186,8 @@ getrandom = "0.3"
 fastrand = "2"
 test-case = "3"
 ignore = "0.4"
+tar = { version = "0.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
 strum = { version = "0.27", features = ["derive"] }
 htmd = "0.5"
 pulldown-cmark = { version = "0.13.6", default-features = false }
@@ -165,6 +226,10 @@ async-io = "2"
 event-listener = "5"
 rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 futures-lite = "2"
+flate2 = "1"
+httparse = "1"
+qrcode = { version = "0.14", default-features = false }
+syn = { version = "2", features = ["full"] }
 async-tungstenite = { version = "0.35.0", default-features = false, features = ["handshake"] }
 futures = "0.3"
 isahc = { version = "2", default-features = false, features = ["rustls-tls", "text-decoding"] }
@@ -173,12 +238,18 @@ windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
 open = "5"
+pretty_assertions = "1"
+proptest = "1"
 criterion = { version = "0.5", features = ["html_reports"] }
 etcetera = "0.11"
 dotenvy = "0.15"
 tree-sitter = "0.26"
 include_dir = "0.7"
 mlua = { version = "0.11", features = ["luau", "luau-jit", "async", "send", "serde", "macros"] }
+mlua-sys = { version = "0.10", features = ["luau"] }
+# Exact: luau-check vendors the Analysis library of this same Luau release.
+luau0-src = "=0.18.3"
+cc = "1.2"
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
 tree-sitter-c-sharp = "0.23"
@@ -222,6 +293,7 @@ shell-words = "1"
 agent-client-protocol-schema = { version = "0.13", features = ["unstable_boolean_config", "unstable_cancel_request", "unstable_elicitation"] }
 
 wait-timeout = "0.2"
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "parallel-compilation", "runtime", "std"] }
 
 # Thin LTO keeps most of the runtime win of fat LTO at a fraction of its link
 # time, which `cargo install` and `cargo build --release` pay on every machine.

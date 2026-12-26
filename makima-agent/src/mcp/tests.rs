@@ -243,9 +243,6 @@ impl McpTransport for FakeTransport {
     fn server_name(&self) -> &Arc<str> {
         &self.name
     }
-    fn transport_kind(&self) -> &'static str {
-        "fake"
-    }
 }
 
 fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
@@ -264,6 +261,8 @@ fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
             input_schema: json!({}),
         }],
         prompts: Vec::new(),
+        attempt: 0,
+        connect: None,
     }
 }
 
@@ -295,12 +294,14 @@ fn setup_with_defer(
         generation: 0,
         command_context: None,
         command_producer: None,
+        changed: Arc::default(),
     };
     let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
     publish(&inner, &published);
     let handle = McpHandle {
         cmd_tx: flume::unbounded().0,
         published,
+        changed: Arc::default(),
         defer_tools,
         ready_rx: flume::bounded(0).1,
     };
@@ -736,14 +737,21 @@ fn ready_settles_every_server_status() {
 /// ends on the request timeout, which outlasts the hang guard. Shutdown has to
 /// preempt it, or quitting during startup hangs.
 #[cfg(unix)]
+fn start_silent_server() -> McpHandle {
+    let mut server = stdio_raw(&["sleep", "60"]);
+    server.timeout = config::MAX_TIMEOUT_MS;
+    let handle = start_with_config(make_config(vec![("slow-srv", server)])).unwrap();
+    let servers = handle.reader().load();
+    assert_eq!(servers.infos[0].status, McpServerStatus::Connecting);
+    handle
+}
+
+#[cfg(unix)]
 #[test]
 fn shutdown_preempts_an_in_flight_connect() {
     const BLOCKED: &str = "shutdown must not wait for an in-flight connect";
-    const NEVER_ANSWERED_TIMEOUT_MS: u64 = 3_600_000;
     smol::block_on(async {
-        let mut server = stdio_raw(&["sleep", "60"]);
-        server.timeout = NEVER_ANSWERED_TIMEOUT_MS;
-        let handle = start_with_config(make_config(vec![("slow-srv", server)])).unwrap();
+        let handle = start_silent_server();
         let (ack, acked) = flume::bounded(1);
         handle.send(McpCommand::Shutdown { ack });
         futures_lite::future::or(async { acked.recv_async().await.unwrap() }, async {
@@ -751,6 +759,50 @@ fn shutdown_preempts_an_in_flight_connect() {
             panic!("{BLOCKED}");
         })
         .await;
+    });
+}
+
+/// The second connect replaces the first inside the command loop, so awaiting it
+/// there would keep the shutdown queued behind it.
+#[cfg(unix)]
+#[test]
+fn shutdown_preempts_an_in_flight_reconnect() {
+    const BLOCKED: &str = "shutdown must not wait for an in-flight reconnect";
+    smol::block_on(async {
+        let handle = start_silent_server();
+        handle.send(McpCommand::Reconnect {
+            server: "slow-srv".into(),
+        });
+        let (ack, acked) = flume::bounded(1);
+        handle.send(McpCommand::Shutdown { ack });
+        futures_lite::future::or(async { acked.recv_async().await.unwrap() }, async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{BLOCKED}");
+        })
+        .await;
+    });
+}
+
+/// The first result is already queued when the reconnect replaces it, so
+/// cancelling its task is not enough to keep it out.
+#[test]
+fn superseded_connect_result_is_ignored() {
+    smol::block_on(async {
+        let (mut inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
+        inner.entries[0].config = Some(bad_stdio_config("srv"));
+        let (tx, rx) = flume::unbounded();
+        begin_connect(&mut inner.entries[0], 0, &tx);
+        let stale = rx.recv_async().await.unwrap();
+
+        handle_reconnect(&mut inner, &handle.published, &tx, "srv").await;
+        apply_connected(&mut inner, stale);
+        assert_eq!(inner.entries[0].status, McpServerStatus::Connecting);
+
+        apply_connected(&mut inner, rx.recv_async().await.unwrap());
+        assert!(matches!(
+            inner.entries[0].status,
+            McpServerStatus::Failed(_)
+        ));
     });
 }
 
@@ -763,11 +815,13 @@ fn failed_refresh_clears_entry() {
         let (mut inner, handle) = setup(vec![fake_entry("srv", Arc::clone(&t) as _)]);
         inner.entries[0].config = Some(bad_stdio_config("srv"));
 
-        assert!(
-            refresh_server(&mut inner, &handle.published, "srv")
-                .await
-                .is_err()
-        );
+        let (tx, rx) = flume::unbounded();
+
+        handle_reconnect(&mut inner, &handle.published, &tx, "srv").await;
+        assert!(!handle.has_tool(TOOL_NAME));
+        let connected = rx.recv_async().await.unwrap();
+        assert!(connected.2.is_err());
+        apply_connected(&mut inner, connected);
 
         let entry = &inner.entries[0];
         assert_eq!(t.shutdowns(), 1);
@@ -789,7 +843,8 @@ fn disable_purges_entry_and_published_view() {
         handle.extend_tools(&ToolFilter::All, &mut tools);
         assert_eq!(tools[0]["name"], TOOL_SEARCH_TOOL_NAME);
 
-        handle_toggle(&mut inner, &handle.published, "srv", false).await;
+        let (tx, _rx) = flume::unbounded();
+        handle_toggle(&mut inner, &handle.published, &tx, "srv", false).await;
 
         let entry = &inner.entries[0];
         assert_eq!(t.shutdowns(), 1);
@@ -803,7 +858,7 @@ fn disable_purges_entry_and_published_view() {
     });
 }
 
-/// Regression: the lock-free refactor fixed a case where `call_tool` held the inner read
+/// Regression: the lock-free refactor fixed a case where a tool call held the inner read
 /// lock across the transport await, so any in-flight call blocked every publish behind it.
 /// The rendezvous here stays deterministic: the call signals on `call_entered`, the test
 /// waits for that signal, then calls `publish` while the call is still parked on `call_gate`.
@@ -817,7 +872,11 @@ fn slow_tool_call_does_not_block_publish() {
         let entered = t.call_entered_rx.clone();
         let call_handle = {
             let handle = handle.clone();
-            smol::spawn(async move { handle.call_tool(TOOL_NAME, &json!({})).await.unwrap() })
+            let binding = handle
+                .tool_bindings(&handle.published_binding())
+                .pop()
+                .unwrap();
+            smol::spawn(async move { handle.call_bound_tool(&binding, &json!({})).await.unwrap() })
         };
 
         entered.recv_async().await.unwrap();
@@ -842,6 +901,7 @@ fn shutdown_command_drains_and_acks() {
             generation: 0,
             command_context: None,
             command_producer: None,
+            changed: Arc::default(),
         };
         let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
         let (cmd_tx, cmd_rx) = flume::unbounded();
@@ -885,6 +945,7 @@ fn command_producer_is_removed_on_every_loop_exit() {
                     published: Arc::clone(&published),
                 }),
                 command_producer: Some(producer),
+                changed: Arc::default(),
             };
             let (cmd_tx, cmd_rx) = flume::unbounded();
             let loop_task = smol::spawn(run(inner, published, cmd_rx, flume::bounded(0).0));

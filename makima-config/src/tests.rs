@@ -113,6 +113,26 @@ fn partial_agent_config_preserves_unset_fields() {
     assert_eq!(config.agent.max_line_bytes, DEFAULT_MAX_LINE_BYTES);
 }
 
+#[test]
+fn agent_options_of_every_kind_arrive_from_the_file() {
+    let raw: RawConfig = toml::from_str(
+        "[agent]\n\
+         compaction_instructions = \"keep names\"\n\
+         compaction_strategy = \"auto\"\n\
+         compaction_buffer = \"15%\"\n\
+         rtk = false\n",
+    )
+    .unwrap();
+    let agent = raw.into_config().unwrap().agent;
+
+    assert_eq!(agent.compaction_instructions.as_deref(), Some("keep names"));
+    assert_eq!(agent.post_compaction_instructions, None);
+    assert_eq!(agent.compaction_strategy, "auto");
+    assert_eq!(agent.compaction_buffer, CompactionBuffer::Percent(15));
+    assert!(!agent.rtk);
+    assert!(agent.stale_read_check);
+}
+
 #[test_case("max_active_agents"; "canonical")]
 #[test_case("max_live_agents"; "legacy_alias")]
 fn agent_limits_construct_from_file(active_key: &str) {
@@ -976,4 +996,10 @@ fn allowed_private_hosts_merge_and_defaults() {
         config.net.allowed_private_hosts,
         vec![PROJECT_ALLOWED_HOST.to_string()]
     );
+}
+
+#[test]
+fn memory_shows_as_many_lines_as_its_plugin_draws() {
+    let lines = ToolOutputLines::DEFAULT;
+    assert_eq!(lines.get("memory"), lines.other);
 }

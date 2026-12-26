@@ -5,6 +5,7 @@ pub mod agent;
 pub mod calls;
 pub mod cancel;
 pub mod headless;
+pub mod input_watch;
 pub mod journal;
 pub mod login;
 pub mod manager;
@@ -16,13 +17,13 @@ pub use mcp::protocol::PromptRole;
 pub mod model_tiers;
 pub mod modes;
 pub use actor::{
-    ActorBackend, ActorError, ActorEvent, ActorLifecycle, ActorSnapshot, ActorStatus, ActorWork,
-    AgentActorHandle, AgentContextSnapshot, BackendResult, CompactionHandle, CompactionStatus,
-    CompletionPolicy, ConfigChange, ConfigCommit, ConfigPatch, EffectiveAgentConfig, HistoryChange,
-    InterruptQueue, PendingQueueEntry, PendingSubmission, QueueProjection, SubmissionId,
-    SubmissionPresentation, SubmitWhen, TranscriptRequest, TranscriptSnapshot, TurnAdmission,
-    TurnAdmissionOptions, TurnContext, TurnOrigin, TurnOutput, TurnProvenance, TurnResult,
-    TurnTicket, WorkKind,
+    ActorBackend, ActorError, ActorEvent, ActorInput, ActorLifecycle, ActorSnapshot, ActorStatus,
+    ActorWork, Admission, AgentActorHandle, AgentContextSnapshot, BackendResult, CompactionHandle,
+    CompactionStatus, CompletionPolicy, ConfigChange, ConfigCommit, ConfigPatch,
+    EffectiveAgentConfig, HistoryChange, InterruptQueue, PendingQueueEntry, PendingSubmission,
+    QueueProjection, SubmissionId, SubmissionPresentation, SubmitWhen, TranscriptRequest,
+    TranscriptSnapshot, TurnAdmission, TurnAdmissionOptions, TurnContext, TurnOrigin, TurnOutput,
+    TurnProvenance, TurnResult, TurnTicket, WorkKind,
 };
 pub use agent::compaction::CompactionOutcome;
 pub use agent::{
@@ -33,7 +34,7 @@ pub use agent::{
 };
 pub use calls::{
     Answers, CallFeed, CallGuard, CallHome, CallOrigin, CallRef, CallScope, CallSpec, ChildGuard,
-    MailboxError, MoveError, MovedBy, PreparedSessionMailbox, SessionMailbox,
+    MailboxError, MoveError, MovedBy, PreparedSessionMailbox, SessionMailbox, ToolGate, ToolHold,
 };
 pub use cancel::{
     CancelMap, CancelScope, CancelToken, CancelTrigger, ReasonedCancelToken, ReasonedCancelTrigger,
@@ -41,10 +42,10 @@ pub use cancel::{
 };
 pub use makima_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutputLines};
 pub use manager::{
-    AgentLimits, AgentManagerHandle, AgentMetadata, AgentNodeSnapshot, AgentReactivator, AgentRef,
-    CurrentManagedTurn, GraphEvents, GraphLifecycle, ManagedPromptWait, ManagerError,
-    PromptWaitError, ShutdownReport, SubmitError, SubmitOptions, TurnPermitLease, WakeError,
-    WeakAgentManagerHandle,
+    AgentInputState, AgentLimits, AgentManagerHandle, AgentMetadata, AgentNodeSnapshot,
+    AgentReactivator, AgentRef, CurrentManagedTurn, GraphEvents, GraphLifecycle, ManagedPromptWait,
+    ManagerError, PromptWaitError, ShutdownReport, SubmitError, SubmitOptions, TurnPermitLease,
+    WakeError, WeakAgentManagerHandle,
 };
 pub use mcp::{
     McpCommand, McpHandle, McpPromptArg, McpPromptInfo, McpSession, McpSnapshot, McpSnapshotReader,

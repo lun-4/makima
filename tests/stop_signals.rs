@@ -71,6 +71,9 @@ const TERMINAL_GONE_LOG: &str = "terminal is gone, shutting down";
 const SIGNAL_LOG: &str = "signal received, shutting down";
 const FORCED_LOG: &str = "exiting without a shutdown";
 const LATE_LOG: &str = "shutdown did not end in time";
+/// A worker that has a session gets 27 s to end.
+const LESS_THAN_A_WORKER_GETS: Duration = Duration::from_secs(20);
+const STUCK_LOG: &str = "a session worker was stuck";
 const LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
 const SHORT_LIMIT: &str = "1";
 /// How often a signal is sent until the process ends. Only one that comes a
@@ -228,7 +231,7 @@ fn a_stopped_tui_shuts_down_from_the_background(suspended: bool) {
     let world = World::new();
     let mut shell = world.start_from_shell(KILL_STOPPED_JOB);
     let command = world.running_command();
-    let makima = Stray(command.parent);
+    let makima = Stray::tui_of(&command);
     shell.terminal.write(DRAFT.as_bytes());
     shell.terminal.wait_for(DRAFT_END);
 
@@ -250,7 +253,7 @@ fn a_suspended_tui_comes_back_right_after_bg() {
     let world = World::new();
     let mut shell = world.start_from_shell(CONTINUE_STOPPED_JOB);
     let command = world.running_command();
-    let makima = Stray(command.parent);
+    let makima = Stray::tui_of(&command);
 
     shell.terminal.write(CTRL_Z);
 
@@ -278,15 +281,14 @@ fn the_folder_trust_question_ends(start: Start, end: End, signal: i32) {
     }
 
     assert_eq!(makima.exit_code(), 128 + signal);
-    let log = world.log();
-    assert!(log.contains(FORCED_LOG), "{log}");
     if end != End::CloseTerminal {
         makima.terminal.assert_cooked();
         makima.terminal.wait_for(SHOW_CURSOR);
     }
 }
 
-/// The old host saved and closed every session, and the new one hangs.
+/// The tabs have their old workers until the new ones are there, so this is a
+/// normal exit. The new worker that hangs gets no time for it.
 #[test]
 fn a_reload_that_hangs_ends_at_once() {
     let world = World::new();
@@ -305,11 +307,13 @@ fn a_reload_that_hangs_ends_at_once() {
     makima.terminal.write(RELOAD);
     loading.wait_for_start(Signalled::Process);
     makima.signal(libc::SIGINT);
+    assert!(makima.exits_within(LESS_THAN_A_WORKER_GETS));
 
     assert_eq!(makima.exit_code(), 128 + libc::SIGINT);
     let log = world.log();
-    assert!(log.contains(FORCED_LOG), "{log}");
+    assert!(!log.contains(FORCED_LOG), "{log}");
     assert!(!log.contains(LATE_LOG), "{log}");
+    assert!(!log.contains(STUCK_LOG), "{log}");
     command.wait_for_end();
     world.assert_session_saved_and_free();
     makima.terminal.assert_restored();
@@ -348,7 +352,9 @@ fn a_shutdown_that_hangs_is_cut_short(stuck: Stuck, insist: bool) {
     if insist {
         let deadline = Instant::now() + HANG_GUARD;
         while !makima.exits_within(INSIST_INTERVAL) && Instant::now() < deadline {
-            makima.signal(libc::SIGTERM);
+            // It may be over by now, so the answer does not count.
+            // SAFETY: only sends a signal.
+            unsafe { libc::kill(makima.pid, libc::SIGTERM) };
         }
     }
 
@@ -626,6 +632,21 @@ impl Drop for Running {
 struct Stray(libc::pid_t);
 
 impl Stray {
+    /// The worker runs the command, and the TUI started the worker.
+    fn tui_of(command: &Running) -> Self {
+        let parent = Command::new("ps")
+            .args(["-o", "ppid=", "-p", &command.parent.to_string()])
+            .output()
+            .unwrap();
+        Self(
+            String::from_utf8(parent.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        )
+    }
+
     fn signal(&self, signal: i32) {
         // SAFETY: only sends a signal.
         check(unsafe { libc::kill(self.0, signal) }).unwrap();

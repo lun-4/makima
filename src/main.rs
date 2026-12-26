@@ -68,7 +68,14 @@ fn main() {
     // keeps a test binary out of the directories a real run reads and writes.
     makima_storage::paths::init().expect("storage paths must be initialized exactly once");
     color_eyre::install().ok();
-    let result = cmd::dispatch(Cli::parse());
+    let cli = Cli::parse();
+    if cli.is_owned_worker()
+        && let Err(error) = storage_setup::take_owned_token()
+    {
+        print_error(&error.into());
+        std::process::exit(1);
+    }
+    let result = cmd::dispatch(cli);
     flush_defaults();
     if let Err(e) = result {
         print_error(&e);

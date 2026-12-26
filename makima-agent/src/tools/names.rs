@@ -1,7 +1,7 @@
 //! Which tools the host knows by name. The tools themselves are Lua plugins;
 //! every Rust rule that treats one of them specially names it from here.
 
-use makima_config::{DEFAULT_BUILTINS, EDIT_SUB_TOOLS, FILE_WRITE_TOOLS};
+use makima_config::FILE_WRITE_TOOLS;
 use makima_providers::Model;
 
 pub const BASH_TOOL_NAME: &str = "bash";
@@ -18,6 +18,39 @@ pub const TASK_SPAWN_TOOL_NAME: &str = "task_spawn";
 pub const TODOWRITE_TOOL_NAME: &str = "todo_write";
 pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 pub const WRITE_TOOL_NAME: &str = "write";
+
+/// Every tool the bundled plugins register, those that are off by default
+/// included. A makima-lua test compares it with the registry.
+pub const BUILTIN_TOOLS: &[&str] = &[
+    "bash",
+    "batch",
+    "code_execution",
+    "edit",
+    "edit_lines",
+    "glob",
+    "goal",
+    "grep",
+    "index",
+    "insert_lines",
+    "list",
+    "memory",
+    "multiedit",
+    "plan_submit",
+    "question",
+    "read",
+    "skill",
+    "task_despawn",
+    "task_list",
+    "task_send",
+    "task_spawn",
+    "task_stop",
+    "task_wait",
+    "todo_write",
+    "view_image",
+    "webfetch",
+    "websearch",
+    "write",
+];
 
 /// The tools the system prompt calls the most efficient, besides those that a
 /// plugin adds to the `efficient_tools` slot itself.
@@ -36,16 +69,9 @@ pub fn is_file_write_tool(name: &str) -> bool {
     FILE_WRITE_TOOLS.contains(&name)
 }
 
+/// A bundled plugin without a tool of its name (`bars`, `task`) is none.
 pub fn is_builtin_tool(name: &str) -> bool {
-    DEFAULT_BUILTINS.contains(&name) || EDIT_SUB_TOOLS.contains(&name)
-}
-
-pub fn all_builtin_tool_names() -> Vec<&'static str> {
-    DEFAULT_BUILTINS
-        .iter()
-        .chain(EDIT_SUB_TOOLS)
-        .copied()
-        .collect()
+    BUILTIN_TOOLS.contains(&name)
 }
 
 /// One gate for every definitions builder (main loop, headless, Lua): a model
@@ -68,9 +94,8 @@ mod tests {
 
     #[test]
     fn all_builtin_names_no_duplicates() {
-        let names = all_builtin_tool_names();
         let mut seen = HashSet::new();
-        for name in &names {
+        for name in BUILTIN_TOOLS {
             assert!(seen.insert(name), "duplicate builtin tool name: {name}");
         }
     }

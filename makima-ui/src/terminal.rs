@@ -26,7 +26,9 @@ use crossterm::event::{
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use futures_lite::future::or;
 use makima_config::NotificationMethod;
+use makima_config::env::ClientEnv;
 use smol::process::Command as AsyncCommand;
+use tempfile::{Builder, TempPath};
 
 use crate::stop::StopRequest;
 use crate::terminal_da::Da1Feature;
@@ -249,7 +251,7 @@ fn sanitize_notification_message(message: &str) -> String {
 
 /// Control bytes would terminate the OSC payload early or inject new
 /// sequences; whitespace runs collapse so spinner frames stay tidy.
-fn visible_text(text: &str) -> String {
+pub(crate) fn visible_text(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -579,31 +581,50 @@ fn pop_keyboard_enhancement() {
 }
 
 pub(crate) fn edit_temp_content(
+    name: &str,
     content: &str,
+    env: &ClientEnv,
     terminal: &mut ratatui::DefaultTerminal,
     stop: &StopRequest,
 ) -> Result<String, String> {
-    let tmp = tempfile::Builder::new()
-        .prefix("makima-input-")
-        .suffix(".md")
+    edit_copy(name, content, env, terminal, stop).map(|(text, _)| text)
+}
+
+/// Gives what is in the copy when the editor returns, and the copy. {name} is
+/// at the end of the name that the user sees.
+pub(crate) fn edit_copy(
+    name: &str,
+    content: &str,
+    env: &ClientEnv,
+    terminal: &mut ratatui::DefaultTerminal,
+    stop: &StopRequest,
+) -> Result<(String, TempPath), String> {
+    let tmp = Builder::new()
+        .prefix("makima-")
+        .suffix(&format!("-{name}"))
         .tempfile()
-        .map_err(|e| format!("Failed to create temp file: {e}"))?;
+        .map_err(|e| format!("Failed to create temp file: {e}"))?
+        .into_temp_path();
 
-    std::fs::write(tmp.path(), content).map_err(|e| format!("Failed to write temp file: {e}"))?;
+    std::fs::write(&tmp, content).map_err(|e| format!("Failed to write temp file: {e}"))?;
 
-    open_in_editor(tmp.path(), terminal, stop)?;
+    open_in_editor(&tmp, env, terminal, stop)?;
 
-    std::fs::read_to_string(tmp.path()).map_err(|e| format!("Failed to read edited content: {e}"))
+    let edited = std::fs::read_to_string(&tmp);
+    let edited = edited.map_err(|e| format!("Failed to read edited content: {e}"))?;
+    Ok((edited, tmp))
 }
 
 pub(crate) fn open_in_editor(
     path: &Path,
+    env: &ClientEnv,
     terminal: &mut ratatui::DefaultTerminal,
     stop: &StopRequest,
 ) -> Result<i32, String> {
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .map_err(|_| "Set $VISUAL or $EDITOR to open files".to_string())?;
+    let editor = env
+        .var("VISUAL")
+        .or_else(|| env.var("EDITOR"))
+        .ok_or("Set $VISUAL or $EDITOR to open files")?;
 
     let args = split(&editor).map_err(|e| format!("Failed to parse $VISUAL or $EDITOR: {e}"))?;
 

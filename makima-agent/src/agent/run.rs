@@ -519,12 +519,16 @@ impl<'h> Agent<'h> {
             self.request_end = resend;
         }
         let failed = matches!(&loop_result, Err(error) if !matches!(error, AgentError::Cancelled));
-        if keep_accepted || failed {
-            // What joined it and was not sent yet goes to the history too,
-            // and admission closes in the same step so nothing joins after.
-            self.compaction_pending = false;
-            if let Err(error) = self.consume_instructions(true).await {
-                warn!(%error, agent_id = %self.agent_id, "accepted input could not be kept");
+        let resumes_whole = resend.is_some() && self.is_suspended();
+        if keep_accepted || (failed && !resumes_whole) {
+            self.keep_joined().await;
+        }
+        let cancelled = matches!(loop_result, Err(AgentError::Cancelled)) && !self.is_suspended();
+        if cancelled {
+            self.history.sanitize_cancelled(self.rollback_len).await;
+            let inbox = self.turn_inbox.as_ref();
+            if inbox.is_some_and(|inbox| inbox.outlives_cancel()) {
+                self.keep_joined().await;
             }
         }
         if let Some(inbox) = &self.turn_inbox {
@@ -555,15 +559,8 @@ impl<'h> Agent<'h> {
                 request_end: self.request_end,
             },
             Err(AgentError::Cancelled) => {
-                if !self.is_suspended() {
-                    self.history.sanitize_cancelled(self.rollback_len).await;
-                    if let Some(ended) = self.history.continue_cancelled_conversation() {
-                        end_conversation_detached(
-                            &self.provider,
-                            ended,
-                            ConversationEnd::Cancelled,
-                        );
-                    }
+                if cancelled && let Some(ended) = self.history.continue_cancelled_conversation() {
+                    end_conversation_detached(&self.provider, ended, ConversationEnd::Cancelled);
                 }
                 let reason = match &self.cancel_reason_source {
                     Some(source) => source
@@ -679,15 +676,12 @@ impl<'h> Agent<'h> {
         if !message.trim().is_empty() || !images.is_empty() {
             let mut user_message = Message::user_with_images(message.clone(), images);
             if let Some(count) = connecting_mcp_servers {
-                let notice = format!("[system: {count} {MCP_SERVERS_NOT_READY}]");
-                user_message.content.push(ContentBlock::Text {
-                    text: notice.clone(),
-                });
                 user_message.display_text = Some(if message.is_empty() {
-                    format!("{IMAGE_PLACEHOLDER}\n{notice}")
+                    IMAGE_PLACEHOLDER.into()
                 } else {
-                    format!("{message}\n{notice}")
+                    message.clone()
                 });
+                append_mcp_notice(&mut user_message, count);
             }
             messages.push(user_message);
         }
@@ -859,6 +853,16 @@ impl<'h> Agent<'h> {
         }
     }
 
+    /// What joined the turn and was not sent yet goes to the history, and
+    /// admission closes in the same step so nothing joins after. Only a
+    /// cancelled turn discards it, unless the user stopped the whole session.
+    async fn keep_joined(&mut self) {
+        self.compaction_pending = false;
+        if let Err(error) = self.consume_instructions(true).await {
+            warn!(%error, agent_id = %self.agent_id, "accepted input could not be kept");
+        }
+    }
+
     fn is_suspended(&self) -> bool {
         self.cancel_reason_source
             .as_ref()
@@ -961,12 +965,7 @@ impl<'h> Agent<'h> {
                         }
                         completion_recovery_attempts += 1;
                         self.compact_if_pending().await?;
-                        self.history
-                            .push(Message::user(message))
-                            .await
-                            .map_err(|error| AgentError::Config {
-                                message: error.to_string(),
-                            })?;
+                        self.history.push(Message::user(message)).await?;
                         continue;
                     }
                     if let Some(inbox) = self.turn_inbox.clone() {
@@ -988,10 +987,7 @@ impl<'h> Agent<'h> {
                                 self.compact_if_pending().await?;
                                 self.history
                                     .push(Message::user(LATE_REPORTS_NOTE.into()))
-                                    .await
-                                    .map_err(|error| AgentError::Config {
-                                        message: error.to_string(),
-                                    })?;
+                                    .await?;
                             }
                             continue;
                         }
@@ -1077,7 +1073,9 @@ impl<'h> Agent<'h> {
         if !self.repeat_request {
             self.consume_turn_inbox().await?;
         }
+        // A cancel while this is saved leaves what the request was to take in.
         self.mark_request();
+        self.save_history().await?;
         self.pending_instruction_request = false;
         self.reconcile_request_tools().await;
         let mut inputs = self.assemble_request_inputs()?;
@@ -1156,17 +1154,13 @@ impl<'h> Agent<'h> {
             Err(StreamError::Cancelled { streamed }) => {
                 let streamed = streamed.trim_end();
                 if !streamed.is_empty() && !self.is_suspended() {
-                    self.history
-                        .push_observation(Message {
-                            role: Role::Assistant,
-                            content: vec![ContentBlock::Text {
-                                text: format!("{streamed}\n\n{CANCELLED_TEXT_NOTE}"),
-                            }],
-                            ..Default::default()
-                        })
-                        .map_err(|error| AgentError::Config {
-                            message: error.to_string(),
-                        })?;
+                    self.history.push_observation(Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: format!("{streamed}\n\n{CANCELLED_TEXT_NOTE}"),
+                        }],
+                        ..Default::default()
+                    })?;
                 }
                 return Err(AgentError::Cancelled);
             }
@@ -1264,11 +1258,7 @@ impl<'h> Agent<'h> {
                 self.push_unfinished_reply(reply, CONTINUE_PROMPT).await;
                 return Ok(TurnProgress::Continue);
             }
-            self.history
-                .push_observation(reply)
-                .map_err(|error| AgentError::Config {
-                    message: error.to_string(),
-                })?;
+            self.history.push_observation(reply)?;
         }
 
         if has_tools {
@@ -1302,6 +1292,8 @@ impl<'h> Agent<'h> {
             .send(AgentEvent::AuthRequired { ask: pending.key() })?;
         match self.cancel.race(pending.recv()).await {
             Ok(Ok(answer)) if answer.is_empty() => {
+                // The user logged in somewhere else, so what is known here is old.
+                self.provider.reload_auth().await?;
                 self.provider.refresh_auth().await?;
                 Ok(TurnProgress::Continue)
             }
@@ -1744,14 +1736,27 @@ impl<'h> Agent<'h> {
             let mut error = None;
             inbox.commit_completions(&mut |message| {
                 if let Err(failure) = self.history.push_observation(message) {
-                    error = Some(AgentError::Config {
-                        message: failure.to_string(),
-                    });
+                    error = Some(failure.into());
                 }
             });
             if let Some(error) = error {
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+
+    /// Waits until the store has what the next request sends, so that a crash
+    /// during the request loses none of it. A store that fails does not stop
+    /// the turn: the writer keeps the records and tells the user.
+    async fn save_history(&self) -> Result<(), AgentError> {
+        let journal = self.history.journal();
+        let Some(journal) = journal.filter(|journal| journal.has_writer()) else {
+            return Ok(());
+        };
+        let saved = self.cancel.race(journal.flush()).await;
+        if let Err(error) = saved.map_err(|_| AgentError::Cancelled)? {
+            warn!(%error, agent_id = %self.agent_id, "sending a request that is not saved yet");
         }
         Ok(())
     }
@@ -1840,6 +1845,15 @@ impl<'h> Agent<'h> {
         compacted?;
         Ok(true)
     }
+}
+
+fn append_mcp_notice(message: &mut Message, count: usize) {
+    let notice = format!("[system: {count} {MCP_SERVERS_NOT_READY}]");
+    if let Some(display) = &mut message.display_text {
+        display.push('\n');
+        display.push_str(&notice);
+    }
+    message.content.push(ContentBlock::Text { text: notice });
 }
 
 fn consume_presented_inputs(

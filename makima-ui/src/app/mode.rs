@@ -2,9 +2,11 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::agent::QueuedMessage;
+use super::queue::QueuedMessage;
 use crate::theme;
-use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ModeRegistry};
+use makima_agent::{AgentInput, AgentMode, ModeId};
+use makima_lua::PlanChange;
+use makima_lua::{ModeInfo, ModeList};
 use ratatui::style::{Color, Style};
 
 use super::{App, Notice};
@@ -32,8 +34,7 @@ pub(crate) enum PlanTrigger {
 }
 
 impl Mode {
-    #[cfg(test)]
-    pub(crate) fn from_id(id: &str) -> Self {
+    pub(crate) fn from_key(id: &str) -> Self {
         match id {
             "build" => Self::Build,
             "plan" => Self::Plan,
@@ -41,32 +42,20 @@ impl Mode {
         }
     }
 
-    pub(crate) fn def(&self, registry: &ModeRegistry) -> ModeDef {
-        match self {
-            Self::Build => registry
-                .get(&ModeId::Build)
-                .unwrap_or_else(|| makima_agent::ModeDef::default_for(ModeId::Build)),
-            Self::Plan => registry
-                .get(&ModeId::Plan)
-                .unwrap_or_else(|| makima_agent::ModeDef::default_for(ModeId::Plan)),
-            Self::Custom(name) => registry
-                .get(&ModeId::Custom(Arc::clone(name)))
-                .unwrap_or_else(|| makima_agent::ModeDef::default_for(ModeId::Build)),
-        }
+    /// An unknown mode works like build.
+    pub(crate) fn info<'a>(&self, modes: &'a ModeList) -> Option<&'a ModeInfo> {
+        let find = |id: &str| modes.modes.iter().find(|mode| mode.id == id);
+        find(self.id_key()).or_else(|| find(Self::Build.id_key()))
     }
 
-    pub(crate) fn label(&self, registry: &ModeRegistry) -> Cow<'static, str> {
+    pub(crate) fn label(&self, modes: &ModeList) -> Cow<'static, str> {
         match self {
             Self::Build => "[BUILD]".into(),
             Self::Plan => "[PLAN]".into(),
-            Self::Custom(name) => {
-                let label = self.def(registry).label;
-                if label.is_empty() {
-                    format!("[{}]", name.to_ascii_uppercase()).into()
-                } else {
-                    Cow::Owned(label.to_string())
-                }
-            }
+            Self::Custom(name) => match self.info(modes) {
+                Some(mode) if !mode.label.is_empty() => Cow::Owned(mode.label.clone()),
+                _ => format!("[{}]", name.to_ascii_uppercase()).into(),
+            },
         }
     }
 
@@ -127,10 +116,11 @@ impl App {
         }
         if matches!(trigger, PlanTrigger::InteractivePrompt)
             && self.state.plan.is_ready()
-            && let (Some(target), Some(path)) = (self.root_agent.clone(), self.state.plan.path())
-            && let Err(error) = makima_agent::plan_state::set_written(&target, path, false)
+            && let Some(path) = self.state.plan.path().map(Path::to_path_buf)
+            && let Err(error) =
+                self.change_plan(self.chats[0].agent_id, &path, PlanChange::Reopened)
         {
-            self.notify(Notice::error(error.to_string()));
+            self.notify(Notice::error(error));
             return;
         }
         match trigger {
@@ -156,18 +146,18 @@ impl App {
     /// Cycles to the next registered mode; the default two-mode case keeps
     /// Shift+Tab toggling build<->plan.
     pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {
-        let registry = self.lua_event_handle.mode_registry();
-        let modes = registry.list();
+        let list = self.lua_event_handle.modes();
+        let modes = &list.modes;
         if modes.is_empty() {
             return vec![];
         }
         let current = self.focused_mode();
-        let idx = modes.iter().position(|d| d.id.key() == current.id_key());
+        let idx = modes.iter().position(|mode| mode.id == current.id_key());
         let next = match idx {
             Some(i) => &modes[(i + 1) % modes.len()],
             None => &modes[0],
         };
-        vec![super::Action::ChangeMode(next.id.key().to_owned())]
+        vec![super::Action::ChangeMode(next.id.clone())]
     }
 
     /// Follows a committed root mode change: leaving plan mode retires the

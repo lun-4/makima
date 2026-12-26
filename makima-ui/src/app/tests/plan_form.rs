@@ -1,8 +1,10 @@
 use super::*;
 use crate::BUNDLE;
 use crate::app::session::DRAFT_SAVE_PAUSE;
+use crate::components::SessionReplacementKind;
+use makima_agent::journal::Draft;
 use makima_agent::plan_state;
-use makima_lua::InputPrefix;
+use makima_lua::{InputPrefix, PlanContent};
 use test_case::test_case;
 
 /// Long enough that a second Esc always lands in the double-Esc window.
@@ -70,20 +72,16 @@ fn plan_submit_builtin_shows_form_marks_ready_pushes_message() {
     let dir = TempDir::new().unwrap();
     let plan_path = dir.path().join("plan.md");
     const PLAN_BODY: &str = "# My Plan\n\n- Step 1";
-    std::fs::write(&plan_path, PLAN_BODY).unwrap();
 
+    std::fs::write(&plan_path, PLAN_BODY).unwrap();
     let mut app = test_app();
     set_root_mode(&mut app, Mode::Plan);
-    let root = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    let root = selected_agent(&app);
     commit_target_plan_path(&mut app, &root, plan_path.to_str().unwrap(), true);
     app.state.plan = PlanState::Drafting(plan_path);
 
-    let actions = app.run_builtin(BuiltinAction::PlanSubmit);
+    submit_plan_file(&mut app);
     app.sync_focused_plan_form();
-    assert!(actions.is_empty());
     assert!(app.plan_form.is_visible());
     assert!(app.state.plan.is_ready());
     assert_eq!(app.main_chat().last_message_text(), PLAN_BODY);
@@ -115,7 +113,6 @@ fn a_repeated_plan_submit_leaves_the_form_open(between: fn(&mut App, &Path), ope
     std::fs::write(&plan_path, "# Plan").unwrap();
     let mut app = test_app();
     set_root_mode(&mut app, Mode::Plan);
-    app.root_agent = app.command_runtime.target_agent(&app.command_target);
     ready_root_plan(&mut app, plan_path.to_str().unwrap());
 
     between(&mut app, &plan_path);
@@ -123,7 +120,7 @@ fn a_repeated_plan_submit_leaves_the_form_open(between: fn(&mut App, &Path), ope
     assert_eq!(app.plan_form.is_visible(), open_between);
 
     app.last_input = None;
-    app.run_builtin(BuiltinAction::PlanSubmit);
+    submit_plan_file(&mut app);
     app.sync_focused_plan_form();
     assert!(app.plan_form.is_visible());
 }
@@ -137,10 +134,7 @@ fn a_repeated_plan_submit_keeps_only_a_current_approval(submitted: &str, kept: O
     let mut app = test_app();
     set_root_mode(&mut app, Mode::Plan);
     ready_root_plan(&mut app, plan_path.to_str().unwrap());
-    let root = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    let root = selected_agent(&app);
     let approval =
         plan_state::approval_edit(&root, &plan_path, APPROVED_PLAN.into(), Default::default());
     root.manager()
@@ -151,7 +145,7 @@ fn a_repeated_plan_submit_keeps_only_a_current_approval(submitted: &str, kept: O
         })
         .unwrap();
 
-    app.run_builtin(BuiltinAction::PlanSubmit);
+    submit_plan_file(&mut app);
     let access = root.state_access();
     let plans = plan_state::slot(&access).unwrap().get(&access).unwrap();
     let approved = plans.value.unwrap()[&root.id()].approved.clone();
@@ -175,8 +169,8 @@ fn a_repeated_plan_submit_waits_until_the_user_stops_typing() {
     app.update(Msg::Key(key(KeyCode::Esc)));
 
     type_text(&mut app, TYPED[0]);
-    app.run_builtin(BuiltinAction::PlanSubmit);
-    app.run_builtin(BuiltinAction::PlanSubmit);
+    submit_plan_file(&mut app);
+    submit_plan_file(&mut app);
     app.sync_focused_plan_form();
     type_text(&mut app, TYPED[1]);
     let _ = app.tick();
@@ -199,7 +193,8 @@ fn a_plan_submit_of_a_subagent_behind_another_chat_opens_its_form() {
     let (child, _input) =
         spawn_input_child_with_mode(&mut app, TASK_ID, SUBAGENT_NAME, AgentMode::Plan(plan_path));
 
-    app.submit_plan(Some(&child));
+    let submission = app.submit_plan(Some(child.id()));
+    submit_to_worker(&mut app, submission);
     app.sync_focused_plan_form();
     assert!(!app.plan_form.is_visible());
 
@@ -208,17 +203,65 @@ fn a_plan_submit_of_a_subagent_behind_another_chat_opens_its_form() {
     assert!(app.plan_form.is_visible());
 }
 
+/// The worker saves an edit, so the file may still be the one before it.
 #[test]
-fn plan_submit_builtin_empty_file_does_not_show_form() {
+fn a_plan_is_not_submitted_before_its_edit_is_saved() {
+    const PLAN_BODY: &str = "# Edited";
     let dir = TempDir::new().unwrap();
     let plan_path = dir.path().join("plan.md");
-    std::fs::write(&plan_path, "").unwrap();
+    let mut app = test_app();
+    set_root_mode(&mut app, Mode::Plan);
+    app.state.plan = PlanState::Drafting(plan_path);
+    let (edit, ended) = flume::bounded(0);
+    app.plan_edit = Some(ended);
+
+    assert!(app.run_builtin(BuiltinAction::PlanSubmit).is_empty());
+    assert!(!app.state.plan.is_ready());
+    assert_eq!(app.last_notice().unwrap(), PLAN_EDIT_RUNS);
+
+    drop(edit);
+    submit_plan(&mut app, Ok(PLAN_BODY));
+    assert!(app.state.plan.is_ready());
+    assert_eq!(app.main_chat().last_message_text(), PLAN_BODY);
+}
+
+fn submit_plan_file(app: &mut App) {
+    let submission = app.run_builtin(BuiltinAction::PlanSubmit);
+    submit_to_worker(app, submission);
+}
+
+fn submit_to_worker(app: &mut App, submission: Vec<Action>) {
+    let [Action::SubmitPlan(agent)] = submission[..] else {
+        panic!("the plan was not submitted");
+    };
+    let read = app.queue.session().unwrap().read_plan(agent, true);
+    app.show_submitted_plan(agent, smol::block_on(read));
+}
+
+/// Submits the root's plan, which the worker reads as {read}.
+fn submit_plan(app: &mut App, read: Result<&str, &str>) {
+    let root = app.chats[0].agent_id.unwrap();
+    let actions = app.run_builtin(BuiltinAction::PlanSubmit);
+    assert!(matches!(&actions[..], [Action::SubmitPlan(agent)] if *agent == root));
+    let path = app.state.plan.path().unwrap().display().to_string();
+    let read = read.map_err(str::to_owned).map(|content| PlanContent {
+        path,
+        content: content.to_owned(),
+    });
+    app.show_submitted_plan(root, read);
+}
+
+#[test_case(Ok(""); "empty")]
+#[test_case(Err("unreadable"); "unreadable")]
+fn plan_submit_builtin_empty_file_does_not_show_form(read: Result<&str, &str>) {
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
 
     let mut app = test_app();
     set_root_mode(&mut app, Mode::Plan);
     app.state.plan = PlanState::Drafting(plan_path);
 
-    assert!(app.run_builtin(BuiltinAction::PlanSubmit).is_empty());
+    submit_plan(&mut app, read);
     assert!(!app.plan_form.is_visible());
     assert!(!app.state.plan.is_ready());
     assert!(app.last_notice().is_some());
@@ -257,18 +300,14 @@ fn plan_submit_availability_gates_auto_open(
         .unwrap();
 
     let mut app = streaming_app();
-    app.tool_filter = ToolFilter::from_config(
-        &AgentConfig {
-            allowed_tools: allowed_tools.iter().map(|name| (*name).into()).collect(),
-            disabled_tools: disabled_tools.iter().map(|name| (*name).into()).collect(),
-            ..Default::default()
-        },
-        &app.root_config().model,
-        &[],
-    );
-    app.lua_event_handle = host.event_handle();
-    set_root_mode(&mut app, Mode::Plan);
+    app.tool_filter = ToolFilter::configured(&AgentConfig {
+        allowed_tools: allowed_tools.iter().map(|name| (*name).into()).collect(),
+        disabled_tools: disabled_tools.iter().map(|name| (*name).into()).collect(),
+        ..Default::default()
+    });
+    app.lua_event_handle = host.event_handle().into();
     app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
+    set_root_mode(&mut app, Mode::Plan);
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
         call: "t1".into(),
@@ -294,7 +333,7 @@ fn plan_form_menu_options(downs: usize, has_new_session: bool) {
     for _ in 0..downs {
         app.update(Msg::Key(key(KeyCode::Down)));
     }
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(app.plan_form.is_visible());
     assert_eq!(app.root_mode(), Mode::Plan);
     assert!(app.state.plan.is_ready());
@@ -310,7 +349,7 @@ fn plan_form_implement_toggled_parallel() {
     app.update(Msg::Key(key(KeyCode::Char(' '))));
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Down)));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(matches!(
         actions.as_slice(),
         [Action::ApprovePlan {
@@ -343,7 +382,7 @@ fn shared_model_picker_applies_or_stages_same_selection(
         [Action::RefreshModels]
     ));
     edit_picker_options(&mut app, value, fast);
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     let selection = model_selection(None, Some(thinking), Some(fast));
     if plan {
         assert!(actions.is_empty());
@@ -357,7 +396,7 @@ fn shared_model_picker_applies_or_stages_same_selection(
         assert!(matches!(
             actions.as_slice(),
             [Action::SelectPinnedModel { target: selected_target, selection: selected }]
-                if selected_target.target.id() == target.id() && selected_target.target.same_manager(&target) && selected == &selection
+                if *selected_target == target.incarnation().unwrap() && selected == &selection
         ));
         assert!(app.plan_form.implementation_selection().is_empty());
     }
@@ -402,7 +441,7 @@ fn shared_model_picker_cancel_preserves_actor_and_storage(plan: bool, cancel: Ke
     assert!(app.plan_form.implementation_selection().is_empty());
     assert!(!app.model_picker.is_open());
     app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     if plan {
         assert!(actions.is_empty());
         assert!(app.plan_form.implementation_selection().is_empty());
@@ -455,7 +494,7 @@ fn plan_picker_cancel_retains_staged_options(undiscovered: bool, cancel: KeyEven
         app.model_picker.highlighted_model(),
         Some(&staged.model_id().unwrap_or_else(|| original.model.clone()))
     );
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(app.plan_form.implementation_selection(), &staged);
 }
 
@@ -477,7 +516,7 @@ fn plan_picker_target_change_discards_draft() {
     focus_chat(&mut app, 0, &root);
     assert_eq!(app.plan_form.implementation_selection(), &root_stage);
     app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()));
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(app.plan_form.implementation_selection(), &root_stage);
 }
 
@@ -495,13 +534,13 @@ fn child_plan_stage_survives_focus_before_command_target_rebind() {
     assert_eq!(app.plan_form.implementation_selection(), &root_stage);
     app.active_chat = 1;
     app.sync_focused_queue();
-    assert!(app.focused_config().is_none());
+    assert!(app.focused_config().is_some());
     assert_eq!(app.plan_form.implementation_selection(), &child_stage);
     assert!(app.plan_form.is_visible());
     assert!(app.plan_form.parallel());
     assert!(app.plan_approval_pending);
     bind_actor_target(&app, child.clone());
-    sync_child_plan(&mut app, &child);
+    app.sync_child_plan_paths();
     app.sync_focused_queue();
     assert_eq!(app.plan_form.implementation_selection(), &child_stage);
     assert!(app.plan_form.parallel());
@@ -578,7 +617,7 @@ fn replaced_plan_path_discards_only_owning_form_stage(child_owner: bool, saved: 
     }
     commit_target_plan_path(&mut app, owner, PLAN_OPTIONS_REPLACEMENT_PATH, !child_owner);
     if child_owner {
-        sync_child_plan(&mut app, &child);
+        app.sync_child_plan_paths();
     }
     app.sync_focused_queue();
     assert!(app.plan_form.parallel());
@@ -625,11 +664,11 @@ fn ordinary_model_picker_keeps_owner_after_focus_change() {
     app.active_chat = 0;
     app.sync_focused_queue();
     assert!(app.model_picker.is_open());
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(matches!(
         actions.as_slice(),
         [Action::SelectPinnedModel { target, selection }]
-            if target.target.id() == child.id() && target.target.same_manager(&child)
+            if *target == child.incarnation().unwrap()
                 && selection == &model_selection(None, Some(ThinkingConfig::Off), Some(false))
     ));
     assert_eq!(
@@ -698,14 +737,14 @@ fn plan_model_picker_stages_without_switching(row: bool) {
     set_root_mode(&mut app, Mode::Plan);
     ready_root_plan(&mut app, "test-plan.md");
     let original = app.root_config().model.id.clone();
-    let persisted_model = makima_storage::model::read_model(&app.storage);
-    let recents = makima_storage::model::read_recents(&app.storage);
-    let prefs = serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage)).unwrap();
+    let persisted_model = makima_storage::model::read_model(&app.storage());
+    let recents = makima_storage::model::read_recents(&app.storage());
+    let prefs = serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage())).unwrap();
     let actions = if row {
         for _ in 0..3 {
             app.update(Msg::Key(key(KeyCode::Down)));
         }
-        app.update(Msg::Key(key(KeyCode::Enter)))
+        app.press_enter()
     } else {
         app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()))
     };
@@ -715,7 +754,7 @@ fn plan_model_picker_stages_without_switching(row: bool) {
             .contains(&KeybindContext::ModelPicker)
     );
     app.route_paste(MODEL.split_once('/').unwrap().1);
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(actions.is_empty());
     assert_eq!(
         app.plan_form.implementation_selection(),
@@ -723,12 +762,12 @@ fn plan_model_picker_stages_without_switching(row: bool) {
     );
     assert_eq!(app.root_config().model.id, original);
     assert_eq!(
-        makima_storage::model::read_model(&app.storage),
+        makima_storage::model::read_model(&app.storage()),
         persisted_model
     );
-    assert_eq!(makima_storage::model::read_recents(&app.storage), recents);
+    assert_eq!(makima_storage::model::read_recents(&app.storage()), recents);
     assert_eq!(
-        serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage)).unwrap(),
+        serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage())).unwrap(),
         prefs
     );
     assert!(!app.plan_approval_pending);
@@ -824,7 +863,7 @@ fn open_session_model_picker_keeps_keys_when_plan_form_appears() {
     app.update(Msg::Paste(
         LATE_MODEL_SPEC.split_once('/').unwrap().1.into(),
     ));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(matches!(
         actions.as_slice(),
         [Action::SelectPinnedModel { selection, .. }]
@@ -893,7 +932,7 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
     app.permission_prompt.close();
     app.float_mgr.close_all();
     app.active_input = None;
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(
         app.plan_form.implementation_selection(),
         &model_selection(Some(MODEL), None, None)
@@ -916,7 +955,7 @@ fn plan_mode_exit_clears_staging_and_picker(mode: &str) {
     let mut app = plan_app();
     app.stage_plan_selection(model_selection(Some(LATE_MODEL_SPEC), None, None));
     app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()));
-    set_root_mode(&mut app, Mode::from_id(mode));
+    set_root_mode(&mut app, Mode::from_key(mode));
     assert!(app.plan_form.implementation_selection().is_empty());
     assert!(!app.model_picker.is_open());
     assert!(app.model_picker_purpose == ModelPickerPurpose::Session);
@@ -953,7 +992,7 @@ fn picking_the_current_model_for_the_plan_approves_it_as_picked(
     let models = install_model_slot(&mut app);
     models.store(Some(Arc::new(vec![app.root_config().model.id.clone()])));
     app.open_model_picker(ModelPickerPurpose::PlanImplementation);
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert!(app.plan_form.implementation_selection().is_empty());
     if discard {
         app.stage_plan_selection(ModelSelectionPatch::default());
@@ -980,7 +1019,7 @@ fn normal_model_picker_still_requests_model_change() {
     app.run_builtin(BuiltinAction::ModelPicker);
     app.route_paste(MODEL.split_once('/').unwrap().1);
     assert_eq!(app.model_picker.highlighted_model(), Some(&model_id(MODEL)));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(matches!(
         actions.as_slice(),
         [Action::SelectPinnedModel { selection, .. }]
@@ -994,14 +1033,14 @@ fn plan_approval_pending_blocks_edits_and_requests_cancellation() {
     let mut app = plan_app();
     app.stage_plan_selection(model_selection(Some(LATE_MODEL_SPEC), None, None));
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.plan_approval_pending);
     assert!(
         app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()))
             .is_empty()
     );
     assert!(!app.model_picker.is_open());
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     app.route_paste("blocked");
     assert!(matches!(
         app.update(Msg::Key(key(KeyCode::Esc))).as_slice(),
@@ -1021,7 +1060,7 @@ fn pending_plan_footer_blocks_space_and_requests_cancellation() {
     let staged = model_selection(Some(LATE_MODEL_SPEC), None, None);
     app.stage_plan_selection(staged.clone());
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.plan_approval_pending);
     let before = rendered_plan_rows(&mut app);
     assert!(click_target(&mut app, ClickTarget::KeyHint(key(KeyCode::Char(' ')))).is_empty());
@@ -1047,7 +1086,7 @@ fn pending_plan_row_cannot_change_selection_or_submit(row: u16) {
     let mut app = plan_app();
     app.stage_plan_selection(model_selection(Some(LATE_MODEL_SPEC), None, None));
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.plan_approval_pending);
     let before = rendered_plan_rows(&mut app);
     assert!(click_target(&mut app, ClickTarget::PlanRow(row)).is_empty());
@@ -1063,7 +1102,7 @@ fn image_path_paste_follows_plan_ownership(approval_pending: bool) {
     let mut app = plan_app();
     if approval_pending {
         app.update(Msg::Key(key(KeyCode::Down)));
-        app.update(Msg::Key(key(KeyCode::Enter)));
+        app.press_enter();
         assert!(app.plan_approval_pending);
     } else {
         app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()));
@@ -1081,7 +1120,7 @@ fn staged_model_matching_session_model_approves_without_override() {
     commit_root_model(&app, Model::from_id(model_id(LATE_MODEL_SPEC)));
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Down)));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(matches!(
         actions.as_slice(),
         [Action::ApprovePlan { selection, .. }] if selection.is_empty()
@@ -1114,7 +1153,8 @@ fn plan_form_open_editor() {
 
     let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
     assert!(app.plan_form.is_visible());
-    assert!(matches!(&actions[..], [Action::OpenEditor(p)] if p == Path::new("test-plan.md")));
+    let root = app.chats[0].agent_id.unwrap();
+    assert!(matches!(&actions[..], [Action::EditPlan(agent)] if *agent == root));
 }
 
 #[test]
@@ -1373,7 +1413,7 @@ fn streaming_cancel_wins_over_quit_override() {
 fn dead_host_override_falls_back_to_builtin() {
     let mut app = test_app();
     let _probe = install_override(&mut app, kb::HELP.code, kb::HELP.modifiers);
-    app.lua_event_handle = makima_lua::EventHandle::disconnected_for_test();
+    app.lua_event_handle = makima_lua::LuaPort::disconnected_for_test();
 
     app.update(Msg::Key(kb::HELP.to_key_event()));
 
@@ -2044,14 +2084,17 @@ fn submitting_clears_the_draft_of_its_own_chat() {
     app.persist_input();
     app.refresh_session_projection();
     let typed = app.session_projection();
-    assert_eq!(typed.draft(Some(child.id())), Some(UNSENT_DRAFT));
+    assert_eq!(
+        typed.draft(Some(child.id())).map(Draft::text),
+        Some(UNSENT_DRAFT)
+    );
 
     app.update(Msg::Key(key(KeyCode::Enter)));
     assert_eq!(received_input(&child_input).message, UNSENT_DRAFT);
     app.refresh_session_projection();
     let sent = app.session_projection();
-    assert_eq!(sent.draft(Some(child.id())), None);
-    assert_eq!(sent.draft(None), Some(TYPED_DRAFT));
+    assert_eq!(sent.draft(Some(child.id())).map(Draft::text), None);
+    assert_eq!(sent.draft(None).map(Draft::text), Some(TYPED_DRAFT));
 }
 
 #[test_case(false; "idle_root")]
@@ -2156,7 +2199,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                                 let mut demand = bash_perm_demand();
                                 let asker = app.chats[app.active_chat].agent_id.unwrap();
                                 demand.perm.as_mut().unwrap().ask =
-                                    AnswerRouter::default().register(asker).key();
+                                    shown_key(&AnswerRouter::default().register(asker));
                                 assert!(!app.begin_input_demand(demand));
                                 assert!(app.permission_active());
                             }
@@ -2174,7 +2217,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             }
                         }
                         if closed {
-                            app.root_agent = Some(target.manager().root().unwrap());
+                            follow_agents(&mut app);
                             target.close_subtree().unwrap();
                         }
                         let rows = rendered_rows(&mut app, width, height);
@@ -2248,16 +2291,22 @@ fn viewed_agent_cancel_is_local() {
     let child_count = app.chats[1].message_count();
     let agent_id = app.chats[1].agent_id.unwrap();
     let root = register_root_answer(&mut app);
-    let router = app.answers.as_ref().unwrap();
-    let child = router.register(agent_id);
-    let other_child_ask = router.register(agent_id);
-    app.pending_auth
-        .extend([child.key(), root.key(), other_child_ask.key()]);
+    let child = register_answer(&app, agent_id);
+    let other_child_ask = register_answer(&app, agent_id);
+    for pending in [&child, &root, &other_child_ask] {
+        ask(
+            &mut app,
+            AgentEvent::AuthRequired { ask: pending.key() },
+            None,
+        );
+    }
 
     app.handle_cancel();
+    drop((child, other_child_ask));
+    deliver_news(&mut app);
 
     assert_eq!(app.pending_auth.len(), 1);
-    assert_eq!(app.pending_auth.front(), Some(&root.key()));
+    assert_eq!(app.pending_auth.front(), Some(&shown_key(&root)));
     assert_eq!(app.chats[1].message_count(), child_count);
     assert!(!app.chats[1].is_finished());
     assert!(app.observed_live_agents.contains(&agent_id));
@@ -2397,14 +2446,12 @@ fn reset_session_requests_replacement_without_mutating_the_current_session() {
     let old_id = app.session_projection().id;
 
     let actions = app.reset_session();
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
-    let new_id = request.session.id;
-    assert_ne!(new_id, old_id);
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Reset)]
+    ));
     assert_eq!(app.session_projection().id, old_id);
 
-    assert!(request.session.messages().is_empty());
     assert_eq!(
         app.session_projection().root_history().unwrap().messages[0].user_text(),
         Some(LIVE_AGENT_TEXT)
@@ -2424,19 +2471,17 @@ fn load_session_requests_replacement_without_leaking_live_history() {
     app.refresh_session_projection();
     let live = app.session_projection();
 
-    let actions = app.load_loaded_session(AppSession::load(stored.id, &dir).unwrap());
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
+    let actions = app.load_stored_session(stored.id);
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Planning { id })] if id == stored.id
+    ));
     assert!(Arc::ptr_eq(&app.session_projection(), &live));
-    assert_eq!(request.session.id, stored.id);
-    assert_eq!(request.session.messages().len(), 1);
-    assert_eq!(
-        request.session.messages()[0].user_text(),
-        Some(STORED_SESSION_TEXT)
-    );
 
-    assert_eq!(app.session_projection().draft(None), Some(UNSENT_DRAFT));
+    assert_eq!(
+        app.session_projection().draft(None).map(Draft::text),
+        Some(UNSENT_DRAFT)
+    );
     assert_eq!(
         app.session_projection().root_history().unwrap().messages[0].user_text(),
         Some(LIVE_AGENT_TEXT)
@@ -2484,7 +2529,10 @@ fn draft_is_saved_once_typing_pauses() {
     app.persist_typing(edited + DRAFT_SAVE_PAUSE);
     assert!(app.refresh_session_projection());
     let typed = format!("{TYPED_DRAFT}{UNSENT_DRAFT}");
-    assert_eq!(app.session_projection().draft(None), Some(typed.as_str()));
+    assert_eq!(
+        app.session_projection().draft(None).map(Draft::text),
+        Some(typed.as_str())
+    );
 }
 
 /// A crash loses at most what one second of typing adds, and a second of
@@ -2500,7 +2548,10 @@ fn typing_without_a_pause_is_saved_about_once_a_second() {
         app.update(Msg::Key(key(KeyCode::Char('x'))));
         app.persist_typing(start + Duration::from_secs(1) / KEYS_PER_SECOND * typed);
         saves += u32::from(app.refresh_session_projection());
-        let saved = app.session_projection().draft(None).map_or(0, str::len);
+        let saved = app
+            .session_projection()
+            .draft(None)
+            .map_or(0, |draft| draft.text().len());
         unsaved_keys = unsaved_keys.max(typed - saved as u32);
     }
     assert!(unsaved_keys <= KEYS_PER_SECOND, "{unsaved_keys} keys");
@@ -2514,7 +2565,10 @@ fn switching_chats_saves_the_draft_at_once() {
     app.update(Msg::Paste(TYPED_DRAFT.into()));
     app.run_builtin(BuiltinAction::NextChat);
     app.refresh_session_projection();
-    assert_eq!(app.session_projection().draft(None), Some(TYPED_DRAFT));
+    assert_eq!(
+        app.session_projection().draft(None).map(Draft::text),
+        Some(TYPED_DRAFT)
+    );
 }
 
 #[test]
@@ -2535,7 +2589,7 @@ fn drafts_of_every_chat_survive_a_reopen() {
     let saved = app.session_fixture();
     let mut app = test_app();
     app.set_session_fixture(&saved);
-    app.restore_display();
+    app.restore_resumed_session();
     assert_eq!(app.input_box.buffer.value(), TYPED_DRAFT);
     app.run_builtin(BuiltinAction::NextChat);
     assert_eq!(app.input_box.buffer.value(), UNSENT_DRAFT);
@@ -2552,7 +2606,10 @@ fn saved_draft_follows_ctrl_c_and_its_undo() {
         app.update(msg);
         app.persist_input();
         app.refresh_session_projection();
-        assert_eq!(app.session_projection().draft(None), expected);
+        assert_eq!(
+            app.session_projection().draft(None).map(Draft::text),
+            expected
+        );
     }
 }
 
@@ -2569,7 +2626,10 @@ fn recalled_prompt_is_the_draft_only_once_edited(edit: Option<char>, draft: &str
     }
     app.persist_input();
     app.refresh_session_projection();
-    assert_eq!(app.session_projection().draft(None), Some(draft));
+    assert_eq!(
+        app.session_projection().draft(None).map(Draft::text),
+        Some(draft)
+    );
 
     let shown = app.input_box.buffer.value();
     app.run_builtin(BuiltinAction::NextChat);

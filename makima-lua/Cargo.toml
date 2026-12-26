@@ -24,14 +24,17 @@ makima-match = { workspace = true }
 nucleo-matcher = { workspace = true }
 makima-lua-macro = { workspace = true }
 makima-markdown = { workspace = true }
+makima-protocol = { workspace = true }
 makima-providers = { workspace = true }
 mlua = { workspace = true }
+notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde-saphyr = { workspace = true, features = ["deserialize", "serialize"] }
 serde-value = { workspace = true }
 serde_path_to_error = { workspace = true }
 keyring = { workspace = true }
+luau-host = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
@@ -40,6 +43,7 @@ strum = { workspace = true }
 event-listener = { workspace = true }
 flume = { workspace = true }
 globset = { workspace = true }
+ignore = { workspace = true }
 futures = { workspace = true }
 futures-lite = { workspace = true }
 pin-project-lite = { workspace = true }
@@ -56,6 +60,7 @@ getrandom = { workspace = true }
 hmac = { workspace = true }
 open = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 jsonschema = { workspace = true }
 toml = { workspace = true }
 tree-sitter-bash = { workspace = true }
@@ -101,7 +106,7 @@ criterion = { workspace = true }
 image = { workspace = true }
 makima-plugins = { workspace = true }
 makima-storage = { workspace = true, features = ["test-support"] }
-tempfile = { workspace = true }
+proptest = { workspace = true }
 test-case = { workspace = true }
 tracing-subscriber = { workspace = true }
 

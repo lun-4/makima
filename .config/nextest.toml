@@ -13,6 +13,7 @@ default-filter = """
 | (package(makima-lua) & kind(lib) & test(shell_reflects_platform_and_config))
 | (package(makima-lua) & binary(integration) & test(/^plugin_host::/) & test(configured_shell_is_used_when_builtins_load))
 | (package(makima-ui) & kind(lib) & (test(file_completion::tests::windows_) | test(project_file_queries_match_on_open_and_update) | test(picker_matches_path_without_rewriting_search)))
+| (package(ukai-transfer) & kind(lib) & test(a_link_to_a_folder_leads_there))
 """
 
 # What differs on macOS: the Luau VM and its collector, file locks and paths,

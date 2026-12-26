@@ -1,12 +1,14 @@
 use super::commands::{
     CommandArgumentLifecycleRequest, CommandArgumentRequest, lifecycle_superseded,
 };
-use super::restore::{ClickFallback, RestoreItem};
+use super::restore::{ClickFallback, RestoreItem, RestoreSink};
 use super::{HookRun, LoadResult, PreToolHookRun};
+use crate::agent_autocmd::ToolEvents;
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::tool::ToolCallReply;
 use crate::api::top::HostNotice;
+use crate::api::ui::Screens;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::ToastEvent;
 use crate::api::util::ctx::LuaCtx;
@@ -29,6 +31,7 @@ use makima_commands::CommandInvocation;
 use makima_config::RawConfig;
 use makima_domain::Timeouts;
 use makima_domain::id::{MakimaId, SessionRef};
+use makima_protocol::hello::ClientId;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 #[cfg(debug_assertions)]
@@ -46,6 +49,15 @@ pub(crate) struct RequestTx(pub(crate) flume::Sender<Request>);
 #[cfg(debug_assertions)]
 pub(crate) type TestHook =
     Box<dyn for<'a> FnOnce(&'a Lua, LocalBoxFuture<'a, ()>) -> LocalBoxFuture<'a, ()> + Send>;
+
+/// Takes the answer. Dropped without a call when there is none.
+pub(crate) type Reply<T> = Box<dyn FnOnce(T) + Send>;
+
+pub(crate) fn reply_to<T: Send + 'static>(receiver: flume::Sender<T>) -> Reply<T> {
+    Box::new(move |reply| {
+        let _ = receiver.send(reply);
+    })
+}
 
 /// Load/clear drain in-flight tools before mutating plugin environments.
 #[derive(strum::IntoStaticStr)]
@@ -71,6 +83,7 @@ pub(crate) enum Request {
     /// Print saves nothing, saved preferences included.
     SaveNoPreferences,
     SetClockFormat(makima_config::ClockFormat),
+    SetScreens(Screens),
     SetShell(ResolvedShell),
     LoadSource {
         name: Arc<str>,
@@ -187,7 +200,7 @@ pub(crate) enum Request {
     Shutdown,
     RestoreToolAsync {
         item: RestoreItem,
-        event_tx: makima_agent::EventSender,
+        sink: RestoreSink,
     },
     /// Runs {on_idle} once every restore item queued before it has finished.
     RestoreComplete {
@@ -198,7 +211,10 @@ pub(crate) enum Request {
         data: Value,
         agent: Option<makima_agent::AgentRef>,
     },
-    ObserveAgents(makima_agent::AgentManagerHandle),
+    ObserveAgents {
+        manager: makima_agent::AgentManagerHandle,
+        tools: Option<ToolEvents>,
+    },
     SplashFrame(CoalescedWork<SplashFrameRequest>),
     SetVersion {
         current: String,
@@ -216,6 +232,7 @@ pub(crate) enum Request {
     ClickRegion {
         id: u32,
         span: Option<String>,
+        client: Option<ClientId>,
     },
     /// The frontend dismissed toast {id}, or its timer ran out.
     ToastEvent {
@@ -240,6 +257,7 @@ pub(crate) enum Request {
     RunKeybindCallback {
         id: u64,
         target: Option<Box<crate::orchestration::TrustedTarget>>,
+        client: Option<ClientId>,
     },
     /// Host list-picker dialog event, reported by id because the mlua
     /// callbacks stay in Lua app-data and never cross the UI channel.
@@ -251,7 +269,7 @@ pub(crate) enum Request {
     MessageLabel {
         label: MessageLabel,
         ctx: Box<MessageLabelContext>,
-        reply: flume::Sender<Option<String>>,
+        reply: Reply<Option<String>>,
     },
     Describe {
         plugin: Arc<str>,
@@ -271,13 +289,13 @@ pub(crate) enum Request {
     },
     CollectCompletionItems {
         ctx: CompletionCtx,
-        reply: flume::Sender<Vec<ItemSpec>>,
+        reply: Reply<Vec<ItemSpec>>,
     },
     CollectCommandArgumentItems(CoalescedWork<CommandArgumentRequest>),
     CommandArgumentLifecycle(CoalescedWork<CommandArgumentLifecycleRequest>),
     ExpandReferences {
         text: String,
-        reply: flume::Sender<Result<String, String>>,
+        reply: Reply<Result<String, String>>,
     },
     SetSessionOption {
         coordinator: makima_agent::session::coordinator::SessionCoordinatorHandle,
@@ -306,6 +324,7 @@ impl Request {
         match self {
             Self::SetVersion { .. }
             | Self::SetClockFormat(_)
+            | Self::SetScreens(_)
             | Self::ProviderUsageChanged { .. }
             | Self::RunKeybindCallback { .. }
             | Self::PickerEvent { .. } => Lane::Priority,

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use makima_agent::AgentRef;
@@ -19,7 +19,7 @@ use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::agent_errors::AgentApiError;
-use crate::api::registry::release_keys;
+use crate::api::registry::{LiveDuringLoad, release_keys};
 use crate::api::timer::require_trusted_authority;
 use crate::api::ui::toast::registering_copy;
 use crate::api::util::command::{UiAction, ui_send};
@@ -505,6 +505,7 @@ pub(crate) fn install_notify_handler(lua: &Lua, plugin: Arc<str>, handler: Value
         _ => old,
     };
     drop(guard);
+    drop(slot);
     release_keys(lua, released.map(|handler| handler.key));
     Ok(())
 }
@@ -513,32 +514,39 @@ fn locked(slot: &NotifyHandler) -> MutexGuard<'_, NotifySlot> {
     slot.0.lock_unpoisoned()
 }
 
-fn release_taken(lua: &Lua, take: impl FnOnce(&mut NotifySlot) -> Vec<InstalledHandler>) {
-    let Some(slot) = lua.app_data_ref::<NotifyHandler>() else {
-        return;
-    };
-    let taken = take(&mut locked(&slot));
-    release_keys(lua, taken.into_iter().map(|handler| handler.key));
-}
-
 /// Hand the slot back when {plugin} is unloaded. Its handler closes over an
 /// env that is going away, and nobody else knows to clean up after it.
 pub(crate) fn clear_notify_handler(lua: &Lua, plugin: &str) {
-    release_taken(lua, |slot| {
+    let taken = lua.app_data_mut::<NotifyHandler>().map(|mut handler| {
+        let slot = handler.slot_mut();
         let displaced = slot
             .displaced
             .take_if(|displaced| &*displaced.plugin == plugin)
             .and_then(|displaced| displaced.handler);
         let current = slot.current.take_if(|current| &*current.plugin == plugin);
-        displaced.into_iter().chain(current).collect()
+        [displaced, current]
     });
+    release_keys(
+        lua,
+        taken
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|handler| handler.key),
+    );
 }
 
-/// Puts back the handler that {plugin}'s failed load at {generation}
-/// replaced, and drops the one it installed. A handler another plugin
-/// installed since then stays.
-pub(crate) fn abort_notify_load(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |slot| {
+impl NotifyHandler {
+    fn slot_mut(&mut self) -> &mut NotifySlot {
+        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl LiveDuringLoad for NotifyHandler {
+    /// Puts back the handler the failed load replaced, and drops the one it
+    /// installed. A handler another plugin installed since then stays.
+    fn abort_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey> {
+        let slot = self.slot_mut();
         let Some(displaced) = slot
             .displaced
             .take_if(|displaced| displaced.is_load(plugin, generation))
@@ -553,14 +561,13 @@ pub(crate) fn abort_notify_load(lua: &Lua, plugin: &str, generation: u64) {
         } else {
             displaced.handler
         };
-        dropped.into_iter().collect()
-    });
-}
+        dropped.into_iter().map(|handler| handler.key).collect()
+    }
 
-/// Drops the handler an older copy of {plugin} than the one committing at
-/// {generation} installed, and the one that load replaced.
-pub(crate) fn retire_older_notify_handler(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |slot| {
+    /// Drops the handler an older copy installed, and the one the committing
+    /// load replaced.
+    fn commit_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey> {
+        let slot = self.slot_mut();
         let displaced = slot
             .displaced
             .take_if(|displaced| displaced.is_load(plugin, generation))
@@ -568,8 +575,12 @@ pub(crate) fn retire_older_notify_handler(lua: &Lua, plugin: &str, generation: u
         let retired = slot.current.take_if(|current| {
             &*current.plugin == plugin && current.generation != Some(generation)
         });
-        displaced.into_iter().chain(retired).collect()
-    });
+        displaced
+            .into_iter()
+            .chain(retired)
+            .map(|handler| handler.key)
+            .collect()
+    }
 }
 
 lua_table! {

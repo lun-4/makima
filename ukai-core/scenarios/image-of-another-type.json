@@ -1,0 +1,12 @@
+{
+  "about": "only pictures that models know can be added",
+  "behaviour": ["image-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/config", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "config": {"generation": 0, "model": {"id": {"provider": "mock", "id": "slow"}, "context_window": 128000, "thinking": "yes", "vision": true}, "settings": {"thinking": "off", "fast": false}, "workflow": false, "mode": {"id": "build", "label": "[BUILD]"}, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"user": "attach", "image": {"name": "drawing.svg", "type": "image/svg+xml", "data": "iVBORw0KGgo="}},
+    {"see": {"thread": {"draft": {"pictures": 0}}}},
+    {"see": {"notices": [{"text": {"has": "drawing.svg"}, "is_error": true}]}}
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "about": "a call that nobody named shows what the agent says of it",
+  "behaviour": ["items-7"],
+  "steps": [
+    {"include": "parts/open-agents.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "history", "agent": "CiM72dnvDAyAxKhRWZEBu", "compacted": false, "conversation": {"id": "CiM72dr96xxGxRySEVrmy", "sent": 1}}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_pending", "id": "call_1", "name": "bash"}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_pending", "id": "call_2", "name": "bash"}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "usage", "token_usage": {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "usage_by_model": [{"provider": "mock", "id": "slow", "input": 1, "output": 1, "cache_creation": 0, "cache_read": 0}]}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "msg", "id": "CiM72e14DqaVHC85YjmNW", "agent": "CiM72dnvDAyAxKhRWZEBu", "d": {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "bash", "input": {"command": "echo quick", "description": "The quick one"}}, {"type": "tool_use", "id": "call_2", "name": "bash", "input": {"command": "touch started; for i in $(seq 20); do echo line $i; done; until [ -e go ]; do sleep 0.01; done; echo went"}}]}}}}
+    ]},
+    {"see": {"thread": {"items": [{}, {"call": "call_1", "header": "The quick one"}, {"call": "call_2", "header": {"has": "touch started"}}]}}}
+  ]
+}

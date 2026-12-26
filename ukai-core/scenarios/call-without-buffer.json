@@ -1,0 +1,26 @@
+{
+  "about": "a call that draws nothing lists the calls that it makes while it runs",
+  "behaviour": ["items-14"],
+  "steps": [
+    {"include": "parts/open-agents.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "history", "agent": "CiM72dnvDAyAxKhRWZEBu", "compacted": false, "conversation": {"id": "CiM72dr96xxGxRySEVrmy", "sent": 1}}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_pending", "id": "call_1", "name": "bash"}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_pending", "id": "call_2", "name": "bash"}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "usage", "token_usage": {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "usage_by_model": [{"provider": "mock", "id": "slow", "input": 1, "output": 1, "cache_creation": 0, "cache_read": 0}]}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "msg", "id": "CiM72e14DqaVHC85YjmNW", "agent": "CiM72dnvDAyAxKhRWZEBu", "d": {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "bash", "input": {"command": "echo quick", "description": "The quick one"}}, {"type": "tool_use", "id": "call_2", "name": "bash", "input": {"command": "touch started; for i in $(seq 20); do echo line $i; done; until [ -e go ]; do sleep 0.01; done; echo went"}}]}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal/saved", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "ord": 9}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "turn_complete", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "bash", "input": {"command": "echo quick", "description": "The quick one"}}, {"type": "tool_use", "id": "call_2", "name": "bash", "input": {"command": "touch started; for i in $(seq 20); do echo line $i; done; until [ -e go ]; do sleep 0.01; done; echo went"}}]}, "usage": {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "model": {"provider": "mock", "id": "slow"}, "context_size": 1, "context_window": 128000}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal/saved", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "ord": 11}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_start", "id": "call_1", "tool": "bash", "summary": "The quick one", "raw_input": {"command": "echo quick", "description": "The quick one"}}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_start", "id": "call_2", "tool": "bash", "summary": "touch started; for i in $(seq 20); do echo line $i; done; until [ -e go ]; do sleep 0.01; done; echo went", "raw_input": {"command": "touch started; for i in $(seq 20); do echo line $i; done; until [ -e go ]; do sleep 0.01; done; echo went"}}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_execution_start", "id": "call_1"}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}}
+    ]},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "call", "id": "nested_1", "d": {"op": "opened", "parent": "call_2", "tool": "read", "summary": "notes.txt"}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "call", "id": "nested_1", "d": {"op": "ended", "is_error": true}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "call", "id": "nested_2", "d": {"op": "opened", "parent": "call_2", "tool": "read", "summary": "main.rs"}}}}
+    ]},
+    {"see": {"thread": {"items": [{}, {}, {"call": "call_2", "text": "read notes.txt: failed\nread main.rs ..."}]}}}
+  ]
+}

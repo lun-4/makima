@@ -1,6 +1,8 @@
 use super::*;
-use crate::app::queue::REMOVAL_REFUSED;
+use crate::app::late::Sent;
+use crate::app::queue::Removal;
 use makima_agent::agent::{PromptSlotSource, TurnSetup};
+use makima_lua::{FIELD_IN_USE, RAN_ALREADY, Unanswered};
 use test_case::test_case;
 
 const RUNNING_PROMPT: &str = "long task";
@@ -41,7 +43,7 @@ fn starting_submit_follows_the_turn_it_folds_into() {
     assert_ne!(app.status, Status::Streaming);
     let typed = app.build_agent_input(&message(FOLDED_TEXT));
     assert!(
-        app.admit_user_turn(&root, typed, Some(FOLDED_TEXT.into()))
+        app.admit_user_turn(root.id(), typed, FOLDED_TEXT.into())
             .unwrap()
     );
     assert_eq!(app.run_id, host);
@@ -65,14 +67,14 @@ fn prompt_queued_behind_compaction_keeps_its_failure_visible() {
     let agent_id = root.id();
     let actor = root.actor().unwrap();
     let mut app = app_with_root(root.clone());
-    app.root_agent = Some(root.clone());
+    follow_agents(&mut app);
     let run_id = actor.reserve_presentation(app.run_id);
     actor.push_compact(run_id, None).unwrap();
     started.recv_timeout(SETTLE_TIMEOUT).unwrap();
     app.admit_user_turn(
-        &root,
+        root.id(),
         AgentInput::new(QUEUED_PROMPT.into(), Vec::new()),
-        Some(QUEUED_PROMPT.into()),
+        QUEUED_PROMPT.into(),
     )
     .unwrap();
     let compact = |event| {
@@ -99,11 +101,11 @@ fn prompt_queued_behind_compaction_keeps_its_failure_visible() {
 fn submit_during_streaming_queues_message() {
     let mut app = test_app();
     app.update(Msg::Key(key(KeyCode::Char('a'))));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.status, Status::Streaming);
 
     app.update(Msg::Key(key(KeyCode::Char('b'))));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(actions.is_empty());
     assert_eq!(app.queue.len(), 1);
 }
@@ -185,6 +187,47 @@ fn cancel_clears_queue() {
     assert!(app.queue.is_empty());
 }
 
+/// Nobody else has its text.
+#[test]
+fn a_message_that_a_cancel_dropped_is_in_the_input_again() {
+    let mut app = streaming_app();
+    bind_root(&mut app, parked_root());
+    app.submit_prompt(queued_msg("queued"));
+    app.input_box.set_input("typed since".into());
+    cancel_app(&mut app);
+    let session = app.queue.session().cloned().unwrap();
+    app.hear_command(&session, |app| {
+        app.input_box.buffer.value().contains("queued")
+    });
+    assert_eq!(app.input_box.buffer.value(), "typed since\nqueued");
+}
+
+/// The worker answered for the first one while the second was asked about.
+#[test]
+fn a_message_does_not_overtake_the_one_before() {
+    const TEXTS: [&str; 2] = ["first", "second"];
+    let mut app = streaming_app();
+    bind_root(&mut app, parked_root());
+    let (reply, late) = Unanswered::late_for_test();
+    let sent = Sent {
+        text: TEXTS[0].into(),
+        images: Vec::new(),
+        is_delivered: false,
+        chat: None,
+    };
+    app.once_taken(Err(late), sent, |app, _: Result<(), String>| {
+        app.submit_prompt(queued_msg(TEXTS[0]));
+    });
+    reply.send(Ok(())).unwrap();
+    app.submit_prompt(queued_msg(TEXTS[1]));
+    let waiting = app
+        .queue
+        .panel_entries()
+        .into_iter()
+        .map(|entry| entry.text);
+    assert_eq!(waiting.collect::<Vec<_>>(), TEXTS);
+}
+
 #[test]
 fn submit_prompt_queues_while_streaming() {
     let mut app = streaming_app();
@@ -203,7 +246,7 @@ fn queue_command_sets_focus(has_queue: bool) {
     } else {
         test_app()
     };
-    app.execute_command(cmd("/queue"), 0);
+    app.execute_command(cmd("/queue"));
     assert_eq!(app.queue.focus().is_some(), has_queue);
 }
 
@@ -225,7 +268,7 @@ fn queue_enter_removes_selected() {
     app.queue_and_notify(queued_msg("second"));
     app.queue.set_focus_at(0);
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.queue.panel_entries()[0].text, "second");
     assert_eq!(app.queue.focus(), Some(0));
@@ -236,7 +279,7 @@ fn queue_enter_deletes_last_unfocuses() {
     let mut app = app_with_queued_message();
     app.queue.set_focus_at(0);
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert!(app.queue.is_empty());
     assert!(app.queue.focus().is_none());
 }
@@ -278,17 +321,12 @@ fn focused_queue_removes_the_selected_compact_with_a_shared_run_id() {
     let (mut app, rx) = app_with_subagent_actor(TASK_ID);
     type_and_submit(&mut app, "active");
     received_input(&rx);
-    let actor = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap()
-        .actor()
-        .unwrap();
+    let actor = selected_agent(&app).actor().unwrap();
     actor.push_compact(app.run_id, Some(FIRST.into())).unwrap();
     actor.push_compact(app.run_id, Some(SECOND.into())).unwrap();
     app.sync_focused_queue();
     app.queue.set_focus_at(1);
-    assert!(app.queue.remove_focused());
+    app.remove_focused_queued(Removal::Delete);
     let entries = actor.pending_queue();
     assert_eq!(entries.len(), 1);
     assert!(
@@ -302,12 +340,7 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
     type_and_submit(&mut app, "active");
     received_input(&rx);
     type_and_submit(&mut app, "first queued");
-    let actor = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap()
-        .actor()
-        .unwrap();
+    let actor = selected_agent(&app).actor().unwrap();
     actor
         .push_compact(1, Some(COMPACT_GUIDANCE.into()))
         .unwrap();
@@ -323,13 +356,46 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
         .unwrap();
     actor.remove_submission(first.id).unwrap();
     assert_eq!(app.queue.focus(), None);
-    assert!(app.queue.remove_focused());
+    app.remove_focused_queued(Removal::Delete);
     assert_eq!(app.queue.len(), 2);
     assert_eq!(app.queue.panel_entries()[0].text, COMPACT_WITH_GUIDANCE);
     app.queue.set_focus_at(0);
-    assert!(app.queue.remove_focused());
+    app.remove_focused_queued(Removal::Delete);
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.queue.panel_entries()[0].text, "after compact");
+}
+
+#[test]
+fn queue_edit_takes_the_message_back_into_the_input() {
+    let mut app = app_with_queued_message();
+    app.queue.set_focus_at(0);
+    app.input_box.set_input("unsent".into());
+    app.update(Msg::Key(key(KeyCode::Char('e'))));
+    assert_eq!(app.queue.len(), 1, "it would replace what is typed");
+    assert_eq!(app.last_notice().unwrap(), FIELD_IN_USE);
+
+    app.input_box.set_input(String::new());
+    app.update(Msg::Key(key(KeyCode::Char('e'))));
+    assert!(app.queue.is_empty());
+    assert_eq!(app.input_box.buffer.value(), "queued");
+}
+
+#[test_case(KeyCode::Enter; "delete")]
+#[test_case(KeyCode::Char('e'); "edit")]
+fn queue_says_so_when_the_focused_message_went_in(code: KeyCode) {
+    let (mut app, rx) = app_with_subagent_actor(TASK_ID);
+    type_and_submit(&mut app, "active");
+    received_input(&rx);
+    type_and_submit(&mut app, "waits");
+    app.sync_focused_queue();
+    app.queue.set_focus_at(0);
+    let actor = selected_agent(&app).actor().unwrap();
+    let entry = actor.pending_submissions().remove(0);
+    actor.remove_submission(entry.id).unwrap();
+    app.input_box.set_input("a draft".into());
+    app.update(Msg::Key(key(code)));
+    assert_eq!(app.last_notice().unwrap(), RAN_ALREADY);
+    assert_eq!(app.input_box.buffer.value(), "a draft");
 }
 
 /// Prepares its turns as every real backend does, and holds each turn and
@@ -461,7 +527,7 @@ fn a_refused_deletion_is_reported(focused: bool) {
     } else {
         app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
     }
-    assert_eq!(app.last_notice(), Some(REMOVAL_REFUSED));
+    assert_eq!(app.last_notice(), Some(RAN_ALREADY));
     assert_eq!(app.queue.text_messages(), [KEPT_PROMPT]);
 }
 
@@ -474,12 +540,7 @@ fn a_refused_compact_deletion_is_reported(focused: bool) {
     wait_for_receiver(&entered, "the first turn");
     let actor = root_actor(&app);
     actor.push_compact(app.run_id, None).unwrap();
-    let journal = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap()
-        .manager()
-        .journal();
+    let journal = selected_agent(&app).manager().journal();
     let reservation = journal.incarnation(actor.agent_id()).reservation;
     journal.set_incarnation(actor.agent_id(), reservation.wrapping_add(1));
 
@@ -489,7 +550,7 @@ fn a_refused_compact_deletion_is_reported(focused: bool) {
     } else {
         app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
     }
-    assert_eq!(app.last_notice(), Some(REMOVAL_REFUSED));
+    assert_eq!(app.last_notice(), Some(RAN_ALREADY));
     assert_eq!(app.queue.len(), 1);
 }
 

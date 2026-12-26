@@ -1,6 +1,6 @@
 use super::{
-    JournalChange, JournalCommit, JournalError, SessionJournal, SessionJournalSnapshot,
-    restored_preview_bytes,
+    Draft, JournalChange, JournalCommit, JournalError, JournalMessage, MOST_GIVEN_IMAGES,
+    SessionJournal, SessionJournalSnapshot, restored_preview_bytes,
 };
 use crate::actor::{
     ChildDelivery, DeliveryRejection, MAX_PENDING_DELIVERIES, TurnProvenance, TurnResult,
@@ -62,10 +62,10 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
         let journal = SessionJournal::from_session(&stored).unwrap();
         journal.bind_writer(writer).unwrap();
         let before = journal.projection();
-        journal.set_draft(None, Some(FIRST.into()));
+        journal.set_draft(MakimaId::generate(), None, Some(FIRST.into()), None);
         let typed = journal.projection();
         assert!(before.draft(None).is_none());
-        journal.set_draft(None, Some(FIRST.into()));
+        journal.set_draft(MakimaId::generate(), None, Some(FIRST.into()), None);
         assert!(Arc::ptr_eq(&typed, &journal.projection()));
         let mut history = before.root_history().unwrap().clone();
         history.messages = Arc::new(vec![Message::user(SECOND.into())]);
@@ -131,11 +131,11 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             },
         );
         if clear_draft {
-            journal.set_draft(None, None);
+            journal.set_draft(MakimaId::generate(), None, None, None);
         }
         let live = journal.projection();
         let draft = if clear_draft { None } else { Some(FIRST) };
-        assert_eq!(live.draft(None), draft);
+        assert_eq!(live.draft(None).map(Draft::text), draft);
         journal.flush().await.unwrap();
         let loaded = StoredSession::load(stored.id, &storage).unwrap();
         let replayed = SessionJournal::from_session(&loaded).unwrap().projection();
@@ -218,7 +218,7 @@ fn content_is_what_cannot_be_entered_again(holding: Holding, expected: bool) {
     };
     match holding {
         Holding::Nothing => {}
-        Holding::Draft => journal.set_draft(None, Some(FIRST.into())),
+        Holding::Draft => journal.set_draft(MakimaId::generate(), None, Some(FIRST.into()), None),
         Holding::QueuedPrompt => commit.changes.push(admitted(root)),
         Holding::PlanSlot => commit.changes.push(plugin(PLAN_STATE_KEY, Some(json!({})))),
         Holding::ClearedPluginState => {
@@ -265,7 +265,7 @@ fn held_records_are_saved_before_a_child_agent() {
         let journal = SessionJournal::from_session(&session).unwrap();
         journal.hold(Vec::new());
         journal.bind_writer(writer.clone()).unwrap();
-        journal.set_draft(None, Some(FIRST.into()));
+        journal.set_draft(MakimaId::generate(), None, Some(FIRST.into()), None);
         assert_eq!(writer.status().unsaved_records, 0);
         let (revision, saved) = journal
             .begin_agent_revision(JournalCommit {
@@ -297,8 +297,8 @@ fn unsaved_session_keeps_the_draft_of_every_chat(reopened: bool) {
     let model = ModelId::new("test", "test");
     let child = AgentId::generate();
     let mut journal = SessionJournal::from_session(&StoredSession::new(model, "/test")).unwrap();
-    journal.set_draft(None, Some(FIRST.into()));
-    journal.set_draft(Some(child), Some(SECOND.into()));
+    journal.set_draft(MakimaId::generate(), None, Some(FIRST.into()), None);
+    journal.set_draft(MakimaId::generate(), Some(child), Some(SECOND.into()), None);
     let copy = |journal: &SessionJournal| journal.projection().unsaved_session().unwrap().unwrap();
     if reopened {
         journal = SessionJournal::from_session(&copy(&journal)).unwrap();
@@ -307,8 +307,65 @@ fn unsaved_session_keeps_the_draft_of_every_chat(reopened: bool) {
     let reopened = SessionJournal::from_session(&copy(&journal)).unwrap();
 
     let projection = reopened.projection();
-    assert_eq!(projection.draft(None), Some(FIRST));
-    assert_eq!(projection.draft(Some(child)), Some(SECOND));
+    assert_eq!(projection.draft(None).map(Draft::text), Some(FIRST));
+    assert_eq!(projection.draft(Some(child)).map(Draft::text), Some(SECOND));
+}
+
+/// The writer answers whoever subscribes at the same moment as the session
+/// stops being held.
+#[test]
+fn whoever_subscribes_to_a_held_session_gets_what_is_held() {
+    const TRIES: usize = 200;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(dir.path().to_path_buf());
+    smol::block_on(async {
+        for _ in 0..TRIES {
+            let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
+            session.bind_root_id(AgentId::generate()).unwrap();
+            let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+            journal.hold(Vec::new());
+            let writer = SessionWriter::open_session(&storage, &session).unwrap();
+            journal.bind_writer(writer).unwrap();
+            journal.set_draft(MakimaId::generate(), None, Some(FIRST.into()), None);
+            let mut replayed = String::new();
+            let mut subscribing = Box::pin(journal.subscribe(None, &(), |message| {
+                if let JournalMessage::Stored { record, .. } = message {
+                    replayed += &record;
+                }
+            }));
+            let early = poll_once(&mut subscribing).await;
+
+            journal.save_held();
+
+            let mut live = match early {
+                Some(live) => live.unwrap(),
+                None => subscribing.as_mut().await.unwrap(),
+            };
+            drop(subscribing);
+            assert!(replayed.contains(FIRST), "{replayed}");
+            assert!(matches!(live.next().await, JournalMessage::Saved { .. }));
+        }
+    });
+}
+
+/// Each has an image and goes on being written.
+#[test]
+fn drafts_of_many_chats_keep_their_images() {
+    let model = ModelId::new("test", "test");
+    let journal = SessionJournal::from_session(&StoredSession::new(model, "/test")).unwrap();
+    let chats: Vec<_> = (0..=MOST_GIVEN_IMAGES)
+        .map(|chat| (MakimaId::generate(), AgentId::generate(), json!(chat)))
+        .collect();
+    for (draft, chat, image) in &chats {
+        let images = Some(vec![image.clone()]);
+        journal.set_draft(*draft, Some(*chat), Some(FIRST.into()), images);
+    }
+    for (draft, chat, image) in &chats {
+        journal.set_draft(*draft, Some(*chat), Some(SECOND.into()), None);
+        let projection = journal.projection();
+        let kept = projection.draft(Some(*chat)).unwrap();
+        assert_eq!((kept.text(), kept.images()), (SECOND, &[image.clone()][..]));
+    }
 }
 
 /// Drafts wait in the journal until it has a writer, the last one of each
@@ -332,7 +389,12 @@ fn drafts_waiting_for_the_writer_are_kept_per_chat() {
             .unwrap();
         for (agent, draft) in [(None, FIRST), (Some(child), SECOND)] {
             for typed in 1..=draft.len() {
-                journal.set_draft(agent, Some(draft[..typed].into()));
+                journal.set_draft(
+                    MakimaId::generate(),
+                    agent,
+                    Some(draft[..typed].into()),
+                    None,
+                );
             }
         }
         journal.bind_writer(writer.clone()).unwrap();
@@ -345,8 +407,8 @@ fn drafts_waiting_for_the_writer_are_kept_per_chat() {
         let saved = StoredSession::load(session.id, &storage).unwrap();
         let replayed = SessionJournal::from_session(&saved).unwrap().projection();
         for projection in [journal.projection(), replayed] {
-            assert_eq!(projection.draft(None), Some(FIRST));
-            assert_eq!(projection.draft(Some(child)), Some(SECOND));
+            assert_eq!(projection.draft(None).map(Draft::text), Some(FIRST));
+            assert_eq!(projection.draft(Some(child)).map(Draft::text), Some(SECOND));
         }
         writer.close().await.unwrap();
     });

@@ -3,10 +3,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arc_swap::ArcSwap;
 use makima_agent::{AgentRef, SharedBuf};
 use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArgument};
 use makima_domain::id::MakimaId;
+use makima_protocol::frontend::WorkerNotice;
+use makima_protocol::hello::ClientId;
+use makima_protocol::session::{Handover, SessionNotify, StorageState};
+use makima_protocol::ui::Asker;
 use makima_storage::store::HistoryEntry;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
@@ -16,6 +19,9 @@ use crate::api::top::NoticeLevel;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::api::util::window::WindowKind;
+use crate::published::Published;
+use crate::runtime::acting_client;
+use crate::wire::EditorCopy;
 
 pub(crate) use crate::ui_sink::NO_UI_ERR;
 
@@ -67,11 +73,11 @@ pub struct HintSnapshot {
 }
 
 #[derive(Clone)]
-pub struct HintReader(Arc<ArcSwap<HintSnapshot>>);
+pub struct HintReader(pub(crate) Arc<Published<HintSnapshot>>);
 
 impl HintReader {
     pub fn empty() -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(HintSnapshot::default())))
+        Self(Arc::default())
     }
 
     /// Full `Arc` rather than a `Guard`: the UI keeps the last one alive to
@@ -83,13 +89,13 @@ impl HintReader {
 
 /// Publishing end of a plugin's status hints, owned by the Lua thread.
 pub(crate) struct HintWriter {
-    store: Arc<ArcSwap<HintSnapshot>>,
+    store: Arc<Published<HintSnapshot>>,
     generation: AtomicU64,
 }
 
 impl HintWriter {
     pub fn new() -> (Self, HintReader) {
-        let inner = Arc::new(ArcSwap::from_pointee(HintSnapshot::default()));
+        let inner = Arc::<Published<_>>::default();
         (
             Self {
                 store: Arc::clone(&inner),
@@ -101,10 +107,10 @@ impl HintWriter {
 
     pub fn publish(&self, entries: HintEntries) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.store.store(Arc::new(HintSnapshot {
+        self.store.store(HintSnapshot {
             entries,
             generation,
-        }));
+        });
     }
 }
 
@@ -465,12 +471,20 @@ pub enum WinEvent {
         top: u32,
     },
     Close,
+    /// The user did {event} in {client}, one of those that draw the window.
+    By {
+        client: ClientId,
+        event: Box<WinEvent>,
+    },
 }
 
 pub enum WinCommand {
     SetConfig(FloatConfigPatch),
     SetCursor(usize),
     SetVisible(bool),
+    /// The plugin heard of a [`WinEvent::Scroll`]. What it sent before was
+    /// meant for the place that the view had then.
+    ScrollHeard(Option<ClientId>),
     Close,
 }
 
@@ -502,6 +516,7 @@ pub enum SessionRequest {
         id: String,
         title: String,
     },
+    Notify(SessionNotify),
 }
 
 pub type UiReply = Result<serde_json::Value, String>;
@@ -594,9 +609,15 @@ pub enum BuiltinAction {
 }
 
 /// `OpenWin`, `OpenListPicker` and `Builtin` act in the session of their
-/// `target`, the agent that asked, or nowhere once that session is gone.
-/// Without a target, they act in the focused session.
+/// `asker`, or nowhere once that session is gone. Without one, they act in the
+/// session on screen.
 pub enum UiAction {
+    /// {action} of a plugin that acts for one of several clients. Only a
+    /// worker sees it.
+    For {
+        client: ClientId,
+        action: Box<UiAction>,
+    },
     ToolWake {
         root: AgentRef,
         message: String,
@@ -606,7 +627,7 @@ pub enum UiAction {
         generation: u64,
     },
     OpenWin {
-        target: Option<AgentRef>,
+        asker: Option<Asker>,
         buf: Arc<SharedBuf>,
         config: FloatConfig,
         focus: bool,
@@ -617,7 +638,7 @@ pub enum UiAction {
     /// app-data: mlua `Function`s cannot cross this channel, so the host
     /// reports dialog events by id instead.
     OpenListPicker {
-        target: Option<AgentRef>,
+        asker: Option<Asker>,
         id: u64,
         items: Vec<crate::api::util::picker::PickerItemSpec>,
         config: crate::api::util::picker::PickerConfig,
@@ -631,6 +652,27 @@ pub enum UiAction {
     OpenEditor {
         target: Option<AgentRef>,
         path: PathBuf,
+        reply_tx: flume::Sender<i32>,
+    },
+    /// From the worker's session host to its client.
+    Storage(StorageState),
+    /// From the worker's session host to its client.
+    Handover(Handover),
+    /// Hands the worker's session to the daemon, or calls that off. The worker
+    /// does this by itself.
+    ToggleHandover {
+        reply_tx: flume::Sender<Result<(), String>>,
+    },
+    /// From the worker's session host to its client.
+    WorkerNotice(WorkerNotice),
+    /// What a frontend gets for an [`Self::OpenEditor`]: a local copy of the
+    /// file, for the session that asked.
+    EditCopy {
+        session_id: Option<MakimaId>,
+        path: PathBuf,
+        /// To be held until the editor is closed: the file goes with it, or
+        /// stays when nobody saved it.
+        copy: Option<Arc<EditorCopy>>,
         reply_tx: flume::Sender<i32>,
     },
     Session {
@@ -664,14 +706,36 @@ pub enum UiAction {
         id: u64,
         reply_tx: flume::Sender<Result<bool, String>>,
     },
+    /// What a frontend gets for a [`Self::RecallInputHistory`]. Without a
+    /// session, the input on screen gets the prompt.
+    RecallPrompt {
+        session_id: Option<MakimaId>,
+        agent: Option<makima_agent::AgentId>,
+        id: u64,
+        listed: Vec<HistoryEntry>,
+        reply_tx: flume::Sender<Result<(), String>>,
+    },
+    /// What every frontend gets once a [`Self::RemoveInputHistory`] is done.
+    PromptRemoved(u64),
     /// `anchor` is the handle of the bar item a menu opens next to.
     Builtin {
-        target: Option<AgentRef>,
+        asker: Option<Asker>,
         action: BuiltinAction,
         anchor: Option<u32>,
     },
     /// A plugin set or withdrew this label's policy: cached labels are stale.
     MessageLabelChanged(crate::api::ui::label::MessageLabel),
+}
+
+/// Has {action} reach the client that the running task acts for.
+pub(crate) fn for_acting_client(lua: &Lua, action: UiAction) -> UiAction {
+    match acting_client(lua) {
+        Some(client) => UiAction::For {
+            client,
+            action: Box::new(action),
+        },
+        None => action,
+    }
 }
 
 /// Hand an action to the UI event loop. A full or closed channel means the
@@ -704,6 +768,7 @@ pub(crate) async fn ui_json_roundtrip(
     tx: Option<&flume::Sender<UiAction>>,
     action: impl FnOnce(flume::Sender<UiReply>) -> UiAction,
 ) -> LuaResult<Pair<Value>> {
+    let action = |reply_tx| for_acting_client(lua, action(reply_tx));
     let reply = try_pair!(ui_roundtrip(tx, action).await);
     let value = try_pair!(reply);
     Ok((Some(json_to_lua(lua, &value)?), None))

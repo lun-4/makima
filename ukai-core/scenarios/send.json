@@ -1,0 +1,17 @@
+{
+  "about": "a message leaves the field, and is the agent's once the worker has it",
+  "behaviour": ["send-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "type", "text": "one more thing"},
+    {"see": {"thread": {"draft": {"text": "one more thing"}}}},
+    {"user": "send"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "prompt": [{"type": "text", "text": "one more thing"}], "_meta": {"when": "join", "origin": "user"}}}, "as": "prompt"},
+    {"see": {"thread": {"draft": {"text": ""}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/admitted", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "request": {"$id": "prompt"}, "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"admitted": {"presentation": 3, "starting": false}}}}},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"see": {"thread": {"draft": {"text": ""}}}},
+    {"see": {"notices": []}}
+  ]
+}

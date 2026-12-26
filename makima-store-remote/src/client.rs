@@ -159,6 +159,17 @@ impl RemoteStore {
         token: &str,
         rediscover: Rediscover,
     ) -> Result<Self, ConnectError> {
+        Self::start(url, token, Some(rediscover))
+    }
+
+    /// [`connect`](Self::connect) for a worker that must not outlive its
+    /// daemon: once the connection drops, every call fails for good. A
+    /// reconnect would take its leases back from the worker that replaced it.
+    pub fn connect_once(url: &str, token: &str) -> Result<Self, ConnectError> {
+        Self::start(url, token, None)
+    }
+
+    fn start(url: &str, token: &str, rediscover: Option<Rediscover>) -> Result<Self, ConnectError> {
         let ws = smol::block_on(open(url, token))?;
         let shared = Arc::new(Shared {
             status: Mutex::new(StoreStatus::Connected),
@@ -320,7 +331,7 @@ enum Ended {
 
 async fn run(
     mut endpoint: Endpoint,
-    mut rediscover: Rediscover,
+    mut rediscover: Option<Rediscover>,
     mut ws: Ws,
     shared: &Shared,
     inbox: &Receiver<Call>,
@@ -338,12 +349,16 @@ async fn run(
         }
         warn!(
             url = endpoint.url,
-            "storage server connection lost; reconnecting"
+            reconnecting = rediscover.is_some(),
+            "storage server connection lost"
         );
         shared.set_status(StoreStatus::Disconnected {
             since_ms: epoch_ms(SystemTime::now()),
         });
-        let reconnected = async { Some(reconnect(&mut endpoint, &mut rediscover, shared).await) }
+        let Some(rediscover) = &mut rediscover else {
+            return refuse_until_closed(inbox).await;
+        };
+        let reconnected = async { Some(reconnect(&mut endpoint, rediscover, shared).await) }
             .or(async {
                 refuse_until_closed(inbox).await;
                 None
@@ -666,6 +681,10 @@ impl Store for RemoteStore {
 
     fn latest(&self, cwd: &CwdKey) -> Result<Option<String>, StoreError> {
         self.request(Request::Latest { cwd: cwd.clone() })
+    }
+
+    fn schema_version(&self) -> Result<u32, StoreError> {
+        self.request(Request::SchemaVersion {})
     }
 
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {

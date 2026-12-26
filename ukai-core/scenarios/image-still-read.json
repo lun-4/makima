@@ -1,0 +1,15 @@
+{
+  "about": "a message waits for the image that is still being read",
+  "behaviour": ["image-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/config", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "config": {"generation": 0, "model": {"id": {"provider": "mock", "id": "slow"}, "context_window": 128000, "thinking": "yes", "vision": true}, "settings": {"thinking": "off", "fast": false}, "workflow": false, "mode": {"id": "build", "label": "[BUILD]"}, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"user": "attach", "image": {"name": "slow.png", "type": "image/png", "data": "iVBORw0KGgo=", "waits": true}},
+    {"user": "send", "text": "look"},
+    {"on": "thread", "never": {"method": "session/prompt"}},
+    {"image": "slow.png", "is": "read"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"prompt": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}, {"text": "look"}]}}, "as": "prompt"},
+    {"see": {"thread": {"draft": {"text": "", "pictures": 0}}}}
+  ]
+}

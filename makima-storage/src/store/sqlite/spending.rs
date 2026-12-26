@@ -16,7 +16,7 @@ use url::Url;
 
 use super::connection::{BUSY_TIMEOUT_MS, DB_FILE};
 use super::journal::{DELETING, LIVE};
-use super::migrations::{refuse_newer, user_version};
+use super::migrations::{MIGRATIONS, refuse_newer, user_version, version_after};
 use crate::sessions::LOG_FORMAT_VERSION;
 use crate::spending::{JournalSpending, SessionSpending, Spending};
 use crate::store::StoreError;
@@ -118,7 +118,7 @@ struct Listed {
 fn read(path: &Path, access: Access) -> Result<Spending, StoreError> {
     let conn = open(path, access)?;
     let version = user_version(&conn)?;
-    refuse_newer(version)?;
+    refuse_newer(version, version_after(MIGRATIONS))?;
     if version == 0 {
         return Ok(Spending::default());
     }

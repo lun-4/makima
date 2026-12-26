@@ -73,6 +73,24 @@ pub struct MessageConfigs {
     owners: HashMap<MakimaId, Owner>,
 }
 
+/// How far a projection has read a journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalMark {
+    epoch: MakimaId,
+    seq: u64,
+    events: usize,
+}
+
+impl From<&SessionJournalSnapshot> for JournalMark {
+    fn from(read: &SessionJournalSnapshot) -> Self {
+        Self {
+            epoch: read.epoch,
+            seq: read.seq,
+            events: read.context_events().len(),
+        }
+    }
+}
+
 impl MessageConfigs {
     pub fn project(snapshot: &SessionJournalSnapshot) -> Self {
         let mut projected = Self::default();
@@ -94,7 +112,7 @@ impl MessageConfigs {
     /// follows, which changes the config of messages read before.
     pub fn update(
         &mut self,
-        seen: &SessionJournalSnapshot,
+        seen: JournalMark,
         next: &SessionJournalSnapshot,
     ) -> Option<HashSet<AgentId>> {
         let changed = self.append(seen, next);
@@ -107,11 +125,11 @@ impl MessageConfigs {
     /// `None` leaves the projection unusable.
     fn append(
         &mut self,
-        seen: &SessionJournalSnapshot,
+        seen: JournalMark,
         next: &SessionJournalSnapshot,
     ) -> Option<HashSet<AgentId>> {
         let events = next.context_events();
-        let known = seen.context_events().len();
+        let known = seen.events;
         if seen.epoch != next.epoch || next.seq < seen.seq || events.len() < known {
             return None;
         }
@@ -549,11 +567,11 @@ mod tests {
             let expected = MessageConfigs::project(&next);
             for seen in &looks {
                 let mut moved = MessageConfigs::project(seen);
-                moved.update(seen, &next);
+                moved.update(JournalMark::from(seen), &next);
                 assert_eq!(moved, expected, "{step}");
             }
             let seen = looks.last().unwrap();
-            match MessageConfigs::project(seen).append(seen, &next) {
+            match MessageConfigs::project(seen).append(JournalMark::from(seen), &next) {
                 Some(changed) => assert_eq!(changed, [agent].into(), "{step}"),
                 None => full_passes.push(step),
             }
@@ -658,7 +676,7 @@ mod tests {
 
         let next = journal.snapshot();
         let mut moved = MessageConfigs::project(&seen);
-        moved.update(&seen, &next);
+        moved.update(JournalMark::from(&seen), &next);
         assert_eq!(moved, MessageConfigs::project(&next));
         assert_eq!(
             models(&moved, agent, &ids(&journal, agent)),
@@ -685,7 +703,7 @@ mod tests {
         history.set_policy_generation(1);
         history.append_turn_input(TurnId::generate(), vec![Message::user("two".into())]);
         let next = journal.snapshot();
-        assert_eq!(moved.update(&seen, &next), None);
+        assert_eq!(moved.update(JournalMark::from(&seen), &next), None);
         assert_eq!(moved, MessageConfigs::project(&next));
     }
 
@@ -721,7 +739,7 @@ mod tests {
         );
         for next in [older, one_message_older, reopened.snapshot()] {
             let mut moved = MessageConfigs::project(&newer);
-            assert_eq!(moved.update(&newer, &next), None);
+            assert_eq!(moved.update(JournalMark::from(&newer), &next), None);
             assert_eq!(moved, MessageConfigs::project(&next));
         }
     }

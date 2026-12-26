@@ -1,10 +1,10 @@
 use super::*;
 use crate::BUNDLE;
 use crate::model_id;
-use arc_swap::ArcSwapOption;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
 use makima_providers::test_util::offline_models;
+use makima_storage::session_state::StateChange;
 use test_case::test_case;
 
 fn spawn_root_workflow_toggle(
@@ -12,8 +12,7 @@ fn spawn_root_workflow_toggle(
 ) -> smol::Task<Result<ConfigCommit, ConfigChangeError>> {
     let (manager, root) = runtime.handles.manager_and_root();
     let target = manager.lookup(root).unwrap();
-    let reservation =
-        reserve_config_change(ConfigTarget::Live(&target), &runtime.coordinator, None).unwrap();
+    let reservation = reserve_config_change(&target, None, &runtime.coordinator, None).unwrap();
     smol::spawn(reservation.commit_change(ConfigChange::ToggleWorkflow))
 }
 
@@ -162,7 +161,10 @@ fn child_config_adapter_rejects_closed_or_replaced_incarnation(
             |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(ForwardedCommandBackend)),
         ))
         .unwrap();
-        let reserve = runtime_config_mutations(runtime, Arc::clone(&event_loop.orchestration));
+        let reserve = event_loop
+            .ctx
+            .host()
+            .config_mutations_for_test(runtime.id());
         if close_before_reservation {
             child.close_subtree().unwrap();
             assert!(reserve(&child, CheckpointPublication::default()).is_err());
@@ -236,7 +238,8 @@ fn queued_config_retry_rejects_reactivated_target() {
         .unwrap();
         let guard = original.prepare_idle().unwrap();
         let ticket = reserve_config_change(
-            ConfigTarget::Pinned(&pinned),
+            &pinned.target,
+            Some(pinned.incarnation()),
             &event_loop.sessions[0].coordinator,
             None,
         )
@@ -288,28 +291,15 @@ fn workflow_host_command_on_the_pinned_actor(held: bool) {
         let actor = manager.actor(root).unwrap();
         let guard = held.then(|| actor.prepare_idle().unwrap());
         let commits = actor.subscribe_config_commits();
-        let (reply, response) = flume::bounded(1);
-        event_loop.handle_command(CommandEvent::Host {
-            target: event_loop.sessions[0].app.command_target.id(),
-            request: makima_commands::HostRequest::Builtin(BuiltinOperation::ToggleWorkflow),
-            admission: Some(Box::new(
-                PinnedCommandTarget::pin(TrustedTarget {
-                    target: manager.lookup(root).unwrap(),
-                    template: event_loop.sessions[0]
-                        .handles
-                        .orchestration_template
-                        .clone(),
-                })
-                .unwrap(),
-            )),
-            reply,
-        });
+        start_command(event_loop, 0, "/workflow");
         if held {
             assert!(commits.is_empty());
         }
         drop(guard);
-        let response = response.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
-        assert_eq!(response.unwrap(), HostResponse::Completed);
+        assert_eq!(
+            command_outcome(event_loop, 0),
+            Ok(CommandOutcome::Completed)
+        );
         loop {
             let commit = commits.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
             if commit.config.workflow {
@@ -343,22 +333,31 @@ fn context_reload_from_pinned_child(closed: bool) {
             |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(ForwardedCommandBackend)),
         ))
         .unwrap();
-        let admission = PinnedCommandTarget::pin(TrustedTarget {
+        let trusted = TrustedTarget {
             target: child.clone(),
             template: runtime.handles.orchestration_template.clone(),
-        })
-        .unwrap();
+        };
+        event_loop.sync_orchestration();
+        event_loop
+            .ctx
+            .orchestration
+            .register_child_target(trusted, OBSERVATION.into())
+            .unwrap();
+        let request = HostRequest::Builtin(BuiltinOperation::ReloadContext);
+        let probe = probe(event_loop, ProbeFor::Host(request));
+        event_loop.sessions[0].handles.events.run_command(
+            Some(child.incarnation().unwrap()),
+            PROBE_COMMAND.into(),
+            Vec::new(),
+            None,
+        );
+        probe.entered();
         if closed {
             child.close_subtree().unwrap();
         }
-        let (reply, response) = flume::bounded(1);
-        event_loop.handle_command(CommandEvent::Host {
-            target: runtime.app.command_target.id(),
-            request: makima_commands::HostRequest::Builtin(BuiltinOperation::ReloadContext),
-            admission: Some(Box::new(admission)),
-            reply,
-        });
-        let result = response.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
+        probe.release();
+        let _ = command_outcome(event_loop, 0);
+        let result = probe.response.recv().unwrap();
         let recorded = root_context(&access).unwrap().unwrap();
         if closed {
             assert!(matches!(result, Err(CommandError::StaleTarget)));
@@ -381,17 +380,7 @@ fn reserved_mode_change_waits_for_predecessor_before_committing() {
         let initial_mode = runtime.app.root_config().mode.clone();
         let predecessor = actor.reserve_prepared_operation(None).unwrap();
         let (internal_tx, internal_rx) = flume::unbounded();
-        let temp_dir = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp_dir.path().to_path_buf());
-        dispatch_mode_commit(
-            &runtime,
-            Ok(manager.lookup(root).unwrap()),
-            &storage,
-            EventHandle::disconnected_for_test().mode_registry(),
-            None,
-            internal_tx,
-            "plan".into(),
-        );
+        dispatch_plan_mode(&runtime, &internal_tx);
 
         assert_eq!(runtime.app.root_config().mode, initial_mode);
         assert!(internal_rx.is_empty());
@@ -404,14 +393,15 @@ fn reserved_mode_change_waits_for_predecessor_before_committing() {
         assert!(matches!(kind, SessionOpKind::ModeChanged));
         let config = actor.effective_config().unwrap();
         let plan = config.mode.plan_path().unwrap();
-        assert!(plan.starts_with(storage.path().join(makima_storage::plans::PLANS_DIR)));
+        let state = runtime.test_storage.as_ref().unwrap().path();
+        assert!(plan.starts_with(state.join(makima_storage::plans::PLANS_DIR)));
         assert_eq!(
             config.mode_def,
-            EventHandle::disconnected_for_test()
+            LuaPort::disconnected_for_test()
+                .host_for_test()
                 .mode_registry()
                 .get(&makima_agent::ModeId::Plan)
         );
-        drop(temp_dir);
         release_runtime(runtime);
     });
 }
@@ -428,7 +418,7 @@ fn yolo_toggle_commits_while_actor_operation_is_pending() {
             .unwrap();
         let (internal_tx, internal_rx) = flume::unbounded();
 
-        dispatch_option_change(&runtime, YOLO_OPTION_ID, None, &internal_tx);
+        dispatch_yolo(&runtime, None, &internal_tx);
 
         let event = bounded_session_op(
             async {
@@ -442,15 +432,14 @@ fn yolo_toggle_commits_while_actor_operation_is_pending() {
         .await
         .expect("YOLO toggle must not wait for the pending actor operation");
         let InternalEvent::SessionOp {
-            kind: SessionOpKind::OptionToggled { committed, .. },
+            kind: SessionOpKind::YoloSet,
             result,
             ..
         } = event
         else {
             panic!("expected option toggle completion");
         };
-        result.unwrap();
-        assert_eq!(committed.lock().unwrap().take(), Some(true));
+        assert_eq!(result.unwrap().enabled, Some(true));
         assert_eq!(
             runtime
                 .coordinator
@@ -478,17 +467,16 @@ fn permission_selection_sets_session_option_without_toggling(enabled: bool) {
         let untouched_snapshot = untouched.coordinator.read().options();
         let (internal_tx, internal_rx) = flume::unbounded();
         for _ in 0..2 {
-            dispatch_option_change(&runtime, YOLO_OPTION_ID, Some(enabled), &internal_tx);
+            dispatch_yolo(&runtime, Some(enabled), &internal_tx);
             let InternalEvent::SessionOp {
-                kind: SessionOpKind::OptionToggled { committed, .. },
+                kind: SessionOpKind::YoloSet,
                 result,
                 ..
             } = internal_rx.recv_async().await.unwrap()
             else {
                 panic!("expected option selection completion");
             };
-            result.unwrap();
-            assert_eq!(committed.lock().unwrap().take(), Some(enabled));
+            assert_eq!(result.unwrap().enabled, Some(enabled));
         }
         let session = runtime.handles.manager_and_root().0.journal().snapshot();
         assert_eq!(
@@ -587,9 +575,9 @@ fn restored_fast_lands_on_the_discovered_model_once(switch: Option<&str>, settle
         let (manager, root) = runtime.handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let commits = actor.subscribe_config_commits();
-        let discovered = discover_fast_support(&actor).await;
+        discover_fast_support(&actor).await;
         let queued = actor.reserve_prepared_operation(None).unwrap();
-        assert!(runtime.project_config(&discovered));
+        assert!(runtime.follow_config());
         let change = match switch {
             Some(id) => model_change(fast_model(id, FastSupport::Supported)),
             None => ConfigChange::Patch(ConfigPatch {
@@ -597,8 +585,8 @@ fn restored_fast_lands_on_the_discovered_model_once(switch: Option<&str>, settle
                 ..Default::default()
             }),
         };
-        let queued = queued.commit_when_ready(Some(change)).await.unwrap().config;
-        assert!(runtime.project_config(&queued));
+        queued.commit_when_ready(Some(change)).await.unwrap();
+        assert!(runtime.follow_config());
         let settled = settled_config(&actor).await;
         assert_eq!(&*settled.model.id.id, settled_model);
         assert!(settled.fast);
@@ -625,7 +613,7 @@ fn model_switch_supersedes_pending_fast_before_stale_discovery() {
             .await
             .unwrap()
             .config;
-        assert!(runtime.project_config(&switched));
+        assert!(runtime.follow_config());
         assert!(!switched.config.fast);
         assert!(pending_fast_model(&runtime).is_none());
         let discovered = discovery
@@ -643,7 +631,7 @@ fn model_switch_supersedes_pending_fast_before_stale_discovery() {
             .unwrap()
             .config;
         assert_eq!(discovered.generation, switched.generation);
-        assert!(!runtime.project_config(&discovered));
+        assert!(!runtime.follow_config());
         let settled = settled_config(&actor).await;
         assert_eq!(&*settled.model.id.id, SWITCHED_FAST_MODEL);
         assert!(!settled.fast);
@@ -659,15 +647,12 @@ fn explicit_fast_toggle_replaces_the_restored_wish() {
         |event_loop| {
             let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
             let actor = manager.actor(root).unwrap();
-            let (reply, _response) = flume::bounded(1);
-            event_loop
-                .dispatch_toggle(0, &pin_root(event_loop, 0), FAST_OPTION_ID, reply)
-                .unwrap();
+            run_command(event_loop, 0, "/fast").unwrap();
             smol::block_on(async {
                 assert!(!settled_config(&actor).await.fast);
                 assert!(pending_fast_model(&event_loop.sessions[0]).is_none());
-                let discovered = discover_fast_support(&actor).await;
-                assert!(event_loop.sessions[0].project_config(&discovered));
+                discover_fast_support(&actor).await;
+                assert!(event_loop.sessions[0].follow_config());
                 assert!(!settled_config(&actor).await.fast);
             });
         },
@@ -726,8 +711,7 @@ fn expired_provider_preparation_releases_successors() {
         let (manager, root) = runtime.handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let target = manager.lookup(root).unwrap();
-        let ticket =
-            reserve_config_change(ConfigTarget::Live(&target), &runtime.coordinator, None).unwrap();
+        let ticket = reserve_config_change(&target, None, &runtime.coordinator, None).unwrap();
         let (started_tx, started_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
         let (finished_tx, finished_rx) = flume::bounded(1);
@@ -769,16 +753,15 @@ fn expired_provider_preparation_releases_successors() {
 
 #[test_case::test_case(false; "successful_completion")]
 #[test_case::test_case(true; "failed_completion")]
-fn completion_snapshot_cannot_be_regressed_by_queued_commit(failed: bool) {
+fn a_completion_projects_the_latest_config_even_when_it_failed(failed: bool) {
     with_event_loop(|event_loop| {
         smol::block_on(async {
             const FAILURE: &str = "configuration operation failed";
             let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
             let actor = manager.actor(root).unwrap();
-            let (queued_tx, queued_rx) = flume::unbounded();
-            let observer = std::mem::replace(&mut event_loop.sessions[0].config_commits, queued_rx);
             let reservation = reserve_config_change(
-                ConfigTarget::Live(&manager.lookup(root).unwrap()),
+                &manager.lookup(root).unwrap(),
+                None,
                 &event_loop.sessions[0].coordinator,
                 None,
             )
@@ -809,7 +792,6 @@ fn completion_snapshot_cannot_be_regressed_by_queued_commit(failed: bool) {
                 Some(latest.generation)
             );
             assert_eq!(event_loop.sessions[0].app.root_mode().id_key(), "plan");
-            queued_tx.send(older).unwrap();
             let _ = event_loop.tick();
             assert_eq!(
                 event_loop.sessions[0]
@@ -820,22 +802,22 @@ fn completion_snapshot_cannot_be_regressed_by_queued_commit(failed: bool) {
             );
             assert_eq!(event_loop.sessions[0].app.root_mode().id_key(), "plan");
             assert!(event_loop.sessions[0].app.root_config().workflow);
-            drop(observer);
         })
     });
 }
 
 fn commit_root_plan_mode(event_loop: &EventLoop<'_>) {
-    let runtime = &event_loop.sessions[0];
-    let (manager, root) = runtime.handles.manager_and_root();
-    dispatch_mode_commit(
+    dispatch_plan_mode(&event_loop.sessions[0], &event_loop.internal_tx);
+}
+
+fn dispatch_plan_mode(runtime: &SessionRuntime, internal_tx: &flume::Sender<InternalEvent>) {
+    dispatch_configure(
         runtime,
-        Ok(manager.lookup(root).unwrap()),
-        &event_loop.ctx.storage,
-        event_loop.ctx.lua_event_handle.mode_registry(),
+        runtime.handles.session.root().id(),
         None,
-        event_loop.internal_tx.clone(),
-        "plan".into(),
+        ConfigureChange::Mode { id: "plan".into() },
+        SessionOpKind::ModeChanged,
+        internal_tx,
     );
 }
 
@@ -845,36 +827,29 @@ fn retired_runtime_completion_and_projection_are_ignored() {
         smol::block_on(async {
             let old = &event_loop.sessions[0];
             let (manager, root) = old.handles.manager_and_root();
-            let commit = reserve_config_change(
-                ConfigTarget::Live(&manager.lookup(root).unwrap()),
-                &old.coordinator,
-                None,
-            )
-            .unwrap()
-            .commit_change(ConfigChange::Patch(ConfigPatch {
-                model: Some(PreparedProvider {
-                    model: model_named("retired-model"),
-                    provider: Arc::new(StubProvider),
-                }),
-                workflow: Some(true),
-                ..Default::default()
-            }))
-            .await
-            .unwrap();
+            reserve_config_change(&manager.lookup(root).unwrap(), None, &old.coordinator, None)
+                .unwrap()
+                .commit_change(ConfigChange::Patch(ConfigPatch {
+                    model: Some(PreparedProvider {
+                        model: model_named("retired-model"),
+                        provider: Arc::new(StubProvider),
+                    }),
+                    workflow: Some(true),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
             let session = old.id();
             commit_root_plan_mode(event_loop);
             let completion = event_loop.internal_rx.recv_async().await.unwrap();
             event_loop.sessions[0].coordinator.retire();
-            let mut replacement = test_runtime_with_id(model_named("replacement-model"), session);
-            let replacement_thinking = replacement.app.root_config().thinking;
+            let replacement = test_runtime_with_id(model_named("replacement-model"), session);
+            let replacement_thinking = replacement.app.root_config().settings.thinking;
             let (replacement_manager, replacement_root) = replacement.handles.manager_and_root();
             let replacement_actor = replacement_manager.actor(replacement_root).unwrap();
             let initial_config = replacement_actor.config_snapshot().unwrap();
-            let (queued_tx, queued_rx) = flume::unbounded();
-            replacement.config_commits = queued_rx;
             let old = std::mem::replace(&mut event_loop.sessions[0], replacement);
             event_loop.handle_internal(completion);
-            queued_tx.send(commit).unwrap();
             let _ = event_loop.tick();
             let app = &event_loop.sessions[0].app;
             assert_eq!(
@@ -882,14 +857,14 @@ fn retired_runtime_completion_and_projection_are_ignored() {
                 Some(&model_named("replacement-model").id)
             );
             assert_eq!(app.root_mode().id_key(), "build");
-            assert_eq!(app.root_config().thinking, replacement_thinking);
+            assert_eq!(app.root_config().settings.thinking, replacement_thinking);
             assert!(!app.root_config().workflow);
             assert_eq!(
                 event_loop.sessions[0]
                     .projected_config
                     .as_ref()
-                    .map(|commit| commit.generation),
-                None
+                    .map(|config| config.generation),
+                Some(initial_config.generation)
             );
             let final_config = replacement_actor.config_snapshot().unwrap();
             assert_eq!(final_config.generation, initial_config.generation);
@@ -927,7 +902,6 @@ fn lua_model_option_updates_actor_policy() {
             .await
             .unwrap();
         setter.await.unwrap();
-        runtime.config_commits.recv_async().await.unwrap();
         assert_eq!(actor.effective_config().unwrap().model.id, target_model.id);
         assert_eq!(
             runtime.coordinator.read().model(),
@@ -989,36 +963,30 @@ fn reserved_option_change_precedes_root_admission() {
 fn toggle_behind_a_held_lease_waits_and_keeps_both_intents() {
     smol::block_on(async {
         let runtime = test_runtime(model_named("test-model"));
-        let id = runtime.id();
         let coordinator = runtime.coordinator.clone();
         let (internal_tx, internal_rx) = flume::unbounded();
 
         let reservation = coordinator
             .reserve_transaction(CheckpointPublication::default())
             .unwrap();
-        dispatch_option_change(&runtime, YOLO_OPTION_ID, None, &internal_tx);
+        dispatch_yolo(&runtime, None, &internal_tx);
         drop(reservation);
 
         let mut committed = Vec::new();
         for index in 0..2 {
             if index > 0 {
-                dispatch_option_change(&runtime, YOLO_OPTION_ID, None, &internal_tx);
+                dispatch_yolo(&runtime, None, &internal_tx);
             }
             let InternalEvent::SessionOp {
-                session,
-                kind:
-                    SessionOpKind::OptionToggled {
-                        committed: value, ..
-                    },
+                runtime: told,
+                kind: SessionOpKind::YoloSet,
                 result,
-                ..
             } = internal_rx.recv_async().await.unwrap()
             else {
                 panic!("expected option toggle completion");
             };
-            assert_eq!(session, id);
-            result.unwrap();
-            committed.push(value.lock().unwrap().take().unwrap());
+            assert_eq!(told, runtime.generation);
+            committed.push(result.unwrap().enabled.unwrap());
         }
         assert_eq!(committed, [true, false]);
         let yolo = coordinator
@@ -1040,18 +1008,6 @@ fn toggle_behind_a_held_lease_waits_and_keeps_both_intents() {
     });
 }
 
-fn pin_root(event_loop: &EventLoop<'_>, idx: usize) -> PinnedCommandTarget {
-    let (manager, root) = event_loop.sessions[idx].handles.manager_and_root();
-    PinnedCommandTarget::pin(TrustedTarget {
-        target: manager.lookup(root).unwrap(),
-        template: event_loop.sessions[idx]
-            .handles
-            .orchestration_template
-            .clone(),
-    })
-    .unwrap()
-}
-
 #[test]
 fn direct_option_changes_project_into_tui_and_reload_state() {
     let harness = RuntimeHarness::new();
@@ -1067,9 +1023,9 @@ fn direct_option_changes_project_into_tui_and_reload_state() {
         wait_projected_option(&runtime, WORKFLOW_OPTION_ID, ENABLED_VALUE).await;
     });
 
-    drain_config_commits(&mut runtime);
+    follow_config(&mut runtime);
 
-    assert!(runtime.app.permissions.is_yolo());
+    assert!(runtime.app.is_yolo());
     assert!(runtime.app.root_config().workflow);
     let (manager, root) = runtime.handles.manager_and_root();
     let policy = manager.effective_config(root).unwrap().unwrap();
@@ -1097,14 +1053,16 @@ fn coordinator_directory_adopter_rejects_files() {
 
     assert!(error.to_string().contains("not a directory"));
     assert_eq!(runtime.coordinator.read().cwd().unwrap(), expected_cwd);
-    assert_eq!(*runtime.handles.cwd_slot().load_full(), expected_cwd);
+    assert_eq!(
+        *runtime.config().unwrap().context.cwd().to_path_buf(),
+        expected_cwd
+    );
     release_runtime(runtime);
 }
 
-#[test_case(false, false; "fresh_startup")]
-#[test_case(true, false; "resumed_startup")]
-#[test_case(true, true; "same_session_replacement")]
-fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: bool) {
+#[test_case(false; "fresh_startup")]
+#[test_case(true; "resumed_startup")]
+fn startup_publishes_complete_options_before_first_turn(resumed: bool) {
     use makima_storage::session_state::{StateChange, StoredStateRecord};
 
     const PLUGIN: &str = "startup_options";
@@ -1112,7 +1070,11 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
     const TRANSIENT: &str = "startup_options.transient";
     const NEW_DEFAULT: &str = "startup_options.new_default";
     let harness = RuntimeHarness::new();
-    let catalog = harness.ctx().lua_event_handle.session_option_catalog();
+    let catalog = harness
+        .ctx()
+        .lua_event_handle
+        .host_for_test()
+        .session_option_catalog();
     let definitions = [PERSISTENT, TRANSIENT, NEW_DEFAULT]
         .into_iter()
         .map(|id| SessionOptionDefinition {
@@ -1137,15 +1099,10 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
         })
         .collect();
     smol::block_on(catalog.replace_plugin_options(PLUGIN, definitions)).unwrap();
-    let mut current = resumed.then(|| harness.runtime(harness.session_with_message()));
-    let session = if let Some(saved) = &current {
-        let mut session = AppSession::load(saved.id(), &harness.ctx().storage).unwrap();
-        let guard = saved
-            .session_lock
-            .as_ref()
-            .unwrap()
-            .publication_guard()
-            .unwrap();
+    let earlier = resumed.then(|| harness.runtime(harness.session_with_message()));
+    let session = if let Some(current) = &earlier {
+        let mut session = AppSession::load(current.id(), &harness.ctx().storage).unwrap();
+        let guard = lease_guard(current);
         let root = session.root_agent_id().unwrap();
         let folded = session.latest_state().unwrap();
         let mut stored = folded.scopes[&Some(root)].config.clone().unwrap();
@@ -1169,24 +1126,10 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
     } else {
         harness.session_with_message()
     };
-    if !replace && let Some(saved) = current.take() {
-        release_runtime(saved);
+    if let Some(earlier) = earlier {
+        release_runtime(earlier);
     }
-    let prepared = match &current {
-        Some(current) => harness
-            .ctx()
-            .prepare_replacement_runtime(session, None, current)
-            .unwrap(),
-        None => harness.ctx().prepare_runtime(session).unwrap(),
-    };
-    let runtime = if let Some(mut current) = current.take() {
-        let outgoing =
-            replace_and_activate(&mut current, prepared, &harness.ctx().model_slot).unwrap();
-        release_runtime(outgoing);
-        current
-    } else {
-        prepared.activate(&harness.ctx().model_slot, None).unwrap()
-    };
+    let runtime = harness.ctx().spawn_runtime(session, None).unwrap();
     let (manager, root) = runtime.handles.manager_and_root();
     assert!(manager.actor(root).unwrap().latest_ticket().is_none());
     let expected = runtime.coordinator.read().options().config_values();
@@ -1230,7 +1173,7 @@ fn resumed_session_yolo_wins_over_startup(persisted_yolo: bool, startup_yolo: bo
 
     let runtime = harness.runtime(session);
 
-    assert_eq!(runtime.app.permissions.is_yolo(), persisted_yolo);
+    assert_eq!(runtime.app.is_yolo(), persisted_yolo);
     assert_eq!(
         runtime
             .coordinator
@@ -1260,13 +1203,14 @@ fn startup_yolo_seeds_new_session_and_coordinator() {
 
     let runtime = harness
         .ctx()
-        .prepare_runtime(harness.session_with_message())
-        .unwrap()
-        .activate(&harness.ctx().model_slot, None)
+        .spawn_runtime(harness.session_with_message(), None)
         .unwrap();
 
-    assert!(runtime.app.permissions.is_yolo());
-    assert_eq!(runtime.app.permissions.snapshot().yolo, Some(true));
+    assert!(runtime.app.is_yolo());
+    assert_eq!(
+        runtime.handles.session.permissions.snapshot().yolo,
+        Some(true)
+    );
     assert_eq!(
         runtime
             .app
@@ -1308,12 +1252,10 @@ fn startup_yolo_seed_applies_without_marking_session() {
 
     let runtime = harness
         .ctx()
-        .prepare_runtime(harness.session_with_message())
-        .unwrap()
-        .activate(&harness.ctx().model_slot, None)
+        .spawn_runtime(harness.session_with_message(), None)
         .unwrap();
 
-    assert!(runtime.app.permissions.is_yolo());
+    assert!(runtime.app.is_yolo());
     assert_eq!(
         runtime
             .app
@@ -1345,40 +1287,51 @@ fn startup_yolo_seed_applies_without_marking_session() {
     release_runtime(runtime);
 }
 
-#[test_case(false, true, false ; "same_session_preserves_enabled")]
-#[test_case(true, false, false ; "same_session_preserves_disabled")]
-#[test_case(false, true, true ; "reset_preserves_enabled")]
-#[test_case(true, false, true ; "reset_preserves_disabled")]
-fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, reset: bool) {
+#[test_case(false, true ; "enabled")]
+#[test_case(true, false ; "disabled")]
+fn reset_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool) {
     let harness = RuntimeHarness::new();
     if startup_yolo {
         harness.ctx().permissions.toggle_yolo();
     }
     let session = harness.session();
-    let mut runtime = harness.runtime(session.clone());
-    if runtime.app.permissions.is_yolo() != current_yolo {
-        runtime.app.permissions.toggle_yolo();
+    let mut runtime = harness.runtime(session);
+    if runtime.app.is_yolo() != current_yolo {
+        runtime.handles.session.permissions.toggle_yolo();
     }
-    runtime.app.permissions.apply_decision(
+    runtime.handles.session.permissions.apply_decision(
         &makima_config::ToolKey::native("bash"),
         &["outgoing".into()],
         &PermissionAnswer::AllowSession,
     );
-    let mut replacement = if reset { harness.session() } else { session };
+    let mut replacement = harness.session();
     replacement.model = runtime.app.root_config().model.id.clone();
+    // Rules in the state would win over the ones in the meta record.
+    let state = replacement.state().to_vec();
+    replacement.replace_state(
+        state
+            .into_iter()
+            .filter(|record| !matches!(record.change, StateChange::Rules { .. }))
+            .collect(),
+    );
     replacement.meta.session_rules = vec![makima_storage::sessions::StoredRule {
         tool: "bash".into(),
         scope: Some("target".into()),
         effect: makima_storage::sessions::StoredEffect::Allow,
     }];
-    let prepared = harness
-        .ctx()
-        .prepare_replacement_runtime(replacement, None, &runtime)
-        .unwrap();
+    let ctx = harness.ctx();
+    let opened = ctx.host().open_changed_for_test(replacement, |options| {
+        options.permission_base = Some(Arc::clone(&runtime.session.permissions));
+    });
+    let attached = smol::block_on(ctx.clone().attach(opened.unwrap()));
+    let Ok(opened) = attached else {
+        panic!("the session opens");
+    };
+    let old = install_runtime(&mut runtime, *opened);
+    runtime.activate_deferred();
+    release_runtime(old);
 
-    let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
-
-    assert_eq!(runtime.app.permissions.is_yolo(), current_yolo);
+    assert_eq!(runtime.app.is_yolo(), current_yolo);
     assert_eq!(
         runtime
             .coordinator
@@ -1398,7 +1351,7 @@ fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, r
             makima_agent::session::options::DISABLED_VALUE
         }
     );
-    let rules = runtime.app.permissions.session_rules_snapshot();
+    let rules = runtime.handles.session.permissions.session_rules_snapshot();
     assert!(
         rules
             .iter()
@@ -1409,7 +1362,6 @@ fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, r
             .iter()
             .any(|rule| rule.scope.as_deref() == Some("outgoing"))
     );
-    release_runtime(old);
     release_runtime(runtime);
 }
 
@@ -1423,31 +1375,13 @@ fn queued_relative_directory_uses_fifo_predecessor() {
         let child = base.join("child");
         std::fs::create_dir(&child).unwrap();
         let barrier = actor.reserve_prepared_operation(None).unwrap();
-        event_loop
-            .dispatch_directory(0, &pin_root(event_loop, 0), PathBuf::from("child"))
-            .unwrap();
+        dispatch_cd(event_loop, PathBuf::from("child"));
         barrier
             .resolve(Some(ConfigChange::WorkingDirectory(base)))
             .unwrap();
         smol::block_on(barrier.wait_ready()).unwrap();
         barrier.commit().unwrap();
-        let mut completed = 0;
-        while completed < 1 {
-            let event = event_loop
-                .internal_rx
-                .recv_timeout(SESSION_OP_TIMEOUT)
-                .unwrap();
-            if let InternalEvent::SessionOp {
-                kind: SessionOpKind::DirectoryChanged { .. },
-                result,
-                ..
-            } = &event
-            {
-                assert!(result.is_ok(), "{result:?}");
-                completed += 1;
-            }
-            event_loop.handle_internal(event);
-        }
+        pump_directory_change(event_loop).unwrap();
         assert_eq!(actor.effective_config().unwrap().context.cwd(), child);
         assert_eq!(
             event_loop.sessions[0].coordinator.read().cwd().unwrap(),
@@ -1470,10 +1404,11 @@ fn cwd_changed_fires_only_when_the_move_succeeds() {
         )
         .unwrap();
         host.event_handle()
-            .install_orchestration_services(event_loop.orchestration.clone());
+            .install_orchestration_services(event_loop.ctx.orchestration.clone());
         host.load_source(CWD_OBSERVER_PLUGIN, CWD_OBSERVER).unwrap();
-        event_loop.ctx.lua_event_handle = host.event_handle();
-        event_loop.sessions[0].app.lua_event_handle = host.event_handle();
+        let port = port_on(&event_loop.ctx, host.event_handle());
+        event_loop.ctx.lua_event_handle = port.clone();
+        event_loop.sessions[0].app.lua_event_handle = port;
 
         let moved = tempfile::tempdir().unwrap();
         let moved = moved.path().canonicalize().unwrap();
@@ -1498,45 +1433,22 @@ fn cwd_changed_fires_only_when_the_move_succeeds() {
 }
 
 fn dispatch_cd(event_loop: &mut EventLoop<'_>, path: PathBuf) {
-    let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
-    let target = manager.lookup(root).unwrap();
-    let template = event_loop.sessions[0]
-        .handles
-        .orchestration_template
-        .clone();
-    let (reply, response) = flume::bounded(1);
-    event_loop.handle_command(CommandEvent::Host {
-        target: event_loop.sessions[0].app.command_target.id(),
-        request: makima_commands::HostRequest::Builtin(BuiltinOperation::ChangeDirectory { path }),
-        admission: Some(Box::new(
-            PinnedCommandTarget::pin(TrustedTarget { target, template }).unwrap(),
-        )),
-        reply,
-    });
-    assert!(matches!(
-        response.recv().unwrap().unwrap(),
-        HostResponse::Completed
-    ));
+    let request = HostRequest::Builtin(BuiltinOperation::ChangeDirectory { path });
+    let probe = probe(event_loop, ProbeFor::Host(request));
+    probe.release();
+    let ran = run_command(event_loop, 0, PROBE_COMMAND);
+    assert_eq!(ran, Ok(CommandOutcome::Completed));
 }
 
 fn pump_directory_change(event_loop: &mut EventLoop<'_>) -> Result<(), String> {
-    loop {
-        let event = event_loop
-            .internal_rx
-            .recv_timeout(SESSION_OP_TIMEOUT)
-            .expect(SESSION_OP_TIMEOUT_ERR);
-        if let InternalEvent::SessionOp {
-            kind: SessionOpKind::DirectoryChanged { .. },
-            result,
-            ..
-        } = &event
-        {
-            let result = result.clone();
-            event_loop.handle_internal(event);
-            return result;
-        }
-        event_loop.handle_internal(event);
-    }
+    let event = next_command_event(event_loop, 0);
+    let result = match &event {
+        CommandEvent::News(CommandNews::Moved { .. }) => Ok(()),
+        CommandEvent::News(CommandNews::Failed { message }) => Err(message.clone()),
+        event => panic!("the move is told next, not {event:?}"),
+    };
+    event_loop.handle_command(0, event);
+    result
 }
 
 fn observed_cwds(event_loop: &EventLoop<'_>, host: &PluginHost) -> Vec<String> {
@@ -1545,7 +1457,7 @@ fn observed_cwds(event_loop: &EventLoop<'_>, host: &PluginHost) -> Vec<String> {
         .ctx
         .command_runtime
         .registry
-        .snapshot_for(&event_loop.sessions[0].app.command_target)
+        .snapshot_for(event_loop.sessions[0].commands.target_for_test())
         .unwrap()
         .commands()
         .iter()
@@ -1558,29 +1470,16 @@ fn observed_cwds(event_loop: &EventLoop<'_>, host: &PluginHost) -> Vec<String> {
 #[test]
 fn failed_directory_persistence_does_not_publish_actor_context() {
     with_event_loop(|event_loop| {
-        let model = event_loop.sessions[0].app.root_config().model.clone();
-        let session = AppSession::new(model.id.clone(), &event_loop.ctx.workspace_cwd);
-        let prepared = event_loop
-            .ctx
-            .prepare_runtime_with_provider(
-                session,
-                Some(PreparedProvider {
-                    model,
-                    provider: Arc::new(StubProvider),
-                }),
-            )
-            .unwrap();
-        event_loop.replace_prepared_runtime(0, prepared).unwrap();
+        let model = event_loop.sessions[0].config().unwrap().model.clone();
+        let runtime = runtime_on(event_loop, model);
+        replace_runtime(event_loop, 0, runtime);
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let original = actor.effective_config().unwrap();
         let directory = tempfile::tempdir().unwrap();
         event_loop.sessions[0].coordinator.retire();
-        assert!(
-            event_loop
-                .dispatch_directory(0, &pin_root(event_loop, 0), directory.path().to_path_buf(),)
-                .is_err()
-        );
+        dispatch_cd(event_loop, directory.path().to_path_buf());
+        assert!(pump_directory_change(event_loop).is_err());
         assert!(Arc::ptr_eq(&original, &actor.effective_config().unwrap()));
         assert_eq!(
             event_loop.sessions[0].app.state.projection.cwd(),
@@ -1593,7 +1492,7 @@ fn failed_directory_persistence_does_not_publish_actor_context() {
 #[test_case("off", false ; "explicit_disabled_options")]
 fn session_model_picker_commits_provider_and_options_together(thinking: &str, fast: bool) {
     use crate::components::model_picker::ModelPicker;
-    use crate::model_capabilities::test_support::seeded;
+    use crate::model_facts::ModelFacts;
     use makima_providers::{ModelSettings, ThinkingSupport};
 
     const MODEL: &str = "anthropic/picker-committed-model";
@@ -1656,28 +1555,29 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
     with_saved_event_loop(|event_loop| {
         let (requests, received) = flume::unbounded();
         let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(requests));
-        event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-            Ok(PreparedProvider {
-                model: adjusted(model),
-                provider: Arc::clone(&provider),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(move |model| {
+                Ok(PreparedProvider {
+                    model: adjusted(model),
+                    provider: Arc::clone(&provider),
+                })
+            }),
+        );
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let before = actor.config_snapshot().unwrap();
         event_loop.sync_orchestration();
         let app = &mut event_loop.sessions[0].app;
-        app.model_picker = ModelPicker::new(
-            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![model_id(MODEL)])))),
-            Arc::new(makima_providers::test_util::offline_ids(&["anthropic"])),
-            seeded(
-                &[(
-                    MODEL,
-                    ModelCapabilities::from(&adjusted(Model::from_id(model_id(MODEL)))),
-                )],
-                &[],
-            ),
+        app.models = ModelFacts::seeded(
+            &[(
+                MODEL,
+                ModelCapabilities::from(&adjusted(Model::from_id(model_id(MODEL)))),
+            )],
+            &[],
         );
+        app.models.store(Some(Arc::new(vec![model_id(MODEL)])));
+        app.model_picker = ModelPicker::new(app.models.clone());
         app.run_builtin(BuiltinAction::ModelPicker);
         app.update(Msg::Paste(MODEL.split_once('/').unwrap().1.into()));
         assert_eq!(app.model_picker.highlighted_model(), Some(&model_id(MODEL)));
@@ -1698,13 +1598,13 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         let expected_thinking = thinking.parse::<DomainThinkingConfig>().unwrap();
         assert!(
             matches!(actions.as_slice(), [Action::SelectPinnedModel { target, selection }]
-                if target.target.id() == root && selection.model_id() == Some(model_id(MODEL))
+                if target.agent_id == root && selection.model_id() == Some(model_id(MODEL))
                     && selection.settings.thinking == Some(expected_thinking)
                     && selection.settings.fast == Some(fast))
         );
         event_loop.dispatch(0, actions);
         finish_selection(event_loop);
-        drain_config_commits(&mut event_loop.sessions[0]);
+        follow_config(&mut event_loop.sessions[0]);
         let after = actor.config_snapshot().unwrap();
         assert_eq!(after.generation, before.generation + 1);
         let runtime = &event_loop.sessions[0];
@@ -1749,19 +1649,21 @@ fn confirming_the_running_model_in_the_picker_saves_it_over_another_default() {
     with_event_loop_providers(providers, |event_loop| {
         let preparations = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&preparations);
-        event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(move |model| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            }),
+        );
         let storage = event_loop.ctx.storage.clone();
         DefaultsStore::shared(&storage).record(Some(&model_id(SAVED_MODEL)), None);
         let running = event_loop.sessions[0].app.root_config().model.id.clone();
         assert_ne!(running, model_id(SAVED_MODEL));
         event_loop.sync_orchestration();
-        event_loop.sync_model_discovery();
         let app = &mut event_loop.sessions[0].app;
         app.run_builtin(BuiltinAction::ModelPicker);
         app.update(Msg::Paste(running.id.to_string()));

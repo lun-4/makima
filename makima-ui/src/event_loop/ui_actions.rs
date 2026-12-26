@@ -1,20 +1,33 @@
-use makima_agent::SubmitWhen;
-use makima_agent::actor::TurnAdmissionOptions;
-use makima_agent::{AgentInput, AgentRef, TurnOrigin, TurnProvenance};
 use makima_lua::ui_sink::UiSink;
-use makima_lua::{BuiltinAction, NoticeLevel, UiAction, WinEvent};
+use makima_lua::{
+    Asker, BuiltinAction, Handover, NoticeLevel, StorageState, UiAction, WinEvent, WorkerNotice,
+};
+use makima_storage::store::StoreStatus;
 
 use crate::app::Notice;
 use crate::command_runtime::CLOSED_TARGET_ERR;
-use crate::components::ExitRequest;
+use crate::repaint::Dirty;
 
 use crate::terminal;
 
-use super::EventLoop;
+use super::{EventLoop, NOT_LIVE_ERR};
 
 const UNHANDLED_NOTICE: &str = "unhandled notice";
+const WORKER_ACTION: &str = "an action the worker handles reached the frontend";
 
-impl UiSink for EventLoop<'_> {
+/// The tab that an action of its worker is for.
+struct Tab<'l, 't> {
+    event_loop: &'l mut EventLoop<'t>,
+    idx: usize,
+}
+
+pub(super) fn name_window(title: &str) {
+    if let Err(error) = terminal::set_window_title(title) {
+        tracing::warn!(%error, "failed to set window title");
+    }
+}
+
+impl UiSink for Tab<'_, '_> {
     /// The TUI shows notices only through a `makima.notify` handler, so one
     /// that reaches here had none or was declined. It is logged, never posted
     /// back to Lua, where it would come straight back.
@@ -27,108 +40,91 @@ impl UiSink for EventLoop<'_> {
     }
 
     fn render(&mut self, action: UiAction) {
+        let Self { event_loop, idx } = self;
+        let idx = *idx;
         match action {
-            UiAction::ToolWake {
-                root,
-                message,
-                fence,
-                after,
-                plugin,
-                generation,
-            } => {
-                // The regular mailbox is consulted before plugin continuations.
-                let _ = self.start_mailbox_runs();
-                if let Some(rt) = self.sessions.iter().find(|rt| {
-                    let (manager, id) = rt.handles.manager_and_root();
-                    root.id() == id && manager.same_manager(&root.manager())
-                }) && rt.quiescent()
-                    && !rt.lock_lost
-                    && rt.app.exit_request == ExitRequest::None
-                    && let Ok(actor) = root.manager().actor(root.id())
-                {
-                    let _ = actor.submit(
-                        AgentInput {
-                            message,
-                            images: Vec::new(),
-                            preamble: Vec::new(),
-                            prompt: None,
-                            resend: None,
-                        },
-                        None,
-                        String::new(),
-                        TurnAdmissionOptions {
-                            when: SubmitWhen::After {
-                                turn: after,
-                                tool_fence: Some(fence),
-                            },
-                            provenance: TurnProvenance {
-                                origin: TurnOrigin::Plugin,
-                                plugin: Some(plugin.to_string()),
-                                plugin_generation: Some(generation),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
+            UiAction::For { .. }
+            | UiAction::ToolWake { .. }
+            | UiAction::OpenEditor { .. }
+            | UiAction::UsageFetch { .. }
+            | UiAction::ListInputHistory { .. }
+            | UiAction::RecallInputHistory { .. }
+            | UiAction::RemoveInputHistory { .. }
+            | UiAction::ToggleHandover { .. }
+            | UiAction::ProviderUsageAck(_) => tracing::error!("{WORKER_ACTION}"),
             UiAction::Notice { text, level } => self.notify(text, level),
+            UiAction::Storage(state) => event_loop.follow_storage(idx, state),
+            UiAction::Handover(state) => event_loop.follow_handover(idx, state),
+            UiAction::WorkerNotice(WorkerNotice {
+                session_id,
+                level,
+                text,
+            }) => {
+                let named = session_id.and_then(|id| event_loop.position(id));
+                let notice = match level.into() {
+                    NoticeLevel::Info => Notice::info(text),
+                    NoticeLevel::Warn => Notice::warn(text),
+                    NoticeLevel::Error => Notice::error(text),
+                };
+                event_loop.sessions[named.unwrap_or(idx)].app.notify(notice);
+            }
             UiAction::MessageLabelChanged(label) => {
-                for session in &mut self.sessions {
-                    session.app.message_labels.invalidate(label);
-                }
+                event_loop.sessions[idx]
+                    .app
+                    .message_labels
+                    .invalidate(label);
             }
             UiAction::SetWindowTitle(title) => {
-                if let Err(error) = terminal::set_window_title(&title) {
-                    tracing::warn!(%error, "failed to set window title");
+                if idx == event_loop.focused {
+                    name_window(&title);
                 }
+                event_loop.sessions[idx].window_title = Some(title);
             }
-            UiAction::OpenEditor {
-                target,
+            UiAction::EditCopy {
+                session_id,
                 path,
+                copy: _copy,
                 reply_tx,
             } => {
-                let pinned = target
-                    .as_ref()
-                    .ok_or_else(|| CLOSED_TARGET_ERR.to_owned())
-                    .and_then(|target| self.pinned_editor_path(target, &path));
-                let code = match pinned {
-                    Ok((index, path)) => self.open_editor(index, &path),
-                    Err(error) => {
-                        self.focused_app().notify(Notice::error(error));
+                let index = session_id.map_or(Some(idx), |id| event_loop.position(id));
+                let code = match index {
+                    Some(index) => event_loop.open_editor(index, &path),
+                    None => {
+                        let app = &mut event_loop.sessions[idx].app;
+                        app.notify(Notice::error(CLOSED_TARGET_ERR));
                         -1
                     }
                 };
                 let _ = reply_tx.send(code);
             }
             UiAction::OpenListPicker {
-                target,
+                asker,
                 id,
                 items,
                 config,
                 reply_tx,
             } => {
-                if let Some(index) = self.action_tab(target.as_ref()) {
-                    let picker = &mut self.sessions[index].app.lua_picker;
+                if let Some(tab) = event_loop.asking_tab(idx, asker) {
+                    let picker = &mut event_loop.sessions[tab].app.lua_picker;
                     picker.open(id, items, config, reply_tx);
-                    picker.awaited = target.is_some();
+                    picker.awaited = asker.is_some();
                 }
             }
             UiAction::OpenWin {
-                target,
+                asker,
                 buf,
                 config,
                 focus,
                 event_tx,
                 cmd_rx,
             } => {
-                let Some(index) = self.action_tab(target.as_ref()) else {
+                let Some(tab) = event_loop.asking_tab(idx, asker) else {
                     let _ = event_tx.try_send(WinEvent::Close);
                     return;
                 };
-                let app = &mut self.sessions[index].app;
+                let app = &mut event_loop.sessions[tab].app;
                 app.handle_open_win(buf, config, focus, event_tx, cmd_rx);
-                if focus && target.is_some() {
+                if focus && asker.is_some() {
                     app.float_mgr.await_newest();
                 }
                 // An active (non-deferred) ask rings now; a deferred one rings
@@ -138,42 +134,52 @@ impl UiSink for EventLoop<'_> {
                 }
             }
             UiAction::Session { req, reply_tx } => {
-                self.handle_session_request(req, reply_tx);
-            }
-            UiAction::ProviderUsageAck(ack) => {
-                self.handle_provider_usage_ack(ack);
-            }
-            UiAction::UsageFetch { force, reply_tx } => {
-                self.request_provider_usage(force, reply_tx);
+                event_loop.handle_session_request(idx, req, reply_tx);
             }
             UiAction::WinSaveView { reply_tx } => {
-                let _ = reply_tx.send(self.focused_app().win_view());
+                let _ = reply_tx.send(event_loop.sessions[idx].app.win_view());
             }
             UiAction::WinRestView { scroll_top } => {
-                self.focused_app().set_scroll_top(scroll_top);
+                event_loop.sessions[idx].app.set_scroll_top(scroll_top);
             }
-            UiAction::FocusAgent(agent) => self.focused_app().open_agent_chat(agent),
-            UiAction::ListInputHistory { reply_tx } => self.list_prompts(reply_tx),
-            UiAction::RecallInputHistory {
-                target,
+            UiAction::FocusAgent(agent) => {
+                event_loop.sessions[idx].app.open_agent_chat(agent);
+            }
+            UiAction::RecallPrompt {
+                session_id,
+                agent,
                 id,
+                listed,
                 reply_tx,
             } => {
-                let _ = reply_tx.send(self.recall_prompt(target.as_ref(), id));
+                let asked = session_id.map_or(Some(idx), |id| event_loop.position(id));
+                let recalled = asked.ok_or(NOT_LIVE_ERR).and_then(|asked| {
+                    let app = &mut event_loop.sessions[asked].app;
+                    let actions = app.recall_prompt(agent, id, &listed)?;
+                    event_loop.dispatch(asked, actions);
+                    Ok(())
+                });
+                let _ = reply_tx.send(recalled.map_err(str::to_owned));
             }
-            UiAction::RemoveInputHistory { id, reply_tx } => self.remove_prompt(id, reply_tx),
+            UiAction::PromptRemoved(id) => {
+                for runtime in &mut event_loop.sessions {
+                    runtime.app.input_box.forget(id);
+                }
+            }
             UiAction::Builtin {
-                target,
+                asker,
                 action,
                 anchor,
             } => {
-                if let Some(index) = self.action_tab(target.as_ref()) {
-                    let app = &mut self.sessions[index].app;
+                if let Some(tab) = event_loop.asking_tab(idx, asker) {
+                    let app = &mut event_loop.sessions[tab].app;
                     let actions = match action {
-                        BuiltinAction::PlanSubmit => app.submit_plan(target.as_ref()),
+                        BuiltinAction::PlanSubmit => {
+                            app.submit_plan(asker.map(|asker| asker.agent))
+                        }
                         _ => app.run_anchored_builtin(action, anchor),
                     };
-                    self.dispatch(index, actions);
+                    event_loop.dispatch(tab, actions);
                 }
             }
         }
@@ -181,17 +187,60 @@ impl UiSink for EventLoop<'_> {
 }
 
 impl EventLoop<'_> {
-    /// The tab {target} asked from, or the tab on screen when no agent asked.
+    /// Performs {action} of the worker behind the tab at {idx}. When several
+    /// tabs share it, that is the one the user looks at.
+    pub(super) fn render_in(&mut self, idx: usize, action: UiAction) {
+        let focused = &self.sessions[self.focused].ctx.worker;
+        let idx = if self.sessions[idx].ctx.worker.is_same(focused) {
+            self.focused
+        } else {
+            idx
+        };
+        // A window that the plugin closed before this would take the keys for
+        // what comes now, which the next frame shows.
+        for runtime in &mut self.sessions {
+            runtime.view_dirty |= runtime.app.float_mgr.tick() == Dirty::YES;
+        }
+        Tab {
+            event_loop: self,
+            idx,
+        }
+        .render(action);
+    }
+
+    fn follow_handover(&self, idx: usize, state: Handover) {
+        let worker = &self.sessions[idx].ctx.worker;
+        if state == Handover::Done {
+            worker.release();
+        }
+        worker.state().handover = state;
+    }
+
+    /// The store of a tab's worker went away or came back, or turns the worker
+    /// away.
+    fn follow_storage(&self, idx: usize, state: StorageState) {
+        let StorageState {
+            disconnected_since_ms,
+            refusal,
+        } = state;
+        let mut worker = self.sessions[idx].ctx.worker.state();
+        worker.storage = disconnected_since_ms.map_or(StoreStatus::Connected, |since_ms| {
+            StoreStatus::Disconnected { since_ms }
+        });
+        worker.refusal = refusal;
+    }
+
+    /// The tab that {asker} waits in, or the one at {idx} when no agent asked.
     /// `None` once the tab of the agent is closed or replaced: the user would
     /// take what opens elsewhere for a request of another agent.
-    fn action_tab(&self, target: Option<&AgentRef>) -> Option<usize> {
-        let Some(target) = target else {
-            return Some(self.focused);
+    fn asking_tab(&self, idx: usize, asker: Option<Asker>) -> Option<usize> {
+        let Some(session) = asker.and_then(|asker| asker.session_id) else {
+            return Some(idx);
         };
-        self.target_runtime_index(target)
-            .inspect_err(
-                |error| tracing::debug!(agent = %target.id(), %error, "plugin action dropped"),
-            )
-            .ok()
+        let tab = self.position(session);
+        if tab.is_none() {
+            tracing::debug!(%session, "plugin action dropped");
+        }
+        tab
     }
 }

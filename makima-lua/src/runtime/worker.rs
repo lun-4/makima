@@ -16,7 +16,7 @@ use super::tool_call::{
     compute_header, compute_mutable_path, run_describe, run_tool_call, run_tool_start,
     strip_traceback,
 };
-use super::{COMMAND_HANDLER_UNAVAILABLE, DISPATCH_POLL_INTERVAL, INTERRUPT_DEADLINE_MSG};
+use super::{COMMAND_HANDLER_UNAVAILABLE, DISPATCH_POLL_INTERVAL};
 use crate::agent_errors::AgentApiError;
 use crate::api::r#fn::deliver_job_event;
 use crate::api::fs::FsBackend;
@@ -39,6 +39,7 @@ use crate::bundle::Bundle;
 use crate::error::PluginError;
 use crate::splash::SplashPull;
 use futures::future::BoxFuture;
+use luau_host::INTERRUPT_DEADLINE_MSG;
 use makima_agent::cancel::{CancelMap, CancelToken};
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::tools::ToolRegistry;
@@ -715,6 +716,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::SetClockFormat(format) => {
                             rt.lua.set_app_data(format);
                         }
+                        Request::SetScreens(screens) => {
+                            rt.lua.set_app_data(screens);
+                        }
                         Request::SetShell(shell) => {
                             rt.lua.set_app_data(shell);
                         }
@@ -741,8 +745,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
-                        Request::RestoreToolAsync { item, event_tx } => {
-                            spawn_restore(&ex, &gate, &restores, &rt, item, event_tx);
+                        Request::RestoreToolAsync { item, sink } => {
+                            spawn_restore(&ex, &gate, &restores, &rt, item, sink);
                         }
                         Request::RestoreComplete { on_idle } => {
                             restores.complete(on_idle);
@@ -774,7 +778,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 // either way the fallback restore serves it.
                                 if let Some(fb) = fallback {
                                     spawn_restore(
-                                        &ex, &gate, &restores, &rt, fb.item, fb.event_tx,
+                                        &ex, &gate, &restores, &rt, fb.item, fb.sink,
                                     );
                                 } else {
                                     tracing::debug!(tool_use_id, "unhandled click ignored");
@@ -796,11 +800,12 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
-                        Request::ClickRegion { id, span } => {
+                        Request::ClickRegion { id, span, client } => {
                             if let Some((func, plugin)) = bar::click_callback(&rt.lua, id) {
                                 let owner = crate::orchestration::plugin_authority(&rt.lua, plugin.clone());
-                                let handle = TaskCell::new(CancelToken::none(), None, None)
-                                    .into_handle();
+                                let mut cell = TaskCell::new(CancelToken::none(), None, None);
+                                cell.client = client;
+                                let handle = cell.into_handle();
                                 let lua = rt.lua.clone();
                                 let g = Rc::clone(&gate);
                                 ex.spawn(async move {
@@ -830,8 +835,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::ChatClosed { agent } => {
                             bar::drop_chat(&rt.lua, agent);
                         }
-                        Request::ObserveAgents(manager) => {
-                            crate::agent_autocmd::observe(&rt.lua, &manager);
+                        Request::ObserveAgents { manager, tools } => {
+                            crate::agent_autocmd::observe(&rt.lua, &manager, tools);
                             if let Ok(root) = manager.root() {
                                 crate::api::state::observe(&rt.lua, &manager.journal(), &root);
                             }
@@ -902,7 +907,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 .app_data_ref::<LabelPolicies>()
                                 .and_then(|policies| policies.function(&rt.lua, label));
                             let Some(func) = func else {
-                                let _ = reply.send(None);
+                                reply(None);
                                 continue;
                             };
                             let handle = TaskCell::new(CancelToken::none(), None, None).into_handle();
@@ -918,7 +923,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                         run_policy(&lua, func, label, *ctx),
                                     ),
                                 );
-                                let _ = reply.send(call.await);
+                                reply(call.await);
                             })
                             .detach();
                         }
@@ -975,7 +980,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
-                        Request::RunKeybindCallback { id, target } => {
+                        Request::RunKeybindCallback { id, target, client } => {
                             let func = rt.lua.app_data_ref::<KeymapStore>().and_then(|store| {
                                 let plugin = store.snapshot_entries().into_iter().find(|entry| entry.id == id)?.plugin;
                                 let key = store.callback_for_id(id)?;
@@ -988,6 +993,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 let lua = rt.lua.clone();
                                 ex.spawn(async move {
                                     let scope = TaskScope::detached(&lua);
+                                    lock_cell(scope.handle()).client = client;
                                     lock_cell(scope.handle()).caller = caller;
                                     if let Ok(Some(target)) = &target {
                                         lock_cell(scope.handle()).pinned_target = Some(target.clone());
@@ -1039,7 +1045,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             let items =
                                 run_detached(&rt.lua, completion::collect_completion_items(&rt.lua, &ctx))
                                     .await;
-                            let _ = reply.send(items);
+                            reply(items);
                         }
                         Request::CollectCommandArgumentItems(work) => {
                             let request = work.value();
@@ -1077,7 +1083,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             let res =
                                 run_detached(&rt.lua, completion::expand_references(&rt.lua, &text))
                                     .await;
-                            let _ = reply.send(res);
+                            reply(res);
                         }
                         Request::SetSessionOption {
                             coordinator,

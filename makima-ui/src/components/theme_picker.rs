@@ -1,6 +1,7 @@
-use crate::click::{HitTarget, PickerId};
+use crate::click::PickerId;
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction};
+use crate::components::picker::{Picker, PickerList};
 use crate::repaint::Cadence;
 use crate::theme::{ThemesProvider, apply_theme};
 
@@ -8,7 +9,7 @@ use std::sync::Arc;
 
 use crossterm::event::KeyEvent;
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 
 const TITLE: &str = " Themes ";
 
@@ -74,18 +75,6 @@ impl ThemePicker {
         }
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
-        self.picker.view(frame, area)
-    }
-
-    pub fn handle_paste(&mut self, text: &str) -> bool {
-        let consumed = self.picker.handle_paste(text);
-        if consumed {
-            self.apply_preview();
-        }
-        consumed
-    }
-
     fn apply_preview(&self) {
         if let Some(name) = self.picker.selected_item() {
             apply_theme(self.provider.as_ref(), name);
@@ -96,37 +85,6 @@ impl ThemePicker {
         if let Some(ref name) = self.original_theme_name {
             apply_theme(self.provider.as_ref(), name);
         }
-    }
-    pub fn click_input(&mut self, pos: Position) -> bool {
-        self.picker.click_input(pos)
-    }
-
-    pub fn select(&mut self, index: usize) -> bool {
-        self.picker.select(index)
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.picker.scroll(delta);
-    }
-
-    pub fn hits(&self) -> Vec<HitTarget> {
-        if self.is_open() {
-            self.picker.hits()
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub fn scroll_line(&self) -> Option<u32> {
-        self.is_open().then(|| self.picker.scroll_line())
-    }
-
-    pub fn content_len(&self) -> Option<u32> {
-        self.is_open().then(|| self.picker.content_len()).flatten()
-    }
-
-    pub fn scroll_to_line(&mut self, line: u32) {
-        self.picker.scroll_to_line(line);
     }
 }
 
@@ -141,6 +99,28 @@ impl Overlay for ThemePicker {
 
     fn cadence(&self) -> Cadence {
         self.picker.cadence()
+    }
+}
+
+impl Picker for ThemePicker {
+    fn list(&self) -> Option<&dyn PickerList> {
+        Some(&self.picker)
+    }
+
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
+        Some(&mut self.picker)
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+        self.picker.view(frame, area)
+    }
+
+    fn handle_paste(&mut self, text: &str) -> bool {
+        let consumed = self.picker.handle_paste(text);
+        if consumed {
+            self.apply_preview();
+        }
+        consumed
     }
 }
 

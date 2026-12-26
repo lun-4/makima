@@ -52,6 +52,27 @@ pub fn write_json<T: Serialize + ?Sized>(
     Ok(())
 }
 
+/// Applies {change} to the value of {key}, on top of what other processes
+/// stored meanwhile.
+pub fn update_json<T: Serialize + DeserializeOwned + Default>(
+    store: &dyn Store,
+    key: &str,
+    change: impl Fn(&mut T),
+) -> Result<(), StoreError> {
+    loop {
+        let stored = read(store, key)?;
+        let mut value: T = match &stored {
+            Some(raw) => serde_json::from_str(raw).map_err(|error| invalid(key, &error))?,
+            None => T::default(),
+        };
+        change(&mut value);
+        let encoded = serde_json::to_string(&value).map_err(|error| invalid(key, &error))?;
+        if store.put_settings(&[setting(key, stored)], &[setting(key, Some(encoded))])? {
+            return Ok(());
+        }
+    }
+}
+
 fn invalid(key: &str, error: &serde_json::Error) -> StoreError {
     StoreError::Sqlite(format!("setting {key}: {error}"))
 }

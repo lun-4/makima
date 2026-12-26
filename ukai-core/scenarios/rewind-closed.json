@@ -1,0 +1,19 @@
+{
+  "about": "who does not go back after all lets the agent go on",
+  "behaviour": ["dialog-1", "dialog-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "rewind"},
+    {"see": {"thread": {"dialog": {"kind": "rewind", "is_waiting": true}}}},
+    {"on": "thread", "expect": {"method": "_makima/session/wake", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin"}}, "as": "wake"},
+    {"on": "thread", "answer": "wake", "result": null},
+    {"on": "thread", "expect": {"method": "_makima/session/rewind", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin"}}, "as": "rewind"},
+    {"on": "thread", "answer": "rewind", "result": {"rewind": 7, "targets": [{"type": "prompt", "text": "first"}, {"type": "prompt", "text": "second"}]}},
+    {"see": {"thread": {"dialog": {"kind": "rewind", "is_waiting": false, "options": [{"label": "second"}, {"label": "first"}]}}}},
+    {"user": "close_dialog"},
+    {"on": "thread", "expect": {"method": "_makima/session/rewind/cancel", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "rewind": 7}}},
+    {"see": {"thread": {"dialog": null}}},
+    {"on": "thread", "never": {"method": "_makima/session/rewind/commit"}}
+  ]
+}

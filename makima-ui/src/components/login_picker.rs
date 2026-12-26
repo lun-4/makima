@@ -1,31 +1,28 @@
 use std::io;
 use std::iter;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::Stdio;
+use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use flume::{Receiver, Sender};
+use makima_config::env::ClientEnv;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Wrap;
-use smol::Task;
 
-use makima_agent::login::{LoginOutcome, LoginRequest, drive_login};
-use makima_config::providers::file_path;
-use makima_domain::ModelPolicy;
-use makima_lua::{WindowKind, WindowSize};
-use makima_providers::login::{ChoiceOption, InteractionRequest, InteractionService};
-use makima_providers::provider::BoxFuture;
-use makima_providers::{AgentError, ModelId, ProviderRegistry};
-use makima_storage::StateDir;
+use makima_lua::{
+    LoginNews, LoginNotice, LoginOption, LoginPrompt, LoginTalk, SessionClient, WindowKind,
+    WindowSize,
+};
+use makima_providers::ModelId;
 
 use crate::click::{ClickTarget, HitTarget, PickerId};
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::list_view::SearchLine;
 use crate::components::modal::Modal;
+use crate::components::picker::{Picker, PickerList};
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -33,10 +30,9 @@ use crate::theme;
 const TITLE: &str = " Login ";
 const WAITING_MESSAGE: &str = "Waiting... (Esc to cancel)";
 const SECRET_MASK: &str = "*";
-const NO_TERMINAL_ERR: &str =
-    "this login runs a program on the terminal; run `makima auth login` in a shell";
+const NO_WORKER: &str = "Error: the session is not there yet";
 
-struct ChoiceItem(ChoiceOption);
+struct ChoiceItem(LoginOption);
 
 impl PickerItem for ChoiceItem {
     fn label(&self) -> &str {
@@ -52,51 +48,39 @@ impl PickerItem for ChoiceItem {
     }
 }
 
-enum LoginEvent {
-    Prompt(InteractionRequest, Sender<String>),
-    Finished(Result<LoginOutcome, AgentError>),
+/// A login that runs. Dropping it cancels the login.
+trait RunningLogin: Send {
+    fn try_next(&self) -> Result<LoginNews, flume::TryRecvError>;
+    fn answer(&self, question: u64, answer: String);
 }
 
-/// Hands each request to the picker, which answers from the UI thread.
-struct TuiInteraction(Sender<LoginEvent>);
+impl RunningLogin for LoginTalk {
+    fn try_next(&self) -> Result<LoginNews, flume::TryRecvError> {
+        self.try_next()
+    }
 
-impl InteractionService for TuiInteraction {
-    fn interact(&self, request: InteractionRequest) -> BoxFuture<'_, Result<String, AgentError>> {
-        if matches!(request, InteractionRequest::Terminal(_)) {
-            return Box::pin(async {
-                Err(AgentError::Config {
-                    message: NO_TERMINAL_ERR.into(),
-                })
-            });
-        }
-        let (reply, answer) = flume::bounded(1);
-        let sent = self.0.send(LoginEvent::Prompt(request, reply));
-        Box::pin(async move {
-            sent.map_err(|_| AgentError::Cancelled)?;
-            answer.recv_async().await.map_err(|_| AgentError::Cancelled)
-        })
+    fn answer(&self, question: u64, answer: String) {
+        self.answer(question, answer);
     }
 }
 
-/// Dropping it cancels the login.
-struct LoginTask {
-    _task: Task<()>,
-    events: Receiver<LoginEvent>,
-}
+const BROWSER_ENV: &str = "BROWSER";
+
+type Begin = Box<dyn Fn() -> Box<dyn RunningLogin> + Send>;
 
 enum Step {
     Closed,
-    /// The login driver is busy off the UI thread.
+    /// The worker is busy.
     Waiting,
     Choice {
         picker: Box<ListPicker<ChoiceItem>>,
-        reply: Sender<String>,
+        question: u64,
     },
     Input {
         input: TextBuffer,
         prompt: String,
         secret: bool,
-        reply: Sender<String>,
+        question: u64,
     },
     Done {
         message: String,
@@ -113,11 +97,8 @@ type Browser = Box<dyn Fn(&str) -> io::Result<()> + Send>;
 
 pub struct LoginPicker {
     step: Step,
-    providers: Arc<ProviderRegistry>,
-    storage: StateDir,
-    model_policy: Arc<ModelPolicy>,
-    providers_file: PathBuf,
-    login: Option<LoginTask>,
+    begin: Option<Begin>,
+    login: Option<Box<dyn RunningLogin>>,
     /// Notices from the provider's login, shown until the picker closes.
     notes: Vec<String>,
     /// Opens a URL in the user's browser; tests swap in one that records it.
@@ -126,8 +107,36 @@ pub struct LoginPicker {
     input_area: Rect,
 }
 
+/// In the browser of the user, which may only be named in a `.env` file.
+pub(crate) fn browse(env: &ClientEnv, url: &str) -> io::Result<()> {
+    match env.unset_in_process(BROWSER_ENV) {
+        Some(browser) => open_in(browser, url),
+        None => open_in_browser(url),
+    }
+}
+
 fn open_in_browser(url: &str) -> io::Result<()> {
     open::that_detached(url)
+}
+
+/// As [`open_in_browser`], for a browser that only a `.env` file names.
+fn open_in(browser: &str, url: &str) -> io::Result<()> {
+    let mut failure = io::ErrorKind::NotFound.into();
+    for mut opener in open::commands(url) {
+        opener
+            .env(BROWSER_ENV, browser)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match opener.spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || child.wait());
+                return Ok(());
+            }
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
 }
 
 impl LoginPicker {
@@ -137,17 +146,10 @@ impl LoginPicker {
         }
     }
 
-    pub fn new(
-        providers: Arc<ProviderRegistry>,
-        storage: StateDir,
-        model_policy: Arc<ModelPolicy>,
-    ) -> Self {
+    pub fn new() -> Self {
         Self {
             step: Step::Closed,
-            providers,
-            storage,
-            model_policy,
-            providers_file: file_path(),
+            begin: None,
             login: None,
             notes: Vec::new(),
             browser: Box::new(open_in_browser),
@@ -155,64 +157,78 @@ impl LoginPicker {
         }
     }
 
-    /// Starts the shared login driver in the background; its questions
-    /// arrive through `poll`.
+    /// Takes the browser of the user from what the worker read.
+    pub(crate) fn use_browser_of(&mut self, env: &ClientEnv) {
+        if let Some(browser) = env.unset_in_process(BROWSER_ENV) {
+            let browser = browser.to_owned();
+            self.browser = Box::new(move |url| open_in(&browser, url));
+        }
+    }
+
+    pub(crate) fn connect(&mut self, worker: SessionClient) {
+        self.begin = Some(Box::new(move || Box::new(worker.start_login())));
+    }
+
+    /// Has the worker start a login; its questions arrive through `poll`.
     pub fn open(&mut self) {
-        let (events_tx, events) = flume::unbounded();
-        let providers = Arc::clone(&self.providers);
-        let storage = self.storage.clone();
-        let model_policy = Arc::clone(&self.model_policy);
-        let providers_file = self.providers_file.clone();
-        let request = LoginRequest { provider: None };
-        let task = smol::spawn(async move {
-            let ui = Arc::new(TuiInteraction(events_tx.clone()));
-            let outcome = drive_login(
-                &providers,
-                ui,
-                &storage,
-                &providers_file,
-                &model_policy,
-                request,
-            )
-            .await;
-            let _ = events_tx.send(LoginEvent::Finished(outcome));
-        });
-        self.login = Some(LoginTask {
-            _task: task,
-            events,
-        });
         self.notes.clear();
-        self.step = Step::Waiting;
+        self.login = self.begin.as_ref().map(|begin| begin());
+        self.step = match self.login {
+            Some(_) => Step::Waiting,
+            None => Step::Done {
+                message: NO_WORKER.into(),
+            },
+        };
+    }
+
+    fn answer(&self, question: u64, answer: String) {
+        if let Some(login) = &self.login {
+            login.answer(question, answer);
+        }
     }
 
     pub fn poll(&mut self) -> (Dirty, Option<LoginPickerAction>) {
         let mut dirty = Dirty::NO;
         let mut action = None;
-        while let Some(event) = self.login.as_ref().and_then(|l| l.events.try_recv().ok()) {
+        while let Some(news) = self.next_news() {
             dirty = Dirty::YES;
-            action = self.handle_event(event).or(action);
+            action = self.handle_news(news).or(action);
         }
         (dirty, action)
     }
 
-    fn handle_event(&mut self, event: LoginEvent) -> Option<LoginPickerAction> {
-        match event {
-            LoginEvent::Prompt(request, reply) => {
-                let note = match request {
-                    InteractionRequest::Input {
+    #[cfg(test)]
+    pub(crate) fn hear_for_test(&mut self, news: LoginNews) {
+        let _ = self.handle_news(news);
+    }
+
+    fn next_news(&mut self) -> Option<LoginNews> {
+        match self.login.as_ref()?.try_next() {
+            Ok(news) => Some(news),
+            Err(flume::TryRecvError::Empty) => None,
+            Err(flume::TryRecvError::Disconnected) => {
+                self.login = None;
+                // After its last news a login has nothing more to say.
+                (!matches!(self.step, Step::Done { .. })).then_some(LoginNews::Cancelled)
+            }
+        }
+    }
+
+    fn handle_news(&mut self, news: LoginNews) -> Option<LoginPickerAction> {
+        match news {
+            LoginNews::Asked { question, prompt } => {
+                self.step = match prompt {
+                    LoginPrompt::Input {
                         prompt,
                         secret,
                         default,
-                    } => {
-                        self.step = Step::Input {
-                            input: TextBuffer::new(default.unwrap_or_default()),
-                            prompt,
-                            secret,
-                            reply,
-                        };
-                        return None;
-                    }
-                    InteractionRequest::Choice { prompt, options } => {
+                    } => Step::Input {
+                        input: TextBuffer::new(default.unwrap_or_default()),
+                        prompt,
+                        secret,
+                        question,
+                    },
+                    LoginPrompt::Choice { prompt, options } => {
                         let mut picker = ListPicker::new().with_picker(PickerId::Login);
                         if !self.notes.is_empty() {
                             picker = picker.with_footer_line(Line::from(self.notes.join(" · ")));
@@ -221,47 +237,44 @@ impl LoginPicker {
                             options.into_iter().map(ChoiceItem).collect(),
                             format!(" {prompt} "),
                         );
-                        self.step = Step::Choice {
+                        Step::Choice {
                             picker: Box::new(picker),
-                            reply,
-                        };
-                        return None;
+                            question,
+                        }
                     }
-                    InteractionRequest::Instructions(text) => text,
-                    InteractionRequest::DeviceCode { url, code } => {
+                };
+                None
+            }
+            LoginNews::Told { notice } => {
+                self.notes.push(match notice {
+                    LoginNotice::Instructions { text } => text,
+                    LoginNotice::DeviceCode { url, code } => {
                         format!("Open {url} and enter code {code}")
                     }
-                    InteractionRequest::OpenBrowser(url) => {
+                    LoginNotice::OpenBrowser { url } => {
                         self.open_browser(&url);
                         format!("Opening {url}")
                     }
-                    InteractionRequest::Terminal(_) => unreachable!("answered by TuiInteraction"),
-                };
-                self.notes.push(note);
-                let _ = reply.send(String::new());
+                });
                 None
             }
-            LoginEvent::Finished(Ok(LoginOutcome {
+            LoginNews::Done {
                 provider,
                 display_name,
                 model,
-            })) => {
+            } => {
                 self.step = Step::Done {
                     message: format!("Authenticated: {display_name}"),
                 };
                 Some(match model {
                     Some(model) => LoginPickerAction::Authenticated { model },
-                    None => LoginPickerAction::Configured {
-                        slug: provider.to_string(),
-                    },
+                    None => LoginPickerAction::Configured { slug: provider },
                 })
             }
-            LoginEvent::Finished(Err(AgentError::Cancelled)) => {
-                Some(self.transition(StepAction::Close))
-            }
-            LoginEvent::Finished(Err(error)) => {
+            LoginNews::Cancelled => Some(self.transition(StepAction::Close)),
+            LoginNews::Failed { message } => {
                 self.step = Step::Done {
-                    message: format!("Error: {error}"),
+                    message: format!("Error: {message}"),
                 };
                 Some(LoginPickerAction::Consumed)
             }
@@ -273,59 +286,48 @@ impl LoginPicker {
         self.step = Step::Waiting;
     }
 
-    #[cfg(test)]
-    pub(crate) fn ask_for_test(&mut self, request: InteractionRequest) {
-        self.handle_event(LoginEvent::Prompt(request, flume::unbounded().0));
-    }
-
-    pub fn handle_paste(&mut self, text: &str) -> bool {
-        match &mut self.step {
-            Step::Input { input, .. } => {
-                input.insert_text(text);
-                true
-            }
-            _ => false,
-        }
-    }
-
     pub fn handle_key(&mut self, key: KeyEvent) -> LoginPickerAction {
+        let (action, answer) = self.step_key(key);
+        if let Some((question, answer)) = answer {
+            self.answer(question, answer);
+        }
+        self.transition(action)
+    }
+
+    /// What {key} leads to, and what it answers.
+    fn step_key(&mut self, key: KeyEvent) -> (StepAction, Option<(u64, String)>) {
         let action = match &mut self.step {
-            Step::Closed => return LoginPickerAction::Consumed,
-            Step::Waiting => match key.code {
-                KeyCode::Esc => StepAction::Close,
-                _ => return LoginPickerAction::Consumed,
-            },
-            Step::Choice { picker, reply } => match picker.handle_key(key) {
+            Step::Closed => StepAction::None,
+            Step::Waiting if key.code == KeyCode::Esc => StepAction::Close,
+            Step::Waiting => StepAction::None,
+            Step::Choice { picker, question } => match picker.handle_key(key) {
                 PickerAction::Select(item) => {
-                    let _ = reply.send(item.0.id);
-                    StepAction::Wait
+                    return (StepAction::Wait, Some((*question, item.0.id)));
                 }
                 PickerAction::Close => StepAction::Close,
                 PickerAction::Consumed | PickerAction::Toggle(..) | PickerAction::Delete(..) => {
-                    return LoginPickerAction::Consumed;
+                    StepAction::None
                 }
             },
-            Step::Input { input, reply, .. } => match key.code {
+            Step::Input {
+                input, question, ..
+            } => match key.code {
                 KeyCode::Enter => {
-                    let _ = reply.send(input.value().trim().to_owned());
-                    StepAction::Wait
+                    let answer = input.value().trim().to_owned();
+                    return (StepAction::Wait, Some((*question, answer)));
                 }
                 KeyCode::Esc => StepAction::Close,
                 _ => {
                     input.handle_key(key);
-                    return LoginPickerAction::Consumed;
-                }
-            },
-            Step::Done { .. } => {
-                if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
-                    StepAction::Close
-                } else {
                     StepAction::None
                 }
+            },
+            Step::Done { .. } if matches!(key.code, KeyCode::Enter | KeyCode::Esc) => {
+                StepAction::Close
             }
+            Step::Done { .. } => StepAction::None,
         };
-
-        self.transition(action)
+        (action, None)
     }
 
     fn transition(&mut self, action: StepAction) -> LoginPickerAction {
@@ -355,53 +357,30 @@ impl LoginPicker {
             _ => None,
         }
     }
+}
 
-    pub fn scroll(&mut self, delta: i32) {
-        if let Some(picker) = self.choice_picker_mut() {
-            picker.scroll(delta);
-        }
+impl Overlay for LoginPicker {
+    fn is_open(&self) -> bool {
+        !matches!(self.step, Step::Closed)
     }
 
-    pub fn click_input(&mut self, pos: Position) -> bool {
-        let area = self.input_area;
-        match &mut self.step {
-            Step::Choice { picker, .. } => picker.click_input(pos),
-            Step::Input { input, .. } => SearchLine::chevron().click(input, area, pos),
-            _ => false,
-        }
+    fn close(&mut self) {
+        self.login = None;
+        self.step = Step::Closed;
+    }
+}
+
+impl Picker for LoginPicker {
+    fn list(&self) -> Option<&dyn PickerList> {
+        self.choice_picker().map(|picker| picker as &dyn PickerList)
     }
 
-    pub fn click_row(&mut self, index: usize) -> bool {
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
         self.choice_picker_mut()
-            .is_some_and(|picker| picker.select(index))
+            .map(|picker| picker as &mut dyn PickerList)
     }
 
-    pub fn hits(&self) -> Vec<HitTarget> {
-        match &self.step {
-            Step::Choice { picker, .. } => picker.hits(),
-            Step::Input { .. } => vec![HitTarget {
-                rect: self.input_area,
-                target: ClickTarget::PickerInput(PickerId::Login),
-            }],
-            _ => Vec::new(),
-        }
-    }
-
-    pub fn scroll_line(&self) -> Option<u32> {
-        self.choice_picker().map(ListPicker::scroll_line)
-    }
-
-    pub fn content_len(&self) -> Option<u32> {
-        self.choice_picker().and_then(ListPicker::content_len)
-    }
-
-    pub fn scroll_to_line(&mut self, line: u32) {
-        if let Some(picker) = self.choice_picker_mut() {
-            picker.scroll_to_line(line);
-        }
-    }
-
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         self.input_area = Rect::default();
         match &mut self.step {
             Step::Closed => Rect::default(),
@@ -443,16 +422,37 @@ impl LoginPicker {
             }
         }
     }
-}
 
-impl Overlay for LoginPicker {
-    fn is_open(&self) -> bool {
-        !matches!(self.step, Step::Closed)
+    fn handle_paste(&mut self, text: &str) -> bool {
+        match &mut self.step {
+            Step::Closed => false,
+            Step::Choice { picker, .. } => picker.handle_paste(text),
+            Step::Input { input, .. } => {
+                input.insert_text(text);
+                true
+            }
+            Step::Waiting | Step::Done { .. } => true,
+        }
     }
 
-    fn close(&mut self) {
-        self.login = None;
-        self.step = Step::Closed;
+    fn hits(&self) -> Vec<HitTarget> {
+        match &self.step {
+            Step::Choice { picker, .. } => picker.hits(),
+            Step::Input { .. } => vec![HitTarget {
+                rect: self.input_area,
+                target: ClickTarget::PickerInput(PickerId::Login),
+            }],
+            _ => Vec::new(),
+        }
+    }
+
+    fn click_input(&mut self, pos: Position) -> bool {
+        let area = self.input_area;
+        match &mut self.step {
+            Step::Choice { picker, .. } => picker.click_input(pos),
+            Step::Input { input, .. } => SearchLine::chevron().click(input, area, pos),
+            _ => false,
+        }
     }
 }
 
@@ -512,16 +512,20 @@ pub enum LoginPickerAction {
 mod tests {
     use crate::BUNDLE;
     use makima_lua::test_support::PluginHostTestExt;
-    use std::time::Duration;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use crossterm::event::KeyModifiers;
     use makima_agent::tools::ToolRegistry;
     use makima_config::locations::PROVIDERS_FILE;
     use makima_config::providers::ProvidersConfig;
     use makima_lua::PluginHost;
+    use makima_lua::session_login::{LoginSetup, OpenLogin};
     use makima_lua::test_support::InMemoryFs;
     use makima_lua::ui_sink::HostUi;
     use makima_providers::ModelTiers;
+    use makima_storage::StateDir;
     use makima_storage::auth::load_credentials;
     use makima_storage::model::read_model;
     use serde_json::json;
@@ -577,11 +581,28 @@ mod tests {
         })
     "#;
 
+    /// The worker's side, without a session around it.
+    struct LocalLogin {
+        open: OpenLogin,
+        news: flume::Receiver<LoginNews>,
+    }
+
+    impl RunningLogin for LocalLogin {
+        fn try_next(&self) -> Result<LoginNews, flume::TryRecvError> {
+            self.news.try_recv()
+        }
+
+        fn answer(&self, question: u64, answer: String) {
+            self.open.answer(question, answer);
+        }
+    }
+
     struct Fixture {
         _host: PluginHost,
         picker: LoginPicker,
         storage: StateDir,
-        opened: Receiver<String>,
+        providers_file: PathBuf,
+        opened: flume::Receiver<String>,
         _state: TempDir,
     }
 
@@ -614,10 +635,26 @@ mod tests {
                         let _ = opened_tx.send(url.to_owned());
                         Ok(())
                     }),
-                    providers_file,
-                    ..LoginPicker::new(registry, storage.clone(), Arc::new(ModelPolicy::default()))
+                    begin: Some(Box::new({
+                        let (storage, providers_file) = (storage.clone(), providers_file.clone());
+                        move || {
+                            let setup = LoginSetup {
+                                providers: Arc::clone(&registry),
+                                storage: storage.clone(),
+                                model_policy: Arc::default(),
+                                providers_file: providers_file.clone(),
+                            };
+                            let (sender, news) = flume::unbounded();
+                            let open = setup.begin(move |news| {
+                                let _ = sender.send(news);
+                            });
+                            Box::new(LocalLogin { open, news })
+                        }
+                    })),
+                    ..LoginPicker::new()
                 },
                 _host: host,
+                providers_file,
                 storage,
                 opened,
                 _state: state,
@@ -626,9 +663,14 @@ mod tests {
 
         /// Handles the login's next event, waiting a bounded time for it.
         fn next_event(&mut self) -> Option<LoginPickerAction> {
-            let login = self.picker.login.as_ref().expect("login running");
-            let event = login.events.recv_timeout(BOUND).expect("login event");
-            self.picker.handle_event(event)
+            let deadline = Instant::now() + BOUND;
+            loop {
+                if let Some(news) = self.picker.next_news() {
+                    return self.picker.handle_news(news);
+                }
+                assert!(Instant::now() < deadline, "login event");
+                std::thread::yield_now();
+            }
         }
 
         fn choose(&mut self, id: &str) {
@@ -656,17 +698,12 @@ mod tests {
     #[test_case(3, 1; "wide_character")]
     #[test_case(20, 3; "past_end")]
     fn text_entry_click_moves_caret(column: u16, expected: usize) {
-        let state = TempDir::new().unwrap();
-        let mut picker = LoginPicker::new(
-            Arc::new(ProviderRegistry::default()),
-            StateDir::from_path(state.path().to_path_buf()),
-            Arc::new(ModelPolicy::default()),
-        );
+        let mut picker = LoginPicker::new();
         picker.step = Step::Input {
             input: TextBuffer::new("a界z".into()),
             prompt: KEY_PROMPT.into(),
             secret: false,
-            reply: flume::unbounded().0,
+            question: 1,
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -694,23 +731,21 @@ mod tests {
 
     #[test]
     fn every_login_step_is_a_new_window() {
-        let state = TempDir::new().unwrap();
-        let mut picker = LoginPicker::new(
-            Arc::new(ProviderRegistry::default()),
-            StateDir::from_path(state.path().to_path_buf()),
-            Arc::new(ModelPolicy::default()),
-        );
-        let choice = |options: usize| InteractionRequest::Choice {
-            prompt: KEY_PROMPT.into(),
-            options: vec![
-                ChoiceOption {
-                    id: KEY.into(),
-                    label: KEY.into(),
-                    section: None,
-                    detail: None,
-                };
-                options
-            ],
+        let mut picker = LoginPicker::new();
+        let choice = |options: usize| LoginNews::Asked {
+            question: 1,
+            prompt: LoginPrompt::Choice {
+                prompt: KEY_PROMPT.into(),
+                options: vec![
+                    LoginOption {
+                        id: KEY.into(),
+                        label: KEY.into(),
+                        section: None,
+                        detail: None,
+                    };
+                    options
+                ],
+            },
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
@@ -721,11 +756,11 @@ mod tests {
                 .unwrap();
             popup.height
         };
-        picker.ask_for_test(choice(100));
+        picker.hear_for_test(choice(100));
         assert_eq!(height(&mut picker), 35);
         picker.wait_for_test();
         assert_eq!(height(&mut picker), 3);
-        picker.ask_for_test(choice(2));
+        picker.hear_for_test(choice(2));
         assert_eq!(height(&mut picker), 20);
     }
 
@@ -734,12 +769,7 @@ mod tests {
     fn input_stays_visible_below_wrapped_notes(width: u16, height: u16) {
         const PASTED: &str = "pasted";
         const SECOND_LINE: &str = "second line";
-        let state = TempDir::new().unwrap();
-        let mut picker = LoginPicker::new(
-            Arc::new(ProviderRegistry::default()),
-            StateDir::from_path(state.path().to_path_buf()),
-            Arc::new(ModelPolicy::default()),
-        );
+        let mut picker = LoginPicker::new();
         picker.notes = vec![
             format!("Opening https://auth.example.test/?{}", "q".repeat(600)),
             format!("first line\n{SECOND_LINE}"),
@@ -748,7 +778,7 @@ mod tests {
             input: TextBuffer::new(PASTED.into()),
             prompt: URL_PROMPT.into(),
             secret: false,
-            reply: flume::unbounded().0,
+            question: 1,
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
@@ -771,12 +801,7 @@ mod tests {
     #[test_case(40, 12 ; "cramped")]
     fn outcome_stays_visible_below_wrapped_notes(width: u16, height: u16) {
         const OUTCOME: &str = "Error: login expired";
-        let state = TempDir::new().unwrap();
-        let mut picker = LoginPicker::new(
-            Arc::new(ProviderRegistry::default()),
-            StateDir::from_path(state.path().to_path_buf()),
-            Arc::new(ModelPolicy::default()),
-        );
+        let mut picker = LoginPicker::new();
         picker.notes = vec![format!(
             "Opening https://auth.example.test/?{}",
             "q".repeat(600)
@@ -838,7 +863,7 @@ mod tests {
             load_credentials(&fixture.storage, PROVIDER),
             Some(json!({ "api_key": KEY, "host": ANSWERED_URL }))
         );
-        let section = ProvidersConfig::try_load_from(&fixture.picker.providers_file).unwrap();
+        let section = ProvidersConfig::try_load_from(&fixture.providers_file).unwrap();
         assert_eq!(
             section.get(PROVIDER).unwrap().0["base_url"].as_str(),
             Some(ANSWERED_URL)

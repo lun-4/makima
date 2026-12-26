@@ -31,7 +31,7 @@ use makima_storage::{
     session_state::StoredTurnOutcome, session_state::StoredTurnProvenance,
     session_state::StoredTurnResult, session_state::StoredTurnStatus, sessions::HistorySnapshot,
     sessions::Session, sessions::SessionError, sessions::SessionRecord, sessions::next_epoch,
-    store::StoreError,
+    store::LeaseToken, store::StoreError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,6 +52,15 @@ pub enum SessionSource {
     Existing(MakimaId),
     New(StoredSession),
     ExistingOrNew(StoredSession),
+}
+
+impl SessionSource {
+    pub fn id(&self) -> MakimaId {
+        match self {
+            Self::Existing(id) => *id,
+            Self::New(session) | Self::ExistingOrNew(session) => session.id,
+        }
+    }
 }
 
 pub struct OpenModel<'a> {
@@ -87,6 +96,18 @@ pub enum OpenSessionError {
     Recovery(#[from] CheckpointError),
 }
 
+impl OpenSessionError {
+    /// The error of the store, whichever way it came.
+    pub fn store(&self) -> Option<&StoreError> {
+        match self {
+            Self::Store(error) => Some(error),
+            Self::Storage(error) => error.store(),
+            Self::Load(error) => error.store(),
+            _ => None,
+        }
+    }
+}
+
 pub struct SessionOpening {
     pub session: StoredSession,
     pub model: Model,
@@ -109,20 +130,23 @@ pub fn open_session(
     model: OpenModel<'_>,
     resume_cwd: Option<&str>,
 ) -> Result<SessionOpening, OpenSessionError> {
-    claim_source(storage, source, resume_cwd)?.into_opening(model)
+    claim_source(storage, source, resume_cwd, None)?.into_opening(model)
 }
 
-/// Claims the session's lease and loads it. Blocks on the store.
+/// Claims the session's lease and loads it. Whoever takes over from the owner
+/// of {previous} need not wait for that lease to lapse. Blocks on the store.
 pub fn claim_source(
     storage: &StateDir,
     source: SessionSource,
     resume_cwd: Option<&str>,
+    previous: Option<&LeaseToken>,
 ) -> Result<ClaimedSource, OpenSessionError> {
     let id = match &source {
         SessionSource::Existing(id) => *id,
         SessionSource::New(seed) | SessionSource::ExistingOrNew(seed) => seed.id,
     };
-    let lease = session_lock::claim(storage, &id)?.ok_or(OpenSessionError::Busy(id))?;
+    let lease =
+        session_lock::claim_after(storage, &id, previous)?.ok_or(OpenSessionError::Busy(id))?;
     let (session, resumed) = match (source, StoredSession::load(id, storage)) {
         (SessionSource::New(_), Ok(_)) => return Err(OpenSessionError::Exists(id)),
         (_, Ok(session)) => {
@@ -133,10 +157,11 @@ pub fn claim_source(
             }
             (session, true)
         }
-        (
-            SessionSource::New(seed) | SessionSource::ExistingOrNew(seed),
-            Err(SessionError::Storage(StorageError::NotFound(_))),
-        ) => (seed, false),
+        (SessionSource::New(seed) | SessionSource::ExistingOrNew(seed), Err(error))
+            if error.is_not_found() =>
+        {
+            (seed, false)
+        }
         (_, Err(error)) => return Err(error.into()),
     };
     Ok(ClaimedSource {
@@ -233,10 +258,7 @@ impl SessionOpening {
         continue_turns: bool,
     ) -> Result<(Arc<SessionWriter>, Arc<LockHeartbeat>, RecoveredSession), OpenSessionError> {
         let id = self.session.id;
-        let root = self
-            .session
-            .root_agent_id()
-            .unwrap_or_else(AgentId::generate);
+        let root = self.session.root_or_new();
         self.session.bind_root_id(root)?;
         adopt_legacy_queue(&mut self.session, root)?;
         if self.resumed
@@ -307,6 +329,7 @@ pub fn seed_fork(
     seed.set_model(source.model.clone());
     seed.meta = source.meta.clone();
     seed.meta.child_drafts.clear();
+    seed.meta.child_draft_images.clear();
     seed.adopt_history(&history);
     seed.loaded_bytes = source.loaded_bytes;
     seed.set_parent(Some(fork_parent(source)));
@@ -517,10 +540,14 @@ impl RecoveryCandidate {
             .chain(session.sequence_high_water())
             .max()
             .unwrap_or(0);
+        let goes_on = |agent: Option<AgentId>| {
+            let is_over =
+                |scope: &StoredScopeState| scope.has_stopped_turn() || ends_cancelled(scope);
+            continue_turns && !view.scopes.get(&agent).is_some_and(is_over)
+        };
         let previous_epoch = session.history_snapshot().epoch;
         let covered = session.last_message_id();
-        let root_scope = view.scopes.get(&session.root_agent_id());
-        let (history, closed) = if continue_turns && !root_scope.is_some_and(ends_cancelled) {
+        let (history, closed) = if goes_on(session.root_agent_id()) {
             (session.history_snapshot(), Vec::new())
         } else {
             sanitize(session.history_snapshot())
@@ -572,17 +599,18 @@ impl RecoveryCandidate {
             let history = session.subagent_history_snapshot(&key).unwrap_or_default();
             let previous_epoch = history.epoch;
             let covered = session.chat_message_ids(Some(&key)).last().copied();
-            let (history, closed) = if continue_turns {
+            let agent = view
+                .agents
+                .values()
+                .find(|agent| agent.transcript_key == key);
+            let (history, closed) = if goes_on(agent.map(|agent| agent.id)) {
                 (history, Vec::new())
             } else {
                 sanitize(history)
             };
             close_calls(&mut session, closed, UNAVAILABLE_RESULT, &mut records);
             session.adopt_subagent_history(key.clone(), &history);
-            if let Some(agent) = view
-                .agents
-                .values()
-                .find(|agent| agent.transcript_key == key)
+            if let Some(agent) = agent
                 && history.epoch != previous_epoch
             {
                 let compaction = SessionRecord::Compaction {
@@ -622,7 +650,8 @@ impl RecoveryCandidate {
                 .filter(|record| record.parent.is_some());
             let mut hold = false;
             for (&turn, origin) in &scope.admitted {
-                if continue_turns || scope.holds_input(origin) {
+                let is_stopped = scope.was_stopped(&turn);
+                if !is_stopped && (continue_turns || scope.holds_input(origin)) {
                     continue;
                 }
                 if scope.turn_inputs.contains_key(&turn)
@@ -631,7 +660,7 @@ impl RecoveryCandidate {
                     hold = true;
                     continue;
                 }
-                let status = if child.is_some() {
+                let status = if child.is_some() && !is_stopped {
                     StoredTurnStatus::Failed {
                         failure: StoredTurnFailure {
                             kind: StoredTurnFailureKind::Internal,

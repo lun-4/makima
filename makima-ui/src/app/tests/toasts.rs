@@ -5,9 +5,7 @@ use crate::components::toasts::{
 };
 use crate::theme;
 use makima_agent::SnapshotLine;
-use makima_lua::test_support::{
-    RequestProbe, ToastWriterHandle, probed_event_handle, toast_writer_pair,
-};
+use makima_lua::test_support::{RequestProbe, ToastWriterHandle, probed_port, toast_writer_pair};
 use makima_lua::{BarRow, BarScope, NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -71,7 +69,7 @@ fn show_toasts(app: &mut App, entries: Vec<ToastEntry>) -> ToastWriterHandle {
 }
 
 fn probed_app() -> (App, RequestProbe) {
-    let (handle, probe) = probed_event_handle();
+    let (handle, probe) = probed_port();
     let mut app = build_app_with_handle(StateDir::from_path(env::temp_dir()), None, handle);
     bind_root(&mut app, parked_root());
     (app, probe)
@@ -375,4 +373,37 @@ fn focus_lost_clears_hover_and_pointer() {
     assert_eq!(app.pointer, None);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(app.hovered_toast(), None);
+}
+
+/// The worker of another tab says it to everybody. It hears of the end, under
+/// the id that it knows, and what every worker says is there once.
+#[test]
+fn a_global_toast_of_another_tab_shows_here_and_ends_there() {
+    let (mut app, own) = probed_app();
+    let (port, theirs) = probed_port();
+    let _writer = show_toasts(&mut app, vec![toast(NEWER, "everybody says so")]);
+    let other = |id: u32, text: &str| OtherToast {
+        tab: "another".to_owned(),
+        entry: Arc::new(toast(id, text)),
+        port: port.clone(),
+    };
+    let others = || {
+        vec![
+            other(OLDER, "the build failed"),
+            other(9, "everybody says so"),
+        ]
+    };
+    assert_eq!(app.share_toasts(others()), Dirty::YES);
+    assert_eq!(app.share_toasts(others()), Dirty::NO);
+    let _ = render_buffer(&mut app, FRAME_WIDTH);
+    let shown: Vec<_> = app.shown_toasts().map(|entry| entry.id).collect();
+    let foreign = shown.iter().find(|id| **id != NEWER).copied().unwrap();
+    assert_eq!(shown.len(), 2);
+    app.toast_event(foreign, ToastEvent::Dismissed);
+    let dismissed = |id: u32| Some((id, ToastEvent::Dismissed));
+    assert_eq!(theirs.try_recv_toast_event(), dismissed(OLDER));
+    assert_eq!(own.try_recv_toast_event(), None);
+    app.toast_event(NEWER, ToastEvent::Dismissed);
+    assert_eq!(theirs.try_recv_toast_event(), dismissed(9));
+    assert_eq!(own.try_recv_toast_event(), dismissed(NEWER));
 }

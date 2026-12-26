@@ -1,0 +1,10 @@
+{
+  "about": "a line that is no message costs only itself",
+  "behaviour": ["link-9"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "raw": "{\"jsonrpc\":\"2.0\",\"method\":", "then": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "text_delta", "text": "Hello "}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}},
+    {"see": {"thread": {"link": {"state": "ready"}, "live": {"text": "Hello "}}}}
+  ]
+}

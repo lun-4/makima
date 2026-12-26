@@ -1291,10 +1291,15 @@ fn a_cancel_drops_the_message_but_not_the_waiting_continuation() {
         assert_eq!(say(&actor, MESSAGE).turn_id(), continuation.turn_id());
         assert_eq!(waiting_messages(&actor), [MESSAGE]);
         assert_eq!(saved_messages(&manager, &actor), 1);
+        let message = actor.pending_submissions().last().unwrap().id;
 
         actor.cancel_local(0);
 
         assert!(continuation.peek().is_none());
+        // Whoever sent it gets it back at once, not when the turn ends.
+        assert!(within(continuation.wait_for(message)).await.is_none());
+        assert!(continuation.has_dropped(message));
+        assert!(!continuation.was_dropped());
         assert!(waiting_messages(&actor).is_empty());
         assert_eq!(saved_messages(&manager, &actor), 0);
         actor.cancel_correlation(MESSAGE, TurnCancellationReason::User);

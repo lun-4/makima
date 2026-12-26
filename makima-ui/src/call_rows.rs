@@ -1,31 +1,19 @@
 //! The rows of calls, built from what runs and from what a session saved. They
 //! look the same as the ones that the events of a live call build.
 
-use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::LazyLock;
 
-use makima_agent::calls::{CallScope, CallView, saved_end};
-use makima_agent::tools::{ToolInvocation, ToolRegistry};
-use makima_agent::{AgentRef, ToolOutput};
-use makima_config::ToolOutputLines;
+use makima_agent::ToolOutput;
+use makima_agent::calls::{CallView, RunningCall, RunningCalls, saved_end};
 use makima_domain::calls::ChildCalls;
 use makima_storage::calls::{CallEnd, CallStart, SavedCall, SavedCalls};
 use serde_json::Value;
 
+use crate::chat::ToolHeadings;
 use crate::components::tool_display::append_annotation;
 use crate::components::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
-
-/// The calls that run, by id. They come before the saved ones, which do not know
-/// yet how they end.
-pub(crate) type RunningCalls = HashMap<String, Arc<CallScope>>;
-
-pub(crate) fn running_calls(root: Option<&AgentRef>) -> RunningCalls {
-    root.map(|root| root.manager().running_calls())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(_, call)| (call.id().to_owned(), call))
-        .collect()
-}
 
 /// A call as the history has it.
 pub(crate) struct ToolUse<'a> {
@@ -39,24 +27,28 @@ pub(crate) struct ToolUse<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct CallRows<'a> {
     pub saved: &'a SavedCalls<ToolOutput>,
+    /// They come before the saved ones, which do not know yet how they end.
     pub running: &'a RunningCalls,
+    pub headings: &'a ToolHeadings,
 }
 
 /// How far a call got.
 enum Progress<'a> {
-    Running(&'a CallScope),
+    Running(&'a RunningCall),
     Ended(CallEnd<Arc<ToolOutput>>),
 }
 
 #[cfg(test)]
-static NOTHING_RUNS: std::sync::LazyLock<RunningCalls> = std::sync::LazyLock::new(HashMap::new);
+static NOTHING_RUNS: LazyLock<(RunningCalls, ToolHeadings)> = LazyLock::new(Default::default);
 
 #[cfg(test)]
 impl<'a> CallRows<'a> {
     pub fn finished(saved: &'a SavedCalls<ToolOutput>) -> Self {
+        let (running, headings) = &*NOTHING_RUNS;
         Self {
             saved,
-            running: &NOTHING_RUNS,
+            running,
+            headings,
         }
     }
 }
@@ -70,101 +62,82 @@ impl CallRows<'_> {
             None => Progress::Ended(saved_end(saved, call.result)),
         };
         let role = saved.and_then(|call| call.start.as_ref()?.children);
-        let mut row = row(call.id, call.tool, Some(call.input), None, progress);
+        let mut row = self.row(call.id, call.tool, Some(call.input), None, progress);
         row.children = row.children.or(role);
-        row.calls = self.under(call.id, self.running.get(call.id));
+        row.calls = self.under(call.id);
         row
     }
 
-    /// The rows of the calls that {id} made, in the order it made them. {scope} is
-    /// there while the call runs, and has those that no session saves.
-    fn under(self, id: &str, scope: Option<&Arc<CallScope>>) -> Vec<DisplayMessage> {
-        let mut running = scope.map(|scope| scope.children()).unwrap_or_default();
-        let mut rows: Vec<_> = self
-            .saved
+    /// The rows of the calls that {id} made, in the order it made them, and
+    /// then of those that run and that no session saves.
+    fn under(self, id: &str) -> Vec<DisplayMessage> {
+        let saved = self.saved.children(id);
+        let unsaved = self
+            .running
             .children(id)
-            .map(|(id, saved)| {
-                let index = running.iter().position(|call| call.id() == id);
-                let scope = index.map(|index| running.remove(index));
-                self.nested(id, Some(saved), scope)
-            })
-            .collect();
-        let unsaved = running.into_iter();
-        rows.extend(unsaved.map(|call| self.nested(call.id(), None, Some(Arc::clone(&call)))));
-        rows
+            .filter(|running| !self.saved.contains(&running.call.id));
+        saved
+            .map(|(id, saved)| self.nested(id, Some(saved)))
+            .chain(unsaved.map(|running| self.nested(&running.call.id, None)))
+            .collect()
     }
 
-    fn nested(
-        self,
-        id: &str,
-        saved: Option<&SavedCall<ToolOutput>>,
-        scope: Option<Arc<CallScope>>,
-    ) -> DisplayMessage {
+    fn nested(self, id: &str, saved: Option<&SavedCall<ToolOutput>>) -> DisplayMessage {
         let unknown = CallStart::default();
         let start = saved
             .and_then(|call| call.start.as_ref())
             .unwrap_or(&unknown);
-        let progress = match &scope {
-            Some(scope) => Progress::Running(scope),
+        let progress = match self.running.get(id) {
+            Some(running) => Progress::Running(running),
             None => Progress::Ended(saved_end(saved, None)),
         };
         let input = start.input.as_ref();
-        let mut row = row(id, &start.tool, input, Some(&start.summary), progress);
+        let mut row = self.row(id, &start.tool, input, Some(&start.summary), progress);
         row.children = row.children.or(start.children);
-        row.calls = self.under(id, scope.as_ref());
+        row.calls = self.under(id);
         row
     }
-}
 
-/// The one way to build the row of a call that no event announced.
-fn row(
-    id: &str,
-    tool: &str,
-    input: Option<&Value>,
-    summary: Option<&str>,
-    progress: Progress<'_>,
-) -> DisplayMessage {
-    let end = match progress {
-        Progress::Running(scope) => return running_row(id, scope),
-        Progress::Ended(end) => end,
-    };
-    let registry = ToolRegistry::global();
-    let summary = match (input, summary) {
-        (Some(input), _) => registry.resolve_header(tool, input),
-        (None, summary) => summary
-            .and_then(|text| text.lines().next())
-            .unwrap_or_default()
-            .to_owned(),
-    };
-    let call: Option<Box<dyn ToolInvocation>> =
-        input.and_then(|input| registry.get(tool).and_then(|entry| entry.try_parse(input)));
-    let mut annotation = call.as_deref().and_then(|call| call.start_annotation());
-    let ended = end.annotation.or_else(|| end.output.as_ref()?.annotation());
-    if let Some(ended) = ended {
-        append_annotation(&mut annotation, &ended);
-    }
-    DisplayMessage {
-        tool_raw_input: input.cloned().map(Arc::new),
-        tool_output: end.output,
-        annotation,
-        turn_usage: end.usage,
-        cut_short: end.cut_short,
-        ..DisplayMessage::new(
-            tool_role(
-                id,
-                tool.into(),
-                if end.is_error {
-                    ToolStatus::Error
-                } else {
-                    ToolStatus::Success
-                },
-            ),
-            summary,
-        )
+    /// The one way to build the row of a call that no event announced.
+    fn row(
+        self,
+        id: &str,
+        tool: &str,
+        input: Option<&Value>,
+        summary: Option<&str>,
+        progress: Progress<'_>,
+    ) -> DisplayMessage {
+        let end = match progress {
+            Progress::Running(running) => return running_row(id, running),
+            Progress::Ended(end) => end,
+        };
+        let heading = self.headings.get(id);
+        let text = match (heading, summary) {
+            (Some(heading), _) => heading.text.clone(),
+            (None, Some(summary)) => summary.lines().next().unwrap_or_default().to_owned(),
+            (None, None) => tool.to_owned(),
+        };
+        let mut annotation = heading.and_then(|heading| heading.annotation.clone());
+        let ended = end.annotation.or_else(|| end.output.as_ref()?.annotation());
+        if let Some(ended) = ended {
+            append_annotation(&mut annotation, &ended);
+        }
+        let status = match end.is_error {
+            true => ToolStatus::Error,
+            false => ToolStatus::Success,
+        };
+        DisplayMessage {
+            tool_raw_input: input.cloned().map(Arc::new),
+            tool_output: end.output,
+            annotation,
+            turn_usage: end.usage,
+            cut_short: end.cut_short,
+            ..DisplayMessage::new(tool_role(id, tool.into(), status), text)
+        }
     }
 }
 
-fn running_row(id: &str, scope: &CallScope) -> DisplayMessage {
+fn running_row(id: &str, running: &RunningCall) -> DisplayMessage {
     let CallView {
         tool,
         summary,
@@ -177,7 +150,7 @@ fn running_row(id: &str, scope: &CallScope) -> DisplayMessage {
         body,
         agent,
         ..
-    } = scope.feed().view();
+    } = running.view.clone();
     DisplayMessage {
         tool_raw_input: Some(input),
         tool_output: output.map(Arc::new),
@@ -187,7 +160,7 @@ fn running_row(id: &str, scope: &CallScope) -> DisplayMessage {
         children,
         agent_link: agent.and_then(|agent| agent.parse().ok()),
         live_body: body,
-        backgrounded: scope.is_moved(),
+        backgrounded: running.is_moved,
         ..DisplayMessage::new(tool_role(id, tool, ToolStatus::InProgress), summary)
     }
 }
@@ -200,64 +173,32 @@ fn tool_role(id: &str, name: Arc<str>, status: ToolStatus) -> DisplayRole {
     }))
 }
 
-/// What the rows of {messages} that are drawn need from their tools to look as
-/// they did. A step is drawn once it is opened, and is restored then.
-pub(crate) fn restore_items(
-    messages: &[DisplayMessage],
-    tool_output_lines: ToolOutputLines,
-    target: Option<&AgentRef>,
-) -> Vec<makima_lua::RestoreItem> {
-    let mut items = Vec::new();
-    collect_restore_items(messages, tool_output_lines, target, &mut items);
-    items
+/// The calls of the rows of {messages} that are drawn, whose tools draw them
+/// again. A step is drawn once it is opened, and is asked for then.
+pub(crate) fn drawn_by_tools(messages: &[DisplayMessage]) -> Vec<String> {
+    let mut calls = Vec::new();
+    collect_drawn(messages, &mut calls);
+    calls
 }
 
-fn collect_restore_items(
-    messages: &[DisplayMessage],
-    tool_output_lines: ToolOutputLines,
-    target: Option<&AgentRef>,
-    items: &mut Vec<makima_lua::RestoreItem>,
-) {
+fn collect_drawn(messages: &[DisplayMessage], calls: &mut Vec<String>) {
     for msg in messages {
-        items.extend(restore_item_for(
-            msg,
-            tool_output_lines,
-            None,
-            target.cloned(),
-        ));
+        if let DisplayRole::Tool(role) = &msg.role
+            && is_drawn_by_tool(msg)
+        {
+            calls.push(role.id.clone());
+        }
         if msg.children == Some(ChildCalls::Result) {
-            collect_restore_items(&msg.calls, tool_output_lines, target, items);
+            collect_drawn(&msg.calls, calls);
         }
     }
 }
 
-/// `None` for a call with nothing to draw. Rust draws a structured output, with
-/// more fidelity than the text view of its tool, so just the header is missing.
-pub(crate) fn restore_item_for(
-    msg: &DisplayMessage,
-    tool_output_lines: ToolOutputLines,
-    theme_gen: Option<u64>,
-    state_target: Option<AgentRef>,
-) -> Option<makima_lua::RestoreItem> {
-    let DisplayRole::Tool(role) = &msg.role else {
-        return None;
-    };
-    if role.status == ToolStatus::InProgress {
-        return None;
-    }
-    let input = msg.tool_raw_input.as_deref()?;
-    let stored = msg.tool_output.as_deref()?;
-    Some(makima_lua::RestoreItem {
-        tool: Arc::clone(&role.name),
-        tool_use_id: role.id.clone(),
-        output: stored.as_text(),
-        input: input.clone(),
-        is_error: role.status == ToolStatus::Error,
-        tool_output_lines,
-        theme_gen,
-        clicks: Vec::new(),
-        state: stored.state().cloned(),
-        state_target,
-        header_only: stored.structured_display_text().is_some(),
-    })
+/// Whether the tool of {msg} can draw it again, once it ended. A structured
+/// output is drawn here, with more fidelity than the text view of its tool, so
+/// only its header comes from there.
+pub(crate) fn is_drawn_by_tool(msg: &DisplayMessage) -> bool {
+    matches!(&msg.role, DisplayRole::Tool(role) if role.status != ToolStatus::InProgress)
+        && msg.tool_raw_input.is_some()
+        && msg.tool_output.is_some()
 }

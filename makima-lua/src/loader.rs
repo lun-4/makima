@@ -12,16 +12,19 @@ use makima_agent::{AgentId, AgentManagerHandle, AgentRef, CancelToken};
 use makima_commands::CommandRegistry;
 use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use makima_domain::Timeouts;
+use makima_protocol::hello::ClientId;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 use serde_json::json;
 
+use crate::agent_autocmd::ToolEvents;
 use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::session::HeadlessSession;
 use crate::api::top::HostNotice;
+use crate::api::ui::Screens;
 use crate::api::ui::bar::BarReader;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::{ToastEvent, ToastReader};
@@ -37,7 +40,7 @@ use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
 use crate::runtime::{
     self, ClickFallback, CommandArgumentContext, CommandArgumentLifecycle,
     CommandArgumentLifecycleRequest, CommandArgumentRequest, Lane, LuaThread, Request,
-    RequestLanes, RestoreItem, SplashFrameRequest,
+    RequestLanes, RestoreItem, RestoreReply, RestoreSink, SplashFrameRequest, reply_to,
 };
 use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
@@ -786,7 +789,7 @@ impl EventHandle {
             .tx
             .send(Request::CollectCompletionItems {
                 ctx: ctx.clone(),
-                reply: tx,
+                reply: reply_to(tx),
             })
             .is_err()
         {
@@ -809,7 +812,7 @@ impl EventHandle {
             .tx
             .send(Request::ExpandReferences {
                 text: text.to_string(),
-                reply: tx,
+                reply: reply_to(tx),
             })
             .is_err()
         {
@@ -832,13 +835,24 @@ impl EventHandle {
     }
 
     pub fn request_restore(&self, item: RestoreItem, event_tx: makima_agent::EventSender) {
-        self.post(Request::RestoreToolAsync { item, event_tx });
+        let sink = RestoreReply::emit_on(&item, event_tx);
+        self.restore_into(item, sink);
+    }
+
+    pub(crate) fn restore_into(&self, item: RestoreItem, sink: RestoreSink) {
+        self.post(Request::RestoreToolAsync { item, sink });
     }
 
     /// Runs the `on_click` of the bar item with {id}, on its span named
     /// {span} when the click hit one.
     pub fn click_region(&self, id: u32, span: Option<String>) {
-        self.post(Request::ClickRegion { id, span });
+        self.click_region_for(None, id, span);
+    }
+
+    /// Like [`Self::click_region`]. What the plugin opens then is for
+    /// {client}.
+    pub(crate) fn click_region_for(&self, client: Option<ClientId>, id: u32, span: Option<String>) {
+        self.post(Request::ClickRegion { id, span, client });
     }
 
     /// Reports that toast {id} was dismissed or that its timer ran out.
@@ -887,10 +901,21 @@ impl EventHandle {
         item: RestoreItem,
         event_tx: makima_agent::EventSender,
     ) {
+        let sink = RestoreReply::emit_on(&item, event_tx);
+        self.click_or_restore(tool_use_id, row, item, sink);
+    }
+
+    pub(crate) fn click_or_restore(
+        &self,
+        tool_use_id: String,
+        row: usize,
+        item: RestoreItem,
+        sink: RestoreSink,
+    ) {
         self.post(Request::ClickTool {
             tool_use_id,
             row,
-            fallback: Some(Box::new(ClickFallback { item, event_tx })),
+            fallback: Some(Box::new(ClickFallback { item, sink })),
         });
     }
 
@@ -926,7 +951,19 @@ impl EventHandle {
 
     /// Fires the lifecycle autocmds of every agent in {manager}'s graph.
     pub fn observe_agents(&self, manager: &AgentManagerHandle) {
-        self.post(Request::ObserveAgents(manager.clone()));
+        self.post(Request::ObserveAgents {
+            manager: manager.clone(),
+            tools: None,
+        });
+    }
+
+    /// Like [`Self::observe_agents`], with the tool and compaction events of
+    /// the session's own stream in their place among the others.
+    pub(crate) fn observe_session(&self, tools: ToolEvents) {
+        self.post(Request::ObserveAgents {
+            manager: tools.root.manager(),
+            tools: Some(tools),
+        });
     }
 
     /// Asks {label}'s policy for the label of {ctx} without waiting for the
@@ -942,7 +979,7 @@ impl EventHandle {
             .send(Request::MessageLabel {
                 label,
                 ctx: Box::new(ctx),
-                reply,
+                reply: reply_to(reply),
             })
             .ok()
             .map(|()| receiver)
@@ -958,20 +995,15 @@ impl EventHandle {
         elapsed_secs: f32,
         fade: f32,
     ) -> Option<flume::Receiver<Option<SplashFrame>>> {
-        if self.lanes.tx.is_disconnected() && self.lanes.prio_tx.is_disconnected() {
-            return None;
-        }
         let (reply_tx, reply_rx) = flume::bounded(1);
-        self.lanes
-            .splash_frames
-            .submit(SplashFrameRequest {
-                width,
-                height,
-                elapsed_secs,
-                fade,
-                reply: reply_tx,
-            })
-            .then_some(reply_rx)
+        let request = SplashFrameRequest {
+            width,
+            height,
+            elapsed_secs,
+            fade,
+            reply: reply_tx,
+        };
+        (!self.is_disconnected() && self.lanes.splash_frames.submit(request)).then_some(reply_rx)
     }
 
     /// Blocking compatibility wrapper around [`Self::request_splash_frame`].
@@ -1009,6 +1041,10 @@ impl EventHandle {
         self.post(Request::SetClockFormat(format));
     }
 
+    pub(crate) fn set_screens(&self, screens: Screens) {
+        self.post(Request::SetScreens(screens));
+    }
+
     pub fn provider_usage_changed(
         &self,
         snapshot: crate::ProviderUsageSnapshot,
@@ -1023,9 +1059,21 @@ impl EventHandle {
     /// Runs keymap callback {id} against the target the host captured when
     /// the key was pressed.
     pub fn run_keybind_callback(&self, id: u64, target: Option<TrustedTarget>) -> bool {
+        self.run_keybind_callback_for(None, id, target)
+    }
+
+    /// Like [`Self::run_keybind_callback`]. What the plugin opens then is for
+    /// {client}.
+    pub(crate) fn run_keybind_callback_for(
+        &self,
+        client: Option<ClientId>,
+        id: u64,
+        target: Option<TrustedTarget>,
+    ) -> bool {
         self.post(Request::RunKeybindCallback {
             id,
             target: target.map(Box::new),
+            client,
         })
     }
 

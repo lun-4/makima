@@ -132,8 +132,12 @@ fn with_tui_retrying_after(delay: Duration, test: impl FnOnce(Tui<'_, '_>)) {
     let (closed_tx, closed) = flume::unbounded();
     let mut harness = RuntimeHarness::new();
     load_builtins(&mut harness, &[BTW_PLUGIN, BARS_PLUGIN]);
-    let retry = &mut harness.ctx.as_mut().unwrap().timeouts.retry;
-    (retry.base_delay, retry.max_delay) = (delay, delay);
+    harness.change_host(|ctx| {
+        let retry = &mut ctx.timeouts.retry;
+        (retry.base_delay, retry.max_delay) = (delay, delay);
+    });
+    let loopback = harness.connect_loopback();
+    harness.ctx.as_mut().unwrap().worker = WorkerLink::unattached(loopback.actions());
     run_event_loop_with_host(
         harness,
         |harness| {
@@ -152,9 +156,8 @@ fn with_tui_retrying_after(delay: Duration, test: impl FnOnce(Tui<'_, '_>)) {
         |event_loop, host| {
             let (keyboard, keys) = flume::unbounded();
             event_loop.input = InputReader::from_receiver(keys);
-            event_loop.ui_action_rx = host.ui_action_rx();
             host.event_handle()
-                .install_orchestration_services(event_loop.orchestration.clone());
+                .install_orchestration_services(event_loop.ctx.orchestration.clone());
             publish(event_loop, host);
             test(Tui {
                 event_loop,

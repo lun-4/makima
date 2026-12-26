@@ -25,7 +25,7 @@ use super::{
     code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
-use crate::call_rows::restore_item_for;
+use crate::call_rows::is_drawn_by_tool;
 use crate::components::keybindings::key;
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
@@ -49,10 +49,14 @@ use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use makima_agent::calls::CallRef;
 use makima_agent::{
-    AgentId, AgentRef, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
-    SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    AgentId, BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, SharedBuf,
+    ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use makima_lua::{EventHandle, MessageLabel, WARM_TOOL_CAP, WinView};
+use makima_lua::SplashLines;
+use makima_lua::{
+    BodySink, LuaPort, MessageLabel, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest,
+    WARM_TOOL_CAP, WinView,
+};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -91,10 +95,12 @@ pub struct ScrollPlace {
     auto_scroll: bool,
 }
 
-struct PendingSplashFrame {
-    receiver: flume::Receiver<Option<makima_lua::SplashFrame>>,
+/// The splash as the worker draws it for this panel.
+struct ShownSplash {
+    feed: SplashFeed,
     area: Rect,
-    latest: Option<&'static str>,
+    /// Its first frame is still on the way.
+    awaited: bool,
 }
 
 pub struct MessagesPanel {
@@ -108,6 +114,8 @@ pub struct MessagesPanel {
     /// Columns the text wraps to, without the gutter and the scrollbar.
     viewport_width: u16,
     cache: SegmentCache,
+    /// The segments of the last frame.
+    drawn: Range<usize>,
     last_total_lines: u32,
     scrollbar_hit: Option<ScrollbarHit>,
     hl_worker: RenderWorker,
@@ -128,15 +136,16 @@ pub struct MessagesPanel {
     /// Per-tool log of post-completion click rows, replayed on restore.
     lua_clicks: HashMap<String, Vec<usize>>,
     live_bufs: HashMap<String, Arc<SharedBuf>>,
-    /// Bufs of finished tools we keep polling so runtime-side warm
-    /// clicks stay visible. Purely local: every finished-tool click
-    /// carries a restore fallback, so we never track the runtime's
-    /// warm cache.
+    /// Bufs of finished tools we keep polling so clicks on the host's warm
+    /// copy stay visible. Purely local: the host falls back to a fresh body,
+    /// so we never track what it keeps warm.
     watched_bufs: VecDeque<(String, Arc<SharedBuf>)>,
     tool_output_lines: ToolOutputLines,
-    lua_event_handle: EventHandle,
-    restore_event_tx: Option<EventSender>,
-    restore_target: Option<AgentRef>,
+    /// Without one, whoever has the panel hears of clicks and brings bodies.
+    lua_event_handle: Option<LuaPort>,
+    body_sink: Option<BodySink>,
+    /// Whose chat this is, for the host to find its tool calls.
+    restore_agent: Option<AgentId>,
     copy_markdown: bool,
     powerline_arrows: bool,
     thinking_lines: i64,
@@ -145,24 +154,15 @@ pub struct MessagesPanel {
     streaming_thinking_height: u32,
     clock_format: ClockFormat,
     latest_version: LatestVersion,
-    /// Last-seen reported latest version; drives the Lua-side version store and
-    /// a one-shot repull when a newer version arrives.
-    last_seen_latest: Option<&'static str>,
-    /// One extra `splash.render` pull owed because the version changed; a
-    /// settled still splash re-renders its update notice exactly once.
-    force_pull_once: bool,
-    /// Whether version/update info has been forwarded to the Lua store yet.
-    /// Seeds `current` on the first pull so the notice never shows a blank
-    /// version before an update ever gets reported.
-    version_seeded: bool,
-    /// True once discovery marked the renderer dead so we stop hammering a
-    /// host with no splash.render. Reset on `SplashShown`.
-    splash_pull_suppressed: bool,
-    pending_splash_frame: Option<PendingSplashFrame>,
+    /// The latest version the Lua store knows of, `None` until it got the
+    /// first one, so the splash never shows a blank version.
+    seeded_latest: Option<Option<&'static str>>,
+    shown_splash: Option<ShownSplash>,
     /// Whether the idle splash is currently shown; transitions queue a
     /// `SplashShown`/`SplashHidden` event for the app to fire.
     splash_shown: bool,
     pending_splash_event: Option<bool>,
+    /// Where the splash was last drawn, empty while it is off screen.
     last_splash_area: Rect,
     /// One re-bake per tool per generation; `snapshot_theme_gen`
     /// only bumps when colors actually land.
@@ -179,7 +179,7 @@ pub struct MessagesPanel {
 impl MessagesPanel {
     pub fn new(
         ui_config: UiConfig,
-        lua_event_handle: EventHandle,
+        lua_event_handle: impl Into<Option<LuaPort>>,
         provider: Arc<dyn ThemesProvider>,
     ) -> Self {
         let thinking = thinking_style();
@@ -207,6 +207,7 @@ impl MessagesPanel {
             viewport_width: crossterm::terminal::size()
                 .map_or(80, |(w, _)| w.saturating_sub(1 + GUTTER)),
             cache: SegmentCache::new(),
+            drawn: 0..0,
             last_total_lines: 0,
             scrollbar_hit: None,
             hl_worker: RenderWorker::new(),
@@ -225,9 +226,9 @@ impl MessagesPanel {
             live_bufs: HashMap::new(),
             watched_bufs: VecDeque::new(),
             tool_output_lines: ui_config.tool_output_lines,
-            lua_event_handle,
-            restore_event_tx: None,
-            restore_target: None,
+            lua_event_handle: lua_event_handle.into(),
+            body_sink: None,
+            restore_agent: None,
             copy_markdown: ui_config.copy_markdown,
             powerline_arrows: ui_config.powerline_arrows,
             thinking_lines: ui_config.thinking_lines,
@@ -236,11 +237,8 @@ impl MessagesPanel {
             streaming_thinking_height: 0,
             clock_format: ui_config.clock_format,
             latest_version: LatestVersion::default(),
-            last_seen_latest: None,
-            force_pull_once: false,
-            version_seeded: false,
-            splash_pull_suppressed: false,
-            pending_splash_frame: None,
+            seeded_latest: None,
+            shown_splash: None,
             splash_shown: false,
             pending_splash_event: None,
             last_splash_area: Rect::default(),
@@ -251,12 +249,12 @@ impl MessagesPanel {
         }
     }
 
-    pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
-        self.restore_event_tx = event_tx;
+    pub fn set_body_sink(&mut self, sink: Option<BodySink>) {
+        self.body_sink = sink;
     }
 
-    pub(crate) fn set_restore_target(&mut self, target: Option<AgentRef>) {
-        self.restore_target = target;
+    pub(crate) fn set_restore_agent(&mut self, agent: Option<AgentId>) {
+        self.restore_agent = agent;
     }
 
     pub fn push(&mut self, mut msg: DisplayMessage) {
@@ -340,6 +338,82 @@ impl MessagesPanel {
             dirty = Dirty::YES;
         }
         dirty
+    }
+
+    /// Puts {msgs} in place of everything from {from} on. What the user
+    /// unfolded stays so, and calls that are among them keep their bodies.
+    pub(crate) fn rewrite(&mut self, from: usize, msgs: Vec<DisplayMessage>) {
+        let mut before = HashMap::new();
+        if from < self.messages.len() {
+            let replaced = self.messages.split_off(from).into_iter();
+            before.extend(replaced.filter_map(|msg| Some((msg.role.tool_id()?.to_owned(), msg))));
+            self.cache.clear();
+        }
+        for mut msg in msgs {
+            if let Some(known) = msg.role.tool_id().and_then(|id| before.remove(id)) {
+                msg.render_snapshot = known.render_snapshot;
+                msg.render_header = known.render_header;
+                if known.tool_output.is_some() {
+                    truncate_to_header(&mut msg.text);
+                }
+                msg.tool_output = known.tool_output;
+                msg.snapshot_theme_gen = known.snapshot_theme_gen;
+            }
+            self.push(msg);
+        }
+    }
+
+    /// {text} has the header, and below it what there is without a body.
+    pub(crate) fn update_call(&mut self, tool_id: &str, status: ToolStatus, text: String) {
+        self.update_tool(tool_id, |msg| {
+            if let DisplayRole::Tool(tool) = &mut msg.role {
+                tool.status = status;
+            }
+            msg.text = text;
+            if msg.tool_output.is_some() {
+                truncate_to_header(&mut msg.text);
+            }
+        });
+    }
+
+    /// What the call says, for one that has nothing drawn.
+    pub(crate) fn set_output(&mut self, tool_id: &str, text: Option<String>) {
+        let output = text.map(|text| Arc::new(ToolOutput::Plain(text.into())));
+        self.update_tool(tool_id, |msg| {
+            if output.is_some() {
+                truncate_to_header(&mut msg.text);
+            }
+            msg.tool_output = output;
+        });
+    }
+
+    pub(crate) fn set_images(&mut self, index: usize, images: Vec<ImageSource>) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.images = images;
+            self.cache.clear();
+        }
+    }
+
+    /// The calls that the last frame drew.
+    pub(crate) fn drawn_calls(&self) -> impl Iterator<Item = &str> {
+        let segments = self.cache.segments().get(self.drawn.clone());
+        let segments = segments.unwrap_or_default().iter();
+        segments.filter_map(|segment| match segment.name.as_ref()? {
+            RowName::Call(id) => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The call at {row}, and the line of its body, which counts from 1.
+    pub(crate) fn call_at(&self, row: u16, area: Rect) -> Option<(&str, Option<usize>)> {
+        let (_, segment, start) = self.segment_at(row, area)?;
+        let RowName::Call(call) = segment.name.as_ref()? else {
+            return None;
+        };
+        let row = self.doc_row(row, area) - start;
+        let line = segment.source_line_at(row, self.viewport_width);
+        let line = line.map_or(0, |line| segment.buf_row(line));
+        Some((call, (line > 0).then_some(line)))
     }
 
     pub fn messages(&self) -> &[DisplayMessage] {
@@ -454,7 +528,10 @@ impl MessagesPanel {
         };
         if let DisplayRole::Tool(tool) = &mut msg.role {
             tool.name = Arc::clone(&event.tool);
+            // A chat that was loaded while the call ran shows it as interrupted.
+            tool.status = ToolStatus::InProgress;
         }
+        msg.cut_short = false;
         msg.text = event.summary;
         msg.tool_input = event.input.map(Arc::new);
         msg.tool_raw_input = event.raw_input.map(Arc::new);
@@ -999,8 +1076,18 @@ impl MessagesPanel {
         if self.has_snapshot(tool_id) {
             let buf_row = seg.source_line_at(rel, width).map_or(0, |l| seg.buf_row(l));
             if self.tool_in_progress(tool_id) {
-                self.lua_event_handle
-                    .request_click(tool_id.to_owned(), buf_row);
+                if let Some((port, sink)) =
+                    self.lua_event_handle.as_ref().zip(self.body_sink.clone())
+                {
+                    port.click_tool(
+                        ToolClickRequest {
+                            row: buf_row,
+                            body: self.body_request(tool_id, Vec::new(), self.theme_generation),
+                            detached: false,
+                        },
+                        sink,
+                    );
+                }
                 return true;
             }
             // Recorded even when the warm path serves the click: theme
@@ -1009,26 +1096,29 @@ impl MessagesPanel {
                 .entry(tool_id.to_owned())
                 .or_default()
                 .push(buf_row);
-            let item = self.lua_restore_item(tool_id);
-            let item = item.filter(|item| !item.header_only).map(|mut item| {
-                item.clicks = self.lua_clicks[tool_id].clone();
-                item
-            });
-            let Some(tx) = self.restore_event_tx.clone() else {
+            let clicks = self.lua_clicks[tool_id].clone();
+            let Some((port, sink)) = self.lua_event_handle.as_ref().zip(self.body_sink.clone())
+            else {
                 return true;
             };
-            let eh = &self.lua_event_handle;
-            // Watching the buf means a runtime-side warm click would be
-            // visible here, so try the fast path; the fallback item lets
-            // the runtime degrade to restore+replay if its cache is cold.
-            // Without the buf only a fresh restore can show the result.
-            match (self.watching(tool_id), item) {
-                (true, Some(item)) => {
-                    eh.request_click_with_fallback(tool_id.to_owned(), buf_row, item, tx);
-                }
-                (true, None) => eh.request_click(tool_id.to_owned(), buf_row),
-                (false, Some(item)) => eh.request_restore(item, tx),
-                (false, None) => {}
+            let restorable = self.has_plugin_body(tool_id);
+            // Watching the buf means a click on the runtime's warm copy would
+            // be visible here. Without it only a fresh body can show the
+            // result.
+            let detached = !self.watching(tool_id);
+            if restorable || !detached {
+                port.click_tool(
+                    ToolClickRequest {
+                        row: buf_row,
+                        body: self.body_request(
+                            tool_id,
+                            if restorable { clicks } else { Vec::new() },
+                            self.theme_generation,
+                        ),
+                        detached,
+                    },
+                    sink,
+                );
             }
             return true;
         }
@@ -1069,19 +1159,18 @@ impl MessagesPanel {
     /// Asks the tool of a step to draw its body, which nobody needed until now.
     fn restore_step(&mut self, id: &str) {
         let theme_gen = self.theme_generation;
-        let drawn = self
-            .find_call(id)
-            .is_some_and(|msg| msg.render_snapshot.is_some() && !msg.snapshot_is_stale(theme_gen));
-        if !drawn
-            && let (Some(item), Some(tx)) = (self.lua_restore_item(id), &self.restore_event_tx)
-        {
-            self.lua_event_handle.request_restore(item, tx.clone());
+        let undrawn = self.find_call(id).is_some_and(|msg| {
+            is_drawn_by_tool(msg)
+                && (msg.render_snapshot.is_none() || msg.snapshot_is_stale(theme_gen))
+        });
+        if undrawn {
+            self.request_body(self.body_request(id, Vec::new(), theme_gen), None);
         }
     }
 
     /// Asks the tools of the steps under {id} for the one line that each has.
     fn restore_step_headers(&mut self, id: &str) {
-        let (Some(msg), Some(tx)) = (self.find_call(id), &self.restore_event_tx) else {
+        let Some(msg) = self.find_call(id) else {
             return;
         };
         let gen_now = self.theme_generation;
@@ -1089,27 +1178,20 @@ impl MessagesPanel {
             step.render_header.is_none() || step.snapshot_is_stale(gen_now)
         };
         for step in msg.calls.iter().filter(undrawn) {
-            if let Some(item) = self.closed_step_item(step, gen_now) {
-                self.lua_event_handle.request_restore(item, tx.clone());
+            if let Some(request) = self.closed_step_request(step, gen_now) {
+                self.request_body(request, None);
             }
         }
     }
 
     /// A body that was drawn before is drawn again with the header, because the
     /// two have one theme.
-    fn closed_step_item(
-        &self,
-        step: &DisplayMessage,
-        theme_gen: u64,
-    ) -> Option<makima_lua::RestoreItem> {
-        let mut item = restore_item_for(
-            step,
-            self.tool_output_lines,
-            Some(theme_gen),
-            self.restore_target.clone(),
-        )?;
-        item.header_only |= step.render_snapshot.is_none();
-        Some(item)
+    fn closed_step_request(&self, step: &DisplayMessage, theme: u64) -> Option<ToolBodyRequest> {
+        let id = step.role.tool_id().filter(|_| is_drawn_by_tool(step))?;
+        Some(ToolBodyRequest {
+            header_only: step.render_snapshot.is_none(),
+            ..self.body_request(id, Vec::new(), theme)
+        })
     }
 
     /// Opens what {row} had no room for, or closes it again.
@@ -1177,13 +1259,12 @@ impl MessagesPanel {
         if shown_now != self.splash_shown {
             self.splash_shown = shown_now;
             self.pending_splash_event = Some(shown_now);
-            if shown_now {
-                self.splash_pull_suppressed = false;
-            }
         }
 
-        if self.show_idle_splash() {
-            dirty |= self.pull_splash_frame();
+        if shown_now {
+            dirty |= self.follow_splash();
+        } else {
+            self.hide_splash();
         }
         dirty
     }
@@ -1222,63 +1303,73 @@ impl MessagesPanel {
         }
     }
 
-    /// Poll and request Lua `splash.render` frames without waiting for the host.
-    /// A dead renderer returns `None` once and is suppressed until `SplashShown`.
-    fn pull_splash_frame(&mut self) -> Dirty {
+    /// Shows the splash where the last frame drew it, and takes what the
+    /// worker drew since. A new size or version shows it afresh, so a still
+    /// splash draws its update notice too.
+    fn follow_splash(&mut self) -> Dirty {
+        let Some(port) = &self.lua_event_handle else {
+            return Dirty::NO;
+        };
         let latest = self.latest_version.get();
-        let version_changed = !self.version_seeded || latest != self.last_seen_latest;
-        if version_changed {
-            self.version_seeded = true;
-            self.last_seen_latest = latest;
-            self.lua_event_handle.set_version(version::CURRENT, latest);
-            self.force_pull_once = true;
+        if self.seeded_latest != Some(latest) {
+            self.seeded_latest = Some(latest);
+            port.set_version(version::CURRENT, latest);
+            self.shown_splash = None;
         }
-
         let area = self.last_splash_area;
-        let mut dirty = Dirty::NO;
-        if let Some(pending) = self.pending_splash_frame.as_ref() {
-            match pending.receiver.try_recv() {
-                Ok(frame) => {
-                    let pending = self.pending_splash_frame.take().unwrap();
-                    if pending.area == area && pending.latest == latest {
-                        self.force_pull_once = false;
-                        match frame {
-                            Some(frame) => {
-                                self.idle_splash.set_frame(Some(frame));
-                                self.splash_pull_suppressed = false;
-                                dirty = Dirty::YES;
-                            }
-                            None => {
-                                self.splash_pull_suppressed = true;
-                                self.idle_splash.set_frame(None);
-                            }
-                        }
-                    }
-                }
-                Err(flume::TryRecvError::Disconnected) => {
-                    self.pending_splash_frame = None;
-                }
-                Err(flume::TryRecvError::Empty) => return dirty,
-            }
-        }
-
         if area.width == 0 {
-            return dirty;
+            return Dirty::NO;
         }
-        let animating = self.idle_splash.cadence() == Cadence::SMOOTH;
-        let should_pull = self.force_pull_once || (animating && !self.splash_pull_suppressed);
-        if should_pull {
-            let (t, fade) = self.idle_splash.frame_inputs();
-            self.pending_splash_frame = self
-                .lua_event_handle
-                .request_splash_frame(area.width, area.height, t, fade)
-                .map(|receiver| PendingSplashFrame {
-                    receiver,
+        if self
+            .shown_splash
+            .as_ref()
+            .is_none_or(|shown| shown.area != area)
+        {
+            self.shown_splash = port
+                .show_splash(
+                    area.width,
+                    area.height,
+                    self.idle_splash.elapsed_secs(),
+                    self.idle_splash.animates(),
+                )
+                .map(|feed| ShownSplash {
+                    feed,
                     area,
-                    latest,
+                    awaited: true,
                 });
+            return Dirty::NO;
         }
-        dirty
+        let Some(shown) = &mut self.shown_splash else {
+            return Dirty::NO;
+        };
+        let Some(lines) = shown.feed.take() else {
+            if shown.feed.is_closed() {
+                self.shown_splash = None;
+            }
+            return Dirty::NO;
+        };
+        shown.awaited = false;
+        self.idle_splash.set_frame(Some(lines));
+        Dirty::YES
+    }
+
+    /// Nobody sees the splash any more. The next frame that draws it shows it
+    /// again.
+    pub(crate) fn hide_splash(&mut self) {
+        self.shown_splash = None;
+        self.last_splash_area = Rect::default();
+    }
+
+    /// For whoever has the panel without a worker, and gets the splash in another way: how large it
+    /// is, and since when it is up.
+    pub(crate) fn wanted_splash(&self) -> Option<(u16, u16, f32)> {
+        let area = self.last_splash_area;
+        let is_drawn = self.show_idle_splash() && area.width > 0;
+        is_drawn.then(|| (area.width, area.height, self.idle_splash.elapsed_secs()))
+    }
+
+    pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
+        self.idle_splash.set_frame(frame);
     }
 
     /// The app drains this each tick and fires the matching autocmd.
@@ -1287,23 +1378,20 @@ impl MessagesPanel {
     }
 
     #[cfg(test)]
-    pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
+    pub fn splash_frame(&self) -> Option<&SplashLines> {
         self.idle_splash.frame()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_splash_frame(&mut self, frame: Option<makima_lua::SplashFrame>) {
-        self.idle_splash.set_frame(frame);
     }
 
     #[cfg(test)]
     pub(crate) fn advance_splash_past_fade(&mut self) {
         self.idle_splash.advance_past_fade();
+        self.shown_splash = None;
     }
 
     #[cfg(test)]
     pub(crate) fn advance_splash(&mut self, by: Duration) {
         self.idle_splash.advance(by);
+        self.shown_splash = None;
     }
 
     #[cfg(test)]
@@ -1311,22 +1399,12 @@ impl MessagesPanel {
         self.latest_version = latest_version;
     }
 
-    /// Blocks until the outstanding `splash.render` request is answered, and
-    /// keeps the answer queued so the next [`Self::tick`] applies it.
+    /// Blocks until the next splash frame is there for [`Self::tick`].
     #[cfg(test)]
     pub(crate) fn await_splash_reply(&mut self, timeout: Duration) {
-        let Some(pending) = self.pending_splash_frame.as_mut() else {
-            return;
-        };
-        let frame = pending
-            .receiver
-            .recv_timeout(timeout)
-            .expect("splash host answered the pull");
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        reply_tx
-            .send(frame)
-            .expect("the receiver outlives the send");
-        pending.receiver = reply_rx;
+        if let Some(shown) = &mut self.shown_splash {
+            shown.feed.wait_for_test(timeout);
+        }
     }
 
     pub fn cadence(&self) -> Cadence {
@@ -1346,7 +1424,11 @@ impl MessagesPanel {
             Cadence::when(smooth, Cadence::SMOOTH),
             Cadence::when(self.show_idle_splash(), self.idle_splash.cadence()),
             Cadence::when(
-                self.show_idle_splash() && self.pending_splash_frame.is_some(),
+                self.show_idle_splash()
+                    && self
+                        .shown_splash
+                        .as_ref()
+                        .is_some_and(|shown| shown.awaited),
                 Cadence::PENDING,
             ),
         ])
@@ -1388,10 +1470,7 @@ impl MessagesPanel {
         }
 
         if self.show_idle_splash() {
-            if self.last_splash_area != area {
-                self.last_splash_area = area;
-                self.force_pull_once = true;
-            }
+            self.last_splash_area = area;
             let accent = self.accent.resolve();
             self.idle_splash.render(area, frame.buffer_mut(), accent);
             return;
@@ -1506,6 +1585,7 @@ impl MessagesPanel {
             last_drawn = i;
         }
         self.release_images_outside(first_drawn, last_drawn);
+        self.drawn = first_drawn..(last_drawn + 1).min(self.cache.len());
 
         let mut height_idx = 0usize;
         let streamed: [(&StreamingContent, DisplayRole, bool); 2] = [
@@ -1697,37 +1777,61 @@ impl MessagesPanel {
         true
     }
 
-    fn has_snapshot(&self, tool_id: &str) -> bool {
+    pub(crate) fn has_snapshot(&self, tool_id: &str) -> bool {
         self.find_call(tool_id)
             .is_some_and(|msg| msg.render_snapshot.is_some())
     }
 
-    fn lua_restore_item(&self, tool_id: &str) -> Option<makima_lua::RestoreItem> {
-        restore_item_for(
-            self.find_call(tool_id)?,
-            self.tool_output_lines,
-            Some(self.theme_generation),
-            self.restore_target.clone(),
-        )
+    fn has_plugin_body(&self, tool_id: &str) -> bool {
+        self.find_call(tool_id).is_some_and(|msg| {
+            is_drawn_by_tool(msg)
+                && msg
+                    .tool_output
+                    .as_ref()
+                    .is_some_and(|output| output.structured_display_text().is_none())
+        })
+    }
+
+    fn body_request(&self, tool_id: &str, clicks: Vec<usize>, theme: u64) -> ToolBodyRequest {
+        ToolBodyRequest {
+            id: tool_id.to_owned(),
+            agent: self.restore_agent,
+            clicks,
+            theme,
+            header_only: false,
+        }
+    }
+
+    /// Asks for the bodies of {calls} of a transcript just loaded.
+    pub(crate) fn request_bodies(&self, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
+        let theme = self.provider.generation();
+        for id in calls {
+            self.request_body(self.body_request(&id, Vec::new(), theme), batch.cloned());
+        }
+    }
+
+    /// Without a worker there is nobody to ask.
+    fn request_body(&self, request: ToolBodyRequest, batch: Option<Arc<RestoreBatch>>) {
+        if let Some((port, sink)) = self.lua_event_handle.as_ref().zip(self.body_sink.clone()) {
+            port.request_tool_body(request, sink, batch);
+        }
     }
 
     /// Re-restores every snapshot still painted with old-theme colors.
     /// Replies carry a generation so stale ones can't overwrite fresher colors.
     fn rebake_stale_snapshots(&mut self, current_gen: u64) {
-        let Some(tx) = self.restore_event_tx.clone() else {
+        if self.lua_event_handle.is_none() || self.body_sink.is_none() {
             return;
-        };
-        let eh = &self.lua_event_handle;
+        }
         self.rebake_requested.retain(|_, g| *g >= current_gen);
         let mut stale = Vec::new();
         for msg in &self.messages {
             self.collect_stale(msg, true, current_gen, &mut stale);
         }
         let mut requested = Vec::new();
-        for (id, mut item) in stale {
-            item.clicks = self.lua_clicks.get(&id).cloned().unwrap_or_default();
-            eh.request_restore(item, tx.clone());
-            requested.push(id);
+        for request in stale {
+            requested.push(request.id.clone());
+            self.request_body(request, None);
         }
         for id in requested {
             // The watched buf still carries old-theme lines; clicks in
@@ -1744,23 +1848,19 @@ impl MessagesPanel {
         msg: &DisplayMessage,
         open: bool,
         current_gen: u64,
-        stale: &mut Vec<(String, makima_lua::RestoreItem)>,
+        stale: &mut Vec<ToolBodyRequest>,
     ) {
         let Some(id) = msg.role.tool_id() else {
             return;
         };
         if self.should_request_rebake(id, msg.snapshot_is_stale(current_gen), current_gen) {
-            let item = if open {
-                restore_item_for(
-                    msg,
-                    self.tool_output_lines,
-                    Some(current_gen),
-                    self.restore_target.clone(),
-                )
+            let request = if open {
+                is_drawn_by_tool(msg).then(|| self.body_request(id, Vec::new(), current_gen))
             } else {
-                self.closed_step_item(msg, current_gen)
+                self.closed_step_request(msg, current_gen)
             };
-            stale.extend(item.map(|item| (id.to_owned(), item)));
+            let clicks = self.lua_clicks.get(id).cloned().unwrap_or_default();
+            stale.extend(request.map(|request| ToolBodyRequest { clicks, ..request }));
         }
         let steps = !rows::shows_calls(msg);
         let listed = !steps || self.open_rows.contains(&RowName::Steps(id.to_owned()));
@@ -1860,6 +1960,12 @@ impl MessagesPanel {
     }
 
     pub fn register_live_buf(&mut self, id: String, body: Arc<SharedBuf>) {
+        // A chat that was loaded while the call ran shows it as done.
+        self.update_tool(&id, |msg| {
+            if let DisplayRole::Tool(tool) = &mut msg.role {
+                tool.status = ToolStatus::InProgress;
+            }
+        });
         if self.find_call(&id).is_some() {
             self.live_bufs.insert(id, body);
         }

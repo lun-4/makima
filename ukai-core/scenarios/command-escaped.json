@@ -1,0 +1,13 @@
+{
+  "about": "two slashes make a message that begins with one",
+  "behaviour": ["slash-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "//literal"},
+    {"on": "thread", "expect_one": [{"method": "_makima/commands/run", "params": {"input": [{"text": "//literal"}]}}, {"method": "session/prompt", "params": {"prompt": [{"text": "/literal"}]}}]},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "group", "records": [{"t": "state", "d": {"seq": 42, "agent": "CiM7WjYTqWDzhkpJRaNin", "generation": 1, "change": {"kind": "turn_input", "turn": "CiM7XKpjU6v4hQ7252xWn", "input": null, "after_message": "CiM7XAnGUCkvETU7VDbqZ"}}}, {"t": "msg", "id": "CiM7XKrDhM67eL9jCYkaA", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "user", "content": [{"type": "text", "text": "/literal"}]}}]}}}},
+    {"see": {"thread": {"draft": {"text": ""}, "items": [{}, {"user": "/literal"}]}}},
+    {"see": {"notices": []}}
+  ]
+}

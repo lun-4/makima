@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use makima_domain::LockExt;
-
 use super::{
     ActorError, ActorInner, ActorLifecycle, AgentActorHandle, ChildDelivery, DeliveryRejection,
     PendingSubmission, SubmitWhen, TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult,
@@ -119,6 +117,11 @@ impl AgentActorHandle {
         let captured = (cut.turn_id, cut.fence);
         self.settle_local_cancel(cut);
         captured
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_turn(&self) {
+        self.capture_stop(&mut self.inner.state.lock_unpoisoned());
     }
 
     /// Hands this agent the report of a child that finished with {text}.

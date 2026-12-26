@@ -1,8 +1,13 @@
 mod acp;
+mod handshake;
+mod launcher;
+mod stack;
 pub mod stats;
 mod storage;
 mod subcmd;
 mod tui;
+mod ukai;
+mod worker;
 
 use std::env;
 use std::io;
@@ -15,14 +20,20 @@ use makima_agent::mcp::config::load_config as load_mcp_config;
 use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, blocked_mcp_key, check_configured_servers};
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
+use makima_config::env::ClientEnv;
 use makima_config::project::ProjectConfig;
-use makima_config::{AgentConfig, Config, PermissionsConfig, is_valid_wire_name, load_permissions};
+use makima_config::{
+    AgentConfig, Config, PermissionsConfig, StorageConfig, is_valid_wire_name, load_permissions,
+};
 use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
+use makima_ui::UkaiParams;
 use tracing::warn;
 
+use ukai_daemon::Web;
+
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, tool_name_forms,
+    AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, WebAddress, tool_name_forms,
 };
 use crate::project_trust;
 use crate::storage_setup::open_store_or_warn;
@@ -98,7 +109,7 @@ fn start_logging_and_load_builtins(
     plugin_host: &mut PluginHost,
     config: &Config,
 ) -> Result<(), PluginError> {
-    logging::init(&config.storage);
+    logging::init(&config.storage, &ClientEnv::default());
     plugin_host.load_configured_builtins(config)
 }
 
@@ -251,6 +262,58 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             cli.automode |= automode;
             acp::run(&cli, startup_cwd()?, model, trust_mode)?;
         }
+        Some(Command::Daemon {
+            action: Some(action),
+            ..
+        }) => {
+            let storage = StateDir::resolve().context("resolve state directory")?;
+            ukai::on_stdio(|input, out| ukai::membership(action, &storage, input, out))?;
+        }
+        Some(Command::Daemon {
+            listen,
+            advertise,
+            relay,
+            no_discovery,
+            no_local_discovery,
+            web: WebAddress(web),
+            phone_page,
+            projects_dir,
+            action: None,
+        }) => {
+            let storage = StateDir::resolve().context("resolve state directory")?;
+            let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
+            logging::init(&config.storage, &ClientEnv::default());
+            ukai::daemon(
+                &storage,
+                listen,
+                advertise,
+                ukai::Reach {
+                    network: ukai::network(relay, no_discovery, no_local_discovery),
+                    web: Web {
+                        listen: web,
+                        phone_page,
+                    },
+                },
+                projects_dir,
+            )?;
+        }
+        Some(Command::Ukai { action: None }) => {
+            let state = select_store(&cli)?;
+            logging::init(&StorageConfig::default(), &ClientEnv::default());
+            let cwd = startup_cwd()?;
+            tui::run_until_stopped(|stop, deferral| {
+                *deferral = Some(stop.defer());
+                let stop = stop.clone();
+                let params = UkaiParams { state, cwd, stop };
+                makima_ui::run_ukai(params).context("run the ukai TUI")
+            })?;
+        }
+        Some(Command::Ukai {
+            action: Some(action),
+        }) => {
+            let storage = StateDir::resolve().context("resolve state directory")?;
+            ukai::on_stdio(|input, out| ukai::run(action, &storage, input, out))?;
+        }
         Some(Command::Storage { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
             storage_command(action, &cli, &storage)?;
@@ -287,6 +350,19 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 trust_mode,
             )?;
         }
+        Some(Command::Worker {
+            beside_model,
+            ask_trust,
+            owned,
+        }) => {
+            let launch = worker::Launch {
+                cwd: startup_cwd()?,
+                beside: beside_model,
+                asks_trust: ask_trust,
+                owned,
+            };
+            worker::run(&cli, launch)?;
+        }
         None => {
             tui::run(cli, startup_cwd()?)?;
         }
@@ -307,7 +383,7 @@ fn storage_command(action: StorageAction, cli: &Cli, storage: &StateDir) -> Resu
     match action {
         StorageAction::Serve { listen, advertise } => {
             let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
-            logging::init(&config.storage);
+            logging::init(&config.storage, &ClientEnv::default());
             storage::serve(storage, listen, advertise)
         }
         StorageAction::Export { session_id } => {

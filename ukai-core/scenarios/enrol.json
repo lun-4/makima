@@ -1,0 +1,23 @@
+{
+  "about": "a code lets this device in, and it connects",
+  "behaviour": ["enrol-1", "enrol-3", "enrol-4", "enrol-6"],
+  "over": "net",
+  "steps": [
+    {"see": {"enrolled": false}},
+    {"user": "enroll", "code": "https://ukai.example/#ukai11c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3e145edc9aab9a1b76149ea6352dbe6f0https://relay.example/,192.168.1.2:4000\n", "name": "phone"},
+    {"dial": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://relay.example/"},
+    {"link": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "up": "desk"},
+    {"on": "desk", "expect": {"type": "hello", "version": 2, "client_only": true, "secret": "e145edc9aab9a1b76149ea6352dbe6f0"}},
+    {"on": "desk", "say": {"type": "hello", "version": 2, "name": "desk", "secret": null, "contracts": {"models": {"major": 1, "minor": 0}, "threads": {"major": 1, "minor": 0}, "transfer": {"major": 1, "minor": 0}}, "client_only": false}},
+    {"on": "desk", "expect": {"type": "welcome"}},
+    {"on": "desk", "say": {"type": "welcome", "device_token": "a4999f4cbf7ed389134a8bfa3750717ab332904eb42da29d09d4c7f31d5c9202"}},
+    {"on": "main", "expect": {"method": "_ukai/nodes/list", "params": {}}, "as": "nodes"},
+    {"on": "main", "answer": "nodes", "result": [{"id": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "name": "desk", "online": true, "this": true, "client_only": false}, {"id": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "name": "laptop", "online": true, "this": false, "client_only": false}, {"id": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c", "name": "phone", "online": true, "this": false, "client_only": true}]},
+    {"on": "main", "expect": {"method": "_ukai/projects/list", "params": {}}, "as": "projects"},
+    {"on": "main", "answer": "projects", "result": []},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "threads"},
+    {"on": "main", "answer": "threads", "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "project": null, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj", "title": "New session", "updated_at": 1798140965, "state": {"state": "working"}, "attached": 0, "jobs": 0, "online": true, "folder_missing": false}]},
+    {"see": {"contact": {"state": "connected"}}},
+    {"see": {"enrolled": true}}
+  ]
+}

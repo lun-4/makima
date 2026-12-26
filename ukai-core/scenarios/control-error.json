@@ -1,0 +1,10 @@
+{
+  "about": "what the worker could not do is a notice and no failure of a turn",
+  "behaviour": ["fail-6"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "control_error", "message": "no such mode"}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}},
+    {"see": {"notices": [{"text": "no such mode", "is_error": true}], "thread": {"failure": null}}}
+  ]
+}

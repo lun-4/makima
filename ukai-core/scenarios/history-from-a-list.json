@@ -1,0 +1,23 @@
+{
+  "about": "a prompt that was chosen from the list of a plugin is in the field, and so is the one before it",
+  "behaviour": ["history-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "type", "text": "half a thought"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 1, "method": "_makima/ui/action", "params": {"type": "recall_prompt", "session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "id": 2, "listed": [{"id": 1, "text": "the first"}, {"id": 2, "text": "the second"}, {"id": 3, "text": "the third"}]}}},
+    {"on": "thread", "expect": {"id": 1, "result": null}},
+    {"see": {"thread": {"draft": {"text": "the second"}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "builtin", "action": "history_prev"}}},
+    {"see": {"thread": {"draft": {"text": "the first"}}}},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "builtin", "action": "history_next"}},
+      {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "builtin", "action": "history_next"}},
+      {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "builtin", "action": "history_next"}}
+    ]},
+    {"see": {"thread": {"draft": {"text": "half a thought"}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 2, "method": "_makima/ui/action", "params": {"type": "recall_prompt", "id": 9, "listed": []}}},
+    {"on": "thread", "expect": {"id": 2, "error": {"message": {"has": "history"}}}},
+    {"see": {"notices": []}}
+  ]
+}

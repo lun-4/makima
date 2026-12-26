@@ -10,6 +10,8 @@ use crate::repaint::Dirty;
 
 use super::{Action, App, FLASH_NO_AGENT_CHAT, InputAction, Notice};
 
+/// How far a window moves with one notch.
+const SIDEWAYS_CELLS: i16 = 4;
 pub(super) const EDGE_SCROLL_LINES: i32 = 1;
 pub(super) const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -191,6 +193,17 @@ impl App {
                 let (d, actions) = self.left_up(event.row, event.column);
                 dirty |= d;
                 actions
+            }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                let pos = Position::new(event.column, event.row);
+                if let Some(Surface::Float(id)) = self.hits.surface_at(pos) {
+                    let cells = match event.kind {
+                        MouseEventKind::ScrollLeft => -SIDEWAYS_CELLS,
+                        _ => SIDEWAYS_CELLS,
+                    };
+                    dirty |= self.float_mgr.scroll_window_sideways(id, cells);
+                }
+                vec![]
             }
             _ => vec![],
         };

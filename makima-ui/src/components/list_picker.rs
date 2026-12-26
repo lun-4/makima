@@ -15,6 +15,7 @@ use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
 use crate::components::list_view::{SearchLine, highlighted_spans, no_matches_line};
 use crate::components::modal::Modal;
+use crate::components::picker::{Picker, PickerList};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u32};
 use crate::components::truncate::{self, ELLIPSIS};
 use crate::components::{is_alt, is_ctrl};
@@ -973,6 +974,54 @@ impl<T: PickerItem> Overlay for ListPicker<T> {
 
     fn cadence(&self) -> Cadence {
         self.cadence()
+    }
+}
+
+impl<T: PickerItem> PickerList for ListPicker<T> {
+    fn hits(&self) -> Vec<HitTarget> {
+        self.hits()
+    }
+
+    fn select(&mut self, index: usize) -> bool {
+        self.select(index)
+    }
+
+    fn click_input(&mut self, pos: Position) -> bool {
+        self.click_input(pos)
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        self.scroll(delta);
+    }
+
+    fn content_len(&self) -> Option<u32> {
+        self.content_len()
+    }
+
+    fn scroll_line(&self) -> u32 {
+        self.scroll_line()
+    }
+
+    fn scroll_to_line(&mut self, line: u32) {
+        self.scroll_to_line(line);
+    }
+}
+
+impl<T: PickerItem> Picker for ListPicker<T> {
+    fn list(&self) -> Option<&dyn PickerList> {
+        Some(self)
+    }
+
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
+        Some(self)
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+        self.view(frame, area)
+    }
+
+    fn handle_paste(&mut self, text: &str) -> bool {
+        self.handle_paste(text)
     }
 }
 

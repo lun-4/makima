@@ -3,11 +3,11 @@ use super::types::{
     AgentIncarnation, AgentRef, AgentResidency, CurrentManagedTurn, GraphLifecycle,
 };
 use super::{AgentManagerHandle, GraphState, work};
+use crate::input_watch::WatchedGuard;
 use crate::journal::{JournalCommit, JournalError};
 use crate::{AgentActorHandle, AgentId};
 use futures_lite::future::or;
 use makima_storage::session_state::{StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp};
-use std::sync::MutexGuard;
 use tracing::warn;
 
 impl AgentManagerHandle {
@@ -211,7 +211,7 @@ impl AgentManagerHandle {
 
     pub(super) fn finish_retirement(
         &self,
-        mut graph: MutexGuard<'_, GraphState>,
+        mut graph: WatchedGuard<'_, GraphState>,
         agent_id: AgentId,
         work_idle: work::WorkIdleGuard,
         ack: Result<(), JournalError>,

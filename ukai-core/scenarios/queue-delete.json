@@ -1,0 +1,19 @@
+{
+  "about": "a waiting message is deleted, or says that it was too late",
+  "behaviour": ["queue-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits", "goes_in": "next_step"}, {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}], "background_calls": 0}}},
+    {"see": {"thread": {"waiting": [{"text": "first waits", "goes_in": "Goes in at the next step"}, {"text": "second waits"}]}}},
+    {"user": "delete_queued", "entry": {"submission": 4}},
+    {"on": "thread", "expect": {"method": "_makima/queue/remove", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "id": {"submission": 4}}}, "as": "gone"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}], "background_calls": 0}}},
+    {"on": "thread", "answer": "gone", "result": {"removed": {"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits"}}},
+    {"see": {"thread": {"waiting": [{"text": "second waits"}], "draft": {"text": ""}}}},
+    {"user": "delete_queued", "entry": {"submission": 5}},
+    {"on": "thread", "expect": {"method": "_makima/queue/remove", "params": {"id": {"submission": 5}}}, "as": "late"},
+    {"on": "thread", "answer": "late", "result": {}},
+    {"see": {"notices": [{"text": "Too late: the agent has this already", "is_error": false}]}}
+  ]
+}

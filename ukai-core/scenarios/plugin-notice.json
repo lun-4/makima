@@ -1,0 +1,13 @@
+{
+  "about": "a notice of a plugin is told, an error as one",
+  "behaviour": ["plugin-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "notice", "text": "saved", "level": "info"}},
+      {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "notice", "text": "saved", "level": "error"}}
+    ]},
+    {"see": {"notices": [{"text": "saved", "is_error": false}, {"text": "saved", "is_error": true}]}}
+  ]
+}

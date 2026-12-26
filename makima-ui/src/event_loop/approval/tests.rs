@@ -3,32 +3,29 @@ use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use makima_agent::actor::{
     ActorEvent, ActorStatus, AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch,
-    TranscriptRequest,
+    PreparedPublication, TranscriptRequest,
 };
 use makima_agent::config_change::ConfigChangeError;
-use makima_agent::journal::{JournalChange, JournalCommit};
-use makima_agent::session::SessionEvent;
+use makima_agent::journal::{Draft, JournalChange, JournalCommit};
 use makima_agent::session::options::SessionOptionError;
 use makima_agent::test_util::poll_until;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentInput, AgentMode, ModeId};
+use makima_agent::{AgentEvent, AgentInput, AgentMode, ModeId};
 use makima_domain::id::{AgentId, SessionRef};
 use makima_domain::{
     Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch,
     ThinkingConfig as DomainThinkingConfig,
 };
-use makima_lua::PluginHost;
+use makima_lua::{Loopback, PluginHost, SessionNews, UiAction};
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
-use makima_providers::test_util::offline_ids;
 use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, ModelCapabilities, ModelSettings,
     ProviderEvent, RequestDelivery, Role, StopReason, StreamResponse, ThinkingSupport, TokenUsage,
@@ -41,20 +38,34 @@ use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateR
 use makima_storage::sessions::StoredMode;
 use test_case::test_case;
 
-use super::super::config::{ConfigTarget, reserve_config_change};
-use super::super::lock::{mark_runtime_lock_lost, start_runtime_heartbeat_with};
-use super::super::tests::{pump_until, shutdown_manager, sync_preparer, with_event_loop};
-use super::super::{EventLoop, InternalEvent, LOCK_LOST_MSG};
-use super::ApprovalStep;
+use super::super::EventLoop;
+use super::super::lock::LOCK_LOST_MSG;
+use super::super::tests::{
+    connect, open_client, preparer, pump_until, set_preparer, show_client, shutdown_manager,
+    sync_preparer, with_event_loop,
+};
+use super::super::wake::Wake;
 use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
 use crate::components::keybindings::key;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
+use crate::components::picker::Picker;
 use crate::components::{self, Action, DisplayRole, Status};
-use crate::model_capabilities::test_support::seeded;
+use crate::model_facts::ModelFacts;
 use crate::model_id;
-use crate::plan_approval::{APPROVAL_BUSY, APPROVAL_CHANGED, IMPLEMENT_PARALLEL_HINT, read_plan};
+use makima_agent::session::coordinator::SessionCheckpoint;
+use makima_lua::orchestration::{AgentOrchestration, OrchestrationServices, TrustedTarget};
+use makima_lua::plan_approval::{
+    APPROVAL_BUSY, APPROVAL_CHANGED, APPROVAL_CHECKPOINT_TIMEOUT, IMPLEMENT_PARALLEL_HINT,
+    implementation_prompt,
+};
+use makima_lua::session_control::reserve_config_change;
+use makima_lua::{ApprovalNews, Approved, PlanContent};
 use makima_providers::PreparedProvider;
+use makima_storage::checkpoint::{
+    CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication, CheckpointRequest,
+    CheckpointWriter, accept_all,
+};
 
 mod options;
 mod pending_fast;
@@ -71,9 +82,6 @@ const PROVIDER_FAILURE: &str = "approval provider preparation failed";
 const GRAPH_SHUTDOWN_MSG: &str = "Implementation cannot start: agent graph is shutting down.";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const WAIT: Duration = Duration::from_secs(30);
-/// Longer than any test. The loop holds an approval back while a heartbeat is
-/// in flight, so a test that wants one starts it itself.
-const NO_HEARTBEAT: Duration = Duration::from_secs(60 * 60);
 const CHILD_COMMAND: &str = "/approval-child";
 const CHILD_PROMPT: &str = "gated managed child";
 const RESET_COMMAND: &str = "/approval-reset";
@@ -129,17 +137,14 @@ fn stage_with_picker(event_loop: &mut EventLoop<'_>, index: usize) {
         thinking: DomainThinkingConfig::Off,
         fast: true,
     });
-    app.model_picker = ModelPicker::new(
-        Arc::new(ArcSwapOption::empty()),
-        Arc::new(offline_ids(&["anthropic", "openai"])),
-        seeded(
-            &[(
-                TARGET_MODEL,
-                ModelCapabilities::from(&capable_model(model_id(TARGET_MODEL))),
-            )],
-            &[],
-        ),
+    app.models = ModelFacts::seeded(
+        &[(
+            TARGET_MODEL,
+            ModelCapabilities::from(&capable_model(model_id(TARGET_MODEL))),
+        )],
+        &[],
     );
+    app.model_picker = ModelPicker::new(app.models.clone());
     app.model_picker.open(
         current,
         ModelCapabilities::from(&capable_model(model_id(SOURCE_MODEL))),
@@ -360,7 +365,8 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
         )
         .unwrap();
         event_loop.sessions[index]
-            .app
+            .handles
+            .session
             .permissions
             .set_session_yolo(Some(true));
         let (entered, entry) = flume::bounded(1);
@@ -377,7 +383,10 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
         event_loop.set_focused(index);
         event_loop.sync_orchestration();
         let registry = event_loop.ctx.command_runtime.registry.clone();
-        let target = event_loop.sessions[index].app.command_target.clone();
+        let target = event_loop.sessions[index]
+            .commands
+            .target_for_test()
+            .clone();
         smol::spawn(registry.dispatch_input(&target, CHILD_COMMAND.into())).detach();
         entry.recv_timeout(WAIT).unwrap();
         pump_until(event_loop, |_| actor.snapshot().status == ActorStatus::Idle);
@@ -400,16 +409,10 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
                     && event_loop.sessions[index].handles.events.is_empty()
                     && event_loop.sessions[index].app.status == Status::Idle
             });
+            let preparation = hold_preparation(event_loop);
             approve(event_loop, index, true);
-            let prepared = next_ready(event_loop);
-            let InternalEvent::PlanApprovalReady {
-                result: Ok(ApprovalStep::Prepared(source)),
-                ..
-            } = &prepared
-            else {
-                panic!("late-child source was not captured");
-            };
-            let frozen = Arc::clone(&source.source.history.messages);
+            preparation.entered();
+            let frozen = actor.committed_history();
             let calls = provider.root_requests.load(Ordering::SeqCst);
             let ticket = child
                 .submit(
@@ -426,23 +429,18 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
             assert_eq!(provider.root_requests.load(Ordering::SeqCst), calls);
             let source = actor.prepare_idle();
             assert!(source.is_err(), "approval source guard was released early");
-            let InternalEvent::PlanApprovalReady {
-                result: Ok(ApprovalStep::Prepared(source)),
-                ..
-            } = &prepared
-            else {
-                unreachable!();
-            };
-            assert!(Arc::ptr_eq(
-                &frozen,
-                &source.idle.source_snapshot().unwrap().history.messages
-            ));
+            assert!(Arc::ptr_eq(&frozen, &actor.committed_history()));
             if drop_preparation {
-                drop(prepared);
-                event_loop.sessions[index].end_plan_approval();
+                let port = event_loop.ctx.lua_event_handle.clone();
+                connect(event_loop, index, &port, |_| {});
+                let runtime = &mut event_loop.sessions[index];
+                runtime.pending_approval = None;
+                runtime.app.plan_approval_pending = false;
             } else {
                 event_loop.dispatch(index, vec![Action::CancelPlanApproval]);
-                event_loop.handle_internal(prepared);
+                let news = next_news(event_loop, index);
+                assert_eq!(news.result, Ok(Approved::Cancelled));
+                event_loop.complete_plan_approval(index, news);
             }
             pump_until(event_loop, |event_loop| {
                 provider.root_requests.load(Ordering::SeqCst) > calls
@@ -463,7 +461,7 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
         let run = event_loop.sessions[index].app.run_id;
         let config = actor.effective_config().unwrap();
         approve(event_loop, index, true);
-        assert!(!event_loop.sessions[index].app.plan_approval_pending);
+        settle(event_loop, index);
         assert_eq!(
             event_loop.sessions[index].app.last_notice(),
             Some(APPROVAL_BUSY)
@@ -517,15 +515,16 @@ fn historical_child_approval_never_falls_back_to_root(clear_context: bool) {
         child.subagent_id = Some(CHILD_PROMPT.into());
         app.chats.push(child);
         app.active_chat = 1;
-        event_loop.prepare_plan_approval(
-            index,
+        event_loop.sync_orchestration();
+        event_loop.sessions[index].approve_plan(
             clear_context,
             ModelSelectionPatch::default(),
             false,
             false,
             path.clone(),
         );
-        assert!(event_loop.sessions[index].pending_approval.is_none());
+        settle(event_loop, index);
+        assert!(event_loop.sessions[index].app.last_notice().is_some());
         assert_eq!(event_loop.sessions[index].app.run_id, run_id);
         assert_eq!(
             event_loop.sessions[index].app.state.plan.path(),
@@ -610,19 +609,17 @@ fn managed_child_approval(
         host.load_source(&names.plugin, &child_tool(&names.tool, false))
             .unwrap();
         event_loop.sessions[index]
-            .app
+            .handles
+            .session
             .permissions
             .set_session_yolo(Some(true));
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let root_actor = manager.actor(root).unwrap();
         let mode = AgentMode::Build;
         let target = manager.lookup(root).unwrap();
-        let reservation = reserve_config_change(
-            ConfigTarget::Live(&target),
-            &event_loop.sessions[index].coordinator,
-            None,
-        )
-        .unwrap();
+        let reservation =
+            reserve_config_change(&target, None, &event_loop.sessions[index].coordinator, None)
+                .unwrap();
         smol::block_on(reservation.commit_change(ConfigChange::Mode {
             mode: mode.clone(),
             mode_def: Some(host.event_handle().mode_registry().current(&mode)),
@@ -782,55 +779,55 @@ fn managed_child_approval(
         ) {
             let mode = AgentMode::Plan(path.clone());
             let reservation = reserve_config_change(
-                ConfigTarget::Live(&manager.lookup(root).unwrap()),
+                &manager.lookup(root).unwrap(),
+                None,
                 &event_loop.sessions[index].coordinator,
                 None,
             )
             .unwrap();
-            let commit = smol::block_on(reservation.commit_change(ConfigChange::Mode {
+            smol::block_on(reservation.commit_change(ConfigChange::Mode {
                 mode: mode.clone(),
                 mode_def: Some(host.event_handle().mode_registry().current(&mode)),
             }))
             .unwrap();
-            event_loop.sessions[index].project_config(&commit);
+            event_loop.sessions[index].follow_config();
             event_loop.sync_orchestration();
             stage_with_picker(event_loop, index);
             if matches!(&failure, Some((_, ChildApprovalFailure::RootUnsupported))) {
-                let prepare = event_loop.ctx.prepare_provider.clone();
-                event_loop.ctx.prepare_provider = Arc::new(move |spec| {
-                    let prepared = prepare(spec);
-                    Box::pin(async move {
-                        let mut prepared = prepared.await?;
-                        prepared.model.thinking_support = Some(ThinkingSupport::No);
-                        Ok(prepared)
-                    })
-                });
+                let prepare = preparer(&event_loop.ctx);
+                set_preparer(
+                    &event_loop.ctx,
+                    Arc::new(move |spec| {
+                        let prepared = prepare(spec);
+                        Box::pin(async move {
+                            let mut prepared = prepared.await?;
+                            prepared.model.thinking_support = Some(ThinkingSupport::No);
+                            Ok(prepared)
+                        })
+                    }),
+                );
             }
             let root_config = root_actor.effective_config().unwrap();
             let root_history = root_actor.committed_history();
-            event_loop.sessions[index].app.plan_approval_pending = true;
-            event_loop.prepare_plan_approval(
-                index,
-                clear_context,
-                implementation_selection(),
-                false,
-                false,
-                path.clone(),
-            );
-            let ready = next_ready(event_loop);
+            let cancels = matches!(&failure, Some((_, ChildApprovalFailure::RootCancel)));
+            let preparation = cancels.then(|| hold_preparation(event_loop));
+            approve_selection(event_loop, index, clear_context, &path);
             event_loop.sessions[index].app.active_chat = child_chat;
             event_loop.sessions[index].app.sync_focused_queue();
             event_loop.sync_orchestration();
             assert!(!event_loop.sessions[index].app.plan_approval_pending);
-            if matches!(&failure, Some((_, ChildApprovalFailure::RootCancel))) {
+            if let Some(preparation) = &preparation {
+                preparation.entered();
                 event_loop.sessions[index].end_plan_approval();
-            } else {
-                assert!(
-                    matches!(&ready, InternalEvent::PlanApprovalReady { result: Err(error), .. }
-                    if error.contains(&SessionOptionError::ThinkingUnsupported.to_string()))
-                );
             }
-            event_loop.handle_internal(ready);
+            let news = next_news(event_loop, index);
+            match &news.result {
+                Ok(outcome) => assert!(cancels && *outcome == Approved::Cancelled),
+                Err(error) => {
+                    assert!(error.contains(&SessionOptionError::ThinkingUnsupported.to_string()));
+                }
+            }
+            event_loop.complete_plan_approval(index, news);
             assert!(event_loop.sessions[index].pending_approval.is_none());
             assert!(!event_loop.sessions[index].app.plan_approval_pending);
             event_loop.sessions[index].app.active_chat = 0;
@@ -862,32 +859,72 @@ fn managed_child_approval(
         let defaults = saved_defaults(event_loop);
         let recents = read_recents(&event_loop.ctx.storage);
         if matches!(&failure, Some((_, ChildApprovalFailure::Unsupported))) {
-            let prepare = event_loop.ctx.prepare_provider.clone();
-            event_loop.ctx.prepare_provider = Arc::new(move |spec| {
-                let prepared = prepare(spec);
-                Box::pin(async move {
-                    let mut prepared = prepared.await?;
-                    prepared.model.thinking_support = Some(ThinkingSupport::No);
-                    Ok(prepared)
+            let prepare = preparer(&event_loop.ctx);
+            set_preparer(
+                &event_loop.ctx,
+                Arc::new(move |spec| {
+                    let prepared = prepare(spec);
+                    Box::pin(async move {
+                        let mut prepared = prepared.await?;
+                        prepared.model.thinking_support = Some(ThinkingSupport::No);
+                        Ok(prepared)
+                    })
+                }),
+            );
+        }
+        let pending_fast_model = seed_pending_fast(event_loop, index);
+        let held = lose_lock && !clear_context
+            || matches!(
+                &failure,
+                Some((
+                    _,
+                    ChildApprovalFailure::Cancel | ChildApprovalFailure::Stale
+                ))
+            );
+        let preparation = held.then(|| hold_preparation(event_loop));
+        let (checkpoint_release, checkpoint_gate) = flume::bounded(1);
+        let (checkpoint_entered, checkpoint_entry) = flume::bounded(1);
+        let (expire, expiration) = flume::bounded::<()>(1);
+        if fail_checkpoint || delay_checkpoint {
+            hook_child_checkpoint(event_loop, index, move |publish| {
+                Box::new(move |snapshot, publication| {
+                    Box::pin(async move {
+                        if delay_checkpoint {
+                            checkpoint_entered.send(()).unwrap();
+                            publication.cancelled().await;
+                            checkpoint_gate
+                                .recv_async()
+                                .await
+                                .map_err(|error| error.to_string())?;
+                        }
+                        if fail_checkpoint {
+                            Err(CHECKPOINT_FAILURE.into())
+                        } else {
+                            publish(snapshot, publication).await
+                        }
+                    })
                 })
             });
         }
-        let pending_fast_model = seed_pending_fast(event_loop, index);
-        event_loop.prepare_plan_approval(
-            index,
-            clear_context,
-            implementation_selection(),
-            false,
-            false,
-            path.clone(),
-        );
+        if delay_checkpoint {
+            let port = event_loop.ctx.lua_event_handle.clone();
+            connect(event_loop, index, &port, |control| {
+                control.checkpoint_deadline = Arc::new(move || {
+                    let expiration = expiration.clone();
+                    Box::pin(async move {
+                        if expiration.recv_async().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    })
+                });
+            });
+        }
+        approve_selection(event_loop, index, clear_context, &path);
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
-        assert!(
-            event_loop.sessions[index].pending_approval.is_some(),
-            "child approval rejected before preparation: {:?}",
-            event_loop.sessions[index].app.last_notice()
-        );
-        let mut ready = next_ready(event_loop);
+        assert!(event_loop.sessions[index].pending_approval.is_some());
+        if let Some(preparation) = &preparation {
+            preparation.entered();
+        }
         if let Some((saved, failure)) = failure {
             let mut selection = implementation_selection();
             if matches!(failure, ChildApprovalFailure::Stale) {
@@ -904,29 +941,31 @@ fn managed_child_approval(
             }
             let expected = match failure {
                 ChildApprovalFailure::Unsupported => {
-                    let InternalEvent::PlanApprovalReady {
-                        result: Err(error), ..
-                    } = &ready
-                    else {
-                        panic!("unsupported child thinking was accepted");
-                    };
-                    assert!(error.contains(&SessionOptionError::ThinkingUnsupported.to_string()));
-                    Some(error.clone())
+                    Some(SessionOptionError::ThinkingUnsupported.to_string())
                 }
                 ChildApprovalFailure::Cancel => {
                     event_loop.sessions[index].end_plan_approval();
                     None
                 }
-                ChildApprovalFailure::Stale => Some(APPROVAL_CHANGED.into()),
+                ChildApprovalFailure::Stale => {
+                    preparation.as_ref().unwrap().release();
+                    Some(APPROVAL_CHANGED.into())
+                }
                 ChildApprovalFailure::RootUnsupported | ChildApprovalFailure::RootCancel => {
                     unreachable!()
                 }
             };
-            event_loop.handle_internal(ready);
+            let news = next_news(event_loop, index);
+            match &expected {
+                Some(expected) => assert!(news.result.as_ref().unwrap_err().contains(expected)),
+                None => assert_eq!(news.result, Ok(Approved::Cancelled)),
+            }
+            let notice = news.result.clone().err();
+            event_loop.complete_plan_approval(index, news);
             assert!(event_loop.sessions[index].pending_approval.is_none());
             assert_eq!(
                 event_loop.sessions[index].app.last_notice(),
-                expected.as_deref()
+                notice.as_deref()
             );
             event_loop.sessions[index].app.active_chat = child_chat;
             event_loop.sessions[index].app.sync_focused_queue();
@@ -957,68 +996,13 @@ fn managed_child_approval(
             shutdown_manager(&manager);
             return;
         }
-        while let Some(SessionEvent::Agent(envelope)) =
-            event_loop.sessions[index].handles.events.try_next()
-        {
-            event_loop.handle_agent(index, Box::new(envelope));
-        }
-        let (checkpoint_release, checkpoint_gate) = flume::bounded(1);
-        let (checkpoint_entered, checkpoint_entry) = flume::bounded(1);
-        if fail_checkpoint || delay_checkpoint {
-            let InternalEvent::PlanApprovalReady {
-                result: Ok(ApprovalStep::Prepared(prepared)),
-                ..
-            } = &mut ready
-            else {
-                panic!("child preparation failed");
-            };
-            let publish = std::mem::replace(
-                &mut prepared.transaction.publish,
-                Box::new(|_, _| panic!("publication callback was not restored")),
-            );
-            prepared.transaction.publish = Box::new(move |snapshot, publication| {
-                Box::pin(async move {
-                    if delay_checkpoint {
-                        checkpoint_entered.send(()).unwrap();
-                        publication.cancelled().await;
-                        checkpoint_gate
-                            .recv_async()
-                            .await
-                            .map_err(|error| error.to_string())?;
-                    }
-                    if fail_checkpoint {
-                        Err(CHECKPOINT_FAILURE.into())
-                    } else {
-                        publish(snapshot, publication).await
-                    }
-                })
-            });
-        }
         event_loop.sessions[index].app.active_chat = 0;
         event_loop.sessions[index].app.sync_focused_queue();
         if lose_lock && !clear_context {
-            let InternalEvent::PlanApprovalReady {
-                result: Ok(ApprovalStep::Prepared(prepared)),
-                ..
-            } = ready
-            else {
-                panic!("child preparation failed");
-            };
-            let publication = prepared.transaction.publication.clone();
-            event_loop.sessions[index]
-                .pending_approval
-                .as_mut()
-                .unwrap()
-                .committing = true;
-            mark_runtime_lock_lost(&mut event_loop.sessions[index], false);
-            assert!(publication.is_cancelled());
-            let result = smol::block_on(prepared.idle.commit_prepared_transaction_held(
-                prepared.operation,
-                None,
-                prepared.transaction,
-            ));
-            assert!(result.is_err());
-            event_loop.complete_plan_approval(index, Err(LOCK_LOST_MSG.into()));
+            lose_lease(event_loop, index);
+            let news = next_news(event_loop, index);
+            assert_eq!(news.result, Ok(Approved::Cancelled));
+            event_loop.complete_plan_approval(index, news);
             assert!(event_loop.sessions[index].pending_approval.is_none());
             drop(child.prepare_idle().expect(LOCK_LOST_MSG));
             assert!(Arc::ptr_eq(&config, &child.effective_config().unwrap()));
@@ -1028,37 +1012,19 @@ fn managed_child_approval(
             return;
         }
         if delay_checkpoint {
-            let InternalEvent::PlanApprovalReady {
-                result: Ok(ApprovalStep::Prepared(prepared)),
-                ..
-            } = ready
-            else {
-                panic!("child preparation failed");
-            };
-            let (expire, expiration) = flume::bounded(1);
-            event_loop.commit_plan_approval_with_deadline(index, *prepared, async move {
-                expiration.recv_async().await.unwrap();
-            });
             checkpoint_entry.recv_timeout(WAIT).unwrap();
-            if escape || lose_lock {
-                if lose_lock {
-                    mark_runtime_lock_lost(&mut event_loop.sessions[index], false);
-                } else {
-                    event_loop.sessions[index].end_plan_approval();
-                }
+            if lose_lock {
+                lose_lease(event_loop, index);
+            } else if escape {
+                event_loop.sessions[index].end_plan_approval();
             } else {
                 expire.send(()).unwrap();
             }
             checkpoint_release.send(()).unwrap();
-            let deadline = next_ready(event_loop);
-            assert!(matches!(
-                &deadline,
-                InternalEvent::PlanApprovalReady {
-                    result: Err(error),
-                    ..
-                } if escape || lose_lock || error == super::APPROVAL_CHECKPOINT_TIMEOUT
-            ));
-            event_loop.handle_internal(deadline);
+            let news = next_news(event_loop, index);
+            let error = news.result.as_ref().unwrap_err();
+            assert!(escape || lose_lock || error == APPROVAL_CHECKPOINT_TIMEOUT);
+            event_loop.complete_plan_approval(index, news);
             assert!(event_loop.sessions[index].pending_approval.is_none());
             assert!(!event_loop.sessions[index].app.plan_approval_pending);
             drop(
@@ -1089,57 +1055,33 @@ fn managed_child_approval(
                     .implementation_selection(),
                 &implementation_selection()
             );
-            event_loop.sessions[index].app.plan_approval_pending = true;
-            event_loop.prepare_plan_approval(
-                index,
-                clear_context,
-                implementation_selection(),
-                false,
-                false,
-                path.clone(),
-            );
+            approve_selection(event_loop, index, clear_context, &path);
             assert!(event_loop.sessions[index].pending_approval.is_some());
-            let retry = next_ready(event_loop);
-            event_loop.handle_internal(retry);
-        } else {
-            event_loop.handle_internal(ready);
         }
-        assert!(
-            event_loop.sessions[index]
-                .pending_approval
-                .as_ref()
-                .is_some_and(|pending| pending.committing),
-            "child commit did not start: {:?}",
-            event_loop.sessions[index].app.last_notice(),
-        );
-        assert!(event_loop.sessions[index].pending_approval.is_some());
-        let committed = next_ready(event_loop);
+        let mut turn_events = 0;
+        let news = next_news_with(event_loop, index, |event| {
+            turn_events += usize::from(matches!(
+                event,
+                AgentEvent::TextDelta { .. }
+                    | AgentEvent::TurnComplete(_)
+                    | AgentEvent::ToolStart(_)
+            ));
+        });
+        assert_eq!(turn_events, 0, "the turn was told of before the approval");
         let fail_checkpoint = fail_checkpoint && !delay_checkpoint;
         if !fail_checkpoint {
-            if let InternalEvent::PlanApprovalReady {
-                result: Err(error), ..
-            } = &committed
-            {
+            if let Err(error) = &news.result {
                 panic!("child commit failed: {error}");
             }
+            // The user gives up too late.
             event_loop.sessions[index].end_plan_approval();
             assert!(event_loop.sessions[index].pending_approval.is_some());
-            assert!(requests.is_empty());
-            assert!(matches!(child.snapshot().status, ActorStatus::Idle));
-            while let Some(SessionEvent::Agent(envelope)) =
-                event_loop.sessions[index].handles.events.try_next()
-            {
-                assert!(!matches!(
-                    envelope.event,
-                    makima_agent::AgentEvent::TextDelta { .. }
-                        | makima_agent::AgentEvent::TurnComplete(_)
-                        | makima_agent::AgentEvent::ToolStart(_)
-                ));
-                event_loop.handle_agent(index, Box::new(envelope));
-            }
-            assert!(requests.is_empty());
         }
-        event_loop.handle_internal(committed);
+        let input = &mut event_loop.sessions[index].app.input_box;
+        input.set_input(DRAFT.into());
+        event_loop.complete_plan_approval(index, news);
+        let input = &event_loop.sessions[index].app.input_box;
+        assert_eq!(input.buffer.value(), DRAFT, "typed while it was approved");
         assert!(event_loop.sessions[index].pending_approval.is_none());
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
         if fail_checkpoint {
@@ -1165,24 +1107,14 @@ fn managed_child_approval(
                     .implementation_selection(),
                 &implementation_selection()
             );
-            event_loop.sessions[index].app.plan_approval_pending = true;
-            event_loop.prepare_plan_approval(
-                index,
-                clear_context,
-                implementation_selection(),
-                false,
-                false,
-                path.clone(),
-            );
-            let retry = next_ready(event_loop);
-            event_loop.handle_internal(retry);
-            let committed = next_ready(event_loop);
-            event_loop.handle_internal(committed);
+            approve_selection(event_loop, index, clear_context, &path);
+            let retry = next_news(event_loop, index);
+            event_loop.complete_plan_approval(index, retry);
         }
         {
             assert_eq!(
                 event_loop.sessions[index].app.chats[child_chat].last_message_text(),
-                read_plan(path.clone(), false).unwrap().message,
+                expected_prompt(&path, false),
             );
             pump_until(event_loop, |_| !requests.is_empty());
             let (model, options, messages, _) = requests.recv_timeout(WAIT).unwrap();
@@ -1237,7 +1169,6 @@ fn setup_with_registry(
     event_loop: &mut EventLoop<'_>,
     registry: Arc<ToolRegistry>,
 ) -> (usize, PathBuf, flume::Receiver<RecordedRequest>, PluginHost) {
-    event_loop.last_heartbeat = Instant::now() + NO_HEARTBEAT;
     let host = PluginHost::with_command_registry(
         BUNDLE,
         registry,
@@ -1247,9 +1178,9 @@ fn setup_with_registry(
     )
     .unwrap();
     host.event_handle()
-        .install_orchestration_services(event_loop.orchestration.clone());
+        .install_orchestration_services(event_loop.ctx.orchestration.clone());
     host.load_source(OBSERVER_PLUGIN, &observer()).unwrap();
-    event_loop.ctx.lua_event_handle = host.event_handle();
+    event_loop.use_plugins_of(host.event_handle());
     let path = PathBuf::from(&event_loop.ctx.workspace_cwd).join(PLAN_FILE);
     fs::write(&path, PLAN).unwrap();
     let (requests, receiver) = flume::unbounded();
@@ -1286,6 +1217,7 @@ fn setup_with_registry(
             event_loop
                 .ctx
                 .lua_event_handle
+                .host_for_test()
                 .mode_registry()
                 .current(&AgentMode::Plan(path.clone()))
                 .stored_snapshot(&AgentMode::Plan(path.clone())),
@@ -1310,15 +1242,18 @@ fn setup_with_registry(
     event_loop.sessions[index]
         .app
         .stage_plan_selection(implementation_selection());
-    event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-        Ok(PreparedProvider {
-            model: capable_model(model.id),
-            provider: Arc::new(RecordingProvider {
-                requests: requests.clone(),
-                release: None,
-            }),
-        })
-    });
+    set_preparer(
+        &event_loop.ctx,
+        sync_preparer(move |model| {
+            Ok(PreparedProvider {
+                model: capable_model(model.id),
+                provider: Arc::new(RecordingProvider {
+                    requests: requests.clone(),
+                    release: None,
+                }),
+            })
+        }),
+    );
     (index, path, receiver, host)
 }
 
@@ -1352,18 +1287,224 @@ fn approve(event_loop: &mut EventLoop<'_>, index: usize, fresh: bool) {
     choose_form_row(event_loop, index, row, true);
 }
 
-fn next_ready(event_loop: &mut EventLoop<'_>) -> InternalEvent {
+/// Approves the plan of the selected agent as the form stages it.
+fn approve_selection(
+    event_loop: &mut EventLoop<'_>,
+    index: usize,
+    clear_context: bool,
+    path: &Path,
+) {
+    event_loop.sessions[index].approve_plan(
+        clear_context,
+        implementation_selection(),
+        false,
+        false,
+        path.to_path_buf(),
+    );
+}
+
+fn expected_prompt(path: &Path, parallel: bool) -> String {
+    let plan = PlanContent {
+        path: path.display().to_string(),
+        content: fs::read_to_string(path).unwrap(),
+    };
+    implementation_prompt(&plan, parallel)
+}
+
+/// What the worker says of the approval, not yet shown. Everything before it
+/// is.
+fn next_news(event_loop: &mut EventLoop<'_>, index: usize) -> ApprovalNews {
+    next_news_with(event_loop, index, |_| {})
+}
+
+fn next_news_with(
+    event_loop: &mut EventLoop<'_>,
+    index: usize,
+    mut before: impl FnMut(&AgentEvent),
+) -> ApprovalNews {
     let deadline = Instant::now() + WAIT;
     loop {
-        let event = event_loop
-            .internal_rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap();
-        if matches!(event, InternalEvent::PlanApprovalReady { .. }) {
-            return event;
+        while let Ok(event) = event_loop.internal_rx.try_recv() {
+            event_loop.handle_internal(event);
         }
-        event_loop.handle_internal(event);
+        match event_loop.sessions[index].handles.events.try_next() {
+            Some(SessionNews::Approval(news)) => return news,
+            Some(news) => {
+                if let SessionNews::Agent(envelope) = &news {
+                    before(&envelope.event);
+                }
+                event_loop.handle_wake(Wake::session(index, news)).unwrap();
+            }
+            None => std::thread::yield_now(),
+        }
+        assert!(Instant::now() < deadline, "the approval got no answer");
     }
+}
+
+/// Lets the client show what came of the approval.
+fn settle(event_loop: &mut EventLoop<'_>, index: usize) {
+    pump_until(event_loop, |event_loop| {
+        let runtime = &event_loop.sessions[index];
+        runtime.pending_approval.is_none() && !runtime.app.plan_approval_pending
+    });
+}
+
+/// Something the worker does that waits for the test.
+struct Held {
+    entry: flume::Receiver<()>,
+    release: flume::Sender<()>,
+}
+
+struct Gate {
+    entered: flume::Sender<()>,
+    released: flume::Receiver<()>,
+}
+
+impl Held {
+    fn new() -> (Self, Gate) {
+        let (entered, entry) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        (Self { entry, release }, Gate { entered, released })
+    }
+
+    fn entered(&self) {
+        self.entry.recv_timeout(WAIT).unwrap();
+    }
+
+    /// Who waited may be cancelled by now.
+    fn release(&self) {
+        let _ = self.release.send(());
+    }
+}
+
+impl Gate {
+    /// Goes on once it is released, or nobody holds it any more.
+    async fn pass(self) {
+        let _ = self.entered.send(());
+        let _ = self.released.recv_async().await;
+    }
+}
+
+/// The next preparation of a model waits. The worker has read the plan and
+/// what it changes by then, and saved nothing.
+fn hold_preparation(event_loop: &EventLoop<'_>) -> Held {
+    let prepare = preparer(&event_loop.ctx);
+    let (held, gate) = Held::new();
+    let gate = Mutex::new(Some(gate));
+    set_preparer(
+        &event_loop.ctx,
+        Arc::new(move |model| {
+            let prepared = prepare(model);
+            let gate = gate.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.pass().await;
+                }
+                prepared.await
+            })
+        }),
+    );
+    held
+}
+
+/// Has another process take the session, and the tab hear of it.
+fn lose_lease(event_loop: &mut EventLoop<'_>, index: usize) {
+    let id = event_loop.sessions[index].id();
+    event_loop.ctx.host().lose_lease_for_test(id, false);
+    let heard = poll_until(WAIT, || {
+        event_loop.sessions[index].follow_end().then_some(())
+    });
+    assert!(smol::block_on(heard).is_some());
+}
+
+/// Has {hook} stand in for how the next change of a child is saved.
+fn hook_child_checkpoint(
+    event_loop: &EventLoop<'_>,
+    index: usize,
+    hook: impl FnOnce(PreparedPublication) -> PreparedPublication + Send + 'static,
+) {
+    let orchestration: &Arc<AgentOrchestration> = &event_loop.ctx.orchestration;
+    let id = event_loop.sessions[index].id();
+    let reserve = event_loop.ctx.host().config_mutations_for_test(id);
+    let hook = Arc::new(Mutex::new(Some(hook)));
+    let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
+    let target = manager.lookup(root).unwrap();
+    let template = orchestration.template(&target).unwrap();
+    orchestration.register_root(
+        TrustedTarget { target, template },
+        Some(Arc::new(move |target, publication| {
+            let mutation = reserve(target, publication)?;
+            let hook = Arc::clone(&hook);
+            Ok(Box::new(move |config, claim| {
+                let mut transaction = mutation(config, claim)?;
+                if let Some(hook) = hook.lock().unwrap().take() {
+                    transaction.publish = hook(transaction.publish);
+                }
+                Ok(transaction)
+            }))
+        })),
+    );
+}
+
+enum RootCheckpoint {
+    Fail(&'static str),
+    /// Before it is saved.
+    Hold(Gate),
+    /// Once it is, and before anybody hears of it.
+    HoldSaved(Gate),
+}
+
+/// Does {next} to the next change of the root that is saved.
+struct HookedWriter {
+    inner: Arc<dyn CheckpointWriter<SessionCheckpoint>>,
+    next: Mutex<Option<RootCheckpoint>>,
+}
+
+impl CheckpointWriter<SessionCheckpoint> for HookedWriter {
+    fn checkpoint(&self, request: CheckpointRequest<SessionCheckpoint>) -> CheckpointFuture {
+        self.inner.checkpoint(request)
+    }
+
+    fn checkpoint_guarded(
+        &self,
+        request: CheckpointRequest<SessionCheckpoint>,
+        publication: CheckpointPublication,
+        claim: CheckpointClaim,
+    ) -> CheckpointFuture {
+        let inner = Arc::clone(&self.inner);
+        match self.next.lock().unwrap().take() {
+            None => inner.checkpoint_guarded(request, publication, claim),
+            Some(RootCheckpoint::Fail(message)) => {
+                let session_id = request.session_id;
+                Box::pin(async move {
+                    Err(CheckpointError::Save {
+                        session_id,
+                        message: message.into(),
+                    })
+                })
+            }
+            Some(RootCheckpoint::Hold(gate)) => Box::pin(async move {
+                gate.pass().await;
+                inner.checkpoint_guarded(request, publication, claim).await
+            }),
+            Some(RootCheckpoint::HoldSaved(gate)) => Box::pin(async move {
+                let saved = inner.checkpoint_guarded(request, publication, claim).await;
+                gate.pass().await;
+                saved
+            }),
+        }
+    }
+}
+
+fn hook_root_checkpoint(event_loop: &EventLoop<'_>, index: usize, next: RootCheckpoint) {
+    let coordinator = &event_loop.sessions[index].coordinator;
+    let inner = coordinator.rebind_checkpoint_writer(accept_all()).unwrap();
+    coordinator
+        .rebind_checkpoint_writer(Arc::new(HookedWriter {
+            inner,
+            next: Mutex::new(Some(next)),
+        }))
+        .unwrap();
 }
 
 fn root_stored_config(event_loop: &EventLoop<'_>, index: usize) -> StoredAgentConfig {
@@ -1503,30 +1644,22 @@ fn assert_preserved_selection(
     assert_eq!(history.messages.len(), 1);
     assert_eq!(history.messages[0].user_text(), Some(HISTORY));
     assert!(!app.plan_approval_pending);
-    assert!(observed(event_loop, host, index, START_COMMAND_PREFIX).is_empty());
+    assert!(observed(event_loop, host, START_COMMAND_PREFIX).is_empty());
 }
 
 /// Names and descriptions of the commands the observer plugin registered
 /// under `prefix`.
-fn observed(
-    event_loop: &EventLoop<'_>,
-    host: &PluginHost,
-    index: usize,
-    prefix: &str,
-) -> Vec<(String, String)> {
-    let app = &event_loop.sessions[index].app;
+fn observed(event_loop: &EventLoop<'_>, host: &PluginHost, prefix: &str) -> Vec<(String, String)> {
     host.drain_tasks_for_test();
     event_loop
         .ctx
         .command_runtime
         .registry
-        .snapshot_for(&app.command_target)
-        .unwrap()
-        .commands()
+        .menu()
+        .commands
         .iter()
-        .map(|command| command.spec())
-        .filter(|spec| spec.name.starts_with(prefix))
-        .map(|spec| (spec.name.to_string(), spec.docs.summary.to_string()))
+        .filter(|command| command.name.starts_with(prefix))
+        .map(|command| (command.name.to_string(), command.summary.to_string()))
         .collect()
 }
 
@@ -1551,9 +1684,10 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
         let original_id = event_loop.sessions[index].id();
         let saved = saved_defaults(event_loop);
         let recents = read_recents(&event_loop.ctx.storage);
+        let preparation = hold_preparation(event_loop);
         approve(event_loop, index, fresh);
         approve(event_loop, index, fresh);
-        let ready = next_ready(event_loop);
+        preparation.entered();
         assert!(requests.is_empty());
         assert_eq!(event_loop.sessions[index].id(), original_id);
         assert_eq!(read_recents(&event_loop.ctx.storage), recents);
@@ -1562,8 +1696,8 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
             event_loop.sessions[index].app.root_config().model.id,
             model_id(SOURCE_MODEL)
         );
-        assert!(observed(event_loop, &host, index, START_COMMAND_PREFIX).is_empty());
-        event_loop.handle_internal(ready);
+        assert!(observed(event_loop, &host, START_COMMAND_PREFIX).is_empty());
+        preparation.release();
         pump_until(event_loop, |event_loop| {
             let runtime = &event_loop.sessions[index];
             let (manager, root) = runtime.handles.manager_and_root();
@@ -1581,7 +1715,7 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
                 })
                 && !requests.is_empty()
         });
-        let starts: Vec<_> = observed(event_loop, &host, index, START_COMMAND_PREFIX)
+        let starts: Vec<_> = observed(event_loop, &host, START_COMMAND_PREFIX)
             .into_iter()
             .map(|(name, _)| name)
             .collect();
@@ -1696,33 +1830,11 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
     });
 }
 
-fn final_ready(
-    event_loop: &mut EventLoop<'_>,
-    requests: &flume::Receiver<RecordedRequest>,
-) -> InternalEvent {
-    loop {
-        let ready = next_ready(event_loop);
-        assert!(requests.is_empty());
-        match &ready {
-            InternalEvent::PlanApprovalReady {
-                result: Ok(ApprovalStep::Prepared(_)),
-                ..
-            } => {
-                return ready;
-            }
-            InternalEvent::PlanApprovalReady {
-                result: Err(error), ..
-            } => panic!("approval preparation failed: {error}"),
-            _ => event_loop.handle_internal(ready),
-        }
-    }
-}
-
 #[test]
 fn mode_transition_emits_once_and_config_only_emits_none() {
     with_event_loop(|event_loop| {
         let (index, _, requests, host) = setup(event_loop);
-        let before = observed(event_loop, &host, index, MODE_COMMAND_PREFIX).len();
+        let before = observed(event_loop, &host, MODE_COMMAND_PREFIX).len();
         approve(event_loop, index, false);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].app.root_mode() == Mode::Build
@@ -1732,16 +1844,16 @@ fn mode_transition_emits_once_and_config_only_emits_none() {
         requests.recv_timeout(WAIT).unwrap();
         let _ = event_loop.tick();
         assert_eq!(
-            observed(event_loop, &host, index, MODE_COMMAND_PREFIX).len(),
+            observed(event_loop, &host, MODE_COMMAND_PREFIX).len(),
             before + 1
         );
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
-        let commit = apply_patch(&actor, disable_fast());
-        event_loop.sessions[index].project_config(&commit);
+        apply_patch(&actor, disable_fast());
+        event_loop.sessions[index].follow_config();
         let _ = event_loop.tick();
         assert_eq!(
-            observed(event_loop, &host, index, MODE_COMMAND_PREFIX).len(),
+            observed(event_loop, &host, MODE_COMMAND_PREFIX).len(),
             before + 1
         );
     });
@@ -1752,9 +1864,9 @@ fn clear_context_links_new_runtime_and_preserves_planning_session() {
     with_event_loop(|event_loop| {
         let (index, path, requests, host) = setup(event_loop);
         let source = event_loop.sessions[index].id();
-        let identity = event_loop.sessions[index].handles.identity();
-        let command_target = event_loop.sessions[index].app.command_target.id();
-        let permissions = Arc::clone(&event_loop.sessions[index].app.permissions);
+        let identity = event_loop.sessions[index].generation;
+        let command_target = event_loop.sessions[index].commands.target_for_test().id();
+        let permissions = Arc::clone(&event_loop.sessions[index].handles.session.permissions);
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let config = manager.actor(root).unwrap().effective_config().unwrap();
         let history = manager.actor(root).unwrap().committed_history();
@@ -1763,29 +1875,33 @@ fn clear_context_links_new_runtime_and_preserves_planning_session() {
             .input_box
             .set_input(DRAFT.into());
         checkpoint(event_loop, index);
+        let preparation = hold_preparation(event_loop);
         approve(event_loop, index, true);
-        let ready = final_ready(event_loop, &requests);
+        preparation.entered();
+        assert_eq!(event_loop.sessions[index].id(), source);
+        preparation.release();
+        let news = next_news(event_loop, index);
         assert_eq!(event_loop.sessions[index].id(), source);
         assert!(requests.is_empty());
-        event_loop.handle_internal(ready);
-        let committed = next_ready(event_loop);
-        assert!(requests.is_empty());
-        event_loop.handle_internal(committed);
+        event_loop.complete_plan_approval(index, news);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].id() != source
                 && event_loop.sessions[index].app.status == Status::Idle
                 && !requests.is_empty()
         });
         let runtime = &event_loop.sessions[index];
-        assert_ne!(identity, runtime.handles.identity());
-        assert!(!Arc::ptr_eq(&permissions, &runtime.app.permissions));
-        assert_ne!(runtime.app.command_target.id(), command_target);
+        assert_ne!(identity, runtime.generation);
+        assert!(!Arc::ptr_eq(
+            &permissions,
+            &runtime.handles.session.permissions
+        ));
+        assert_ne!(runtime.commands.target_for_test().id(), command_target);
         assert_eq!(runtime.app.root_mode(), Mode::Build);
         let link = runtime.app.state.projection.parent().unwrap().clone();
         assert_eq!(link.session, source);
         requests.recv_timeout(WAIT).unwrap();
         assert!(requests.is_empty());
-        assert!(observed(event_loop, &host, index, RESET_COMMAND).is_empty());
+        assert!(observed(event_loop, &host, RESET_COMMAND).is_empty());
         checkpoint(event_loop, index);
         let implementation =
             AppSession::load(event_loop.sessions[index].id(), &event_loop.ctx.storage).unwrap();
@@ -1816,23 +1932,31 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
         let source_id = event_loop.sessions[index].id();
         let (record, recorded) = flume::unbounded();
         let (release, gate) = flume::bounded(1);
-        event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(RecordingProvider {
-                    requests: record.clone(),
-                    release: Some(gate.clone()),
-                }),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(move |model| {
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(RecordingProvider {
+                        requests: record.clone(),
+                        release: Some(gate.clone()),
+                    }),
+                })
+            }),
+        );
         approve(event_loop, index, fresh);
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[index].app.root_mode() == Mode::Build && !recorded.is_empty()
+            // The model may be asked before the approval is answered here. Until then the key would
+            // take the approval back, which is too late, and the turn would go on.
+            event_loop.sessions[index].pending_approval.is_none()
+                && event_loop.sessions[index].app.root_mode() == Mode::Build
+                && event_loop.sessions[index].app.status == Status::Streaming
+                && !recorded.is_empty()
         });
         let (model, _, _, _) = recorded.recv_timeout(WAIT).unwrap();
         assert_eq!(model, model_id(TARGET_MODEL));
         let id = event_loop.sessions[index].id();
-        let identity = event_loop.sessions[index].handles.identity();
+        let identity = event_loop.sessions[index].generation;
         assert_eq!(id == source_id, !fresh);
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
@@ -1847,7 +1971,7 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
             Some(makima_agent::TurnOutcome::Cancelled { turn_id, .. }) if turn_id == turn
         ));
         assert_eq!(event_loop.sessions[index].id(), id);
-        assert_eq!(identity, event_loop.sessions[index].handles.identity());
+        assert_eq!(identity, event_loop.sessions[index].generation);
         assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Build);
         assert_eq!(
             event_loop.sessions[index].app.root_config().model.id,
@@ -1915,10 +2039,11 @@ fn captured_plan_survives_later_edits(fresh: bool) {
     with_event_loop(|event_loop| {
         let (index, path, requests, _host) = setup(event_loop);
         let parent_id = event_loop.sessions[index].id();
+        let preparation = hold_preparation(event_loop);
         approve(event_loop, index, fresh);
-        let ready = next_ready(event_loop);
+        preparation.entered();
         fs::write(&path, MUTATED_PLAN).unwrap();
-        event_loop.handle_internal(ready);
+        preparation.release();
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].app.root_mode() == Mode::Build
                 && event_loop.sessions[index].app.status == Status::Idle
@@ -1970,22 +2095,14 @@ fn inflight_heartbeat_does_not_abort(fresh: bool) {
         let (index, _, requests, _host) = setup(event_loop);
         let (entered, entry) = flume::bounded(1);
         let (release, gate) = flume::bounded(1);
-        start_runtime_heartbeat_with(
-            &mut event_loop.sessions[index],
-            &event_loop.internal_tx,
-            move |lease| {
-                entered.send(()).unwrap();
-                gate.recv().unwrap();
-                (lease, Ok(session_lock::LockBeat::Held))
-            },
-        );
+        let id = event_loop.sessions[index].id();
+        event_loop.ctx.host().beat_for_test(id, move |lease| {
+            entered.send(()).unwrap();
+            gate.recv().unwrap();
+            (lease, Ok(session_lock::LockBeat::Held))
+        });
         entry.recv_timeout(WAIT).unwrap();
         approve(event_loop, index, fresh);
-        let ready = final_ready(event_loop, &requests);
-        event_loop.handle_internal(ready);
-        assert!(event_loop.sessions[index].app.plan_approval_pending);
-        assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Plan);
-        release.send(()).unwrap();
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].app.root_mode() == Mode::Build
                 && event_loop.sessions[index].app.status == Status::Idle
@@ -1993,6 +2110,7 @@ fn inflight_heartbeat_does_not_abort(fresh: bool) {
         });
         requests.recv_timeout(WAIT).unwrap();
         assert!(requests.is_empty());
+        release.send(()).unwrap();
     });
 }
 
@@ -2003,19 +2121,16 @@ fn lock_lost_while_waiting_keeps_lock_lost_message(fresh: bool) {
         let (index, _, requests, _host) = setup(event_loop);
         let (entered, entry) = flume::bounded(1);
         let (release, gate) = flume::bounded(1);
-        start_runtime_heartbeat_with(
-            &mut event_loop.sessions[index],
-            &event_loop.internal_tx,
-            move |lease| {
-                entered.send(()).unwrap();
-                gate.recv().unwrap();
-                (lease, Ok(session_lock::LockBeat::Lost))
-            },
-        );
+        let id = event_loop.sessions[index].id();
+        event_loop.ctx.host().beat_for_test(id, move |lease| {
+            entered.send(()).unwrap();
+            gate.recv().unwrap();
+            (lease, Ok(session_lock::LockBeat::Lost))
+        });
         entry.recv_timeout(WAIT).unwrap();
+        let preparation = hold_preparation(event_loop);
         approve(event_loop, index, fresh);
-        let ready = final_ready(event_loop, &requests);
-        event_loop.handle_internal(ready);
+        preparation.entered();
         assert!(event_loop.sessions[index].app.plan_approval_pending);
         release.send(()).unwrap();
         pump_until(event_loop, |event_loop| {
@@ -2036,7 +2151,7 @@ fn unavailable_agent_graph_is_not_reported_busy() {
         let (manager, _) = event_loop.sessions[index].handles.manager_and_root();
         shutdown_manager(&manager);
         approve(event_loop, index, false);
-        assert!(!event_loop.sessions[index].app.plan_approval_pending);
+        settle(event_loop, index);
         assert_eq!(
             event_loop.sessions[index].app.last_notice(),
             Some(GRAPH_SHUTDOWN_MSG)
@@ -2062,12 +2177,9 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         event_loop.sessions[index].app.state.plan = PlanState::Ready(relative.clone());
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let mode = AgentMode::Plan(relative);
-        let reservation = reserve_config_change(
-            ConfigTarget::Live(&manager.lookup(root).unwrap()),
-            &coordinator,
-            None,
-        )
-        .unwrap();
+        let reservation =
+            reserve_config_change(&manager.lookup(root).unwrap(), None, &coordinator, None)
+                .unwrap();
         smol::block_on(
             reservation.commit_change(ConfigChange::Mode {
                 mode: mode.clone(),
@@ -2075,6 +2187,7 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
                     event_loop
                         .ctx
                         .lua_event_handle
+                        .host_for_test()
                         .mode_registry()
                         .current(&mode),
                 ),
@@ -2091,22 +2204,13 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         })
         .unwrap();
         approve(event_loop, index, true);
-        let ready = next_ready(event_loop);
-        if let InternalEvent::PlanApprovalReady {
-            result: Ok(step), ..
-        } = &ready
-            && let ApprovalStep::Prepared(prepared) = step
-        {
-            assert_eq!(prepared.source.config.config.context.cwd(), cwd);
-            assert_eq!(
-                prepared.source.history.messages[0].user_text(),
-                Some(HISTORY)
-            );
-            assert_eq!(prepared.plan.path, absolute);
-        } else {
-            panic!("approval source capture failed");
-        }
-        event_loop.handle_internal(ready);
+        let news = next_news(event_loop, index);
+        let Ok(Approved::Linked { draft, .. }) = &news.result else {
+            panic!("the plan was not found: {news:?}");
+        };
+        assert_eq!(*draft, expected_prompt(&absolute, true));
+        let last_message = manager.journal().projection().root_history().unwrap().ids[0];
+        event_loop.complete_plan_approval(index, news);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].app.root_mode() == Mode::Build
                 && event_loop.sessions[index].app.status == Status::Idle
@@ -2129,7 +2233,49 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
             event_loop.sessions[index].coordinator.read().cwd().unwrap(),
             cwd
         );
+        let parent = event_loop.sessions[index].app.state.projection.parent();
+        assert_eq!(parent.unwrap().message, Some(last_message));
         assert!(requests.is_empty());
+    });
+}
+
+/// The loop asks for the edit and opens the editor once the worker says so.
+/// An approval given in between is about the edited plan.
+#[test]
+fn an_approval_waits_for_the_edit_of_its_plan() {
+    with_event_loop(|event_loop| {
+        let (index, path, requests, host) = setup(event_loop);
+        let loopback = Loopback::spawn(&host).unwrap();
+        connect(event_loop, index, &loopback.port(), |_| {});
+        let runtime = &event_loop.sessions[index];
+        let (session, root) = (runtime.id(), runtime.handles.manager_and_root().1);
+
+        event_loop.dispatch(index, vec![Action::EditPlan(root)]);
+        let Ok(UiAction::EditCopy {
+            session_id,
+            path: copy,
+            copy: _kept,
+            reply_tx,
+        }) = loopback.actions().recv_timeout(WAIT)
+        else {
+            panic!("the plan did not reach an editor");
+        };
+        assert_eq!(session_id, Some(session));
+        assert_ne!(copy, path);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), PLAN);
+        approve(event_loop, index, false);
+        assert!(event_loop.sessions[index].app.plan_approval_pending);
+        fs::write(&copy, MUTATED_PLAN).unwrap();
+        reply_tx.send(0).unwrap();
+
+        pump_until(event_loop, |_| !requests.is_empty());
+        let (_, _, messages, system) = requests.recv().unwrap();
+        let input: String = messages.iter().filter_map(Message::user_text).collect();
+        assert!(format!("{system}{input}").contains(MUTATED_PLAN.trim()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), MUTATED_PLAN);
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[index].app.status == Status::Idle
+        });
     });
 }
 
@@ -2196,10 +2342,16 @@ fn permission_change_before_publication_preserves_source() {
         let (index, path, requests, host) = setup(event_loop);
         let id = event_loop.sessions[index].id();
         let run = event_loop.sessions[index].app.run_id;
+        let preparation = hold_preparation(event_loop);
         approve(event_loop, index, true);
-        let ready = final_ready(event_loop, &requests);
-        event_loop.sessions[index].app.permissions.toggle_yolo();
-        event_loop.handle_internal(ready);
+        preparation.entered();
+        event_loop.sessions[index]
+            .handles
+            .session
+            .permissions
+            .toggle_yolo();
+        preparation.release();
+        settle(event_loop, index);
         assert_preserved(event_loop, &host, index, &path, run, Some(APPROVAL_CHANGED));
         assert_eq!(event_loop.sessions[index].id(), id);
         assert!(requests.is_empty());
@@ -2214,7 +2366,10 @@ fn provider_preparation_failure_preserves_plan(fresh: bool) {
         let id = event_loop.sessions[index].id();
         let run = event_loop.sessions[index].app.run_id;
         let pending_fast_model = seed_pending_fast(event_loop, index);
-        event_loop.ctx.prepare_provider = sync_preparer(|_| Err(PROVIDER_FAILURE.into()));
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|_| Err(PROVIDER_FAILURE.into())),
+        );
         approve(event_loop, index, fresh);
         pump_until(event_loop, |event_loop| {
             !event_loop.sessions[index].app.plan_approval_pending
@@ -2238,23 +2393,25 @@ fn cancel_during_provider_preparation_ignores_late_result(clear_context: bool) {
         let (release, gate) = flume::bounded(1);
         let (completed, completion) = flume::bounded(1);
         let (record, late_requests) = flume::unbounded();
-        event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-            entered.send(()).unwrap();
-            gate.recv().unwrap();
-            completed.send(()).unwrap();
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(RecordingProvider {
-                    requests: record.clone(),
-                    release: None,
-                }),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(move |model| {
+                entered.send(()).unwrap();
+                gate.recv().unwrap();
+                completed.send(()).unwrap();
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(RecordingProvider {
+                        requests: record.clone(),
+                        release: None,
+                    }),
+                })
+            }),
+        );
         approve(event_loop, index, clear_context);
         entry.recv_timeout(WAIT).unwrap();
         event_loop.dispatch(index, vec![Action::CancelPlanApproval]);
-        let cancelled = next_ready(event_loop);
-        event_loop.handle_internal(cancelled);
+        settle(event_loop, index);
         assert_preserved(event_loop, &host, index, &path, run, None);
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
         release.send(()).unwrap();
@@ -2284,11 +2441,13 @@ fn cancel_before_ready_preserves_plan(fresh: bool) {
         let (index, path, requests, host) = setup(event_loop);
         let run = event_loop.sessions[index].app.run_id;
         let pending_fast_model = seed_pending_fast(event_loop, index);
+        let preparation = hold_preparation(event_loop);
         approve(event_loop, index, fresh);
-        let ready = next_ready(event_loop);
+        preparation.entered();
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
         event_loop.dispatch(index, vec![Action::CancelPlanApproval]);
-        event_loop.handle_internal(ready);
+        preparation.release();
+        settle(event_loop, index);
         let _ = event_loop.tick();
         assert_preserved(event_loop, &host, index, &path, run, None);
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
@@ -2323,7 +2482,12 @@ fn typed_draft_append_preserves_committed_selection(fresh: bool) {
         app.input_box.set_input(DRAFT.into());
         checkpoint(event_loop, index);
         assert_eq!(
-            event_loop.sessions[index].app.state.projection.draft(None),
+            event_loop.sessions[index]
+                .app
+                .state
+                .projection
+                .draft(None)
+                .map(Draft::text),
             Some(DRAFT)
         );
         assert_eq!(event_loop.sessions[index].id(), id);
@@ -2378,18 +2542,12 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
                 )
             },
         );
-        event_loop.ctx.prepare_provider =
-            sync_preparer(|_| panic!("no-override approval must reuse actor provider"));
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|_| panic!("no-override approval must reuse actor provider")),
+        );
         let planning = event_loop.sessions[index].id();
         approve(event_loop, index, fresh);
-        let ready = next_ready(event_loop);
-        if let InternalEvent::PlanApprovalReady {
-            result: Err(error), ..
-        } = &ready
-        {
-            panic!("no-override preparation failed: {error}");
-        }
-        event_loop.handle_internal(ready);
         pump_until(event_loop, |event_loop| {
             let app = &event_loop.sessions[index].app;
             // A fresh context opens its session off the loop.
@@ -2458,6 +2616,7 @@ fn busy_rejection_preserves_active_turn(fresh: bool) {
         let run = event_loop.sessions[index].app.run_id;
         let config = actor.effective_config().unwrap();
         approve(event_loop, index, fresh);
+        settle(event_loop, index);
         assert_eq!(event_loop.sessions[index].id(), id);
         assert_eq!(event_loop.sessions[index].app.run_id, run);
         assert_eq!(event_loop.sessions[index].app.status, Status::Streaming);
@@ -2488,5 +2647,27 @@ fn busy_rejection_preserves_active_turn(fresh: bool) {
                 && actor.snapshot().status == ActorStatus::Idle
         });
         assert!(active_rx.is_empty());
+    });
+}
+
+/// Whoever approved the plan is gone before it is saved for good. The turn
+/// starts all the same, so the agent is not stuck.
+#[test]
+fn an_implementation_starts_without_the_client_that_approved_it() {
+    with_event_loop(|event_loop| {
+        let (index, _, requests, _host) = setup(event_loop);
+        let port = event_loop.ctx.lua_event_handle.clone();
+        let other = open_client(event_loop, index, &port, |_| {});
+        let (checkpoint, gate) = Held::new();
+        hook_root_checkpoint(event_loop, index, RootCheckpoint::HoldSaved(gate));
+        approve(event_loop, index, false);
+        checkpoint.entered();
+        show_client(&mut event_loop.sessions[index], other);
+        checkpoint.release();
+        let (model, _, _, _) = requests.recv_timeout(WAIT).unwrap();
+        assert_eq!(model, model_id(TARGET_MODEL));
+        let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
+        let actor = manager.actor(root).unwrap();
+        pump_until(event_loop, |_| actor.prepare_idle().is_ok());
     });
 }

@@ -1,63 +1,86 @@
 use crate::BUNDLE;
-use makima_agent::rewind::RewindOutcome;
 
-use super::commands::{command_target_index, live_session_row};
-use super::config::CONFIG_EXPIRED_ERR;
-use super::config::{ConfigTarget, reserve_config_change};
+use super::commands::live_session_row;
 use super::input::route_terminal_lifecycle;
-use super::lifecycle::new_session_from_slot;
-use super::lock::{
-    HeartbeatCompletion, apply_heartbeat_completion, collect_heartbeat,
-    start_runtime_heartbeat_with,
-};
-use super::models::StartupPrepare;
-use super::models::restore_warning;
 use super::notify::{PendingCompletion, select_notification};
-use super::runtime::{SESSION_OP_TIMEOUT_ERR, rollback_startup_runtimes};
+use super::runtime::install_runtime;
 use super::*;
-use makima_agent::session::PrepareOptions;
+use makima_config::env::ClientEnv;
+use makima_lua::session_control::{
+    CONFIG_EXPIRED_ERR, SessionControl, checkpoint_deadline, prepare_config_change,
+    reserve_config_change,
+};
 use std::future::pending;
 use std::io;
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use crossterm::event::{Event, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind};
 use futures_lite::future::or;
-use makima_agent::McpConfigErrors;
 use makima_agent::actor::{ConfigChange, ConfigCommit};
 use makima_agent::config_change::ConfigChangeError;
-use makima_agent::session::coordinator::{SessionCoordinatorHandle, publication_claim};
-use makima_agent::session::options::{
-    DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
-};
-use makima_agent::session::{SessionEvent, SessionPersistence};
+use makima_agent::session::SessionPersistence;
+use makima_agent::session::coordinator::publication_claim;
+use makima_agent::session::options::{DISABLED_VALUE, ENABLED_VALUE, WORKFLOW_OPTION_ID};
 use makima_agent::test_util::{ForbidStoreCalls, GateCall, GateStore, poll_until};
-use makima_commands::{BuiltinOperation, CommandError, HostResponse};
-use makima_lua::orchestration::{PinnedCommandTarget, TrustedTarget};
+use makima_commands::{BuiltinOperation, CommandError, HostRequest, HostResponse};
+use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, TrustedTarget};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
-use makima_lua::{SessionRequest, UiReply};
+use makima_lua::{
+    CommandEvent, CommandNews, CommandOutcome, ConfigureChange, OpenParams, OpenReason,
+    OpenSession, RewindResult, SessionClient, SessionNews, SessionRequest, SessionServices,
+    SessionSource, UiReply,
+};
 use makima_providers::{Message, ModelId, PreparedProvider};
+use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_lock::SessionPublicationGuard;
-use makima_storage::store::{LeaseToken, RecordIn, SqliteStore, Store, StoreError};
+use makima_storage::store::{SqliteStore, Store, StoreError};
 use serde_json::json;
 use std::sync::Mutex;
 
+use crate::AppSession;
+use crate::agent::live::LiveSession;
 use crate::agent::shared_queue::QueueItem;
-use crate::app::{EMPTY_PROMPT_ERR, Notification, SubmitOutcome};
-use crate::components::{SessionReplacementKind, SessionReplacementRequest, Status};
+use crate::app::{EMPTY_PROMPT_ERR, Notification, Phase, SubmitOutcome};
+use crate::components::{SessionReplacementKind, Status};
+use makima_agent::AgentConfig;
 use makima_agent::context::root_context;
+use makima_agent::headless::default_model_preparer;
 use makima_agent::permissions::PermissionAnswer;
+use makima_agent::permissions::PermissionManager;
+use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::tools::offload::OffloadStore;
+use makima_agent::{AgentRef, CancelToken};
+use makima_config::ProjectConfig;
+use makima_config::UiConfig;
+use makima_config::project::TrustQuestion;
+use makima_domain::ModelPolicy;
 use makima_domain::id::SessionRef;
+use makima_lua::orchestration::ModelCatalog;
+use makima_lua::provider_usage::ProviderSlot;
+use makima_lua::session_host::{HostCtx, SessionHost};
+use makima_lua::{
+    HintReader, HostEnd, KeymapReader, Loopback, LuaPort, McpReader, StorageState, ToastReader,
+    UiAction, WorkerNotice,
+};
+use makima_providers::provider::Provider;
+use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StorageError;
-use makima_storage::sessions::{SESSIONS_DIR, SessionError, SessionRecord};
+use makima_storage::session_lock;
+use makima_storage::sessions::{SESSIONS_DIR, SessionRecord};
+use makima_storage::store::StoreStatus;
+
+use crate::command_runtime::CommandRuntime;
+use crate::workers::WorkerLink;
 
 mod agent_tabs;
 mod bars;
 mod btw;
 mod calls;
+mod commands;
 mod config;
 mod discovery;
 mod focus;
@@ -69,39 +92,89 @@ mod notify;
 mod runtime;
 mod sessions;
 mod storage;
+#[cfg(target_os = "linux")]
+mod streaming_perf;
 mod targets;
 mod turns;
-mod usage;
 mod views;
 mod windows;
+mod workers;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
     ActorError, ActorHistory, ConfigPatch, TurnContext, TurnOrigin, TurnProvenance,
 };
 use makima_agent::manager::{AgentMetadata, ResidentAgent};
-use makima_agent::plan_state::content_sha256;
 use makima_agent::{
-    ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentInput, BackendResult, BufferSnapshot,
-    WorkKind,
+    ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentInput, BackendResult, WorkKind,
 };
 use makima_domain::{StoredThinking, ThinkingConfig as DomainThinkingConfig};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{
     AgentError, ContentBlock, Invocation, ModelSettings, RequestDelivery, Role, StreamResponse,
 };
-use makima_storage::defaults::SavedDefaults;
+use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::model::read_model;
 use makima_storage::session_state::{ParentLink, StateChange, StoredStateRecord, StoredTurnOrigin};
 use makima_storage::sessions::{HistorySnapshot, read_prefs};
 
+const NO_FIXTURE: &str = "the tab's worker is a real process";
+
+/// Reads like the worker's session, for tests that look past the client.
+impl Deref for SessionRuntime {
+    type Target = LiveSession;
+
+    fn deref(&self) -> &LiveSession {
+        &self.handles.live
+    }
+}
+
+/// The worker's side of a [`TabCtx`], for tests that look past the client.
+#[derive(Clone)]
+pub(super) struct WorkerFixture {
+    host: SessionHost,
+    /// What {host} prepares models with, for tests to replace.
+    preparer: Arc<Mutex<ModelPreparer>>,
+}
+
+/// What the worker opens sessions with.
+impl Deref for TabCtx {
+    type Target = HostCtx;
+
+    fn deref(&self) -> &HostCtx {
+        self.host().ctx_for_test()
+    }
+}
+
 /// Test entry points that leave a runtime running, as the event loop does
 /// once it holds a tab.
-impl SpawnCtx {
-    pub(in crate::event_loop) fn prepare_runtime(
+impl TabCtx {
+    fn worker_fixture(&self) -> &WorkerFixture {
+        self.fixture.as_ref().expect(NO_FIXTURE)
+    }
+
+    pub(in crate::event_loop) fn host(&self) -> &SessionHost {
+        &self.worker_fixture().host
+    }
+
+    fn set_host(&mut self, host: SessionHost) {
+        self.fixture.as_mut().expect(NO_FIXTURE).host = host;
+    }
+
+    fn preparer(&self) -> &Mutex<ModelPreparer> {
+        &self.worker_fixture().preparer
+    }
+
+    pub(in crate::event_loop) fn spawn_runtime(
         &self,
         session: AppSession,
-    ) -> color_eyre::Result<PreparedSessionRuntime> {
-        self.prepare_runtime_with_provider(session, None)
+        provider: Option<PreparedProvider>,
+    ) -> color_eyre::Result<SessionRuntime> {
+        let opened = self
+            .host()
+            .open_seed_for_test(session, provider)
+            .map_err(|refusal| eyre!(refusal.message))?;
+        let attached = smol::block_on(self.clone().attach(opened));
+        Ok(*attached.map_err(|refusal| eyre!(refusal.message))?)
     }
 
     pub(in crate::event_loop) fn spawn_runtime_with_provider(
@@ -122,47 +195,39 @@ impl SpawnCtx {
     }
 }
 
-impl PreparedSessionRuntime {
-    fn snapshot(&self) -> (MakimaId, makima_commands::InvocationTargetId, AgentId) {
-        (
-            self.app.session_id(),
-            self.app.command_target_id(),
-            self.prepared.session().root().id(),
-        )
-    }
-
-    fn activate_replacing(
-        mut self,
-        startup_model_slot: &ProviderSlot,
-        target_lock: Option<SessionLockState>,
-    ) -> Result<SessionRuntime, (String, Option<SessionLockState>)> {
-        let lock = target_lock.or_else(|| self.take_lease());
-        self.publish(startup_model_slot, lock)
-    }
-}
-
 impl EventLoop<'_> {
+    /// Has the worker know the agent that the user looks at, as it would from
+    /// the views of the next frame.
+    pub(in crate::event_loop) fn sync_orchestration(&mut self) {
+        let selected = live_agent(self, self.focused);
+        self.ctx.orchestration.select(selected);
+        self.sync_plan_forms();
+    }
+
+    /// Opens sessions with the tools and modes of {events} from now on.
+    pub(in crate::event_loop) fn use_plugins_of(&mut self, events: makima_lua::EventHandle) {
+        let ctx = HostCtx {
+            events: events.clone(),
+            ..self.ctx.host().ctx_for_test().clone()
+        };
+        self.ctx.set_host(SessionHost::for_test(ctx));
+        self.ctx.lua_event_handle = port_on(&self.ctx, events);
+    }
+
     pub(in crate::event_loop) fn submit_text(&mut self, idx: usize, text: String) -> UiReply {
         self.sync_orchestration();
         match self.sessions[idx].submit_text(text)? {
-            SubmitOutcome::Started(actions) => {
-                self.dispatch(idx, actions);
-                Ok(json!("started"))
-            }
+            SubmitOutcome::Started => Ok(json!("started")),
             SubmitOutcome::Queued => Ok(json!("queued")),
             SubmitOutcome::Rejected(error) => Err(error),
         }
     }
 }
 
-fn replace_and_activate(
-    current: &mut SessionRuntime,
-    prepared: PreparedSessionRuntime,
-    model_slot: &ProviderSlot,
-) -> Result<SessionRuntime, String> {
-    let old = replace_session_runtime(current, prepared, model_slot)?;
-    current.activate_deferred();
-    Ok(old)
+/// The session as {runtime} has it now. A seed from before it opened would
+/// number its records again and leave a log that no longer loads.
+fn current_seed(runtime: &SessionRuntime) -> AppSession {
+    runtime.handles.events.projection().unwrap().to_session()
 }
 
 /// A preparer for tests, from a blocking one over the resolved model,
@@ -182,13 +247,11 @@ pub(super) fn sync_preparer(
     })
 }
 
-/// Projects every pending config commit the way the event loop's tick does,
+/// Follows the root's configuration the way the event loop's tick does,
 /// so a test that mutates config without running a frame still sees what a
 /// running UI would.
-fn drain_config_commits(runtime: &mut SessionRuntime) {
-    while let Ok(commit) = runtime.config_commits.try_recv() {
-        runtime.project_config(&commit);
-    }
+fn follow_config(runtime: &mut SessionRuntime) {
+    let _ = runtime.follow_config();
 }
 
 use crate::selection::SelectionZone;
@@ -204,11 +267,10 @@ use makima_agent::session::options::{
 
 use makima_agent::tools::ToolRegistry;
 
-use makima_agent::tools::offload::{MAX_OFFLOAD_SESSION_BYTES, OffloadBackend, OffloadError};
+use makima_agent::tools::offload::{OffloadBackend, OffloadError};
 
 use makima_agent::{
-    AgentId, AgentMode, DoneReason, Envelope, ModeDef, ModeId, SessionMailbox, SubagentInfo,
-    TurnId, TurnOutcome,
+    AgentId, AgentMode, DoneReason, Envelope, ModeDef, ModeId, SubagentInfo, TurnId, TurnOutcome,
 };
 
 use makima_config::PermissionsConfig;
@@ -230,8 +292,6 @@ use std::{fs, mem, pin::Pin, sync::atomic::AtomicBool};
 use tempfile::TempDir;
 
 const OBSERVATION: &str = "failed";
-
-const DISCOVERY_PROVIDER: &str = "tui-discovery";
 
 struct ForwardedCommandBackend;
 
@@ -300,8 +360,7 @@ fn test_runtime(model: Model) -> SessionRuntime {
 
 fn test_runtime_with_id(model: Model, id: MakimaId) -> SessionRuntime {
     let mut harness = RuntimeHarness::new();
-    let ctx = harness.ctx.as_mut().unwrap();
-    ctx.model_slot = ProviderSlot::new(model, Arc::new(StubProvider)).0;
+    harness.start_on(model);
     let mut session = harness.session();
     session.id = id;
     let mut runtime = harness.runtime(session);
@@ -361,6 +420,9 @@ impl Provider for FocusedProvider {
 }
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
+pub(super) const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -368,6 +430,123 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const PUMP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Has the loop hear how the worker's store is, once that changed.
+pub(super) fn follow_store(event_loop: &mut EventLoop<'_>) {
+    let state = event_loop.ctx.host().storage_for_test();
+    let StorageState {
+        disconnected_since_ms,
+        refusal,
+    } = &*state;
+    let status = disconnected_since_ms.map_or(StoreStatus::Connected, |since_ms| {
+        StoreStatus::Disconnected { since_ms }
+    });
+    let is_news = {
+        let worker = event_loop.sessions[event_loop.focused].ctx.worker.state();
+        (status, refusal) != (worker.storage, &worker.refusal)
+    };
+    if is_news {
+        event_loop.render_in(
+            event_loop.focused,
+            UiAction::Storage(StorageState::clone(&state)),
+        );
+    }
+}
+
+/// Puts {runtime} in tab {idx} as an opened session in place of that one's.
+pub(super) fn replace_runtime(event_loop: &mut EventLoop<'_>, idx: usize, runtime: SessionRuntime) {
+    let old = install_runtime(&mut event_loop.sessions[idx], runtime);
+    event_loop.finish_replacement(idx, old, None).unwrap();
+}
+
+/// Puts {seed} in place of {current}, whose session it is, as after a worker
+/// that died.
+pub(super) fn reopen(ctx: &TabCtx, current: &mut SessionRuntime, seed: AppSession) {
+    ctx.host().release_for_test(seed.id);
+    let opened = ctx.host().open_seed_for_test(seed, None).unwrap();
+    let attached = smol::block_on(ctx.clone().attach(opened));
+    let runtime = *attached.map_err(|refusal| refusal.message).unwrap();
+    drop(install_runtime(current, runtime));
+    current.activate_deferred();
+}
+
+/// A blank session that is saved nowhere.
+pub(super) fn blank(event_loop: &EventLoop<'_>) -> AppSession {
+    let ctx = &event_loop.ctx;
+    AppSession::new(ctx.model_slot.load().model.id.clone(), &ctx.workspace_cwd)
+}
+
+/// Shows a blank session in a tab of its own.
+pub(super) fn push_blank(event_loop: &mut EventLoop<'_>) -> usize {
+    let runtime = event_loop
+        .ctx
+        .spawn_runtime(blank(event_loop), None)
+        .unwrap();
+    event_loop.push_runtime(runtime)
+}
+
+/// Opens the stored session {id}.
+pub(super) fn stored(id: MakimaId) -> OpenParams {
+    OpenParams {
+        session: OpenSession::Stored { id },
+        reason: OpenReason::Tab,
+        in_place_of: None,
+        beside: None,
+        previous: None,
+    }
+}
+
+/// The selected agent of session {idx}, while it runs.
+pub(super) fn live_agent(event_loop: &EventLoop<'_>, idx: usize) -> Option<AgentRef> {
+    let runtime = &event_loop.sessions[idx];
+    runtime.live_agent(runtime.app.selected_agent_id())
+}
+
+/// {ctx}'s sessions behind the plugin host of {events}.
+pub(super) fn port_on(ctx: &TabCtx, events: makima_lua::EventHandle) -> LuaPort {
+    LuaPort::direct_on(events, ctx.host().clone())
+}
+
+/// Limits the agents of session {idx} to {policy}.
+pub(super) fn limit_models(event_loop: &EventLoop<'_>, idx: usize, policy: Arc<ModelPolicy>) {
+    let id = event_loop.sessions[idx].id();
+    event_loop.ctx.host().set_model_policy_for_test(id, policy);
+}
+
+/// The right to write {runtime}'s session.
+pub(super) fn lease_guard(runtime: &SessionRuntime) -> SessionPublicationGuard {
+    runtime
+        .host
+        .with_runtime(runtime.id(), |live| {
+            live.session_lock.as_ref()?.publication_guard()
+        })
+        .flatten()
+        .expect("the host holds the lease")
+}
+
+/// A session of {event_loop}'s worker on {model}.
+pub(super) fn runtime_on(event_loop: &EventLoop<'_>, model: Model) -> SessionRuntime {
+    let ctx = &event_loop.ctx;
+    let session = AppSession::new(model.id.clone(), &ctx.workspace_cwd);
+    let provider = PreparedProvider {
+        model,
+        provider: Arc::new(StubProvider),
+    };
+    ctx.spawn_runtime_with_provider(session, Some(provider))
+        .unwrap()
+}
+
+/// What the worker tells the user in whatever tab is focused.
+pub(super) fn worker_warning(text: &str) -> Wake {
+    Wake::Ui(
+        0,
+        UiAction::WorkerNotice(WorkerNotice {
+            session_id: None,
+            level: makima_lua::NoticeLevel::Warn.into(),
+            text: text.into(),
+        }),
+    )
+}
 
 /// Makes `storage` resolve to a `GateStore`, so a store call on a thread
 /// marked with `ForbidStoreCalls` panics.
@@ -389,13 +568,13 @@ pub(super) fn pump_until(
         while let Ok(event) = event_loop.internal_rx.try_recv() {
             event_loop.handle_internal(event);
         }
+        while let Some(notice) = event_loop.ctx.host().try_notice_for_test() {
+            event_loop.render_in(event_loop.focused, UiAction::WorkerNotice(notice));
+        }
+        follow_store(event_loop);
         for index in 0..event_loop.sessions.len() {
-            while let Some(SessionEvent::Agent(envelope)) =
-                event_loop.sessions[index].handles.events.try_next()
-            {
-                event_loop
-                    .handle_wake(Wake::Agent(index, Box::new(envelope)))
-                    .unwrap();
+            while let Some(news) = event_loop.sessions[index].handles.events.try_next() {
+                event_loop.handle_wake(Wake::session(index, news)).unwrap();
             }
         }
         let _ = event_loop.tick();
@@ -408,23 +587,11 @@ pub(super) fn pump_until(
     }
 }
 
-const TEST_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A pid no live process on this machine has.
 const FAKE_PID: u32 = u32::MAX - 1;
 /// SQLite rebuilds the WAL index from the copied WAL, so a crash snapshot
 /// never carries the live process's shared memory.
 const WAL_INDEX_SUFFIX: &str = "-shm";
-
-pub(super) type DiscoveredModels = Arc<std::sync::Mutex<Vec<makima_providers::ModelInfo>>>;
-
-/// A registry with the discovery provider, and the models its discovery
-/// reports.
-pub(super) fn discovery_providers() -> (DiscoveredModels, Arc<ProviderRegistry>) {
-    let models = DiscoveredModels::default();
-    let providers =
-        makima_lua::test_support::offline_registry(DISCOVERY_PROVIDER, Arc::clone(&models));
-    (models, providers)
-}
 
 fn with_event_loop_runtime_providers(
     providers: &Arc<ProviderRegistry>,
@@ -499,16 +666,24 @@ fn run_event_loop_with_host(
     let mut terminal = test_tty();
     let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
     test(&mut event_loop, &harness._host);
-    smol::block_on(
-        event_loop
-            .model_discovery
-            .wait_active(TEST_DISCOVERY_TIMEOUT),
-    );
-    drop(event_loop.model_discovery);
     for runtime in event_loop.sessions.drain(..) {
         release_runtime(runtime);
     }
     harness.ctx = Some(event_loop.ctx);
+}
+
+/// Hands every tab the one worker of {ctx}, which tests can look into.
+pub(super) fn start_same_worker(ctx: &TabCtx) -> StartWorker {
+    let ctx = Mutex::new(ctx.clone());
+    Arc::new(move |_| Ok((ctx.lock().unwrap().clone(), no_greeting())))
+}
+
+pub(super) fn no_greeting() -> Greeting {
+    Greeting {
+        needs_login: false,
+        notice: None,
+        warnings: Vec::new(),
+    }
 }
 
 /// An event loop on {runtime} that takes over the harness context.
@@ -518,9 +693,7 @@ fn event_loop_on<'t>(
     terminal: &'t mut DefaultTerminal,
 ) -> EventLoop<'t> {
     let ctx = harness.ctx.take().unwrap();
-    let initial_provider = ctx.model_slot.load().provider.identity();
     let (internal_tx, internal_rx) = flume::unbounded();
-    let (warn_tx, warn_rx) = flume::unbounded();
     EventLoop {
         terminal,
         stop: StopRequest::default(),
@@ -531,44 +704,26 @@ fn event_loop_on<'t>(
         drawn_question: None,
         terminal_focused: true,
         notifier: None,
-        orchestration: {
-            let orchestration = Arc::new(AgentOrchestration::default());
-            ctx.catalog.attach(&orchestration);
-            orchestration
-        },
-        orchestration_revisions: Vec::new(),
-        orchestration_focus: None,
+        start_worker: start_same_worker(&ctx),
+        daemon: None,
         ctx,
-        last_heartbeat: Instant::now(),
         input: InputReader::disconnected(),
         next_wake_source: 0,
-        warn_rx,
-        warn_tx,
-        ui_action_rx: flume::unbounded().1,
-        command_rx: flume::unbounded().1,
-        provider_change_rx: flume::unbounded().1,
-        provider_usage: ProviderUsageCoordinator::new(initial_provider),
-        next_status_invalidation: 0,
-        pending_status_invalidation: None,
         internal_tx,
         internal_rx,
-        model_discovery: Discovery::idle(),
-        startup_prepares: Vec::new(),
-        retiring: Vec::new(),
-        openings: Vec::new(),
-        storage: (StoreStatus::Connected, None),
         opening_sessions: HashMap::new(),
-        listed_prompts: Arc::default(),
-        toast_timers: ToastTimers::default(),
         views: PublishedViews::default(),
-        reported_blocked_tools: Default::default(),
+        shown_notices: ShownNotices::default(),
+        reloaded: Reloaded::default(),
+        starting: None,
+        leaving_by: None,
     }
 }
 
 pub(super) fn select_child_chat(event_loop: &mut EventLoop<'_>, child: AgentId, name: &str) {
     let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
     let target = manager.lookup(child).unwrap();
-    let history_key = event_loop.orchestration.history_key(&target).unwrap();
+    let history_key = event_loop.ctx.orchestration.history_key(&target).unwrap();
     let actor = manager.actor(child).unwrap();
     let config = actor.effective_config().unwrap();
     event_loop.handle_agent(
@@ -597,10 +752,257 @@ pub(super) fn select_child_chat(event_loop: &mut EventLoop<'_>, child: AgentId, 
     event_loop.sync_orchestration();
 }
 
+/// What the worker of session {idx} changes it with.
+fn session_control(event_loop: &EventLoop<'_>, idx: usize, port: &LuaPort) -> SessionControl {
+    let ctx = &event_loop.ctx;
+    let runtime = &event_loop.sessions[idx];
+    SessionControl {
+        coordinator: runtime.coordinator.clone(),
+        orchestration: Arc::clone(&event_loop.ctx.orchestration),
+        prepare_model: Arc::clone(&ctx.prepare_provider),
+        providers: Arc::clone(&ctx.providers),
+        model_policy: Arc::clone(&ctx.model_policy),
+        modes: port.host_for_test().mode_registry(),
+        storage: ctx.storage.clone(),
+        mcp: ctx.mcp_handle.clone(),
+        lifetime: CancelToken::none(),
+        events: runtime.handles.session.agent_sender().downgrade(),
+        linked: ctx.linked.clone(),
+        checkpoint_deadline: checkpoint_deadline(),
+    }
+}
+
+fn session_source(runtime: &SessionRuntime, services: SessionServices) -> SessionSource {
+    let session = &runtime.handles.session;
+    SessionSource::new(session.root().clone(), &session.events).with_services(services)
+}
+
+/// Moves session {idx} behind {port}, as if it had been opened there.
+pub(super) fn open_on(event_loop: &mut EventLoop<'_>, idx: usize, port: &LuaPort) {
+    let services = SessionServices {
+        control: Some(session_control(event_loop, idx, port)),
+        ..SessionServices::default()
+    };
+    let runtime = &mut event_loop.sessions[idx];
+    port.serve_for_test(runtime.id().to_string(), session_source(runtime, services));
+    if let Some(taken) = port.sync() {
+        let _ = taken.recv();
+    }
+    runtime.app.lua_event_handle = port.clone();
+}
+
+/// Has a new client of {port} show session {idx}, in place of the one that
+/// did. {adapt} changes how its worker goes about it.
+pub(super) fn connect(
+    event_loop: &mut EventLoop<'_>,
+    idx: usize,
+    port: &LuaPort,
+    adapt: impl FnOnce(&mut SessionControl),
+) {
+    let client = open_client(event_loop, idx, port, adapt);
+    let runtime = &mut event_loop.sessions[idx];
+    show_client(runtime, client);
+    runtime.app.lua_event_handle = port.clone();
+}
+
+/// Drops the client that {runtime} had.
+pub(super) fn show_client(runtime: &mut SessionRuntime, client: SessionClient) {
+    runtime.handles.events = client;
+    runtime.handles.apply_to_app(&mut runtime.app);
+}
+
+pub(super) fn open_client(
+    event_loop: &EventLoop<'_>,
+    idx: usize,
+    port: &LuaPort,
+    adapt: impl FnOnce(&mut SessionControl),
+) -> SessionClient {
+    let mut control = session_control(event_loop, idx, port);
+    adapt(&mut control);
+    let runtime = &event_loop.sessions[idx];
+    let session = &runtime.handles.session;
+    let services = SessionServices {
+        mailbox: Some(session.mailbox().clone()),
+        config: session.template().config.clone(),
+        answers: session.answers.clone(),
+        permissions: Some(Arc::clone(&session.permissions)),
+        control: Some(control),
+        commands: Some(runtime.commands.clone()),
+        models: Some(event_loop.ctx.catalog.clone()),
+        ended: Some(runtime.ended.clone()),
+        ..SessionServices::default()
+    };
+    let source = session_source(runtime, services);
+    let opened = port.open_for_test(runtime.id().to_string(), source);
+    smol::block_on(opened).unwrap()
+}
+
+/// Runs {text} on the selected agent of session {idx} as its user would, and
+/// shows what comes of it.
+pub(super) fn run_command(
+    event_loop: &mut EventLoop<'_>,
+    idx: usize,
+    text: &str,
+) -> Result<CommandOutcome, String> {
+    start_command(event_loop, idx, text);
+    command_outcome(event_loop, idx)
+}
+
+pub(super) fn start_command(event_loop: &mut EventLoop<'_>, idx: usize, text: &str) {
+    let action = Action::RunCommand {
+        text: text.into(),
+        images: Vec::new(),
+    };
+    event_loop.dispatch(idx, vec![action]);
+}
+
+pub(super) fn command_outcome(
+    event_loop: &mut EventLoop<'_>,
+    idx: usize,
+) -> Result<CommandOutcome, String> {
+    loop {
+        let event = next_command_event(event_loop, idx);
+        let ran = match &event {
+            CommandEvent::Ran(outcome) => Some(outcome.clone()),
+            CommandEvent::News(_) | CommandEvent::Frontend(..) => None,
+        };
+        event_loop.handle_command(idx, event);
+        if let Some(outcome) = ran {
+            return outcome;
+        }
+    }
+}
+
+/// The next thing session {idx} hears of its commands, not yet shown.
+/// Everything before it is.
+pub(super) fn next_command_event(event_loop: &mut EventLoop<'_>, idx: usize) -> CommandEvent {
+    let deadline = Instant::now() + PUMP_TIMEOUT;
+    loop {
+        while let Ok(event) = event_loop.internal_rx.try_recv() {
+            event_loop.handle_internal(event);
+        }
+        match event_loop.sessions[idx].handles.events.try_next() {
+            Some(SessionNews::Command(event)) => return event,
+            Some(news) => event_loop.handle_wake(Wake::session(idx, news)).unwrap(),
+            None => std::thread::yield_now(),
+        }
+        assert!(Instant::now() < deadline, "nothing came of the command");
+    }
+}
+
+pub(super) const PROBE_COMMAND: &str = "/probe-host";
+
+/// A command that waits for the test before it does the one thing it is for.
+pub(super) struct Probe {
+    entered: flume::Receiver<()>,
+    release: flume::Sender<()>,
+    pub(super) response: flume::Receiver<Result<HostResponse, CommandError>>,
+    producer: makima_commands::Producer,
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.producer.remove();
+    }
+}
+
+impl Probe {
+    /// Returns once the command runs, pinned to its agent.
+    pub(super) fn entered(&self) {
+        self.entered.recv_timeout(HANG_GUARD).unwrap();
+    }
+
+    pub(super) fn release(&self) {
+        self.release.send(()).unwrap();
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum ProbeFor {
+    Host(HostRequest),
+    Turn(makima_commands::AgentTurn),
+}
+
+struct ProbeBehavior {
+    act: ProbeFor,
+    entered: flume::Sender<()>,
+    released: flume::Receiver<()>,
+    response: flume::Sender<Result<HostResponse, CommandError>>,
+}
+
+impl makima_commands::CommandBehavior for ProbeBehavior {
+    fn execute(
+        &self,
+        invocation: makima_commands::CommandInvocation,
+    ) -> makima_commands::CommandFuture<Result<makima_commands::CommandOutcome, CommandError>> {
+        let (act, response) = (self.act.clone(), self.response.clone());
+        let (entered, released) = (self.entered.clone(), self.released.clone());
+        Box::pin(async move {
+            let _ = entered.send(());
+            let _ = released.recv_async().await;
+            match act {
+                ProbeFor::Host(request) => {
+                    let answer = invocation.host_request(request).await;
+                    let _ = response.send(answer.clone());
+                    answer.map(|_| makima_commands::CommandOutcome::Completed)
+                }
+                ProbeFor::Turn(turn) => Ok(makima_commands::CommandOutcome::AgentTurn(turn)),
+            }
+        })
+    }
+}
+
+/// Registers [`PROBE_COMMAND`].
+pub(super) fn probe(event_loop: &EventLoop<'_>, act: ProbeFor) -> Probe {
+    let (entered_tx, entered) = flume::unbounded();
+    let (release, released) = flume::unbounded();
+    let (response_tx, response) = flume::unbounded();
+    let registry = &event_loop.ctx.command_runtime.registry;
+    let producer = registry.create_producer(makima_commands::ProducerPrecedence::Application);
+    producer
+        .replace(vec![makima_commands::Registration {
+            spec: makima_commands::CommandSpec {
+                name: PROBE_COMMAND.into(),
+                aliases: Arc::from([]),
+                arguments: makima_commands::CommandArguments::raw(false),
+                docs: makima_commands::CommandDocs {
+                    summary: PROBE_COMMAND.into(),
+                    argument_hint: None,
+                },
+                required_capabilities: makima_commands::TargetCapabilities::NONE,
+            },
+            behavior: Arc::new(ProbeBehavior {
+                act,
+                entered: entered_tx,
+                released,
+                response: response_tx,
+            }),
+            argument_completions: Vec::new(),
+        }])
+        .unwrap();
+    Probe {
+        entered,
+        release,
+        response,
+        producer,
+    }
+}
+
+/// What {ctx} prepares models with now.
+pub(super) fn preparer(ctx: &TabCtx) -> ModelPreparer {
+    Arc::clone(&*ctx.preparer().lock().unwrap())
+}
+
+/// Prepares models with {prepare} from now on, also for sessions that are
+/// open already.
+pub(super) fn set_preparer(ctx: &TabCtx, prepare: ModelPreparer) {
+    *ctx.preparer().lock().unwrap() = prepare;
+}
+
 struct RuntimeHarness {
     _temp_dir: TempDir,
     _host: PluginHost,
-    ctx: Option<SpawnCtx>,
+    ctx: Option<TabCtx>,
 }
 
 impl RuntimeHarness {
@@ -630,19 +1032,11 @@ impl RuntimeHarness {
         let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
         let storage = StateDir::from_path(temp_dir.path().to_path_buf());
         let command_registry = makima_commands::CommandRegistry::new();
-        let command_runtime = Arc::new(CommandRuntime::new_for_test(
+        let command_runtime = Arc::new(CommandRuntime::with_standard(
             &[],
             command_registry,
-            Arc::new(ModelArgSource::new(
-                catalog.clone(),
-                crate::model_capabilities::test_support::seeded(&[], &[]),
-            )),
-            Arc::new(ThemeArgSource::new(
-                crate::theme::default_provider().clone(),
-            )),
+            crate::theme::default_provider().clone(),
         ));
-        let model = crate::components::test_model();
-        let (model_slot, _provider_change_rx) = ProviderSlot::new(model, Arc::new(StubProvider));
         let permissions = Arc::new(PermissionManager::new(
             permissions_config,
             temp_dir.path().to_path_buf(),
@@ -657,34 +1051,48 @@ impl RuntimeHarness {
             makima_lua::ui_sink::HostUi::Frontend,
         )
         .unwrap();
-        let ctx = SpawnCtx {
-            initial_model_override: false,
-            workspace_cwd: temp_dir.path().to_string_lossy().into_owned(),
-            file_write_locks: Arc::new(FileWriteLocks::new()),
-            prepare_provider: default_model_preparer(Arc::clone(&providers)),
-            providers,
+        let preparer = Arc::new(Mutex::new(default_model_preparer(Arc::clone(&providers))));
+        let sessions = SessionHost::for_test(HostCtx {
+            prepare_provider: Arc::new({
+                let preparer = Arc::clone(&preparer);
+                move |model| {
+                    let prepare = Arc::clone(&*preparer.lock().unwrap());
+                    prepare(model)
+                }
+            }),
             storage,
+            permissions,
+            commands: command_runtime.registry.clone(),
+            ..HostCtx::for_test(
+                host.event_handle(),
+                temp_dir.path(),
+                PreparedProvider {
+                    model: crate::components::test_model(),
+                    provider: Arc::new(StubProvider),
+                },
+                providers,
+                catalog,
+            )
+        });
+        let ctx = TabCtx {
             config: AgentConfig::default(),
             ui_config: UiConfig::default(),
+            env: ClientEnv::default(),
             input_history_size: 100,
-            permissions,
-            timeouts: Timeouts::default(),
             keymap_reader: KeymapReader::empty(),
             hint_reader: HintReader::empty(),
             bar_reader: host.bar_reader(),
             toast_reader: ToastReader::empty(),
-            lua_event_handle: host.event_handle(),
-            mcp_handle: None,
-            mcp_config_errors: McpConfigErrors::new(temp_dir.path().to_path_buf()),
-            model_slot,
-            catalog,
+            mcp_reader: McpReader::default(),
+            lua_event_handle: LuaPort::direct_on(host.event_handle(), sessions.clone()),
             model_policy,
-            session_defaults: SessionDefaults::default(),
-            project_config: ProjectConfig::for_project(temp_dir.path()),
-            system_prompt: SystemPromptOverride::default(),
             command_runtime,
-            model_capabilities: ModelCapabilityCache::new(|_| ModelCapabilities::NONE, || {}),
             trust_question: None,
+            worker: WorkerLink::unattached(flume::unbounded().1),
+            fixture: Some(WorkerFixture {
+                host: sessions,
+                preparer,
+            }),
         };
         Self {
             _temp_dir: temp_dir,
@@ -697,8 +1105,36 @@ impl RuntimeHarness {
         Self::with_permissions_config(PermissionsConfig::default())
     }
 
-    fn ctx(&self) -> &SpawnCtx {
+    fn ctx(&self) -> &TabCtx {
         self.ctx.as_ref().unwrap()
+    }
+
+    /// Goes on with a worker that opens sessions as {change} says. It has none
+    /// open yet.
+    fn change_host(&mut self, change: impl FnOnce(&mut HostCtx)) {
+        let ctx = self.ctx.as_mut().unwrap();
+        let mut host = ctx.host().ctx_for_test().clone();
+        change(&mut host);
+        let events = host.events.clone();
+        ctx.set_host(SessionHost::for_test(host));
+        ctx.lua_event_handle = LuaPort::direct_on(events, ctx.host().clone());
+    }
+
+    /// Has the tabs reach the worker over the loopback, for as long as that
+    /// lives.
+    fn connect_loopback(&mut self) -> Loopback {
+        let ctx = self.ctx.as_mut().unwrap();
+        let end = HostEnd::from(&self._host).with_sessions(ctx.host().clone());
+        let loopback = Loopback::spawn(end).unwrap();
+        ctx.lua_event_handle = loopback.port();
+        loopback
+    }
+
+    /// Goes on with a worker whose new sessions start on {model}.
+    fn start_on(&mut self, model: Model) {
+        self.change_host(|ctx| {
+            ctx.model_slot = ProviderSlot::new(model, Arc::new(StubProvider)).0;
+        });
     }
 
     fn session(&self) -> AppSession {
@@ -711,13 +1147,6 @@ impl RuntimeHarness {
         let mut session = self.session();
         session.push_message(Message::user(STARTUP_PROMPT.into()));
         session
-    }
-
-    /// A runtime opened on a session the store has.
-    fn prepare(&self) -> PreparedSessionRuntime {
-        let mut session = self.session();
-        session.save(&self.ctx().storage).unwrap();
-        self.ctx().prepare_runtime(session).unwrap()
     }
 
     fn set_startup_yolo(&self) {
@@ -766,13 +1195,9 @@ impl RuntimeHarness {
         .unwrap();
     }
 
-    fn target_count(&self) -> usize {
-        self.ctx().command_runtime.registry.target_count()
-    }
-
     fn persist_runtime(&self, runtime: &mut SessionRuntime) {
         runtime.app.persist_input();
-        smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
+        smol::block_on(runtime.manager_and_root().0.journal().flush()).unwrap();
     }
 
     fn restart(mut self, mut runtime: SessionRuntime) -> Self {
@@ -835,42 +1260,26 @@ fn hand_lease_to_another_process(storage: &StateDir, id: &MakimaId) {
         .unwrap();
 }
 
-fn claim_as_another_process(storage: &StateDir, id: &MakimaId) -> LeaseToken {
-    storage
-        .store()
-        .unwrap()
-        .claim(&id.to_string(), FAKE_PID, None)
-        .unwrap()
-        .expect("foreign claim succeeds")
-}
-
-fn stored_payloads(storage: &StateDir, id: &MakimaId) -> Vec<String> {
-    storage
-        .store()
-        .unwrap()
-        .load_all(&id.to_string())
-        .unwrap()
-        .into_iter()
-        .map(|record| record.payload)
-        .collect()
-}
-
 pub(super) fn shutdown_manager(manager: &makima_agent::AgentManagerHandle) {
     let report = smol::block_on(manager.shutdown(RUNTIME_SHUTDOWN_TIMEOUT));
     assert!(report.timed_out.is_empty());
 }
 
 pub(super) fn release_runtime(runtime: SessionRuntime) {
-    let SessionRuntime {
-        handles,
-        session_lock,
-        test_storage: _storage,
-        ..
-    } = runtime;
-    let manager = handles.manager_and_root().0;
-    shutdown_manager(&manager);
-    release_lock_state(session_lock).unwrap();
-    drop(handles);
+    let (id, host) = (runtime.id(), runtime.host.clone());
+    shutdown_manager(&runtime.manager_and_root().0);
+    host.release_for_test(id);
+}
+
+pub(super) async fn bounded_session_op<T, F>(op: F, timeout: Duration) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    or(op, async move {
+        smol::Timer::after(timeout).await;
+        Err("session operation timed out".to_owned())
+    })
+    .await
 }
 
 /// Answers every request at once, reporting the model it was sent.

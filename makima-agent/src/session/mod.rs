@@ -10,7 +10,7 @@ use makima_storage::{session_lock, sessions::SessionRecord};
 
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::writer::{SessionWriter, StoredSession};
-use crate::{AgentId, AgentRef, EffectiveAgentConfig, ManagerError};
+use crate::{AgentRef, EffectiveAgentConfig, ManagerError};
 
 mod answers;
 pub mod checkpoint;
@@ -26,7 +26,7 @@ pub use answers::{AnswerError, AnswerKey, AnswerRouter, PendingAnswer};
 pub use events::{SessionEvent, SessionEventPump, SessionSubscription};
 pub use open::{
     Durability, FrontendObserver, FrontendServices, OpenRequest, PrepareOptions, PreparedSession,
-    SessionHandle, SessionPersistence, SessionReuse, open, prepare,
+    SessionHandle, SessionPersistence, open, prepare,
 };
 pub use recovery::{OpenSessionError, SessionSource};
 
@@ -83,6 +83,10 @@ impl ResetSeed {
         self
     }
 
+    pub fn session(&self) -> &StoredSession {
+        &self.session
+    }
+
     pub fn into_session(self) -> StoredSession {
         self.session
     }
@@ -105,7 +109,7 @@ pub async fn set_title(
     })
     .await?;
     let titled = async {
-        let root = session.root_agent_id().unwrap_or_else(AgentId::generate);
+        let root = session.root_or_new();
         session.bind_root_id(root)?;
         recovery::adopt_legacy_queue(&mut session, root)?;
         let writer = SessionWriter::open_leased(storage, &session, &mut lease)?;

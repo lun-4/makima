@@ -1,0 +1,13 @@
+{
+  "about": "a slash and a blank is no command, and says so",
+  "behaviour": ["slash-1", "slash-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "whenever": {"method": "_makima/commands/run"}, "error": {"code": -32603, "message": "unknown command /"}},
+    {"user": "send", "text": "/ compact"},
+    {"on": "thread", "never": {"method": "session/prompt"}},
+    {"see": {"notices": [{"text": {"has": "unknown command /"}}]}},
+    {"see": {"thread": {"draft": {"text": "/ compact"}}}}
+  ]
+}

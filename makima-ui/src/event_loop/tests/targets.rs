@@ -1,7 +1,8 @@
 use super::*;
 use crate::BUNDLE;
-use crate::event_loop::commands::target_models;
+use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::model_id;
+use makima_lua::{CompleteParams, Loopback};
 use makima_providers::test_util::offline_models;
 use makima_providers::{ModelSelectionPatch, ModelSettingsPatch, PreparedProvider};
 use test_case::test_case;
@@ -39,44 +40,39 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
         if matches!(effect, ForwardedEffect::PickerConfirmation) {
             event_loop.sessions[0]
                 .app
-                .open_pinned_model_picker(pinned.clone())
+                .open_agent_model_picker(pinned.incarnation())
                 .unwrap();
         }
-        let target = event_loop.sessions[0].app.command_target.id();
-        let (reply, response) = flume::bounded(1);
-        let event = match effect {
-            ForwardedEffect::Turn => CommandEvent::Outcome {
-                target,
-                outcome: makima_commands::CommandOutcome::AgentTurn(makima_commands::AgentTurn {
-                    content: OBSERVATION.into(),
-                    prompt: None,
-                }),
-                admission: Some(Box::new(pinned.clone())),
-            },
-            _ => CommandEvent::Host {
-                target,
-                request: makima_commands::HostRequest::Builtin(match effect {
-                    ForwardedEffect::Compact => BuiltinOperation::Compact(None),
-                    ForwardedEffect::Workflow => BuiltinOperation::ToggleWorkflow,
-                    ForwardedEffect::Directory => BuiltinOperation::ChangeDirectory {
-                        path: config.context.cwd().to_path_buf(),
-                    },
-                    ForwardedEffect::Model | ForwardedEffect::PickerConfirmation => {
-                        BuiltinOperation::SelectModel(ModelSelectionPatch {
-                            settings: ModelSettingsPatch {
-                                fast: Some(!config.fast),
-                                ..Default::default()
-                            },
+        let act = match effect {
+            ForwardedEffect::Turn => ProbeFor::Turn(makima_commands::AgentTurn {
+                content: OBSERVATION.into(),
+                prompt: None,
+            }),
+            _ => ProbeFor::Host(HostRequest::Builtin(match effect {
+                ForwardedEffect::Compact => BuiltinOperation::Compact(None),
+                ForwardedEffect::Workflow => BuiltinOperation::ToggleWorkflow,
+                ForwardedEffect::Directory => BuiltinOperation::ChangeDirectory {
+                    path: config.context.cwd().to_path_buf(),
+                },
+                ForwardedEffect::Model | ForwardedEffect::PickerConfirmation => {
+                    BuiltinOperation::SelectModel(ModelSelectionPatch {
+                        settings: ModelSettingsPatch {
+                            fast: Some(!config.fast),
                             ..Default::default()
-                        })
-                    }
-                    ForwardedEffect::OpenPicker => BuiltinOperation::OpenModelPicker,
-                    ForwardedEffect::Turn => unreachable!(),
-                }),
-                admission: Some(Box::new(pinned.clone())),
-                reply,
-            },
+                        },
+                        ..Default::default()
+                    })
+                }
+                ForwardedEffect::OpenPicker => BuiltinOperation::OpenModelPicker,
+                ForwardedEffect::Turn => unreachable!(),
+            })),
         };
+        let probe = (!matches!(effect, ForwardedEffect::PickerConfirmation)).then(|| {
+            let probe = probe(event_loop, act);
+            start_command(event_loop, 0, PROBE_COMMAND);
+            probe.entered();
+            probe
+        });
         manager.detach_incarnation(&pinned.incarnation()).unwrap();
         let (_start, wait) = flume::bounded(1);
         let replacement = smol::block_on(manager.ensure_resident_with(root, |_| async move {
@@ -116,15 +112,17 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
                 }
                 event_loop.handle_internal(event);
             }
-        } else {
-            event_loop.handle_command(event);
+        }
+        if let Some(probe) = probe {
+            probe.release();
+            assert!(command_outcome(event_loop, 0).is_err());
             if !matches!(effect, ForwardedEffect::Turn) {
-                assert!(matches!(
-                    response.recv_timeout(SESSION_OP_TIMEOUT).unwrap(),
+                assert_eq!(
+                    probe.response.recv().unwrap(),
                     Err(CommandError::StaleTarget)
-                ));
-                assert!(!event_loop.sessions[0].app.model_picker.is_open());
+                );
             }
+            assert!(!event_loop.sessions[0].app.model_picker.is_open());
         }
         let snapshot = replacement.snapshot();
         assert!(snapshot.active_turn.is_none());
@@ -144,19 +142,15 @@ fn initial_cli_model_prompt_syncs_admission_before_submission(explicit_model: bo
     const MODEL: &str = "anthropic/claude-sonnet-4-6";
 
     with_event_loop(|event_loop| {
-        let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
-        let app = &mut event_loop.sessions[0].app;
-        app.command_runtime = Arc::clone(&command_runtime);
-        app.command_target = command_runtime.bind_target();
-        let target = app.command_target.clone();
-        assert!(command_runtime.target_agent(&target).is_none());
-        assert!(event_loop.orchestration_revisions.is_empty());
-        event_loop.ctx.prepare_provider = sync_preparer(|model| {
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|model| {
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            }),
+        );
         let initial_prompt = if explicit_model {
             format!("/model {MODEL}")
         } else {
@@ -165,35 +159,11 @@ fn initial_cli_model_prompt_syncs_admission_before_submission(explicit_model: bo
 
         event_loop.start(Some(initial_prompt));
 
-        let command = command_runtime
-            .recv_timeout_for_test(RUNTIME_SHUTDOWN_TIMEOUT)
-            .unwrap();
-        let CommandEvent::Host {
-            target: captured_target,
-            admission: Some(admission),
-            ..
-        } = &command
-        else {
-            panic!("initial model prompt must capture admission before dispatch");
-        };
-        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
-        assert_eq!(*captured_target, target.id());
-        assert_eq!(admission.target.id(), root);
-        assert!(
-            admission
-                .target
-                .same_manager(&manager.lookup(root).unwrap())
+        assert_eq!(
+            command_outcome(event_loop, 0),
+            Ok(CommandOutcome::Completed)
         );
-        event_loop.handle_command(command);
-        assert!(matches!(
-            command_runtime
-                .recv_timeout_for_test(RUNTIME_SHUTDOWN_TIMEOUT)
-                .unwrap(),
-            CommandEvent::Outcome {
-                outcome: makima_commands::CommandOutcome::Completed,
-                ..
-            }
-        ));
+        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         if explicit_model {
             assert_eq!(
                 manager
@@ -208,9 +178,14 @@ fn initial_cli_model_prompt_syncs_admission_before_submission(explicit_model: bo
         } else {
             let app = &event_loop.sessions[0].app;
             assert!(app.model_picker.is_open());
-            assert_eq!(app.model_picker_target.as_ref().unwrap().target.id(), root);
+            assert_eq!(app.model_picker_target.as_ref().unwrap().agent_id, root);
         }
     });
+}
+
+fn pinned(event_loop: &EventLoop<'_>, target: makima_agent::AgentRef) -> PinnedCommandTarget {
+    let template = event_loop.ctx.orchestration.template(&target).unwrap();
+    PinnedCommandTarget::pin(TrustedTarget { target, template }).unwrap()
 }
 
 #[test_case(true; "closed_task_selected_before_dispatch")]
@@ -222,8 +197,6 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
 
     with_event_loop(|event_loop| {
         let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
-        event_loop.sessions[0].app.command_target = command_runtime.bind_target();
-        event_loop.sessions[0].app.command_runtime = Arc::clone(&command_runtime);
         let registry = command_runtime.registry.clone();
         let host = makima_lua::PluginHost::with_command_registry(
             BUNDLE,
@@ -234,7 +207,7 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
         )
         .unwrap();
         host.event_handle()
-            .install_orchestration_services(event_loop.orchestration.clone());
+            .install_orchestration_services(event_loop.ctx.orchestration.clone());
         host.load_source(
             "closed_task_command",
             &format!(
@@ -266,7 +239,7 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
         let actions = host.ui_action_rx();
         event_loop.sync_orchestration();
         smol::block_on(registry.dispatch_input(
-            &event_loop.sessions[0].app.command_target,
+            event_loop.sessions[0].commands.target_for_test(),
             "/spawn-command-task".into(),
         ));
         assert!(matches!(
@@ -296,10 +269,13 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
             manager.close_subtree(child_id).unwrap();
         }
         event_loop.sync_orchestration();
-        let queued = registry.dispatch_input(
-            &event_loop.sessions[0].app.command_target,
-            "/ordinary-command".into(),
-        );
+        let target = event_loop.sessions[0].commands.target_for_test();
+        let admission: Arc<dyn std::any::Any + Send + Sync> = match live_agent(event_loop, 0) {
+            Some(agent) => Arc::new(pinned(event_loop, agent)),
+            None => Arc::new(()),
+        };
+        let queued =
+            registry.dispatch_input_with_admission(target, "/ordinary-command".into(), admission);
         if !closed_before_dispatch {
             manager.close_subtree(child_id).unwrap();
         }
@@ -336,34 +312,45 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
     });
 }
 
+/// A plugin that hangs while it loads holds a reload up for a minute.
+#[test]
+fn a_quit_goes_before_a_reload() {
+    with_event_loop(|event_loop| {
+        event_loop
+            .sessions
+            .push(test_runtime(model_named("other-model")));
+        for (reloads, quits) in [(0, 1), (1, 0)] {
+            event_loop.sessions[reloads].app.exit_request = ExitRequest::Reload;
+            assert_eq!(event_loop.leaving(), Some(reloads));
+            event_loop.sessions[quits].app.exit_request = ExitRequest::Success;
+            assert_eq!(event_loop.leaving(), Some(quits));
+            for tab in &mut event_loop.sessions {
+                tab.app.exit_request = ExitRequest::None;
+            }
+        }
+    });
+}
+
 #[test_case(false ; "working_directory")]
 #[test_case(true ; "fast_support")]
 fn delayed_agent_context_request_keeps_admitted_target(fast_support: bool) {
     with_event_loop(|event_loop| {
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
-        let target = manager.lookup(root).unwrap();
         let expected = manager.actor(root).unwrap().effective_config().unwrap();
-        let template = event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .clone();
+        let request = if fast_support {
+            makima_commands::HostContextRequest::FastModeSupported
+        } else {
+            makima_commands::HostContextRequest::WorkingDirectory
+        };
+        let probe = probe(event_loop, ProbeFor::Host(HostRequest::Context(request)));
+        start_command(event_loop, 0, PROBE_COMMAND);
+        probe.entered();
         let other = test_runtime(model_named("other-model"));
         event_loop.sessions.push(other);
         event_loop.set_focused(1);
-        let (reply, response) = flume::bounded(1);
-        event_loop.handle_command(CommandEvent::Host {
-            target: event_loop.sessions[0].app.command_target.id(),
-            request: makima_commands::HostRequest::Context(if fast_support {
-                makima_commands::HostContextRequest::FastModeSupported
-            } else {
-                makima_commands::HostContextRequest::WorkingDirectory
-            }),
-            admission: Some(Box::new(
-                PinnedCommandTarget::pin(TrustedTarget { target, template }).unwrap(),
-            )),
-            reply,
-        });
-        let response = response.recv().unwrap().unwrap();
+        probe.release();
+        command_outcome(event_loop, 0).unwrap();
+        let response = probe.response.recv().unwrap().unwrap();
         match response {
             HostResponse::Context(makima_commands::HostContextResponse::WorkingDirectory(path)) => {
                 assert!(!fast_support);
@@ -390,18 +377,21 @@ fn delayed_agent_toggle_keeps_admitted_target(workflow: bool) {
         if !workflow {
             let mut model = model_named("fast-model");
             model.fast_support = Some(FastSupport::Supported);
-            let replacement = test_runtime(model);
+            let replacement = runtime_on(event_loop, model);
             let old = std::mem::replace(&mut event_loop.sessions[0], replacement);
             release_runtime(old);
         }
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let original = actor.effective_config().unwrap();
-        let target = manager.lookup(root).unwrap();
-        let template = event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .clone();
+        let operation = if workflow {
+            BuiltinOperation::ToggleWorkflow
+        } else {
+            BuiltinOperation::ToggleFast
+        };
+        let probe = probe(event_loop, ProbeFor::Host(HostRequest::Builtin(operation)));
+        start_command(event_loop, 0, PROBE_COMMAND);
+        probe.entered();
         event_loop
             .sessions
             .push(test_runtime(model_named("other-model")));
@@ -410,23 +400,11 @@ fn delayed_agent_toggle_keeps_admitted_target(workflow: bool) {
         let other_original = other.effective_config().unwrap();
         let commits = actor.subscribe_config_commits();
         event_loop.set_focused(1);
-        let (reply, response) = flume::bounded(1);
-        event_loop.handle_command(CommandEvent::Host {
-            target: event_loop.sessions[0].app.command_target.id(),
-            request: makima_commands::HostRequest::Builtin(if workflow {
-                BuiltinOperation::ToggleWorkflow
-            } else {
-                BuiltinOperation::ToggleFast
-            }),
-            admission: Some(Box::new(
-                PinnedCommandTarget::pin(TrustedTarget { target, template }).unwrap(),
-            )),
-            reply,
-        });
-        assert!(matches!(
-            response.recv().unwrap().unwrap(),
-            HostResponse::Completed
-        ));
+        probe.release();
+        assert_eq!(
+            command_outcome(event_loop, 0),
+            Ok(CommandOutcome::Completed)
+        );
         let commit = commits.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
         if workflow {
             assert_eq!(commit.config.workflow, !original.workflow);
@@ -442,41 +420,24 @@ fn delayed_agent_toggle_keeps_admitted_target(workflow: bool) {
     });
 }
 
+/// Which file, and whether the agent still runs, is for the worker to say:
+/// see `worker_path`. The loop only has to find the tab.
 #[test]
-fn editor_path_keeps_pinned_runtime_and_rejects_closed_target() {
+fn an_editor_for_a_closed_session_is_refused() {
     with_event_loop(|event_loop| {
-        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
-        let target = manager.lookup(root).unwrap();
-        let cwd = manager
-            .actor(root)
-            .unwrap()
-            .effective_config()
-            .unwrap()
-            .context
-            .cwd()
-            .to_path_buf();
-        event_loop
-            .sessions
-            .push(test_runtime(model_named("other-model")));
-        event_loop.set_focused(1);
-        let (index, path) = event_loop
-            .pinned_editor_path(&target, Path::new("plan.md"))
-            .unwrap();
-        assert_eq!(index, 0);
-        assert_eq!(path, cwd.join("plan.md"));
-        manager.actor(root).unwrap().close();
-        assert!(
-            event_loop
-                .pinned_editor_path(&target, Path::new("plan.md"))
-                .is_err()
-        );
         let (reply_tx, response) = flume::bounded(1);
-        event_loop.render(UiAction::OpenEditor {
-            target: None,
-            path: PathBuf::from("plan.md"),
-            reply_tx,
-        });
+        event_loop.render_in(
+            event_loop.focused,
+            UiAction::EditCopy {
+                session_id: Some(MakimaId::generate()),
+                path: PathBuf::from("plan.md"),
+                copy: None,
+                reply_tx,
+            },
+        );
         assert_eq!(response.recv().unwrap(), -1);
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.notices(), [Notice::error(CLOSED_TARGET_ERR)]);
     });
 }
 
@@ -484,21 +445,24 @@ fn editor_path_keeps_pinned_runtime_and_rejects_closed_target() {
 fn focused_operations_reject_foreign_and_closed_targets() {
     with_event_loop(|event_loop| {
         let foreign = test_runtime(model_named("other-model"));
-        let (foreign_manager, foreign_root) = foreign.handles.manager_and_root();
-        let target = foreign_manager.lookup(foreign_root).unwrap();
-        assert!(
-            event_loop
-                .target_actor(0, ConfigTarget::Live(&target))
-                .is_err()
-        );
+        let foreign_root = foreign.handles.manager_and_root().1;
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
-        let target = manager.lookup(root).unwrap();
+        let client = event_loop.sessions[0].handles.events.clone();
+        let refuses = |agent| {
+            let change = client.configure(agent, None, ConfigureChange::ToggleWorkflow);
+            assert!(smol::block_on(change).is_err());
+            let approval = client.approve_plan(agent, false, Default::default(), false, false);
+            loop {
+                if let Some(SessionNews::Approval(news)) = smol::block_on(client.next()) {
+                    assert_eq!(news.approval, approval);
+                    assert!(news.result.is_err());
+                    return;
+                }
+            }
+        };
+        refuses(foreign_root);
         manager.actor(root).unwrap().close();
-        assert!(
-            event_loop
-                .target_actor(0, ConfigTarget::Live(&target))
-                .is_err()
-        );
+        refuses(root);
         release_runtime(foreign);
     });
 }
@@ -519,45 +483,57 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
     const ALLOWED: &str = "anthropic/claude-opus-4-6";
     const EXCLUDED: &str = "openai/gpt-5";
     let providers = Arc::new(offline_models(&[ALLOWED, EXCLUDED]));
-    with_event_loop_providers(Arc::clone(&providers), |event_loop| {
-        let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
-        let app = &mut event_loop.sessions[0].app;
-        app.command_runtime = Arc::clone(&command_runtime);
-        app.command_target = command_runtime.bind_target();
-        event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .model_policy = Arc::new(ModelPolicy::new(&[], &[EXCLUDED.into()]).unwrap());
+    with_event_loop_providers(providers, |event_loop| {
+        limit_models(
+            event_loop,
+            0,
+            Arc::new(ModelPolicy::new(&[], &[EXCLUDED.into()]).unwrap()),
+        );
         event_loop.sync_orchestration();
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let target = manager.lookup(root).unwrap();
+        let request = HostRequest::Context(makima_commands::HostContextRequest::Models);
+        let probe = probe(event_loop, ProbeFor::Host(request));
+        probe.release();
+        run_command(event_loop, 0, PROBE_COMMAND).unwrap();
         let Ok(HostResponse::Context(makima_commands::HostContextResponse::Models {
             listed, ..
-        })) = target_models(
-            &command_runtime
-                .target_admission(&event_loop.sessions[0].app.command_target)
-                .unwrap(),
-        )
+        })) = probe.response.recv().unwrap()
         else {
             panic!("models request failed");
         };
         assert_eq!(&*listed, [model_id(ALLOWED)]);
-        let complete = |target: &makima_commands::TargetHandle| {
-            let registry = &command_runtime.registry;
-            let command = registry.resolve_for(target, "/model").unwrap();
-            let completion = registry.open_completion(command, target.id()).unwrap();
-            let makima_commands::CompletionResult::Items(items) = smol::block_on(
-                completion.complete(Arc::from(""), Arc::from(""), 0, Arc::from("insert")),
-            ) else {
-                panic!("expected model completions");
-            };
-            items
-                .iter()
-                .map(|item| item.item().insertion.to_string())
-                .collect::<Vec<_>>()
+        let complete = |event_loop: &EventLoop<'_>, idx: usize| {
+            let events = &event_loop.sessions[idx].handles.events;
+            let updates = events.complete(CompleteParams {
+                session_id: String::new(),
+                completion: 1,
+                question: 1,
+                agent: Some(event_loop.sessions[idx].handles.manager_and_root().1),
+                name: "/model".into(),
+                arguments: String::new(),
+                argument: String::new(),
+                index: 0,
+                range: 0..0,
+                mode: String::new(),
+            });
+            loop {
+                match events.poll_completion(&updates) {
+                    Ok(update) if update.finished => {
+                        break update
+                            .items
+                            .into_iter()
+                            .map(|item| item.insertion)
+                            .collect::<Vec<_>>();
+                    }
+                    Ok(_) | Err(flume::TryRecvError::Empty) => std::thread::yield_now(),
+                    Err(flume::TryRecvError::Disconnected) => {
+                        panic!("expected model completions")
+                    }
+                }
+            }
         };
-        let original = event_loop.sessions[0].app.command_target.clone();
-        let items = complete(&original);
+        let items = complete(event_loop, 0);
         assert!(items.iter().any(|spec| spec == ALLOWED));
         assert!(!items.iter().any(|spec| spec == EXCLUDED));
         let config = target.actor().unwrap().effective_config().unwrap();
@@ -593,10 +569,11 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
             ModelCapabilities::NONE,
             &ModelSelectionPatch::default(),
         );
-        event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .model_policy = Arc::new(ModelPolicy::new(&[], &[ALLOWED.into()]).unwrap());
+        limit_models(
+            event_loop,
+            0,
+            Arc::new(ModelPolicy::new(&[], &[ALLOWED.into()]).unwrap()),
+        );
         event_loop.sync_orchestration();
         assert_eq!(
             event_loop.sessions[0].app.model_picker.highlighted_model(),
@@ -608,19 +585,19 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
                 if selection == ModelSelectionPatch::default()
         ));
 
-        let mut second = test_runtime(model_named("other-model"));
-        second.app.command_runtime = Arc::clone(&command_runtime);
-        second.app.command_target = command_runtime.bind_target();
-        second.handles.orchestration_template.providers = Arc::clone(&providers);
-        second.handles.orchestration_template.model_policy =
-            Arc::new(ModelPolicy::new(&[], &[EXCLUDED.into()]).unwrap());
+        let second = runtime_on(event_loop, model_named("other-model"));
+        let policy = Arc::new(ModelPolicy::new(&[], &[EXCLUDED.into()]).unwrap());
+        event_loop
+            .ctx
+            .host()
+            .set_model_policy_for_test(second.id(), policy);
         event_loop.sessions.push(second);
         event_loop.set_focused(1);
         event_loop.sync_orchestration();
-        let original_items = complete(&original);
+        let original_items = complete(event_loop, 0);
         assert!(!original_items.iter().any(|spec| spec == ALLOWED));
         assert!(original_items.iter().any(|spec| spec == EXCLUDED));
-        let focused_items = complete(&event_loop.sessions[1].app.command_target);
+        let focused_items = complete(event_loop, 1);
         assert!(focused_items.iter().any(|spec| spec == ALLOWED));
         assert!(!focused_items.iter().any(|spec| spec == EXCLUDED));
     });
@@ -683,9 +660,6 @@ fn temporary_child_creates_no_chat() {
         },
         |event_loop| {
             let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
-            let app = &mut event_loop.sessions[0].app;
-            app.command_target = command_runtime.bind_target();
-            app.command_runtime = Arc::clone(&command_runtime);
             let host = makima_lua::PluginHost::with_command_registry(
                 BUNDLE,
                 Arc::clone(makima_agent::tools::ToolRegistry::global()),
@@ -695,7 +669,7 @@ fn temporary_child_creates_no_chat() {
             )
             .unwrap();
             host.event_handle()
-                .install_orchestration_services(event_loop.orchestration.clone());
+                .install_orchestration_services(event_loop.ctx.orchestration.clone());
             host.load_source(
                 "temporary_child_chat",
                 r#"
@@ -719,7 +693,7 @@ fn temporary_child_creates_no_chat() {
             event_loop.sync_orchestration();
             let chats = event_loop.sessions[0].app.chats.len();
             smol::block_on(command_runtime.registry.dispatch_input(
-                &event_loop.sessions[0].app.command_target,
+                event_loop.sessions[0].commands.target_for_test(),
                 "/spawn-temporary-child".into(),
             ));
             let UiAction::Notice { text: ids, .. } = host
@@ -755,9 +729,6 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
 
     with_event_loop(|event_loop| {
         let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
-        let app = &mut event_loop.sessions[0].app;
-        app.command_target = command_runtime.bind_target();
-        app.command_runtime = Arc::clone(&command_runtime);
         let host = makima_lua::PluginHost::with_command_registry(
             BUNDLE,
             Arc::clone(makima_agent::tools::ToolRegistry::global()),
@@ -767,7 +738,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
         )
         .unwrap();
         host.event_handle()
-            .install_orchestration_services(event_loop.orchestration.clone());
+            .install_orchestration_services(event_loop.ctx.orchestration.clone());
         host.load_source(
                 "tasks_child_input",
                 &format!(
@@ -785,7 +756,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
             .unwrap();
         event_loop.sync_orchestration();
         smol::block_on(command_runtime.registry.dispatch_input(
-            &event_loop.sessions[0].app.command_target,
+            event_loop.sessions[0].commands.target_for_test(),
             "/spawn-tasks-child".into(),
         ));
         assert!(matches!(
@@ -842,7 +813,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
         drop(child_guard);
         let deadline = Instant::now() + SESSION_OP_TIMEOUT;
         loop {
-            let SessionEvent::Agent(envelope) = smol::block_on(bounded_session_op(
+            let news = smol::block_on(bounded_session_op(
                 async {
                     event_loop.sessions[0]
                         .handles
@@ -856,6 +827,9 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
                 deadline.saturating_duration_since(Instant::now()),
             ))
             .expect("child input must reach the session event stream");
+            let SessionNews::Agent(envelope) = news else {
+                panic!("nobody asked anything");
+            };
             let consumed = matches!(
                 &envelope.event,
                 AgentEvent::QueueItemConsumed { text, .. } if text == INPUT
@@ -863,7 +837,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
             if consumed {
                 assert_eq!(envelope.subagent.as_ref().unwrap().agent_id, child);
             }
-            event_loop.handle_agent(0, Box::new(envelope));
+            event_loop.handle_agent(0, envelope);
             if consumed {
                 break;
             }
@@ -899,55 +873,28 @@ fn model_picker_keeps_admitted_child_through_confirmation(
     const SPAWNED: &str = "picker child spawned";
     let open_picker = |event_loop: &mut EventLoop<'_>| {
         if slash_command {
-            let target = event_loop.sessions[0].app.command_target.clone();
-            let dispatch = smol::spawn(
-                event_loop
-                    .ctx
-                    .command_runtime
-                    .registry
-                    .dispatch_input(&target, "/model".into()),
-            );
-            let command = event_loop
-                .ctx
-                .command_runtime
-                .recv_timeout_for_test(RUNTIME_SHUTDOWN_TIMEOUT)
-                .unwrap();
+            start_command(event_loop, 0, "/model");
+            let command = next_command_event(event_loop, 0);
             if close_before_open {
-                let target = event_loop.sessions[0].selected_live_agent().unwrap();
-                target.manager().actor(target.id()).unwrap().close();
+                let target = live_agent(event_loop, 0).unwrap();
+                target.close_subtree().unwrap();
                 event_loop.sync_orchestration();
             }
             event_loop.sessions[0].app.active_chat = 0;
             event_loop.sync_orchestration();
-            event_loop.handle_command(command);
-            let outcome = smol::block_on(dispatch);
+            event_loop.handle_command(0, command);
+            let outcome = command_outcome(event_loop, 0);
             if close_before_open {
-                assert!(matches!(
-                    outcome,
-                    makima_commands::InputDispatch::Dispatched(
-                        makima_commands::CommandOutcome::Failed(CommandError::StaleTarget)
-                    )
-                ));
+                assert_eq!(outcome, Err(CommandError::StaleTarget.to_string()));
             } else {
-                assert!(matches!(
-                    outcome,
-                    makima_commands::InputDispatch::Dispatched(
-                        makima_commands::CommandOutcome::Completed
-                    )
-                ));
+                assert_eq!(outcome, Ok(CommandOutcome::Completed));
             }
         } else {
             if close_before_open {
-                let target = event_loop.sessions[0].selected_live_agent().unwrap();
+                let target = live_agent(event_loop, 0).unwrap();
                 target.manager().actor(target.id()).unwrap().close();
                 event_loop.sync_orchestration();
-                assert!(
-                    event_loop
-                        .ctx
-                        .command_runtime
-                        .target_agent(&event_loop.sessions[0].app.command_target)
-                        .is_none()
-                );
+                assert!(event_loop.sessions[0].app.selected_activation().is_none());
             }
             event_loop.sessions[0]
                 .app
@@ -958,15 +905,15 @@ fn model_picker_keeps_admitted_child_through_confirmation(
     let providers = Arc::new(offline_models(&[&root_model, CHILD_MODEL, NEXT_MODEL]));
     with_event_loop_providers(providers, |event_loop| {
         let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
-        event_loop.ctx.prepare_provider = sync_preparer(|model| {
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
-        let app = &mut event_loop.sessions[0].app;
-        app.command_target = command_runtime.bind_target();
-        app.command_runtime = Arc::clone(&command_runtime);
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|model| {
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            }),
+        );
         let host = makima_lua::PluginHost::with_command_registry(
             BUNDLE,
             Arc::clone(makima_agent::tools::ToolRegistry::global()),
@@ -976,7 +923,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
         )
         .unwrap();
         host.event_handle()
-            .install_orchestration_services(event_loop.orchestration.clone());
+            .install_orchestration_services(event_loop.ctx.orchestration.clone());
         host.load_source(
                 "model_picker_child",
                 &format!(
@@ -994,17 +941,18 @@ fn model_picker_keeps_admitted_child_through_confirmation(
             .unwrap();
         event_loop.sync_orchestration();
         smol::block_on(command_runtime.registry.dispatch_input(
-            &event_loop.sessions[0].app.command_target,
+            event_loop.sessions[0].commands.target_for_test(),
             "/spawn-picker-child".into(),
         ));
         assert!(matches!(
             host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(),
             UiAction::Notice { text, .. } if text == SPAWNED
         ));
-        event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .model_policy = Arc::new(ModelPolicy::new(&[], &[NEXT_MODEL.into()]).unwrap());
+        limit_models(
+            event_loop,
+            0,
+            Arc::new(ModelPolicy::new(&[], &[NEXT_MODEL.into()]).unwrap()),
+        );
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let child = manager
             .snapshot()
@@ -1061,12 +1009,12 @@ fn model_picker_keeps_admitted_child_through_confirmation(
         event_loop.sync_orchestration();
         event_loop.sessions[0].app.active_chat = 0;
         event_loop.sync_orchestration();
-        event_loop.sync_model_discovery();
+        let _ = event_loop.sessions[0].app.poll_models();
         let app = &mut event_loop.sessions[0].app;
         let actions = app.update(crate::app::Msg::Key(crate::components::key(KeyCode::Enter)));
         assert!(
             matches!(actions.as_slice(), [Action::SelectPinnedModel { target, selection }]
-                if target.target.id() == child && selection.is_empty())
+                if target.agent_id == child && selection.is_empty())
         );
         assert_eq!(app.root_config().model.id, root_model);
         assert_eq!(
@@ -1079,7 +1027,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
         open_picker(event_loop);
         event_loop.sessions[0].app.active_chat = 0;
         event_loop.sync_orchestration();
-        event_loop.sync_model_discovery();
+        let _ = event_loop.sessions[0].app.poll_models();
         if close_child {
             actor.close();
         }
@@ -1090,18 +1038,14 @@ fn model_picker_keeps_admitted_child_through_confirmation(
         let actions = app.update(crate::app::Msg::Key(crate::components::key(KeyCode::Enter)));
         assert!(
             matches!(actions.as_slice(), [Action::SelectPinnedModel { target, selection }]
-                if target.target.id() == child && selection.model_id() == Some(model_id(NEXT_MODEL))
+                if target.agent_id == child && selection.model_id() == Some(model_id(NEXT_MODEL))
                     && !selection.has_option_overrides())
         );
         event_loop.dispatch(0, actions);
-        let completion = std::iter::repeat_with(|| {
-            event_loop
-                .internal_rx
-                .recv_timeout(SESSION_OP_TIMEOUT)
-                .unwrap()
-        })
-        .find(|event| !matches!(event, InternalEvent::ModelsDiscovered))
-        .unwrap();
+        let completion = event_loop
+            .internal_rx
+            .recv_timeout(SESSION_OP_TIMEOUT)
+            .unwrap();
         assert!(
             matches!(&completion, InternalEvent::SessionOp { result, .. } if result.is_err() == close_child),
             "{:?}",
@@ -1130,8 +1074,9 @@ fn model_picker_keeps_admitted_child_through_confirmation(
     });
 }
 
-#[test]
-fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn keymap_run_command_addresses_its_pinned_target_after_focus_moves(wire: bool) {
     const PINNED_THINKING: &str = "high";
     const CHILD_CHAT: &str = "keymap pin child";
     const SPAWNED: &str = "keymap pin child spawned";
@@ -1141,8 +1086,6 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
 
     with_event_loop(|event_loop| {
         let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
-        event_loop.sessions[0].app.command_target = command_runtime.bind_target();
-        event_loop.sessions[0].app.command_runtime = Arc::clone(&command_runtime);
         let registry = command_runtime.registry.clone();
         let host = makima_lua::PluginHost::with_command_registry(
             BUNDLE,
@@ -1152,9 +1095,11 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
             makima_lua::ui_sink::HostUi::Frontend,
         )
         .unwrap();
-        host.event_handle()
-            .install_orchestration_services(event_loop.orchestration.clone());
-        event_loop.sessions[0].app.lua_event_handle = host.event_handle();
+        let loopback = wire.then(|| Loopback::spawn(&host).unwrap());
+        let port = loopback
+            .as_ref()
+            .map_or_else(|| host.event_handle().into(), Loopback::port);
+        open_on(event_loop, 0, &port);
         host.load_source(
                 "keymap_pin_command",
                 &format!(
@@ -1181,9 +1126,11 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
                 ),
             )
             .unwrap();
-        let actions = host.ui_action_rx();
+        let actions = loopback
+            .as_ref()
+            .map_or_else(|| host.ui_action_rx(), Loopback::actions);
         event_loop.sync_orchestration();
-        let command_target = event_loop.sessions[0].app.command_target.clone();
+        let command_target = event_loop.sessions[0].commands.target_for_test().clone();
         smol::block_on(registry.dispatch_input(&command_target, "/spawn-keymap-child".into()));
         assert!(matches!(
             actions.recv_timeout(ACTION_TIMEOUT).unwrap(),
@@ -1234,8 +1181,6 @@ fn nested_lua_command_acts_on_target_pinned_before_selection_changes() {
 
     with_event_loop(|event_loop| {
         let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
-        event_loop.sessions[0].app.command_target = command_runtime.bind_target();
-        event_loop.sessions[0].app.command_runtime = Arc::clone(&command_runtime);
         let registry = command_runtime.registry.clone();
         let host = makima_lua::PluginHost::with_command_registry(
             BUNDLE,
@@ -1246,7 +1191,7 @@ fn nested_lua_command_acts_on_target_pinned_before_selection_changes() {
         )
         .unwrap();
         host.event_handle()
-            .install_orchestration_services(event_loop.orchestration.clone());
+            .install_orchestration_services(event_loop.ctx.orchestration.clone());
         host.load_source(
                 "nested_pin_command",
                 &format!(
@@ -1279,7 +1224,7 @@ fn nested_lua_command_acts_on_target_pinned_before_selection_changes() {
             .unwrap();
         let actions = host.ui_action_rx();
         event_loop.sync_orchestration();
-        let command_target = event_loop.sessions[0].app.command_target.clone();
+        let command_target = event_loop.sessions[0].commands.target_for_test().clone();
         smol::block_on(registry.dispatch_input(&command_target, "/spawn-pin-child".into()));
         assert!(matches!(
             actions.recv_timeout(ACTION_TIMEOUT).unwrap(),
@@ -1341,41 +1286,6 @@ fn nested_lua_command_acts_on_target_pinned_before_selection_changes() {
 }
 
 #[test]
-fn unchanged_orchestration_keeps_registered_templates() {
-    with_event_loop(|event_loop| {
-        event_loop.sync_orchestration();
-        let revision = &event_loop.orchestration_revisions[0];
-        let original = revision.root_config.clone().unwrap();
-        let revisions = event_loop.orchestration_revisions.as_ptr();
-        event_loop.sync_orchestration();
-        assert_eq!(event_loop.orchestration_revisions.as_ptr(), revisions);
-        assert!(Arc::ptr_eq(
-            event_loop.orchestration_revisions[0]
-                .root_config
-                .as_ref()
-                .unwrap(),
-            &original,
-        ));
-        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
-        let reservation = reserve_config_change(
-            ConfigTarget::Live(&manager.lookup(root).unwrap()),
-            &event_loop.sessions[0].coordinator,
-            None,
-        )
-        .unwrap();
-        smol::block_on(reservation.commit_change(ConfigChange::ToggleWorkflow)).unwrap();
-        event_loop.sync_orchestration();
-        assert!(!Arc::ptr_eq(
-            event_loop.orchestration_revisions[0]
-                .root_config
-                .as_ref()
-                .unwrap(),
-            &original,
-        ));
-    });
-}
-
-#[test]
 fn queued_command_admission_keeps_agent_after_ui_selection_changes() {
     struct Probe(Arc<Mutex<Option<makima_agent::AgentId>>>);
     impl makima_commands::CommandBehavior for Probe {
@@ -1399,15 +1309,6 @@ fn queued_command_admission_keeps_agent_after_ui_selection_changes() {
     let second = harness.runtime(harness.session());
     let command_runtime = &harness.ctx().command_runtime;
     let (first_manager, first_id) = first.handles.manager_and_root();
-    let (second_manager, second_id) = second.handles.manager_and_root();
-    let target_id = first.app.command_target.id();
-    command_runtime.sync_admissions(std::collections::HashMap::from([(
-        target_id,
-        makima_lua::orchestration::TrustedTarget {
-            target: first_manager.lookup(first_id).unwrap(),
-            template: first.handles.orchestration_template.clone(),
-        },
-    )]));
     let seen = Arc::new(Mutex::new(None));
     let producer = command_runtime
         .registry
@@ -1428,83 +1329,91 @@ fn queued_command_admission_keeps_agent_after_ui_selection_changes() {
             argument_completions: Vec::new(),
         }])
         .unwrap();
-    let queued = command_runtime
-        .registry
-        .dispatch_input(&first.app.command_target, "/admission-race".into());
-    command_runtime.sync_admissions(std::collections::HashMap::from([(
-        target_id,
-        makima_lua::orchestration::TrustedTarget {
-            target: second_manager.lookup(second_id).unwrap(),
-            template: second.handles.orchestration_template.clone(),
+    harness.ctx().orchestration.register_root(
+        TrustedTarget {
+            target: first_manager.lookup(first_id).unwrap(),
+            template: first.handles.orchestration_template.clone(),
         },
-    )]));
-    smol::block_on(queued);
+        None,
+    );
+    let mut first = first;
+    let target = first.app.selected_activation();
+    let events = first.handles.events.clone();
+    events.run_command(target, "/admission-race".into(), Vec::new(), None);
+    first.app.active_chat = 1;
+    assert_eq!(first.app.selected_activation(), None);
+    while !matches!(
+        smol::block_on(events.next()),
+        Some(SessionNews::Command(CommandEvent::Ran(_)))
+    ) {}
     assert_eq!(*seen.lock().unwrap(), Some(first_id));
     release_runtime(first);
     release_runtime(second);
-}
-
-struct FakeHost;
-
-impl makima_commands::CommandHost for FakeHost {
-    fn request(
-        &self,
-        _request: makima_commands::HostRequest,
-    ) -> makima_commands::CommandFuture<Result<HostResponse, CommandError>> {
-        Box::pin(async { Ok(HostResponse::Completed) })
-    }
-}
-
-#[test]
-fn command_routing_rejects_retired_target_after_session_replacement() {
-    let registry = makima_commands::CommandRegistry::new();
-    let retired = registry
-        .bind_target(
-            makima_commands::TargetCapabilities::default(),
-            Arc::new(FakeHost),
-        )
-        .id();
-    let live = registry
-        .bind_target(
-            makima_commands::TargetCapabilities::default(),
-            Arc::new(FakeHost),
-        )
-        .id();
-
-    assert_eq!(command_target_index([live], retired), None);
-    assert_eq!(command_target_index([live], live), Some(0));
 }
 
 /// Nobody can see or stop what a closed session left running.
 #[test]
 fn background_commands_end_with_their_session() {
     const COMMANDS: usize = 2;
+    const COMMAND: &str = "/watch";
+
+    struct Watch {
+        started: flume::Sender<()>,
+        running: flume::Sender<()>,
+    }
+
+    impl makima_commands::CommandBehavior for Watch {
+        fn execute(
+            &self,
+            invocation: makima_commands::CommandInvocation,
+        ) -> makima_commands::CommandFuture<Result<makima_commands::CommandOutcome, CommandError>>
+        {
+            let (started, running) = (self.started.clone(), self.running.clone());
+            let command = makima_commands::BackgroundCommand {
+                name: invocation.canonical_name,
+                arguments: invocation.arguments,
+                reply: Box::pin(async move {
+                    let _running = running;
+                    started.send(()).unwrap();
+                    pending().await
+                }),
+            };
+            Box::pin(async { Ok(makima_commands::CommandOutcome::Background(command)) })
+        }
+    }
+
     let (started, starts) = flume::unbounded();
     let (running, ends) = flume::unbounded::<()>();
     with_event_loop(|event_loop| {
-        for _ in 0..COMMANDS {
-            let (started, running) = (started.clone(), running.clone());
-            event_loop.handle_command(CommandEvent::Outcome {
-                target: event_loop.sessions[0].app.command_target.id(),
-                outcome: makima_commands::CommandOutcome::Background(
-                    makima_commands::BackgroundCommand {
-                        name: "/watch".into(),
-                        arguments: "".into(),
-                        reply: Box::pin(async move {
-                            let _running = running;
-                            started.send(()).unwrap();
-                            pending().await
-                        }),
+        let producer = event_loop
+            .ctx
+            .command_runtime
+            .registry
+            .create_producer(makima_commands::ProducerPrecedence::Application);
+        producer
+            .replace(vec![makima_commands::Registration {
+                spec: makima_commands::CommandSpec {
+                    name: Arc::from(COMMAND),
+                    aliases: Arc::from([]),
+                    arguments: makima_commands::CommandArguments::raw(false),
+                    docs: makima_commands::CommandDocs {
+                        summary: Arc::from(COMMAND),
+                        argument_hint: None,
                     },
-                ),
-                admission: None,
-            });
-        }
+                    required_capabilities: makima_commands::TargetCapabilities::NONE,
+                },
+                behavior: Arc::new(Watch { started, running }),
+                argument_completions: Vec::new(),
+            }])
+            .unwrap();
         for _ in 0..COMMANDS {
+            assert_eq!(
+                run_command(event_loop, 0, COMMAND),
+                Ok(CommandOutcome::Completed)
+            );
             starts.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
         }
     });
-    drop(running);
     assert_eq!(
         ends.recv_timeout(SESSION_OP_TIMEOUT),
         Err(flume::RecvTimeoutError::Disconnected)

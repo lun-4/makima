@@ -1,0 +1,15 @@
+{
+  "about": "a command of the user runs in a shell and is no message",
+  "behaviour": ["shell-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "!make"},
+    {"on": "thread", "expect": {"method": "_makima/session/shell/run", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "id": "shell-1", "command": "make", "visible": true}}},
+    {"on": "thread", "never": {"method": "session/prompt"}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/shell/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "id": "shell-1", "news": {"type": "output", "content": "one"}}}},
+    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"user": "! make"}, {"call": "shell-1", "state": "running", "text": "one"}]}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/shell/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "id": "shell-1", "news": {"type": "done", "output": "two", "is_error": false}}}},
+    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"user": "! make"}, {"call": "shell-1", "state": "done", "text": "two"}]}}}
+  ]
+}

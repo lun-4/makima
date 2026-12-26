@@ -1,0 +1,14 @@
+{
+  "about": "a record that is no known one, or a broken one, costs only itself",
+  "behaviour": ["items-9"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "from_the_future", "agent": "CiM7WjYTqWDzhkpJRaNin"}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7X7kSZvbxYVgLQjaBF", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "assistant"}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7X7kSZvbxYVgLQjaBF", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "assistant", "content": [{"type": "text", "text": "Hello world"}]}}}}
+    ]},
+    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"agent": "Hello world"}], "link": {"state": "ready"}}}}
+  ]
+}

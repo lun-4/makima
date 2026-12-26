@@ -365,6 +365,18 @@ case("every_item_in_place", function()
   eq(built.spinner.content[1].style, "spinner")
 end)
 
+case("daemon_item_tells_whose_the_session_is_and_what_it_waits_for", function()
+  local function shown(daemon)
+    local daemon_item = bars.session_items(session_view({ daemon = daemon }), {}, HOME).daemon
+    return daemon_item and daemon_item.content
+  end
+  eq(shown(nil), nil)
+  eq(shown({ status = "pending", waiting_for = {} }), "[to daemon]")
+  eq(shown({ status = "pending", waiting_for = { "bash: make" } }), "[to daemon, after bash: make]")
+  eq(shown({ status = "pending", waiting_for = { "a", "b", "c" } }), "[to daemon, after a and 2 more]")
+  eq(shown({ status = "attached", waiting_for = {} }), "[daemon]")
+end)
+
 case("spinner_only_while_busy", function()
   eq(bars.agent_items(agent_view(), session_view()).spinner, nil)
   local spinner = bars.agent_items(agent_view(), session_view({ restoring = true })).spinner

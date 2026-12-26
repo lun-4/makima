@@ -85,7 +85,8 @@ pub use actor_error::ActorError;
 pub use inbox::{PendingQueueEntry, PendingSubmission, SubmissionId};
 pub use queue::{ActorQueue, InterruptQueue, QueueProjection};
 pub use tickets::{
-    CompactionHandle, TurnOrigin, TurnOutput, TurnProvenance, TurnResult, TurnTicket,
+    AwaitedMessage, CompactionHandle, TurnOrigin, TurnOutput, TurnProvenance, TurnResult,
+    TurnTicket,
 };
 
 const TERMINAL_CHECKPOINT_PANICKED: &str = "terminal checkpoint callback panicked";
@@ -145,7 +146,35 @@ pub struct SubmissionPresentation {
     /// When set, admission uses it verbatim instead of allocating one, because
     /// the app has already drawn (or will draw) the bubble under that id.
     pub id: Option<u64>,
+    /// The last presentation a frontend showed that shows no run now. Unless
+    /// held input or a compaction goes first, the submission starts a run
+    /// there: it gets a later presentation, or that of the turn it joins.
+    pub after: Option<u64>,
+    /// With `after`, only as far as the submission starts a run.
     pub already_displayed: bool,
+}
+
+/// What became of a submission.
+pub struct Admission {
+    pub ticket: TurnTicket,
+    pub message: SubmissionId,
+    /// The open turn's it joined, or the new turn's.
+    pub presentation: u64,
+    /// See [`SubmissionPresentation::after`].
+    pub starting: bool,
+}
+
+/// How an actor stands towards new input.
+pub struct ActorInput {
+    pub status: ActorStatus,
+    pub held: bool,
+    pub compaction_pending: bool,
+    pub presentation: u64,
+    pub queue: Vec<PendingQueueEntry>,
+    /// How many of them, from the first, the running turn takes at its next step.
+    pub joined: usize,
+    /// Calls that the model knows to run in the background.
+    pub background_calls: usize,
 }
 
 #[derive(Clone)]
@@ -208,7 +237,10 @@ use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use crate::agent::{TurnAdmissionSnapshot, resolve_prompt_inputs};
 use crate::context::ContextPolicy;
-use crate::journal::{JournalChange, JournalCommit, JournalIncarnation, SessionJournal};
+use crate::input_watch::WatchedMutex;
+use crate::journal::{
+    JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
+};
 use crate::manager::WorkReservation;
 use crate::state::StateAccess;
 use crate::tools::offload::OffloadStore;
@@ -235,6 +267,8 @@ pub enum ActorWork {
         run_id: u64,
         instructions: Option<String>,
         generation: u64,
+        /// Of the last change before it that somebody asked for.
+        asked_generation: u64,
         policy: Option<Arc<EffectiveAgentConfig>>,
         work: ActorWorkIdentity,
         journal_id: MakimaId,
@@ -276,7 +310,7 @@ pub(crate) struct ActorInner {
     pub(crate) identity: ActorIdentity,
     #[cfg(debug_assertions)]
     pub(crate) checkpoints: Checkpoints<ActorCheckpoint>,
-    pub(crate) state: Mutex<ActorState>,
+    pub(crate) state: WatchedMutex<ActorState>,
     pub(crate) policy_changed: Event,
     /// Notified each time the runner has run out of work.
     pub(crate) drained: Event,
@@ -437,11 +471,14 @@ impl ActorInner {
         release_input: bool,
         generation: u64,
     ) -> Result<(), ActorError> {
-        let Some(journal) = &self.journal else {
+        if self.journal.is_none() {
             return Ok(());
-        };
-        self.record_admission_input(journal, turn_id, ticket, input, release_input, generation)
-            .map_err(ActorError::WorkAdmission)
+        }
+        let changes = self
+            .admission_changes(turn_id, ticket, input, release_input, generation)
+            .map_err(|error| ActorError::WorkAdmission(error.to_string()))?;
+        self.commit_changes(changes)
+            .map_err(|error| ActorError::WorkAdmission(error.to_string()))
     }
 
     pub(super) fn register_ticket(&self, turn_id: TurnId, ticket: TurnTicket) {
@@ -449,26 +486,18 @@ impl ActorInner {
         *self.latest_admitted.lock_unpoisoned() = Some(turn_id);
     }
 
-    fn record_admission_input(
-        &self,
-        journal: &SessionJournal,
-        turn_id: TurnId,
-        ticket: &TurnTicket,
-        input: Option<&AgentInput>,
-        release_input: bool,
-        generation: u64,
-    ) -> Result<(), String> {
-        let changes = self
-            .admission_changes(turn_id, ticket, input, release_input, generation)
-            .map_err(|error| error.to_string())?;
+    /// Saves {changes} in one commit.
+    pub(super) fn commit_changes(&self, changes: Vec<JournalChange>) -> Result<(), JournalError> {
+        let Some(journal) = self.journal.as_ref().filter(|_| !changes.is_empty()) else {
+            return Ok(());
+        };
         journal
             .commit(JournalCommit {
                 incarnations: self.journal_incarnation.clone().into_iter().collect(),
                 changes,
                 ..Default::default()
             })
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map(drop)
     }
 
     pub(super) fn admission_changes(
@@ -561,25 +590,17 @@ impl ActorInner {
     }
 
     fn record_input_change(&self, generation: u64, change: StateChange) -> Result<(), ActorError> {
-        if let Some(journal) = &self.journal {
-            journal
-                .commit(JournalCommit {
-                    incarnations: self.journal_incarnation.clone().into_iter().collect(),
-                    changes: vec![JournalChange {
-                        agent: Some(self.agent_id),
-                        generation,
-                        change,
-                    }],
-                    ..Default::default()
-                })
-                .map_err(|error| ActorError::WorkAdmission(error.to_string()))?;
-        }
-        Ok(())
+        self.commit_changes(vec![JournalChange {
+            agent: Some(self.agent_id),
+            generation,
+            change,
+        }])
+        .map_err(|error| ActorError::WorkAdmission(error.to_string()))
     }
 
-    /// Drops the user's messages from a turn which a cancel leaves waiting. The
-    /// log has to say so, or a restart would bring them back. Other agents
-    /// have a ticket for theirs, which the turn goes on to answer.
+    /// Drops the messages of the user that joined a turn. The log has to say so,
+    /// or a restart would bring them back. Other agents have a ticket for
+    /// theirs, which the turn answers.
     fn drop_user_input(&self, state: &mut ActorState, turn: TurnId) {
         let generation = state.policy_generation;
         let Some(inbox) = state.instructions.get_mut(&turn) else {
@@ -588,8 +609,11 @@ impl ActorInner {
         let (dropped, kept): (VecDeque<_>, _) = inbox
             .pending
             .drain(..)
-            .partition(|entry| entry.provenance.origin == TurnOrigin::User);
+            .partition(|entry| entry.presentation.is_users());
         inbox.pending = kept;
+        for entry in &dropped {
+            inbox.ticket.drop_message(entry.presentation.id);
+        }
         if inbox.pending.is_empty() {
             inbox.correlations.clear();
         }
@@ -724,23 +748,11 @@ impl ActorInner {
         generation: u64,
         ids: impl IntoIterator<Item = MakimaId>,
     ) -> Result<(), ActorError> {
-        let Some(journal) = &self.journal else {
-            return Ok(());
-        };
-        let changes: Vec<_> = ids
+        let changes = ids
             .into_iter()
             .map(|id| self.compact_settled(id, generation))
             .collect();
-        if changes.is_empty() {
-            return Ok(());
-        }
-        journal
-            .commit(JournalCommit {
-                incarnations: self.journal_incarnation.clone().into_iter().collect(),
-                changes,
-                ..Default::default()
-            })
-            .map(|_| ())
+        self.commit_changes(changes)
             .map_err(|error| ActorError::WorkAdmission(error.to_string()))
     }
 
@@ -755,6 +767,8 @@ impl ActorInner {
 
 pub(crate) struct ProcessingWork {
     turn_id: Option<TurnId>,
+    /// Of the policy that a turn runs with.
+    generation: u64,
     /// A standalone compaction, which a local cancel stops like a turn.
     compact: bool,
     correlations: Vec<String>,
@@ -763,12 +777,13 @@ pub(crate) struct ProcessingWork {
 
 impl ProcessingWork {
     fn new(work: &ActorWork) -> Self {
-        let turn_id = match work {
-            ActorWork::Turn(admission) => Some(admission.turn_id),
-            _ => None,
+        let (turn_id, generation) = match work {
+            ActorWork::Turn(admission) => (Some(admission.turn_id), admission.generation),
+            _ => (None, 0),
         };
         Self {
             turn_id,
+            generation,
             compact: matches!(work, ActorWork::Compact { .. }),
             correlations: work.correlations(),
             cancellation_reason: None,
@@ -873,6 +888,7 @@ fn drive_operations(inner: &Arc<ActorInner>, state: &mut ActorState) {
             && let Some(inbox) = state.instructions.get_mut(&ticket.turn_id())
         {
             inbox.policy = state.policy.clone();
+            inbox.generation = state.policy_generation;
         }
         if let ActorOperation::Turn {
             policy_constraint: Some(constraint),
@@ -1161,8 +1177,9 @@ fn materialize(
                 .get(&ticket.turn_id())
                 .is_some_and(|inbox| inbox.initial.is_none())
             {
+                let origin = Some(ticket.provenance().origin.clone());
                 let presentation =
-                    state.pending_submission(ticket.turn_id(), &input, Default::default());
+                    state.pending_submission(ticket.turn_id(), &input, Default::default(), origin);
                 state
                     .instructions
                     .get_mut(&ticket.turn_id())
@@ -1171,6 +1188,7 @@ fn materialize(
             }
             if let Some(inbox) = state.instructions.get_mut(&ticket.turn_id()) {
                 inbox.policy = state.policy.clone();
+                inbox.generation = state.policy_generation;
             }
             inner.queue.push(ActorWork::Turn(Box::new(TurnAdmission {
                 turn_id: ticket.turn_id(),
@@ -1195,6 +1213,7 @@ fn materialize(
             run_id,
             instructions,
             generation: state.policy_generation,
+            asked_generation: state.asked_generation,
             policy: state.policy.clone(),
             work: ActorWorkIdentity::new(
                 inner.agent_id,
@@ -1470,7 +1489,14 @@ impl AgentActorHandle {
             identity: ActorIdentity::default(),
             #[cfg(debug_assertions)]
             checkpoints: Checkpoints::default(),
-            state: Mutex::new(ActorState::idle(initial_config)),
+            state: WatchedMutex::agent(
+                ActorState::idle(initial_config),
+                agent_id,
+                managed_admission
+                    .as_ref()
+                    .and_then(|managed| managed.manager.upgrade())
+                    .map(|manager| Arc::clone(&manager.inputs)),
+            ),
             policy_changed: Event::new(),
             drained: Event::new(),
             config_waiters: Mutex::default(),
@@ -1551,12 +1577,13 @@ impl AgentActorHandle {
                     .unwrap_or_else(|| AgentInput::new(String::new(), Vec::new()));
                 inbox.batchable = crate::batchable(&input);
                 if queued || state.input_held {
+                    let origin = Some(ticket.provenance().origin.clone());
                     inbox.initial =
-                        Some(state.pending_submission(turn_id, &input, Default::default()));
+                        Some(state.pending_submission(turn_id, &input, Default::default(), origin));
                 }
                 for (id, input) in admission.joined {
                     let presentation =
-                        state.pending_submission(turn_id, &input, Default::default());
+                        state.pending_submission(turn_id, &input, Default::default(), None);
                     let bytes = submission_bytes(&input).unwrap_or(MAX_PENDING_INSTRUCTION_BYTES);
                     // The record does not say who sent the input.
                     let provenance = TurnProvenance::default();
@@ -1823,7 +1850,47 @@ impl AgentActorHandle {
     }
 
     pub fn pending_queue(&self) -> Vec<PendingQueueEntry> {
+        self.queue_of(&self.inner.state.lock_unpoisoned())
+    }
+
+    pub fn input(&self) -> ActorInput {
         let state = self.inner.state.lock_unpoisoned();
+        ActorInput {
+            status: state.status,
+            held: state.input_held,
+            compaction_pending: state.compaction_pending(&self.inner.queue),
+            presentation: state.presentation,
+            queue: self.queue_of(&state),
+            joined: self.joined(&state),
+            background_calls: state.calls.iter().filter(|call| call.receipted).count(),
+        }
+    }
+
+    /// Whether a run started now would go first: nothing runs, waits, is held
+    /// or reserves the actor.
+    pub fn is_free(&self) -> bool {
+        let state = self.inner.state.lock_unpoisoned();
+        state.lifecycle == ActorLifecycle::Open
+            && !state.input_held
+            && state.idle.is_none()
+            && !state.has_pending_work(&self.inner.queue)
+    }
+
+    /// See [`ActorInput::joined`].
+    fn joined(&self, state: &ActorState) -> usize {
+        let Some(work) = &state.processing else {
+            return 0;
+        };
+        let Some(turn) = work.turn_id else {
+            return 0;
+        };
+        let messages = state.instructions.get(&turn).map_or(0, |inbox| {
+            usize::from(inbox.initial.is_some()) + inbox.pending.len()
+        });
+        messages + usize::from(self.inner.queue.has_interrupt(work.generation))
+    }
+
+    fn queue_of(&self, state: &ActorState) -> Vec<PendingQueueEntry> {
         let messages = |turn_id| {
             state
                 .instructions
@@ -1950,12 +2017,10 @@ impl AgentActorHandle {
     /// Whether a standalone compaction runs, waits for a permit, or is
     /// queued: input submitted now waits behind it.
     pub fn compaction_pending(&self) -> bool {
-        let state = self.inner.state.lock_unpoisoned();
-        matches!(state.status, ActorStatus::Compacting(_))
-            || state
-                .operations
-                .iter()
-                .any(|operation| matches!(operation, ActorOperation::Compact { .. }))
+        self.inner
+            .state
+            .lock_unpoisoned()
+            .compaction_pending(&self.inner.queue)
     }
 
     /// Removes a message the agent has not taken. The first message of a turn
@@ -1995,6 +2060,7 @@ impl AgentActorHandle {
                     )
                     .ok()?;
             }
+            inbox.ticket.take_out(id);
             return inbox.pending.remove(index).map(|entry| entry.presentation);
         }
         let removable = waits && !inbox.ticket.has_started();
@@ -2016,17 +2082,19 @@ impl AgentActorHandle {
             .collect();
         let Some(mut next) = inbox.pending.pop_front() else {
             let reason = TurnCancellationReason::User;
+            let ticket = inbox.ticket.clone();
             let result = TurnResult {
                 outcome: cancelled_outcome(self.inner.agent_id, turn_id, reason),
                 text: String::new(),
                 output: Vec::new(),
-                provenance: inbox.ticket.provenance().clone(),
+                provenance: ticket.provenance().clone(),
                 duration_ms: 0,
                 background_calls: state.background_calls(),
             };
             // Settling the turn below releases the record. Staging it here
             // ends the turn and returns the preambles in one commit.
             let _terminal = record_terminal(&self.inner, result, changes).ok()?;
+            ticket.take_out(id);
             state.return_preambles(preambles);
             let cut = self.cut_turn(state, turn_id, reason);
             drop(guard);
@@ -2072,6 +2140,7 @@ impl AgentActorHandle {
             inbox.pending.push_front(next);
             return None;
         }
+        inbox.ticket.take_out(id);
         inbox.initial = Some(next.presentation);
         inbox.drained = vec![(next.provenance, next.bytes)];
         inbox.preambles.clear();
@@ -2179,8 +2248,8 @@ impl AgentActorHandle {
         correlation: String,
         options: TurnAdmissionOptions,
     ) -> Result<TurnTicket, ActorError> {
-        self.submit_presented(input, event_sender, correlation, options)
-            .map(|(ticket, _)| ticket)
+        self.admit(input, event_sender, correlation, options)
+            .map(|admission| admission.ticket)
     }
 
     /// `submit`, also returning the presentation the input landed under: the
@@ -2192,6 +2261,18 @@ impl AgentActorHandle {
         correlation: String,
         options: TurnAdmissionOptions,
     ) -> Result<(TurnTicket, u64), ActorError> {
+        self.admit(input, event_sender, correlation, options)
+            .map(|admission| (admission.ticket, admission.presentation))
+    }
+
+    /// `submit`, also returning how the input is presented.
+    pub fn admit(
+        &self,
+        input: AgentInput,
+        event_sender: Option<EventSender>,
+        correlation: String,
+        options: TurnAdmissionOptions,
+    ) -> Result<Admission, ActorError> {
         match options.when {
             SubmitWhen::Join | SubmitWhen::Existing => {
                 self.join_or_admit(input, event_sender, correlation, options)
@@ -2205,13 +2286,52 @@ impl AgentActorHandle {
         }
     }
 
+    /// The turn that a message sent now goes into: the running one, or one
+    /// that waits, as long as nothing came after it that separates them.
+    fn joinable(&self, state: &ActorState, batchable: bool) -> Option<TurnId> {
+        if state.input_held || !batchable {
+            return None;
+        }
+        let active =
+            state
+                .processing
+                .as_ref()
+                .and_then(|work| work.turn_id)
+                .or(match state.status {
+                    ActorStatus::Running(id) => Some(id),
+                    ActorStatus::Idle | ActorStatus::Compacting(_) => None,
+                });
+        let accepts = |inbox: &inbox::InstructionInbox| inbox.open && inbox.batchable;
+        active
+            .filter(|id| {
+                state.instructions.get(id).is_some_and(|inbox| {
+                    accepts(inbox)
+                        && inbox.policy.is_some() == state.policy.is_some()
+                        && state.asked_generation <= inbox.generation
+                        && !state
+                            .operations
+                            .iter()
+                            .any(|work| work.separates() && work.id() > inbox.operation)
+                        && self.inner.queue.is_empty()
+                })
+            })
+            .or_else(|| {
+                let last = Some(state.next_operation_id);
+                let mut inboxes = state.instructions.iter();
+                inboxes.find_map(|(id, inbox)| {
+                    (accepts(inbox) && inbox.submit_operation == last).then_some(*id)
+                })
+            })
+            .filter(|id| !state.is_cancelling(*id))
+    }
+
     fn join_or_admit(
         &self,
         mut input: AgentInput,
         event_sender: Option<EventSender>,
         correlation: String,
         options: TurnAdmissionOptions,
-    ) -> Result<(TurnTicket, u64), ActorError> {
+    ) -> Result<Admission, ActorError> {
         let bytes = submission_bytes(&input)?;
         let batchable = crate::batchable(&input);
         if bytes > MAX_PENDING_INSTRUCTION_BYTES {
@@ -2223,47 +2343,9 @@ impl AgentActorHandle {
                 return Err(lifecycle_error(state.lifecycle));
             }
             self.inner.validate_effect_admission()?;
-            let active =
-                state
-                    .processing
-                    .as_ref()
-                    .and_then(|work| work.turn_id)
-                    .or(match state.status {
-                        ActorStatus::Running(id) => Some(id),
-                        ActorStatus::Idle | ActorStatus::Compacting(_) => None,
-                    });
-            let target = active
-                .filter(|_| !state.input_held)
-                .filter(|id| {
-                    state.instructions.get(id).is_some_and(|inbox| {
-                        inbox.open
-                            && batchable
-                            && inbox.batchable
-                            && match (&inbox.policy, &state.policy) {
-                                (Some(active), Some(current)) => Arc::ptr_eq(active, current),
-                                (None, None) => true,
-                                _ => false,
-                            }
-                            && !state
-                                .operations
-                                .iter()
-                                .any(|work| work.id() > inbox.operation)
-                            && self.inner.queue.is_empty()
-                    })
-                })
-                .or_else(|| {
-                    state.instructions.iter().find_map(|(id, inbox)| {
-                        (!state.input_held
-                            && inbox.open
-                            && batchable
-                            && inbox.batchable
-                            && inbox.submit_operation == Some(state.next_operation_id))
-                        .then_some(*id)
-                    })
-                });
-            if let Some(target) = target.filter(|id| {
-                !state.is_cancelling(*id)
-                    && (options.provenance.origin != TurnOrigin::User || state.preambles.is_empty())
+            let target = self.joinable(&state, batchable);
+            if let Some(target) = target.filter(|_| {
+                options.provenance.origin != TurnOrigin::User || state.preambles.is_empty()
             }) {
                 if state.cancelled_correlations.contains_key(&correlation) {
                     return Err(ActorError::Busy);
@@ -2277,37 +2359,16 @@ impl AgentActorHandle {
                     && !deferred_constraint
                 {
                     let generation = state.policy_generation;
-                    let operation_boundary = state.next_operation_id;
                     let policy = state.instructions[&target].policy.clone().unwrap();
                     drop(state);
                     constraint(&policy).map_err(ActorError::InvalidConfig)?;
                     state = self.inner.state.lock_unpoisoned();
-                    if state.input_held
+                    if state.lifecycle != ActorLifecycle::Open
+                        || self.joinable(&state, batchable) != Some(target)
+                        || state.policy_generation != generation
                         || (options.provenance.origin == TurnOrigin::User
                             && !state.preambles.is_empty())
-                        || state.policy_generation != generation
-                        || state.next_operation_id != operation_boundary
                         || state.cancelled_correlations.contains_key(&correlation)
-                        || state.lifecycle != ActorLifecycle::Open
-                        || state.is_cancelling(target)
-                        || state.instructions.get(&target).is_none_or(|inbox| {
-                            !inbox.open
-                                || !batchable
-                                || !inbox.batchable
-                                || (inbox.submit_operation != Some(operation_boundary)
-                                    && (state
-                                        .operations
-                                        .iter()
-                                        .any(|work| work.id() > inbox.operation)
-                                        || !self.inner.queue.is_empty()
-                                        || inbox
-                                            .policy
-                                            .as_ref()
-                                            .zip(state.policy.as_ref())
-                                            .is_some_and(|(active, current)| {
-                                                !Arc::ptr_eq(active, current)
-                                            })))
-                        })
                     {
                         continue;
                     }
@@ -2355,7 +2416,13 @@ impl AgentActorHandle {
                 {
                     processing.correlations.push(correlation.clone());
                 }
-                let presentation = state.pending_submission(target, &input, options.presentation);
+                let starting = state.starts_run(&self.inner.queue, options.presentation);
+                let presentation = state.pending_submission(
+                    target,
+                    &input,
+                    options.presentation.settled(starting),
+                    Some(options.provenance.origin.clone()),
+                );
                 let inbox = state
                     .instructions
                     .get_mut(&target)
@@ -2364,6 +2431,7 @@ impl AgentActorHandle {
                     inbox.correlations.push(correlation.clone());
                 }
                 inbox.ticket.note_joined(&options.provenance.origin);
+                let message = presentation.id;
                 inbox.ticket.await_end();
                 inbox.pending.push_back(inbox::InstructionEntry {
                     journal_id,
@@ -2372,7 +2440,12 @@ impl AgentActorHandle {
                     provenance: options.provenance,
                     bytes,
                 });
-                return Ok((inbox.ticket.clone(), inbox.presentation));
+                return Ok(Admission {
+                    ticket: inbox.ticket.clone(),
+                    message,
+                    presentation: inbox.presentation,
+                    starting,
+                });
             }
             if matches!(options.when, SubmitWhen::Existing) {
                 return Err(ActorError::Busy);
@@ -2385,13 +2458,15 @@ impl AgentActorHandle {
             let ticket = TurnTicket::new(turn_id, self.inner.identity.clone())
                 .with_provenance(options.provenance);
             let reason = state.cancelled_correlations.get(&correlation).copied();
+            let starting = state.starts_run(&self.inner.queue, options.presentation);
+            let shown = options.presentation.settled(starting);
             let (bytes, preambles) =
                 self.inner
                     .admit_input(&mut state, ticket.clone(), &mut input, reason.is_none())?;
             state.turn_work.insert(turn_id, work);
             state.next_operation_id = state.next_operation_id.wrapping_add(1);
             let id = state.next_operation_id;
-            let presentation_id = state.adopt_presentation(options.presentation.id);
+            let presentation_id = state.present(shown, starting);
             let identity = ActorWorkIdentity::new(
                 self.inner.agent_id,
                 ActorWorkKind::Turn {
@@ -2406,7 +2481,10 @@ impl AgentActorHandle {
             inbox.operation = id;
             inbox.batchable = batchable;
             inbox.preambles = preambles;
-            inbox.initial = Some(state.pending_submission(turn_id, &input, options.presentation));
+            let origin = Some(ticket.provenance().origin.clone());
+            let presentation = state.pending_submission(turn_id, &input, shown, origin);
+            let message = presentation.id;
+            inbox.initial = Some(presentation);
             state.delivery_suspended = false;
             state.instructions.insert(turn_id, inbox);
             let work = ActorOperation::Turn {
@@ -2426,7 +2504,12 @@ impl AgentActorHandle {
                 state.operations.push_back(work);
                 drive_operations(&self.inner, &mut state);
             }
-            return Ok((ticket, presentation_id));
+            return Ok(Admission {
+                ticket,
+                message,
+                presentation: presentation_id,
+                starting,
+            });
         }
     }
 
@@ -2436,7 +2519,7 @@ impl AgentActorHandle {
         event_sender: Option<EventSender>,
         correlation: String,
         options: TurnAdmissionOptions,
-    ) -> Result<(TurnTicket, u64), ActorError> {
+    ) -> Result<Admission, ActorError> {
         let mut state = self.inner.state.lock_unpoisoned();
         if state.lifecycle != ActorLifecycle::Open {
             return Err(lifecycle_error(state.lifecycle));
@@ -2474,6 +2557,8 @@ impl AgentActorHandle {
         let ticket = TurnTicket::new(turn_id, self.inner.identity.clone())
             .with_provenance(options.provenance);
         let reason = state.cancelled_correlations.get(&correlation).copied();
+        let starting = state.starts_run(&self.inner.queue, options.presentation);
+        let shown = options.presentation.settled(starting);
         let (bytes, preambles) =
             self.inner
                 .admit_input(&mut state, ticket.clone(), &mut input, reason.is_none())?;
@@ -2481,7 +2566,7 @@ impl AgentActorHandle {
         state.delivery_suspended = false;
         state.next_operation_id = state.next_operation_id.wrapping_add(1);
         let after = state.next_operation_id;
-        let presentation_id = state.adopt_presentation(options.presentation.id);
+        let presentation_id = state.present(shown, starting);
         state.instructions.insert(
             turn_id,
             inbox::InstructionInbox::new(ticket.clone(), presentation_id),
@@ -2494,7 +2579,9 @@ impl AgentActorHandle {
             },
             presentation_id,
         );
-        let presentation = state.pending_submission(turn_id, &input, options.presentation);
+        let origin = Some(ticket.provenance().origin.clone());
+        let presentation = state.pending_submission(turn_id, &input, shown, origin);
+        let message = presentation.id;
         if let Some(inbox) = state.instructions.get_mut(&turn_id) {
             let follow_up = matches!(options.when, SubmitWhen::After { .. });
             inbox.batchable = input.resend.is_some() || follow_up && crate::batchable(&input);
@@ -2521,7 +2608,12 @@ impl AgentActorHandle {
             state.operations.push_back(work);
             drive_operations(&self.inner, &mut state);
         }
-        Ok((ticket, presentation_id))
+        Ok(Admission {
+            ticket,
+            message,
+            presentation: presentation_id,
+            starting,
+        })
     }
 
     /// Installs a policy snapshot for subsequent admissions.

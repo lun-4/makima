@@ -12,6 +12,8 @@ use makima_config::ClockFormat;
 use makima_highlight::StyledSegment;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_markdown::render::{Line as MarkdownLine, Span as MarkdownSpan, StyleToken};
+use makima_protocol::hello::ClientId;
+use makima_protocol::ui::Asker;
 use mlua::{FromLua, Function, Lua, Result as LuaResult, Table, UserDataRef, Value as LuaValue};
 use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -27,7 +29,7 @@ use crate::api::agent::{LuaAgent, LuaAgentRef, focused_agent_ref, send_post};
 use crate::api::registry::PluginRegistry;
 use crate::api::util::command::{
     Anchor, Border, BuiltinAction, Dimension, FloatConfig, FloatConfigPatch, HintEntries,
-    HintWriter, Split, TitlePos, UiAction, WinCommand, WinEvent, ui_send,
+    HintWriter, Split, TitlePos, UiAction, WinCommand, WinEvent, for_acting_client, ui_send,
 };
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::{
@@ -48,8 +50,8 @@ pub(crate) mod view;
 pub(crate) mod win;
 
 use crate::runtime::{
-    calling_agent, current_managed_turn, in_delegated_tool, pinned_target, tool_call_agent,
-    validate_plugin_effect, with_task_bufs,
+    acting_client, calling_agent, current_managed_turn, in_delegated_tool, pinned_target,
+    tool_call_agent, validate_plugin_effect, with_task_bufs,
 };
 use buf::lines_to_lua;
 use label::{set_assistant_label__doc, set_thinking_label__doc};
@@ -498,17 +500,46 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
         .replace(' ', ""))
 }
 
-/// Returns the current terminal size. Handy for sizing floating windows
-/// or wrapping text to fit the screen.
+/// Returns the size of the terminal of whoever uses makima. Handy for sizing
+/// floating windows or wrapping text to fit the screen. When several clients
+/// show the session, it is the one whose command, key or click runs this, or
+/// else the one that was used last. Without any, or for one that does not count
+/// in characters, it is 80 by 24.
 ///
 /// @return (table) `{cols, rows}`, terminal width and height in characters.
 /// @example
 /// local size = makima.ui.terminal_size()
 /// local half_width = math.floor(size.cols / 2)
 #[lua_fn]
-fn terminal_size(_lua: &Lua) -> LuaResult<TerminalSize> {
-    let (cols, rows) = tty_size().unwrap_or(DEFAULT_TERMINAL_SIZE);
+fn terminal_size(lua: &Lua) -> LuaResult<TerminalSize> {
+    let (cols, rows) = screen_size(lua);
     Ok(TerminalSize { cols, rows })
+}
+
+/// The screens of the clients of a worker, in columns and rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Screens {
+    /// Where the user did something last.
+    pub(crate) active: Option<ClientId>,
+    pub(crate) sizes: Vec<(ClientId, (u16, u16))>,
+}
+
+impl Screens {
+    fn of(&self, client: Option<ClientId>) -> Option<(u16, u16)> {
+        let mut sizes = self.sizes.iter();
+        let (_, size) = sizes.find(|(id, _)| Some(*id) == client)?;
+        Some(*size)
+    }
+}
+
+fn screen_size(lua: &Lua) -> (u16, u16) {
+    let screens = lua.app_data_ref::<Screens>();
+    let screens = screens.as_ref();
+    let of = |client| screens.and_then(|screens| screens.of(client));
+    of(acting_client(lua))
+        .or_else(|| of(screens?.active))
+        .or_else(tty_size)
+        .unwrap_or(DEFAULT_TERMINAL_SIZE)
 }
 
 /// `crossterm::terminal::size` runs `tput cols` and `tput lines` when there is
@@ -516,14 +547,14 @@ fn terminal_size(_lua: &Lua) -> LuaResult<TerminalSize> {
 /// headless and test runs. The ioctl alone gives the same answer whenever a
 /// terminal is attached.
 #[cfg(unix)]
-fn tty_size() -> Option<(u16, u16)> {
+pub fn tty_size() -> Option<(u16, u16)> {
     crossterm::terminal::window_size()
         .ok()
         .map(|size| (size.columns, size.rows))
 }
 
 #[cfg(not(unix))]
-fn tty_size() -> Option<(u16, u16)> {
+pub fn tty_size() -> Option<(u16, u16)> {
     crossterm::terminal::size().ok()
 }
 
@@ -674,15 +705,23 @@ fn action(
     {
         try_pair!(record_submission(&agent));
     }
-    try_pair!(ui_send(
-        Some(&tx),
+    let action = for_acting_client(
+        lua,
         UiAction::Builtin {
-            target: calling_agent(lua),
+            asker: asker(lua),
             action,
             anchor,
-        }
-    ));
+        },
+    );
+    try_pair!(ui_send(Some(&tx), action));
     Ok((Some(true), None))
+}
+
+fn asker(lua: &Lua) -> Option<Asker> {
+    calling_agent(lua).map(|agent| Asker {
+        session_id: agent.manager().journal().session_id(),
+        agent: agent.id(),
+    })
 }
 
 /// The frontend warns the user when it cannot show a plan for review, but it
@@ -708,8 +747,17 @@ fn record_submission(agent: &AgentRef) -> Result<(), String> {
 /// The editor takes the whole terminal, whichever tab is on screen. A
 /// relative {path} starts at the working directory of the agent that asked.
 ///
+/// The user edits a copy, and the changes are written to {path} when the
+/// editor closes. A file over 8 MiB or one that is not UTF-8 text is refused
+/// with a notice. If the file changed in the meantime, it stays as it is, and
+/// a notice names the file that has the user's text.
+///
+/// An editor that opens a window of its own may return before the user wrote
+/// anything. What is saved there later is still written to {path} while the
+/// TUI runs, but nothing tells the plugin.
+///
 /// @param path string File to open.
-/// @return (integer) Editor exit code, or -1 if the action could not be dispatched.
+/// @return (integer) Editor exit code, or -1 if no editor opened or the changes could not be saved.
 /// @example
 /// local code = makima.ui.open_editor("/tmp/scratch.lua")
 /// if code == 0 then
@@ -746,11 +794,14 @@ async fn open_editor(lua: Lua, #[ctx] tx: flume::Sender<UiAction>, path: String)
     }
     let (reply_tx, reply_rx) = flume::bounded::<i32>(1);
     if tx
-        .try_send(UiAction::OpenEditor {
-            target,
-            path: PathBuf::from(path),
-            reply_tx,
-        })
+        .try_send(for_acting_client(
+            &lua,
+            UiAction::OpenEditor {
+                target,
+                path: PathBuf::from(path),
+                reply_tx,
+            },
+        ))
         .is_err()
     {
         return Ok(-1);
@@ -818,13 +869,16 @@ async fn open_list_picker(
     }
     let (reply_tx, reply_rx) = flume::bounded::<PickerResult>(1);
     if tx
-        .try_send(UiAction::OpenListPicker {
-            target: calling_agent(&lua),
-            id,
-            items: specs,
-            config,
-            reply_tx,
-        })
+        .try_send(for_acting_client(
+            &lua,
+            UiAction::OpenListPicker {
+                asker: asker(&lua),
+                id,
+                items: specs,
+                config,
+                reply_tx,
+            },
+        ))
         .is_err()
     {
         if let Some(store) = lua.app_data_ref::<PickerCallbacks>() {
@@ -902,7 +956,7 @@ fn open_win(
     let config = opts.into_config();
     let visible = config.visible;
 
-    let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or(DEFAULT_TERMINAL_SIZE);
+    let (term_cols, term_rows) = screen_size(lua);
     let (width, height) = match config.kind {
         Some(kind) => WindowSize::new(kind).fit(
             term_cols,
@@ -923,14 +977,17 @@ fn open_win(
     let (event_tx, event_rx) = flume::unbounded::<WinEvent>();
     let (cmd_tx, cmd_rx) = flume::unbounded::<WinCommand>();
 
-    let _ = tx.try_send(UiAction::OpenWin {
-        target: calling_agent(lua),
-        buf: buf_handle.buf.clone(),
-        config,
-        focus,
-        event_tx,
-        cmd_rx,
-    });
+    let _ = tx.try_send(for_acting_client(
+        lua,
+        UiAction::OpenWin {
+            asker: asker(lua),
+            buf: buf_handle.buf.clone(),
+            config,
+            focus,
+            event_tx,
+            cmd_rx,
+        },
+    ));
 
     Ok(WinHandle::new(
         event_rx,
@@ -988,11 +1045,12 @@ fn focused_agent(lua: &Lua) -> LuaResult<Pair<LuaAgentRef>> {
 /// end
 #[lua_fn]
 fn focus_agent(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] tx: flume::Sender<UiAction>,
     agent: UserDataRef<LuaAgentRef>,
 ) -> LuaResult<Pair<bool>> {
-    try_pair!(ui_send(Some(&tx), UiAction::FocusAgent(agent.agent_id())));
+    let action = for_acting_client(lua, UiAction::FocusAgent(agent.agent_id()));
+    try_pair!(ui_send(Some(&tx), action));
     Ok((Some(true), None))
 }
 

@@ -2,6 +2,7 @@ use makima_domain::LockExt;
 use std::io::{self, Write};
 use std::sync::{Mutex, MutexGuard, Once};
 
+use makima_config::env::ClientEnv;
 use makima_storage::log::RotatingFileWriter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -16,9 +17,9 @@ static STARTED: Once = Once::new();
 /// Starts logging to the log file and logs every panic through it. Only the
 /// first call does anything: the global subscriber can be set once, and a
 /// startup that trusts the project loads the plugins twice.
-pub fn init(storage_config: &makima_config::StorageConfig) {
+pub fn init(storage_config: &makima_config::StorageConfig, env: &ClientEnv) {
     STARTED.call_once(|| {
-        init_logging(storage_config);
+        init_logging(storage_config, env);
         install_panic_log_hook();
     });
 }
@@ -79,8 +80,8 @@ impl<'a> MakeWriter<'a> for SharedWriter {
 /// read it, and a value that names a level decides ours, but a value that only
 /// lists other people's targets gets our level added underneath, so a foreign
 /// variable can add to our logs and never take them away.
-fn log_filter() -> EnvFilter {
-    let read = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+fn log_filter(env: &ClientEnv) -> EnvFilter {
+    let read = |name: &str| env.var(name).filter(|v| !v.trim().is_empty());
     build_log_filter(read(LOG_ENV).as_deref(), read(LOG_ENV_SHARED).as_deref())
 }
 
@@ -116,7 +117,7 @@ fn sets_a_level(value: &str) -> bool {
 /// Logging is the first thing to set up and the last thing allowed to stop the
 /// program, but a failure here used to be swallowed whole, so an unwritable log
 /// dir looked exactly like an idle one: no logs, no reason, no clue.
-fn init_logging(storage_config: &makima_config::StorageConfig) {
+fn init_logging(storage_config: &makima_config::StorageConfig, env: &ClientEnv) {
     let writer =
         match RotatingFileWriter::new(storage_config.max_log_bytes, storage_config.max_log_files) {
             Ok(writer) => writer,
@@ -127,7 +128,7 @@ fn init_logging(storage_config: &makima_config::StorageConfig) {
         };
     tracing_subscriber::fmt()
         .json()
-        .with_env_filter(log_filter())
+        .with_env_filter(log_filter(env))
         .with_writer(SharedWriter(Mutex::new(writer)))
         .init();
 }

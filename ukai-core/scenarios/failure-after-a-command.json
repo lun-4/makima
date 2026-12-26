@@ -1,0 +1,16 @@
+{
+  "about": "a slash command that the user sends takes an old failure away",
+  "behaviour": ["fail-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 1, "background_calls": 0}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "turn_outcome", "outcome": {"status": "failed", "agent_id": "CiM7WjYTqWDzhkpJRaNin", "turn_id": "CiM7XAkn4oXb3S9bk2DZC", "usage": {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "num_turns": 0, "failure": {"kind": "provider", "diagnostic": "API error (400): {\"error\":{\"message\":\"the model is on holiday\"}}", "user_message": "API error (400): {\"error\":{\"message\":\"the model is on holiday\"}}", "retryable": false}, "context_size": 3, "context_window": 128000}}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 4, "turn": "CiM7XAkn4oXb3S9bk2DZC"}, "presentation": 6}}}
+    ]},
+    {"see": {"thread": {"failure": {"has": "the model is on holiday"}}}},
+    {"user": "send", "text": "/compact"},
+    {"on": "thread", "expect": {"method": "_makima/commands/run", "params": {"input": [{"text": "/compact"}]}}, "as": "run"},
+    {"see": {"thread": {"failure": null}}}
+  ]
+}

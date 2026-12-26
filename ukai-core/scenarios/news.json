@@ -1,0 +1,18 @@
+{
+  "about": "news of a thread are told once, but not over that thread itself",
+  "behaviour": ["lists-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"on": "main", "say": {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "push", "title": "A thread is done", "body": "fix it", "thread": {"machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "thread": "CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"see": {"notices": [{"text": "A thread is done: fix it", "is_error": false}]}},
+    {"on": "main", "say": [
+      {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "push", "title": "A thread is done", "body": "", "thread": {"machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "thread": "CiM7Wiw1Z99zn1uHHFCRj"}}},
+      {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "push", "title": "A thread is done", "body": null, "thread": {"machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "thread": "CiM7Wiw1Z99zn1uHHFCRj"}}},
+      {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "from_the_future"}}
+    ]},
+    {"see": {"notices": [{"text": "A thread is done"}, {"text": "A thread is done"}]}},
+    {"include": "parts/open.json"},
+    {"on": "main", "say": {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "push", "title": "A thread is done", "body": "fix it", "thread": {"machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "thread": "CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"see": {"notices": []}}
+  ]
+}

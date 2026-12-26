@@ -189,7 +189,7 @@ local function parse_usage(meta)
 end
 
 -- Decodes the stream into `{ message, usage, stop_reason }`, emitting deltas
--- as they arrive. Returns nil plus an error for read failures.
+-- as they arrive. Returns nil plus an error for read failures and error frames.
 function M.stream(response, emit)
   local next_event = sse.events(response)
   local content, parts = {}, {}
@@ -252,6 +252,9 @@ function M.stream(response, emit)
     end
     local chunk = makima.json.decode(event.data)
     chunk = type(chunk) == "table" and chunk or {}
+    if type(chunk.error) == "table" then
+      return nil, codec.frame_error(chunk.error)
+    end
     if type(chunk.usageMetadata) == "table" then
       usage = parse_usage(chunk.usageMetadata)
     end

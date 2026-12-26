@@ -1,10 +1,9 @@
 use super::*;
 use crate::components::keybindings::key;
-use crate::event_loop::views::{AGENT_VIEW_CHANGED, SESSION_VIEW_CHANGED};
 use makima_agent::RetryInfo;
 use makima_config::project::GatedFile;
-use makima_lua::BarSpanKind;
 use makima_lua::test_support::{PluginHostTestExt, RequestProbe, probed_event_handle};
+use makima_lua::{AGENT_VIEW_CHANGED, BarSpanKind, SESSION_VIEW_CHANGED};
 use makima_storage::trusted_folders::CanonicalFolder;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -164,10 +163,21 @@ pub(super) fn spawn_child_chat(event_loop: &mut EventLoop<'_>) -> AgentId {
 /// Moves the loop onto a probed handle, so the view events it fires can be
 /// read back.
 fn probe_events(event_loop: &mut EventLoop<'_>) -> RequestProbe {
-    let (handle, probe) = probed_event_handle();
+    let (events, probe) = probed_event_handle();
+    let handle = port_on(&event_loop.ctx, events);
     event_loop.ctx.lua_event_handle = handle.clone();
-    event_loop.sessions[0].app.lua_event_handle = handle;
+    open_on(event_loop, 0, &handle);
     probe
+}
+
+/// A second session on the same handle.
+fn push_session(event_loop: &mut EventLoop<'_>) {
+    event_loop
+        .sessions
+        .push(test_runtime(model_named(OTHER_MODEL)));
+    event_loop.sessions[1].ctx.worker = event_loop.ctx.worker.clone();
+    let port = event_loop.ctx.lua_event_handle.clone();
+    open_on(event_loop, 1, &port);
 }
 
 fn view_events(probe: &RequestProbe) -> Vec<(String, Value)> {
@@ -246,9 +256,9 @@ fn view_event_handler_reads_matching_snapshot() {
                 "{first:?}"
             );
 
-            let app = &mut event_loop.sessions[0].app;
-            app.chats[0].cost = Some(CHAT_COST);
-            app.permissions.set_yolo(YOLO_ON);
+            let runtime = &mut event_loop.sessions[0];
+            runtime.app.chats[0].cost = Some(CHAT_COST);
+            runtime.handles.session.permissions.set_yolo(YOLO_ON);
             event_loop.mark_views_dirty();
             event_loop.publish_views();
             host.drain_tasks_for_test();
@@ -293,7 +303,7 @@ fn agent_view_fields_for_main_and_subagent() {
             json!({ "id": config.model.id.to_string(), "switch_queued": false })
         );
         assert_eq!(main["mode"]["id"], json!(BUILD_MODE));
-        assert_eq!(main["fast"], json!(config.fast));
+        assert_eq!(main["fast"], json!(config.settings.fast));
         assert_eq!(main["workflow"], json!(config.workflow));
         assert_eq!(
             main["context"],
@@ -325,16 +335,19 @@ fn session_view_fields_cover_outage_save_error_yolo_restricted() {
     with_event_loop(|event_loop| {
         let probe = probe_events(event_loop);
         event_loop
-            .handle_wake(Wake::Internal(InternalEvent::StorageStatus {
-                status: StoreStatus::Disconnected {
-                    since_ms: OUTAGE_SINCE_MS,
-                },
-                refusal: Some(REFUSAL.into()),
-            }))
+            .handle_wake(Wake::Ui(
+                0,
+                UiAction::Storage(StorageState {
+                    disconnected_since_ms: Some(OUTAGE_SINCE_MS),
+                    refusal: Some(REFUSAL.into()),
+                }),
+            ))
             .unwrap();
+        let session = &event_loop.sessions[0].handles.session;
+        let journal = session.manager.journal();
+        journal.set_checkpoint_error(Some(SAVE_ERROR.into()));
+        session.permissions.set_yolo(true);
         let app = &mut event_loop.sessions[0].app;
-        app.writer_warning = Some(SAVE_ERROR.into());
-        app.permissions.set_yolo(true);
         app.trust_question = Some(TrustQuestion {
             folder: CanonicalFolder::resolve(project.path()).unwrap(),
             present: vec![GatedFile::InitLua],
@@ -343,7 +356,7 @@ fn session_view_fields_cover_outage_save_error_yolo_restricted() {
         app.input_box
             .buffer
             .replace_text(BASH_INPUT, BASH_INPUT.len());
-        let cwd = app.git_branch.cwd().to_string_lossy().into_owned();
+        let cwd = app.focused_cwd().to_string_lossy().into_owned();
         let (_, root) = event_loop.sessions[0].handles.manager_and_root();
 
         let session = session_data(&publish(event_loop, &probe)).clone();
@@ -499,9 +512,7 @@ fn restoring_flip_publishes_view() {
 fn closed_session_fires_closed_view() {
     with_event_loop(|event_loop| {
         let probe = probe_events(event_loop);
-        event_loop
-            .sessions
-            .push(test_runtime(model_named(OTHER_MODEL)));
+        push_session(event_loop);
         publish(event_loop, &probe);
         let other = event_loop.sessions.remove(1);
         let (session, root) = (other.id().to_string(), other.handles.manager_and_root().1);
@@ -526,9 +537,7 @@ fn closed_session_fires_closed_view() {
 fn closed_session_reports_session_closed() {
     with_event_loop(|event_loop| {
         let probe = probe_events(event_loop);
-        event_loop
-            .sessions
-            .push(test_runtime(model_named(OTHER_MODEL)));
+        push_session(event_loop);
         publish(event_loop, &probe);
         let other = event_loop.sessions.remove(1);
         let (session, root) = (other.id().to_string(), other.handles.manager_and_root().1);
@@ -560,8 +569,8 @@ fn closed_chat_reports_chat_closed() {
     });
 }
 
-/// A runtime that takes over its session publishes under a new generation:
-/// the chat's view stays the same, yet its event fires again with the new
+/// A runtime that takes over its session brings agents of its own: the
+/// chat's view stays the same, yet its event fires again with the new
 /// runtime's agent reference.
 #[test]
 fn runtime_replacement_refreshes_agent_ref_event() {
@@ -569,12 +578,57 @@ fn runtime_replacement_refreshes_agent_ref_event() {
         let probe = probe_events(event_loop);
         publish(event_loop, &probe);
         assert!(publish(event_loop, &probe).is_empty());
-        let root = event_loop.sessions[0].handles.manager_and_root().1;
-
-        event_loop.sessions[0].generation += 1;
+        let current = &event_loop.sessions[0];
+        let root = current.handles.manager_and_root().1;
+        let seed = current_seed(current);
+        reopen(&event_loop.ctx, &mut event_loop.sessions[0], seed);
         let events = publish(event_loop, &probe);
 
         assert_eq!(kinds(&events), [AGENT_VIEW_CHANGED]);
         assert_eq!(events[0].1["agent"], json!(root.to_string()));
     });
+}
+
+/// The loop publishes nothing here: the worker follows the root's
+/// configuration by itself.
+#[test]
+fn a_new_provider_is_announced_without_the_loop() {
+    const WATCHER: &str = "provider_watcher";
+    const ITEM: &str = "announced";
+    let source = format!(
+        r#"makima.api.create_autocmd("ProviderChanged", {{ callback = function()
+            assert(makima.ui.bar.set("{ITEM}", {{ bar = "top", side = "left", order = 0, content = "x" }}))
+        end }})"#
+    );
+    let mut harness = RuntimeHarness::new();
+    harness._host.load_source(WATCHER, &source).unwrap();
+    let _loopback = harness.connect_loopback();
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            event_loop.publish_views();
+            let port = event_loop.ctx.lua_event_handle.clone();
+            port.sync().unwrap().recv_timeout(PUMP_TIMEOUT).unwrap();
+            assert!(bar_texts(host, WATCHER).is_empty());
+
+            let slot = Arc::clone(&event_loop.sessions[0].model_slot);
+            let current = slot.load();
+            let expected = PreparedProvider {
+                model: current.model.clone(),
+                provider: Arc::clone(&current.provider) as Arc<dyn Provider>,
+            };
+            let replacement = slot.track_model(PreparedProvider {
+                model: current.model.clone(),
+                provider: Arc::new(StubProvider),
+            });
+            let id = event_loop.sessions[0].id();
+            let sessions = event_loop.ctx.host();
+            sessions.refresh_model_for_test(id, expected, replacement);
+            let announced = poll_until(PUMP_TIMEOUT, || {
+                bar_texts(host, WATCHER).contains_key(ITEM).then_some(())
+            });
+            assert!(smol::block_on(announced).is_some());
+        },
+    );
 }

@@ -15,6 +15,7 @@ use crate::api::state::{PendingState, StateStore};
 use crate::api::store::{PendingStore, Store};
 use crate::api::timer::{PendingTimerStore, TimerStore};
 use crate::api::tool::{PendingRules, PendingTools};
+use crate::api::top::NotifyHandler;
 use crate::api::ui::bar::BarStore;
 use crate::api::ui::label::LabelPolicies;
 use crate::api::ui::toast::ToastStore;
@@ -88,6 +89,50 @@ pub(crate) fn release_keys(lua: &Lua, keys: impl IntoIterator<Item = RegistryKey
     }
 }
 
+/// A store a loading plugin changes at once, instead of staging in
+/// [`PluginRegistrations`]. The compiler does not notice a store missing from
+/// [`live_during_load!`]: a failed load would then leave its changes behind.
+/// The keys a method returns are released once the store is no longer borrowed.
+pub(crate) trait LiveDuringLoad: 'static {
+    /// Starts tracking what the copy of {plugin} at load {generation} changes.
+    fn begin_load(&mut self, _plugin: &Arc<str>, _generation: u64) {}
+
+    /// Undoes what the failed copy of {plugin} at load {generation} changed.
+    fn abort_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey>;
+
+    /// Drops what copies of {plugin} other than the one committing at
+    /// {generation} left.
+    fn commit_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey>;
+}
+
+fn release_from<S: LiveDuringLoad>(lua: &Lua, take: impl FnOnce(&mut S) -> Vec<RegistryKey>) {
+    let keys = lua
+        .app_data_mut::<S>()
+        .map(|mut store| take(&mut store))
+        .unwrap_or_default();
+    release_keys(lua, keys);
+}
+
+macro_rules! live_during_load {
+    ($($store:ty),+ $(,)?) => {
+        pub(crate) fn begin_live_load(lua: &Lua, plugin: &Arc<str>, generation: u64) {
+            $(if let Some(mut store) = lua.app_data_mut::<$store>() {
+                store.begin_load(plugin, generation);
+            })+
+        }
+
+        pub(crate) fn abort_live_load(lua: &Lua, plugin: &str, generation: u64) {
+            $(release_from::<$store>(lua, |store| store.abort_load(plugin, generation));)+
+        }
+
+        pub(crate) fn commit_live_load(lua: &Lua, plugin: &str, generation: u64) {
+            $(release_from::<$store>(lua, |store| store.commit_load(plugin, generation));)+
+        }
+    };
+}
+
+live_during_load!(BarStore, ToastStore, NotifyHandler);
+
 /// Everything one plugin load registers, held apart from the live stores
 /// until the load succeeds.
 #[derive(Clone)]
@@ -152,7 +197,7 @@ impl PluginRegistrations {
     pub(crate) fn discard(self, lua: &Lua) {
         lua.remove_app_data::<PendingSlotStore>();
         for tool in self.tools.lock_unpoisoned().drain(..) {
-            release_keys(lua, tool.into_keys());
+            release_keys(lua, tool.keys.into_keys());
         }
         let commands = std::mem::take(&mut *self.commands.lock_unpoisoned());
         release_keys(

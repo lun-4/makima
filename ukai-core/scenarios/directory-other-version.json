@@ -1,0 +1,29 @@
+{
+  "about": "machines of other versions get what this device carries of the directory, and nothing else",
+  "behaviour": ["enrol-5", "enrol-7"],
+  "over": "net",
+  "stored": {"key": "0707070707070707070707070707070707070707070707070707070707070707", "first": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://relay.example/", "machines": ["1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"]},
+  "steps": [
+    {"dial": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"},
+    {"link": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "up": "desk"},
+    {"on": "desk", "expect": {"type": "hello", "version": 2, "client_only": true, "secret": null}},
+    {"on": "desk", "say": {"type": "hello", "version": 3, "name": "desk", "secret": null, "contracts": {}, "client_only": false}},
+    {"on": "desk", "expect": {"type": "welcome"}},
+    {"on": "desk", "say": {"type": "welcome"}},
+    {"on": "desk", "say": {"type": "digest", "digest": []}},
+    {"on": "desk", "expect": {"type": "entries", "entries": []}},
+    {"on": "desk", "expect": {"type": "digest", "digest": []}},
+    {"on": "desk", "say": {"type": "entries", "entries": [{"payload": "{\"key\":{\"kind\":\"revocation\",\"node\":\"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22d\"},\"body\":{\"type\":\"revocation\",\"kept\":[],\"declined\":[]},\"stamp\":{\"wall_ms\":1798140592606,\"counter\":0},\"author\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"}", "signature": "00"}]}},
+    {"dial": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"},
+    {"link": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "up": "laptop"},
+    {"on": "laptop", "expect": {"type": "hello", "version": 2, "client_only": true, "secret": null}},
+    {"on": "laptop", "say": {"type": "hello", "version": 1, "name": "laptop", "secret": null, "contracts": {}, "client_only": false}},
+    {"on": "laptop", "expect": {"type": "welcome"}},
+    {"on": "laptop", "say": {"type": "welcome"}},
+    {"on": "laptop", "say": {"type": "digest", "digest": []}},
+    {"on": "laptop", "expect": {"type": "entries", "entries": [{"payload": "{\"key\":{\"kind\":\"revocation\",\"node\":\"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22d\"},\"body\":{\"type\":\"revocation\",\"kept\":[],\"declined\":[]},\"stamp\":{\"wall_ms\":1798140592606,\"counter\":0},\"author\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"}", "signature": "00"}]}},
+    {"on": "laptop", "expect": {"type": "digest", "digest": []}},
+    {"on": "laptop", "say": {"type": "entries", "entries": []}},
+    {"see": {"contact": {"state": "lost", "reason": {"has": "laptop has an older version of ukai: update makima there"}}}}
+  ]
+}

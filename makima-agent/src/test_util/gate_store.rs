@@ -4,11 +4,10 @@ use std::sync::{Arc, Mutex};
 use event_listener::EventListener;
 use makima_domain::LockExt;
 use makima_storage::session_lock::LockBeat;
-use makima_storage::sessions::SessionSummary;
 use makima_storage::store::{
-    AppendAck, CwdKey, HistoryEntry, JournalHead, LeaseToken, ListFilter, NewSession, RecordIn,
-    RecordPage, Setting, Store, StoreError, StoreStatus, TrustedFolder,
+    AppendAck, JournalHead, LeaseToken, NewSession, RecordIn, Store, StoreError, StoreStatus,
 };
+use makima_storage::store_methods;
 
 pub const STORE_CALL_ON_FORBIDDEN_THREAD: &str =
     "store call on a thread that must never block on the store";
@@ -101,7 +100,33 @@ impl GateStore {
     }
 }
 
+macro_rules! ungated {
+    ($($kind:ident $name:ident $args:tt -> $ok:ty;)*) => {
+        $(ungated_method! { $name $args -> $ok })*
+    };
+}
+
+/// The calls with a [`GateCall`] are written out below.
+macro_rules! ungated_method {
+    (publish_session $($rest:tt)*) => {};
+    (append $($rest:tt)*) => {};
+    (journal_head $($rest:tt)*) => {};
+    (claim $($rest:tt)*) => {};
+    (heartbeat $($rest:tt)*) => {};
+    (plugin_state_get $($rest:tt)*) => {};
+    (plugin_state_put $($rest:tt)*) => {};
+    (plugin_state_delete $($rest:tt)*) => {};
+    ($name:ident ($($arg:ident: $ty:ty),*) -> $ok:ty) => {
+        fn $name(&self, $($arg: $ty),*) -> Result<$ok, StoreError> {
+            check_thread();
+            self.inner.$name($($arg),*)
+        }
+    };
+}
+
 impl Store for GateStore {
+    store_methods!(ungated);
+
     fn publish_session(
         &self,
         lease: &LeaseToken,
@@ -132,76 +157,9 @@ impl Store for GateStore {
         self.max_write_bytes
     }
 
-    fn publish_stage(
-        &self,
-        lease: &LeaseToken,
-        session_id: &str,
-        base_ord: u64,
-        records: Vec<RecordIn>,
-    ) -> Result<(), StoreError> {
-        check_thread();
-        self.inner
-            .publish_stage(lease, session_id, base_ord, records)
-    }
-
-    fn rewrite_legacy_stage(
-        &self,
-        lease: &LeaseToken,
-        session_id: &str,
-        base_ord: u64,
-        records: Vec<RecordIn>,
-    ) -> Result<(), StoreError> {
-        check_thread();
-        self.inner
-            .rewrite_legacy_stage(lease, session_id, base_ord, records)
-    }
-
-    fn rewrite_legacy_commit(
-        &self,
-        lease: &LeaseToken,
-        session_id: &str,
-        expected_log_version: u32,
-        expected_next_ord: u64,
-        staged_count: u64,
-    ) -> Result<AppendAck, StoreError> {
-        check_thread();
-        self.inner.rewrite_legacy_commit(
-            lease,
-            session_id,
-            expected_log_version,
-            expected_next_ord,
-            staged_count,
-        )
-    }
-
     fn journal_head(&self, session_id: &str) -> Result<Option<JournalHead>, StoreError> {
         self.pass(GateCall::Head)?;
         self.inner.journal_head(session_id)
-    }
-
-    fn records(
-        &self,
-        session_id: &str,
-        after_ord: Option<u64>,
-        limit_bytes: usize,
-    ) -> Result<RecordPage, StoreError> {
-        check_thread();
-        self.inner.records(session_id, after_ord, limit_bytes)
-    }
-
-    fn list(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>, StoreError> {
-        check_thread();
-        self.inner.list(filter)
-    }
-
-    fn latest(&self, cwd: &CwdKey) -> Result<Option<String>, StoreError> {
-        check_thread();
-        self.inner.latest(cwd)
-    }
-
-    fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {
-        check_thread();
-        self.inner.delete_session(session_id, own)
     }
 
     fn claim(
@@ -217,80 +175,6 @@ impl Store for GateStore {
     fn heartbeat(&self, lease: &LeaseToken) -> Result<LockBeat, StoreError> {
         self.pass(GateCall::Heartbeat(&lease.session_id))?;
         self.inner.heartbeat(lease)
-    }
-
-    fn release(&self, lease: &LeaseToken) -> Result<(), StoreError> {
-        check_thread();
-        self.inner.release(lease)
-    }
-
-    fn open_elsewhere(
-        &self,
-        session_id: &str,
-        own: Option<&LeaseToken>,
-    ) -> Result<bool, StoreError> {
-        check_thread();
-        self.inner.open_elsewhere(session_id, own)
-    }
-
-    fn settings(&self, keys: &[String]) -> Result<Vec<Setting>, StoreError> {
-        check_thread();
-        self.inner.settings(keys)
-    }
-
-    fn put_settings(&self, expected: &[Setting], writes: &[Setting]) -> Result<bool, StoreError> {
-        check_thread();
-        self.inner.put_settings(expected, writes)
-    }
-
-    fn push_recent_model(&self, model: &str, max: usize) -> Result<Vec<String>, StoreError> {
-        check_thread();
-        self.inner.push_recent_model(model, max)
-    }
-
-    fn recent_models(&self, limit: usize) -> Result<Vec<String>, StoreError> {
-        check_thread();
-        self.inner.recent_models(limit)
-    }
-
-    fn push_input_history(&self, entry: &str, cap: usize) -> Result<u64, StoreError> {
-        check_thread();
-        self.inner.push_input_history(entry, cap)
-    }
-
-    fn input_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StoreError> {
-        check_thread();
-        self.inner.input_history(limit)
-    }
-
-    fn remove_input_history(&self, id: u64) -> Result<bool, StoreError> {
-        check_thread();
-        self.inner.remove_input_history(id)
-    }
-
-    fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError> {
-        check_thread();
-        self.inner.trusted_folders()
-    }
-
-    fn trust_folder(&self, path: &str, files: &[String]) -> Result<bool, StoreError> {
-        check_thread();
-        self.inner.trust_folder(path, files)
-    }
-
-    fn cover_trusted_file(&self, path: &str, file: &str) -> Result<bool, StoreError> {
-        check_thread();
-        self.inner.cover_trusted_file(path, file)
-    }
-
-    fn reject_folder(&self, path: &str) -> Result<bool, StoreError> {
-        check_thread();
-        self.inner.reject_folder(path)
-    }
-
-    fn forget_folder(&self, candidates: &[String]) -> Result<bool, StoreError> {
-        check_thread();
-        self.inner.forget_folder(candidates)
     }
 
     fn plugin_state_get(

@@ -32,14 +32,17 @@ pub(crate) use self::plugins::{
     LUA_MEMORY_LIMIT, LoadingPlugin, committed_plugin_generation, loading_plugin,
     loading_plugin_generation, loading_plugin_is, require_plugin_load,
 };
-pub(crate) use self::request::{Lane, Request, RequestLanes, RequestTx, SplashFrameRequest};
+pub(crate) use self::request::{
+    Lane, Request, RequestLanes, RequestTx, SplashFrameRequest, reply_to,
+};
 pub(crate) use self::task::{
-    DelegatedTool, TaskCell, TaskHandle, TaskScope, active_task, active_task_id, bind_plugin_owner,
-    calling_agent, command_depth, command_invocation, current_managed_turn, current_plugin,
-    delegated_tool, deny_delegated_registration, enqueue_async_task, enqueue_callback,
-    enqueue_close_callback, event_depth, in_delegated_tool, job_task_id, lock_cell, pinned_target,
-    register_cancel_hook, register_defer_close, register_defer_close_while, same_invocation,
-    tool_call_agent, validate_plugin_effect, with_jobs, with_task_bufs,
+    DelegatedTool, TaskCell, TaskHandle, TaskScope, act_for, acting_client, active_task,
+    active_task_id, bind_plugin_owner, calling_agent, command_depth, command_invocation,
+    current_managed_turn, current_plugin, delegated_tool, deny_delegated_registration,
+    enqueue_async_task, enqueue_callback, enqueue_close_callback, event_depth, in_delegated_tool,
+    job_task_id, lock_cell, pinned_target, register_cancel_hook, register_defer_close,
+    register_defer_close_while, same_invocation, tool_call_agent, validate_plugin_effect,
+    with_jobs, with_task_bufs,
 };
 pub(crate) use self::tool_call::strip_traceback;
 pub(crate) use self::worker::{LuaThread, SpawnConfig, spawn};
@@ -54,10 +57,9 @@ pub(crate) use self::commands::{
 pub(crate) mod test_util;
 pub(crate) use self::gate::{MutationGuard, under_inflight_slot, validate_fs_mutation};
 pub use self::restore::RestoreItem;
-pub(crate) use self::restore::{ClickFallback, RestoreReply};
+pub(crate) use self::restore::{ClickFallback, RestoreReply, RestoreSink};
 
 pub const COMMAND_HANDLER_UNAVAILABLE: &str = "command handler is unavailable";
-const INTERRUPT_DEADLINE_MSG: &str = "plugin interrupted: deadline exceeded";
 static NEXT_COMMAND_GENERATION: AtomicU64 = AtomicU64::new(1);
 const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const CANCELLED_MSG: &str = "cancelled";
@@ -71,14 +73,11 @@ pub const WARM_TOOL_CAP: usize = 32;
 pub(crate) fn next_command_generation() -> u64 {
     NEXT_COMMAND_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
-/// How long a doomed task may run without yielding before the watchdog
-/// kills it. Cleanup runs with the interrupt already armed; every yield
-/// renews the budget, while a loop that never yields dies within one grace.
-pub(crate) const KILL_GRACE: Duration = Duration::from_millis(500);
-/// Once the watchdog has left this much waiting out of one [`KILL_GRACE`], it
-/// counts all time again. It cannot tell a native call that waits from one that
-/// works, so without an end a loop of slow ones would hold the Lua thread for
-/// minutes. The host waits as long for a cancelled handler that parks.
+/// Once the watchdog has left this much waiting out of one
+/// [`KILL_GRACE`](luau_host::KILL_GRACE), it counts all time again. It cannot
+/// tell a native call that waits from one that works, so without an end a loop
+/// of slow ones would hold the Lua thread for minutes. The host waits as long
+/// for a cancelled handler that parks.
 const MAX_FORGIVEN_WAIT: Duration = async_task::CANCEL_ABANDON_AFTER;
 pub(crate) const ASYNC_RUN_DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
 /// Upper bound for `makima.timer.set` seconds values: `f64::MAX` seconds

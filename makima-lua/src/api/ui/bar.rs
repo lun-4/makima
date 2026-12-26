@@ -7,7 +7,6 @@ use std::fmt;
 use std::mem;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use makima_agent::{AgentId, SpanStyle};
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{FromLua, Function, Lua, RegistryKey, Result as LuaResult, Value as LuaValue};
@@ -18,12 +17,13 @@ use serde::{Deserialize, Deserializer};
 use super::buf::LuaStyle;
 use super::toast::registering_copy;
 use crate::api::agent::LuaAgentRef;
-use crate::api::registry::{PluginRegistry, release_keys};
+use crate::api::registry::{LiveDuringLoad, PluginRegistry, release_keys};
 use crate::api::timer::require_trusted_bar_authority;
 use crate::api::util::lua_serde::{
     error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected,
 };
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::published::Published;
 use crate::runtime::committed_plugin_generation;
 
 pub(crate) const ON_CLICK_TYPE_ERR: &str = "on_click: expected a function";
@@ -155,11 +155,14 @@ pub struct BarEntry {
 pub struct BarSnapshot {
     pub items: Vec<Arc<BarEntry>>,
     pub generation: u64,
+    /// The provider changed, and provider-scoped items may still show the
+    /// last one. They keep their row but are not drawn.
+    pub provider_stale: bool,
 }
 
 /// The frontend's end of the bar items.
 #[derive(Clone)]
-pub struct BarReader(Arc<ArcSwap<BarSnapshot>>);
+pub struct BarReader(pub(crate) Arc<Published<BarSnapshot>>);
 
 impl BarReader {
     pub fn empty() -> Self {
@@ -174,11 +177,11 @@ impl BarReader {
 }
 
 /// Publishing end of the bar items, owned by the Lua thread.
-pub(crate) struct BarWriter(Arc<ArcSwap<BarSnapshot>>);
+pub(crate) struct BarWriter(Arc<Published<BarSnapshot>>);
 
 impl BarWriter {
     pub(crate) fn new() -> (Self, BarReader) {
-        let snapshot = Arc::new(ArcSwap::from_pointee(BarSnapshot::default()));
+        let snapshot = Arc::<Published<_>>::default();
         (Self(Arc::clone(&snapshot)), BarReader(snapshot))
     }
 
@@ -188,7 +191,20 @@ impl BarWriter {
 
     pub(crate) fn publish(&self, items: Vec<Arc<BarEntry>>) {
         let generation = self.generation() + 1;
-        self.0.store(Arc::new(BarSnapshot { items, generation }));
+        self.0.store(BarSnapshot {
+            items,
+            generation,
+            provider_stale: false,
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn publish_stale(&self, items: Vec<Arc<BarEntry>>) {
+        self.0.store(BarSnapshot {
+            items,
+            generation: self.generation() + 1,
+            provider_stale: true,
+        });
     }
 }
 
@@ -366,6 +382,12 @@ impl BarStore {
         ids.dedup();
         ids
     }
+}
+
+impl LiveDuringLoad for BarStore {
+    fn begin_load(&mut self, plugin: &Arc<str>, generation: u64) {
+        self.loading.insert(Arc::clone(plugin), generation);
+    }
 
     /// Drops what the copy of {plugin} at load {generation} set and puts back
     /// the live copy's items it replaced or removed.
@@ -464,26 +486,6 @@ pub(crate) fn drop_session(lua: &Lua, session: &str, agents: &[AgentId]) {
             BarScope::Agent(agent) => agents.contains(agent),
         })
     });
-}
-
-/// Starts tracking what the copy of {plugin} at load {generation} changes,
-/// so a failed load can be undone.
-pub(crate) fn begin_load(lua: &Lua, plugin: &Arc<str>, generation: u64) {
-    if let Some(mut store) = lua.app_data_mut::<BarStore>() {
-        store.loading.insert(Arc::clone(plugin), generation);
-    }
-}
-
-/// Undoes what the failed copy of {plugin} at load {generation} did to the
-/// bar: its items go, with their click keys, and the live copy's come back.
-pub(crate) fn abort_load(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |store| store.abort_load(plugin, generation));
-}
-
-/// Drops the items of {plugin} that a copy older than the one committing at
-/// {generation} set, so a reload keeps only what the new copy shows.
-pub(crate) fn retire_older_copies(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |store| store.commit_load(plugin, generation));
 }
 
 /// The handle of {plugin}'s item {id}, while it shows.

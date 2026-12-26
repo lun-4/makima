@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::COMPACTION_FAILED;
-use crate::call_rows::{CallRows, ToolUse, restore_items};
+use crate::call_rows::{CallRows, ToolUse, drawn_by_tools};
 use crate::components::keybindings::key;
 use crate::components::messages::RowName;
 use crate::components::messages::labels::MessageLabels;
@@ -18,19 +18,20 @@ use crate::components::{DisplayMessage, DisplayRole, LabelOrigin};
 use crate::selection::Selection;
 #[cfg(test)]
 use crate::update::LatestVersion;
-use makima_agent::session::AnswerKey;
 use makima_agent::tools::WRITE_TOOL_NAME;
 use makima_agent::{
-    AgentEvent, AgentId, AgentRef, BufferSnapshot, CompactionStatus, Post, PostLevel, RetryInfo,
+    AgentEvent, AgentId, BufferSnapshot, CompactionStatus, Post, PostLevel, RetryInfo,
     ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId,
 };
-use makima_config::{ToolKey, ToolOutputLines, UiConfig};
+use makima_config::UiConfig;
 use makima_domain::id::MakimaId;
-use makima_lua::WinView;
+#[cfg(test)]
+use makima_lua::SplashLines;
+use makima_lua::{BodySink, ToolHeader};
+use makima_lua::{RestoreBatch, WinView};
 use makima_providers::{
     ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
 };
-#[cfg(test)]
 use makima_storage::calls::SavedCalls;
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
@@ -41,6 +42,8 @@ use crate::repaint::{Cadence, Dirty};
 use crate::theme::ThemesProvider;
 use std::time::SystemTime;
 
+/// The argument of the write tool that is the whole file.
+const CONTENT_ARGUMENT: &str = "content";
 pub(crate) const ERROR_TEXT: &str = "Error";
 pub(crate) const CANCELLED_TEXT: &str = "Cancelled";
 /// One notice per streak: a wedged model can spend twenty nudges, and twenty
@@ -92,14 +95,6 @@ pub enum ChatEventResult {
         already_displayed: bool,
     },
     Error(String),
-    PermissionRequest {
-        ask: AnswerKey,
-        tool: ToolKey,
-        scopes: Vec<String>,
-    },
-    AuthRequired {
-        ask: AnswerKey,
-    },
 }
 
 pub struct Chat {
@@ -123,11 +118,20 @@ pub struct Chat {
     compaction: Option<CompactionRow>,
 }
 
+/// The whole file that {done} wrote, `None` for a tool that changes a part.
+fn written_content(done: &ToolDoneEvent) -> Option<String> {
+    if &*done.tool != WRITE_TOOL_NAME {
+        return None;
+    }
+    let input = &done.run.as_ref()?.input;
+    input.get(CONTENT_ARGUMENT)?.as_str().map(str::to_owned)
+}
+
 impl Chat {
     pub(crate) fn new(
         name: String,
         ui_config: UiConfig,
-        lua_event_handle: makima_lua::EventHandle,
+        lua_event_handle: makima_lua::LuaPort,
         theme_provider: Arc<dyn ThemesProvider>,
     ) -> Self {
         Self {
@@ -166,12 +170,16 @@ impl Chat {
         self.pending_turn_usage = Some(usage);
     }
 
-    pub(crate) fn set_restore_channel(&mut self, event_tx: Option<makima_agent::EventSender>) {
-        self.messages_panel.set_restore_channel(event_tx);
+    pub(crate) fn set_body_sink(&mut self, sink: Option<BodySink>) {
+        self.messages_panel.set_body_sink(sink);
     }
 
-    pub(crate) fn set_restore_target(&mut self, target: Option<AgentRef>) {
-        self.messages_panel.set_restore_target(target);
+    pub(crate) fn set_restore_agent(&mut self, agent: Option<AgentId>) {
+        self.messages_panel.set_restore_agent(agent);
+    }
+
+    pub(crate) fn request_bodies(&self, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
+        self.messages_panel.request_bodies(calls, batch);
     }
 
     pub fn handle_event(&mut self, event: AgentEvent, plan_path: Option<&Path>) -> ChatEventResult {
@@ -192,14 +200,10 @@ impl Chat {
             AgentEvent::ToolExecutionStart { .. } => {}
             AgentEvent::ToolDone(e) => {
                 let plan_write = plan_path.filter(|pp| e.wrote_to(pp));
-                let is_full_write = &*e.tool == WRITE_TOOL_NAME;
+                let content = plan_write.and_then(|_| written_content(&e));
                 self.messages_panel.tool_done(*e);
                 if let Some(pp) = plan_write {
-                    let content = if is_full_write {
-                        std::fs::read_to_string(pp).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
+                    let content = content.unwrap_or_default();
                     self.messages_panel
                         .push(DisplayMessage::plan(content, pp.display().to_string()));
                 }
@@ -273,15 +277,11 @@ impl Chat {
                 self.messages_panel.flush();
                 return ChatEventResult::Error(message);
             }
-            AgentEvent::PermissionRequest {
-                ask, tool, scopes, ..
-            } => {
-                return ChatEventResult::PermissionRequest { ask, tool, scopes };
-            }
-            AgentEvent::Question { .. } => {}
-            AgentEvent::AuthRequired { ask } => {
-                return ChatEventResult::AuthRequired { ask };
-            }
+            // The app asks the user itself.
+            AgentEvent::PermissionRequest { .. }
+            | AgentEvent::PermissionWithdrawn { .. }
+            | AgentEvent::Question { .. }
+            | AgentEvent::AuthRequired { .. } => {}
             AgentEvent::ToolBodyCleared { call } => self.messages_panel.clear_tool_body(&call.id),
             AgentEvent::ToolSnapshot {
                 call,
@@ -317,7 +317,6 @@ impl Chat {
             | AgentEvent::SubagentHistory { .. }
             | AgentEvent::SubagentClosed
             | AgentEvent::ToolMoved { .. }
-            | AgentEvent::PermissionWithdrawn { .. }
             | AgentEvent::Post(_)
             | AgentEvent::StreamClosed => {}
             AgentEvent::LiveToolBuf { call, body } => {
@@ -422,17 +421,21 @@ impl Chat {
         }
     }
 
+    pub(crate) fn hide_splash(&mut self) {
+        self.messages_panel.hide_splash();
+    }
+
     pub fn take_splash_event(&mut self) -> Option<bool> {
         self.messages_panel.take_splash_event()
     }
 
     #[cfg(test)]
-    pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
+    pub fn splash_frame(&self) -> Option<&SplashLines> {
         self.messages_panel.splash_frame()
     }
 
     #[cfg(test)]
-    pub(crate) fn set_splash_frame(&mut self, frame: Option<makima_lua::SplashFrame>) {
+    pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
         self.messages_panel.set_splash_frame(frame);
     }
 
@@ -823,50 +826,71 @@ impl Chat {
     }
 }
 
+/// How finished calls are headed, by call id.
+#[derive(Clone, Default)]
+pub(crate) struct ToolHeadings(Arc<HashMap<String, ToolHeader>>);
+
+impl ToolHeadings {
+    pub(crate) fn extend(&mut self, headers: Vec<ToolHeader>) {
+        let known = Arc::make_mut(&mut self.0);
+        known.extend(
+            headers
+                .into_iter()
+                .map(|header| (header.id.clone(), header)),
+        );
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<&ToolHeader> {
+        self.0.get(id)
+    }
+
+    /// The calls in {messages}, and those of {saved} under them, without a
+    /// header.
+    pub(crate) fn missing(
+        &self,
+        messages: &[Message],
+        saved: &SavedCalls<ToolOutput>,
+    ) -> Vec<String> {
+        let blocks = messages.iter().flat_map(|message| &message.content);
+        let mut open: Vec<&str> = blocks
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut missing = Vec::new();
+        while let Some(id) = open.pop() {
+            open.extend(saved.children(id).map(|(child, _)| child));
+            if !self.0.contains_key(id) {
+                missing.push(id.to_owned());
+            }
+        }
+        missing
+    }
+}
+
 /// {posts} must all belong to the chat {messages} come from.
 #[cfg(test)]
 pub fn history_to_display(
     messages: &[Message],
     saved: &SavedCalls<ToolOutput>,
-    tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
-) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
-    history_to_display_with_target(
-        messages,
-        CallRows::finished(saved),
-        tool_output_lines,
-        posts,
-        None,
-        &[],
-    )
-}
-
-pub(crate) fn history_to_display_with_target(
-    messages: &[Message],
-    rows: CallRows<'_>,
-    tool_output_lines: &ToolOutputLines,
-    posts: &[&StoredPost],
-    state_target: Option<AgentRef>,
-    message_ids: &[MakimaId],
-) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
+) -> (Vec<DisplayMessage>, Vec<String>) {
     history_to_display_with_notes(
         messages,
-        rows,
-        tool_output_lines,
+        CallRows::finished(saved),
         posts,
-        state_target,
-        (message_ids, &HashMap::new()),
+        (&[], &HashMap::new()),
     )
 }
 
+/// The transcript, and the calls whose bodies plugins draw.
 pub(crate) fn history_to_display_with_notes(
     messages: &[Message],
     rows: CallRows<'_>,
-    tool_output_lines: &ToolOutputLines,
     posts: &[&StoredPost],
-    state_target: Option<AgentRef>,
     context: (&[MakimaId], &HashMap<MakimaId, String>),
-) -> (Vec<DisplayMessage>, Vec<makima_lua::RestoreItem>) {
+) -> (Vec<DisplayMessage>, Vec<String>) {
     let (message_ids, fork_notes) = context;
     let results = build_tool_results_map(messages);
     let mut display = Vec::new();
@@ -947,8 +971,8 @@ pub(crate) fn history_to_display_with_notes(
         }
     }
     push_posts_at(&mut display, posts, messages.len(), message_ids);
-    let items = restore_items(&display, *tool_output_lines, state_target.as_ref());
-    (display, items)
+    let bodies = drawn_by_tools(&display);
+    (display, bodies)
 }
 
 fn child_result_notice(message: &Message) -> Option<DisplayMessage> {
@@ -1096,9 +1120,10 @@ fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::call_rows::restore_item_for;
+    use crate::call_rows::is_drawn_by_tool;
     use crate::components::{IMAGE_PLACEHOLDER, ToolRole, ToolStatus};
     use crate::theme::InMemoryThemesProvider;
+    use makima_agent::ToolRun;
     use makima_agent::{
         AgentEvent, Post, PostLevel, TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent,
         TurnCompleteEvent,
@@ -1107,6 +1132,7 @@ mod tests {
     use makima_lua::test_support::EventHandleTestExt;
     use makima_providers::ImageMediaType;
     use makima_storage::calls::{CallEnd, CallOp, CallStart};
+    use serde_json::json;
     use test_case::test_case;
 
     const IMAGE_DATA: &str = "dGVzdA==";
@@ -1128,9 +1154,7 @@ mod tests {
         let (display, _) = history_to_display_with_notes(
             &messages,
             CallRows::finished(&empty_outputs()),
-            &ToolOutputLines::default(),
             &[],
-            None,
             (&[first, note], &notes),
         );
         assert_eq!(display.len(), 3);
@@ -1148,7 +1172,7 @@ mod tests {
         Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         )
     }
@@ -1199,7 +1223,6 @@ mod tests {
                 assistant,
             ],
             &empty_outputs(),
-            &ToolOutputLines::default(),
             &[],
         );
         assert_eq!(display.len(), 2);
@@ -1334,7 +1357,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
         chat.handle_event(tool_start("t1", "bash"), None);
@@ -1349,27 +1372,30 @@ mod tests {
 
     #[test]
     fn plan_write_renders_file_content() {
+        const PLAN: &str = "# My Plan\n\n- Step 1";
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
-        let dir = tempfile::tempdir().unwrap();
-        let plan_path = dir.path().join("plan.md");
-        std::fs::write(&plan_path, "# My Plan\n\n- Step 1").unwrap();
-        let plan_str = plan_path.to_str().unwrap();
+        // The file is the worker's, so there is none here.
+        let plan_path = Path::new("/plans/123.md");
+        chat.handle_event(tool_start("w1", "write"), Some(plan_path));
+        let (output, wp) = write_output("/plans/123.md");
+        let AgentEvent::ToolDone(mut done) = tool_done_with_written_path("w1", "write", output, wp)
+        else {
+            unreachable!();
+        };
+        done.run = Some(ToolRun {
+            input: Arc::new(json!({ "path": plan_path, "content": PLAN })),
+            duration: Duration::ZERO,
+        });
 
-        chat.handle_event(tool_start("w1", "write"), Some(plan_path.as_path()));
-        let (output, wp) = write_output(plan_str);
-        chat.handle_event(
-            tool_done_with_written_path("w1", "write", output, wp),
-            Some(plan_path.as_path()),
-        );
+        chat.handle_event(AgentEvent::ToolDone(done), Some(plan_path));
 
         assert!(chat.last_message_is_plan());
-        let last = chat.last_message_text();
-        assert!(last.contains("# My Plan"));
+        assert!(chat.last_message_text().contains(PLAN));
     }
 
     #[test]
@@ -1377,7 +1403,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
         let plan_path = Path::new("/plans/123.md");
@@ -1395,7 +1421,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1423,7 +1449,7 @@ mod tests {
             ..Default::default()
         }];
         assert!(
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[])
+            history_to_display(&msgs, &empty_outputs(), &[])
                 .0
                 .is_empty()
         );
@@ -1461,13 +1487,11 @@ mod tests {
                 agent: Some(agent_id.to_string()),
             },
         };
-        let display = history_to_display_with_target(
+        let display = history_to_display_with_notes(
             &msgs,
             CallRows::finished(&empty_outputs()),
-            &ToolOutputLines::default(),
             &[&post],
-            None,
-            &message_ids,
+            (&message_ids, &HashMap::new()),
         )
         .0;
         if after_message > message_ids.len() {
@@ -1512,13 +1536,11 @@ mod tests {
             observation,
             Message::user(REPLY_TEXT.into()),
         ];
-        let display = history_to_display_with_target(
+        let display = history_to_display_with_notes(
             &messages,
             CallRows::finished(&empty_outputs()),
-            &ToolOutputLines::default(),
             &[&post],
-            None,
-            &[post.after_message.unwrap()],
+            (&[post.after_message.unwrap()], &HashMap::new()),
         )
         .0;
         assert_eq!(display.len(), 4);
@@ -1566,14 +1588,9 @@ mod tests {
             ..Message::observation(format!("{DELIVERY_HEADER}\n{payload}"))
         };
         assert!(
-            history_to_display(
-                &[observation],
-                &empty_outputs(),
-                &ToolOutputLines::default(),
-                &[]
-            )
-            .0
-            .is_empty()
+            history_to_display(&[observation], &empty_outputs(), &[])
+                .0
+                .is_empty()
         );
     }
 
@@ -1589,8 +1606,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 1);
         assert_eq!(display[0].role, DisplayRole::Assistant);
         assert_eq!(display[0].text, "I will fix it");
@@ -1629,8 +1645,7 @@ mod tests {
             "output",
             is_error,
         );
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 1);
         assert!(matches!(&display[0].role, DisplayRole::Tool(t) if t.status == expected));
     }
@@ -1690,8 +1705,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 4);
         assert_eq!(display[0].role, DisplayRole::User);
         assert_eq!(display[1].role, DisplayRole::Assistant);
@@ -1740,7 +1754,7 @@ mod tests {
             let msgs = tool_use_pair(tool_name, input_json, "ok", false);
             let mut outputs = empty_outputs();
             outputs.insert_output("t1", output);
-            let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default(), &[]).0;
+            let display = history_to_display(&msgs, &outputs, &[]).0;
             assert_eq!(
                 std::mem::discriminant(display[0].tool_output.as_deref().unwrap()),
                 discriminant,
@@ -1759,8 +1773,7 @@ mod tests {
             &joined,
             false,
         );
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         let line_count = display[0].text.lines().count();
         assert!(
             line_count < long_output.len(),
@@ -1776,8 +1789,7 @@ mod tests {
             "1: fn main() {}",
             false,
         );
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         let output = display[0].tool_output.as_deref().unwrap();
         assert_eq!(output.as_text(), "1: fn main() {}");
     }
@@ -1795,7 +1807,7 @@ mod tests {
             ..TEXT.into()
         };
         saved.insert_output("t1", ToolOutput::Plain(output));
-        let display = history_to_display(&msgs, &saved, &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &saved, &[]).0;
         assert!(display[0].calls.is_empty());
         assert_eq!(display[0].tool_output.as_ref().unwrap().as_text(), TEXT);
         assert!(!display[0].cut_short);
@@ -1830,7 +1842,7 @@ mod tests {
                 saved.apply(ended, CallOp::Ended(CallEnd::of(output)));
             }
         }
-        let display = history_to_display(&msgs, &saved, &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &saved, &[]).0;
         let said = |msg: &DisplayMessage| msg.tool_output.as_ref().unwrap().as_text();
         let rows: Vec<_> = display
             .iter()
@@ -1859,8 +1871,7 @@ mod tests {
             ],
             ..Default::default()
         }];
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 2);
         assert_eq!(display[0].role, DisplayRole::Thinking);
         assert_eq!(display[0].text, "reasoning");
@@ -1886,8 +1897,7 @@ mod tests {
             ],
             ..Default::default()
         }];
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 3);
         assert_eq!(display[0].role, DisplayRole::Thinking);
         assert_eq!(display[0].text, "first");
@@ -1911,64 +1921,9 @@ mod tests {
         msg
     }
 
-    const RESTORE_THEME_GEN: u64 = 7;
-
-    #[test]
-    fn history_and_rebake_restore_items_keep_explicit_agent_target() {
-        let manager = makima_agent::AgentManagerHandle::new(Default::default()).unwrap();
-        let agent = AgentId::generate();
-        let target = manager.reference(agent);
-        let messages = tool_use_pair(
-            "bash",
-            serde_json::json!({"command": "echo"}),
-            RESTORE_OUTPUT,
-            false,
-        );
-        let (_, items) = history_to_display_with_target(
-            &messages,
-            CallRows::finished(&empty_outputs()),
-            &ToolOutputLines::default(),
-            &[],
-            Some(target.clone()),
-            &[],
-        );
-        let captured = items[0].state_target.as_ref().unwrap();
-        assert_eq!(captured.id(), agent);
-        assert!(captured.same_manager(&target));
-        let message = tool_msg_with_input("bash");
-        let rebaked = restore_item_for(
-            &message,
-            ToolOutputLines::default(),
-            Some(RESTORE_THEME_GEN),
-            Some(target.clone()),
-        )
-        .unwrap();
-        let captured = rebaked.state_target.unwrap();
-        assert_eq!(captured.id(), agent);
-        assert!(captured.same_manager(&target));
-    }
-
-    #[test]
-    fn restore_item_for_round_trips_fields() {
-        let msg = tool_msg_with_input("bash");
-        let item = restore_item_for(
-            &msg,
-            ToolOutputLines::default(),
-            Some(RESTORE_THEME_GEN),
-            None,
-        )
-        .expect("tool message with input and output must produce a RestoreItem");
-        assert_eq!(&*item.tool, "bash");
-        assert_eq!(item.tool_use_id, "t1");
-        assert!(!item.is_error);
-        assert_eq!(item.output, RESTORE_OUTPUT);
-        assert_eq!(item.theme_gen, Some(RESTORE_THEME_GEN));
-        assert_eq!(item.input, serde_json::json!({ "q": "bash" }));
-    }
-
-    #[test_case(edit_output("a"), true ; "rust_draws_a_diff")]
-    #[test_case(ToolOutput::Plain("edited a".into()), false ; "lua_draws_text")]
-    fn only_text_is_drawn_again_by_its_tool(output: ToolOutput, header_only: bool) {
+    #[test_case(edit_output("a") ; "a_diff_for_its_header")]
+    #[test_case(ToolOutput::Plain("edited a".into()) ; "text")]
+    fn the_tool_draws_a_finished_call_again(output: ToolOutput) {
         let msgs = tool_use_pair(
             "edit",
             serde_json::json!({"path": "a", "old_string": "x", "new_string": "y"}),
@@ -1977,25 +1932,22 @@ mod tests {
         );
         let mut outputs = empty_outputs();
         outputs.insert_output("t1", output);
-        let (_, items) = history_to_display(&msgs, &outputs, &ToolOutputLines::default(), &[]);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].header_only, header_only);
+        let (_, items) = history_to_display(&msgs, &outputs, &[]);
+        assert_eq!(items, ["t1"]);
     }
 
     #[test]
     fn restore_item_for_returns_none_when_data_missing() {
-        let tol = ToolOutputLines::default();
-
         let plain = DisplayMessage::new(DisplayRole::Assistant, "hi".into());
-        assert!(restore_item_for(&plain, tol, Some(RESTORE_THEME_GEN), None).is_none());
+        assert!(!is_drawn_by_tool(&plain));
 
         let mut no_input = tool_msg_with_input("bash");
         no_input.tool_raw_input = None;
-        assert!(restore_item_for(&no_input, tol, Some(RESTORE_THEME_GEN), None).is_none());
+        assert!(!is_drawn_by_tool(&no_input));
 
         let mut no_output = tool_msg_with_input("bash");
         no_output.tool_output = None;
-        assert!(restore_item_for(&no_output, tol, Some(RESTORE_THEME_GEN), None).is_none());
+        assert!(!is_drawn_by_tool(&no_output));
     }
 
     #[test]
@@ -2003,7 +1955,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
 
@@ -2058,7 +2010,7 @@ mod tests {
         let mut chat = Chat::new(
             "Main".into(),
             UiConfig::default(),
-            makima_lua::EventHandle::disconnected_for_test(),
+            makima_lua::LuaPort::disconnected_for_test(),
             Arc::new(InMemoryThemesProvider::bundled()),
         );
 

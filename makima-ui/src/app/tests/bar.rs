@@ -4,9 +4,7 @@ use crate::components::split_layout::MIN_CHAT_ROWS;
 use makima_agent::SpanStyle;
 use makima_agent::actor::{ConfigChange, ConfigPatch};
 use makima_domain::ThinkingLevels;
-use makima_lua::test_support::{
-    BarWriterHandle, RequestProbe, bar_writer_pair, probed_event_handle,
-};
+use makima_lua::test_support::{BarWriterHandle, RequestProbe, bar_writer_pair, probed_port};
 use makima_lua::{BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -103,7 +101,7 @@ fn clickable(handle: u32, content: &str, scope: BarScope) -> BarEntry {
 
 /// An app that reports bar clicks to the probe, showing {items}.
 fn probed_bar_app(items: Vec<BarEntry>) -> (App, RequestProbe) {
-    let (handle, probe) = probed_event_handle();
+    let (handle, probe) = probed_port();
     let mut app = build_app_with_handle(StateDir::from_path(env::temp_dir()), None, handle);
     bind_root(&mut app, parked_root());
     show_bar(&mut app, items);
@@ -398,16 +396,16 @@ fn spinner_claims_cadence_only_when_visible() {
 
     let mut provider_scoped = spinner(BarScope::Global);
     provider_scoped.item.provider_scoped = true;
-    writer.publish(vec![provider_scoped]);
+    writer.publish_stale(vec![provider_scoped.clone()]);
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
-    app.suppress_provider_items.store(true, Ordering::Release);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(
         owed_frame(&app),
         Cadence::IDLE.paint(),
         "a suppressed spinner"
     );
-    app.suppress_provider_items.store(false, Ordering::Release);
+    writer.publish(vec![provider_scoped]);
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(owed_frame(&app), Cadence::SPINNER.paint());
 }

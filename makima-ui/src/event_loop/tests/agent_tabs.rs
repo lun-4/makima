@@ -3,22 +3,24 @@
 use std::cell::Cell;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use makima_agent::session::AnswerRouter;
-use makima_agent::{ActorWorkIdentity, ActorWorkKind, AgentRef, plan_state};
+use makima_agent::{AgentRef, plan_state};
 use makima_config::ToolKey;
 use makima_lua::orchestration::OrchestrationServices;
 use makima_lua::session_snapshot::STATUS_NEEDS_INPUT;
 use makima_lua::test_support::PluginHostTestExt;
-use makima_lua::{FloatConfig, Split, WinCommand, WinEvent};
+use makima_lua::{
+    AnswerKey, AskNews, Asked, AskedFor, Asker, FloatConfig, PickerConfig, PickerItemSpec,
+    PickerResult, Split, WinCommand, WinEvent,
+};
 use makima_providers::StopReason;
 use test_case::test_case;
 
 use super::bars::{draw_sized, load_builtins, publish, row};
 use super::input_history::send_elsewhere;
 use super::views::spawn_child_chat;
-use super::windows::{click, slash, start_background_command};
+use super::windows::click;
 use super::*;
-use crate::app::{App, RESTORE_IN_PROGRESS};
+use crate::app::App;
 use crate::components::key;
 use crate::event_loop::input::ENTER_PAUSE;
 use crate::input::InputReader;
@@ -98,15 +100,17 @@ impl Provider for CallsOnce {
 fn with_tabs(
     count: usize,
     plugins: &[&str],
-    prepare: impl FnOnce(&mut SpawnCtx),
+    prepare: impl FnOnce(&mut RuntimeHarness),
     test: impl FnOnce(&mut EventLoop<'_>, &PluginHost, &flume::Receiver<UiAction>),
 ) {
     let mut harness = RuntimeHarness::new();
     load_builtins(&mut harness, plugins);
+    prepare(&mut harness);
+    let loopback = harness.connect_loopback();
     let keymaps = harness._host.keymap_reader();
     let ctx = harness.ctx.as_mut().unwrap();
     ctx.keymap_reader = keymaps;
-    prepare(ctx);
+    ctx.worker = WorkerLink::unattached(loopback.actions());
     let others = Cell::new(Vec::new());
     run_event_loop_with_host(
         harness,
@@ -124,10 +128,10 @@ fn with_tabs(
                 runtime.app.wait_for_stored_state();
             }
             host.event_handle()
-                .install_orchestration_services(event_loop.orchestration.clone());
+                .install_orchestration_services(event_loop.ctx.orchestration.clone());
             host.wait_for_worker_barrier_for_test();
             event_loop.sync_orchestration();
-            test(event_loop, host, &host.ui_action_rx());
+            test(event_loop, host, &loopback.actions());
         },
     );
 }
@@ -149,17 +153,29 @@ fn with_agents(
     with_tabs(
         count,
         plugins,
-        |ctx| {
-            let provider = Arc::new(CallsOnce {
-                tool,
-                input,
-                answers,
+        |harness| {
+            harness.change_host(|ctx| {
+                let provider = Arc::new(CallsOnce {
+                    tool,
+                    input,
+                    answers,
+                });
+                let model = ctx.model_slot.load().model.clone();
+                ctx.model_slot = ProviderSlot::new(model, provider).0;
             });
-            let model = ctx.model_slot.load().model.clone();
-            ctx.model_slot = ProviderSlot::new(model, provider).0;
         },
         |event_loop, host, actions| test(event_loop, host, actions, &answered),
     );
+}
+
+/// What a plugin asks of the loop next. The worker also tells how it stands.
+fn next_action(actions: &flume::Receiver<UiAction>) -> UiAction {
+    loop {
+        match actions.recv_timeout(PUMP_TIMEOUT).unwrap() {
+            UiAction::Storage(_) | UiAction::Handover(_) => {}
+            action => return action,
+        }
+    }
 }
 
 fn serve_until(
@@ -171,20 +187,15 @@ fn serve_until(
     while !done(event_loop) {
         assert!(Instant::now() < deadline, "it never happened");
         for action in actions.try_iter() {
-            event_loop.render(action);
+            render(event_loop, action);
         }
         pump_until(event_loop, |_| true);
     }
 }
 
 /// Runs turns of the real loop, without the paint, until {done} holds after
-/// one. {actions} is what the plugins ask of it.
-fn turn_until(
-    event_loop: &mut EventLoop<'_>,
-    actions: &flume::Receiver<UiAction>,
-    mut done: impl FnMut(&mut EventLoop<'_>) -> bool,
-) {
-    event_loop.ui_action_rx = actions.clone();
+/// one.
+fn turn_until(event_loop: &mut EventLoop<'_>, mut done: impl FnMut(&mut EventLoop<'_>) -> bool) {
     let (_keyboard, input) = flume::unbounded();
     event_loop.input = InputReader::from_receiver(input);
     let deadline = Instant::now() + PUMP_TIMEOUT;
@@ -227,6 +238,18 @@ fn status(event_loop: &EventLoop<'_>, tab: usize) -> String {
 fn root(event_loop: &EventLoop<'_>, tab: usize) -> AgentRef {
     let (manager, root) = event_loop.sessions[tab].handles.manager_and_root();
     manager.lookup(root).unwrap()
+}
+
+fn asker(event_loop: &EventLoop<'_>, tab: usize) -> Asker {
+    Asker {
+        session_id: Some(event_loop.sessions[tab].id()),
+        agent: root(event_loop, tab).id(),
+    }
+}
+
+/// Hands the loop {action} as the worker of the tab on screen does.
+fn render(event_loop: &mut EventLoop<'_>, action: UiAction) {
+    event_loop.render_in(event_loop.focused, action);
 }
 
 fn question(prompt: &str) -> serde_json::Value {
@@ -307,7 +330,7 @@ fn a_question_held_back_by_typing_is_announced_from_the_background() {
 /// The two ends of a window that its plugin holds. The window closes with them.
 struct PluginWindow {
     events: flume::Receiver<WinEvent>,
-    _commands: flume::Sender<WinCommand>,
+    commands: flume::Sender<WinCommand>,
 }
 
 impl PluginWindow {
@@ -326,18 +349,52 @@ impl PluginWindow {
 fn open_window(event_loop: &mut EventLoop<'_>, tab: usize, config: FloatConfig) -> PluginWindow {
     let (event_tx, events) = flume::unbounded();
     let (commands, cmd_rx) = flume::unbounded();
-    event_loop.render(UiAction::OpenWin {
-        target: Some(root(event_loop, tab)),
+    let window = UiAction::OpenWin {
+        asker: Some(asker(event_loop, tab)),
         buf: Arc::new(makima_agent::SharedBuf::new()),
         config,
         focus: true,
         event_tx,
         cmd_rx,
+    };
+    render(event_loop, window);
+    PluginWindow { events, commands }
+}
+
+/// A plugin closes its window and opens a list. Both arrive after the windows
+/// were looked at, and the user presses a key as soon as the list is drawn.
+#[test]
+fn a_list_has_the_first_key_when_a_window_closed_before_it() {
+    const ITEMS: [&str; 2] = ["alpha", "beta"];
+    with_event_loop(|event_loop| {
+        let window = open_window(event_loop, 0, FloatConfig::default());
+        let _ = event_loop.tick();
+        window.commands.send(WinCommand::Close).unwrap();
+        let (reply_tx, reply) = flume::bounded(1);
+        let items = ITEMS.map(|label| PickerItemSpec {
+            label: label.into(),
+            ..Default::default()
+        });
+        render(
+            event_loop,
+            UiAction::OpenListPicker {
+                asker: None,
+                id: 1,
+                items: items.into(),
+                config: PickerConfig::default(),
+                reply_tx,
+            },
+        );
+        event_loop.paint().unwrap();
+
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            event_loop.handle_input(Event::Key(key(code)));
+            let _ = event_loop.tick();
+        }
+
+        assert_eq!(window.keys(), Vec::<String>::new());
+        assert_eq!(reply.try_recv(), Ok(PickerResult::Choice(1)));
     });
-    PluginWindow {
-        events,
-        _commands: commands,
-    }
 }
 
 fn ask(event_loop: &mut EventLoop<'_>) -> PluginWindow {
@@ -367,7 +424,8 @@ fn let_the_pause_pass(event_loop: &mut EventLoop<'_>) {
     }
 }
 
-fn read_the_screen(event_loop: &mut EventLoop<'_>) {
+/// Until an Enter answers what is on screen.
+pub(super) fn read_the_screen(event_loop: &mut EventLoop<'_>) {
     event_loop.paint().unwrap();
     let_the_pause_pass(event_loop);
 }
@@ -541,34 +599,31 @@ fn a_second_enter_in_a_list_above_a_question_does_not_answer() {
         1,
         &["sessions"],
         |_| {},
-        |event_loop, _, actions| {
+        |event_loop, _, _| {
             press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
-            turn_until(event_loop, actions, |event_loop| {
-                lists_sessions(event_loop, 0)
-            });
+            turn_until(event_loop, |event_loop| lists_sessions(event_loop, 0));
             event_loop.sessions[0].app.forget_last_input();
             let question = ask_while_idle(event_loop);
             assert!(!event_loop.sessions[0].app.question_active());
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
-            turn_until(event_loop, actions, |event_loop| {
-                !lists_sessions(event_loop, 0)
-            });
+            turn_until(event_loop, |event_loop| !lists_sessions(event_loop, 0));
             only_an_enter_after_the_pause_answers(event_loop, &question);
         },
     );
 }
 
 fn go_to_the_previous_chat(event_loop: &mut EventLoop<'_>) {
-    event_loop.render(UiAction::Builtin {
-        target: None,
+    let action = UiAction::Builtin {
+        asker: None,
         action: BuiltinAction::PrevChat,
         anchor: None,
-    });
+    };
+    render(event_loop, action);
 }
 
 fn open_the_chat_of_the_main_agent(event_loop: &mut EventLoop<'_>) {
     let main = root(event_loop, 0).id();
-    event_loop.render(UiAction::FocusAgent(main));
+    render(event_loop, UiAction::FocusAgent(main));
 }
 
 /// The question is on screen in every chat of its tab.
@@ -600,21 +655,16 @@ fn keep_typing(event_loop: &mut EventLoop<'_>) {
 /// typing, and has {close} close it.
 fn close_the_session_list_over_a_held_question(
     event_loop: &mut EventLoop<'_>,
-    actions: &flume::Receiver<UiAction>,
     close: fn(&mut EventLoop<'_>),
 ) -> PluginWindow {
     press(event_loop, KeyCode::Char('n'), KeyModifiers::NONE);
     keep_typing(event_loop);
     let question = ask(event_loop);
     press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
-    turn_until(event_loop, actions, |event_loop| {
-        lists_sessions(event_loop, 0)
-    });
+    turn_until(event_loop, |event_loop| lists_sessions(event_loop, 0));
     close(event_loop);
     keep_typing(event_loop);
-    turn_until(event_loop, actions, |event_loop| {
-        !lists_sessions(event_loop, 0)
-    });
+    turn_until(event_loop, |event_loop| !lists_sessions(event_loop, 0));
     assert!(!event_loop.sessions[0].app.question_active());
     question
 }
@@ -625,11 +675,10 @@ fn a_held_question_does_not_take_the_keys_of_a_closed_session_list() {
         1,
         &["sessions"],
         |_| {},
-        |event_loop, _, actions| {
-            let question =
-                close_the_session_list_over_a_held_question(event_loop, actions, |event_loop| {
-                    press(event_loop, KeyCode::Esc, KeyModifiers::NONE);
-                });
+        |event_loop, _, _| {
+            let question = close_the_session_list_over_a_held_question(event_loop, |event_loop| {
+                press(event_loop, KeyCode::Esc, KeyModifiers::NONE);
+            });
             press(event_loop, KeyCode::Char('o'), KeyModifiers::NONE);
             assert!(question.keys().is_empty());
             assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), "no");
@@ -648,16 +697,14 @@ fn a_held_question_gets_no_enter_after_a_round_trip_through_the_session_list() {
         2,
         &["sessions"],
         |_| {},
-        |event_loop, _, actions| {
+        |event_loop, _, _| {
             let question =
-                close_the_session_list_over_a_held_question(event_loop, actions, pick_the_next_tab);
+                close_the_session_list_over_a_held_question(event_loop, pick_the_next_tab);
             assert_eq!(event_loop.focused, 1);
             press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
-            turn_until(event_loop, actions, |event_loop| {
-                lists_sessions(event_loop, 1)
-            });
+            turn_until(event_loop, |event_loop| lists_sessions(event_loop, 1));
             pick_the_next_tab(event_loop);
-            turn_until(event_loop, actions, |event_loop| event_loop.focused == 0);
+            turn_until(event_loop, |event_loop| event_loop.focused == 0);
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
             assert!(question.keys().is_empty());
         },
@@ -709,6 +756,52 @@ fn a_click_answers_a_question_right_after_a_switch() {
     );
 }
 
+/// The main agent of the first tab asks for {question}, not in a window.
+fn asks(event_loop: &mut EventLoop<'_>, question: AskedFor) {
+    let key = AnswerKey {
+        agent_id: root(event_loop, 0).id(),
+        ask_id: MakimaId::generate(),
+    };
+    let asked = Asked {
+        key,
+        subagent: None,
+        question,
+    };
+    event_loop.handle_ask(0, AskNews::Asked(Box::new(asked)));
+}
+
+/// The form of the `question` tool is not a window.
+#[test]
+fn each_question_of_the_tool_takes_an_enter_after_its_own_pause() {
+    with_tabs(
+        1,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            read_the_screen(event_loop);
+            for prompt in PROMPTS {
+                asks(
+                    event_loop,
+                    AskedFor::Answers(question(prompt)["questions"].take()),
+                );
+            }
+            for prompt in PROMPTS {
+                let _ = event_loop.tick();
+                press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(shows(&mut event_loop.sessions[0].app, prompt), "{prompt}");
+
+                draw_and_stop_the_clock(event_loop);
+                press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(shows(&mut event_loop.sessions[0].app, prompt), "{prompt}");
+
+                read_the_screen(event_loop);
+                press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(!shows(&mut event_loop.sessions[0].app, prompt), "{prompt}");
+            }
+        },
+    );
+}
+
 #[test]
 fn a_permission_prompt_takes_its_keys_right_after_a_switch() {
     with_tabs(
@@ -718,24 +811,11 @@ fn a_permission_prompt_takes_its_keys_right_after_a_switch() {
         |event_loop, _, _| {
             event_loop.set_focused(1);
             read_the_screen(event_loop);
-            let agent = root(event_loop, 0).id();
-            let request = Envelope {
-                event: AgentEvent::PermissionRequest {
-                    call: "call".into(),
-                    ask: AnswerRouter::default().register(agent).key(),
-                    called: LATE_TOOL.into(),
-                    input: Default::default(),
-                    tool: ToolKey::native(LATE_TOOL),
-                    scopes: Vec::new(),
-                },
-                subagent: None,
-                identity: Some(ActorWorkIdentity::new(
-                    agent,
-                    ActorWorkKind::Control { operation_id: 0 },
-                    event_loop.sessions[0].app.run_id,
-                )),
+            let permission = AskedFor::Permission {
+                tool: ToolKey::native(LATE_TOOL),
+                scopes: Vec::new(),
             };
-            event_loop.handle_agent(0, Box::new(request));
+            asks(event_loop, permission);
             event_loop.set_focused(0);
             event_loop.paint().unwrap();
 
@@ -770,11 +850,9 @@ fn a_second_enter_in_the_session_list_does_not_answer() {
             });
             read_the_screen(event_loop);
             press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
-            turn_until(event_loop, actions, |event_loop| {
-                lists_sessions(event_loop, 1)
-            });
+            turn_until(event_loop, |event_loop| lists_sessions(event_loop, 1));
             pick_the_next_tab(event_loop);
-            turn_until(event_loop, actions, |event_loop| event_loop.focused == 0);
+            turn_until(event_loop, |event_loop| event_loop.focused == 0);
 
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
             press(event_loop, KeyCode::Down, KeyModifiers::NONE);
@@ -805,6 +883,31 @@ fn write_plan(event_loop: &mut EventLoop<'_>, tab: usize, plan: &str) {
     let path = plan_path().unwrap();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, plan).unwrap();
+    let agent = agent.id();
+    pump_until(event_loop, |event_loop| {
+        let config = event_loop.sessions[tab].app.agent_config(agent);
+        config.is_some_and(|config| config.plan_path().is_some())
+    });
+}
+
+/// {plan} is in the chat that {turn} brings to the front, not in the one there
+/// now.
+fn shows_only_in(
+    event_loop: &mut EventLoop<'_>,
+    actions: &flume::Receiver<UiAction>,
+    turn: BuiltinAction,
+    plan: &str,
+) {
+    serve_until(event_loop, actions, |event_loop| {
+        let chats = event_loop.sessions[0].app.chats.iter();
+        let mut messages = chats.flat_map(|chat| chat.messages());
+        messages.any(|message| message.text.contains(plan))
+    });
+    let app = &mut event_loop.sessions[0].app;
+    assert_eq!(app.last_notice(), None);
+    assert!(!shows(app, plan));
+    app.run_builtin(turn);
+    assert!(shows(app, plan));
 }
 
 #[test]
@@ -820,17 +923,11 @@ fn plan_submit_shows_the_plan_of_its_agent_behind_another_chat() {
             spawn_child_chat(event_loop);
             assert!(!event_loop.sessions[0].app.is_main_chat());
             event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
-            serve_until(event_loop, actions, |_| {
-                !answered.is_empty() && actions.is_empty()
-            });
+            serve_until(event_loop, actions, |_| !answered.is_empty());
 
             assert!(answered.recv().unwrap().contains(SUBMITTED));
-            let app = &mut event_loop.sessions[0].app;
-            assert_eq!(app.last_notice(), None);
-            assert!(!shows(app, PLAN));
-            app.run_builtin(BuiltinAction::PrevChat);
-            assert!(shows(app, PLAN));
-            event_loop.sync_orchestration();
+            shows_only_in(event_loop, actions, BuiltinAction::PrevChat, PLAN);
+            event_loop.sync_plan_forms();
             assert!(shows(&mut event_loop.sessions[0].app, PLAN_FORM_ROW));
         },
     );
@@ -843,25 +940,27 @@ fn plan_submit_of_a_subagent_shows_its_plan_in_its_chat() {
         1,
         &[],
         |_| {},
-        |event_loop, _, _| {
+        |event_loop, _, actions| {
             let subagent = spawn_child_chat(event_loop);
             write_plan(event_loop, 0, PLAN);
             event_loop.sessions[0]
                 .app
                 .run_builtin(BuiltinAction::PrevChat);
 
-            let agent = root(event_loop, 0).manager().reference(subagent);
-            event_loop.render(UiAction::Builtin {
-                target: Some(agent),
-                action: BuiltinAction::PlanSubmit,
-                anchor: None,
-            });
+            let asker = Asker {
+                agent: subagent,
+                ..asker(event_loop, 0)
+            };
+            render(
+                event_loop,
+                UiAction::Builtin {
+                    asker: Some(asker),
+                    action: BuiltinAction::PlanSubmit,
+                    anchor: None,
+                },
+            );
 
-            let app = &mut event_loop.sessions[0].app;
-            assert_eq!(app.last_notice(), None);
-            assert!(!shows(app, PLAN));
-            app.run_builtin(BuiltinAction::NextChat);
-            assert!(shows(app, PLAN));
+            shows_only_in(event_loop, actions, BuiltinAction::NextChat, PLAN);
         },
     );
 }
@@ -961,15 +1060,12 @@ fn open_late(
                 "#
             );
             host.load_source(LATE_PLUGIN, &source).unwrap();
-            let target = event_loop.sessions[0].app.command_target.clone();
-            let registry = event_loop.ctx.command_runtime.registry.clone();
-            let command = smol::spawn(registry.dispatch_input(&target, LATE_COMMAND.into()));
-            let gate = actions.recv_timeout(PUMP_TIMEOUT).unwrap();
+            super::start_command(event_loop, 0, LATE_COMMAND);
+            let gate = next_action(actions);
             meanwhile(event_loop);
-            event_loop.render(gate);
-            let action = actions.recv_timeout(PUMP_TIMEOUT).unwrap();
+            render(event_loop, gate);
+            let action = next_action(actions);
             test(event_loop, action, actions);
-            drop(command);
         },
     );
 }
@@ -990,7 +1086,7 @@ fn a_command_opens_in_the_tab_it_ran_in(open: &str, announced: bool) {
         open,
         |event_loop| event_loop.set_focused(1),
         |event_loop, action, _| {
-            event_loop.render(action);
+            render(event_loop, action);
             assert_eq!(tabs_that(event_loop, something_is_open), [0]);
             let expected = if announced {
                 STATUS_NEEDS_INPUT
@@ -1014,8 +1110,7 @@ fn btw_opens_in_the_tab_it_was_asked_in() {
         |_| {},
         |event_loop, host, actions| {
             publish(event_loop, host);
-            slash(event_loop, "/btw why");
-            start_background_command(event_loop);
+            run_command(event_loop, 0, "/btw why").unwrap();
             event_loop.set_focused(1);
             serve_until(event_loop, actions, |event_loop| {
                 !tabs_that(event_loop, something_is_open).is_empty()
@@ -1032,7 +1127,7 @@ fn a_callback_opens_in_the_tab_of_its_agent_or_on_screen(later: &str, tab: usize
         &format!("local function open() {WINDOW} end {later}"),
         |event_loop| event_loop.set_focused(1),
         |event_loop, action, _| {
-            event_loop.render(action);
+            render(event_loop, action);
             assert_eq!(tabs_that(event_loop, something_is_open), [tab]);
         },
     );
@@ -1122,8 +1217,13 @@ fn a_call_opens_in_the_tab_of_its_agent_wherever_it_runs(
         |event_loop, host, actions, answered| {
             host.load_source(LATE_PLUGIN, &source).unwrap();
             event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
-            pump_until(event_loop, |_| !actions.is_empty());
-            let gate = actions.recv().unwrap();
+            let gate = loop {
+                pump_until(event_loop, |_| !actions.is_empty());
+                match actions.recv().unwrap() {
+                    UiAction::Storage(_) | UiAction::Handover(_) => {}
+                    action => break action,
+                }
+            };
             assert!(matches!(gate, UiAction::WinSaveView { .. }));
             event_loop.set_focused(1);
             if in_background {
@@ -1136,7 +1236,7 @@ fn a_call_opens_in_the_tab_of_its_agent_wherever_it_runs(
                 });
             }
 
-            event_loop.render(gate);
+            render(event_loop, gate);
             serve_until(event_loop, actions, |event_loop| {
                 !tabs_that(event_loop, something_is_open).is_empty()
             });
@@ -1148,20 +1248,6 @@ fn a_call_opens_in_the_tab_of_its_agent_wherever_it_runs(
             serve_until(event_loop, actions, |_| !answered.is_empty());
             let told = answered.recv().unwrap();
             assert!(told.contains(PRESSED), "{told}");
-        },
-    );
-}
-
-#[test]
-fn the_effects_of_an_action_are_for_the_tab_it_ran_in() {
-    open_late(
-        "makima.ui.action('edit_input')",
-        |event_loop| event_loop.set_focused(1),
-        |event_loop, action, _| {
-            event_loop.sessions[0].app.restore_in_progress = true;
-            event_loop.render(action);
-            let notice = event_loop.sessions[0].app.last_notice();
-            assert_eq!(notice, Some(RESTORE_IN_PROGRESS));
         },
     );
 }
@@ -1184,13 +1270,11 @@ fn leaving_a_tab_with_the_session_list_does_not_mark_it(leave: fn(&mut EventLoop
         2,
         &["sessions"],
         |_| {},
-        |event_loop, _, actions| {
+        |event_loop, _, _| {
             press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
-            turn_until(event_loop, actions, |event_loop| {
-                lists_sessions(event_loop, 0)
-            });
+            turn_until(event_loop, |event_loop| lists_sessions(event_loop, 0));
             leave(event_loop);
-            turn_until(event_loop, actions, |event_loop| {
+            turn_until(event_loop, |event_loop| {
                 assert!(event_loop.sessions[0].last_status != SessionStatus::NeedsInput);
                 event_loop.focused != 0 && !something_is_open(&mut event_loop.sessions[0].app)
             });
@@ -1215,15 +1299,13 @@ fn a_window_that_did_not_ask_for_the_keys_does_not_mark_its_tab() {
         |event_loop, host, actions| {
             host.load_source(LATE_PLUGIN, SIDE_WINDOW).unwrap();
             press(event_loop, KeyCode::Char('y'), KeyModifiers::CONTROL);
-            event_loop.render(actions.recv_timeout(PUMP_TIMEOUT).unwrap());
+            render(event_loop, next_action(actions));
             assert!(!something_is_open(&mut event_loop.sessions[0].app));
             press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
-            turn_until(event_loop, actions, |event_loop| {
-                lists_sessions(event_loop, 0)
-            });
+            turn_until(event_loop, |event_loop| lists_sessions(event_loop, 0));
 
             pick_the_next_tab(event_loop);
-            turn_until(event_loop, actions, |event_loop| {
+            turn_until(event_loop, |event_loop| {
                 event_loop.focused == 1 && !lists_sessions(event_loop, 0)
             });
 
@@ -1276,12 +1358,9 @@ fn close_tab(event_loop: &mut EventLoop<'_>) {
 }
 
 fn replace_tab(event_loop: &mut EventLoop<'_>) {
-    let model = event_loop.ctx.model_slot.load().model.id.clone();
-    let session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
-    let prepared = event_loop.ctx.prepare_runtime(session).unwrap();
-    let slot = &event_loop.ctx.model_slot;
-    let old = replace_and_activate(&mut event_loop.sessions[0], prepared, slot).unwrap();
-    release_runtime(old);
+    let session = blank(event_loop);
+    let runtime = event_loop.ctx.spawn_active_runtime(session).unwrap();
+    replace_runtime(event_loop, 0, runtime);
 }
 
 #[test_case(WINDOW, close_tab ; "window_of_a_closed_tab")]
@@ -1298,9 +1377,9 @@ fn nothing_opens_for_an_agent_without_a_tab(open: &str, meanwhile: fn(&mut Event
         ),
         meanwhile,
         |event_loop, action, actions| {
-            event_loop.render(action);
+            render(event_loop, action);
             assert!(tabs_that(event_loop, something_is_open).is_empty());
-            let UiAction::Notice { text, .. } = actions.recv_timeout(PUMP_TIMEOUT).unwrap() else {
+            let UiAction::Notice { text, .. } = next_action(actions) else {
                 panic!("expected the answer the plugin got");
             };
             let answer = if open == SEARCH { "true" } else { "close" };
@@ -1310,9 +1389,10 @@ fn nothing_opens_for_an_agent_without_a_tab(open: &str, meanwhile: fn(&mut Event
 }
 
 fn start_command(event_loop: &EventLoop<'_>, _: &PluginHost, agent: TrustedTarget) {
-    let registry = &event_loop.ctx.command_runtime.registry;
-    let tab = &event_loop.sessions[0].app.command_target;
+    let commands = &event_loop.ctx.command_runtime;
+    let tab = &commands.bind_target();
     let command = LATE_COMMAND.into();
+    let registry = &commands.registry;
     smol::spawn(registry.dispatch_input_with_admission(tab, command, Arc::new(agent))).detach();
 }
 
@@ -1349,16 +1429,16 @@ fn code_that_starts_after_its_tab_closed_opens_nothing(
             host.load_source(LATE_PLUGIN, &source).unwrap();
             let target = root(event_loop, 0);
             let template =
-                OrchestrationServices::template(&*event_loop.orchestration, &target).unwrap();
+                OrchestrationServices::template(&*event_loop.ctx.orchestration, &target).unwrap();
             close_tab(event_loop);
             event_loop.sync_orchestration();
 
             start(event_loop, host, TrustedTarget { target, template });
-            event_loop.render(actions.recv_timeout(PUMP_TIMEOUT).unwrap());
+            render(event_loop, next_action(actions));
 
             assert!(tabs_that(event_loop, something_is_open).is_empty());
             assert!(matches!(
-                actions.recv_timeout(PUMP_TIMEOUT).unwrap(),
+                next_action(actions),
                 UiAction::Notice { text, .. } if text == "close"
             ));
         },
@@ -1374,12 +1454,12 @@ fn a_late_prompt_list_opens_and_recalls_in_the_tab_it_was_asked_in() {
     with_tabs(
         2,
         &["history"],
-        |ctx| send_elsewhere(&ctx.storage, PROMPT),
+        |harness| send_elsewhere(&harness.ctx().storage, PROMPT),
         |event_loop, _, actions| {
             ctrl_r(event_loop);
-            let listing = actions.recv_timeout(PUMP_TIMEOUT).unwrap();
+            let listing = next_action(actions);
             event_loop.set_focused(1);
-            event_loop.render(listing);
+            render(event_loop, listing);
             serve_until(event_loop, actions, |event_loop| {
                 !tabs_that(event_loop, |app| shows(app, PROMPT)).is_empty()
             });
@@ -1461,37 +1541,6 @@ fn a_session_ends_before_its_last_tool_call_is_forgotten() {
 
             replace_tab(event_loop);
             event_loop.sync_orchestration();
-            host.collect_garbage_for_test().unwrap();
-
-            pump_until(event_loop, |_| journal.strong_count() == 0);
-        },
-    );
-}
-
-/// The old session is still live when the tabs change, so what is registered
-/// for it goes once it has stopped, and not only at the next change.
-#[test_case(|event_loop| {
-    let model = event_loop.ctx.model_slot.load().model.id.clone();
-    let session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
-    let prepared = event_loop.ctx.prepare_runtime(session).unwrap();
-    event_loop.replace_prepared_runtime(0, prepared).unwrap();
-}; "after_a_reset")]
-#[test_case(|event_loop| {
-    let old = event_loop.remove_runtime(0);
-    event_loop.sync_orchestration();
-    event_loop.retire_in_background(Some(old.checkpoint.clone()), old.park());
-}; "after_its_tab_closed")]
-fn a_session_ends_without_another_change_of_tabs(leave: fn(&mut EventLoop<'_>)) {
-    with_tabs(
-        2,
-        &[],
-        |_| {},
-        |event_loop, host, _| {
-            let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
-            let journal = Arc::downgrade(&manager.journal());
-            drop(manager);
-
-            leave(event_loop);
             host.collect_garbage_for_test().unwrap();
 
             pump_until(event_loop, |_| journal.strong_count() == 0);

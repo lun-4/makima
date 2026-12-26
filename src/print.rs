@@ -19,12 +19,12 @@ use clap::ValueEnum;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use makima_agent::cancel::CancelToken;
-use makima_agent::command::{StandardCommands, StandardCompletions, session_capabilities};
+use makima_agent::command::{StandardCommands, session_capabilities};
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveParams, ProviderPreparation, SESSION_SHUTDOWN_TIMEOUT,
     call_names, wait_limit_notice,
 };
-use makima_agent::session::coordinator::SessionOptionCatalog;
+use makima_agent::session::coordinator::{SessionCoordinatorHandle, SessionOptionCatalog};
 use makima_agent::session::defaults as session_defaults;
 use makima_agent::session::{
     Durability, OpenRequest, SessionEvent, SessionHandle, SessionSubscription, open,
@@ -395,7 +395,10 @@ fn with_print_session<T>(
             Err(panic) => resume_unwind(panic),
         },
     );
-    if let Err(error) = smol::block_on(coordinator.close()) {
+    // A failed run already closed it, together with its agents.
+    if SessionCoordinatorHandle::resolve(coordinator.session_id()).is_ok()
+        && let Err(error) = smol::block_on(coordinator.close())
+    {
         warn!(%error, "print session coordinator close failed");
     }
     settled
@@ -488,8 +491,8 @@ fn collect_turns(
             });
             if let Some(interrupted) = ended {
                 *wait = None;
-                if let Some(limit) = wait_limit.filter(|_| !interrupted.is_empty()) {
-                    let _ = writeln!(stderr, "{}", wait_limit_notice(limit, &interrupted));
+                if let Some(notice) = wait_limit_notice(wait_limit, &interrupted) {
+                    let _ = writeln!(stderr, "{notice}");
                 }
             }
             // Work that ended has queued all its events.
@@ -651,8 +654,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
     let defaults =
         session_defaults::resolve(defaults, &prefs, &SessionMeta::default(), true, &model);
     let literal = AgentInput::new(prompt, images);
-    let _standard_commands =
-        StandardCommands::register(&command_registry, &commands, StandardCompletions::default())?;
+    let _standard_commands = StandardCommands::register(&command_registry, &commands)?;
     let mcp_handle = smol::block_on(start_mcp(
         &cwd,
         project_config.clone(),

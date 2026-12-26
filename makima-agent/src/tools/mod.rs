@@ -25,10 +25,10 @@ pub use file_locks::FileWriteLocks;
 pub use file_tracker::{FileReadTracker, STALE_READ_MSG};
 pub use hook::{Authority, HookCall, HookStage, ToolAbort, ToolHook, Verdict};
 pub use names::{
-    BASH_TOOL_NAME, BATCH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, EDIT_TOOL_NAME, EFFICIENT_TOOLS,
-    GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME, QUESTION_TOOL_NAME,
-    READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME, VIEW_IMAGE_TOOL_NAME,
-    WRITE_TOOL_NAME, all_builtin_tool_names, canonical_tool_name, capability_exclusions,
+    BASH_TOOL_NAME, BATCH_TOOL_NAME, BUILTIN_TOOLS, CODE_EXECUTION_TOOL_NAME, EDIT_TOOL_NAME,
+    EFFICIENT_TOOLS, GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME,
+    QUESTION_TOOL_NAME, READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME,
+    VIEW_IMAGE_TOOL_NAME, WRITE_TOOL_NAME, canonical_tool_name, capability_exclusions,
     is_builtin_tool, is_file_write_tool,
 };
 pub use registry::{
@@ -159,7 +159,8 @@ impl ToolFilter {
         }
     }
 
-    pub fn from_config(config: &AgentConfig, model: &Model, extra_exclude: &[&str]) -> Self {
+    /// What {config} leaves, whatever the model can do with it.
+    pub fn configured(config: &AgentConfig) -> Self {
         let base = if config.allowed_tools.is_empty() {
             Self::All
         } else {
@@ -172,10 +173,14 @@ impl ToolFilter {
                     .collect(),
             )
         };
+        let disabled: Vec<&str> = config.disabled_tools.iter().map(String::as_str).collect();
+        base.excluding(&disabled)
+    }
+
+    pub fn from_config(config: &AgentConfig, model: &Model, extra_exclude: &[&str]) -> Self {
         let mut exclude: Vec<&str> = extra_exclude.to_vec();
         exclude.extend(capability_exclusions(model));
-        exclude.extend(config.disabled_tools.iter().map(|s| s.as_str()));
-        base.excluding(&exclude)
+        Self::configured(config).excluding(&exclude)
     }
 }
 
@@ -555,14 +560,13 @@ where
     }
 }
 
-/// How the `question` tool gathers user input. The interactive makima TUI
-/// renders its own form; an ACP host renders an elicitation form; anything
-/// else must fail gracefully instead of blocking on a UI that is not there.
+/// How the `question` tool gathers user input. The TUI and an ACP host draw a
+/// form for `AgentEvent::Question`; anything else must fail gracefully instead
+/// of blocking on a UI that is not there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuestionMode {
-    #[default]
-    Tui,
     Elicitation,
+    #[default]
     Headless,
 }
 

@@ -80,6 +80,7 @@ pub struct WriterError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppendAck {
+    pub next_ord: u64,
     pub next_seq: u64,
 }
 
@@ -115,6 +116,8 @@ enum Payload {
     Close,
     /// Answered once every request before it is saved, or the writer stops.
     Settle,
+    /// Like `Settle`, but a write before it that failed answers it too, although it is retried.
+    Drain,
     Records(Vec<Record>),
     Fork(Box<Record>),
     Recovery(Vec<Record>),
@@ -124,7 +127,7 @@ enum Payload {
 impl Payload {
     fn count(&self) -> usize {
         match self {
-            Self::Close | Self::Settle => 0,
+            Self::Close | Self::Settle | Self::Drain => 0,
             Self::Records(records) | Self::Recovery(records) => records.len(),
             Self::Fork(_) | Self::AgentRevision(_) => 1,
         }
@@ -143,6 +146,7 @@ pub type Record = SessionRecord<Message, TokenUsage, ToolOutput>;
 
 struct WriterHandle {
     session_id: MakimaId,
+    store: Arc<dyn Store>,
     tx: flume::Sender<Request>,
     status: Arc<Mutex<WriterStatus>>,
     journals: Arc<Mutex<Vec<Weak<SessionJournal>>>>,
@@ -258,6 +262,7 @@ impl SessionWriter {
         };
         let writer = Self(Arc::new(WriterHandle {
             session_id,
+            store: Arc::clone(&target.store),
             tx,
             status,
             journals,
@@ -306,7 +311,18 @@ impl SessionWriter {
     /// once the writer gave up or closed. Unlike a drain, a failed write that
     /// is still being retried does not answer it.
     pub async fn settle(&self) -> Result<(), WriterError> {
-        self.enqueue(Payload::Settle, None).await.map(drop)
+        self.mark().await.map(drop)
+    }
+
+    /// Tells whether every record queued before it is saved, or that it is not for now.
+    pub(crate) fn drained(&self) -> Receipt {
+        self.enqueue(Payload::Drain, None)
+    }
+
+    /// A [`settle`](Self::settle) queued at once, which answers the ord of the
+    /// first record queued after it.
+    pub(crate) fn mark(&self) -> Receipt {
+        self.enqueue(Payload::Settle, None)
     }
 
     /// Answers whether a handle to this writer is left, without being one.
@@ -373,6 +389,10 @@ impl SessionWriter {
             .collect()
     }
 
+    pub(crate) fn store(&self) -> Arc<dyn Store> {
+        Arc::clone(&self.0.store)
+    }
+
     pub fn status(&self) -> WriterStatus {
         self.0.status.lock_unpoisoned().clone()
     }
@@ -404,17 +424,20 @@ enum Failure {
 }
 
 fn failure(error: &SessionError) -> Failure {
+    if error.is_not_found() {
+        return Failure::Deleted;
+    }
+    error.store().map_or(Failure::Transient, store_failure)
+}
+
+fn store_failure(error: &StoreError) -> Failure {
+    if error.is_passing() {
+        return Failure::Unreachable;
+    }
     match error {
-        SessionError::Store(StoreError::Disconnected | StoreError::Timeout | StoreError::Busy) => {
-            Failure::Unreachable
-        }
-        SessionError::Store(
-            StoreError::LeaseLost { .. }
-            | StoreError::AppendConflict { .. }
-            | StoreError::TooLarge { .. },
-        ) => Failure::Terminal,
-        SessionError::Store(StoreError::NotFound(_))
-        | SessionError::Storage(StorageError::NotFound(_)) => Failure::Deleted,
+        StoreError::LeaseLost { .. }
+        | StoreError::AppendConflict { .. }
+        | StoreError::TooLarge { .. } => Failure::Terminal,
         _ => Failure::Transient,
     }
 }
@@ -593,6 +616,7 @@ impl Actor {
             }
             for request in self.pending.drain(..) {
                 let _ = request.reply.send(Ok(AppendAck {
+                    next_ord: self.next_ord,
                     next_seq: self.next_seq,
                 }));
             }
@@ -648,6 +672,7 @@ impl Actor {
         let close = self.pending.remove(index).expect("close request");
         self.disconnect().unsaved_records = 0;
         let _ = close.reply.send(Ok(AppendAck {
+            next_ord: self.next_ord,
             next_seq: self.next_seq,
         }));
         true
@@ -727,7 +752,8 @@ impl Actor {
             if !self.pending.is_empty() {
                 warn!(session_id = %self.session_id, %error, "session initialization failed; retrying retained records");
                 ordinary_error = Some(error);
-                self.back_off(backoff, status_changed, kind == Failure::Unreachable)
+                let unreachable = kind == Failure::Unreachable;
+                self.back_off(backoff, status_changed, unreachable, None)
                     .await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
@@ -746,6 +772,7 @@ impl Actor {
         } = self.pending.pop_front()?;
         if let Payload::Settle = payload {
             let _ = reply.send(Ok(AppendAck {
+                next_ord: self.next_ord,
                 next_seq: self.next_seq,
             }));
             return None;
@@ -756,6 +783,7 @@ impl Actor {
         let mut seq = self.next_seq;
         let encoded = match &payload {
             Payload::Close | Payload::Settle => unreachable!("taken before batching"),
+            Payload::Drain => Ok(Vec::new()),
             Payload::Records(records) | Payload::Recovery(records) => {
                 encode_payload(records, false, &mut seq)
             }
@@ -899,7 +927,7 @@ impl Actor {
                 Err(error) => error,
             };
             let mut kind = failure(&error);
-            if matches!(error, SessionError::Store(StoreError::TooLarge { .. })) {
+            if matches!(error.store(), Some(StoreError::TooLarge { .. })) {
                 if batch.atomic {
                     return Written::Ended(self.fail_batch(batch, error));
                 }
@@ -960,7 +988,8 @@ impl Actor {
                     let _ = reply.send(Err(error.clone()));
                 }
             }
-            self.back_off(backoff, status_changed, unreachable).await;
+            self.back_off(backoff, status_changed, unreachable, Some(&error))
+                .await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
             self.pending.extend(self.rx.try_iter());
             if self.close_if_requested() {
@@ -1012,14 +1041,15 @@ impl Actor {
                 }
                 Err(error) => error,
             };
-            let unreachable = failure(&SessionError::Store(error.clone())) == Failure::Unreachable;
+            let unreachable = error.is_passing();
             let error = writer_error(self.session_id, error);
             self.report(Some(error.clone()));
             if !self.answer_waiting(&error) {
                 return false;
             }
             self.fail_atomic(&error);
-            self.back_off(backoff, status_changed, unreachable).await;
+            self.back_off(backoff, status_changed, unreachable, Some(&error))
+                .await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
             self.pending.extend(self.rx.try_iter());
             if self.close_if_requested() {
@@ -1037,6 +1067,7 @@ impl Actor {
         update_journals(&self.journals, None);
         for reply in batch.replies {
             let _ = reply.send(Ok(AppendAck {
+                next_ord: self.next_ord,
                 next_seq: self.next_seq,
             }));
         }
@@ -1166,15 +1197,24 @@ impl Actor {
     /// Waits out `backoff` before a retry. An unreachable store cuts it short
     /// once it reports itself connected again, so queued records land as soon
     /// as it is back, and a close cuts it short at once. Requests that arrive
-    /// meanwhile join the queue. `status_changed` was taken before the failed
-    /// call.
+    /// meanwhile join the queue, apart from drains, which hear {error} at once.
+    /// `status_changed` was taken before the failed call.
     async fn back_off(
         &mut self,
         backoff: Duration,
         mut status_changed: EventListener,
         unreachable: bool,
+        error: Option<&WriterError>,
     ) {
         let (store, rx, pending) = (&self.store, &self.rx, &mut self.pending);
+        let queue = |request: Request| match error {
+            Some(error) if matches!(request.payload, Payload::Drain) => {
+                let _ = request.reply.send(Err(error.clone()));
+                None
+            }
+            _ => Some(request),
+        };
+        *pending = mem::take(pending).into_iter().filter_map(queue).collect();
         let timer = async {
             smol::Timer::after(backoff).await;
         };
@@ -1193,7 +1233,7 @@ impl Actor {
         let closed = async {
             while let Ok(request) = rx.recv_async().await {
                 let close = matches!(request.payload, Payload::Close);
-                pending.push_back(request);
+                pending.extend(queue(request));
                 if close {
                     return;
                 }

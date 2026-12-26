@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
+use event_listener::EventListener;
 use makima_storage::session_state::StoredCall;
 
 use super::AgentManagerHandle;
-use crate::calls::{CallScope, MoveError, MovedBy};
+use crate::calls::{CallScope, MoveError, MovedBy, ToolGate, ToolHold};
 use crate::{AgentActorHandle, AgentId};
 
 impl AgentManagerHandle {
@@ -40,6 +41,33 @@ impl AgentManagerHandle {
                 running.join(", ")
             )
         })
+    }
+
+    pub(crate) fn tool_gate(&self) -> &Arc<ToolGate> {
+        &self.0.tool_gate
+    }
+
+    /// Notified when [`Self::hold_tools`] may find something else.
+    pub fn tools_changed(&self) -> EventListener {
+        self.tool_gate().changed()
+    }
+
+    /// Stops new tool calls of every agent, once none is under way and no tool
+    /// of a cancelled call still runs. A call in the background is under way
+    /// until its agent has the result. Otherwise says what is.
+    pub fn hold_tools(&self) -> Result<ToolHold, Vec<String>> {
+        let gate = self.tool_gate();
+        // Before the hold too: letting go of it wakes everybody who listens to `tools_changed`, so
+        // that whoever tries again on that would do nothing else.
+        if !self.tool_completions_finished(None) {
+            return Err(gate.under_way());
+        }
+        let hold = gate.try_hold().ok_or_else(|| gate.under_way())?;
+        // A call may have come and gone between the two.
+        match self.tool_completions_finished(None) {
+            true => Ok(hold),
+            false => Err(Vec::new()),
+        }
     }
 
     /// Ends the output hooks that still filter what cancelled calls did, for who

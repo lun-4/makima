@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwapOption;
 use makima_agent::{AgentRef, RetryInfo};
+use makima_domain::id::MakimaId;
 use makima_lua_macro::lua_fn;
 use makima_providers::ThinkingConfig;
 use mlua::{IntoLua, Lua, Result as LuaResult, UserDataRef, Value as LuaValue};
@@ -14,7 +15,13 @@ use crate::api::agent::LuaAgentRef;
 use crate::api::util::command::NO_UI_ERR;
 use crate::api::util::lua_serde::{into_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair};
+use crate::orchestration::CommandClient;
+use crate::runtime::command_invocation;
 
+/// Fires with the new view of an agent.
+pub const AGENT_VIEW_CHANGED: &str = "AgentViewChanged";
+/// Fires with the new view of a session.
+pub const SESSION_VIEW_CHANGED: &str = "SessionViewChanged";
 const NO_AGENT_VIEW: &str = "no view for agent";
 const NO_SESSION_VIEW: &str = "no view for session";
 const VIEW_KEY: &str = "view";
@@ -104,6 +111,21 @@ pub struct StorageView {
     pub refusal: Option<String>,
 }
 
+/// Whether a daemon runs the session, or is about to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DaemonStatus {
+    Pending,
+    Attached,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DaemonView {
+    pub status: DaemonStatus,
+    /// What still runs before the daemon can take over.
+    pub waiting_for: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputPrefix {
@@ -123,6 +145,8 @@ pub struct SessionView {
     pub yolo: bool,
     pub restricted: bool,
     pub storage: StorageView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_error: Option<String>,
     pub cwd: String,
@@ -190,12 +214,32 @@ impl FrontendViewStore {
     fn load(lua: &Lua) -> Option<Arc<ViewSnapshot>> {
         lua.app_data_ref::<Self>()?.0.load_full()
     }
+
+    /// As the running task may see them. A command answers whoever ran it, so
+    /// for a client without windows there is no UI, whatever others show.
+    fn for_task(lua: &Lua) -> Option<Arc<ViewSnapshot>> {
+        let command = command_invocation(lua);
+        let client = command.and_then(|command| CommandClient::of(&command.invocation));
+        if client.is_some_and(|client| client.text_only) {
+            return None;
+        }
+        Self::load(lua)
+    }
+
+    /// Whether the frontend has {session} open, in whichever worker.
+    pub(crate) fn shows_session(lua: &Lua, session: MakimaId) -> bool {
+        let session = session.to_string();
+        Self::load(lua).is_some_and(|views| {
+            let mut sessions = views.sessions.iter();
+            sessions.any(|view| view.session_id == session)
+        })
+    }
 }
 
 /// The view of {agent}'s chat: its model, mode, settings, context, cost and
 /// retry, as the interactive frontend shows them. Returns nil and an error
-/// without an interactive UI (for example `makima --print`) or when the
-/// agent has no chat.
+/// without an interactive UI (for example `makima --print`, or a command run
+/// in a client that shows no plugin windows) or when the agent has no chat.
 ///
 /// @param agent AgentRef The agent, from `agent:ref()`, `makima.agent.root` or an entry of `agent_views`.
 /// @return (table|nil, string|nil) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `parent?` (the id of the agent that spawned it), `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
@@ -206,7 +250,7 @@ impl FrontendViewStore {
 /// end
 #[lua_fn]
 fn agent_view(lua: &Lua, agent: UserDataRef<LuaAgentRef>) -> LuaResult<Pair<AgentViewEntry>> {
-    let Some(views) = FrontendViewStore::load(lua) else {
+    let Some(views) = FrontendViewStore::for_task(lua) else {
         return Ok(err_pair(NO_UI_ERR));
     };
     let id = agent.agent_id().to_string();
@@ -218,7 +262,8 @@ fn agent_view(lua: &Lua, agent: UserDataRef<LuaAgentRef>) -> LuaResult<Pair<Agen
     )
 }
 
-/// Every chat's view, as `makima.ui.agent_view` returns it. A plugin that
+/// Every chat's view, as `makima.ui.agent_view` returns it. In the TUI each
+/// session runs plugins of its own, which see the chats of that session. A plugin that
 /// loads after the views were published seeds itself from this instead of
 /// waiting for `AgentViewChanged`.
 ///
@@ -230,7 +275,7 @@ fn agent_view(lua: &Lua, agent: UserDataRef<LuaAgentRef>) -> LuaResult<Pair<Agen
 /// end
 #[lua_fn]
 fn agent_views(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<Vec<AgentViewEntry>>> {
-    let Some(views) = FrontendViewStore::load(lua) else {
+    let Some(views) = FrontendViewStore::for_task(lua) else {
         return Ok(err_pair(NO_UI_ERR));
     };
     let entries = views
@@ -251,7 +296,7 @@ fn agent_views(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<Vec<Agen
 /// them.
 ///
 /// @param session_id string? The session. Omit for the focused one.
-/// @return (table|nil, string|nil) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+/// @return (table|nil, string|nil) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `daemon?` (`{ status, waiting_for }` once `/rc` was used: `status` is "pending" while the ukai daemon waits to take the session over, with the calls it waits for in `waiting_for`, and "attached" once it runs the session), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
 /// @example
 /// local session = makima.ui.session_view()
 /// if session and session.branch then
@@ -259,7 +304,7 @@ fn agent_views(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<Vec<Agen
 /// end
 #[lua_fn]
 fn session_view(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<LuaValue>> {
-    let Some(views) = FrontendViewStore::load(lua) else {
+    let Some(views) = FrontendViewStore::for_task(lua) else {
         return Ok(err_pair(NO_UI_ERR));
     };
     let found = views.sessions.iter().find(|view| match &session_id {
@@ -285,7 +330,7 @@ fn session_view(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<LuaValu
 /// end
 #[lua_fn]
 fn session_views(lua: &Lua) -> LuaResult<Pair<Vec<LuaValue>>> {
-    let Some(views) = FrontendViewStore::load(lua) else {
+    let Some(views) = FrontendViewStore::for_task(lua) else {
         return Ok(err_pair(NO_UI_ERR));
     };
     let sessions = views

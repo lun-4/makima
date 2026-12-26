@@ -1,4 +1,3 @@
-local QuestionForm = require("question_form")
 local QuestionHelpers = require("question_helpers")
 local ToolView = require("makima.tool_view")
 
@@ -21,16 +20,6 @@ local function normalize(questions)
     q.multiple = q.multiSelect or false
   end
   return questions
-end
-
--- The form leaves a hole for every skipped question, and a sparse array
--- round-trips through JSON as an object, which restore cannot index.
-local function dense(questions, answers)
-  local out = {}
-  for i = 1, #questions do
-    out[i] = answers[i] or {}
-  end
-  return out
 end
 
 local function answered(questions, answers, feedback, opts)
@@ -96,36 +85,24 @@ makima.api.register_tool({
     if mode_err then
       return { llm_output = "error: " .. mode_err, is_error = true }
     end
-    if mode == "elicitation" then
-      -- ACP host renders the form (Zed): ask through the host, no TUI.
-      local payload, ask_err = ctx:ask(questions)
-      if ask_err then
-        return { llm_output = "error: " .. ask_err, is_error = true }
-      end
-      if payload.dismissed then
-        return {
-          llm_output = "(question dismissed by user)",
-          state = { dismissed = true },
-          body = QuestionHelpers.render_card(questions, nil, opts),
-        }
-      end
-      return answered(questions, payload.answers or {}, payload.feedback, opts)
-    end
     if mode == "headless" then
       return {
         llm_output = "error: the question tool needs an interactive UI or an ACP host with elicitation support; ask the user in plain text instead",
         is_error = true,
       }
     end
-    local result = QuestionForm.open(questions)
-    if result.type == "dismiss" then
+    local payload, ask_err = ctx:ask(questions)
+    if ask_err then
+      return { llm_output = "error: " .. ask_err, is_error = true }
+    end
+    if payload.dismissed then
       return {
         llm_output = "(question dismissed by user)",
         state = { dismissed = true },
         body = QuestionHelpers.render_card(questions, nil, opts),
       }
     end
-    return answered(questions, dense(questions, result.answers), result.feedback, opts)
+    return answered(questions, payload.answers or {}, payload.feedback, opts)
   end,
   -- No state means a session older than the card: its output is the markdown
   -- list the tool used to return.

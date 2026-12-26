@@ -9,7 +9,7 @@ const TOP_BAR_TEXT: &str = "TOPBAR";
 #[test]
 fn scrolled_argument_completion_accepts_offscreen_candidate() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry_with_commands(vec![
         TestLuaCommand {
             handle: handle.clone(),
@@ -40,7 +40,8 @@ fn scrolled_argument_completion_accepts_offscreen_candidate() {
             .confirm("/de a")
             .unwrap()
             .command
-            .invoked_name(),
+            .name
+            .as_ref(),
         "/deployer"
     );
     app.command_palette.set_argument_completions(
@@ -61,7 +62,7 @@ fn scrolled_argument_completion_accepts_offscreen_candidate() {
     }
     assert_eq!(app.command_palette.argument_selected_for_test(), 7);
 
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(actions.is_empty());
     assert_eq!(app.input_box.buffer.value(), "/de candidate-7");
     assert_eq!(
@@ -69,10 +70,11 @@ fn scrolled_argument_completion_accepts_offscreen_candidate() {
             .confirm("/de candidate-7")
             .unwrap()
             .command
-            .invoked_name(),
+            .name
+            .as_ref(),
         "/deployer"
     );
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(
         probe.recv_command(SETTLE_TIMEOUT),
         Some(("/deployer".into(), "candidate-7".into(), 0))
@@ -82,7 +84,7 @@ fn scrolled_argument_completion_accepts_offscreen_candidate() {
 #[test]
 fn click_on_scrolled_palette_runs_command_under_pointer() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry_with_commands(
         (0..40)
             .map(|number| TestLuaCommand {
@@ -103,8 +105,10 @@ fn click_on_scrolled_palette_runs_command_under_pointer() {
         .iter()
         .position(|row| row.contains("/cmd-37"))
         .expect("window follows the selection to the last command") as u16;
-    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 1, row));
-    app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 1, row));
+    let pressed = app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 1, row));
+    app.run_commands(pressed);
+    let actions = app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 1, row));
+    app.run_commands(actions);
 
     assert_eq!(
         probe.recv_command(SETTLE_TIMEOUT),
@@ -638,7 +642,7 @@ fn task_picker_inserts_descendants_in_subtree_preserving_selection(filtered: boo
     app.update(Msg::Key(key(KeyCode::Down)));
     assert_eq!(app.task_picker.selected_item().unwrap().name, "branch leaf");
     assert_eq!(app.task_picker.selected_item().unwrap().depth(), 2);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.active_chat, app.agent_chat_index[&grandchild]);
 }
 
@@ -800,41 +804,6 @@ fn mouse_up_clears_edge_scroll() {
     assert!(state.is_pending_copy());
 }
 
-/// `/model` with a spec and options, in brace or trailing `key=value` form,
-/// or with options alone, emits one `SelectModel` carrying the whole
-/// selection and leaves the picker closed. A spec absent from the
-/// discovered list is still accepted.
-#[test_case(
-    format!("{LATE_MODEL_SPEC}{{thinking=high,fast=true}}"),
-    late_model_selection(ThinkingConfig::Effort(Effort::High), true)
-    ; "brace_options"
-)]
-#[test_case(
-    format!("{LATE_MODEL_SPEC} thinking=high fast=true"),
-    late_model_selection(ThinkingConfig::Effort(Effort::High), true)
-    ; "trailing_options"
-)]
-#[test_case(
-    "thinking=off fast=false".into(),
-    model_selection(None, Some(ThinkingConfig::Off), Some(false))
-    ; "options_only"
-)]
-fn model_structured_selection_emits_one_atomic_action(args: String, expected: ModelSelectionPatch) {
-    let (mut app, models) = app_with_model_slot();
-    models.store(Some(Arc::new(vec![model_id(LATE_MODEL_SPEC)])));
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/model".into(),
-            args,
-        },
-        0,
-    );
-    assert!(
-        matches!(actions.as_slice(), [Action::SelectModel { selection, .. }] if selection == &expected)
-    );
-    assert!(!app.model_picker.is_open());
-}
-
 #[test_case("fast=true fast=false" ; "duplicate_option")]
 #[test_case("fast=on" ; "invalid_fast")]
 #[test_case("thinking=0" ; "zero_budget")]
@@ -842,13 +811,10 @@ fn model_structured_selection_emits_one_atomic_action(args: String, expected: Mo
 fn model_invalid_selection_emits_no_model_change(args: &str) {
     let (mut app, models) = app_with_model_slot();
     models.store(Some(Arc::new(vec![model_id(LATE_MODEL_SPEC)])));
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/model".into(),
-            args: args.into(),
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        name: "/model".into(),
+        args: args.into(),
+    });
     assert!(
         !actions
             .iter()
@@ -1474,7 +1440,7 @@ fn copy_typed_command_scenario(policy: Option<&str>) {
         vec!["destination:source file.txt"]
     );
 
-    fixture.app.update(Msg::Key(key(KeyCode::Enter)));
+    fixture.app.press_enter();
     assert_eq!(
         fixture.app.input_box.buffer.value(),
         "/copy \"source file.txt\" \"destination folder/\""
@@ -1490,7 +1456,7 @@ fn copy_typed_command_scenario(policy: Option<&str>) {
                 vec!["skip", "overwrite"]
             );
             fixture.app.update(Msg::Key(key(KeyCode::Down)));
-            fixture.app.update(Msg::Key(key(KeyCode::Enter)));
+            fixture.app.press_enter();
             assert_eq!(
                 fixture.app.input_box.buffer.value(),
                 "/copy \"source file.txt\" \"destination folder/\" overwrite"
@@ -1504,7 +1470,7 @@ fn copy_typed_command_scenario(policy: Option<&str>) {
         other => panic!("unsupported copy policy: {other:?}"),
     }
 
-    fixture.app.update(Msg::Key(key(KeyCode::Enter)));
+    fixture.app.press_enter();
     let message = wait_for_receiver(&fixture.actions, "copy handler did not record invocation");
     let expected_flash = match policy {
         Some(policy) => format!("source file.txt|destination folder/|{policy}"),
@@ -1538,14 +1504,14 @@ fn copy_typed_completion_destination_policy(
         );
     } else {
         poll_copy_candidates(&mut fixture.app, &expected_candidates);
-        fixture.app.update(Msg::Key(key(KeyCode::Enter)));
+        fixture.app.press_enter();
     }
 
     if expected_candidates.is_empty() {
         copy_type(&mut fixture.app, "\"destination folder/\"");
     }
     settle_command_palette(&mut fixture.app);
-    fixture.app.update(Msg::Key(key(KeyCode::Enter)));
+    fixture.app.press_enter();
 
     let message = wait_for_receiver(
         &fixture.actions,

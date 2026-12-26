@@ -45,8 +45,8 @@ use crate::runtime::{
 };
 use crate::ui_sink::{HostUi, UiSink};
 use crate::{
-    Bundle, CommandArgumentItem, EventHandle, KeymapReader, NoticeLevel, PickerEvent, PluginError,
-    PluginHost, SplashFrame,
+    Bundle, CommandArgumentItem, EventHandle, KeymapReader, LuaPort, NoticeLevel, PickerEvent,
+    PluginError, PluginHost, SplashFrame,
 };
 
 pub use crate::api::fs::{
@@ -190,7 +190,7 @@ pub fn unchecked_registry(id: &str, models: SharedModels, auth: FakeAuth) -> Arc
     ))
 }
 
-struct DetachedCommandHost;
+pub(crate) struct DetachedCommandHost;
 
 impl CommandHost for DetachedCommandHost {
     fn request(&self, _: HostRequest) -> CommandFuture<Result<HostResponse, CommandError>> {
@@ -314,6 +314,12 @@ impl BarWriterHandle {
     pub fn publish(&self, items: Vec<BarEntry>) {
         self.0.publish(items.into_iter().map(Arc::new).collect());
     }
+
+    /// Like the worker while plugins catch up with a provider change.
+    pub fn publish_stale(&self, items: Vec<BarEntry>) {
+        self.0
+            .publish_stale(items.into_iter().map(Arc::new).collect());
+    }
 }
 
 pub fn bar_writer_pair() -> (BarWriterHandle, BarReader) {
@@ -327,9 +333,14 @@ pub struct RequestProbe(flume::Receiver<Request>);
 
 impl RequestProbe {
     /// Next request as `(kind, clicks)`: `"click"` carries no clicks,
-    /// `"click_fallback"` and `"restore"` carry their restore item's.
+    /// `"click_fallback"` and `"restore"` carry their restore item's. Skips
+    /// the news of a session that a fixture opened.
     pub fn try_recv(&self) -> Option<(&'static str, Vec<usize>)> {
-        Some(match self.0.try_recv().ok()? {
+        let request = self
+            .0
+            .try_iter()
+            .find(|request| !matches!(request, Request::ObserveAgents { .. }))?;
+        Some(match request {
             Request::ClickRegion { .. } => ("bar_click", Vec::new()),
             Request::ToastEvent { .. } => ("toast_event", Vec::new()),
             Request::Notify { .. } => ("notify", Vec::new()),
@@ -346,7 +357,7 @@ impl RequestProbe {
     /// other requests.
     pub fn try_recv_bar_click(&self) -> Option<(u32, Option<String>)> {
         self.0.try_iter().find_map(|request| match request {
-            Request::ClickRegion { id, span } => Some((id, span)),
+            Request::ClickRegion { id, span, .. } => Some((id, span)),
             _ => None,
         })
     }
@@ -485,6 +496,27 @@ impl RequestProbe {
 pub fn probed_event_handle() -> (EventHandle, RequestProbe) {
     let (tx, rx) = flume::unbounded();
     (hostless_handle(tx.clone(), tx), RequestProbe(rx))
+}
+
+/// Performs every call on the calling thread, so a test can look at the host
+/// right after the frontend acted. The TUI's own port crosses to the host on
+/// the loopback's thread.
+impl From<EventHandle> for LuaPort {
+    fn from(host: EventHandle) -> Self {
+        Self::direct(host)
+    }
+}
+
+/// [`probed_event_handle`] behind a frontend's port.
+pub fn probed_port() -> (LuaPort, RequestProbe) {
+    let (handle, probe) = probed_event_handle();
+    (handle.into(), probe)
+}
+
+/// [`event_handle_with_completion`] behind a frontend's port.
+pub fn port_with_completion() -> (LuaPort, Arc<TestCompletionBackend>) {
+    let (handle, backend) = event_handle_with_completion();
+    (handle.into(), backend)
 }
 
 /// A headless sink that hands notifications to a channel, so a test can
@@ -672,10 +704,10 @@ pub fn event_handle_with_completion() -> (EventHandle, Arc<TestCompletionBackend
         for request in rx.iter() {
             match request {
                 Request::CollectCompletionItems { ctx, reply } => {
-                    let _ = reply.send(served.collect(&ctx));
+                    reply(served.collect(&ctx));
                 }
                 Request::ExpandReferences { text, reply } => {
-                    let _ = reply.send(served.expand(&text));
+                    reply(served.expand(&text));
                 }
                 Request::RestoreComplete { on_idle } => on_idle(),
                 _ => {}
@@ -990,5 +1022,33 @@ impl EventHandleTestExt for EventHandle {
                 "splash frame never matched {needle:?}"
             );
         }
+    }
+}
+
+impl EventHandleTestExt for LuaPort {
+    fn disconnected_for_test() -> Self {
+        EventHandle::disconnected_for_test().into()
+    }
+
+    fn disconnected_for_test_with_modes(modes: Arc<ModeRegistry>) -> Self {
+        EventHandle::disconnected_for_test_with_modes(modes).into()
+    }
+
+    fn command_generation_for_test(&self, plugin: &str, command: &str) -> u64 {
+        self.host_for_test()
+            .command_generation_for_test(plugin, command)
+    }
+
+    fn command_behavior_for_test(&self, plugin: &str, command: &str) -> Arc<dyn CommandBehavior> {
+        self.host_for_test()
+            .command_behavior_for_test(plugin, command)
+    }
+
+    fn wait_restore_complete_for_test(&self) {
+        self.host_for_test().wait_restore_complete_for_test();
+    }
+
+    fn wait_for_splash_frame(&self, needle: Option<&str>) -> SplashFrame {
+        self.host_for_test().wait_for_splash_frame(needle)
     }
 }

@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use event_listener::{Event, EventListener};
 use makima_commands::{
     AgentTurn, CommandBehavior, CommandContent, CommandDocs, CommandError, CommandFuture,
     CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, Producer, ProducerPrecedence,
@@ -143,6 +144,9 @@ impl McpPromptDef {
     }
 }
 
+/// Entry index, its `attempt`, and how the connect ended.
+type Connected = (usize, u64, Result<StartResult, McpError>);
+
 struct ServerEntry {
     name: String,
     config: Option<ServerConfig>,
@@ -152,10 +156,19 @@ struct ServerEntry {
     transport: Option<Arc<dyn McpTransport>>,
     tools: Vec<McpToolDef>,
     prompts: Vec<McpPromptDef>,
+    /// Names the latest connect. A result from an older one may already be
+    /// queued when a command replaces it.
+    attempt: u64,
+    /// Held, not detached: dropping a pending connect drops the transport it
+    /// owns, which kills the child process group it just spawned.
+    connect: Option<smol::Task<()>>,
 }
 
 impl ServerEntry {
+    /// Also abandons a connect in flight.
     fn clear_connection(&mut self) -> Option<Arc<dyn McpTransport>> {
+        self.attempt += 1;
+        self.connect = None;
         self.tools.clear();
         self.prompts.clear();
         self.transport.take()
@@ -208,6 +221,7 @@ struct McpManagerInner {
     generation: u64,
     command_context: Option<McpCommandContext>,
     command_producer: Option<Producer>,
+    changed: Arc<Event>,
 }
 
 #[derive(Default)]
@@ -238,9 +252,17 @@ impl ToolDescriptor {
     }
 }
 
+#[derive(Clone)]
 struct ToolRef {
     raw_name: String,
     transport: Arc<dyn McpTransport>,
+}
+
+impl ToolRef {
+    /// The same tool on the same connection.
+    fn is_same(&self, other: &Self) -> bool {
+        self.raw_name == other.raw_name && Arc::ptr_eq(&self.transport, &other.transport)
+    }
 }
 
 #[derive(Clone)]
@@ -263,8 +285,7 @@ impl McpPublishedBinding {
 #[derive(Clone)]
 pub struct McpToolBinding {
     qualified_name: Arc<str>,
-    raw_name: String,
-    transport: Arc<dyn McpTransport>,
+    tool: ToolRef,
 }
 
 impl McpToolBinding {
@@ -281,8 +302,7 @@ impl McpToolBinding {
 
     /// The same tool on the same connection.
     pub fn same_binding(&self, other: &Self) -> bool {
-        self.qualified_name == other.qualified_name
-            && Arc::ptr_eq(&self.transport, &other.transport)
+        self.qualified_name == other.qualified_name && self.tool.is_same(&other.tool)
     }
 }
 
@@ -479,13 +499,11 @@ impl McpSnapshotReader {
     pub fn load(&self) -> Arc<McpSnapshot> {
         Arc::clone(&self.0.load().snapshot)
     }
-
-    pub fn load_full(&self) -> Arc<McpSnapshot> {
-        self.load()
-    }
 }
 
 pub enum McpCommand {
+    /// Connects to the servers, if nobody said so yet.
+    Begin,
     Toggle {
         server: String,
         enabled: bool,
@@ -500,10 +518,18 @@ pub enum McpCommand {
     },
 }
 
+impl McpCommand {
+    /// Whoever turns a server on or off wants them to run.
+    fn begins(&self) -> bool {
+        !matches!(self, Self::Shutdown { .. })
+    }
+}
+
 #[derive(Clone)]
 pub struct McpHandle {
     cmd_tx: flume::Sender<McpCommand>,
     published: Arc<ArcSwap<McpPublishedState>>,
+    changed: Arc<Event>,
     /// Never changes after startup, so it lives here instead of being
     /// copied into every republished `ToolIndex`.
     defer_tools: usize,
@@ -647,10 +673,7 @@ impl McpSession {
                             .index
                             .tools
                             .get(&d.qualified_name)
-                            .is_some_and(|pinned| {
-                                tool.raw_name == pinned.raw_name
-                                    && Arc::ptr_eq(&tool.transport, &pinned.transport)
-                            })
+                            .is_some_and(|pinned| tool.is_same(pinned))
                     })
                 })
             });
@@ -719,8 +742,7 @@ impl McpSession {
             .iter()
             .map(|(name, tool)| McpToolBinding {
                 qualified_name: Arc::clone(name),
-                raw_name: tool.raw_name.clone(),
-                transport: Arc::clone(&tool.transport),
+                tool: tool.clone(),
             })
             .collect()
     }
@@ -731,10 +753,7 @@ impl McpSession {
             .index
             .tools
             .get(&binding.qualified_name)
-            .is_some_and(|current| {
-                current.raw_name == binding.raw_name
-                    && Arc::ptr_eq(&current.transport, &binding.transport)
-            })
+            .is_some_and(|current| current.is_same(&binding.tool))
     }
 
     pub async fn call_bound_tool(
@@ -747,7 +766,12 @@ impl McpSession {
                 name: binding.qualified_name.to_string(),
             });
         }
-        transport::call_tool(binding.transport.as_ref(), &binding.raw_name, args).await
+        transport::call_tool(
+            binding.tool.transport.as_ref(),
+            &binding.tool.raw_name,
+            args,
+        )
+        .await
     }
 
     pub fn wire_names(&self) -> Vec<String> {
@@ -840,6 +864,12 @@ impl McpHandle {
         McpSnapshotReader(Arc::clone(&self.published))
     }
 
+    /// Wakes on the next snapshot. Listen before reading, so one between the
+    /// two is not missed.
+    pub fn changed(&self) -> EventListener {
+        self.changed.listen()
+    }
+
     pub fn has_tool(&self, name: &str) -> bool {
         self.published.load().index.tools.contains_key(name)
     }
@@ -858,19 +888,6 @@ impl McpHandle {
                 .then(|| interned(&internal_tool_name(name)))
                 .flatten()
         })
-    }
-
-    pub async fn call_tool(&self, qualified_name: &str, args: &Value) -> Result<String, McpError> {
-        let (raw_name, transport) = {
-            let state = self.published.load();
-            let Some(t) = state.index.tools.get(qualified_name) else {
-                return Err(McpError::UnknownTool {
-                    name: qualified_name.into(),
-                });
-            };
-            (t.raw_name.clone(), Arc::clone(&t.transport))
-        };
-        transport::call_tool(transport.as_ref(), &raw_name, args).await
     }
 
     pub fn prompt_binding(&self, qualified_name: &str) -> Option<McpPromptBinding> {
@@ -910,19 +927,6 @@ impl McpHandle {
             })
     }
 
-    pub async fn get_prompt(
-        &self,
-        qualified_name: &str,
-        arguments: &HashMap<String, String>,
-    ) -> Result<Vec<protocol::PromptMessage>, McpError> {
-        let binding =
-            self.prompt_binding(qualified_name)
-                .ok_or_else(|| McpError::UnknownPrompt {
-                    name: qualified_name.to_owned(),
-                })?;
-        self.get_bound_prompt(&binding, arguments).await
-    }
-
     pub async fn shutdown(&self) {
         let (ack_tx, ack_rx) = flume::bounded(1);
         self.send(McpCommand::Shutdown { ack: ack_tx });
@@ -951,13 +955,24 @@ pub async fn start(
     project_config: ProjectConfig,
     registry: CommandRegistry,
 ) -> (Option<McpHandle>, McpConfigErrors) {
+    let (handle, errors) = prepare(cwd, project_config, registry).await;
+    if let Some(handle) = &handle {
+        handle.send(McpCommand::Begin);
+    }
+    (handle, errors)
+}
+
+/// As [`start`], but no server runs before [`McpCommand::Begin`]: some can only
+/// run once, and the one before may still be there.
+pub async fn prepare(
+    cwd: &Path,
+    project_config: ProjectConfig,
+    registry: CommandRegistry,
+) -> (Option<McpHandle>, McpConfigErrors) {
     tracing::info!(cwd = %cwd.display(), "starting MCP");
     let cwd = cwd.to_owned();
     let (config, config_errors) = smol::unblock(move || load_config(&cwd, project_config)).await;
-    (
-        start_with_config_inner(config, Some(registry)),
-        config_errors,
-    )
+    (prepare_with_config(config, Some(registry)), config_errors)
 }
 
 /// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
@@ -1004,6 +1019,12 @@ fn start_with_config_inner(
     config: McpConfig,
     commands: Option<CommandRegistry>,
 ) -> Option<McpHandle> {
+    let handle = prepare_with_config(config, commands)?;
+    handle.send(McpCommand::Begin);
+    Some(handle)
+}
+
+fn prepare_with_config(config: McpConfig, commands: Option<CommandRegistry>) -> Option<McpHandle> {
     if config.is_empty() {
         tracing::info!("no MCP servers configured, skipping");
         return None;
@@ -1027,6 +1048,7 @@ fn start_with_config_inner(
     let handle = McpHandle {
         cmd_tx,
         published: Arc::clone(&published),
+        changed: Arc::clone(&inner.changed),
         defer_tools,
         ready_rx,
     };
@@ -1040,7 +1062,7 @@ fn start_with_config_inner(
 /// Connect results ride the same loop as commands, so a `Shutdown` arriving
 /// mid-connect never waits for a slow `initialize`.
 enum Step {
-    Connected(usize, Result<StartResult, McpError>),
+    Connected(Connected),
     Command(McpCommand),
     /// Every handle is gone.
     Closed,
@@ -1053,9 +1075,7 @@ async fn run(
     ready_tx: flume::Sender<Infallible>,
 ) {
     let (connected_tx, connected_rx) = flume::unbounded();
-    // Held, not detached: dropping a pending connect drops the transport it
-    // owns, which kills the child process group it just spawned.
-    let connects = spawn_connects(&inner, connected_tx);
+    let mut has_begun = false;
     let mut ready = Some(ready_tx);
 
     let mut ack: Option<flume::Sender<()>> = None;
@@ -1064,8 +1084,7 @@ async fn run(
         let step = futures_lite::future::or(
             async {
                 match connected_rx.recv_async().await {
-                    Ok((i, result)) => Step::Connected(i, result),
-                    // Every connect landed, so only commands wake us now.
+                    Ok(connected) => Step::Connected(connected),
                     Err(_) => futures_lite::future::pending().await,
                 }
             },
@@ -1078,20 +1097,22 @@ async fn run(
         )
         .await;
 
-        match step {
-            Step::Connected(i, result) => {
-                // A toggle or reconnect that ran mid-connect owns the entry
-                // now, so a late result must not resurrect it. Dropping it
-                // kills the transport it carries.
-                if inner.entries[i].status == McpServerStatus::Connecting {
-                    let _ = apply_start_result(&mut inner.entries[i], result, "start");
+        if !has_begun && matches!(step, Step::Command(ref command) if command.begins()) {
+            has_begun = true;
+            for (index, entry) in inner.entries.iter_mut().enumerate() {
+                if entry.status == McpServerStatus::Connecting {
+                    begin_connect(entry, index, &connected_tx);
                 }
             }
+        }
+        match step {
+            Step::Command(McpCommand::Begin) => {}
+            Step::Connected(connected) => apply_connected(&mut inner, connected),
             Step::Command(McpCommand::Toggle { server, enabled }) => {
-                handle_toggle(&mut inner, &published, &server, enabled).await;
+                handle_toggle(&mut inner, &published, &connected_tx, &server, enabled).await;
             }
             Step::Command(McpCommand::Reconnect { server }) => {
-                handle_reconnect(&mut inner, &published, &server).await;
+                handle_reconnect(&mut inner, &published, &connected_tx, &server).await;
             }
             Step::Command(McpCommand::Shutdown { ack: tx }) => {
                 ack = Some(tx);
@@ -1102,7 +1123,6 @@ async fn run(
         inner.generation += 1;
         publish(&inner, &published);
     }
-    drop(connects);
     shutdown_all(&mut inner).await;
     inner.generation += 1;
     publish(&inner, &published);
@@ -1140,6 +1160,7 @@ fn release_ready(inner: &McpManagerInner, ready: &mut Option<flume::Sender<Infal
 async fn handle_toggle(
     inner: &mut McpManagerInner,
     published: &ArcSwap<McpPublishedState>,
+    connected_tx: &flume::Sender<Connected>,
     server_name: &str,
     enabled: bool,
 ) {
@@ -1153,9 +1174,7 @@ async fn handle_toggle(
     }
 
     if enabled {
-        if let Err(e) = refresh_server(inner, published, server_name).await {
-            warn!(server = %server_name, error = %e, "MCP server refresh failed");
-        }
+        restart_server(inner, published, connected_tx, server_name).await;
     } else if let Some(entry) = inner.entries.iter_mut().find(|e| e.name == server_name) {
         let old = entry.clear_connection();
         entry.status = McpServerStatus::Disabled;
@@ -1163,7 +1182,7 @@ async fn handle_toggle(
         shutdown_transport(old).await;
     }
 
-    info!(server = server_name, enabled, "MCP toggle complete");
+    info!(server = server_name, enabled, "MCP server toggled");
 }
 
 /// Restart the server with its stored config. Fresh OAuth tokens are picked up
@@ -1171,6 +1190,7 @@ async fn handle_toggle(
 async fn handle_reconnect(
     inner: &mut McpManagerInner,
     published: &ArcSwap<McpPublishedState>,
+    connected_tx: &flume::Sender<Connected>,
     server_name: &str,
 ) {
     let Some(entry) = inner.entries.iter().find(|e| e.name == server_name) else {
@@ -1184,10 +1204,7 @@ async fn handle_reconnect(
         );
         return;
     }
-    if let Err(e) = refresh_server(inner, published, server_name).await {
-        warn!(server = %server_name, error = %e, "reconnect failed");
-    }
-    info!(server = server_name, "MCP reconnect complete");
+    restart_server(inner, published, connected_tx, server_name).await;
 }
 
 async fn shutdown_all(inner: &mut McpManagerInner) {
@@ -1209,36 +1226,29 @@ async fn shutdown_all(inner: &mut McpManagerInner) {
 /// Tear the old transport down and wipe tools/prompts *before* starting the new one. That way
 /// a failed start leaves the entry empty instead of holding zombie tool references into a dead
 /// transport.
-async fn refresh_server(
+async fn restart_server(
     inner: &mut McpManagerInner,
     published: &ArcSwap<McpPublishedState>,
+    connected_tx: &flume::Sender<Connected>,
     server_name: &str,
-) -> Result<(), McpError> {
-    let Some(idx) = inner.entries.iter().position(|e| e.name == server_name) else {
-        return Err(McpError::Config(format!("unknown server '{server_name}'")));
+) {
+    let Some(index) = inner.entries.iter().position(|e| e.name == server_name) else {
+        warn!(server = server_name, "restart for unknown server");
+        return;
     };
-
-    let config = inner.entries[idx]
-        .config
-        .clone()
-        .ok_or_else(|| McpError::Config(format!("server '{server_name}' has no config")))?;
-
-    let old = {
-        let entry = &mut inner.entries[idx];
-        entry.status = McpServerStatus::Connecting;
-        entry.clear_connection()
-    };
+    let entry = &mut inner.entries[index];
+    if entry.config.is_none() {
+        warn!(
+            server = server_name,
+            "cannot restart a server with an invalid config"
+        );
+        return;
+    }
+    let old = entry.clear_connection();
+    entry.status = McpServerStatus::Connecting;
     publish_next(inner, published);
     shutdown_transport(old).await;
-
-    let result = start_server(&config).await;
-    apply_start_result(&mut inner.entries[idx], result, "refresh")?;
-    info!(
-        server = server_name,
-        tools = inner.entries[idx].tools.len(),
-        "MCP server refreshed"
-    );
-    Ok(())
+    begin_connect(&mut inner.entries[index], index, connected_tx);
 }
 
 fn publish_next(inner: &mut McpManagerInner, published: &ArcSwap<McpPublishedState>) {
@@ -1355,6 +1365,8 @@ fn parse_entries(
             transport: None,
             tools: Vec::new(),
             prompts: Vec::new(),
+            attempt: 0,
+            connect: None,
         });
     }
 
@@ -1367,46 +1379,37 @@ fn parse_entries(
         generation: 0,
         command_context,
         command_producer,
+        changed: Arc::default(),
     }
 }
 
-/// One task per enabled server, each reporting back as it lands, so `run`
-/// publishes a fast server's tools without waiting for the slowest.
-fn spawn_connects(
-    inner: &McpManagerInner,
-    tx: flume::Sender<(usize, Result<StartResult, McpError>)>,
-) -> Vec<smol::Task<()>> {
-    inner
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.status == McpServerStatus::Connecting)
-        .filter_map(|(i, e)| e.config.clone().map(|c| (i, c)))
-        .map(|(i, config)| {
-            let tx = tx.clone();
-            smol::spawn(async move {
-                let _ = tx.send_async((i, start_server(&config).await)).await;
-            })
-        })
-        .collect()
+/// Runs in its own task and reports back to `run`, so a fast server's tools are
+/// published without waiting for the slowest.
+fn begin_connect(entry: &mut ServerEntry, index: usize, tx: &flume::Sender<Connected>) {
+    let Some(config) = entry.config.clone() else {
+        return;
+    };
+    let attempt = entry.attempt;
+    let tx = tx.clone();
+    entry.connect = Some(smol::spawn(async move {
+        let result = start_server(&config).await;
+        let _ = tx.send((index, attempt, result));
+    }));
 }
 
-fn apply_start_result(
-    entry: &mut ServerEntry,
-    result: Result<StartResult, McpError>,
-    action: &'static str,
-) -> Result<(), McpError> {
+/// Dropping a superseded result kills the transport it carries.
+fn apply_connected(inner: &mut McpManagerInner, (index, attempt, result): Connected) {
+    let entry = &mut inner.entries[index];
+    if entry.attempt != attempt {
+        return;
+    }
     match result {
-        Ok(start) => {
-            entry.populate(start);
-            Ok(())
-        }
+        Ok(start) => entry.populate(start),
         Err(e) => {
             entry.status = status_from_err(&e);
             if !matches!(entry.status, McpServerStatus::NeedsAuth { .. }) {
-                warn!(server = %entry.name, action, error = %e, "MCP server start failed");
+                warn!(server = %entry.name, error = %e, "MCP server start failed");
             }
-            Err(e)
         }
     }
 }
@@ -1551,6 +1554,7 @@ fn publish(inner: &McpManagerInner, published: &ArcSwap<McpPublishedState>) {
             .collect()
     });
     published.store(Arc::clone(&state));
+    inner.changed.notify(usize::MAX);
     if let (Some(producer), Some(registrations)) = (&inner.command_producer, registrations)
         && let Err(error) = producer.replace(registrations)
     {
@@ -1606,10 +1610,12 @@ pub mod test_support {
         session.handle.ready_rx = ready_rx;
         session.handle.defer_tools = usize::MAX;
         let target = Arc::clone(&session.handle.published);
+        let changed = Arc::clone(&session.handle.changed);
         (
             session,
             move || {
                 target.store(published);
+                changed.notify(usize::MAX);
                 drop(ready);
             },
             commands,
@@ -1641,16 +1647,34 @@ pub mod test_support {
     /// Serves one prompt, `server.prompt`, whose `prompts/get` answers one
     /// user message with `text`.
     pub fn stub_prompt_session(qualified: &str, text: &str) -> McpSession {
-        stub_session_serving(&[], Some(Arc::from(text)), Some(qualified))
+        stub_session_serving(&[], stub_transport(Some(Arc::from(text))), Some(qualified))
     }
 
     fn stub_session_answering(tools: &[(&str, &str)], result: Option<Arc<str>>) -> McpSession {
-        stub_session_serving(tools, result, None)
+        stub_session_serving(tools, stub_transport(result), None)
+    }
+
+    fn stub_transport(result: Option<Arc<str>>) -> Arc<dyn McpTransport> {
+        Arc::new(StubTransport {
+            name: Arc::from("stub"),
+            result,
+        })
+    }
+
+    /// Like `stub_session`, but no call is ever answered. Each one that
+    /// reaches the server is announced on `called`.
+    #[cfg(test)]
+    pub(crate) fn silent_session(tools: &[(&str, &str)], called: flume::Sender<()>) -> McpSession {
+        let transport = SilentTransport {
+            name: Arc::from("stub"),
+            called,
+        };
+        stub_session_serving(tools, Arc::new(transport), None)
     }
 
     fn stub_session_serving(
         tools: &[(&str, &str)],
-        result: Option<Arc<str>>,
+        transport: Arc<dyn McpTransport>,
         prompt: Option<&str>,
     ) -> McpSession {
         let entry = ServerEntry {
@@ -1659,10 +1683,7 @@ pub mod test_support {
             transport_kind: "stub",
             origin: PathBuf::new(),
             status: McpServerStatus::Running,
-            transport: Some(Arc::new(StubTransport {
-                name: Arc::from("stub"),
-                result,
-            })),
+            transport: Some(transport),
             tools: tools
                 .iter()
                 .map(|(qualified, description)| McpToolDef {
@@ -1688,12 +1709,15 @@ pub mod test_support {
                     identity: Arc::new(()),
                 })
                 .collect(),
+            attempt: 0,
+            connect: None,
         };
         let inner = McpManagerInner {
             entries: vec![entry],
             generation: 0,
             command_context: None,
             command_producer: None,
+            changed: Arc::default(),
         };
         let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
         publish(&inner, &published);
@@ -1701,11 +1725,45 @@ pub mod test_support {
             McpHandle {
                 cmd_tx: flume::unbounded().0,
                 published,
+                changed: Arc::clone(&inner.changed),
                 defer_tools: 0,
                 ready_rx: flume::bounded(0).1,
             },
             &[],
         )
+    }
+
+    #[cfg(test)]
+    struct SilentTransport {
+        name: Arc<str>,
+        called: flume::Sender<()>,
+    }
+
+    #[cfg(test)]
+    impl McpTransport for SilentTransport {
+        fn send_request<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: Option<Value>,
+        ) -> transport::BoxFuture<'a, Result<Value, McpError>> {
+            Box::pin(async move {
+                let _ = self.called.send(());
+                std::future::pending().await
+            })
+        }
+        fn send_notification<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: Option<Value>,
+        ) -> transport::BoxFuture<'a, Result<(), McpError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown<'a>(&'a self) -> transport::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn server_name(&self) -> &Arc<str> {
+            &self.name
+        }
     }
 
     /// Without a `result`, fails every call with `UnknownTool`, which is how a
@@ -1745,9 +1803,6 @@ pub mod test_support {
         }
         fn server_name(&self) -> &Arc<str> {
             &self.name
-        }
-        fn transport_kind(&self) -> &'static str {
-            "stub"
         }
     }
 }

@@ -11,6 +11,10 @@ strum = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 
+# New ids need random bytes, and `ukai-core.wasm` imports nothing that has some.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+uuid = { workspace = true, features = ["v7"] }
+
 [dev-dependencies]
 serde_json = { workspace = true }
 test-case = { workspace = true }

@@ -1,0 +1,24 @@
+[package]
+name = "ukai-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Links between ukai nodes over iroh"
+license.workspace = true
+
+[features]
+# A relay in this process, for tests.
+test-support = ["dep:iroh-relay"]
+
+[dependencies]
+flume = { workspace = true }
+futures-lite = { workspace = true }
+iroh = { workspace = true }
+iroh-mdns-address-lookup = { workspace = true }
+iroh-relay = { workspace = true, optional = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }

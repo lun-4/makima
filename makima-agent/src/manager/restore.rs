@@ -318,7 +318,7 @@ impl AgentManagerHandle {
         let mut held = false;
         let mut count = 0;
         for (&turn, origin) in &scope.admitted {
-            if scope.holds_input(origin) {
+            if scope.holds_input(origin) && !scope.was_stopped(&turn) {
                 continue;
             }
             if hold_unstarted

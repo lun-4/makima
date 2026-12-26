@@ -2,6 +2,8 @@ use std::mem;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use makima_config::DEFAULT_TYPEWRITER_MS_PER_CHAR;
+
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SPINNER_STRS: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
 const SPINNER_FRAME_MS: u128 = 80;
@@ -34,7 +36,6 @@ pub fn animation_elapsed_ms() -> u128 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis()
 }
 
-const DEFAULT_MS_PER_CHAR: u64 = 4;
 const MIN_DURATION_MS: u64 = 30;
 const MAX_DURATION_MS: u64 = 1000;
 
@@ -51,14 +52,14 @@ pub struct Typewriter {
 
 impl Default for Typewriter {
     fn default() -> Self {
-        Self::with_speed(DEFAULT_MS_PER_CHAR)
+        Self::with_speed(DEFAULT_TYPEWRITER_MS_PER_CHAR)
     }
 }
 
 impl Typewriter {
     #[cfg(test)]
     pub fn new() -> Self {
-        Self::with_speed(DEFAULT_MS_PER_CHAR)
+        Self::with_speed(DEFAULT_TYPEWRITER_MS_PER_CHAR)
     }
 
     pub fn with_speed(ms_per_char: u64) -> Self {

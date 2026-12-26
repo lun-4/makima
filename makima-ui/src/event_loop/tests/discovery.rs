@@ -1,13 +1,17 @@
-use super::{with_event_loop_providers, with_event_loop_runtime_providers};
+use super::{
+    RuntimeHarness, limit_models, pump_until, run_command, run_event_loop,
+    with_event_loop_providers, with_event_loop_runtime_providers,
+};
+use crate::components::picker::Picker;
 use crate::components::{Action, key, model_picker::ModelPickerAction};
-use crate::event_loop::commands::target_models;
-use crate::event_loop::{EventLoop, InternalEvent, ProviderSlot};
+use crate::event_loop::EventLoop;
 use crate::model_id;
-use crossterm::event::KeyCode;
+use crossterm::event::{Event, KeyCode};
 use makima_agent::session::options::MODEL_OPTION_ID;
-use makima_commands::{CompletionResult, HostContextResponse, HostResponse};
+use makima_config::PermissionsConfig;
 use makima_domain::ModelPolicy;
 use makima_lua::orchestration::ModelCatalog;
+use makima_lua::provider_usage::ProviderSlot;
 use makima_providers::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::test_util::{FakeAuth, unchecked_registry};
@@ -20,10 +24,8 @@ use makima_providers::{
 };
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::Value;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use test_case::test_case;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -115,6 +117,20 @@ fn open(event_loop: &mut EventLoop<'_>, model: &str) {
     open_with_draft(event_loop, model, ModelSelectionPatch::default());
 }
 
+/// Has the app take in what its worker says of the models by now.
+fn show_models(event_loop: &mut EventLoop<'_>) {
+    let app = &mut event_loop.sessions[0].app;
+    let _ = app.poll_models();
+}
+
+/// Has the worker look at the logins again, and the app take in what it says
+/// of the models of {provider} then.
+fn recheck(event_loop: &mut EventLoop<'_>, provider: &str) {
+    smol::block_on(event_loop.ctx.providers.check_auth(|| {}));
+    smol::block_on(event_loop.ctx.catalog.apply(provider));
+    show_models(event_loop);
+}
+
 fn picker_text(event_loop: &mut EventLoop<'_>) -> String {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
@@ -190,14 +206,14 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
     ));
     smol::block_on(providers.check_auth(|| {}));
 
-    with_event_loop_providers(Arc::clone(&providers), |event_loop| {
-        let policy = Arc::new(ModelPolicy::new(&[RECENT.into(), CATALOG.into()], &[]).unwrap());
-        event_loop.ctx.model_policy = Arc::clone(&policy);
-        event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .model_policy = Arc::clone(&policy);
+    let policy = Arc::new(ModelPolicy::new(&[RECENT.into(), CATALOG.into()], &[]).unwrap());
+    let mut harness = RuntimeHarness::with(PermissionsConfig::default(), Arc::clone(&providers));
+    harness.change_host(|ctx| ctx.model_policy = Arc::clone(&policy));
+    let runtime = |harness: &mut RuntimeHarness| harness.runtime(harness.session());
+    run_event_loop(harness, runtime, |event_loop| {
+        limit_models(event_loop, 0, Arc::clone(&policy));
         event_loop.sync_orchestration();
+        show_models(event_loop);
         event_loop.sessions[0]
             .app
             .model_picker
@@ -208,7 +224,7 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
         event_loop.handle_action(0, Action::RefreshModels);
         entered_rx.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(event_loop.ctx.catalog.listed(), models);
-        event_loop.sync_model_discovery();
+        show_models(event_loop);
         let text = picker_text(event_loop);
         assert!(text.contains("Recent"), "{text}");
         assert!(text.contains("discovery-recent"), "{text}");
@@ -223,11 +239,13 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
         assert_picker_usable(event_loop);
         open(event_loop, RECENT);
 
-        event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .model_policy = Arc::new(ModelPolicy::new(&[], &[RECENT.into()]).unwrap());
+        limit_models(
+            event_loop,
+            0,
+            Arc::new(ModelPolicy::new(&[], &[RECENT.into()]).unwrap()),
+        );
         event_loop.sync_orchestration();
+        show_models(event_loop);
         let text = picker_text(event_loop);
         assert!(text.contains("discovery-recent"), "{text}");
         assert!(!text.contains("Recent"), "{text}");
@@ -239,32 +257,24 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
                 .handle_key(key(KeyCode::Enter)),
             ModelPickerAction::Select(selection) if selection == ModelSelectionPatch::default()
         ));
-        event_loop.sessions[0]
-            .handles
-            .orchestration_template
-            .model_policy = policy;
+        limit_models(event_loop, 0, policy);
         event_loop.sync_orchestration();
+        show_models(event_loop);
         assert_picker_usable(event_loop);
 
         release_tx.send(()).unwrap();
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let warning = event_loop
-                .warn_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
-            if warning.starts_with(&format!("{DISPLAY_NAME}:")) {
-                assert!(warning.contains(FAILURE_MESSAGE), "{warning}");
-                break;
-            }
-        }
-        event_loop.sync_model_discovery();
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].app.notices().iter().any(|notice| {
+                notice.text.starts_with(&format!("{DISPLAY_NAME}:"))
+                    && notice.text.contains(FAILURE_MESSAGE)
+            })
+        });
+        show_models(event_loop);
         assert_eq!(event_loop.ctx.catalog.listed(), models);
         assert_picker_usable(event_loop);
 
         auth.set(AuthState::Missing);
-        smol::block_on(providers.check_auth(|| {}));
-        event_loop.sync_model_discovery();
+        recheck(event_loop, PROVIDER);
         open(event_loop, RECENT);
         let text = picker_text(event_loop);
         assert!(text.contains("discovery-recent"), "{text}");
@@ -283,17 +293,13 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
 const LOGGED_OUT: &str = "vault";
 const LOGGED_OUT_MODEL: &str = "vault/discovery-hidden";
 
-/// {PROVIDER} with {CATALOG}, logged in, and {LOGGED_OUT} with its model.
-fn two_providers(logged_out: &FakeAuth) -> Arc<ProviderRegistry> {
+/// {PROVIDER} with {CATALOG}, and {LOGGED_OUT} with its model.
+fn two_providers(first: &FakeAuth, second: &FakeAuth) -> Arc<ProviderRegistry> {
     let models = |spec: &str| vec![ModelInfo::id_only(model_id(spec).id.to_string())];
     let registry = unchecked_registry(
         vec![
-            (
-                PROVIDER,
-                FakeAuth::new(AuthState::Configured),
-                models(CATALOG),
-            ),
-            (LOGGED_OUT, logged_out.clone(), models(LOGGED_OUT_MODEL)),
+            (PROVIDER, first.clone(), models(CATALOG)),
+            (LOGGED_OUT, second.clone(), models(LOGGED_OUT_MODEL)),
         ],
         ModelTiers::default(),
     );
@@ -301,67 +307,56 @@ fn two_providers(logged_out: &FakeAuth) -> Arc<ProviderRegistry> {
     Arc::new(registry)
 }
 
-/// Handles events until one says the listed models may have changed.
-fn wait_for_landing(event_loop: &mut EventLoop<'_>) {
-    loop {
-        let event = event_loop.internal_rx.recv_timeout(TIMEOUT).unwrap();
-        let landed = matches!(event, InternalEvent::ModelsDiscovered);
-        event_loop.handle_internal(event);
-        if landed {
-            return;
-        }
-    }
+fn logged_in() -> FakeAuth {
+    FakeAuth::new(AuthState::Configured)
 }
 
-#[test]
-fn logged_out_provider_is_hidden_from_every_tui_list() {
-    let auth = FakeAuth::new(AuthState::Missing);
-    let providers = two_providers(&auth);
-    with_event_loop_providers(Arc::clone(&providers), |event_loop| {
-        let runtime = Arc::clone(&event_loop.ctx.command_runtime);
+/// The rows of the popup under `/model `.
+fn popup_models(event_loop: &mut EventLoop<'_>) -> Vec<String> {
+    for character in "/model ".chars() {
+        event_loop.handle_input(Event::Key(key(KeyCode::Char(character))));
+    }
+    pump_until(event_loop, |event_loop| {
+        let palette = &event_loop.sessions[0].app.command_palette;
+        palette.has_argument_selectable()
+    });
+    let rows = event_loop.sessions[0]
+        .app
+        .command_palette
+        .argument_match_items();
+    rows.iter().map(|row| row.insertion.to_string()).collect()
+}
+
+#[test_case(AuthState::Saved, AuthState::Missing, false ; "logged_out")]
+#[test_case(AuthState::Missing, AuthState::Saved, true ; "logged_in")]
+fn every_tui_list_has_a_provider_only_while_it_is_logged_in(
+    before: AuthState,
+    now: AuthState,
+    listed: bool,
+) {
+    let auth = FakeAuth::new(before);
+    with_event_loop_providers(two_providers(&logged_in(), &auth), |event_loop| {
+        let hidden = model_id(LOGGED_OUT_MODEL);
+        event_loop.sync_orchestration();
+        show_models(event_loop);
+        open(event_loop, CATALOG);
+        assert_eq!(
+            picker_text(event_loop).contains(&*hidden.id),
+            before.is_usable()
+        );
+
+        auth.set(now);
+        recheck(event_loop, LOGGED_OUT);
+
+        assert_eq!(picker_text(event_loop).contains(&*hidden.id), listed);
         let app = &mut event_loop.sessions[0].app;
-        app.command_runtime = Arc::clone(&runtime);
-        app.command_target = runtime.bind_target();
-
-        let listed = |event_loop: &mut EventLoop<'_>| {
-            event_loop.sync_orchestration();
-            event_loop.sync_model_discovery();
-            let app = &event_loop.sessions[0].app;
-            let target = &app.command_target;
-            let pinned = runtime.target_admission(target).unwrap();
-            let Ok(HostResponse::Context(HostContextResponse::Models {
-                listed: fragments, ..
-            })) = target_models(&pinned)
-            else {
-                panic!("models request failed");
-            };
-            let command = runtime.registry.resolve_for(target, "/model").unwrap();
-            let completion = runtime
-                .registry
-                .open_completion(command, target.id())
-                .unwrap();
-            let CompletionResult::Items(items) =
-                smol::block_on(completion.complete("".into(), "".into(), 0, "insert".into()))
-            else {
-                panic!("expected model completions");
-            };
-            let mentions = app.completion_ctx().models;
-            open(event_loop, CATALOG);
-            let picker = picker_text(event_loop).contains("discovery-hidden");
-            [
-                fragments.contains(&model_id(LOGGED_OUT_MODEL)),
-                items
-                    .iter()
-                    .any(|item| &*item.item().insertion == LOGGED_OUT_MODEL),
-                mentions.contains(&model_id(LOGGED_OUT_MODEL)),
-                picker,
-            ]
-        };
-        assert_eq!(listed(event_loop), [false; 4]);
-
-        auth.set(AuthState::Saved);
-        smol::block_on(providers.check_auth(|| {}));
-        assert_eq!(listed(event_loop), [true; 4]);
+        assert_eq!(app.completion_ctx().models.contains(&hidden), listed);
+        app.close_all_overlays();
+        let popup = popup_models(event_loop);
+        assert!(popup.contains(&CATALOG.to_owned()), "{popup:?}");
+        assert_eq!(popup.contains(&LOGGED_OUT_MODEL.to_owned()), listed);
+        let command = format!("/model {}", hidden.id);
+        assert_eq!(run_command(event_loop, 0, &command).is_ok(), listed);
     });
 }
 
@@ -379,7 +374,7 @@ fn a_failed_check_is_shown_to_those_who_miss_the_provider(
     if listed {
         auth.set(AuthState::Configured);
     }
-    let providers = two_providers(&auth);
+    let providers = two_providers(&logged_in(), &auth);
     if holds_tier {
         let model = model_id(LOGGED_OUT_MODEL);
         providers.tiers().assign(model, ModelTier::Weak);
@@ -397,24 +392,21 @@ fn a_failed_check_is_shown_to_those_who_miss_the_provider(
 
 #[test]
 fn hidden_provider_keeps_the_current_model() {
-    let auth = FakeAuth::new(AuthState::Configured);
-    let providers = two_providers(&auth);
+    let auth = logged_in();
+    let providers = two_providers(&logged_in(), &auth);
     with_event_loop_runtime_providers(
         &providers,
         |harness| {
             let startup = providers.model(&model_id(LOGGED_OUT_MODEL)).unwrap();
-            harness.ctx.as_mut().unwrap().model_slot =
-                ProviderSlot::new(startup, provider::unconfigured()).0;
-            harness
-                .ctx()
-                .spawn_runtime_with_provider(harness.session(), None)
-                .unwrap()
+            harness.change_host(|ctx| {
+                ctx.model_slot = ProviderSlot::new(startup, provider::unconfigured()).0;
+            });
+            harness.runtime(harness.session())
         },
         |event_loop| {
             event_loop.sync_orchestration();
             auth.set(AuthState::Missing);
-            smol::block_on(providers.check_auth(|| {}));
-            smol::block_on(event_loop.ctx.catalog.apply(LOGGED_OUT));
+            recheck(event_loop, LOGGED_OUT);
 
             let options = event_loop.sessions[0].coordinator.read().options();
             let model = options
@@ -426,7 +418,6 @@ fn hidden_provider_keeps_the_current_model() {
             let values: Vec<_> = model.definition.values.iter().map(|v| &*v.value).collect();
             assert_eq!(values, [LOGGED_OUT_MODEL, CATALOG]);
 
-            event_loop.sync_model_discovery();
             open(event_loop, LOGGED_OUT_MODEL);
             let text = picker_text(event_loop);
             assert!(text.contains("discovery-hidden"), "{text}");
@@ -438,13 +429,26 @@ fn hidden_provider_keeps_the_current_model() {
     );
 }
 
+/// Goes on with the loop until the picker has {model} no more.
+fn pump_while_listed(event_loop: &mut EventLoop<'_>, model: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while picker_text(event_loop).contains(model) {
+        assert!(Instant::now() < deadline, "{model} is still listed");
+        pump_until(event_loop, |_| true);
+        show_models(event_loop);
+    }
+}
+
 #[test]
 fn busy_session_does_not_hold_back_the_picker() {
-    let auth = FakeAuth::new(AuthState::Configured);
-    with_event_loop_providers(two_providers(&auth), |event_loop| {
+    let (first, second) = (logged_in(), logged_in());
+    with_event_loop_providers(two_providers(&first, &second), |event_loop| {
         event_loop.sync_orchestration();
-        open(event_loop, CATALOG);
-        assert!(picker_text(event_loop).contains("discovery-hidden"));
+        show_models(event_loop);
+        open(event_loop, RECENT);
+        let text = picker_text(event_loop);
+        assert!(text.contains("discovery-catalog"), "{text}");
+        assert!(text.contains("discovery-hidden"), "{text}");
         let lease = event_loop.sessions[0]
             .coordinator
             .reserve_transaction(Default::default())
@@ -452,15 +456,14 @@ fn busy_session_does_not_hold_back_the_picker() {
 
         // The first landing's options now wait for the lease, and the second
         // must reach the picker all the same.
-        auth.set(AuthState::Missing);
-        auth.hold();
+        first.set(AuthState::Missing);
+        second.set(AuthState::Missing);
+        second.hold();
         event_loop.handle_action(0, Action::RefreshModels);
-        wait_for_landing(event_loop);
+        pump_while_listed(event_loop, "discovery-catalog");
         assert!(picker_text(event_loop).contains("discovery-hidden"));
-        auth.release();
-        while picker_text(event_loop).contains("discovery-hidden") {
-            wait_for_landing(event_loop);
-        }
+        second.release();
+        pump_while_listed(event_loop, "discovery-hidden");
         drop(lease);
     });
 }

@@ -609,6 +609,7 @@ fn dispatch(
         } => reply(store.records(&session_id, after_ord, limit_bytes)?),
         Request::List { filter } => reply(store.list(&filter)?),
         Request::Latest { cwd } => reply(store.latest(&cwd)?),
+        Request::SchemaVersion {} => reply(store.schema_version()?),
         Request::DeleteSession { session_id, own } => {
             store.delete_session(&session_id, own.as_ref())?;
             leases.forget(&session_id);

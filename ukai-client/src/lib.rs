@@ -1,0 +1,17 @@
+//! What a client of ukai's daemon needs, without a screen and without the network between nodes:
+//! finding the daemon, requests, events, and channels to threads ([`Client`]).
+
+mod client;
+mod discovery;
+mod failure;
+mod sessions;
+
+pub use self::{
+    client::{Client, ClientError},
+    discovery::{
+        DAEMON_FILE, DaemonFile, LOCK_FILE, NO_DAEMON, NoDaemon, OtherVersion, Versions, find,
+    },
+    failure::Failure,
+    sessions::{has_worker, held_by_daemon, threads_here},
+};
+pub use ukai_protocol::mentions;

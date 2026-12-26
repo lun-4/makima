@@ -1,0 +1,65 @@
+# Builds and tests ukai's web client once, with the ukai-core.wasm that every client runs. The artifact
+# `ukai-web` belongs into ukai-web/dist, and `just web-all` takes it for what it would build. The tests
+# in a browser are among those of the job `test` in rust.yml, since they need a daemon.
+name: Web client
+
+on:
+  workflow_call:
+
+env:
+  BINARYEN_VERSION: version_134.a
+  BINARYEN_SHA256: 1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+
+jobs:
+  build:
+    name: Build + Test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      # `just web-all` compares the checksums, and builds no part again that is what the sources give.
+      - uses: actions/cache@v4
+        id: net
+        with:
+          path: ukai-web/dist/net.*
+          key: ukai-web-net-${{ hashFiles('ukai-web/net/**', 'ukai-web/app/pack.mjs') }}
+      - uses: actions/cache@v4
+        id: core
+        with:
+          path: |
+            ukai-web/dist/core.sums
+            ukai-web/dist/ukai-core.wasm.gz
+          key: ukai-core-wasm-${{ hashFiles('Cargo.toml', 'ukai-core-wasm/**', 'makima-domain/Cargo.toml', 'makima-domain/src/**', 'makima-protocol/Cargo.toml', 'makima-protocol/src/**', 'ukai-core/Cargo.toml', 'ukai-core/src/**', 'ukai-json/Cargo.toml', 'ukai-json/src/**', 'ukai-protocol/Cargo.toml', 'ukai-protocol/src/**', 'ukai-web/app/pack.mjs') }}
+      - name: Find the version of wasm-bindgen
+        if: steps.net.outputs.cache-hit != 'true'
+        id: wasm-bindgen
+        run: echo "version=$(sed -n 's/^wasm-bindgen = "=\(.*\)"$/\1/p' ukai-web/net/Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        if: steps.net.outputs.cache-hit != 'true'
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+      - name: Install wasm-opt and the wasm target
+        if: steps.net.outputs.cache-hit != 'true' || steps.core.outputs.cache-hit != 'true'
+        run: |
+          .github/scripts/retry.sh curl -fsSL -o "$RUNNER_TEMP/binaryen.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/binaryen"
+          tar xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+          .github/scripts/retry.sh rustup target add wasm32-unknown-unknown
+      - run: just web-all
+      - run: just web-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
+          if-no-files-found: error
+          retention-days: 7

@@ -165,6 +165,10 @@ impl Store for Unblocked {
         self.run(move |store| store.latest(&cwd))
     }
 
+    fn schema_version(&self) -> Result<u32, StoreError> {
+        self.run(|store| store.schema_version())
+    }
+
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError> {
         let (session_id, own) = (session_id.to_owned(), own.cloned());
         self.run(move |store| store.delete_session(&session_id, own.as_ref()))

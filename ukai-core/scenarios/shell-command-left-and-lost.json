@@ -1,0 +1,13 @@
+{
+  "about": "a command that the user left running is told of when the link takes it along",
+  "behaviour": ["shell-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "!npm run dev"},
+    {"on": "thread", "expect": {"method": "_makima/session/shell/run", "params": {"id": "shell-1", "command": "npm run dev"}}},
+    {"user": "leave"},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"see": {"notices": [{"text": {"has": "left running"}}]}}
+  ]
+}

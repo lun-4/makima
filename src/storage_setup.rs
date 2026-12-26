@@ -8,10 +8,11 @@
 //! `makima storage serve`.
 
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
@@ -24,14 +25,15 @@ use makima_storage::store::import_state::StateImportOutcome;
 use makima_storage::store::netfs::{UNKNOWN_MOUNT_WARNING, probe};
 use makima_storage::store::{self, SqliteStore, Store, StoreError, StoreStatus, sqlite};
 use makima_store_remote::discovery::{
-    self, Discovery, DiscoveryFile, HostId, SERVER_LOCK_FILE, ServerLock, classify,
+    self, Discovery, DiscoveryFile, HostId, SERVER_LOCK_FILE, STORAGE_TOKEN_ENV, ServerLock,
+    classify,
 };
 use makima_store_remote::protocol::STORE_PATH;
 use makima_store_remote::{Endpoint, Rediscover, RemoteStore};
 use tracing::{info, warn};
 
 pub const STORAGE_SERVER_ENV: &str = "MAKIMA_STORAGE_SERVER";
-pub const STORAGE_TOKEN_ENV: &str = "MAKIMA_STORAGE_TOKEN";
+static OWNED_TOKEN: OnceLock<String> = OnceLock::new();
 const AUTO: &str = "auto";
 const OFF: &str = "off";
 const WS_SCHEME: &str = "ws://";
@@ -54,6 +56,8 @@ pub const OFF_FOREIGN_ERR: &str =
 pub const OFF_FOREIGN_HINT: &str =
     "if that server is gone for good, delete storage-server.json from the state dir";
 pub const NO_TOKEN_ERR: &str = "no token for the storage server: set MAKIMA_STORAGE_TOKEN";
+pub const OWNED_WITHOUT_URL_ERR: &str =
+    "a worker of a daemon needs the url of its store in --storage-server";
 pub const UNREADABLE_DISCOVERY_ERR: &str = "cannot read the storage server file";
 pub const UNREADABLE_DISCOVERY_LOCAL: &str = "so this makima uses the local makima.db; if a storage server on another machine shares this state dir, make the file readable or pass --storage-server";
 pub const UNREACHABLE_HINT: &str =
@@ -69,6 +73,16 @@ pub enum StorageServer {
     Auto,
     Off,
     Url(String),
+}
+
+impl fmt::Display for StorageServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Auto => AUTO,
+            Self::Off => OFF,
+            Self::Url(url) => url,
+        })
+    }
 }
 
 pub fn parse_storage_server(value: &str) -> Result<StorageServer, String> {
@@ -179,6 +193,47 @@ pub fn open_store(
         .with_context(|| format!("create {}", state_dir.path().display()))?;
     let host = Host::detect(state_dir)?;
     open_store_on(selection, state_dir, &host, report)
+}
+
+/// Takes the token of the daemon's store, which the daemon says first on stdin. In a sandbox no
+/// command of an agent can look for it in this process.
+pub fn take_owned_token() -> io::Result<()> {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let token = line.trim_end();
+    if !token.is_empty() {
+        OWNED_TOKEN.get_or_init(|| token.to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if is_in_pid_namespace() {
+        // SAFETY: only sets a flag of this process
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Without one of its own, a command could look into the daemon just as well, and whoever debugs
+/// makima may want to look into its workers.
+#[cfg(target_os = "linux")]
+fn is_in_pid_namespace() -> bool {
+    /// `PROC_PID_INIT_INO` of the kernel.
+    const OF_THE_MACHINE: &str = "pid:[4026531836]";
+    fs::read_link("/proc/self/ns/pid").is_ok_and(|it| it.as_os_str() != OF_THE_MACHINE)
+}
+
+/// The store that the daemon of a worker serves. It is not looked for again once
+/// the connection is lost: a worker that got back to it would write to sessions
+/// that other workers continue by then.
+pub fn open_owned_store(selection: &StorageServer, state_dir: &StateDir) -> Result<Arc<dyn Store>> {
+    let StorageServer::Url(url) = selection else {
+        bail!(OWNED_WITHOUT_URL_ERR);
+    };
+    let token = OWNED_TOKEN.get().ok_or_else(|| eyre!(NO_TOKEN_ERR))?;
+    let store: Arc<dyn Store> = Arc::new(RemoteStore::connect_once(url, token)?);
+    store::install(state_dir, Arc::clone(&store));
+    Ok(store)
 }
 
 /// What the sessions in the store of {state_dir} spent, and warnings to show.
@@ -436,9 +491,10 @@ fn open_remote(
     from: Option<&Path>,
     rediscover: Rediscover,
 ) -> Result<StoreSetup> {
-    let remote: Arc<dyn Store> = Arc::new(connect(url, token, from, rediscover)?);
-    log_status_transitions(Arc::clone(&remote), url.to_owned());
-    store::install(dir, remote);
+    let remote = connect(url, token, from, rediscover)?;
+    store::install(dir, Arc::new(remote));
+    // Not the store itself, which `/rc` swaps for the daemon's.
+    log_status_transitions(dir.store()?, url.to_owned());
     let pending = pending_logs(dir);
     Ok(StoreSetup {
         warnings: (pending > 0)
@@ -506,6 +562,7 @@ fn log_status_transitions(store: Arc<dyn Store>, url: String) {
 pub(crate) mod tests {
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
     use clap::Parser;
     use makima_domain::id::MakimaId;
@@ -753,7 +810,9 @@ pub(crate) mod tests {
 
         assert!(Arc::ptr_eq(&lazy, &dir.store().unwrap()));
         let local: Arc<dyn Store> = store::local(&dir).unwrap();
-        assert!(Arc::ptr_eq(&lazy, &local));
+        let swap = dir.swap_store().unwrap();
+        let hold = swap.hold(Duration::ZERO).unwrap();
+        assert!(Arc::ptr_eq(&hold.store(), &local));
     }
 
     #[test]

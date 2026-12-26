@@ -1,0 +1,22 @@
+{
+  "about": "what still arrives of a turn that was stopped shows nowhere",
+  "behaviour": ["live-6", "stop-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "history", "agent": "CiM7WjYTqWDzhkpJRaNin", "compacted": false, "conversation": {"id": "CiM7WjbwiVLPeHKbwKeA4", "sent": 1}}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "text_delta", "text": "Hello "}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}
+    ]},
+    {"user": "stop"},
+    {"on": "thread", "expect": {"method": "session/cancel", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj"}}},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 2, "background_calls": 0}},
+      {"jsonrpc": "2.0", "method": "_makima/session/cancelled", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"fence": 2}}}
+    ]},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 1, "background_calls": 0}}},
+    {"see": {"thread": {"live": null, "is_working": false}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "text_delta", "text": "too late"}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}},
+    {"see": {"thread": {"live": null}}}
+  ]
+}

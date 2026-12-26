@@ -1,20 +1,23 @@
 use super::*;
 use makima_agent::ModeId;
-use makima_agent::session::recovery::{OpenSessionError, continuation_notice};
-use makima_commands::{CommandOutcome, InputDispatch};
+use makima_agent::session::recovery::continuation_notice;
 use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
 use makima_lua::test_support::PluginHostTestExt;
+use makima_lua::{CloseReason, OpenParams, OpenReason, OpenSession};
 use makima_providers::PreparedProvider;
 use makima_storage::session_state::{StoredCall, StoredCallOp};
-use makima_storage::sessions::{SessionError, journal_records};
+use makima_storage::sessions::SessionError;
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::install;
 use test_case::test_case;
 
-use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION, LOAD_SESSION_FAILED};
-use super::super::runtime::{disconnected_flash, session_store_disconnected};
 use crate::app::Mode;
 use crate::model_id;
+use makima_agent::journal::{Draft, JournalCommit};
+
+const LOAD_FOCUS_DISCONNECTED: &str = "storage disconnected: could not load the session";
+const LOAD_PLANNING_DISCONNECTED: &str =
+    "storage disconnected: could not load the planning session";
 
 #[test_case(false; "session_picker")]
 #[test_case(true; "back_to_planning")]
@@ -39,6 +42,7 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
         } else {
             let (reply, result) = flume::bounded(1);
             event_loop.handle_session_request(
+                event_loop.focused,
                 SessionRequest::Focus {
                     id: session.id.to_string(),
                 },
@@ -70,6 +74,7 @@ fn disconnected_store_notifies_when_a_stored_session_cannot_load(planning: bool)
             event_loop.back_to_planning(0, session.id);
         } else {
             event_loop.handle_session_request(
+                event_loop.focused,
                 SessionRequest::Focus {
                     id: session.id.to_string(),
                 },
@@ -81,17 +86,14 @@ fn disconnected_store_notifies_when_a_stored_session_cannot_load(planning: bool)
         });
         install(&storage, inner);
 
-        let expected = disconnected_flash(if planning {
-            LOAD_PLANNING_ACTION
+        let expected = if planning {
+            LOAD_PLANNING_DISCONNECTED
         } else {
-            LOAD_FOCUS_ACTION
-        });
-        assert_eq!(
-            event_loop.sessions[0].app.last_notice(),
-            Some(expected.as_str())
-        );
+            LOAD_FOCUS_DISCONNECTED
+        };
+        assert_eq!(event_loop.sessions[0].app.last_notice(), Some(expected));
         if !planning {
-            assert_eq!(result.try_recv().unwrap(), Err(expected));
+            assert_eq!(result.try_recv().unwrap(), Err(expected.to_owned()));
         }
         assert_eq!(event_loop.sessions.len(), 1);
         assert_eq!(event_loop.sessions[0].id(), current);
@@ -173,6 +175,7 @@ fn session_set_title_persists_without_checkpoint(live: bool) {
         };
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::SetTitle {
                 id: id.to_string(),
                 title: RAW_TITLE.into(),
@@ -223,19 +226,17 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
             entered: entered_tx,
             release: release_rx,
         })));
-        let prepared = event_loop
+        let opened = event_loop
             .ctx
-            .prepare_runtime_with_options(
-                session,
-                None,
-                PrepareOptions {
-                    offload: Some(Arc::clone(&store)),
-                    ..Default::default()
-                },
-                None,
-            )
+            .host()
+            .open_changed_for_test(session, |options| {
+                options.offload = Some(Arc::clone(&store));
+            })
             .unwrap();
-        let runtime = prepared.activate(&event_loop.ctx.model_slot, None).unwrap();
+        let attached = smol::block_on(event_loop.ctx.clone().attach(opened));
+        let Ok(runtime) = attached.map(|runtime| *runtime) else {
+            panic!("the session opens");
+        };
         event_loop.push_runtime(runtime);
         let worker = std::thread::spawn({
             let store = Arc::clone(&store);
@@ -243,7 +244,11 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
         });
         entered_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         let (reply_tx, reply_rx) = flume::unbounded();
-        event_loop.handle_session_request(SessionRequest::Delete { id: id.to_string() }, reply_tx);
+        event_loop.handle_session_request(
+            event_loop.focused,
+            SessionRequest::Delete { id: id.to_string() },
+            reply_tx,
+        );
         assert!(event_loop.position(id).is_none());
         assert!(matches!(store.put(BODY), Err(OffloadError::Closed)));
         assert!(reply_rx.is_empty());
@@ -302,7 +307,11 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
         assert_eq!(AppSession::load(id, &event_loop.ctx.storage).is_ok(), next);
 
         let (reply_tx, reply_rx) = flume::bounded(1);
-        event_loop.handle_session_request(SessionRequest::Delete { id: id.to_string() }, reply_tx);
+        event_loop.handle_session_request(
+            event_loop.focused,
+            SessionRequest::Delete { id: id.to_string() },
+            reply_tx,
+        );
         pump_until(event_loop, |_| !reply_rx.is_empty());
         assert_eq!(reply_rx.try_recv().unwrap(), Ok(json!(true)));
 
@@ -314,7 +323,7 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
         }
 
         let (live_tx, live_rx) = flume::bounded(1);
-        event_loop.handle_session_request(SessionRequest::Live, live_tx);
+        event_loop.handle_session_request(event_loop.focused, SessionRequest::Live, live_tx);
         let rows = live_rx.recv_timeout(PUMP_TIMEOUT).unwrap().unwrap();
         let rows = rows.as_array().unwrap();
         assert_eq!(rows.len(), 1);
@@ -388,7 +397,7 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
         let (entered_tx, entered_rx) = flume::bounded(1);
         let (_release_tx, release_rx) = flume::bounded(1);
         let dropped = Arc::new(AtomicBool::new(false));
-        let mut runtime = event_loop
+        let runtime = event_loop
             .ctx
             .spawn_runtime_with_provider(
                 session,
@@ -407,32 +416,31 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
         let artifact = store.path_of(&saved);
         let (manager, root) = runtime.handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
-        let Some(SessionLockState::Held(lease)) = runtime.session_lock.take() else {
-            panic!("expected held session lock");
-        };
-        let (completion_tx, completion_rx) = flume::bounded(1);
-        assert!(
-            completion_tx
-                .send(HeartbeatCompletion {
-                    result: Ok(session_lock::LockBeat::Lost),
-                    lease: Some(lease),
-                    deleted: false,
-                })
-                .is_ok()
-        );
-        runtime.session_lock = Some(SessionLockState::InFlight(completion_rx));
         let index = event_loop.push_runtime(runtime);
         event_loop.submit_text(index, PROMPT.into()).unwrap();
         entered_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         assert!(actor.snapshot().active_turn.is_some());
         assert!(!dropped.load(Ordering::Acquire));
+        let (beating_tx, beating) = flume::bounded(1);
+        let (lose, lost) = flume::bounded::<()>(1);
+        event_loop.ctx.host().beat_for_test(id, move |lease| {
+            beating_tx.send(()).unwrap();
+            lost.recv().unwrap();
+            (lease, Ok(session_lock::LockBeat::Lost))
+        });
+        beating.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
 
         let (reply_tx, reply_rx) = flume::bounded(1);
-        event_loop.handle_session_request(SessionRequest::Delete { id: id.to_string() }, reply_tx);
+        event_loop.handle_session_request(
+            event_loop.focused,
+            SessionRequest::Delete { id: id.to_string() },
+            reply_tx,
+        );
         assert!(event_loop.position(id).is_none());
+        lose.send(()).unwrap();
         assert_eq!(
             reply_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            Err(LOCK_LOST_MSG.into())
+            Err(crate::event_loop::lock::LOCK_LOST_MSG.into())
         );
         assert!(dropped.load(Ordering::Acquire));
         let snapshot = actor.snapshot();
@@ -494,14 +502,29 @@ fn new_session_inherits_focused_model_and_provider() {
 
     let harness = RuntimeHarness::new();
     let focused_model = Model::from_id(model_id(FOCUSED_MODEL));
-    let (focused_slot, _) = ProviderSlot::new(focused_model, Arc::new(FocusedProvider));
-
-    let (session, provider) = new_session_from_slot(&focused_slot, "/tmp");
-    assert_eq!(provider.provider.key_count(), FOCUSED_KEY_COUNT);
-    let runtime = harness
+    let focused = harness
         .ctx()
-        .spawn_runtime_with_provider(session, Some(provider))
+        .spawn_runtime_with_provider(
+            AppSession::new(focused_model.id.clone(), &harness.ctx().workspace_cwd),
+            Some(PreparedProvider {
+                model: focused_model,
+                provider: Arc::new(FocusedProvider),
+            }),
+        )
         .unwrap();
+    let opened = smol::block_on(harness.ctx().open(OpenParams {
+        session: OpenSession::New {
+            model: None,
+            id: None,
+        },
+        reason: OpenReason::Tab,
+        in_place_of: None,
+        beside: Some(focused.id()),
+        previous: None,
+    }));
+    let Ok(runtime) = opened else {
+        panic!("the session opens");
+    };
 
     let runtime_slot = runtime.model_slot.load();
     assert_eq!(runtime_slot.model.id, model_id(FOCUSED_MODEL));
@@ -509,8 +532,10 @@ fn new_session_inherits_focused_model_and_provider() {
         runtime.coordinator.read().model(),
         Some(model_id(FOCUSED_MODEL))
     );
+    assert_eq!(runtime_slot.provider.key_count(), FOCUSED_KEY_COUNT);
     drop(runtime_slot);
-    release_runtime(runtime);
+    release_runtime(*runtime);
+    release_runtime(focused);
 }
 
 #[test_case("/model anthropic/claude-opus-4-6 thinking=high fast=false"; "trailing_options")]
@@ -631,40 +656,31 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
 
         let (changed_release, changed_gate) = flume::unbounded();
         let (restored_release, restored_gate) = flume::unbounded();
-        event_loop.ctx.prepare_provider = sync_preparer(move |requested| {
-            let (name, release) = if requested.id == model_id(FIRST) {
-                ("changed", changed_gate.clone())
-            } else if requested.id == model_id(THIRD) {
-                ("restored", restored_gate.clone())
-            } else {
-                panic!("unexpected provider preparation: {}", requested.id)
-            };
-            Ok(PreparedProvider {
-                model: model(requested.id),
-                provider: Arc::new(RecordingProvider {
-                    name,
-                    requests: requests_tx.clone(),
-                    release,
-                }),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(move |requested| {
+                let (name, release) = if requested.id == model_id(FIRST) {
+                    ("changed", changed_gate.clone())
+                } else if requested.id == model_id(THIRD) {
+                    ("restored", restored_gate.clone())
+                } else {
+                    panic!("unexpected provider preparation: {}", requested.id)
+                };
+                Ok(PreparedProvider {
+                    model: model(requested.id),
+                    provider: Arc::new(RecordingProvider {
+                        name,
+                        requests: requests_tx.clone(),
+                        release,
+                    }),
+                })
+            }),
+        );
         event_loop.set_focused(2);
         event_loop.sync_orchestration();
-        let command_target = event_loop.sessions[2].app.command_target.clone();
-        let dispatch = event_loop
-            .ctx
-            .command_runtime
-            .registry
-            .dispatch_input(&command_target, command.into());
-        let dispatch = smol::spawn(dispatch);
-        let command = event_loop
-            .ctx
-            .command_runtime
-            .recv_timeout_for_test(RUNTIME_SHUTDOWN_TIMEOUT)
-            .unwrap();
+        start_command(event_loop, 2, command);
         event_loop.set_focused(1);
-        event_loop.handle_command(command);
-        smol::block_on(dispatch);
+        command_outcome(event_loop, 2).unwrap();
         let _ = event_loop.tick();
         releases[1].send(()).unwrap();
         send(event_loop, 2);
@@ -675,24 +691,12 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
 
         event_loop.set_focused(2);
         event_loop.sync_orchestration();
-        let dispatch = smol::spawn(
-            event_loop
-                .ctx
-                .command_runtime
-                .registry
-                .dispatch_input(&command_target, "/model fast=true".into()),
-        );
-        let command = event_loop
-            .ctx
-            .command_runtime
-            .recv_timeout_for_test(RUNTIME_SHUTDOWN_TIMEOUT)
-            .unwrap();
+        start_command(event_loop, 2, "/model fast=true");
         event_loop.set_focused(1);
-        event_loop.handle_command(command);
-        assert!(matches!(
-            smol::block_on(dispatch),
-            makima_commands::InputDispatch::Dispatched(makima_commands::CommandOutcome::Completed)
-        ));
+        assert_eq!(
+            command_outcome(event_loop, 2),
+            Ok(CommandOutcome::Completed)
+        );
         changed_release.send(()).unwrap();
         send(event_loop, 2);
         assert_eq!(
@@ -714,6 +718,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
         stored.save(&event_loop.ctx.storage).unwrap();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Focus {
                 id: stored.id.to_string(),
             },
@@ -759,12 +764,15 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
 fn resuming_a_session_saves_nothing_as_the_defaults() {
     with_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
-        event_loop.ctx.prepare_provider = sync_preparer(|model| {
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|model| {
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            }),
+        );
         let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
         stored.meta.thinking = Some(StoredThinking::Effort {
             level: Effort::High,
@@ -779,6 +787,7 @@ fn resuming_a_session_saves_nothing_as_the_defaults() {
         stored.save(&storage).unwrap();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Focus {
                 id: stored.id.to_string(),
             },
@@ -798,12 +807,13 @@ fn resuming_a_session_saves_nothing_as_the_defaults() {
 fn a_blank_tab_whose_saved_provider_fails_opens_on_the_startup_model() {
     const REVOKED: &str = "credentials revoked";
     with_event_loop(|event_loop| {
-        event_loop.ctx.prepare_provider = sync_preparer(|_| Err(REVOKED.into()));
+        set_preparer(&event_loop.ctx, sync_preparer(|_| Err(REVOKED.into())));
         DefaultsStore::shared(&event_loop.ctx.storage)
             .record(Some(&model_id(PREPARED_MODEL)), None);
         let startup = event_loop.ctx.model_slot.load().model.id.clone();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::New {
                 prompt: None,
                 focus: true,
@@ -821,12 +831,13 @@ fn a_blank_tab_whose_saved_provider_fails_opens_on_the_startup_model() {
 fn a_tab_opened_meanwhile_spares_the_deleted_last_tab_a_replacement() {
     with_event_loop(|event_loop| {
         let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
-        event_loop.ctx.prepare_provider = prepare;
+        set_preparer(&event_loop.ctx, prepare);
         DefaultsStore::shared(&event_loop.ctx.storage)
             .record(Some(&model_id(PREPARED_MODEL)), None);
         let deleted = event_loop.sessions[0].id();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Delete {
                 id: deleted.to_string(),
             },
@@ -880,8 +891,7 @@ fn a_reopened_session_shows_that_background_calls_were_interrupted() {
         });
         stored.save(&ctx.storage).unwrap();
         let mut runtime = ctx
-            .prepare_runtime(AppSession::load(stored.id, &ctx.storage).unwrap())
-            .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
+            .spawn_runtime(AppSession::load(stored.id, &ctx.storage).unwrap(), None)
             .unwrap();
 
         runtime.activate_deferred();
@@ -900,15 +910,20 @@ fn a_reopened_session_shows_that_background_calls_were_interrupted() {
 #[test_case(false; "default_launch")]
 #[test_case(true; "explicit_launch_model")]
 fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
-    with_event_loop(|event_loop| {
-        event_loop.ctx.initial_model_override = explicit_model;
-        event_loop.ctx.prepare_provider = sync_preparer(|mut model| {
-            model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
+    let mut harness = RuntimeHarness::new();
+    harness.change_host(|ctx| ctx.explicit_model = explicit_model);
+    let runtime = |harness: &mut RuntimeHarness| harness.runtime(harness.session());
+    run_event_loop(harness, runtime, |event_loop| {
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|mut model| {
+                model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            }),
+        );
         let high = StoredThinking::Effort {
             level: Effort::High,
         };
@@ -917,21 +932,16 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
         let ended_id = event_loop.sessions[0].id();
         let carried = event_loop.sessions[0].app.root_config().model.id.clone();
         assert_ne!(carried, model_id(PREPARED_MODEL));
-        let request = SessionReplacementRequest {
-            session: AppSession::new(carried, &event_loop.ctx.workspace_cwd),
-            kind: SessionReplacementKind::Reset { ended_id },
-            provider: None,
-        };
         guard_store(&event_loop.ctx.storage);
         let ui = ForbidStoreCalls::on_this_thread();
-        event_loop.request_replacement(0, request);
+        event_loop.request_replacement(0, SessionReplacementKind::Reset);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].id() != ended_id
         });
         drop(ui);
         let config = event_loop.sessions[0].app.root_config();
         assert_eq!(config.model.id, model_id(PREPARED_MODEL));
-        assert_eq!(StoredThinking::from(config.thinking), high);
+        assert_eq!(StoredThinking::from(config.settings.thinking), high);
     });
 }
 
@@ -940,16 +950,20 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
 #[test]
 fn new_tab_starts_on_the_saved_defaults_not_the_focused_model() {
     with_event_loop(|event_loop| {
-        event_loop.ctx.prepare_provider = sync_preparer(|mut model| {
-            model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
-            Ok(PreparedProvider {
-                model,
-                provider: Arc::new(StubProvider),
-            })
-        });
+        set_preparer(
+            &event_loop.ctx,
+            sync_preparer(|mut model| {
+                model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
+                Ok(PreparedProvider {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            }),
+        );
         fn new_tab(event_loop: &mut EventLoop<'_>) -> usize {
             let (reply_tx, reply_rx) = flume::bounded(1);
             event_loop.handle_session_request(
+                event_loop.focused,
                 SessionRequest::New {
                     prompt: None,
                     focus: false,
@@ -997,22 +1011,27 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
 
     with_event_loop(|event_loop| {
         let current_id = event_loop.sessions[0].id();
-        let session = AppSession::new(model_id(MODEL), &event_loop.ctx.workspace_cwd);
+        let mut session = AppSession::new(model_id(MODEL), &event_loop.ctx.workspace_cwd);
+        session.save(&event_loop.ctx.storage).unwrap();
         let loaded_id = session.id;
+        let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
+        set_preparer(&event_loop.ctx, prepare);
         let (reply_tx, reply_rx) = flume::bounded(1);
-        let target = RuntimeTarget::Replace {
-            runtime: event_loop.sessions[0].handles.identity(),
-            kind: None,
+        let target = RuntimeTarget {
+            place: Place::Blank(event_loop.sessions[0].generation),
             reply: Some(reply_tx),
-            saved_thinking: None,
         };
+        let params = OpenParams {
+            session: OpenSession::Stored { id: loaded_id },
+            reason: OpenReason::Tab,
+            in_place_of: Some(current_id),
+            beside: None,
+            previous: None,
+        };
+        event_loop.open_at(target, params);
+        started.recv_timeout(HANG_GUARD).unwrap();
         event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
-        let provider = PreparedProvider {
-            model: Model::from_id(model_id(MODEL)),
-            provider: Arc::new(StubProvider),
-        };
-
-        event_loop.complete_bring_up(target, session, Ok(provider));
+        release.send(()).unwrap();
         pump_until(event_loop, |_| !reply_rx.is_empty());
 
         assert!(reply_rx.try_recv().unwrap().is_ok());
@@ -1062,25 +1081,36 @@ fn messages_request_reads_the_session_it_names() {
             event_loop.ctx.model_slot.load().model.id.clone(),
             &event_loop.ctx.workspace_cwd,
         );
+        session.bind_root_id(AgentId::generate()).unwrap();
         session.save(&event_loop.ctx.storage).unwrap();
         let runtime = event_loop.ctx.spawn_active_runtime(session).unwrap();
         let background = event_loop.push_runtime(runtime);
         assert_ne!(background, event_loop.focused);
         let runtime = &event_loop.sessions[background];
         let id = runtime.id();
-        runtime
-            .handles
-            .history
-            .store(Arc::new(HistorySnapshot::new(vec![
-                Message::user(FIRST.into()),
-                Message::user(SECOND.into()),
-            ])));
+        let (manager, root) = runtime.handles.manager_and_root();
+        let history = HistorySnapshot::new(vec![
+            Message::user(FIRST.into()),
+            Message::user(SECOND.into()),
+        ]);
+        manager
+            .journal()
+            .commit(JournalCommit {
+                histories: [(root, history)].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        event_loop.sessions[background]
+            .app
+            .refresh_session_projection();
         let (reply_tx, reply_rx) = flume::bounded(2);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Messages { id, last: Some(1) },
             reply_tx.clone(),
         );
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::Messages {
                 id: MakimaId::generate(),
                 last: None,
@@ -1149,27 +1179,75 @@ fn new_session_is_listed_once_it_has_a_message(holding: Holding, listed: bool) {
     });
 }
 
-#[test_case(|event_loop| { event_loop.set_focused(1); None }; "tab_change")]
-#[test_case(|event_loop| Some(event_loop.remove_runtime(0)); "tab_close")]
-#[test_case(|event_loop| { event_loop.store_drafts(); None }; "suspend")]
-fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>) -> Option<SessionRuntime>) {
+fn close_first(event_loop: &mut EventLoop<'_>) {
+    let closed = event_loop.remove_runtime(0);
+    event_loop.close(closed, CloseReason::Parked);
+}
+
+#[test_case(|event_loop| event_loop.set_focused(1); "tab_change")]
+#[test_case(close_first; "tab_close")]
+#[test_case(|event_loop| event_loop.store_drafts(); "suspend")]
+fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>)) {
     const DRAFT: &str = "typed a moment ago";
     with_saved_event_loop(|event_loop| {
         let id = event_loop.sessions[0].id();
-        let (spare, _) = event_loop.blank_seed(None);
-        let spare = event_loop.ctx.spawn_active_runtime(spare).unwrap();
-        event_loop.push_runtime(spare);
+        push_blank(event_loop);
         let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
         event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
 
-        let closed = leave(event_loop);
+        leave(event_loop);
 
-        assert_eq!(manager.journal().projection().draft(None), Some(DRAFT));
-        smol::block_on(manager.journal().flush()).unwrap();
-        let saved = AppSession::load(id, &event_loop.ctx.storage).unwrap();
-        assert_eq!(saved.meta.input_draft.as_deref(), Some(DRAFT));
-        closed.into_iter().for_each(release_runtime);
+        let kept = poll_until(HANG_GUARD, || {
+            let kept = manager.journal().projection();
+            (kept.draft(None).map(Draft::text) == Some(DRAFT)).then_some(())
+        });
+        assert!(smol::block_on(kept).is_some());
+        // A tab that closes saves by itself.
+        let _ = smol::block_on(manager.journal().flush());
+        let saved = poll_until(HANG_GUARD, || {
+            let saved = AppSession::load(id, &event_loop.ctx.storage).unwrap();
+            (saved.meta.input_draft.as_deref() == Some(DRAFT)).then_some(())
+        });
+        assert!(smol::block_on(saved).is_some());
     });
+}
+
+/// Leaves {event_loop}, whose only tab wants a reload, and opens that tab again
+/// in a new worker on the state of {harness}.
+fn reload(harness: &mut RuntimeHarness, mut event_loop: EventLoop<'_>) -> SessionRuntime {
+    event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
+    let ready = poll_until(HANG_GUARD, || {
+        (event_loop.follow_reload(0) == Reload::Ready).then_some(())
+    });
+    assert!(smol::block_on(ready).is_some());
+    let (shown, ..) = event_loop.shutdown().reloaded.tabs.pop().unwrap();
+
+    let temp_dir = mem::replace(&mut harness._temp_dir, tempfile::tempdir().unwrap());
+    *harness = RuntimeHarness::in_dir(temp_dir, PermissionsConfig::default());
+    let session = makima_lua::session_host::reopen(&shown);
+    let tabs = vec![(session, harness.ctx().clone())];
+    let mut runtime = startup::open_runtimes(tabs, true)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    runtime.activate_deferred();
+    runtime
+}
+
+/// It may be deleted, or somebody else has it.
+#[test]
+fn a_reload_goes_on_without_a_tab_that_cannot_be_opened() {
+    let harness = RuntimeHarness::new();
+    let mut kept = harness.session();
+    kept.save(&harness.ctx().storage).unwrap();
+    let tabs = [MakimaId::generate(), kept.id];
+    let tabs = tabs.map(|id| (OpenSession::Stored { id }, harness.ctx().clone()));
+    let opened = startup::open_runtimes(tabs.clone().into(), true).unwrap();
+    assert!(matches!(&opened[..], [Err(_), Ok(runtime)] if runtime.id() == kept.id));
+    drop(opened);
+    let [lost, _] = tabs;
+    assert!(startup::open_runtimes(vec![lost], true).is_err());
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1189,7 +1267,7 @@ fn run_subagent(event_loop: &mut EventLoop<'_>, host: &PluginHost, subagent: Sub
         Subagent::AtWork => "",
     };
     host.event_handle()
-        .install_orchestration_services(event_loop.orchestration.clone());
+        .install_orchestration_services(event_loop.ctx.host().ctx_for_test().orchestration.clone());
     host.load_source(
         "runs_a_subagent",
         &format!(
@@ -1207,20 +1285,8 @@ fn run_subagent(event_loop: &mut EventLoop<'_>, host: &PluginHost, subagent: Sub
     )
     .unwrap();
     event_loop.sync_orchestration();
-    let dispatched = smol::block_on(
-        event_loop
-            .ctx
-            .command_runtime
-            .registry
-            .dispatch_input(&event_loop.sessions[0].app.command_target, COMMAND.into()),
-    );
-    assert!(
-        matches!(
-            dispatched,
-            InputDispatch::Dispatched(CommandOutcome::Completed)
-        ),
-        "{dispatched:?}"
-    );
+    let ran = run_command(event_loop, 0, COMMAND);
+    assert!(matches!(ran, Ok(CommandOutcome::Completed)), "{ran:?}");
     let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
     let actor = manager.actor(subagent_of(&manager, root)).unwrap();
     let there = smol::block_on(poll_until(HANG_GUARD, || {
@@ -1260,7 +1326,7 @@ fn subagent_of(manager: &makima_agent::AgentManagerHandle, root: AgentId) -> Age
     child.unwrap().agent_id
 }
 
-/// A reload hands its tabs over as snapshots and drops the old plugin host.
+/// A reload starts new workers and ends the old ones, each with its plugin host.
 /// The views published last lead back to the old session, whose agents hold
 /// handles of that host, and nothing of the two may keep the other. Its tasks
 /// end on the executor, some after the host is gone.
@@ -1276,7 +1342,7 @@ fn reload_ends_the_old_session(subagent: Subagent) {
     run_subagent(&mut event_loop, &harness._host, subagent);
     event_loop.publish_views();
     let old = &event_loop.sessions[0];
-    let writer_lives = old.checkpoint.liveness();
+    let writer_lives = old.handles.live.checkpoint.liveness();
     let journal = Arc::downgrade(&old.handles.manager_and_root().0.journal());
     event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
 
@@ -1291,14 +1357,15 @@ fn reload_ends_the_old_session(subagent: Subagent) {
 }
 
 fn answer_every_request(harness: &mut RuntimeHarness) -> flume::Receiver<ModelId> {
-    let ctx = harness.ctx.as_mut().unwrap();
     let (requests, received) = flume::unbounded();
     let provider = AnsweringProvider {
         requests,
         usage: TokenUsage::default(),
     };
-    let model = ctx.model_slot.load().model.clone();
-    ctx.model_slot = ProviderSlot::new(model, Arc::new(provider)).0;
+    harness.change_host(|ctx| {
+        let model = ctx.model_slot.load().model.clone();
+        ctx.model_slot = ProviderSlot::new(model, Arc::new(provider)).0;
+    });
     received
 }
 
@@ -1332,174 +1399,15 @@ fn reload_keeps_the_draft_of_every_chat() {
     event_loop.handle_input(Event::Paste(ROOT_DRAFT.into()));
     select_child_chat(&mut event_loop, child, CHILD_NAME);
     event_loop.handle_input(Event::Paste(CHILD_DRAFT.into()));
-    event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
-    let tabs = event_loop.shutdown().tabs;
 
-    let temp_dir = mem::replace(&mut harness._temp_dir, tempfile::tempdir().unwrap());
-    let harness = RuntimeHarness::in_dir(temp_dir, PermissionsConfig::default());
-    let ctx = harness.ctx();
-    let model = ctx.model_slot.load().model.clone();
-    let (mut runtimes, _) =
-        startup::open_runtimes(ctx, StartupSessions::Reload(tabs), &model, None).unwrap();
-    let mut runtime = runtimes.pop().unwrap();
-    runtime.activate_deferred();
+    let mut runtime = reload(&mut harness, event_loop);
+
     let app = &mut runtime.app;
     assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
     app.active_chat = app.agent_chat_index[&child];
     app.sync_focused_queue();
     assert_eq!(app.input_box.buffer.value(), CHILD_DRAFT);
     release_runtime(runtime);
-}
-
-/// Opening loads the session under its lease. What looks it up before that
-/// must not hold a second copy of the history.
-#[test_case(true; "back_to_planning")]
-#[test_case(false; "focus")]
-fn looking_up_a_stored_session_reads_no_history(planning: bool) {
-    with_event_loop(|event_loop| {
-        let model = event_loop.ctx.model_slot.load().model.id.clone();
-        let mut session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
-        session.push_message(Message::user(STARTUP_PROMPT.into()));
-        session.save(&event_loop.ctx.storage).unwrap();
-        if planning {
-            event_loop.back_to_planning(0, session.id);
-        } else {
-            event_loop.request_focus(session.id, flume::bounded(1).0);
-        }
-        let found = match event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap() {
-            InternalEvent::PlanningLoaded { result, .. } => result.unwrap(),
-            InternalEvent::FocusLoaded { result, .. } => result.ok().unwrap().0,
-            _ => panic!("unexpected event"),
-        };
-        assert_eq!(found.id, session.id);
-        assert!(found.messages().is_empty());
-    });
-}
-
-#[test]
-fn unreadable_session_says_that_it_failed_to_load() {
-    with_event_loop(|event_loop| {
-        let model = event_loop.ctx.model_slot.load().model.id.clone();
-        let mut session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
-        session.save(&event_loop.ctx.storage).unwrap();
-        append_unreadable_record(&event_loop.ctx.storage, session.id);
-        let (reply, result) = flume::bounded(1);
-        event_loop.request_focus(session.id, reply);
-        pump_until(event_loop, |_| !result.is_empty());
-        let error = result.try_recv().unwrap().unwrap_err();
-        assert!(error.starts_with(LOAD_SESSION_FAILED), "{error}");
-    });
-}
-
-/// A header has no history, so taking it over would empty the live session.
-#[test]
-fn header_cannot_replace_its_live_session() {
-    let harness = RuntimeHarness::new();
-    let session = harness.session_with_message();
-    let id = session.id;
-    let runtime = harness.runtime(session);
-    smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
-    let header = AppSession::load_header(id, &harness.ctx().storage).unwrap();
-    let replacement = harness
-        .ctx()
-        .prepare_replacement_runtime(header, None, &runtime);
-    assert!(replacement.is_err());
-    release_runtime(runtime);
-}
-
-#[derive(Clone, Copy)]
-enum Refused {
-    OpenElsewhere,
-    StoreGone,
-}
-
-/// Only a log that cannot be read is worth a new session. For any other
-/// reason the last one is still there, and the user has to know why it did
-/// not open.
-#[test_case(Refused::OpenElsewhere; "open_elsewhere")]
-#[test_case(Refused::StoreGone; "store_gone")]
-fn last_session_that_is_refused_starts_no_other(refused: Refused) {
-    let mut harness = RuntimeHarness::new();
-    let ctx = harness.ctx();
-    let storage = ctx.storage.clone();
-    let mut session = harness.session_with_message();
-    session.save(&storage).unwrap();
-    let header = Box::new(AppSession::load_header(session.id, &storage).unwrap());
-    let inner = storage.store().unwrap();
-    let fault = Arc::new(FaultStore::new(Arc::clone(&inner)));
-    match refused {
-        Refused::OpenElsewhere => drop(claim_as_another_process(&storage, &session.id)),
-        Refused::StoreGone => fault.fail_reads(Some(StoreError::Disconnected)),
-    }
-    let claimed = Arc::new(Mutex::new(Vec::new()));
-    let claims = Arc::clone(&claimed);
-    let gate = GateStore::new(fault, move |call| {
-        if let GateCall::Claim(id) = call {
-            claims.lock().unwrap().push(id.to_owned());
-        }
-        Ok(())
-    });
-    install(&storage, Arc::new(gate));
-    let model = ctx.model_slot.load().model.clone();
-    let opened = startup::open_runtimes(ctx, StartupSessions::Latest(header), &model, None);
-    install(&storage, inner);
-    let error = opened.err().unwrap();
-    let expected = match refused {
-        Refused::OpenElsewhere => {
-            matches!(error.downcast_ref(), Some(OpenSessionError::Busy(_)))
-        }
-        Refused::StoreGone => {
-            matches!(error.downcast_ref(), Some(OpenSessionError::Load(error)) if session_store_disconnected(error))
-        }
-    };
-    assert!(expected, "{error}");
-    assert_eq!(*claimed.lock().unwrap(), [session.id.to_string()]);
-    harness.shutdown_writer();
-}
-
-/// `-l` must not lock the user out when this build cannot read the last
-/// session. Asking for a session by its id reports the reason.
-#[test_case(true; "last_session")]
-#[test_case(false; "session_by_id")]
-fn startup_on_an_unreadable_session(last: bool) {
-    let mut harness = RuntimeHarness::new();
-    let ctx = harness.ctx();
-    let mut session = harness.session_with_message();
-    session.save(&ctx.storage).unwrap();
-    append_unreadable_record(&ctx.storage, session.id);
-    let header = Box::new(AppSession::load_header(session.id, &ctx.storage).unwrap());
-    let sessions = if last {
-        StartupSessions::Latest(header)
-    } else {
-        StartupSessions::Open(header)
-    };
-    let model = ctx.model_slot.load().model.clone();
-    let opened = startup::open_runtimes(ctx, sessions, &model, None);
-    if last {
-        let runtime = opened.unwrap().0.pop().unwrap();
-        assert_ne!(runtime.id(), session.id);
-        release_runtime(runtime);
-    } else {
-        let error = opened.err().unwrap();
-        assert!(matches!(
-            error.downcast_ref(),
-            Some(OpenSessionError::Load(
-                SessionError::UnreadableRecord { .. }
-            ))
-        ));
-    }
-    harness.shutdown_writer();
-}
-
-fn append_unreadable_record(storage: &StateDir, id: MakimaId) {
-    const UNKNOWN_CHANGE: &str = r#"{"t":"state","d":{"seq":99,"agent":null,"generation":0,"change":{"kind":"from_later"}}}"#;
-    let store = storage.store().unwrap();
-    let id = id.to_string();
-    let lease = store.claim(&id, std::process::id(), None).unwrap().unwrap();
-    let head = store.journal_head(&id).unwrap().unwrap();
-    let records = journal_records(UNKNOWN_CHANGE.as_bytes()).unwrap();
-    store.append(&lease, &id, head.next_ord, records).unwrap();
-    store.release(&lease).unwrap();
 }
 
 /// A reload opens a tab that was never saved again as it was.
@@ -1517,17 +1425,10 @@ fn reload_keeps_an_unsaved_tab() {
     });
     let app = &mut event_loop.sessions[0].app;
     app.input_box.set_input(DRAFT.into());
-    app.exit_request = ExitRequest::Reload;
-    let tabs = event_loop.shutdown().tabs;
 
-    let temp_dir = mem::replace(&mut harness._temp_dir, tempfile::tempdir().unwrap());
-    let harness = RuntimeHarness::in_dir(temp_dir, PermissionsConfig::default());
-    let ctx = harness.ctx();
-    let model = ctx.model_slot.load().model.clone();
-    let (mut runtimes, _) =
-        startup::open_runtimes(ctx, StartupSessions::Reload(tabs), &model, None).unwrap();
-    let mut runtime = runtimes.pop().unwrap();
-    runtime.activate_deferred();
+    let runtime = reload(&mut harness, event_loop);
+
+    assert!(AppSession::load(id, &harness.ctx().storage).is_err());
     assert_eq!(runtime.id(), id);
     assert_eq!(runtime.app.root_mode(), Mode::Plan);
     assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);

@@ -1,12 +1,14 @@
 //! `makima.session`: host session primitives. Session management round-trips to
 //! the UI event loop, which owns live runtimes and storage. `notify` posts
-//! directly to the agent mailbox so synchronous callbacks can use it.
+//! directly to the agent mailbox so synchronous callbacks can use it, and goes
+//! through the UI only for a session that another worker has open.
 
 use std::sync::Arc;
 
 use makima_agent::SessionMailbox;
 use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_fn, lua_table};
+use makima_protocol::session::SessionNotify;
 use makima_providers::{Message, ModelSettingsPatch, ThinkingConfig};
 use makima_storage::defaults::DefaultsStore;
 use mlua::{Lua, Result as LuaResult, Value};
@@ -14,7 +16,8 @@ use serde::Deserialize;
 
 use crate::agent_errors::AgentApiError;
 use crate::api::env::host_state_dir;
-use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
+use crate::api::ui::view::FrontendViewStore;
+use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip, ui_roundtrip};
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::lua_serde::{error_text, from_lua, from_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -103,6 +106,9 @@ fn required_session(raw: Option<String>) -> Result<MakimaId, String> {
 /// true while another makima instance has the session open. `message_count`
 /// counts main transcript messages only and excludes subagent histories.
 ///
+/// In ukai it lists the threads of this project on this machine. A row has
+/// `machine`, `machine_name` and `project_name` there, and no `message_count`.
+///
 /// @return (table|nil, string|nil) Array of `{id, title, updated_at, cwd, message_count, open_elsewhere}`, or nil and an error.
 /// @example
 /// local stored, err = makima.session.list()
@@ -116,6 +122,9 @@ async fn list(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaResult
 /// blocks the UI. `open_elsewhere` is true while another makima instance has
 /// the session open. `message_count` counts main transcript messages only
 /// and excludes subagent histories.
+///
+/// In ukai it lists the threads of all your machines, in rows as those of
+/// `list`.
 ///
 /// @return (table|nil, string|nil) Array of `{id, title, updated_at, cwd, message_count, open_elsewhere}`, or nil and an error.
 /// @example
@@ -131,6 +140,11 @@ async fn list_all(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaRe
 ///
 /// `message_count` counts main transcript messages only and excludes subagent histories.
 ///
+/// In ukai these are the threads of this project on this machine that have a
+/// worker, and so none of another machine. `focused` is the one that the plugin
+/// runs in. A row has `machine`, `machine_name` and `project_name` there, and no
+/// `message_count`.
+///
 /// @return (table|nil, string|nil) Array of `{id, title, status, updated_at, message_count, focused}`, or nil and an error.
 /// @example
 /// local live, err = makima.session.live()
@@ -140,7 +154,8 @@ async fn live(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaResult
 }
 
 /// Switches the UI to the session with {id}. The session must belong to
-/// the current directory and must not be open in another terminal.
+/// the current directory and must not be open in another terminal. One that
+/// the ukai daemon of this machine runs opens there.
 ///
 /// @param id string Session id, as returned by `list()` or `live()`.
 /// @return (boolean|nil, string|nil) true on success, or nil and an error.
@@ -159,7 +174,8 @@ async fn focus(
 }
 
 /// Deletes a session and its stored history, cancelling it first if it
-/// is running. The focused session cannot be deleted.
+/// is running. The only session of a TUI is replaced by a new one, and a ukai
+/// thread cannot delete itself.
 ///
 /// @param id string Session id to delete.
 /// @return (boolean|nil, string|nil) true on success, or nil and an error.
@@ -311,16 +327,40 @@ async fn new(
 /// @example
 /// makima.session.notify("[monitor] deploy failed", { session = id, wake = true })
 #[lua_fn]
-fn notify(_lua: &Lua, text: String, opts: Value) -> LuaResult<Pair<bool>> {
+fn notify(
+    lua: &Lua,
+    #[ctx] tx: Option<flume::Sender<UiAction>>,
+    text: String,
+    opts: Value,
+) -> LuaResult<Pair<bool>> {
     if text.trim().is_empty() {
         return Ok(err_pair(BLANK_NOTIFY_ERR));
     }
     let opts: NotifyOpts = from_lua(opts)?;
     let session_id = try_pair!(required_session(opts.session));
-    if let Err(error) = SessionMailbox::notify(session_id, text, opts.wake) {
-        return Ok(err_pair(error));
+    let error = match SessionMailbox::open(session_id) {
+        Ok(mailbox) => {
+            mailbox.push(text, opts.wake);
+            return Ok((Some(true), None));
+        }
+        Err(error) => error,
+    };
+    // Another worker has it, which the client reaches. Nobody waits for that,
+    // as a synchronous callback may be asking.
+    if FrontendViewStore::shows_session(lua, session_id)
+        && let Some(tx) = tx
+    {
+        let req = SessionRequest::Notify(SessionNotify {
+            id: session_id,
+            text,
+            wake: opts.wake,
+        });
+        let (reply_tx, _) = flume::bounded(1);
+        if tx.send(UiAction::Session { req, reply_tx }).is_ok() {
+            return Ok((Some(true), None));
+        }
     }
-    Ok((Some(true), None))
+    Ok(err_pair(error))
 }
 
 /// Renames a session, live or stored.
@@ -404,6 +444,25 @@ async fn confirm_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<V
     Ok((Some(settings_value(&lua, thinking)?), None))
 }
 
+/// Hands the session to the ukai daemon of this machine, so that it goes on
+/// when makima exits. That happens at the first moment without a tool call
+/// under way, background calls included, and the session's `daemon` view is
+/// "pending" until then. Called again meanwhile, it calls the handover off. A
+/// notice tells how it went.
+///
+/// @return (boolean|nil, string|nil) `true` once it is under way or called off, or nil and an error, for example when the daemon has the session already.
+/// @example
+/// local ok, err = makima.session.hand_over()
+#[lua_fn]
+async fn hand_over(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaResult<Pair<bool>> {
+    try_pair!(crate::runtime::validate_plugin_effect(&lua));
+    let toggled = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::ToggleHandover {
+        reply_tx,
+    });
+    try_pair!(try_pair!(toggled.await));
+    Ok((Some(true), None))
+}
+
 fn thinking_setting(settings: Value) -> Result<ThinkingConfig, String> {
     from_lua::<ModelSettingsPatch>(settings)
         .map_err(|error| error_text(&error))?
@@ -448,7 +507,7 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(tx), set_title(tx), hand_over(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]
@@ -457,6 +516,7 @@ mod tests {
     use crate::api::env::StateDirOverride;
     use crate::api::util::command::NO_UI_ERR;
 
+    use crate::api::ui::view::{SessionView, ViewSnapshot};
     use crate::session_snapshot::not_live;
     use makima_providers::{ContentBlock, Role};
 
@@ -688,6 +748,45 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(not_live, Some(format!("session not live: {id}")));
+    }
+
+    /// The session is open in another tab, whose worker the UI reaches.
+    #[test]
+    fn notify_goes_through_the_ui_to_a_session_of_another_worker() {
+        let id = MakimaId::generate();
+        let (tx, rx) = flume::unbounded::<UiAction>();
+        let lua = lua_with_session(Some(tx));
+        lua.globals().set("session_id", id.to_string()).unwrap();
+        let views = FrontendViewStore::default();
+        views.publisher().publish(ViewSnapshot {
+            sessions: vec![Arc::new(SessionView {
+                session_id: id.to_string(),
+                ..SessionView::default()
+            })],
+            agents: Vec::new(),
+        });
+        lua.set_app_data(views);
+
+        let (value, error): (bool, Option<String>) = lua
+            .load("return session.notify('built', { session = session_id, wake = true })")
+            .eval()
+            .unwrap();
+
+        assert!(value);
+        assert_eq!(error, None);
+        let Ok(UiAction::Session {
+            req: SessionRequest::Notify(notify),
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("expected a notify request");
+        };
+        let expected = SessionNotify {
+            id,
+            text: "built".into(),
+            wake: true,
+        };
+        assert_eq!(notify, expected);
     }
 
     #[test]

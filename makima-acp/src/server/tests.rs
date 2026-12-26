@@ -61,12 +61,12 @@ use makima_agent::types::AgentEvent;
 use makima_agent::{AgentInput, CompactionStatus, ImageSource, McpPromptRef, TurnFailureKind};
 use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError};
 
-/// What a test substitutes for the parts of a session it does not open.
-#[derive(Default)]
-pub(super) struct TestOverrides {
-    pub(super) coordinator: Option<SessionCoordinatorHandle>,
-    pub(super) graph: Option<headless::InteractiveHandle>,
-    pub(super) _storage: Option<tempfile::TempDir>,
+/// Keeps {value} until the session cancels the task, as it closes.
+fn hold<T: Send + 'static>(value: T) -> smol::Task<()> {
+    smol::spawn(async move {
+        let _value = value;
+        smol::future::pending().await
+    })
 }
 
 static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
@@ -437,14 +437,7 @@ async fn managed_test_session(
     }
     let session = srv.session.as_mut().unwrap();
     let id = session.handle.session_id.clone();
-    session
-        .test
-        .coordinator
-        .take()
-        .unwrap()
-        .close()
-        .await
-        .unwrap();
+    session.coordinator().close().await.unwrap();
     close_handle(&session.handle).await;
     let coordinator = test_coordinator_with(
         id.id(),
@@ -521,7 +514,7 @@ async fn managed_test_session(
         .unwrap();
     let services = Arc::new_cyclic(|services| {
         let (child_config, persist) =
-            makima_lua::orchestration::child_persistence("ACP", services.clone(), child_checkpoint);
+            makima_lua::orchestration::child_persistence("ACP", services.clone());
         let completion: TurnCompletion = match completion {
             Some(gate) => Arc::new(move |target, history| {
                 let gate = gate(target, history.clone());
@@ -559,7 +552,7 @@ async fn managed_test_session(
             headless::default_model_preparer(Arc::default()),
         ),
     );
-    session.test.coordinator = Some(coordinator.clone());
+    session.handle.coordinator = coordinator.clone();
     session.option_projection = Some(Arc::new(OptionProjection {
         out_tx: srv.out_tx.clone(),
         session_id: SessionId::from(session.handle.session_id.to_string()),
@@ -580,7 +573,11 @@ async fn managed_test_session(
         PUMP_TRUSTED,
         None,
     );
-    session.test.graph = Some(handle);
+    session.handle.manager = handle.manager.clone();
+    session.handle.answers = handle.answers.clone();
+    session.handle.input_tx = handle.input_tx.clone();
+    session.handle.cancellation = handle.cancellation.clone();
+    session.command_projection_task = hold(handle);
     srv.lua_event_handle = host.event_handle();
     (host, received, state, notices)
 }
@@ -713,6 +710,8 @@ struct RootTurns {
     release: Sender<Result<(), AgentError>>,
     /// Present on fixtures whose registry runs [`GatedStrategy`].
     compaction: Option<CompactionGate>,
+    /// Where the fixture's session is stored, for a test that reopens it.
+    storage: Option<Arc<TempDir>>,
 }
 
 /// Ends the root's compactions when released: the strategy replaces the
@@ -906,12 +905,8 @@ fn test_registry(
     custom_commands: &[makima_agent::command::CustomCommand],
 ) -> makima_commands::CommandRegistry {
     let registry = makima_commands::CommandRegistry::new();
-    let commands = makima_agent::command::StandardCommands::register(
-        &registry,
-        custom_commands,
-        makima_agent::command::StandardCompletions::default(),
-    )
-    .unwrap();
+    let commands =
+        makima_agent::command::StandardCommands::register(&registry, custom_commands).unwrap();
     std::mem::forget(commands);
     registry
 }
@@ -1247,6 +1242,7 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                     requests: received,
                     release,
                     compaction: None,
+                    storage: None,
                 };
                 let parked_slots = if scenario == RestoredRootScenario::CancelWhileQueued {
                     let reply = within(
@@ -1377,6 +1373,7 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                     requests: received,
                     release,
                     compaction: None,
+                    storage: None,
                 };
                 assert_eq!(turns.next_text().await, RESTORED_PROMPT);
                 let restored = root.turn_ticket(turn).unwrap();
@@ -1903,11 +1900,11 @@ fn server_with_parked_provider(
         release: release_compaction,
     });
     interactive.registry = registry;
-    let directory = TempDir::new().unwrap();
+    let directory = Arc::new(TempDir::new().unwrap());
     let storage = StateDir::from_path(directory.path().to_path_buf());
     let mut seed = StoredSession::new(model_id(OFFLINE_SPEC), "/project");
     seed.replace_messages(history);
-    let handle = smol::block_on(open(OpenRequest {
+    let mut handle = smol::block_on(open(OpenRequest {
         params: interactive,
         durability: Durability::Persistent {
             storage: &storage,
@@ -1941,6 +1938,7 @@ fn server_with_parked_provider(
             entered,
             release: compaction_release,
         }),
+        storage: Some(Arc::clone(&directory)),
     };
     let coordinator = test_coordinator_with(
         handle.session_id.id(),
@@ -1982,6 +1980,7 @@ fn server_with_parked_provider(
             .with_reset_session_guidance(NEW_SESSION_GUIDANCE),
         ),
     );
+    handle.coordinator = coordinator.clone();
     let server = Server {
         out_tx: out_tx.clone(),
         catalog: ModelCatalog::default(),
@@ -1994,11 +1993,6 @@ fn server_with_parked_provider(
                 emitted_version: Mutex::new(coordinator.read().options().version),
             })),
             handle,
-            test: TestOverrides {
-                coordinator: Some(coordinator),
-                graph: None,
-                _storage: Some(directory),
-            },
             orchestration: None,
             pending: Arc::new(Mutex::new(Pending {
                 permissions: HashMap::from([(ANSWERED_ID, answer_rx.key())]),
@@ -2010,7 +2004,7 @@ fn server_with_parked_provider(
             command_root,
             command_projection_task: smol::spawn(async {}),
             event_pump: EventPump::idle(),
-            option_projection_task: smol::spawn(async {}),
+            option_projection_task: hold(directory),
         }),
         elicitation: false,
         supports_boolean: false,
@@ -2032,7 +2026,7 @@ fn registration_error_preserves_open_elsewhere_message() {
 }
 
 #[test]
-fn sessions_directory_failure_leaves_no_active_session() {
+fn a_new_session_that_fails_keeps_the_active_one() {
     smol::block_on(async {
         let cwd = TempDir::new().unwrap();
         let state_path = cwd.path().join("not-a-directory");
@@ -2042,14 +2036,18 @@ fn sessions_directory_failure_leaves_no_active_session() {
             state_path,
         );
         let (mut srv, _, _, turns) = server_awaiting_answer();
+        let active = srv.session.as_ref().unwrap().handle.root().clone();
         let request = serde_json::json!({
             "params": { "cwd": cwd.path(), "mcpServers": [] }
         });
         let error = new_session(&mut srv, &request, &params).await.unwrap_err();
         assert_eq!(error.code, AcpError::internal_error().code);
         assert!(error.data.is_some());
-        assert!(srv.session.is_none());
+        let kept = srv.session.as_ref().unwrap().handle.root();
+        assert_eq!(kept.id(), active.id());
+        assert!(active.is_live());
         turns.assert_untouched();
+        close_session(&mut srv).await;
     });
 }
 
@@ -2153,7 +2151,7 @@ fn switching_back_to_session_preserves_intervening_append() {
         let handle = &srv.session.as_ref().unwrap().handle;
         assert_eq!(handle.projection().title(), OTHER_TITLE);
         let journal = handle.manager.journal();
-        journal.set_draft(None, Some(NEW_DRAFT.into()));
+        journal.set_draft(MakimaId::generate(), None, Some(NEW_DRAFT.into()), None);
         handle.drain().await.unwrap();
         close_session(&mut srv).await;
 
@@ -2571,7 +2569,7 @@ fn acp_rejected_plugin_option_does_not_mutate_or_checkpoint() {
     );
     let before = coordinator.read().options();
     let session = srv.session.as_mut().unwrap();
-    session.test.coordinator = Some(coordinator.clone());
+    session.handle.coordinator = coordinator.clone();
     session.option_projection = Some(Arc::new(OptionProjection {
         out_tx: srv.out_tx.clone(),
         session_id: SessionId::from(session_id.to_string()),
@@ -3416,10 +3414,11 @@ fn cancelled_prompt_rejects_follow_up_and_processes_new_session() {
         turns.assert_cancelled(&first).await;
 
         let cwd = TempDir::new().unwrap();
-        let params = test_params(
+        let mut params = test_params(
             spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
             cwd.path().to_owned(),
         );
+        params.providers = spec_providers();
         handle_line(
             &mut srv,
             &serde_json::json!({
@@ -3442,12 +3441,10 @@ fn cancelled_prompt_rejects_follow_up_and_processes_new_session() {
         }
         let response = new_session_response.expect("new session must receive a response");
         assert_eq!(response["id"], 43);
-        assert!(
-            srv.session
-                .as_ref()
-                .is_none_or(|session| session.handle.session_id.to_string() != old_session_id),
-            "the cancelled session must be closed even if replacement setup fails: {response}"
-        );
+        let session = srv.session.as_ref().unwrap();
+        let session_id = session.handle.session_id.to_string();
+        assert_eq!(response["result"]["sessionId"], session_id);
+        assert_ne!(session_id, old_session_id);
         close_session(&mut srv).await;
     });
 }
@@ -5442,8 +5439,8 @@ fn a_prompt_that_waits_when_the_provider_fails_is_answered_once_and_kept(
         assert_eq!(answers, expected);
 
         within(journal.flush(), NO_ANSWER).await.unwrap();
-        let directory = srv.session.as_mut().unwrap().test._storage.take().unwrap();
         close_session(&mut srv).await;
+        let directory = turns.storage.as_ref().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let saved = open_stored_session_for_test(&storage, stored_id).unwrap();
         let texts = saved.history_snapshot();
@@ -5585,7 +5582,7 @@ fn cancel_during_pre_turn_compaction_keeps_joined_prompt() {
         within(journal.flush(), "the journal never flushed")
             .await
             .unwrap();
-        let directory = srv.session.as_mut().unwrap().test._storage.take().unwrap();
+        let directory = turns.storage.as_ref().unwrap();
         close_session(&mut srv).await;
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let reopened = open_stored_session_for_test(&storage, stored_id).unwrap();
@@ -5734,6 +5731,7 @@ impl BtwServer {
                 requests: received,
                 release,
                 compaction: None,
+                storage: None,
             },
             storage: params.storage,
             _directory: directory,
@@ -7077,28 +7075,87 @@ impl makima_commands::CommandBehavior for CompletedCommand {
     }
 }
 
-#[test]
-fn completed_lua_slash_prompt_returns_without_agent_input() {
-    let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+/// A command whose handler never returns.
+struct StuckCommand;
+
+impl makima_commands::CommandBehavior for StuckCommand {
+    fn execute(
+        &self,
+        _: makima_commands::CommandInvocation,
+    ) -> makima_commands::CommandFuture<Result<CommandOutcome, makima_commands::CommandError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn install_command(
+    srv: &mut Server,
+    name: &str,
+    behavior: Arc<dyn makima_commands::CommandBehavior>,
+) {
     let registry = test_registry(&[]);
-    let producer = registry.create_producer(makima_commands::ProducerPrecedence::Plugin);
-    producer
+    registry
+        .create_producer(makima_commands::ProducerPrecedence::Plugin)
         .replace(vec![makima_commands::Registration {
             spec: makima_commands::CommandSpec {
-                name: Arc::from("/lua-complete"),
+                name: Arc::from(name),
                 aliases: Arc::from([]),
                 arguments: makima_commands::CommandArguments::Positional(Arc::from([])),
                 docs: makima_commands::CommandDocs {
-                    summary: Arc::from("complete without a turn"),
+                    summary: Arc::from("a test command"),
                     argument_hint: None,
                 },
                 required_capabilities: TargetCapabilities::default(),
             },
-            behavior: Arc::new(CompletedCommand),
+            behavior,
             argument_completions: Vec::new(),
         }])
         .unwrap();
-    install_registry(&mut srv, registry);
+    install_registry(srv, registry);
+}
+
+/// The client is gone, so a prompt stuck behind its command's handler must
+/// not keep the process alive.
+#[test]
+fn input_end_drops_a_stuck_dispatch_once_the_output_is_gone() {
+    const STUCK_COMMAND: &str = "/stuck";
+    const STUCK_PROMPT_ID: i64 = 43;
+    const STILL_WAITING: &str = "the session did not end after its client was gone";
+    smol::block_on(async {
+        let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+        install_command(&mut srv, STUCK_COMMAND, Arc::new(StuckCommand));
+        let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+        start_prompt(
+            &mut srv,
+            &prompt_request(&session_id, STUCK_COMMAND, false),
+            &RequestId::Number(STUCK_PROMPT_ID),
+        )
+        .unwrap();
+        let (output_open, output_closed) = flume::bounded::<()>(0);
+        {
+            let output_gone = async {
+                let _ = output_closed.recv_async().await;
+            };
+            let mut finishing = Box::pin(finish(&mut srv, output_gone, None));
+            assert!(
+                poll_once(&mut finishing).await.is_none(),
+                "input end must wait for the dispatch while the client reads"
+            );
+            drop(output_open);
+            within(finishing, STILL_WAITING).await;
+        }
+        assert!(srv.session.is_none());
+        turns.assert_untouched();
+        assert_eq!(
+            prompt_terminal(&out_rx, STUCK_PROMPT_ID).await["result"]["stopReason"],
+            CANCELLED
+        );
+    });
+}
+
+#[test]
+fn completed_lua_slash_prompt_returns_without_agent_input() {
+    let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+    install_command(&mut srv, "/lua-complete", Arc::new(CompletedCommand));
 
     smol::block_on(dispatch_prompt(
         &mut srv,
@@ -7899,6 +7956,7 @@ fn provider_auth_failure_returns_auth_required_for_its_prompt() {
             requests: received,
             release,
             compaction: None,
+            storage: None,
         };
         within(
             dispatch_prompt(&mut server, PROMPT, false, &RequestId::Number(PROMPT_ID)),

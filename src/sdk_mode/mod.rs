@@ -23,7 +23,7 @@ use makima_agent::calls::CallRef;
 use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 #[cfg(test)]
 use makima_agent::command::CustomCommand;
-use makima_agent::command::{StandardCommands, StandardCompletions, session_capabilities};
+use makima_agent::command::{StandardCommands, session_capabilities};
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveControlSender, InteractiveInputSender, InteractiveParams,
@@ -290,8 +290,7 @@ impl SdkCommands {
         custom: &[CustomCommand],
         host: impl CommandHost,
     ) -> Result<Self> {
-        let standard_commands =
-            StandardCommands::register(&registry, custom, StandardCompletions::default())?;
+        let standard_commands = StandardCommands::register(&registry, custom)?;
         let target = registry.bind_target(session_capabilities(), Arc::new(host));
         Ok(Self {
             target,
@@ -538,22 +537,40 @@ impl SdkRuntime {
             Err(OpenSessionError::Exists(_)) if !fresh && cli.fork_session => {
                 return Err(eyre!(FORK_DESTINATION_EXISTS));
             }
+            Err(OpenSessionError::Busy(id)) => {
+                let storage = storage.clone();
+                let held =
+                    smol::unblock(move || ukai_client::held_by_daemon(&storage, &id.to_string()));
+                return Err(held
+                    .await
+                    .map_or_else(|| OpenSessionError::Busy(id).into(), |held| eyre!(held)));
+            }
             result => result?,
         };
         let handle = prepared.publish().await?;
-        if let Err(error) = services.apply_startup_permission_mode(&handle).await {
-            if let Err(close) = handle.close().await {
-                warn!(error = %close, "failed to close SDK session");
-            }
-            return Err(eyre!(error));
+        let opened: Result<_> = async {
+            services
+                .apply_startup_permission_mode(&handle)
+                .await
+                .map_err(|error| eyre!(error))?;
+            let permission_mode = services.permission_mode;
+            let bound = services.lua.into_bound().map_err(|error| eyre!(error))?;
+            let root = handle.root();
+            let committed_config = root
+                .effective_config()?
+                .ok_or_else(|| eyre!("recovered root has no effective config"))?;
+            Ok((permission_mode, bound, committed_config, root.actor()?))
         }
-        let permission_mode = services.permission_mode;
-        let bound = services.lua.into_bound().map_err(|error| eyre!(error))?;
-        let root = handle.root();
-        let committed_config = root
-            .effective_config()?
-            .ok_or_else(|| eyre!("recovered root has no effective config"))?;
-        let actor = root.actor()?;
+        .await;
+        let (permission_mode, bound, committed_config, actor) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                if let Err(close) = handle.close().await {
+                    warn!(error = %close, "failed to close SDK session");
+                }
+                return Err(error);
+            }
+        };
         let restored_work = handle
             .continuing_root()
             .iter()
@@ -612,17 +629,13 @@ impl SdkRuntime {
     fn activate(&self, session: &SdkSession) {
         let params = &session.params;
         self.bound.activate();
-        if self.handle.was_existing() {
-            if let Some(message) = self.handle.continuation_notice()
-                && let Err(error) = self
-                    .writer
-                    .emit_system("warning", serde_json::json!({ "message": message }))
-            {
-                warn!(%error, "failed to emit continuation notice");
-            }
-            params
-                .lua_handle
-                .notify_state_restored(self.root.target.clone());
+        if self.handle.was_existing()
+            && let Some(message) = self.handle.continuation_notice()
+            && let Err(error) = self
+                .writer
+                .emit_system("warning", serde_json::json!({ "message": message }))
+        {
+            warn!(%error, "failed to emit continuation notice");
         }
         let pump = EventPump {
             writer: self.writer.clone(),
@@ -650,7 +663,7 @@ impl SdkRuntime {
             self.catalog
                 .discover(params.model.id.provider.to_string(), |_| {}),
         );
-        self.handle.activate();
+        self.bound.start(&self.handle);
         self.handle.release_load_memory();
     }
 
@@ -683,7 +696,6 @@ impl SdkSession {
         let standard_commands = Arc::new(StandardCommands::register(
             &params.command_registry,
             &params.commands,
-            StandardCompletions::default(),
         )?);
         let reset_alias = params
             .command_registry
@@ -700,6 +712,17 @@ impl SdkSession {
             reset: smol::lock::Mutex::new(()),
         });
         let runtime = smol::block_on(SdkRuntime::prepare(&session, None))?;
+        if let Err(error) = session.start(&runtime) {
+            if let Err(close) = smol::block_on(runtime.close()) {
+                warn!(error = %close, "failed to close SDK session");
+            }
+            return Err(error);
+        }
+        Ok(session)
+    }
+
+    /// Announces the first {runtime} and makes it current.
+    fn start(&self, runtime: &Arc<SdkRuntime>) -> Result<()> {
         let original = runtime
             .commands
             .registry
@@ -707,20 +730,18 @@ impl SdkSession {
         let mut spec = original.command.spec().clone();
         spec.name = RESET_COMMAND.into();
         spec.aliases = Arc::from([]);
-        session._reset_alias.replace(vec![Registration {
+        self._reset_alias.replace(vec![Registration {
             spec,
             behavior: original.command.behavior(),
             argument_completions: original.command.argument_completions(),
         }])?;
         let mut init = runtime.init.clone();
         init["slash_commands"] = serde_json::to_value(runtime.commands.slash_commands())?;
-        {
-            let mut current = session.current.lock_unpoisoned();
-            runtime.writer.emit_system("init", init)?;
-            *current = Some(Arc::clone(&runtime));
-            runtime.activate(&session);
-        }
-        Ok(session)
+        let mut current = self.current.lock_unpoisoned();
+        runtime.writer.emit_system("init", init)?;
+        *current = Some(Arc::clone(runtime));
+        runtime.activate(self);
+        Ok(())
     }
 
     fn current(&self) -> Arc<SdkRuntime> {
@@ -799,11 +820,19 @@ impl SdkSession {
     }
 
     async fn drain_retired(&self) -> Result<()> {
-        let retired = mem::take(&mut *self.retired.lock_unpoisoned());
-        for runtime in retired {
-            runtime.close().await?;
+        let mut drained = Ok(());
+        loop {
+            // It stays listed until it closed, as the dispatcher can be dropped meanwhile.
+            let next = self.retired.lock_unpoisoned().first().cloned();
+            let Some(runtime) = next else {
+                return drained;
+            };
+            let closed = runtime.close().await;
+            self.retired
+                .lock_unpoisoned()
+                .retain(|other| !Arc::ptr_eq(other, &runtime));
+            drained = drained.and(closed);
         }
-        Ok(())
     }
 
     fn spawn_dispatcher(self: &Arc<Self>) -> (Sender<UserInput>, smol::Task<Result<()>>) {
@@ -917,6 +946,19 @@ pub fn run(params: HeadlessParams) -> Result<()> {
     })();
 
     drop(user_tx);
+    let ended = end_session(session, dispatcher);
+    if writer_thread.join().is_err() {
+        warn!("SDK stdout writer panicked");
+    }
+    input_result.and(ended)
+}
+
+/// Waits for the work in flight, then closes every runtime. A failure skips
+/// none of these steps, and the first one is returned.
+fn end_session(
+    session: Arc<SdkSession>,
+    dispatcher: impl Future<Output = Result<()>>,
+) -> Result<()> {
     session.input_closed.store(true, Ordering::Release);
     let ending = session.current();
     let wait_limit = session.params.config.background_wait_limit();
@@ -937,13 +979,9 @@ pub fn run(params: HeadlessParams) -> Result<()> {
         wait_limit,
     ));
     session.params.lua_handle.clear_orchestration_services();
-    smol::block_on(runtime.close())?;
-    drop(runtime);
-    drop(session);
-    if writer_thread.join().is_err() {
-        warn!("SDK stdout writer panicked");
-    }
-    input_result.and(dispatched).and(finished)
+    let drained = smol::block_on(session.drain_retired());
+    let closed = smol::block_on(runtime.close());
+    dispatched.and(finished).and(drained).and(closed)
 }
 
 fn handle_sdk_message(
@@ -1576,8 +1614,8 @@ async fn finish_in_flight(
     until(Shared::idle).await;
     let finished = async {
         let interrupted = graph.wait_finished(wait_limit).await;
-        if let Some(limit) = wait_limit.filter(|_| !interrupted.is_empty()) {
-            eprintln!("{}", wait_limit_notice(limit, &interrupted));
+        if let Some(notice) = wait_limit_notice(wait_limit, &interrupted) {
+            eprintln!("{notice}");
         }
     };
     smol::future::or(finished, until(|shared| shared.output_closed)).await;

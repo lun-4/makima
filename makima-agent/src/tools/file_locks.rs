@@ -1,4 +1,4 @@
-//! Same-process serialization of mutable-path tool mutations.
+//! Serialization of mutable-path tool mutations.
 //!
 //! `FileWriteLocks` is a keyed write-lock registry shared by a root agent
 //! context and everything cloned from it (batch siblings, subagents). It
@@ -7,10 +7,13 @@
 //! run in non-overlapping order instead of losing updates. Different keys
 //! stay fully concurrent.
 //!
-//! The registry is process-local: it does not coordinate separate makima
-//! processes, shell commands, editors, or anything outside a dispatched
-//! tool invocation. Keys are normalized display paths used only for
-//! synchronization identity; they are never passed to filesystem APIs.
+//! A registry made with [`FileWriteLocks::across`] also takes an advisory
+//! lock on a file in the state directory, so that the workers of several tabs
+//! and threads do not interleave either. The kernel drops that lock when its
+//! process dies. Shell commands, editors, and anything else outside a
+//! dispatched tool invocation are not coordinated. Keys are normalized display
+//! paths used only for synchronization identity; they are never passed to
+//! filesystem APIs.
 //!
 //! Reentrancy is detected, not supported: when the owner chain of a
 //! dispatch already holds the requested key (a recursive same-path call
@@ -19,10 +22,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use makima_storage::lock::{KeyLock, KeyedLocks, LockError};
 use makima_storage::paths::canonical_key;
+use smol::Timer;
+use tracing::warn;
 
 use super::{DEADLINE_EXCEEDED, Deadline};
 use crate::cancel::CancelToken;
@@ -36,6 +43,12 @@ pub(crate) const CANCELLED: &str = "cancelled";
 /// generated paths does not grow the registry monotonically; entries that
 /// are held are never removed, so there is no remove-after-unlock race.
 const RETAIN_INTERVAL: usize = 128;
+const LOCK_DIR: &str = "write-locks";
+/// The kernel tells nobody when another process lets go, so whoever waits
+/// looks again, less often the longer it takes.
+const FIRST_POLL: Duration = Duration::from_millis(5);
+const LAST_POLL: Duration = Duration::from_millis(100);
+const NOT_COORDINATED: &str = "edits are not coordinated with other makima processes";
 
 /// A keyed write-lock registry. Entries are retained for the lifetime of
 /// the registry (`Arc<FileWriteLocks>` lives as long as any cloned tool
@@ -51,6 +64,44 @@ pub struct FileWriteLocks {
 struct Inner {
     entries: Mutex<HashMap<PathBuf, Arc<KeyEntry>>>,
     next_owner: AtomicU64,
+    /// `None` for a registry of this process alone.
+    across: Option<Across>,
+}
+
+/// The locks that every process of one state directory shares.
+struct Across {
+    locks: KeyedLocks,
+    /// The file system cannot lock.
+    unsupported: AtomicBool,
+    told: AtomicBool,
+}
+
+impl Across {
+    /// Waits until no other process has {key}. `None` where that cannot be
+    /// told: an edit is not refused for it.
+    async fn acquire(&self, key: &Path) -> Option<KeyLock> {
+        let mut poll = FIRST_POLL;
+        while !self.unsupported.load(Ordering::Relaxed) {
+            let (locks, key) = (self.locks.clone(), key.to_owned());
+            match smol::unblock(move || locks.acquire(&key)).await {
+                Ok(lock) => return Some(lock),
+                Err(LockError::Held { .. }) => {
+                    Timer::after(poll).await;
+                    poll = (poll * 2).min(LAST_POLL);
+                }
+                Err(error) => {
+                    if matches!(error, LockError::Unsupported { .. }) {
+                        self.unsupported.store(true, Ordering::Relaxed);
+                    }
+                    if !self.told.swap(true, Ordering::Relaxed) {
+                        warn!(%error, "{NOT_COORDINATED}");
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
 }
 
 struct KeyEntry {
@@ -61,6 +112,20 @@ struct KeyEntry {
 impl FileWriteLocks {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Shares its locks with every other process that uses {state_dir}.
+    pub fn across(state_dir: &Path) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                across: Some(Across {
+                    locks: KeyedLocks::new(state_dir.join(LOCK_DIR)),
+                    unsupported: AtomicBool::new(false),
+                    told: AtomicBool::new(false),
+                }),
+                ..Inner::default()
+            }),
+        }
     }
 
     /// Expansion and canonicalization shared by every lock key: `~` and
@@ -92,6 +157,14 @@ impl FileWriteLocks {
             .clone()
     }
 
+    /// How many calls hold or wait for the lock that most of them want.
+    #[cfg(test)]
+    pub(crate) fn most_wanted(&self) -> usize {
+        let entries = self.inner.entries.lock().expect("lock registry poisoned");
+        let wanted = entries.values().map(|entry| Arc::strong_count(entry) - 1);
+        wanted.max().unwrap_or(0)
+    }
+
     /// Acquire the gate for `key`, waiting like an independent owner unless
     /// an ancestor owner of this dispatch already holds it (reentry) or the
     /// wait is cut short by cancellation or an expired deadline. The race
@@ -114,34 +187,41 @@ impl FileWriteLocks {
         }
         deadline.check()?;
         let owner = self.inner.next_owner.fetch_add(1, Ordering::Relaxed);
-        let gate = wait_for_gate(&entry, cancel, deadline).await?;
+        let locked = async {
+            let gate = entry.gate.lock_arc().await;
+            let across = match &self.inner.across {
+                Some(across) => across.acquire(&key).await,
+                None => None,
+            };
+            (across, gate)
+        };
+        let (across, gate) = bounded(locked, cancel, deadline).await?;
         *entry.holder.lock().expect("lock holder poisoned") = Some(owner);
         Ok(WriteLockGuard {
             entry,
             owner,
+            _across: across,
             _gate: gate,
         })
     }
 }
 
-/// Cancellation-safe racer over the keyed gate. Once acquired, the guard
-/// drops whenever the caller's future returns; this layer never interrupts
-/// a permanently hung holder.
-async fn wait_for_gate(
-    entry: &KeyEntry,
+/// Cancellation-safe race of the locks against {cancel} and {deadline}. Once
+/// acquired, the guard drops whenever the caller's future returns; this layer
+/// never interrupts a permanently hung holder.
+async fn bounded<T>(
+    locked: impl Future<Output = T>,
     cancel: &CancelToken,
     deadline: Deadline,
-) -> Result<async_lock::MutexGuardArc<()>, String> {
-    enum WaitOutcome {
-        Gate(async_lock::MutexGuardArc<()>),
+) -> Result<T, String> {
+    enum WaitOutcome<T> {
+        Locked(T),
         Cancelled,
         TimedOut,
     }
-    let mut lock = Box::pin(entry.gate.lock_arc());
-    let mut cancel_fut = Box::pin(cancel.cancelled());
     let race = futures_lite::future::or(
-        futures_lite::future::or(async { WaitOutcome::Gate(lock.as_mut().await) }, async {
-            cancel_fut.as_mut().await;
+        futures_lite::future::or(async { WaitOutcome::Locked(locked.await) }, async {
+            cancel.cancelled().await;
             WaitOutcome::Cancelled
         }),
         async {
@@ -159,7 +239,7 @@ async fn wait_for_gate(
         return Err(DEADLINE_EXCEEDED.into());
     }
     match outcome {
-        WaitOutcome::Gate(gate) => Ok(gate),
+        WaitOutcome::Locked(locked) => Ok(locked),
         WaitOutcome::Cancelled => Err(CANCELLED.into()),
         WaitOutcome::TimedOut => Err(DEADLINE_EXCEEDED.into()),
     }
@@ -169,6 +249,8 @@ async fn wait_for_gate(
 pub(crate) struct WriteLockGuard {
     entry: Arc<KeyEntry>,
     owner: u64,
+    /// Released before the gate, so that the next one here finds it free.
+    _across: Option<KeyLock>,
     /// Released after `Drop` clears the holder; waiters rely on that order.
     _gate: async_lock::MutexGuardArc<()>,
 }
@@ -191,8 +273,11 @@ impl Drop for WriteLockGuard {
 }
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Read};
     use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+    use std::{env, fs, io};
 
     use futures_lite::future::poll_once;
 
@@ -289,5 +374,107 @@ mod tests {
             assert!(waiter.await.is_ok());
             deadline.resume_at(Instant::now());
         });
+    }
+    const OTHER_PROCESS: &str = "tools::file_locks::tests::other_process";
+    const WORK_ENV: &str = "MAKIMA_TEST_LOCK_WORK";
+    const DIR_ENV: &str = "MAKIMA_TEST_LOCK_DIR";
+    const COUNT: &str = "count";
+    const HOLD: &str = "hold";
+    const HOLDING: &str = "holding the lock";
+    const EDITED: &str = "edited";
+    const ROUNDS: usize = 100;
+
+    fn count_up(locks: &FileWriteLocks, file: &Path) {
+        let (_trigger, cancel) = CancelToken::new();
+        for _ in 0..ROUNDS {
+            let locked = locks.acquire(file.to_owned(), &[], &cancel, Deadline::default());
+            let _guard = smol::block_on(locked).unwrap();
+            let count: usize = fs::read_to_string(file).unwrap().parse().unwrap();
+            fs::write(file, (count + 1).to_string()).unwrap();
+        }
+    }
+
+    /// Runs in a process of its own, for the tests below.
+    #[test]
+    #[ignore = "started by other tests"]
+    fn other_process() {
+        let dir = PathBuf::from(env::var_os(DIR_ENV).unwrap());
+        let (locks, file) = (FileWriteLocks::across(&dir), dir.join(EDITED));
+        if env::var(WORK_ENV).unwrap() == COUNT {
+            return count_up(&locks, &file);
+        }
+        let (_trigger, cancel) = CancelToken::new();
+        let locked = locks.acquire(file, &[], &cancel, Deadline::default());
+        let _guard = smol::block_on(locked).unwrap();
+        println!("{HOLDING}");
+        io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    }
+
+    fn start(work: &str, dir: &Path) -> Child {
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "--nocapture", OTHER_PROCESS])
+            .env(WORK_ENV, work)
+            .env(DIR_ENV, dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn processes_that_edit_one_file_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(EDITED);
+        fs::write(&file, "0").unwrap();
+        let others = [start(COUNT, dir.path()), start(COUNT, dir.path())];
+        count_up(&FileWriteLocks::across(dir.path()), &file);
+        for other in others {
+            assert!(other.wait_with_output().unwrap().status.success());
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), (3 * ROUNDS).to_string());
+    }
+
+    #[test]
+    fn a_wait_for_another_process_can_be_cut_short_and_ends_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut holder = start(HOLD, dir.path());
+        let mut printed = BufReader::new(holder.stdout.take().unwrap()).lines();
+        assert!(printed.any(|line| line.unwrap().contains(HOLDING)));
+        let (locks, file) = (FileWriteLocks::across(dir.path()), dir.path().join(EDITED));
+        smol::block_on(async {
+            let (trigger, cancel) = CancelToken::new();
+            let soon = Deadline::after(SPENT_BUDGET);
+            let late = locks.acquire(file.clone(), &[], &cancel, soon).await;
+            assert_eq!(late.err().as_deref(), Some(DEADLINE_EXCEEDED));
+            let elsewhere = dir.path().join("another file");
+            let free = locks.acquire(elsewhere, &[], &cancel, Deadline::default());
+            assert!(free.await.is_ok());
+
+            let mut waiting =
+                Box::pin(locks.acquire(file.clone(), &[], &cancel, Deadline::default()));
+            assert!(poll_once(waiting.as_mut()).await.is_none());
+            trigger.cancel();
+            assert_eq!(waiting.await.err().as_deref(), Some(CANCELLED));
+
+            let (_trigger, cancel) = CancelToken::new();
+            let waiting = locks.acquire(file, &[], &cancel, Deadline::default());
+            // Killed, so it cleans up nothing.
+            holder.kill().unwrap();
+            assert!(waiting.await.is_ok());
+        });
+        holder.wait().unwrap();
+    }
+
+    #[test]
+    fn an_edit_goes_on_where_no_lock_file_can_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("state");
+        fs::write(&not_a_dir, "").unwrap();
+        let locks = FileWriteLocks::across(&not_a_dir);
+        let (_trigger, cancel) = CancelToken::new();
+        for _ in 0..2 {
+            let locked = locks.acquire(key("a"), &[], &cancel, Deadline::default());
+            assert!(smol::block_on(locked).is_ok());
+        }
     }
 }

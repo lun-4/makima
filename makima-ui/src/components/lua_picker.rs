@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use flume::Sender;
-use makima_lua::{EventHandle, PickerConfig, PickerEvent, PickerItemSpec, PickerResult};
+use makima_lua::{LuaPort, PickerConfig, PickerEvent, PickerItemSpec, PickerResult};
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 
-use crate::click::{HitTarget, PickerId};
+use crate::click::PickerId;
 use crate::components::Overlay;
 use crate::components::keybindings::key_display;
 use crate::components::list_picker::{ClockSample, ListPicker, PickerAction, PickerItem};
 use crate::components::lua_float::hint_footer;
+use crate::components::picker::{Picker, PickerList};
 use crate::repaint::{Cadence, Dirty};
 
 /// The fixed delete key of the plugin dialog (old-Lua parity; not a config
@@ -35,6 +36,35 @@ pub struct PickerEntry {
     section_detail: Option<String>,
     /// Unix-epoch instant supplied by Lua; formatted at draw time.
     age: Option<Duration>,
+}
+
+impl From<PickerItemSpec> for PickerEntry {
+    fn from(item: PickerItemSpec) -> Self {
+        Self {
+            label: item.label,
+            detail: item.detail,
+            section: item.section,
+            section_detail: item.section_detail,
+            age: item.age,
+        }
+    }
+}
+
+/// The dialog as {config} wants it, open.
+pub(crate) fn dialog(items: Vec<PickerItemSpec>, config: &PickerConfig) -> ListPicker<PickerEntry> {
+    let mut picker = ListPicker::new()
+        .with_picker(PickerId::Lua)
+        .with_submit_keys(config.submit_keys.clone())
+        .with_delete_key(KeyEvent::new(DELETE_KEY, KeyModifiers::CONTROL));
+    if let Some(footer) = &config.footer {
+        picker = picker.with_footer_line(hint_footer(footer));
+    }
+    let items = items.into_iter().map(Into::into).collect();
+    picker.open(items, config.title.clone().unwrap_or_default());
+    if let Some(cursor) = config.cursor {
+        picker.select(cursor);
+    }
+    picker
 }
 
 impl PickerItem for PickerEntry {
@@ -74,7 +104,7 @@ pub struct LuaPicker {
     /// An agent waits for the choice.
     pub(crate) awaited: bool,
     picker: ListPicker<PickerEntry>,
-    event_handle: EventHandle,
+    event_handle: LuaPort,
     id: Option<u64>,
     reply_tx: Option<Sender<PickerResult>>,
     prev_selected: Option<usize>,
@@ -83,7 +113,7 @@ pub struct LuaPicker {
 }
 
 impl LuaPicker {
-    pub fn new(event_handle: EventHandle) -> Self {
+    pub fn new(event_handle: LuaPort) -> Self {
         Self {
             awaited: false,
             picker: ListPicker::new().with_picker(PickerId::Lua),
@@ -104,28 +134,7 @@ impl LuaPicker {
         config: PickerConfig,
         reply_tx: Sender<PickerResult>,
     ) {
-        let entries: Vec<PickerEntry> = items
-            .iter()
-            .map(|s| PickerEntry {
-                label: s.label.clone(),
-                detail: s.detail.clone(),
-                section: s.section.clone(),
-                section_detail: s.section_detail.clone(),
-                age: s.age,
-            })
-            .collect();
-        let mut picker = ListPicker::new()
-            .with_picker(PickerId::Lua)
-            .with_submit_keys(config.submit_keys.clone())
-            .with_delete_key(KeyEvent::new(DELETE_KEY, KeyModifiers::CONTROL))
-            .after(&self.picker);
-        if let Some(footer) = &config.footer {
-            picker = picker.with_footer_line(hint_footer(footer));
-        }
-        picker.open(entries, config.title.clone().unwrap_or_default());
-        if let Some(cursor) = config.cursor {
-            picker.select(cursor);
-        }
+        let picker = dialog(items, &config).after(&self.picker);
 
         // The dialog slot is single: a second open wins it. The replaced
         // call's reply_tx is dropped (it wakes with Close), so send its
@@ -153,21 +162,9 @@ impl LuaPicker {
         self.picker.is_open()
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
-        self.picker.view(frame, area)
-    }
-
     #[cfg(test)]
     pub fn view_at(&mut self, frame: &mut Frame, area: Rect, now: &ClockSample) -> Rect {
         self.picker.view_at(frame, area, now)
-    }
-
-    pub fn handle_paste(&mut self, text: &str) -> bool {
-        let changed = self.picker.handle_paste(text);
-        if changed {
-            self.reset_timeout();
-        }
-        changed
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> LuaPickerAction {
@@ -260,37 +257,6 @@ impl LuaPicker {
             self.event_handle.picker_event(id, PickerEvent::Done);
         }
     }
-    pub fn select(&mut self, index: usize) -> bool {
-        self.picker.select(index)
-    }
-
-    pub fn click_input(&mut self, pos: Position) -> bool {
-        self.picker.click_input(pos)
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.picker.scroll(delta);
-    }
-
-    pub fn hits(&self) -> Vec<HitTarget> {
-        if self.is_open() {
-            self.picker.hits()
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub fn scroll_line(&self) -> Option<u32> {
-        self.is_open().then(|| self.picker.scroll_line())
-    }
-
-    pub fn content_len(&self) -> Option<u32> {
-        self.is_open().then(|| self.picker.content_len()).flatten()
-    }
-
-    pub fn scroll_to_line(&mut self, line: u32) {
-        self.picker.scroll_to_line(line);
-    }
 }
 
 impl Overlay for LuaPicker {
@@ -313,12 +279,35 @@ impl Overlay for LuaPicker {
     }
 }
 
+impl Picker for LuaPicker {
+    fn list(&self) -> Option<&dyn PickerList> {
+        Some(&self.picker)
+    }
+
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
+        Some(&mut self.picker)
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+        self.picker.view(frame, area)
+    }
+
+    fn handle_paste(&mut self, text: &str) -> bool {
+        let changed = self.picker.handle_paste(text);
+        if changed {
+            self.reset_timeout();
+        }
+        changed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use makima_lua::test_support;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
     use test_case::test_case;
 
     const EXPECT_CONFIRM_FLASH: &str = "Press Ctrl+D again to delete";
@@ -358,7 +347,7 @@ mod tests {
     /// As when `/options` goes on to the values of one option.
     #[test]
     fn a_list_that_replaces_another_starts_with_its_own_height() {
-        let (handle, _probe) = test_support::probed_event_handle();
+        let (handle, _probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let mut terminal = Terminal::new(TestBackend::new(140, 50)).unwrap();
         for (entries, height) in [(100, 35), (2, 20)] {
@@ -375,7 +364,7 @@ mod tests {
 
     #[test]
     fn choice_reports_result_then_done() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(7, vec![spec("A"), spec("B")], PickerConfig::default(), tx);
@@ -401,7 +390,7 @@ mod tests {
 
     #[test]
     fn done_is_reported_exactly_once_on_double_close() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(3, vec![spec("A")], PickerConfig::default(), tx);
@@ -421,7 +410,7 @@ mod tests {
 
     #[test]
     fn esc_reports_close() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(1, vec![spec("A")], PickerConfig::default(), tx);
@@ -436,7 +425,7 @@ mod tests {
 
     #[test]
     fn delete_key_arms_then_reports_delete() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(2, vec![spec("A"), spec("B")], PickerConfig::default(), tx);
@@ -456,7 +445,7 @@ mod tests {
     #[test_case(&[0, 200, 500, 30, 30, 1000], 1 ; "held_from_the_press_that_deletes")]
     #[test_case(&[0, 150, 150, 150], 2 ; "pressed_twice_for_each")]
     fn delete_key_presses_delete(gaps_ms: &[u64], expected: usize) {
-        let (handle, _probe) = test_support::probed_event_handle();
+        let (handle, _probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let open = |lp: &mut LuaPicker, rows: usize| {
             let (tx, _rx) = flume::bounded(1);
@@ -479,7 +468,7 @@ mod tests {
 
     #[test]
     fn timeout_fires_once_per_idle_window_and_rearms() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let config = PickerConfig {
             timeout: Some(Duration::from_secs(1)),
@@ -516,7 +505,7 @@ mod tests {
 
     #[test]
     fn lua_picker_live_age_reaches_visible_buffer() {
-        let (handle, _probe) = test_support::probed_event_handle();
+        let (handle, _probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, rx) = flume::bounded(1);
         lp.open(
@@ -569,7 +558,7 @@ mod tests {
 
     #[test]
     fn lua_picker_age_is_independent_of_idle_timeout() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let config = PickerConfig {
             timeout: Some(Duration::from_secs(5)),
@@ -590,7 +579,7 @@ mod tests {
 
     #[test]
     fn lua_picker_age_close_and_replacement() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx, _rx) = flume::bounded(1);
         lp.open(
@@ -624,7 +613,7 @@ mod tests {
 
     #[test]
     fn closed_dialog_is_idle_and_close_is_a_noop() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         assert_eq!(lp.cadence(), Cadence::IDLE);
         lp.close();
@@ -633,7 +622,7 @@ mod tests {
 
     #[test]
     fn notify_initial_fires_change_for_the_initial_item() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let config = PickerConfig {
             notify_initial: true,
@@ -659,7 +648,7 @@ mod tests {
 
     #[test]
     fn a_second_open_sends_done_for_the_replaced_dialog() {
-        let (handle, probe) = test_support::probed_event_handle();
+        let (handle, probe) = test_support::probed_port();
         let mut lp = LuaPicker::new(handle);
         let (tx1, _rx1) = flume::bounded(1);
         lp.open(5, vec![spec("A")], PickerConfig::default(), tx1);

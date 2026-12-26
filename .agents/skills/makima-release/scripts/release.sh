@@ -16,7 +16,8 @@ set -euo pipefail
 
 GOLDEN=makima-ui/src/splash_golden.txt
 QUICK_START=site/docs/content/quick-start/_index.md
-RELEASE_FILES=(Cargo.toml Cargo.lock "$GOLDEN" "$QUICK_START")
+CORE_LOCK=ukai-core-wasm/Cargo.lock
+RELEASE_FILES=(Cargo.toml Cargo.lock "$CORE_LOCK" "$GOLDEN" "$QUICK_START")
 GOLDEN_VERSION_END_X=78
 MAIN_BRANCH=origin/mistress
 REMOTE_CI=.ssh/remote-ci.sh
@@ -78,15 +79,16 @@ bump() {
   sed -i "/^\[workspace.package\]/,/^\[/ s/^version = \"$old\"/version = \"$version\"/" Cargo.toml
   sed -i "s/--tag v$old/--tag v$version/" "$QUICK_START"
   cargo update --workspace --offline -q
+  cargo update --workspace --offline -q --manifest-path ukai-core-wasm/Cargo.toml
   [ "$(workspace_version)" = "$version" ] || die "Cargo.toml bump failed"
   grep -q -- "--tag v$version" "$QUICK_START" || die "$QUICK_START has no --tag v$old example to update"
   local moved
-  moved=$(git diff -U0 Cargo.lock | grep '^[-+]version' | grep -v -e "\"$old\"" -e "\"$version\"" || true)
+  moved=$(git diff -U0 Cargo.lock "$CORE_LOCK" | grep '^[-+]version' | grep -v -e "\"$old\"" -e "\"$version\"" || true)
   [ -z "$moved" ] || die "Cargo.lock moved dependency versions: $moved"
   echo "release: bumped $old -> $version"
   git diff --stat
   local leftovers
-  leftovers=$(git grep -n -F "$old" -- ':!Cargo.lock' ':!patches' ':!.agents' | grep -v -e "\"$old\"" || true)
+  leftovers=$(git grep -n -F "$old" -- ':!*Cargo.lock' ':!patches' ':!.agents' | grep -v -e "\"$old\"" || true)
   [ -z "$leftovers" ] || { echo "release: other mentions of $old (dependency versions are fine):"; echo "$leftovers"; }
 }
 
@@ -100,7 +102,7 @@ verify() {
   script=$(<"$REMOTE_CI")
   [[ $script == *$'\njust ci\n'* ]] || die "could not patch $REMOTE_CI (no 'just ci' line)"
   tmp=$(mktemp "$(dirname "$REMOTE_CI")/.release-ci.XXXXXX") log=$(mktemp)
-  printf '%s\n' "${script/$'\njust ci\n'/$'\n'"sh -c '${chain}cargo build --release -p makima && \"\$CARGO_TARGET_DIR\"/release/makima --version'"$'\n'}" > "$tmp"
+  printf '%s\n' "${script/$'\njust ci\n'/$'\n'"sh -c '${chain}UKAI_WEB_DIST=\"\$PWD/ukai-web/dist\" cargo build --release -p makima && \"\$CARGO_TARGET_DIR\"/release/makima --version'"$'\n'}" > "$tmp"
   echo "release: running remote ${recipes[*]} + release build, log at $log"
   bash "$tmp" > "$log" 2>&1 || { rm -f "$tmp"; tail -30 "$log"; die "remote verify failed, full log at $log"; }
   rm -f "$tmp"

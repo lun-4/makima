@@ -11,9 +11,9 @@ use crate::model_id;
 
 use super::options::{apply_source_patch, assert_linked_parent, implementation_index};
 use super::{
-    ActorStatus, AppSession, ApprovalStep, EventLoop, InternalEvent, Status, TARGET_MODEL, WAIT,
-    approve, assert_pending_fast, capable_model, final_ready, next_ready, pump_until,
-    seed_pending_fast, setup, with_event_loop,
+    ActorStatus, AppSession, EventLoop, Held, RootCheckpoint, Status, TARGET_MODEL, WAIT, approve,
+    assert_pending_fast, capable_model, hook_root_checkpoint, next_news, preparer, pump_until,
+    seed_pending_fast, set_preparer, setup, with_event_loop,
 };
 
 fn set_fast_support(
@@ -40,7 +40,8 @@ fn settled_fast(event_loop: &EventLoop<'_>, index: usize) -> bool {
     let runtime = &event_loop.sessions[index];
     let (manager, root) = runtime.handles.manager_and_root();
     let mut ticket = super::reserve_config_change(
-        super::ConfigTarget::Live(&manager.lookup(root).unwrap()),
+        &manager.lookup(root).unwrap(),
+        None,
         &runtime.coordinator,
         None,
     )
@@ -52,17 +53,6 @@ fn settled_fast(event_loop: &EventLoop<'_>, index: usize) -> bool {
     assert_eq!(stored_config.fast, config.fast);
     assert_eq!(stored_config.options.pending_fast_model, None);
     config.fast
-}
-
-fn committed_config(event: &InternalEvent) -> ConfigCommit {
-    let InternalEvent::PlanApprovalReady {
-        result: Ok(ApprovalStep::Committed(committed)),
-        ..
-    } = event
-    else {
-        panic!("expected committed plan approval");
-    };
-    committed.config.clone()
 }
 
 #[test_case(false, false, false; "identity_supported")]
@@ -98,28 +88,34 @@ fn explicit_root_approval_supersedes_saved_fast(fast_only: bool, pending: bool, 
                     ..Default::default()
                 },
             });
-        let prepare = Arc::clone(&event_loop.ctx.prepare_provider);
-        event_loop.ctx.prepare_provider = Arc::new(move |model| {
-            let prepared = prepare(model);
-            Box::pin(async move {
-                let mut prepared = prepared.await?;
-                prepared.model.fast_support = Some(support);
-                Ok(prepared)
-            })
-        });
+        let prepare = preparer(&event_loop.ctx);
+        set_preparer(
+            &event_loop.ctx,
+            Arc::new(move |model| {
+                let prepared = prepare(model);
+                Box::pin(async move {
+                    let mut prepared = prepared.await?;
+                    prepared.model.fast_support = Some(support);
+                    Ok(prepared)
+                })
+            }),
+        );
         let source = event_loop.sessions[index].id();
         let source_config = actor.effective_config().unwrap();
         let source_history = actor.committed_history();
         let source_stored_config = super::root_stored_config(event_loop, index);
+        let (checkpoint, gate) = Held::new();
+        hook_root_checkpoint(event_loop, index, RootCheckpoint::Hold(gate));
         approve(event_loop, index, linked);
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
-        let prepared = final_ready(event_loop, &requests);
+        checkpoint.entered();
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
-        event_loop.handle_internal(prepared);
-        let committed = next_ready(event_loop);
-        assert!(!committed_config(&committed).config.fast);
+        checkpoint.release();
+        let committed = next_news(event_loop, index);
+        committed.result.as_ref().unwrap();
+        assert!(!actor.effective_config().unwrap().fast);
         assert_pending_fast(event_loop, index, linked.then_some(&pending_fast_model));
-        event_loop.handle_internal(committed);
+        event_loop.complete_plan_approval(index, committed);
         pump_until(event_loop, |event_loop| {
             implementation_index(event_loop, source, linked).is_some_and(|implementation| {
                 let runtime = &event_loop.sessions[implementation];

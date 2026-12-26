@@ -1090,8 +1090,14 @@ Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 `data.session_id`: the session left behind, and the one now focused, which
 also has `data.previous_session_id` except on initial startup.
 `"SessionStatusChanged"` carries `data.session_id`, `data.title`,
-`data.focused` and `data.status` (`"working"`, `"needs_input"` or
-`"idle"`). `"SessionViewChanged"` fires once for each change to what the
+`data.focused`, and `data.status` and `data.previous` (`"working"`,
+`"needs_input"` or `"idle"`). In the TUI each tab runs plugins of its own;
+`"SessionStatusChanged"` and `"SessionFocusChanged"` fire only in the tab
+that has the focus. In a ukai thread `"SessionFocusChanged"` fires whenever a
+client opens the thread or comes back to it, and no other event tells of a
+change of its status: `"SessionStatusChanged"`, `"SessionReset"`,
+`"SessionCwdChanged"`, `"SplashShown"` and `"SplashHidden"` come from the
+makima TUI alone. `"TurnEnd"` fires everywhere. `"SessionViewChanged"` fires in every tab, once for each change to what the
 interactive frontend shows for a session, and its `ev.data` is the view,
 as `makima.ui.session_view` returns it; a session that closes fires once
 more with `closed = true`, after its chats' closed views.
@@ -5857,6 +5863,9 @@ background scan, so a slow disk never blocks the UI. `open_elsewhere` is
 true while another makima instance has the session open. `message_count`
 counts main transcript messages only and excludes subagent histories.
 
+In ukai it lists the threads of this project on this machine. A row has
+`machine`, `machine_name` and `project_name` there, and no `message_count`.
+
 **Returns:** (`table|nil`, `string|nil`) Array of `{id, title, updated_at, cwd, message_count, open_elsewhere}`, or nil and an error.
 
 **Example:**
@@ -5879,6 +5888,9 @@ blocks the UI. `open_elsewhere` is true while another makima instance has
 the session open. `message_count` counts main transcript messages only
 and excludes subagent histories.
 
+In ukai it lists the threads of all your machines, in rows as those of
+`list`.
+
 **Returns:** (`table|nil`, `string|nil`) Array of `{id, title, updated_at, cwd, message_count, open_elsewhere}`, or nil and an error.
 
 **Example:**
@@ -5900,6 +5912,11 @@ Lists the sessions currently running in this UI. Status is "working",
 intermediate "idle" status.
 
 `message_count` counts main transcript messages only and excludes subagent histories.
+
+In ukai these are the threads of this project on this machine that have a
+worker, and so none of another machine. `focused` is the one that the plugin
+runs in. A row has `machine`, `machine_name` and `project_name` there, and no
+`message_count`.
 
 **Returns:** (`table|nil`, `string|nil`) Array of `{id, title, status, updated_at, message_count, focused}`, or nil and an error.
 
@@ -6005,7 +6022,8 @@ makima.session.focus({id})
 ```
 
 Switches the UI to the session with {id}. The session must belong to
-the current directory and must not be open in another terminal.
+the current directory and must not be open in another terminal. One that
+the ukai daemon of this machine runs opens there.
 
 **Parameters:**
 
@@ -6028,7 +6046,8 @@ makima.session.delete({id})
 ```
 
 Deletes a session and its stored history, cancelling it first if it
-is running. The focused session cannot be deleted.
+is running. The only session of a TUI is replaced by a new one, and a ukai
+thread cannot delete itself.
 
 **Parameters:**
 
@@ -6114,6 +6133,28 @@ Renames a session, live or stored.
 
 ```lua
 local _, err = makima.session.set_title({ id = id, title = "refactor" })
+```
+
+---
+
+### `makima.session.hand_over()` {#makima-session-hand_over}
+
+```lua
+makima.session.hand_over()
+```
+
+Hands the session to the ukai daemon of this machine, so that it goes on
+when makima exits. That happens at the first moment without a tool call
+under way, background calls included, and the session's `daemon` view is
+"pending" until then. Called again meanwhile, it calls the handover off. A
+notice tells how it went.
+
+**Returns:** (`boolean|nil`, `string|nil`) `true` once it is under way or called off, or nil and an error, for example when the daemon has the session already.
+
+**Example:**
+
+```lua
+local ok, err = makima.session.hand_over()
 ```
 
 ---
@@ -8344,8 +8385,11 @@ makima.ui.humantime(3661) -- "1h1m1s"
 makima.ui.terminal_size()
 ```
 
-Returns the current terminal size. Handy for sizing floating windows
-or wrapping text to fit the screen.
+Returns the size of the terminal of whoever uses makima. Handy for sizing
+floating windows or wrapping text to fit the screen. When several clients
+show the session, it is the one whose command, key or click runs this, or
+else the one that was used last. Without any, or for one that does not count
+in characters, it is 80 by 24.
 
 **Returns:** (`table`) `{cols, rows}`, terminal width and height in characters.
 
@@ -8533,8 +8577,8 @@ makima.ui.agent_view({agent})
 
 The view of {agent}'s chat: its model, mode, settings, context, cost and
 retry, as the interactive frontend shows them. Returns nil and an error
-without an interactive UI (for example `makima --print`) or when the
-agent has no chat.
+without an interactive UI (for example `makima --print`, or a command run
+in a client that shows no plugin windows) or when the agent has no chat.
 
 **Parameters:**
 
@@ -8559,7 +8603,8 @@ end
 makima.ui.agent_views({session_id?})
 ```
 
-Every chat's view, as `makima.ui.agent_view` returns it. A plugin that
+Every chat's view, as `makima.ui.agent_view` returns it. In the TUI each
+session runs plugins of its own, which see the chats of that session. A plugin that
 loads after the views were published seeds itself from this instead of
 waiting for `AgentViewChanged`.
 
@@ -8593,7 +8638,7 @@ them.
 
 - `{session_id?}` (`string?`) The session. Omit for the focused one.
 
-**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `daemon?` (`{ status, waiting_for }` once `/rc` was used: `status` is "pending" while the ukai daemon waits to take the session over, with the calls it waits for in `waiting_for`, and "attached" once it runs the session), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
 
 **Example:**
 
@@ -8731,11 +8776,20 @@ Returns the editor's exit code so you can check if the user saved.
 The editor takes the whole terminal, whichever tab is on screen. A
 relative {path} starts at the working directory of the agent that asked.
 
+The user edits a copy, and the changes are written to {path} when the
+editor closes. A file over 8 MiB or one that is not UTF-8 text is refused
+with a notice. If the file changed in the meantime, it stays as it is, and
+a notice names the file that has the user's text.
+
+An editor that opens a window of its own may return before the user wrote
+anything. What is saved there later is still written to {path} while the
+TUI runs, but nothing tells the plugin.
+
 **Parameters:**
 
 - `{path}` (`string`) File to open.
 
-**Returns:** (`integer`) Editor exit code, or -1 if the action could not be dispatched.
+**Returns:** (`integer`) Editor exit code, or -1 if no editor opened or the changes could not be saved.
 
 **Example:**
 

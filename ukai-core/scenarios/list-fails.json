@@ -1,0 +1,12 @@
+{
+  "about": "an error instead of a list changes nothing that is shown",
+  "behaviour": ["lists-5"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"on": "main", "say": {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "threads_changed"}}},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "threads"},
+    {"on": "main", "answer": "threads", "error": {"code": -32000, "message": "the store is busy"}},
+    {"see": {"contact": {"state": "connected"}, "threads": [{"id": "CiM7Wiw1Z99zn1uHHFCRj"}]}},
+    {"on": "main", "closed": false}
+  ]
+}

@@ -1,14 +1,13 @@
 //! Every centered window on a real screen. The rule they share is tested in
 //! `makima-lua/src/api/util/window.rs`; this is about windows following it.
 
-use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use makima_agent::{McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader};
-use makima_commands::CommandOutcome;
-use makima_lua::{PickerConfig, PickerItemSpec};
-use makima_providers::login::{ChoiceOption, InteractionRequest};
+use makima_lua::{
+    LoginNews, LoginOption, LoginPrompt, McpList, McpReader, McpServer, McpStatus, PickerConfig,
+    PickerItemSpec,
+};
 use ratatui::layout::Rect;
-use strum::IntoEnumIterator;
+use strum::VariantArray;
 use test_case::test_case;
 
 use super::bars::{draw_sized, load_builtins, publish, row};
@@ -20,6 +19,7 @@ use crate::click::{ClickTarget, PickerId, Surface};
 use crate::components::mcp_picker::McpPicker;
 use crate::components::model_picker::ModelPicker;
 use crate::components::{TEST_MODEL_PROVIDER, key};
+use crate::model_facts::ModelFacts;
 
 const PLUGINS: [&str; 5] = ["btw", "history", "sessions", "thinking", "usage"];
 const ENTRY: &str = "entry";
@@ -50,9 +50,11 @@ enum ListWindow {
 
 impl ListWindow {
     fn all() -> impl Iterator<Item = Self> {
-        PickerId::iter()
-            .map(Self::Picker)
-            .chain([Self::Help, Self::History, Self::Sessions])
+        PickerId::VARIANTS.iter().copied().map(Self::Picker).chain([
+            Self::Help,
+            Self::History,
+            Self::Sessions,
+        ])
     }
 
     /// Opens the window with a few entries, and returns a text it shows then.
@@ -79,11 +81,9 @@ impl ListWindow {
                 let models = (0..ENTRIES)
                     .map(|n| ModelId::new(TEST_MODEL_PROVIDER, format!("{ENTRY}-{n}")))
                     .collect();
-                app.model_picker = ModelPicker::new(
-                    Arc::new(ArcSwapOption::from_pointee(Some(models))),
-                    Arc::clone(&event_loop.ctx.providers),
-                    Arc::clone(&event_loop.ctx.model_capabilities),
-                );
+                app.models = ModelFacts::default();
+                app.models.store(Some(Arc::new(models)));
+                app.model_picker = ModelPicker::new(app.models.clone());
                 builtin(event_loop, BuiltinAction::ModelPicker);
                 ENTRY
             }
@@ -96,29 +96,27 @@ impl ListWindow {
                 "Themes"
             }
             Self::Picker(PickerId::Login) => {
-                app.login_picker.ask_for_test(InteractionRequest::Choice {
-                    prompt: ENTRY.into(),
-                    options: (0..ENTRIES)
-                        .map(|n| ChoiceOption {
-                            id: n.to_string(),
-                            label: format!("{ENTRY} {n}"),
-                            section: None,
-                            detail: None,
-                        })
-                        .collect(),
+                app.login_picker.hear_for_test(LoginNews::Asked {
+                    question: 0,
+                    prompt: LoginPrompt::Choice {
+                        prompt: ENTRY.into(),
+                        options: (0..ENTRIES)
+                            .map(|n| LoginOption {
+                                id: n.to_string(),
+                                label: format!("{ENTRY} {n}"),
+                                section: None,
+                                detail: None,
+                            })
+                            .collect(),
+                    },
                 });
                 ENTRY
             }
             Self::Picker(PickerId::Mcp) => {
-                app.mcp_picker = McpPicker::new(
-                    McpSnapshotReader::from_snapshot(McpSnapshot {
-                        infos: (0..ENTRIES).map(mcp_server).collect(),
-                        prompts: vec![],
-                        pids: vec![],
-                        generation: 0,
-                    }),
-                    McpConfigErrors::new(Default::default()),
-                );
+                app.mcp_picker = McpPicker::new(McpReader::of(McpList {
+                    servers: (0..ENTRIES).map(mcp_server).collect(),
+                    config_error: None,
+                }));
                 app.mcp_picker.open();
                 ENTRY
             }
@@ -154,16 +152,13 @@ impl ListWindow {
     }
 }
 
-fn mcp_server(n: usize) -> McpServerInfo {
-    McpServerInfo {
+fn mcp_server(n: usize) -> McpServer {
+    McpServer {
         name: format!("{ENTRY}{n}"),
-        transport_kind: "stdio",
-        tool_count: 0,
-        prompt_count: 0,
-        status: McpServerStatus::Disabled,
-        config_path: Default::default(),
-        url: None,
-        oauth: None,
+        transport: "stdio".into(),
+        tools: 0,
+        prompts: 0,
+        status: McpStatus::Disabled,
     }
 }
 
@@ -175,11 +170,12 @@ fn press_ctrl(event_loop: &mut EventLoop<'_>, letter: char) {
 }
 
 fn builtin(event_loop: &mut EventLoop<'_>, action: BuiltinAction) {
-    event_loop.render(UiAction::Builtin {
-        target: None,
+    let action = UiAction::Builtin {
+        asker: None,
         action,
         anchor: None,
-    });
+    };
+    event_loop.render_in(event_loop.focused, action);
 }
 
 /// The rectangle of the window in front on a terminal of {size}.
@@ -211,6 +207,7 @@ pub(super) fn click(event_loop: &mut EventLoop<'_>, x: u16, y: u16) {
 fn with_windows(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost, &flume::Receiver<UiAction>)) {
     let mut harness = RuntimeHarness::new();
     load_builtins(&mut harness, &PLUGINS);
+    let loopback = harness.connect_loopback();
     run_event_loop_with_host(
         harness,
         |harness| {
@@ -221,15 +218,13 @@ fn with_windows(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost, &flume::Recei
                 send_elsewhere(&harness.ctx().storage, &prompt);
                 session.push_message(Message::user(prompt));
             }
-            let mut runtime = harness.runtime(session);
-            runtime.app.restore_display();
-            runtime
+            harness.runtime(session)
         },
         |event_loop, host| {
             host.event_handle()
-                .install_orchestration_services(event_loop.orchestration.clone());
+                .install_orchestration_services(event_loop.ctx.orchestration.clone());
             publish(event_loop, host);
-            let plugin_actions = host.ui_action_rx();
+            let plugin_actions = loopback.actions();
             event_loop.sessions[0].app.wait_for_stored_state();
             test(event_loop, host, &plugin_actions);
         },
@@ -312,8 +307,7 @@ fn dialogs_fit_their_content() {
         (
             QUESTION,
             |event_loop| {
-                slash(event_loop, "/btw why");
-                start_background_command(event_loop);
+                run_command(event_loop, 0, "/btw why").unwrap();
             },
             Some(5),
         ),
@@ -349,27 +343,9 @@ fn dialogs_fit_their_content() {
     });
 }
 
-/// The outcomes of commands that ran before can still be in the queue.
-pub(super) fn start_background_command(event_loop: &mut EventLoop<'_>) {
-    let runtime = Arc::clone(&event_loop.ctx.command_runtime);
-    let mut started = false;
-    while !started {
-        let event = runtime.recv_for_test().expect("a background command");
-        started = matches!(
-            event,
-            CommandEvent::Outcome {
-                outcome: CommandOutcome::Background(_),
-                ..
-            }
-        );
-        event_loop.handle_command(event);
-    }
-}
-
-pub(super) fn slash(event_loop: &mut EventLoop<'_>, command: &str) {
+fn slash(event_loop: &mut EventLoop<'_>, command: &str) {
     event_loop.sync_orchestration();
-    let runtime = Arc::clone(&event_loop.ctx.command_runtime);
-    runtime.dispatch_input(&event_loop.sessions[0].app.command_target, command.into());
+    start_command(event_loop, 0, command);
 }
 
 /// What a plugin reads right after opening, and after its buffer has grown.
@@ -417,7 +393,7 @@ end)"#
                         UiAction::Notice { text, .. } if text.starts_with(REPORT) => {
                             read.push(text[REPORT.len()..].to_owned());
                         }
-                        action => event_loop.render(action),
+                        action => event_loop.render_in(event_loop.focused, action),
                     }
                 }
                 pump_until(event_loop, |_| true);

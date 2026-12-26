@@ -1,0 +1,18 @@
+{
+  "about": "no machine answers: it says so, keeps trying, and loses nothing",
+  "behaviour": ["link-4"],
+  "over": "net",
+  "stored": {"key": "0707070707070707070707070707070707070707070707070707070707070707", "first": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://relay.example/", "machines": ["1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"]},
+  "steps": [
+    {"include": "parts/phone.json"},
+    {"daemon": "gone", "why": "the machine hung up"},
+    {"wait": 250},
+    {"dial": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"},
+    {"link": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "fails": "cannot reach the node"},
+    {"dial": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"},
+    {"link": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "fails": "cannot reach the node"},
+    {"see": {"contact": {"state": "lost", "reason": {"has": ""}}, "threads": [{"id": "CiM7Wiw1Z99zn1uHHFCRj"}]}},
+    {"wait": 500},
+    {"dial": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"}
+  ]
+}

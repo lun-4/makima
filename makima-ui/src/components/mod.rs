@@ -10,7 +10,7 @@ pub(crate) mod help_modal;
 pub mod input;
 pub mod keybindings;
 pub(crate) mod list_picker;
-mod list_view;
+pub(crate) mod list_view;
 pub(crate) mod login_picker;
 pub(crate) mod lua_float;
 pub(crate) mod lua_picker;
@@ -20,8 +20,10 @@ pub mod messages;
 pub(crate) mod modal;
 pub(crate) mod model_picker;
 pub(crate) mod permission_prompt;
+pub(crate) mod picker;
 pub(crate) mod plan_form;
 pub(crate) mod progress_bar;
+pub(crate) mod question_form;
 pub mod queue_panel;
 pub(crate) mod scrollbar;
 pub(crate) mod search_modal;
@@ -38,13 +40,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
+use makima_agent::manager::AgentIncarnation;
 use makima_agent::message_labels::ConfigSeq;
-use makima_agent::{
-    AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, SharedBuf, ToolInput, ToolOutput,
-};
+use makima_agent::{AgentId, BufferSnapshot, PostLevel, SharedBuf, ToolInput, ToolOutput};
 use makima_domain::calls::ChildCalls;
 use makima_domain::id::MakimaId;
-use makima_lua::orchestration::PinnedCommandTarget;
 use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -109,30 +109,26 @@ pub fn menu_navigation_blocked(key: &KeyEvent) -> bool {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The session that takes the place of a tab's.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionReplacementKind {
-    Reset {
-        ended_id: makima_domain::id::MakimaId,
-    },
-    Linked,
-    Planning,
-    #[cfg(test)]
-    Load,
-}
-
-#[derive(Clone)]
-pub struct SessionReplacementRequest {
-    pub(crate) session: crate::AppSession,
-    pub(crate) kind: SessionReplacementKind,
-    pub(crate) provider: Option<makima_providers::PreparedProvider>,
+    /// A new one that starts over from the tab's.
+    Reset,
+    /// The one that implements an approved plan, whose prompt is {draft}.
+    Linked { id: MakimaId, draft: String },
+    /// The one that planned the tab's.
+    Planning { id: MakimaId },
+    /// The tab's own, in a new worker, after the last one was lost.
+    Restarted,
 }
 
 pub enum Action {
-    SendMessage(Box<AgentInput>),
+    /// The tab goes on in a new worker, as its own is gone.
+    RestartWorker,
     RunKeybind(u64),
     ManualExit,
     WakeForInput {
-        target: AgentRef,
+        agent: AgentId,
         submission: Submission,
     },
     /// Run a command on the agent it woke, whichever chat is in front.
@@ -153,12 +149,12 @@ pub enum Action {
     },
     BeginRewind,
     CommitRewind(usize),
-    ReplaceSession(Box<SessionReplacementRequest>),
+    ReplaceSession(SessionReplacementKind),
     ChangeModel(ModelId),
     /// The model picker's choice for a pinned target: its model was picked
     /// even when `selection` names none because it is the current one.
     SelectPinnedModel {
-        target: Box<PinnedCommandTarget>,
+        target: AgentIncarnation,
         selection: ModelSelectionPatch,
     },
     /// `model_picked`: the user picked the model, also when `selection`
@@ -177,15 +173,8 @@ pub enum Action {
         path: PathBuf,
     },
     CancelPlanApproval,
-    /// A session option toggled from a command. Applied by the event loop
-    /// through the coordinator, off the event-loop thread.
-    ToggleSessionOption {
-        id: &'static str,
-    },
-    SetSessionOption {
-        id: &'static str,
-        enabled: bool,
-    },
+    /// Sets the session's YOLO mode through the worker, or flips it.
+    SetYolo(Option<bool>),
     RefreshProvider {
         slug: String,
     },
@@ -193,7 +182,14 @@ pub enum Action {
     UnassignTier(ModelId, ModelTier),
     RefreshModels,
     ToggleMcp(String, bool),
-    OpenEditor(PathBuf),
+    /// Submits the agent's plan as it is now, for the user to approve.
+    SubmitPlan(AgentId),
+    /// Runs a slash command on the selected agent.
+    RunCommand {
+        text: String,
+        images: Vec<ImageSource>,
+    },
+    EditPlan(AgentId),
     EditInputInEditor,
     Bell,
     Suspend,
@@ -415,7 +411,7 @@ impl DisplayRole {
 #[cfg(test)]
 use makima_lua::orchestration::ModelCatalog;
 #[cfg(test)]
-use makima_providers::{ModelPricing, test_util::offline_models};
+use makima_providers::{FastSupport, ModelInfo, ModelPricing, test_util::offline_registry};
 
 #[cfg(test)]
 pub(crate) const TEST_CONTEXT_WINDOW: u32 = 200_000;
@@ -423,10 +419,23 @@ pub(crate) const TEST_CONTEXT_WINDOW: u32 = 200_000;
 #[cfg(test)]
 pub(crate) const TEST_MODEL_PROVIDER: &str = "anthropic";
 
-/// A catalog listing {models}, each `provider/id` text.
+/// A catalog listing {models}, each `provider/id` text of a provider of its
+/// own. They support every option.
 #[cfg(test)]
 pub(crate) fn test_catalog(models: &[&str]) -> ModelCatalog {
-    ModelCatalog::new(Arc::new(offline_models(models)), Arc::default())
+    let providers = models
+        .iter()
+        .map(|model| {
+            let (provider, id) = model.split_once('/').expect("provider/id text");
+            let info = ModelInfo {
+                supports_thinking: Some(true),
+                supports_fast: Some(FastSupport::Supported),
+                ..ModelInfo::id_only(id.to_owned())
+            };
+            (provider, vec![info])
+        })
+        .collect();
+    ModelCatalog::new(Arc::new(offline_registry(providers)), Arc::default())
 }
 
 #[cfg(test)]

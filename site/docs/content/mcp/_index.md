@@ -136,7 +136,7 @@ Permission rules for MCP tools use the same nested form under `[mcp.<server>]` i
 
 ## Runtime toggling
 
-Open the MCP picker with `/mcp`. Turn servers on or off there; changes save back to your config (project or global, depending on which file defined the server).
+Open the MCP picker with `/mcp`. Turn servers on or off there; changes save back to your config (project or global, depending on which file defined the server). They hold at once in the tab or thread where you made them. Others that are open keep what they have until you `/reload` or open them again.
 
 ## Status
 

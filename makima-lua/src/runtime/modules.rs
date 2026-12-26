@@ -6,32 +6,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-const OPT_LEVEL_JIT: u8 = 2;
-const OPT_LEVEL_DEBUGGABLE: u8 = 1;
-const DEBUG_INFO_FULL: u8 = 2;
-
-/// Sole place the `--no-jit` flag touches VM state. Called once at VM
-/// creation, before any chunk (init.lua included) is compiled, and hands back
-/// the compiler so bundled modules compile the same way. Jit off drops to the
-/// O1 interpreter with full debug info, the combination that keeps the most
-/// usable backtraces.
-///
-/// Native codegen stays off at load time either way: mlua runs it inline from
-/// `Lua::load`, and doing that for every plugin was the single largest cost of
-/// startup. Loaded chunks go to a [`CodegenQueue`] instead.
-pub(super) fn install_compiler(lua: &Lua, jit: bool) -> Compiler {
-    lua.enable_jit(false);
-    let compiler = if jit {
-        Compiler::new().set_optimization_level(OPT_LEVEL_JIT)
-    } else {
-        Compiler::new()
-            .set_optimization_level(OPT_LEVEL_DEBUGGABLE)
-            .set_debug_level(DEBUG_INFO_FULL)
-    };
-    lua.set_compiler(compiler.clone());
-    compiler
-}
-
 /// Many plugins require the same bundled module, and each one needs a separate
 /// instance because the module closes over the plugin's `makima`. Only the
 /// instantiation has to repeat, so the source is compiled to bytecode once per
@@ -58,7 +32,8 @@ impl BundledModules {
     }
 }
 
-/// Chunks awaiting native codegen, `None` when jit is off. Compiling a chunk's
+/// Chunks awaiting native codegen, `None` when jit is off. `luau-host` keeps
+/// codegen off at load time, so this queue is what runs it. Compiling a chunk's
 /// main function also compiles every function nested in it, and the native code
 /// lives on the shared proto, so closures already handed to the tool registry
 /// get faster too.

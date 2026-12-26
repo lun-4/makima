@@ -170,6 +170,32 @@ fn non_live_sessions_are_hidden(phase: &str) {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn nobody_else_reads_the_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |name: &str| {
+        let metadata = fs::metadata(dir.path().join(name)).unwrap();
+        metadata.permissions().mode() & 0o777
+    };
+    let store = SqliteStore::open(dir.path()).unwrap();
+    assert_eq!(mode(DB_FILE), 0o600);
+    assert_eq!(mode(&format!("{DB_FILE}-wal")), 0o600);
+    drop(store);
+    let archive = format!("{SESSIONS_DIR}/{ARCHIVE_DIR}");
+    let snapshot = format!("{DB_FILE}.schema-0");
+    fs::create_dir_all(dir.path().join(&archive)).unwrap();
+    fs::write(dir.path().join(&snapshot), "").unwrap();
+    for (name, open) in [(DB_FILE, 0o644), (&archive, 0o755), (&snapshot, 0o644)] {
+        let permissions = fs::Permissions::from_mode(open);
+        fs::set_permissions(dir.path().join(name), permissions).unwrap();
+    }
+    let _store = SqliteStore::open(dir.path()).unwrap();
+    assert_eq!(mode(DB_FILE), 0o600);
+    assert_eq!((mode(&archive), mode(&snapshot)), (0o700, 0o600));
+}
+
 #[test]
 fn rewriting_session_is_hidden_until_its_head_is_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -1002,6 +1028,18 @@ fn stalled_owner_still_publishes_after_another_store_cleans_up() {
 }
 
 #[test]
+fn a_stale_lease_is_there_until_it_is_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, lease) = published(&store, vec![msg(0, "a")]);
+    clock.advance(PAST_STALE);
+    assert!(store.has_lease(&id).unwrap());
+    store.release(&lease).unwrap();
+    assert!(!store.has_lease(&id).unwrap());
+}
+
+#[test]
 fn heartbeat_commits_between_vacuum_steps() {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::default();
@@ -1159,4 +1197,16 @@ fn session_files_survive_a_non_id(session_id: &str) {
     for file in &kept {
         assert!(file.exists(), "{} was removed", file.display());
     }
+}
+
+#[test]
+fn an_open_store_notices_a_newer_makima_migrating_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path()).unwrap();
+    assert_eq!(store.schema_version(), Ok(supported_schema()));
+    let newer = connection::open(&dir.path().join(DB_FILE), Role::Write).unwrap();
+    newer
+        .pragma_update(None, "user_version", supported_schema() + 1)
+        .unwrap();
+    assert_eq!(store.schema_version(), Ok(supported_schema() + 1));
 }

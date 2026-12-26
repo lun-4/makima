@@ -18,12 +18,12 @@ use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPub
 use makima_storage::session_state::StateChange;
 use makima_storage::session_state::{StoredOptions, StoredScopeState};
 use makima_storage::sessions::Prefs;
+use makima_storage::store::LeaseToken;
 use smol::Task;
 use tracing::warn;
 
 use super::defaults;
 use crate::actor::PreparedTransactionSnapshot;
-use crate::calls::CallScope;
 use crate::cancel::SessionCancellation;
 use crate::command::SessionCommandHost;
 use crate::headless::{
@@ -44,19 +44,18 @@ use crate::session::coordinator::{
 use crate::session::options::MODEL_OPTION_ID;
 use crate::session::recovery::{
     OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, adopt_legacy_queue,
-    claim_source, continuation_notice, resolve_legacy_mode,
+    claim_source, continuation_notice, continue_all_agents, resolve_legacy_mode,
 };
 use crate::session::writer::{SessionWriter, StoredSession, WriterStatus};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{FileWriteLocks, ToolContext};
 use crate::{
-    AgentId, AgentManagerHandle, AgentRef, CancelToken, Envelope, SessionMailbox, SharedMessages,
-    TurnId,
+    AgentManagerHandle, AgentRef, CancelToken, Envelope, SessionMailbox, SharedMessages, TurnId,
 };
 
 use super::{AnswerRouter, ResetSeed, SessionEventPump};
 
-const REUSE_UNAVAILABLE: &str = "session replacement requires the current session writer";
+const WRITER_UNAVAILABLE: &str = "a stored session needs its writer";
 const ROOT_CONFIG_UNAVAILABLE: &str = "session root configuration is unavailable";
 
 pub enum Durability<'a> {
@@ -172,11 +171,6 @@ impl SessionHandle {
         memory::release_after_load(self.loaded_bytes.swap(0, Ordering::Relaxed))
     }
 
-    /// See [`AgentManagerHandle::running_calls`].
-    pub fn running_calls(&self) -> Vec<(AgentId, Arc<CallScope>)> {
-        self.manager.running_calls()
-    }
-
     pub fn runner_start_is_pending(&self) -> bool {
         self.start.lock_unpoisoned().is_some()
     }
@@ -198,25 +192,6 @@ impl SessionHandle {
     }
     pub fn writer(&self) -> Option<SessionPersistence> {
         self.checkpoint.clone().map(SessionPersistence)
-    }
-
-    pub fn reuse(
-        &self,
-        guard: SessionPublicationGuard,
-        seed: StoredSession,
-    ) -> Result<SessionReuse, OpenSessionError> {
-        let checkpoint = self
-            .checkpoint
-            .as_ref()
-            .filter(|writer| writer.session_id() == seed.id && !seed.is_header_only())
-            .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
-        Ok(SessionReuse {
-            guard,
-            seed,
-            checkpoint: Arc::clone(checkpoint),
-            coordinator: self.coordinator.clone(),
-            offload: self.offload(),
-        })
     }
 
     pub fn root(&self) -> &AgentRef {
@@ -315,20 +290,15 @@ pub struct PrepareOptions {
     pub permission_base: Option<Arc<PermissionManager>>,
     pub model_prepare: Option<ModelPreparer>,
     pub file_write_locks: Option<Arc<FileWriteLocks>>,
-    pub reuse: Option<SessionReuse>,
     pub reset: Option<ResetSeed>,
     pub expected_cwd: Option<String>,
     pub project_config: Option<ConfigProjector>,
     pub offload: Option<Arc<OffloadStore>>,
     pub startup: Option<PreparedProvider>,
-}
-
-pub struct SessionReuse {
-    guard: SessionPublicationGuard,
-    seed: StoredSession,
-    checkpoint: Arc<SessionWriter>,
-    coordinator: SessionCoordinatorHandle,
-    offload: Option<Arc<OffloadStore>>,
+    /// The lease to take over, of a session that a dead process had open.
+    pub previous: Option<LeaseToken>,
+    /// The user stopped the session, so turns that were cut off are over.
+    pub is_stopped: bool,
 }
 
 #[derive(Clone)]
@@ -392,7 +362,6 @@ struct Publication {
     recovery: RecoveryCandidate,
     guard: SessionPublicationGuard,
     lease: Option<ClaimedSessionLock>,
-    replacing: Option<SessionCoordinatorHandle>,
     preferences: StateDir,
 }
 
@@ -433,43 +402,34 @@ impl PreparedSession {
             publication,
             ..
         } = self;
-        let mut replacing = None;
         let mut preferences = None;
         if let Some(Publication {
             recovery,
             guard,
             lease,
-            replacing: current,
             preferences: storage,
         }) = publication
         {
             let writer = session
                 .checkpoint
                 .as_ref()
-                .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
+                .ok_or_else(|| OpenSessionError::Compose(WRITER_UNAVAILABLE.into()))?;
             let id = session.session_id.id();
             let probe = guard.clone();
             if !smol::unblock(move || probe.owned()).await? {
                 return Err(OpenSessionError::LockLost(id));
             }
-            // A session taken over from its live handle keeps being written.
-            let saving = session.was_existing || current.is_some();
             recovery
-                .publish_staged(writer, guard.clone(), saving)
+                .publish_staged(writer, guard.clone(), session.was_existing)
                 .await?;
             if let Some(lease) = lease {
                 let coordinator = session.coordinator.clone();
                 *session.lock.lock_unpoisoned() =
                     Some(LockHeartbeat::spawn(lease, move || coordinator.retire()));
             }
-            replacing = current;
             preferences = Some(storage);
         }
-        if let Some(current) = replacing {
-            coordinator.activate_replacing(&current)?;
-        } else {
-            coordinator.activate()?;
-        }
+        coordinator.activate()?;
         if let Some(storage) = preferences {
             session.coordinator.save_defaults_in(&storage);
         }
@@ -502,12 +462,13 @@ pub async fn prepare(
         permission_base,
         model_prepare,
         file_write_locks,
-        reuse,
         reset,
         expected_cwd,
         project_config,
-        mut offload,
+        offload,
         startup,
+        previous,
+        is_stopped,
     } = settings;
     let mut warnings = Vec::new();
     let mut was_existing = false;
@@ -539,46 +500,25 @@ pub async fn prepare(
         let expected_cwd = expected_cwd
             .as_deref()
             .or_else(|| require_matching_cwd.then_some(working_dir.as_ref()));
-        let (mut stored, guard, mut lease, writer, replacing) = if let Some(reuse) = reuse {
-            offload = reuse.offload;
-            let (model, warning) = OpenModel {
-                startup: &params.model,
-                explicit: explicit_model,
-                providers: &params.providers,
-                policy: &params.model_policy,
-            }
-            .select(&reuse.seed)?;
-            params.model = model;
-            warnings.extend(warning);
-            (
-                reuse.seed,
-                reuse.guard,
-                None,
-                Some(reuse.checkpoint),
-                Some(reuse.coordinator),
-            )
-        } else {
-            let claiming = (storage.clone(), expected_cwd.map(str::to_owned));
-            let opening = smol::unblock(move || {
-                let (storage, expected_cwd) = claiming;
-                claim_source(&storage, source, expected_cwd.as_deref())
-            })
-            .await?
-            .into_opening(OpenModel {
-                startup: &params.model,
-                explicit: explicit_model,
-                providers: &params.providers,
-                policy: &params.model_policy,
-            })?;
-            was_existing = opening.resumed;
-            warnings.extend(opening.warning.clone());
-            params.model = opening.model.clone();
-            let (stored, lease) = opening.into_claimed();
-            let guard = lease.publication_guard();
-            (stored, guard, Some(lease), None, None)
-        };
+        let claiming = (storage.clone(), expected_cwd.map(str::to_owned));
+        let opening = smol::unblock(move || {
+            let (storage, expected_cwd) = claiming;
+            claim_source(&storage, source, expected_cwd.as_deref(), previous.as_ref())
+        })
+        .await?
+        .into_opening(OpenModel {
+            startup: &params.model,
+            explicit: explicit_model,
+            providers: &params.providers,
+            policy: &params.model_policy,
+        })?;
+        was_existing = opening.resumed;
+        warnings.extend(opening.warning.clone());
+        params.model = opening.model.clone();
+        let (mut stored, mut lease) = opening.into_claimed();
+        let guard = lease.publication_guard();
         loaded_bytes = stored.loaded_bytes;
-        let root = stored.root_agent_id().unwrap_or_else(AgentId::generate);
+        let root = stored.root_or_new();
         stored.bind_root_id(root)?;
         adopt_legacy_queue(&mut stored, root)?;
         let carries_config = stored
@@ -668,7 +608,10 @@ pub async fn prepare(
             manager.set_cwd(params.initial_wd.clone());
             permissions = Some(manager);
         }
-        let candidate = RecoveryCandidate::prepare(stored.clone())?;
+        let candidate = RecoveryCandidate::prepare_with_continuation(
+            stored.clone(),
+            continue_all_agents() && !is_stopped,
+        )?;
         let state = candidate.session().latest_state()?;
         continuation_count = state
             .scopes
@@ -701,26 +644,16 @@ pub async fn prepare(
         params.journal = Some(Arc::clone(&journal));
         opening_cost = journal.cost();
         history = Some(candidate.session().history_snapshot());
-        let writer = match writer {
-            Some(writer) => writer,
-            None => {
-                let lease = lease
-                    .as_mut()
-                    .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
-                let writer = Arc::new(SessionWriter::open_leased(storage, &stored, lease)?);
-                if was_existing {
-                    // Upgrades an older log now, so a failure stops the open.
-                    writer.append(Vec::new()).await?;
-                }
-                writer
-            }
-        };
+        let writer = Arc::new(SessionWriter::open_leased(storage, &stored, &mut lease)?);
+        if was_existing {
+            // Upgrades an older log now, so a failure stops the open.
+            writer.append(Vec::new()).await?;
+        }
         checkpoint = Some(writer);
         publication = Some(Publication {
             recovery: candidate,
             guard,
-            lease,
-            replacing,
+            lease: Some(lease),
             preferences: storage.clone(),
         });
     }

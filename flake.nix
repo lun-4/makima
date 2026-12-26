@@ -46,6 +46,7 @@
               "rust-src"
               "rust-analyzer"
             ];
+            targets = [ "wasm32-unknown-unknown" ];
           };
         in
         (crane.mkLib pkgs).overrideToolchain rustToolchain;
@@ -60,8 +61,125 @@
             || (builtins.match ".*/prompts/.*" path != null)
             || (builtins.match ".*/themes/.*" path != null)
             || (builtins.match ".*/words/.*" path != null)
-            || (lib.hasSuffix ".lua" path);
+            || (builtins.match ".*/luau-check/.*" path != null)
+            || (builtins.match ".*/ukai-core-wasm/.*" path != null)
+            || (builtins.match ".*/ukai-web/.*" path != null)
+            || (lib.hasSuffix ".lua" path)
+            || (lib.hasSuffix ".luau" path);
           src = lib.cleanSource ./.;
+        };
+
+      # The program has to be of the version that ukai-web/net uses. After an update of
+      # that one, both builds fail with the new hashes to paste here.
+      mkWasmBindgen =
+        pkgs:
+        let
+          locked = fromTOML (builtins.readFile ./ukai-web/net/Cargo.lock);
+          version = (lib.findFirst (p: p.name == "wasm-bindgen") null locked.package).version;
+          src = pkgs.fetchCrate {
+            pname = "wasm-bindgen-cli";
+            inherit version;
+            hash = "sha256-9Og1O/6/VC3sc5hBjoIWBErmLW2UHGMsTQO+6+m/dng=";
+          };
+        in
+        pkgs.buildWasmBindgenCli {
+          inherit src;
+          cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+            inherit src version;
+            pname = "wasm-bindgen-cli";
+            hash = "sha256-j81sUf1m5yXU4FJfGj7GV+hdqVCV8mRmNb0QIsMCjqw=";
+          };
+        };
+
+      mkWebTools = pkgs: [
+        pkgs.binaryen
+        pkgs.llvmPackages.clang-unwrapped
+        pkgs.llvmPackages.llvm
+        pkgs.nodejs
+        (mkWasmBindgen pkgs)
+      ];
+
+      # What `just web-all` leaves in ukai-web/dist.
+      mkWebClient =
+        pkgs: craneLib:
+        let
+          inherit (lib) fileset;
+          net = pkgs.stdenv.mkDerivation {
+            pname = "ukai-web-net";
+            inherit version;
+            src = fileset.toSource {
+              root = ./ukai-web;
+              fileset = fileset.unions [
+                ./ukai-web/net
+                ./ukai-web/app/pack.mjs
+                ./ukai-web/app/src/net.d.ts
+              ];
+            };
+            cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ./ukai-web/net/Cargo.lock; };
+            nativeBuildInputs = [
+              craneLib.cargo
+              craneLib.configureCargoCommonVarsHook
+              craneLib.configureCargoVendoredDepsHook
+            ]
+            ++ mkWebTools pkgs;
+            buildPhase = "bash net/build.sh";
+            installPhase = "cp -r dist $out";
+          };
+          core = pkgs.stdenv.mkDerivation {
+            pname = "ukai-core-wasm";
+            inherit version;
+            src = fileset.toSource {
+              root = ./.;
+              # What `core` in pack.mjs lists.
+              fileset = fileset.unions (
+                [
+                  ./Cargo.toml
+                  ./ukai-core-wasm
+                  ./ukai-web/app/pack.mjs
+                ]
+                ++
+                  lib.concatMap
+                    (crate: [
+                      (crate + "/Cargo.toml")
+                      (crate + "/src")
+                    ])
+                    [
+                      ./makima-domain
+                      ./makima-protocol
+                      ./ukai-core
+                      ./ukai-json
+                      ./ukai-protocol
+                    ]
+              );
+            };
+            cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ./ukai-core-wasm/Cargo.lock; };
+            nativeBuildInputs = [
+              craneLib.cargo
+              craneLib.configureCargoCommonVarsHook
+              craneLib.configureCargoVendoredDepsHook
+            ]
+            ++ mkWebTools pkgs;
+            buildPhase = "bash ukai-core-wasm/build.sh";
+            installPhase = "cp -r ukai-web/dist $out";
+          };
+        in
+        pkgs.buildNpmPackage {
+          pname = "ukai-web";
+          inherit version;
+          src = fileset.toSource {
+            root = ./ukai-web;
+            fileset = ./ukai-web/app;
+          };
+          sourceRoot = "source/app";
+          postUnpack = "chmod u+w source";
+          # The lock file has the hash of every package.
+          npmDeps = pkgs.importNpmLock { npmRoot = ./ukai-web/app; };
+          npmConfigHook = pkgs.importNpmLock.npmConfigHook;
+          # Scripts expect dist/ next to app/.
+          installPhase = ''
+            cp -r ../dist $out
+            cp ${core}/* ${net}/* $out/
+          '';
         };
 
       cargoLockParsed = builtins.fromTOML (builtins.readFile ./Cargo.lock);
@@ -116,6 +234,8 @@
           craneLib = mkCraneLib pkgs;
           workspaceSrc = mkWorkspaceSrc craneLib;
 
+          webClient = mkWebClient pkgs craneLib;
+
           cargoVendorDir = craneLib.vendorCargoDeps {
             src = workspaceSrc;
             outputHashes = gitDepHashes;
@@ -153,6 +273,7 @@
                   }
                 );
                 cargoExtraArgs = "--package ${packageName}";
+                UKAI_WEB_DIST = webClient;
                 doCheck = false;
               }
             );
@@ -161,6 +282,7 @@
           default = mkPackage "release-lto";
           # Thin LTO, so CI checks the flake builds without the fat LTO link.
           ci = mkPackage "release";
+          ukai-web = webClient;
         }
       );
 
@@ -194,18 +316,21 @@
         in
         {
           default = craneLib.devShell {
-            packages = with pkgs; [
-              cargo-machete
-              cargo-nextest
-              git
-              just
-              pkg-config
-              python3
-              ripgrep
-              ruff
-              stylua
-              ty
-            ];
+            packages =
+              with pkgs;
+              [
+                cargo-machete
+                cargo-nextest
+                git
+                just
+                pkg-config
+                python3
+                ripgrep
+                ruff
+                stylua
+                ty
+              ]
+              ++ mkWebTools pkgs;
 
             SSL_CERT_FILE = certs;
             NIX_SSL_CERT_FILE = certs;

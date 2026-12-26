@@ -7,6 +7,7 @@ use makima_agent::calls::{CallRef, MovedBy};
 use makima_agent::cancel::{CancelToken, ReasonedCancelToken};
 use makima_agent::mcp::test_support::gated_session;
 use makima_agent::mcp::{McpSession, wire_tool_name};
+use makima_agent::model_tiers;
 use makima_agent::permissions::{PermissionAnswer, PermissionError, PermissionManager};
 use makima_agent::session::AnswerRouter;
 use makima_agent::tools::test_support::{stub_call, stub_ctx};
@@ -24,6 +25,7 @@ use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, ModelInfo, ModelSettings, ModelTiers,
     ProviderEvent, RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
+use makima_storage::StateDir;
 use makima_storage::session_state::StoredCall;
 use mlua::UserDataRef;
 use serde_json::{Value, json};
@@ -1733,6 +1735,36 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
         AgentEvent::SubagentHistory { .. }
     ));
     assert_eq!(forwarded.subagent.unwrap().agent_id, grandchild_id);
+}
+
+/// Every tab and thread is a process that loaded the tiers on its own.
+#[test]
+fn a_subagent_follows_a_tier_that_another_process_assigned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let models = || {
+        ["old", "new"]
+            .map(|id| ModelInfo::id_only(id.into()))
+            .into()
+    };
+    let providers = unchecked_registry(
+        vec![("own", FakeAuth::new(AuthState::Failed), models())],
+        model_tiers::load(&dir),
+    );
+    let own = Model {
+        tier: ModelTier::Strong,
+        ..providers.model(&ModelId::new("own", "old")).unwrap()
+    };
+    let policy = ModelPolicy::default();
+    let chosen = ModelId::new("own", "new");
+    let other = model_tiers::load(&dir);
+    other.assign(chosen.clone(), ModelTier::Weak);
+    // It is saved by then.
+    smol::block_on(other.refresh());
+
+    let (model, _) = smol::block_on(model_for_tier(&providers, &policy, &own, ModelTier::Weak));
+
+    assert_eq!(model.id, chosen);
 }
 
 /// Two providers whose checks failed have a model for every tier the search

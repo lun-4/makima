@@ -1,19 +1,23 @@
 use std::future::Future;
 use std::iter;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use event_listener::Event;
 use flume::Receiver;
 use futures_lite::future::{or, zip};
+use makima_agent::AgentId;
 use makima_agent::actor::{ConfigChange, ConfigPatch, EffectiveAgentConfig};
 use makima_agent::session::coordinator::{SessionCoordinatorHandle, publication_claim};
 use makima_domain::{LockExt, ModelPolicy};
 use makima_providers::provider::ModelBatch;
-use makima_providers::{Model, ModelId, ProviderRegistry};
+use makima_providers::{Model, ModelId, ModelTier, ProviderRegistry};
 use smol::{Task, Timer};
 use tracing::warn;
 
-use super::{AgentOrchestration, commit_config_change};
+use super::{AgentOrchestration, reserve_config_change};
+use crate::model_capabilities::ModelCapabilityCache;
 
 /// How long a one-shot run waits for its own provider's models before its
 /// first turn. Past it the run starts on the fallback metadata and the
@@ -22,6 +26,14 @@ pub const ACTIVE_DISCOVERY_BOUND: Duration = Duration::from_secs(3);
 /// How long a headless session waits for auth checks before it opens. A
 /// check that takes longer reaches the open session as an option update.
 pub const AUTH_CHECK_BOUND: Duration = Duration::from_millis(500);
+
+/// As a model that has several is labelled.
+const TIERS: [ModelTier; 4] = [
+    ModelTier::Strong,
+    ModelTier::Medium,
+    ModelTier::Weak,
+    ModelTier::Compaction,
+];
 
 /// Keeps every attached orchestration's agents and sessions current with
 /// what the provider registry knows. It holds no list of its own:
@@ -39,6 +51,39 @@ struct Publisher {
     providers: Arc<ProviderRegistry>,
     policy: Arc<ModelPolicy>,
     attached: Arc<Mutex<Vec<Weak<AgentOrchestration>>>>,
+    capabilities: Arc<ModelCapabilityCache>,
+    news: Arc<CatalogNews>,
+}
+
+#[derive(Default)]
+struct CatalogNews {
+    generation: AtomicU64,
+    changed: Event,
+}
+
+/// Tells one state of the catalog from another.
+#[derive(Clone)]
+pub(crate) struct CatalogMark(u64);
+
+/// A model as a frontend lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedModel {
+    pub id: ModelId,
+    pub provider_name: Arc<str>,
+    /// `None` when the provider does not describe the model.
+    pub tier: Option<ModelTier>,
+    pub free: bool,
+    pub vision: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelListing {
+    pub models: Vec<ListedModel>,
+    /// The only models of agents that may not use all of them.
+    pub limits: Vec<(AgentId, Vec<ModelId>)>,
+    /// The models the user chose for tiers, strongest tier first. They need
+    /// not be listed.
+    pub assigned: Vec<(ModelTier, ModelId)>,
 }
 
 /// One thing the registry learned: that a provider answered, so its models'
@@ -73,6 +118,11 @@ impl Discovery {
         }
     }
 
+    /// Waits until every provider has answered.
+    pub async fn finished(self) {
+        self._task.await;
+    }
+
     /// Waits until the active provider's models are applied or every
     /// provider has answered, but no longer than {bound}.
     pub async fn wait_active(&self, bound: Duration) {
@@ -94,9 +144,13 @@ impl ModelCatalog {
     pub fn new(providers: Arc<ProviderRegistry>, policy: Arc<ModelPolicy>) -> Self {
         Self {
             publisher: Publisher {
+                capabilities: Arc::new(ModelCapabilityCache::provider_adjusted(Arc::clone(
+                    &providers,
+                ))),
                 providers,
                 policy,
                 attached: Arc::default(),
+                news: Arc::default(),
             },
             checks: Arc::default(),
         }
@@ -105,6 +159,103 @@ impl ModelCatalog {
     /// The models a user can pick now; see `ProviderRegistry::listed_models`.
     pub fn listed(&self) -> Vec<ModelId> {
         self.publisher.listed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_capabilities_for_test(
+        mut self,
+        capabilities: Arc<ModelCapabilityCache>,
+    ) -> Self {
+        self.publisher.capabilities = capabilities;
+        self
+    }
+
+    pub fn capabilities(&self) -> Arc<ModelCapabilityCache> {
+        Arc::clone(&self.publisher.capabilities)
+    }
+
+    /// For when a provider's login changed what its models can do.
+    pub fn forget_capabilities(&self) {
+        self.publisher.forget_capabilities();
+    }
+
+    pub(crate) fn assign_tier(&self, model: ModelId, tier: ModelTier, assigned: bool) {
+        let tiers = self.publisher.providers.tiers();
+        if assigned {
+            tiers.assign(model, tier);
+        } else {
+            tiers.unassign(&model, tier);
+        }
+        self.publisher.tell();
+    }
+
+    pub(crate) fn mark(&self) -> CatalogMark {
+        CatalogMark(self.publisher.news.generation.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn is_at(&self, mark: &CatalogMark) -> bool {
+        self.mark().0 == mark.0
+    }
+
+    /// Resolves once the catalog is not at {mark} any more.
+    pub(crate) async fn changed_since(&self, mark: &CatalogMark) {
+        loop {
+            let changed = self.publisher.news.changed.listen();
+            if !self.is_at(mark) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// What {policies} leave to agents that may not use every model.
+    pub(crate) fn limits(
+        &self,
+        policies: Vec<(AgentId, Arc<ModelPolicy>)>,
+    ) -> Vec<(AgentId, Vec<ModelId>)> {
+        let models = self.listed();
+        policies
+            .into_iter()
+            .filter_map(|(agent, policy)| {
+                let allowed: Vec<_> = models
+                    .iter()
+                    .filter(|model| policy.allows(model))
+                    .cloned()
+                    .collect();
+                (allowed.len() < models.len()).then_some((agent, allowed))
+            })
+            .collect()
+    }
+
+    /// What is known of the models. {limits} come from [`Self::limits`].
+    pub(crate) fn describe(&self, limits: Vec<(AgentId, Vec<ModelId>)>) -> ModelListing {
+        let providers = &self.publisher.providers;
+        let models = self
+            .listed()
+            .into_iter()
+            .filter_map(|id| {
+                let provider_name = providers.display_name(&id.provider)?;
+                let model = providers.model(&id).ok();
+                let model = model.as_ref();
+                Some(ListedModel {
+                    provider_name,
+                    tier: model.map(|model| model.tier),
+                    free: model.is_some_and(|model| model.free),
+                    vision: model.is_some_and(Model::supports_vision),
+                    id,
+                })
+            })
+            .collect();
+        let tiers = providers.tiers();
+        let assigned = TIERS
+            .into_iter()
+            .filter_map(|tier| Some((tier, tiers.tier_override(tier)?)))
+            .collect();
+        ModelListing {
+            models,
+            limits,
+            assigned,
+        }
     }
 
     /// See `ProviderRegistry::models_of`.
@@ -129,7 +280,8 @@ impl ModelCatalog {
         let pending = self.pending_checks(bound);
         let publisher = self.publisher.clone();
         let round = smol::spawn(async move {
-            zip(checks, publisher.run(landings, |_| {}, |_| {})).await;
+            let run = publisher.run(landings, |_| {}, |_| {});
+            zip(publisher.refresh_tiers(), zip(checks, run)).await;
         });
         let replaced = self.checks.lock_unpoisoned().replace(round);
         drop(replaced);
@@ -180,7 +332,8 @@ impl ModelCatalog {
             let published = |answered: &[Arc<str>]| {
                 ready.take_if(|_| answered.iter().any(|provider| **provider == *active));
             };
-            zip(fetch, publisher.run(landings, applied, published)).await;
+            let run = publisher.run(landings, applied, published);
+            zip(publisher.refresh_tiers(), zip(fetch, run)).await;
         });
         Discovery {
             _task: task,
@@ -191,6 +344,7 @@ impl ModelCatalog {
     /// Refreshes every attached agent on {provider} whose model prepares
     /// differently now, then republishes each attached session's models.
     pub async fn apply(&self, provider: &str) {
+        self.publisher.forget_capabilities();
         self.publisher.publish(&[Arc::from(provider)]).await;
     }
 }
@@ -198,6 +352,23 @@ impl ModelCatalog {
 impl Publisher {
     fn listed(&self) -> Vec<ModelId> {
         self.providers.listed_models(&self.policy)
+    }
+
+    fn forget_capabilities(&self) {
+        self.capabilities.clear();
+        self.tell();
+    }
+
+    /// Another process may have assigned some.
+    async fn refresh_tiers(&self) {
+        if self.providers.tiers().refresh().await {
+            self.tell();
+        }
+    }
+
+    fn tell(&self) {
+        self.news.generation.fetch_add(1, Ordering::Release);
+        self.news.changed.notify(usize::MAX);
     }
 
     /// Follows {landings} until they end. Everything that landed together is
@@ -219,6 +390,7 @@ impl Publisher {
                     warnings.extend(landing.warnings);
                     answered.extend(landing.answered);
                 }
+                self.forget_capabilities();
                 applied(warnings);
                 let _ = queue.send(answered);
             }
@@ -275,9 +447,11 @@ impl Publisher {
                         let unchanged = || ConfigChange::Patch(ConfigPatch::default());
                         Ok((publication_claim(), change.unwrap_or_else(unchanged)))
                     };
-                    if let Err(error) =
-                        commit_config_change(&*orchestration, &target, refresh).await
-                    {
+                    let refreshed = async {
+                        let ticket = reserve_config_change(&*orchestration, &target)?;
+                        ticket.unasked()?.commit(refresh).await
+                    };
+                    if let Err(error) = refreshed.await {
                         warn!(agent = %target.id(), %error, "failed to refresh discovered model");
                     }
                 }

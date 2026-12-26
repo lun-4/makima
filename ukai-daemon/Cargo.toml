@@ -1,0 +1,44 @@
+[package]
+name = "ukai-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "ukai's per-machine daemon"
+license.workspace = true
+
+[dependencies]
+async-tungstenite = { workspace = true }
+cordis-runtime = { workspace = true }
+ed25519-dalek = { workspace = true }
+event-listener = { workspace = true }
+flume = { workspace = true }
+futures = { workspace = true }
+futures-lite = { workspace = true }
+httparse = { workspace = true }
+makima-domain = { workspace = true }
+makima-protocol = { workspace = true }
+makima-storage = { workspace = true }
+makima-store-remote = { workspace = true }
+qrcode = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+smol = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+ukai-client = { workspace = true }
+ukai-directory = { workspace = true }
+ukai-lua = { workspace = true }
+ukai-net = { workspace = true }
+ukai-plugins = { workspace = true }
+ukai-protocol = { workspace = true }
+ukai-transfer = { workspace = true }
+ukai-web = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }
+makima-storage = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
+test-case = { workspace = true }

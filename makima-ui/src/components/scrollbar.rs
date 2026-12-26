@@ -14,7 +14,7 @@ pub(crate) fn saturating_u16(value: impl TryInto<u16>) -> u16 {
     value.try_into().unwrap_or(u16::MAX)
 }
 
-pub(super) fn saturating_u32(value: usize) -> u32 {
+pub(crate) fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 

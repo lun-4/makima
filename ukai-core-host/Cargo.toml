@@ -1,0 +1,33 @@
+[package]
+name = "ukai-core-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Runs ukai-core.wasm for the clients that are written in Rust"
+license.workspace = true
+
+[dependencies]
+flate2 = { workspace = true }
+getrandom = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# For its types only. `tests/architecture.rs` checks that.
+ukai-core = { workspace = true }
+wasmtime = { workspace = true }
+
+[build-dependencies]
+sha2 = { workspace = true }
+
+[dev-dependencies]
+serde = { workspace = true }
+ukai-core = { workspace = true, features = ["test-support"] }
+ukai-protocol = { workspace = true }
+
+# The scenarios use them, from the folder of ukai-core.
+[package.metadata.cargo-machete]
+ignored = ["serde", "ukai-protocol"]
+
+# The same ones that play to the core itself. `tests/scenarios/tested.rs` has them play to the host.
+[[test]]
+name = "scenarios"
+path = "../ukai-core/tests/scenarios.rs"

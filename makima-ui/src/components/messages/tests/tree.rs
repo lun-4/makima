@@ -2,10 +2,12 @@
 
 use super::*;
 use crate::call_rows::{CallRows, ToolUse};
+use crate::chat::ToolHeadings;
 use crate::components::messages::rows::INDENT;
 use crate::components::tool_display::status_style;
 use makima_domain::calls::ChildCalls;
-use makima_lua::test_support::{RequestProbe, probed_event_handle};
+use makima_lua::ToolHeader;
+use makima_lua::test_support::{RequestProbe, probed_port};
 use makima_storage::calls::{CallEnd, CallOp, CallStart, SavedCalls};
 use test_case::test_case;
 
@@ -39,14 +41,33 @@ fn panel_with_outer(children: ChildCalls) -> MessagesPanel {
 }
 
 /// A panel whose requests to the plugins can be read, and which asks for them.
-fn probed_panel(children: ChildCalls) -> (MessagesPanel, RequestProbe) {
-    let (handle, probe) = probed_event_handle();
+/// Its session has saved the calls {saved}.
+fn probed_panel(children: ChildCalls, saved: &[&str]) -> (MessagesPanel, RequestProbe) {
+    let (port, probe) = probed_port();
+    let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+    let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
+        .unwrap();
+    for id in saved {
+        let start = CallStart {
+            parent: Some(OUTER.into()),
+            tool: BASH_TOOL_NAME.into(),
+            input: Some(json!({ "command": id })),
+            ..CallStart::default()
+        };
+        let journal = manager.journal();
+        journal.record_call_for_test(id, CallOp::Opened(start));
+        let end = CallEnd::of(ToolOutput::Plain(String::new().into()));
+        journal.record_call_for_test(id, CallOp::Ended(end));
+    }
+    let (_stream, raw) = flume::unbounded();
+    let source = SessionSource::new(root, &SessionEventPump::new(raw));
+    port.sessions_for_test().serve(OUTER.into(), source);
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        handle,
+        port,
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_restore_channel(Some(test_event_sender()));
+    panel.set_body_sink(Some(test_event_sender().into()));
     start_outer(&mut panel, children);
     (panel, probe)
 }
@@ -247,7 +268,7 @@ fn copied_calls_leave_the_indent_out() {
             copy_markdown: false,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     start_outer(&mut panel, ChildCalls::Result);
@@ -307,7 +328,7 @@ fn a_call_that_arrives_above_does_not_move_the_view() {
 
 #[test]
 fn click_reaches_the_innermost_call() {
-    let (mut panel, probe) = probed_panel(ChildCalls::Result);
+    let (mut panel, probe) = probed_panel(ChildCalls::Result, &["deep", "beside"]);
     panel.tool_start(ToolStartEvent {
         call: under(OUTER, "middle"),
         children: Some(ChildCalls::Result),
@@ -329,7 +350,7 @@ fn click_reaches_the_innermost_call() {
 #[test_case(ChildCalls::Steps, false, 0 ; "folded_calls")]
 #[test_case(ChildCalls::Steps, true, 2 ; "listed_calls")]
 fn a_new_theme_redraws_the_rows_on_screen(children: ChildCalls, listed: bool, redrawn: usize) {
-    let (mut panel, probe) = probed_panel(children);
+    let (mut panel, probe) = probed_panel(children, &["one", "two"]);
     for id in ["one", "two"] {
         add_call(&mut panel, OUTER, id, "");
         panel.tool_snapshot(id, rendered_snapshot(), None);
@@ -349,7 +370,7 @@ fn a_new_theme_redraws_the_rows_on_screen(children: ChildCalls, listed: bool, re
 
 #[test]
 fn a_step_is_drawn_by_its_tool_once_it_is_opened() {
-    let (mut panel, probe) = probed_panel(ChildCalls::Steps);
+    let (mut panel, probe) = probed_panel(ChildCalls::Steps, &["one"]);
     add_call(&mut panel, OUTER, "one", "");
     screen(&mut panel);
     assert_eq!(probe.try_recv(), None);
@@ -445,7 +466,7 @@ fn a_saved_call_has_its_notes_in_the_order_they_came() {
     assert!(edits.is_some());
     let mut live = panel_with_tools(&[]);
     live.tool_start(ToolStartEvent {
-        annotation: edits,
+        annotation: edits.clone(),
         ..start(OUTER, NOTED)
     });
     live.tool_done(ToolDoneEvent {
@@ -460,7 +481,18 @@ fn a_saved_call_has_its_notes_in_the_order_they_came() {
         ..CallEnd::of(done(OUTER).output)
     };
     saved.apply(OUTER, CallOp::Ended(end));
-    let restored = CallRows::finished(&saved).of_history(ToolUse {
+    // As the worker heads it.
+    let mut headings = ToolHeadings::default();
+    headings.extend(vec![ToolHeader {
+        id: OUTER.into(),
+        text: NOTED.into(),
+        annotation: edits,
+    }]);
+    let rows = CallRows {
+        headings: &headings,
+        ..CallRows::finished(&saved)
+    };
+    let restored = rows.of_history(ToolUse {
         id: OUTER,
         tool: NOTED,
         input: &input,

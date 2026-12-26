@@ -42,8 +42,8 @@ impl From<&ActorWork> for QueueProjection {
 /// One lock-backed FIFO deque of [`ActorWork`]. Shared through `Arc`.
 pub struct ActorQueue {
     items: Mutex<VecDeque<ActorWork>>,
-    /// Whether the input hold keeps every turn waiting, as a restart with
-    /// continuation off holds a child's; a live hold keeps only the user's.
+    /// Whether the input hold keeps every turn waiting, as a stop does, and a
+    /// restart with continuation off a child's. Any other keeps only the user's.
     holds_every_turn: AtomicBool,
     notify_tx: flume::Sender<()>,
     notify_rx: Mutex<Option<flume::Receiver<()>>>,
@@ -122,6 +122,13 @@ impl ActorQueue {
             Some(ActorWork::Turn(admission)) => Some(*admission),
             _ => unreachable!("remove_turn position matched a Turn"),
         }
+    }
+
+    pub(super) fn has_compact(&self) -> bool {
+        self.items
+            .lock_unpoisoned()
+            .iter()
+            .any(|work| matches!(work, ActorWork::Compact { .. }))
     }
 
     pub(super) fn compact_journal_id(&self, operation_id: u64) -> Option<MakimaId> {
@@ -287,19 +294,26 @@ impl ActorQueue {
             .expect("actor queue notify receiver taken once")
     }
 
-    /// Extracts a same-policy compaction without crossing ordered work.
-    pub(crate) fn pop_interrupt(
-        &self,
-        generation: u64,
-    ) -> Option<(ExtractedCommand, MakimaId, u64)> {
+    /// Whether {work} is a compaction for the turn that runs with policy
+    /// {turn}: nobody asked for another policy between them.
+    fn is_interrupt(work: &ActorWork, turn: u64) -> bool {
+        matches!(work, ActorWork::Compact { generation, asked_generation, .. }
+            if (*asked_generation..=*generation).contains(&turn))
+    }
+
+    pub(super) fn has_interrupt(&self, turn: u64) -> bool {
+        let items = self.items.lock_unpoisoned();
+        items
+            .front()
+            .is_some_and(|work| Self::is_interrupt(work, turn))
+    }
+
+    /// Extracts a compaction for that turn without crossing ordered work.
+    pub(crate) fn pop_interrupt(&self, turn: u64) -> Option<(ExtractedCommand, MakimaId, u64)> {
         let mut items = self.items.lock_unpoisoned();
-        match items.front() {
-            Some(ActorWork::Compact {
-                generation: compact_generation,
-                ..
-            }) if *compact_generation == generation => {}
-            _ => return None,
-        }
+        items
+            .front()
+            .filter(|work| Self::is_interrupt(work, turn))?;
         match items.pop_front()? {
             ActorWork::Compact {
                 instructions,
@@ -398,6 +412,7 @@ mod tests {
             run_id: generation,
             instructions: Some(INSTRUCTIONS.into()),
             generation,
+            asked_generation: generation,
             policy: None,
             work: ActorWorkIdentity::new(
                 AgentId::generate(),

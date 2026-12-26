@@ -1,13 +1,11 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner, Surface};
-use crate::components::Overlay;
 use crate::components::bar::{self, BarRows};
 use crate::components::input::Placeholder;
 use crate::components::keybindings::key;
 use crate::components::queue_panel;
-use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, carve};
+use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, SplitReq, carve};
 use crate::components::toasts::{self, PlacedToast};
 use crate::selection::{self, SelectableZone, SelectionZone, ZoneRegistry};
 use crate::theme;
@@ -47,8 +45,6 @@ impl App {
         self.bar_items.clear();
         self.float_mgr.begin_frame();
         self.sync_focused_queue();
-        // This frame draws the cwd it moves to, so no other frame is owed.
-        let _ = self.follow_cwd();
         let form_visible = self.permission_active() || self.plan_form_active();
         let layout = self.compute_layout(frame.area(), form_visible);
         let render_chat = self.resolve_render_chat();
@@ -90,13 +86,11 @@ impl App {
             .menu
             .area()
             .filter(|_| !self.has_modal_overlay() && !self.permission_active());
+        let shared: Vec<_> = self.shared_toasts.entries().cloned().collect();
         let toast_snapshot = self.toasts.shared();
-        let stack = toast_snapshot.as_deref().map_or_else(Vec::new, |snapshot| {
-            toasts::layout(
-                toasts::visible(snapshot, &self.session_key),
-                layout.toast_area,
-            )
-        });
+        let own = toast_snapshot.as_deref().into_iter();
+        let own = own.flat_map(|snapshot| toasts::visible(snapshot, &self.session_key));
+        let stack = toasts::layout(shared.iter().chain(own), layout.toast_area);
         self.register_zones(&layout, overlay_rect, menu_rect, &stack);
         let dirty = self.validate_middle_scroll();
         self.pending_dirty |= dirty;
@@ -130,7 +124,6 @@ impl App {
 
     fn compute_layout(&self, area: Rect, form_visible: bool) -> ViewLayout {
         let permission_open = self.permission_active();
-
         // Carve the full-width bar rows first so the split carving below only
         // ever deals with the content region between them. A manually
         // deferred (Alt+M) input demand pins an undefer hint on the row above
@@ -150,14 +143,24 @@ impl App {
         // The active permission prompt owns the bottom area, and a deferred
         // (queued) below-input split reserves nothing, so drop `below` splits
         // for either case at the source.
-        let reqs: Vec<_> = self
+        let question = self.question.as_ref().filter(|_| self.form_active());
+        let mut reqs: Vec<_> = self
             .float_mgr
             .split_reqs(content)
             .into_iter()
             .filter(|r| {
-                !(r.split == Split::Below && (permission_open || self.below_input_hidden()))
+                !(r.split == Split::Below
+                    && (permission_open || question.is_some() || self.below_input_hidden()))
             })
             .collect();
+        if let Some(question) = question {
+            // The columns at the sides are carved first.
+            let width = carve(content, &reqs).inner.width;
+            reqs.push(SplitReq {
+                split: Split::Below,
+                extent: question.form.height(width, area.height),
+            });
+        }
         let splits = carve(content, &reqs);
         let inner = splits.inner;
 
@@ -233,7 +236,7 @@ impl App {
         bar::Viewer {
             session: &self.session_key,
             agent: self.chats[render_chat].agent_id,
-            suppress_provider: self.suppress_provider_items.load(Ordering::Acquire),
+            suppress_provider: self.bar.get().is_some_and(|bar| bar.provider_stale),
         }
     }
 
@@ -430,7 +433,7 @@ impl App {
         for dir in Split::ALL {
             // The active question split is painted topmost by `render_active_input`;
             // a queued one is hidden. Either way, skip it here.
-            if dir == Split::Below && self.float_mgr.below_is_input() {
+            if dir == Split::Below && (self.form_active() || self.float_mgr.below_is_input()) {
                 continue;
             }
             if let Some(rect) = layout.splits.rect(dir) {
@@ -462,9 +465,20 @@ impl App {
         } else if self.question_active()
             && let Some(rect) = layout.splits.rect(Split::Below)
         {
-            self.float_mgr.view_split(frame, Split::Below, rect);
-            let hits = self.float_mgr.take_hits();
+            let Some(question) = &mut self.question else {
+                self.float_mgr.view_split(frame, Split::Below, rect);
+                let hits = self.float_mgr.take_hits();
+                return self.absorb_hits(hits);
+            };
+            let hits = question.form.view(frame, rect);
+            let scrollbar = question.form.scrollbar();
+            self.hits.surface(Surface::Question, rect, false);
+            self.hits.push(rect, ClickTarget::Question);
             self.absorb_hits(hits);
+            if let Some(rect) = scrollbar {
+                self.hits
+                    .push(rect, ClickTarget::Scrollbar(ScrollOwner::Question));
+            }
         }
     }
 
@@ -472,69 +486,20 @@ impl App {
         let mut rects = Vec::new();
         let full = frame.area();
 
-        if self.search_modal.is_open() {
-            let rect = self.search_modal.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Search), rect, true);
+        for id in PickerId::DRAW_ORDER {
+            let picker = self.picker_mut(id);
+            if !picker.is_open() {
+                continue;
+            }
+            let rect = picker.view(frame, full);
+            let hits = picker.hits();
+            self.hits.surface(Surface::Picker(id), rect, true);
             rects.push(rect);
-            let hits = self.search_modal.hits();
             self.absorb_hits(hits);
+            if id == PickerId::Task {
+                self.raise_bar_items(rect);
+            }
         }
-
-        if self.rewind_picker.is_open() {
-            let rect = self.rewind_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Rewind), rect, true);
-            rects.push(rect);
-            let hits = self.rewind_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        if self.task_picker.is_open() {
-            let rect = self.task_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Task), rect, true);
-            rects.push(rect);
-            let hits = self.task_picker.hits();
-            self.absorb_hits(hits);
-            self.raise_bar_items(rect);
-        }
-
-        if self.lua_picker.is_open() {
-            let rect = self.lua_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Lua), rect, true);
-            rects.push(rect);
-            let hits = self.lua_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        if self.file_picker.is_open() {
-            let rect = self.file_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::File), rect, true);
-            rects.push(rect);
-            let hits = self.file_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        macro_rules! render_if_open {
-            ($overlay:expr, $id:ident) => {
-                if $overlay.is_open() {
-                    let rect = $overlay.view(frame, full);
-                    self.hits
-                        .surface(Surface::Picker(PickerId::$id), rect, true);
-                    rects.push(rect);
-                    let hits = $overlay.hits();
-                    self.absorb_hits(hits);
-                }
-            };
-        }
-
-        render_if_open!(self.theme_picker, Theme);
-        render_if_open!(self.model_picker, Model);
-        render_if_open!(self.login_picker, Login);
-        render_if_open!(self.mcp_picker, Mcp);
 
         rects
     }
@@ -643,7 +608,7 @@ impl App {
         for dir in Split::ALL {
             // The active question split is pushed topmost below; a queued one
             // pushes nothing.
-            if dir == Split::Below && self.float_mgr.below_is_input() {
+            if dir == Split::Below && (self.form_active() || self.float_mgr.below_is_input()) {
                 continue;
             }
             if let Some(rect) = layout.splits.rect(dir) {

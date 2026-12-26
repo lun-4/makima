@@ -49,6 +49,7 @@ rustix = { workspace = true, features = ["fs", "std"] }
 
 [dev-dependencies]
 makima-storage = { workspace = true, features = ["test-support"] }
+proptest = { workspace = true }
 test-case = { workspace = true }
 tempfile = { workspace = true }
 

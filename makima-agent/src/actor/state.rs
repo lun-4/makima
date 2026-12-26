@@ -76,6 +76,9 @@ pub(crate) struct ActorState {
     pub(crate) extracted_compaction: Option<ExtractedCompaction>,
     pub(crate) cancellation_generation: u64,
     pub(crate) policy_generation: u64,
+    /// The generation of the last change that somebody asked for. Work from
+    /// before it takes no messages that were sent after it.
+    pub(super) asked_generation: u64,
     pub(crate) policy: Option<Arc<EffectiveAgentConfig>>,
     pub(crate) latest: Option<TurnOutcome>,
     pub(super) latest_history_turn: Option<(TurnId, u64, usize)>,
@@ -139,6 +142,11 @@ impl ActorOperation {
         }
     }
 
+    /// Whether messages sent after it stay out of the work before it.
+    pub(super) fn separates(&self) -> bool {
+        !matches!(self, Self::Prepared(pending) if pending.unasked)
+    }
+
     pub(super) fn projection(&self) -> Option<QueueProjection> {
         match self {
             Self::Prepared(pending) => pending
@@ -153,22 +161,34 @@ impl ActorOperation {
     }
 }
 
+impl SubmissionPresentation {
+    /// With what a frontend shows of its own settled.
+    pub(super) fn settled(mut self, starting: bool) -> Self {
+        self.already_displayed &= starting || self.after.is_none();
+        self
+    }
+}
+
 impl ActorState {
     pub(super) fn set_input_hold(&mut self, inner: &ActorInner, held: bool) {
-        if self.input_held == held {
-            return;
+        if self.input_held != held {
+            self.change_hold(inner, held, false);
         }
+    }
+
+    pub(super) fn hold_every_turn(&mut self, inner: &ActorInner) {
+        self.change_hold(inner, true, true);
+    }
+
+    fn change_hold(&mut self, inner: &ActorInner, held: bool, every_origin: bool) {
         if let Err(error) = inner.record_input_change(
             self.policy_generation,
-            StateChange::InputHold {
-                held,
-                every_origin: false,
-            },
+            StateChange::InputHold { held, every_origin },
         ) {
             tracing::warn!(%error, agent_id = %inner.agent_id, held, "input hold could not be journaled");
         }
         self.input_held = held;
-        inner.queue.set_holds_every_turn(false);
+        inner.queue.set_holds_every_turn(every_origin);
         inner.queue.notify();
         inner.policy_changed.notify(usize::MAX);
     }
@@ -312,11 +332,45 @@ impl ActorState {
         }
     }
 
+    /// Whether {presentation} is of a frontend that shows no run, and nothing
+    /// goes before the submission.
+    pub(super) fn starts_run(
+        &self,
+        queue: &ActorQueue,
+        presentation: SubmissionPresentation,
+    ) -> bool {
+        let messages_wait = || self.instructions.values().any(|inbox| inbox.has_waiting());
+        presentation.after.is_some()
+            && !self.input_held
+            && !self.compaction_pending(queue)
+            && !messages_wait()
+    }
+
+    pub(super) fn compaction_pending(&self, queue: &ActorQueue) -> bool {
+        matches!(self.status, ActorStatus::Compacting(_))
+            || self.processing.as_ref().is_some_and(|work| work.compact)
+            || self
+                .operations
+                .iter()
+                .any(|operation| matches!(operation, ActorOperation::Compact { .. }))
+            || queue.has_compact()
+    }
+
+    /// The presentation of a new turn. One that starts a run gets a later one
+    /// than the frontend showed last.
+    pub(super) fn present(&mut self, shown: SubmissionPresentation, starting: bool) -> u64 {
+        match shown.after.filter(|_| starting) {
+            Some(after) => self.reserve_presentation(after),
+            None => self.adopt_presentation(shown.id),
+        }
+    }
+
     pub(super) fn pending_submission(
         &mut self,
         turn_id: TurnId,
         input: &AgentInput,
         presentation: SubmissionPresentation,
+        origin: Option<TurnOrigin>,
     ) -> PendingSubmission {
         self.next_submission_id += 1;
         PendingSubmission {
@@ -329,6 +383,7 @@ impl ActorState {
             // message of its own to show.
             already_displayed: presentation.already_displayed
                 || (input.message.trim().is_empty() && input.images.is_empty()),
+            origin,
         }
     }
 
@@ -403,6 +458,20 @@ impl ActorState {
         })
     }
 
+    /// Why the turn has to stop, if it is being processed and has to.
+    pub(super) fn cancellation_reason(&self, turn_id: TurnId) -> Option<TurnCancellationReason> {
+        self.processing
+            .as_ref()
+            .filter(|processing| processing.turn_id == Some(turn_id))?
+            .cancellation_reason
+    }
+
+    /// Whether the turn stays admitted when it stops, so a restart runs it
+    /// again with what joined it: suspension stopped it, not the user.
+    pub(super) fn resumes_after_restart(&self, turn_id: TurnId) -> bool {
+        self.suspended && self.cancellation_reason(turn_id) != Some(TurnCancellationReason::User)
+    }
+
     /// The turn being processed while it has not taken its input yet.
     pub(super) fn pre_input_turn(&self) -> Option<TurnId> {
         let turn = self.processing.as_ref()?.turn_id?;
@@ -423,7 +492,8 @@ impl ActorState {
     /// The one way a cancel or close drops turn inboxes: it drops those `cut`
     /// selects but never the inbox of the turn that has not taken its input
     /// yet, which writes what joined it to its history together with its
-    /// input before it settles, so accepted input is never lost.
+    /// input before it settles, so accepted input is never lost. After a
+    /// suspension the journal keeps what joined it instead.
     pub(super) fn cut_inboxes(&mut self, cut: impl Fn(TurnId) -> bool) {
         let kept = self.pre_input_turn();
         self.instructions
@@ -541,6 +611,7 @@ impl ActorState {
             extracted_compaction: None,
             cancellation_generation: 0,
             policy_generation: 0,
+            asked_generation: 0,
             policy,
             latest: None,
             latest_history_turn: None,

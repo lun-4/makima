@@ -2,7 +2,6 @@ use makima_domain::LockExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, RegistryKey, Result as LuaResult};
@@ -12,10 +11,11 @@ use crate::agent_errors::AgentApiError;
 use crate::api::registry::{PluginRegistry, release_keys};
 use crate::api::util::lua_serde::from_lua_serde;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::published::Published;
 
 static NEXT_KEYMAP_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeymapEntry {
     pub key: KeyCode,
     pub modifiers: KeyModifiers,
@@ -32,11 +32,11 @@ pub struct KeymapSnapshot {
 }
 
 #[derive(Clone)]
-pub struct KeymapReader(Arc<ArcSwap<KeymapSnapshot>>);
+pub struct KeymapReader(pub(crate) Arc<Published<KeymapSnapshot>>);
 
 impl KeymapReader {
     pub fn empty() -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(KeymapSnapshot::default())))
+        Self(Arc::default())
     }
 
     pub fn load(&self) -> arc_swap::Guard<Arc<KeymapSnapshot>> {
@@ -45,13 +45,13 @@ impl KeymapReader {
 }
 
 pub(crate) struct KeymapWriter {
-    store: Arc<ArcSwap<KeymapSnapshot>>,
+    store: Arc<Published<KeymapSnapshot>>,
     generation: AtomicU64,
 }
 
 impl KeymapWriter {
     pub fn new() -> (Self, KeymapReader) {
-        let inner = Arc::new(ArcSwap::from_pointee(KeymapSnapshot::default()));
+        let inner = Arc::<Published<_>>::default();
         (
             Self {
                 store: Arc::clone(&inner),
@@ -63,10 +63,10 @@ impl KeymapWriter {
 
     pub fn publish(&self, entries: Vec<KeymapEntry>) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.store.store(Arc::new(KeymapSnapshot {
+        self.store.store(KeymapSnapshot {
             entries,
             generation,
-        }));
+        });
     }
 }
 

@@ -33,7 +33,6 @@ pub fn run(
     let standard_commands = command::StandardCommands::register(
         &command_registry,
         &command::discover_commands(&cwd, &trust.project_config),
-        command::StandardCompletions::default(),
     )
     .context("register standard commands")?;
     let mut plugin_host = PluginHost::with_command_registry(
@@ -60,7 +59,7 @@ pub fn run(
         .context("build provider registry")?;
 
     let model_arg = model_arg.as_ref().or(cli.model.as_ref());
-    let model = setup::resolve_model(&providers, model_arg, &config.provider, &storage)?;
+    let model = setup::resolve_model(&providers, model_arg, None, &config.provider, &storage)?;
 
     for warning in super::unmatched_permission_rules(&config.permissions) {
         eprintln!("warning: {warning}");

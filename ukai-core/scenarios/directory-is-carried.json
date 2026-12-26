@@ -1,0 +1,26 @@
+{
+  "about": "what one machine tells of the directory goes to the next one, the newest of each author",
+  "behaviour": ["enrol-7"],
+  "over": "net",
+  "stored": {"key": "0707070707070707070707070707070707070707070707070707070707070707", "first": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://relay.example/", "machines": ["1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"]},
+  "steps": [
+    {"include": "parts/phone.json"},
+    {"on": "desk", "expect": {"type": "digest", "digest": []}},
+    {"on": "desk", "say": [
+      {"type": "entries", "entries": [{"payload": "{\"key\":{\"kind\":\"node\",\"node\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"},\"body\":{\"type\":\"node\",\"name\":\"kotys\",\"introduced_by\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"},\"stamp\":{\"wall_ms\":1798140592606,\"counter\":0},\"author\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"}", "signature": "087f6f281c144da508aaf680270cd25a66928d828d563734dfa1a4f09a30d643f9230168fd2a2310b0efd9c0f1c61ae8a0fad76e36a82cf582add92753641b0e"}, {"payload": "{\"key\":{\"kind\":\"node\",\"node\":\"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c\"},\"body\":{\"type\":\"node\",\"name\":\"phone\",\"introduced_by\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\",\"client_only\":true},\"stamp\":{\"wall_ms\":1798140592606,\"counter\":1},\"author\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"}", "signature": "4892de9d133d97454758e33ffe780aaa01ebe579932b8f9125c4ce7b46d32339e0b35ebf884ad736e7dc44c1504aef3844385ee1c4ef1885fbb0296e85547f05"}]},
+      {"type": "entries", "entries": [{"payload": "{\"key\":{\"kind\":\"node\",\"node\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"},\"body\":{\"type\":\"node\",\"name\":\"kotys\",\"introduced_by\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"},\"stamp\":{\"wall_ms\":1798140591606,\"counter\":0},\"author\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"}", "signature": "087f6f281c144da508aaf680270cd25a66928d828d563734dfa1a4f09a30d643f9230168fd2a2310b0efd9c0f1c61ae8a0fad76e36a82cf582add92753641b0e"}]}
+    ]},
+    {"daemon": "gone", "why": "the machine hung up"},
+    {"wait": 250},
+    {"dial": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"},
+    {"link": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "fails": "cannot reach the node"},
+    {"dial": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"},
+    {"link": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "up": "laptop"},
+    {"on": "laptop", "expect": {"type": "hello", "version": 2, "client_only": true, "secret": null}},
+    {"on": "laptop", "say": {"type": "hello", "version": 2, "name": "laptop", "secret": null, "contracts": {"models": {"major": 1, "minor": 0}, "threads": {"major": 1, "minor": 0}, "transfer": {"major": 1, "minor": 0}}, "client_only": false}},
+    {"on": "laptop", "expect": {"type": "welcome"}},
+    {"on": "laptop", "say": {"type": "welcome"}},
+    {"on": "laptop", "say": {"type": "digest", "digest": [[{"kind": "node", "node": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"}, "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", {"wall_ms": 1798140592606, "counter": 0}], [{"kind": "node", "node": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"}, "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", {"wall_ms": 1798140592606, "counter": 1}]]}},
+    {"on": "laptop", "expect": {"type": "entries", "entries": [{"payload": "{\"key\":{\"kind\":\"node\",\"node\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"},\"body\":{\"type\":\"node\",\"name\":\"kotys\",\"introduced_by\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"},\"stamp\":{\"wall_ms\":1798140592606,\"counter\":0},\"author\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"}", "signature": "087f6f281c144da508aaf680270cd25a66928d828d563734dfa1a4f09a30d643f9230168fd2a2310b0efd9c0f1c61ae8a0fad76e36a82cf582add92753641b0e"}, {"payload": "{\"key\":{\"kind\":\"node\",\"node\":\"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c\"},\"body\":{\"type\":\"node\",\"name\":\"phone\",\"introduced_by\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\",\"client_only\":true},\"stamp\":{\"wall_ms\":1798140592606,\"counter\":1},\"author\":\"1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3\"}", "signature": "4892de9d133d97454758e33ffe780aaa01ebe579932b8f9125c4ce7b46d32339e0b35ebf884ad736e7dc44c1504aef3844385ee1c4ef1885fbb0296e85547f05"}]}}
+  ]
+}

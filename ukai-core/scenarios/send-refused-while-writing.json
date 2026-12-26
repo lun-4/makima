@@ -1,0 +1,15 @@
+{
+  "about": "a message that comes back goes before what was written since",
+  "behaviour": ["send-5"],
+  "taste": "or it stays in the notice, as in the terminal",
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "first"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "prompt": [{"type": "text", "text": "first"}]}}, "as": "prompt"},
+    {"user": "type", "text": "second"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/admitted", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "request": {"$id": "prompt"}, "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"refused": "instruction inbox capacity exceeded (64 messages or 256 KiB)"}}}},
+    {"on": "thread", "answer": "prompt", "error": {"code": -32013, "message": "instruction inbox capacity exceeded (64 messages or 256 KiB)"}},
+    {"see": {"thread": {"draft": {"text": "first\n\nsecond"}}}}
+  ]
+}

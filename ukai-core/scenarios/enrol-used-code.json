@@ -1,0 +1,15 @@
+{
+  "about": "a code that was used lets nobody in, and says so",
+  "behaviour": ["enrol-4", "enrol-5"],
+  "over": "net",
+  "steps": [
+    {"user": "enroll", "code": "ukai11c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3e145edc9aab9a1b76149ea6352dbe6f0https://relay.example/,192.168.1.2:4000", "name": "phone"},
+    {"dial": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"},
+    {"link": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "up": "desk"},
+    {"on": "desk", "expect": {"type": "hello", "version": 2, "client_only": true, "secret": "e145edc9aab9a1b76149ea6352dbe6f0"}},
+    {"on": "desk", "say": {"type": "hello", "version": 2, "name": "desk", "secret": null, "contracts": {"models": {"major": 1, "minor": 0}, "threads": {"major": 1, "minor": 0}, "transfer": {"major": 1, "minor": 0}}, "client_only": false}},
+    {"on": "desk", "expect": {"type": "welcome"}},
+    {"on": "desk", "say": {"type": "refused", "reason": "the enrollment ticket was used or has expired"}},
+    {"see": {"enrolled": false, "code": {"ok": false, "problem": {"has": "used or has expired"}}}}
+  ]
+}

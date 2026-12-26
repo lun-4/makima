@@ -120,6 +120,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "plan_submit_tool",
     "providers",
     "question",
+    "rc",
     "read",
     "resend",
     "sessions",
@@ -389,6 +390,42 @@ macro_rules! merge_option {
     };
 }
 
+/// Declares a table of the config file, whose options may all be missing, and
+/// its merge. With `=> Config` its options are also set on the config that has
+/// a field for each.
+macro_rules! file_config {
+    ($(#[$meta:meta])* pub struct $name:ident => $config:ident {
+        $($(#[$attr:meta])* pub $field:ident: $ty:ty),+ $(,)?
+    }) => {
+        file_config! {
+            $(#[$meta])*
+            pub struct $name {
+                $($(#[$attr])* pub $field: $ty),+
+            }
+        }
+
+        impl $name {
+            fn apply_to(self, config: &mut $config) {
+                $(if let Some(value) = self.$field { config.$field = value.into(); })+
+            }
+        }
+    };
+    ($(#[$meta:meta])* pub struct $name:ident {
+        $($(#[$attr:meta])* pub $field:ident: $ty:ty),+ $(,)?
+    }) => {
+        $(#[$meta])*
+        pub struct $name {
+            $($(#[$attr])* pub $field: $ty),+
+        }
+
+        impl $name {
+            fn merge(&mut self, overlay: Self) {
+                merge_option!(self, overlay, $($field),+);
+            }
+        }
+    };
+}
+
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum AlwaysThinking {
@@ -584,7 +621,7 @@ impl UiFileConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotificationMethod {
     #[default]
@@ -606,49 +643,29 @@ pub enum Shell {
     Powershell,
 }
 
-#[derive(Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
-pub struct ToolOutputLinesFile {
-    pub bash: Option<usize>,
-    pub code_execution: Option<usize>,
-    pub task_spawn: Option<usize>,
-    pub index: Option<usize>,
-    pub grep: Option<usize>,
-    pub read: Option<usize>,
-    pub write: Option<usize>,
-    pub web: Option<usize>,
-    pub other: Option<usize>,
-}
-
-impl ToolOutputLinesFile {
-    fn merge(&mut self, overlay: ToolOutputLinesFile) {
-        merge_option!(
-            self,
-            overlay,
-            bash,
-            code_execution,
-            task_spawn,
-            index,
-            grep,
-            read,
-            write,
-            web,
-            other
-        );
+file_config! {
+    #[derive(Deserialize, Default, Debug)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct ToolOutputLinesFile => ToolOutputLines {
+        pub bash: Option<usize>,
+        pub code_execution: Option<usize>,
+        pub task_spawn: Option<usize>,
+        pub index: Option<usize>,
+        pub grep: Option<usize>,
+        pub read: Option<usize>,
+        pub write: Option<usize>,
+        pub web: Option<usize>,
+        pub other: Option<usize>,
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
-pub struct BellFileConfig {
-    pub turn_complete: Option<bool>,
-    pub ask: Option<bool>,
-    pub permission: Option<bool>,
-}
-
-impl BellFileConfig {
-    fn merge(&mut self, overlay: BellFileConfig) {
-        merge_option!(self, overlay, turn_complete, ask, permission);
+file_config! {
+    #[derive(Deserialize, Default, Debug)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct BellFileConfig => BellConfig {
+        pub turn_complete: Option<bool>,
+        pub ask: Option<bool>,
+        pub permission: Option<bool>,
     }
 }
 
@@ -720,142 +737,82 @@ impl<'de> Deserialize<'de> for CompactionBuffer {
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
-pub struct AgentFileConfig {
-    pub max_output_bytes: Option<usize>,
-    pub max_output_lines: Option<usize>,
-    pub max_line_bytes: Option<usize>,
-    pub max_nested_output_bytes: Option<usize>,
-    pub max_continuation_turns: Option<u32>,
-    pub max_turn_output: Option<u32>,
-    pub max_concurrent_agent_turns: Option<usize>,
-    pub max_agent_depth: Option<usize>,
-    pub max_children_per_agent: Option<usize>,
-    #[serde(alias = "max_live_agents")]
-    pub max_active_agents: Option<usize>,
-    pub max_retained_agents: Option<usize>,
-    pub compaction_buffer: Option<CompactionBuffer>,
-    pub compaction_instructions: Option<String>,
-    pub post_compaction_instructions: Option<String>,
-    pub compaction_strategy: Option<String>,
-    pub identity_name: Option<String>,
-    pub stale_read_check: Option<bool>,
-    pub rtk: Option<bool>,
-    pub shell: Option<Shell>,
-    pub background_wait_timeout_secs: Option<u64>,
-}
-
-impl AgentFileConfig {
-    fn merge(&mut self, overlay: AgentFileConfig) {
-        merge_option!(
-            self,
-            overlay,
-            max_output_bytes,
-            max_output_lines,
-            max_line_bytes,
-            max_nested_output_bytes,
-            max_continuation_turns,
-            max_turn_output,
-            max_concurrent_agent_turns,
-            max_agent_depth,
-            max_children_per_agent,
-            max_active_agents,
-            max_retained_agents,
-            compaction_buffer,
-            compaction_instructions,
-            post_compaction_instructions,
-            compaction_strategy,
-            identity_name,
-            stale_read_check,
-            rtk,
-            shell,
-            background_wait_timeout_secs
-        );
+file_config! {
+    #[derive(Deserialize, Default, Debug)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct AgentFileConfig => AgentConfig {
+        pub max_output_bytes: Option<usize>,
+        pub max_output_lines: Option<usize>,
+        pub max_line_bytes: Option<usize>,
+        pub max_nested_output_bytes: Option<usize>,
+        pub max_continuation_turns: Option<u32>,
+        pub max_turn_output: Option<u32>,
+        pub max_concurrent_agent_turns: Option<usize>,
+        pub max_agent_depth: Option<usize>,
+        pub max_children_per_agent: Option<usize>,
+        #[serde(alias = "max_live_agents")]
+        pub max_active_agents: Option<usize>,
+        pub max_retained_agents: Option<usize>,
+        pub compaction_buffer: Option<CompactionBuffer>,
+        pub compaction_instructions: Option<String>,
+        pub post_compaction_instructions: Option<String>,
+        pub compaction_strategy: Option<String>,
+        pub identity_name: Option<String>,
+        pub stale_read_check: Option<bool>,
+        pub rtk: Option<bool>,
+        pub shell: Option<Shell>,
+        pub background_wait_timeout_secs: Option<u64>,
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
-pub struct ProviderFileConfig {
-    pub default_model: Option<String>,
-    pub allowed_models: Option<Vec<String>>,
-    pub excluded_models: Option<Vec<String>>,
-    pub connect_timeout_secs: Option<u64>,
-    pub low_speed_timeout_secs: Option<u64>,
-    pub stream_timeout_secs: Option<u64>,
-    pub retry_base_ms: Option<u64>,
-    pub retry_max_ms: Option<u64>,
-    pub max_retries: Option<u32>,
-    pub max_timeout_retries: Option<u32>,
-}
-
-impl ProviderFileConfig {
-    fn merge(&mut self, overlay: ProviderFileConfig) {
-        merge_option!(
-            self,
-            overlay,
-            default_model,
-            allowed_models,
-            excluded_models,
-            connect_timeout_secs,
-            low_speed_timeout_secs,
-            stream_timeout_secs,
-            retry_base_ms,
-            retry_max_ms,
-            max_retries,
-            max_timeout_retries
-        );
+file_config! {
+    #[derive(Deserialize, Default, Debug)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct ProviderFileConfig {
+        pub default_model: Option<String>,
+        pub allowed_models: Option<Vec<String>>,
+        pub excluded_models: Option<Vec<String>>,
+        pub connect_timeout_secs: Option<u64>,
+        pub low_speed_timeout_secs: Option<u64>,
+        pub stream_timeout_secs: Option<u64>,
+        pub retry_base_ms: Option<u64>,
+        pub retry_max_ms: Option<u64>,
+        pub max_retries: Option<u32>,
+        pub max_timeout_retries: Option<u32>,
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
-pub struct StorageFileConfig {
-    pub max_log_bytes_mb: Option<u64>,
-    pub max_log_files: Option<u32>,
-    pub input_history_size: Option<usize>,
-}
-
-impl StorageFileConfig {
-    fn merge(&mut self, overlay: StorageFileConfig) {
-        merge_option!(
-            self,
-            overlay,
-            max_log_bytes_mb,
-            max_log_files,
-            input_history_size
-        );
+file_config! {
+    #[derive(Deserialize, Default, Debug)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct StorageFileConfig {
+        pub max_log_bytes_mb: Option<u64>,
+        pub max_log_files: Option<u32>,
+        pub input_history_size: Option<usize>,
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
-pub struct NetFileConfig {
-    pub allowed_private_hosts: Option<Vec<String>>,
-}
-
-impl NetFileConfig {
-    fn merge(&mut self, overlay: NetFileConfig) {
-        merge_option!(self, overlay, allowed_private_hosts);
+file_config! {
+    #[derive(Deserialize, Default, Debug)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct NetFileConfig => NetConfig {
+        pub allowed_private_hosts: Option<Vec<String>>,
     }
 }
 
-/// Folder trust answered ahead of time. Only the global `init.lua` may set
-/// this: a folder cannot vouch for itself, and `makima-lua` strips the table
-/// from every other scope before it reaches here.
-#[derive(Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
-pub struct TrustFileConfig {
-    pub paths: Option<Vec<String>>,
-    pub prompt: Option<bool>,
+file_config! {
+    /// Folder trust answered ahead of time. Only the global `init.lua` may set
+    /// this: a folder cannot vouch for itself, and `makima-lua` strips the table
+    /// from every other scope before it reaches here.
+    #[derive(Deserialize, Default, Debug)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct TrustFileConfig {
+        pub paths: Option<Vec<String>>,
+        pub prompt: Option<bool>,
+    }
 }
 
 impl TrustFileConfig {
-    fn merge(&mut self, overlay: TrustFileConfig) {
-        merge_option!(self, overlay, paths, prompt);
-    }
-
     /// Whether the file mentioned trust at all, so the scope that is not
     /// allowed to set it can warn about exactly the configs that tried.
     pub fn is_set(&self) -> bool {
@@ -878,7 +835,7 @@ pub struct Config {
     pub plugins: PluginsConfig,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum ClockFormat {
     #[serde(rename = "12h")]
     Hour12,
@@ -889,7 +846,7 @@ pub enum ClockFormat {
     System,
 }
 
-#[derive(Debug, Clone, ConfigSection)]
+#[derive(Debug, Clone, ConfigSection, Serialize, Deserialize)]
 #[config(section = "ui")]
 pub struct UiConfig {
     #[config(default = true, desc = "Show splash animation on startup")]
@@ -973,29 +930,32 @@ impl UiConfig {
     }
 
     fn from_file(f: UiFileConfig) -> Result<Self, ConfigError> {
+        let defaults = Self::default();
         let thinking_lines = match (f.thinking_lines, f.show_thinking) {
             (Some(_), Some(_)) => return Err(ConfigError::ConflictingThinkingSettings),
             (Some(lines), None) => lines,
             (None, Some(true)) => -1,
             (None, Some(false)) => 0,
-            (None, None) => DEFAULT_THINKING_LINES,
+            (None, None) => defaults.thinking_lines,
         };
         Ok(Self {
-            splash_animation: f.splash_animation.unwrap_or(true),
-            scrollbar: f.scrollbar.unwrap_or(true),
-            inline_images: f.inline_images.unwrap_or(true),
-            copy_markdown: f.copy_markdown.unwrap_or(true),
-            powerline_arrows: f.powerline_arrows.unwrap_or(true),
-            notifications: f.notifications.unwrap_or_default(),
-            flash_duration_ms: f.flash_duration_ms.unwrap_or(DEFAULT_FLASH_DURATION_MS),
+            splash_animation: f.splash_animation.unwrap_or(defaults.splash_animation),
+            scrollbar: f.scrollbar.unwrap_or(defaults.scrollbar),
+            inline_images: f.inline_images.unwrap_or(defaults.inline_images),
+            copy_markdown: f.copy_markdown.unwrap_or(defaults.copy_markdown),
+            powerline_arrows: f.powerline_arrows.unwrap_or(defaults.powerline_arrows),
+            notifications: f.notifications.unwrap_or(defaults.notifications),
+            flash_duration_ms: f.flash_duration_ms.unwrap_or(defaults.flash_duration_ms),
             typewriter_ms_per_char: f
                 .typewriter_ms_per_char
-                .unwrap_or(DEFAULT_TYPEWRITER_MS_PER_CHAR),
-            mouse_scroll_lines: f.mouse_scroll_lines.unwrap_or(DEFAULT_MOUSE_SCROLL_LINES),
-            max_input_lines: f.max_input_lines.unwrap_or(DEFAULT_MAX_INPUT_LINES),
-            autocomplete_height: f.autocomplete_height.unwrap_or(DEFAULT_AUTOCOMPLETE_HEIGHT),
+                .unwrap_or(defaults.typewriter_ms_per_char),
+            mouse_scroll_lines: f.mouse_scroll_lines.unwrap_or(defaults.mouse_scroll_lines),
+            max_input_lines: f.max_input_lines.unwrap_or(defaults.max_input_lines),
+            autocomplete_height: f
+                .autocomplete_height
+                .unwrap_or(defaults.autocomplete_height),
             thinking_lines,
-            clock_format: f.clock_format.unwrap_or_default(),
+            clock_format: f.clock_format.unwrap_or(defaults.clock_format),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
             bell: BellConfig::from_file(f.bell),
@@ -1049,35 +1009,13 @@ impl ToolOutputLines {
         other: 3,
     };
 
-    pub const FIELD_DEFAULTS: &[(&'static str, usize)] = &[
-        ("bash", Self::DEFAULT.bash),
-        ("code_execution", Self::DEFAULT.code_execution),
-        ("task_spawn", Self::DEFAULT.task_spawn),
-        ("index", Self::DEFAULT.index),
-        ("grep", Self::DEFAULT.grep),
-        ("read", Self::DEFAULT.read),
-        ("write", Self::DEFAULT.write),
-        ("web", Self::DEFAULT.web),
-        ("other", Self::DEFAULT.other),
-    ];
-
-    fn from_file(f: Option<ToolOutputLinesFile>) -> Self {
-        let d = Self::DEFAULT;
-        let f = f.unwrap_or_default();
-        Self {
-            bash: f.bash.unwrap_or(d.bash),
-            code_execution: f.code_execution.unwrap_or(d.code_execution),
-            task_spawn: f.task_spawn.unwrap_or(d.task_spawn),
-            index: f.index.unwrap_or(d.index),
-            grep: f.grep.unwrap_or(d.grep),
-            read: f.read.unwrap_or(d.read),
-            write: f.write.unwrap_or(d.write),
-            web: f.web.unwrap_or(d.web),
-            other: f.other.unwrap_or(d.other),
-        }
+    fn from_file(file: Option<ToolOutputLinesFile>) -> Self {
+        let mut lines = Self::DEFAULT;
+        file.unwrap_or_default().apply_to(&mut lines);
+        lines
     }
 
-    fn fields(&self) -> [(&'static str, usize); 9] {
+    pub fn fields(&self) -> [(&'static str, usize); 9] {
         [
             ("bash", self.bash),
             ("code_execution", self.code_execution),
@@ -1111,7 +1049,6 @@ impl ToolOutputLines {
             "index" => self.index,
             "grep" | "glob" => self.grep,
             "read" => self.read,
-            "memory" => self.write,
             name if FILE_WRITE_TOOLS.contains(&name) => self.write,
             "webfetch" | "websearch" => self.web,
             _ => self.other,
@@ -1146,14 +1083,10 @@ impl BellConfig {
         ("permission", Self::DEFAULT.permission),
     ];
 
-    fn from_file(f: Option<BellFileConfig>) -> Self {
-        let d = Self::DEFAULT;
-        let f = f.unwrap_or_default();
-        Self {
-            turn_complete: f.turn_complete.unwrap_or(d.turn_complete),
-            ask: f.ask.unwrap_or(d.ask),
-            permission: f.permission.unwrap_or(d.permission),
-        }
+    fn from_file(file: Option<BellFileConfig>) -> Self {
+        let mut bell = Self::DEFAULT;
+        file.unwrap_or_default().apply_to(&mut bell);
+        bell
     }
 }
 
@@ -1163,7 +1096,7 @@ impl Default for BellConfig {
     }
 }
 
-#[derive(Debug, Clone, ConfigSection, Serialize)]
+#[derive(Debug, Clone, ConfigSection, Serialize, Deserialize)]
 #[config(section = "agent")]
 pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_OUTPUT_BYTES, min = MIN_OUTPUT_BYTES, desc = "Max tool output size (bytes)")]
@@ -1261,7 +1194,7 @@ pub struct AgentConfig {
     /// Off when `MAKIMA_DISABLE_AUTOCOMPACT` is `1` or `true`; a manual
     /// `/compact` still compacts.
     #[config(skip, default = "true")]
-    #[serde(skip)]
+    #[serde(skip, default = "auto_compact_from_env")]
     pub auto_compact: bool,
 
     #[config(skip, default = "None")]
@@ -1289,48 +1222,12 @@ impl AgentConfig {
     }
 
     fn from_file(file: AgentFileConfig) -> Self {
-        Self {
-            max_output_bytes: file.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
-            max_output_lines: file.max_output_lines.unwrap_or(DEFAULT_MAX_OUTPUT_LINES),
-            max_line_bytes: file.max_line_bytes.unwrap_or(DEFAULT_MAX_LINE_BYTES),
-            max_nested_output_bytes: file
-                .max_nested_output_bytes
-                .unwrap_or(DEFAULT_MAX_NESTED_OUTPUT_BYTES),
-            max_continuation_turns: file
-                .max_continuation_turns
-                .unwrap_or(DEFAULT_MAX_CONTINUATION_TURNS),
-            max_turn_output: file.max_turn_output.unwrap_or(DEFAULT_MAX_TURN_OUTPUT),
-            max_concurrent_agent_turns: file
-                .max_concurrent_agent_turns
-                .unwrap_or(DEFAULT_MAX_CONCURRENT_AGENT_TURNS),
-            max_agent_depth: file.max_agent_depth.unwrap_or(DEFAULT_MAX_AGENT_DEPTH),
-            max_children_per_agent: file
-                .max_children_per_agent
-                .unwrap_or(DEFAULT_MAX_CHILDREN_PER_AGENT),
-            max_active_agents: file.max_active_agents.unwrap_or(DEFAULT_MAX_ACTIVE_AGENTS),
-            max_retained_agents: file
-                .max_retained_agents
-                .unwrap_or(DEFAULT_MAX_RETAINED_AGENTS),
-            compaction_buffer: file.compaction_buffer.unwrap_or(DEFAULT_COMPACTION_BUFFER),
-            compaction_instructions: file.compaction_instructions,
-            post_compaction_instructions: file.post_compaction_instructions,
-            compaction_strategy: file
-                .compaction_strategy
-                .unwrap_or_else(|| DEFAULT_COMPACTION_STRATEGY.to_owned()),
-            identity_name: file
-                .identity_name
-                .unwrap_or_else(|| DEFAULT_IDENTITY_NAME.to_owned()),
-            stale_read_check: file.stale_read_check.unwrap_or(true),
-            rtk: file.rtk.unwrap_or(true),
-            shell: file.shell.unwrap_or_default(),
-            background_wait_timeout_secs: file
-                .background_wait_timeout_secs
-                .unwrap_or(DEFAULT_BACKGROUND_WAIT_TIMEOUT_SECS),
+        let mut config = Self {
             auto_compact: auto_compact_from_env(),
-            max_turns: None,
-            allowed_tools: Vec::new(),
-            disabled_tools: Vec::new(),
-        }
+            ..Self::default()
+        };
+        file.apply_to(&mut config);
+        config
     }
 }
 
@@ -1411,6 +1308,7 @@ impl Default for ProviderConfig {
 
 impl ProviderConfig {
     fn from_file(f: ProviderFileConfig) -> Result<Self, ConfigError> {
+        let defaults = Self::default();
         let allowed_models = f.allowed_models.unwrap_or_default();
         let excluded_models = f.excluded_models.unwrap_or_default();
         let model_policy = ModelPolicy::new(&allowed_models, &excluded_models)?;
@@ -1419,21 +1317,21 @@ impl ProviderConfig {
             allowed_models,
             excluded_models,
             model_policy,
-            connect_timeout: Duration::from_secs(
-                f.connect_timeout_secs
-                    .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS),
-            ),
-            low_speed_timeout: Duration::from_secs(
-                f.low_speed_timeout_secs
-                    .unwrap_or(DEFAULT_LOW_SPEED_TIMEOUT_SECS),
-            ),
-            stream_timeout: Duration::from_secs(
-                f.stream_timeout_secs.unwrap_or(DEFAULT_STREAM_TIMEOUT_SECS),
-            ),
-            retry_base_ms: f.retry_base_ms.unwrap_or(DEFAULT_RETRY_BASE_MS),
-            retry_max_ms: f.retry_max_ms.unwrap_or(DEFAULT_RETRY_MAX_MS),
-            max_retries: f.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
-            max_timeout_retries: f.max_timeout_retries.unwrap_or(DEFAULT_MAX_TIMEOUT_RETRIES),
+            connect_timeout: f
+                .connect_timeout_secs
+                .map_or(defaults.connect_timeout, Duration::from_secs),
+            low_speed_timeout: f
+                .low_speed_timeout_secs
+                .map_or(defaults.low_speed_timeout, Duration::from_secs),
+            stream_timeout: f
+                .stream_timeout_secs
+                .map_or(defaults.stream_timeout, Duration::from_secs),
+            retry_base_ms: f.retry_base_ms.unwrap_or(defaults.retry_base_ms),
+            retry_max_ms: f.retry_max_ms.unwrap_or(defaults.retry_max_ms),
+            max_retries: f.max_retries.unwrap_or(defaults.max_retries),
+            max_timeout_retries: f
+                .max_timeout_retries
+                .unwrap_or(defaults.max_timeout_retries),
         })
     }
 }
@@ -1464,7 +1362,7 @@ impl From<ModelPatternError> for ConfigError {
     }
 }
 
-#[derive(Debug, Clone, Copy, ConfigSection)]
+#[derive(Debug, Clone, Copy, ConfigSection, Serialize, Deserialize)]
 #[config(section = "storage", fields_only)]
 pub struct StorageConfig {
     #[config(key = "max_log_bytes_mb", ty = "u64", default = DEFAULT_MAX_LOG_BYTES_MB,
@@ -1493,10 +1391,13 @@ impl Default for StorageConfig {
 
 impl StorageConfig {
     fn from_file(f: StorageFileConfig) -> Self {
+        let defaults = Self::default();
         Self {
-            max_log_bytes: f.max_log_bytes_mb.unwrap_or(DEFAULT_MAX_LOG_BYTES_MB) * 1024 * 1024,
-            max_log_files: f.max_log_files.unwrap_or(DEFAULT_MAX_LOG_FILES),
-            input_history_size: f.input_history_size.unwrap_or(DEFAULT_INPUT_HISTORY_SIZE),
+            max_log_bytes: f
+                .max_log_bytes_mb
+                .map_or(defaults.max_log_bytes, |megabytes| megabytes * 1024 * 1024),
+            max_log_files: f.max_log_files.unwrap_or(defaults.max_log_files),
+            input_history_size: f.input_history_size.unwrap_or(defaults.input_history_size),
         }
     }
 }
@@ -1517,10 +1418,10 @@ pub struct NetConfig {
 }
 
 impl NetConfig {
-    fn from_file(f: NetFileConfig) -> Self {
-        Self {
-            allowed_private_hosts: f.allowed_private_hosts.unwrap_or_default(),
-        }
+    fn from_file(file: NetFileConfig) -> Self {
+        let mut config = Self::default();
+        file.apply_to(&mut config);
+        config
     }
 }
 

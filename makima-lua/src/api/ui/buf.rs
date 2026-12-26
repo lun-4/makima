@@ -497,14 +497,13 @@ fn hex_color((r, g, b): (u8, u8, u8)) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
-    let s = s.strip_prefix('#')?;
-    if s.len() != 6 {
+/// `#rrggbb`, in either case.
+pub fn parse_hex_color(text: &str) -> Option<(u8, u8, u8)> {
+    let digits = text.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
     Some((r, g, b))
 }
 
@@ -537,6 +536,8 @@ mod tests {
     #[test_case("#ff00",   None                 ; "too_short")]
     #[test_case("#ff000000", None               ; "too_long_8_digits")]
     #[test_case("",        None                 ; "empty_string")]
+    #[test_case("#aé€",  None                 ; "six_bytes_that_are_not_six_digits")]
+    #[test_case("#+f+f+f", None                 ; "signs_are_no_digits")]
     fn hex_color_parsing(input: &str, expected: Option<(u8, u8, u8)>) {
         assert_eq!(parse_hex_color(input), expected);
     }

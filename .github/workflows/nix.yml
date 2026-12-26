@@ -30,6 +30,8 @@ jobs:
               - "prompts/**"
               - "themes/**"
               - "words/**"
+              - "ukai-core-wasm/**"
+              - "ukai-web/**"
               - ".github/workflows/nix.yml"
 
   build:
@@ -48,7 +50,7 @@ jobs:
       - name: Restore and save Nix store
         uses: nix-community/cache-nix-action@v7
         with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.*', '**/*.nix', 'Cargo.lock') }}
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.*', '**/*.nix', 'Cargo.lock', 'ukai-core-wasm/Cargo.lock', 'ukai-web/net/Cargo.lock', 'ukai-web/app/package-lock.json') }}
           # The push run saves; its pull_request twin would store a second 2.4 GB copy.
           save: ${{ github.event_name == 'push' }}
           restore-prefixes-first-match: nix-${{ runner.os }}-

@@ -169,6 +169,13 @@ pub mod key {
         modifiers: KeyModifiers::ALT,
         label: "Alt+H",
     };
+    /// From a thread of a ukai daemon, which goes on. `QUIT` would first cancel
+    /// what it does.
+    pub const LEAVE_THREAD: Bind = Bind {
+        code: KeyCode::Char('q'),
+        modifiers: KeyModifiers::ALT,
+        label: "Alt+Q",
+    };
     pub const DEFER_INPUT: Bind = Bind {
         code: KeyCode::Char('m'),
         modifiers: KeyModifiers::ALT,
@@ -599,7 +606,13 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single("Enter"),
-        description: "Remove item",
+        description: "Delete item",
+        context: KeybindContext::QueueFocus,
+        platform: Platform::All,
+    },
+    Keybind {
+        label: KeyLabel::Single("e"),
+        description: "Take item back into the input to edit it",
         context: KeybindContext::QueueFocus,
         platform: Platform::All,
     },

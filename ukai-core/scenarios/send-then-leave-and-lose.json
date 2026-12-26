@@ -1,0 +1,15 @@
+{
+  "about": "a message that did not arrive after its thread was left is the draft of that thread",
+  "behaviour": ["send-8", "draft-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "the last one"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "prompt": [{"type": "text", "text": "the last one"}]}}, "as": "prompt"},
+    {"user": "leave"},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"see": {"notices": [{"text": {"has": "may"}, "is_error": true}]}},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"draft": {"text": "the last one"}}}}
+  ]
+}

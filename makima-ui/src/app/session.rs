@@ -1,26 +1,30 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use crate::call_rows::{CallRows, RunningCalls, running_calls};
-use crate::chat::{Chat, history_to_display_with_notes, history_to_display_with_target};
-use crate::components::DisplayRole;
-use crate::components::{Action, SessionReplacementKind, SessionReplacementRequest};
+use crate::call_rows::CallRows;
+use crate::chat::{Chat, ToolHeadings, history_to_display_with_notes};
+use crate::components::{Action, SessionReplacementKind};
+use crate::components::{DisplayMessage, DisplayRole};
 use crate::repaint::Dirty;
 use makima_agent::actor::HistoryChange;
-use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
-use makima_agent::{AgentId, AgentRef, HistorySnapshot};
+use makima_agent::calls::RunningCalls;
+#[cfg(test)]
+use makima_agent::journal::SessionJournal;
+use makima_agent::journal::SessionJournalSnapshot;
+use makima_agent::{AgentId, HistorySnapshot};
 use makima_domain::id::MakimaId;
-use makima_providers::estimate_message_tokens;
+use makima_lua::RestoreBatch;
+use makima_lua::{ToolHeader, TurnStatus};
+use makima_providers::{Message, estimate_message_tokens};
 use makima_storage::session_state::{StoredAgentLifecycle, StoredScopeState};
 use makima_storage::sessions::{ContextEntry, StoredPost};
 
-use crate::AppSession;
 use makima_providers::ModelSettings;
 
-use super::shell::keep_shell_rows;
+use super::shell::{is_shell_row, keep_shell_rows};
 use super::{App, Mode, Notice};
 
 #[cfg(test)]
@@ -31,27 +35,28 @@ pub(super) const DRAFT_SAVE_PAUSE: Duration = Duration::from_millis(300);
 /// How long typing without such a pause can stay unsaved.
 pub(super) const DRAFT_SAVE_LIMIT: Duration = Duration::from_millis(900);
 
+/// The `t` of the record that a rewind leaves.
+const FORK_RECORD: &str = "fork";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
 
 /// Typing that is not saved yet.
 pub(super) struct UnsavedTyping {
-    since: Instant,
-    last_edit: Instant,
-    text_version: (u64, u64),
+    pub(super) since: Instant,
+    pub(super) last_edit: Instant,
+    pub(super) text_version: (u64, u64),
 }
 
 impl App {
+    #[cfg(test)]
     pub(crate) fn journal(&self) -> Option<Arc<SessionJournal>> {
-        let journal = self
-            .root_agent
+        self.fixture
+            .root
             .as_ref()
-            .map(|root| root.manager().journal());
-        #[cfg(test)]
-        let journal = journal
+            .filter(|_| self.fixture.follows_root)
+            .map(|root| root.manager().journal())
             .filter(|journal| journal.session_id() == Some(self.state.projection.id))
-            .or_else(|| self.fixture_journal.clone());
-        journal
+            .or_else(|| self.fixture.journal.clone())
     }
 
     pub(crate) fn session_projection(&self) -> Arc<SessionJournalSnapshot> {
@@ -59,6 +64,51 @@ impl App {
     }
 
     pub(crate) fn refresh_session_projection(&mut self) -> bool {
+        let known = self.state.projection.context_events().len();
+        let changed = match &self.session_client {
+            Some(client) => {
+                self.message_labels.release();
+                let changed = client.refresh(&mut self.state.projection);
+                self.message_labels.hold(&self.state.projection);
+                changed
+            }
+            None => self.refresh_from_fixture(),
+        };
+        if changed {
+            self.follow_draft();
+            self.show_forks(known);
+        }
+        changed
+    }
+
+    /// No event tells of a rewind, and another client may have made it.
+    fn show_forks(&mut self, known: usize) {
+        let projection = self.session_projection();
+        let events = projection.context_events();
+        let new = events.iter().rev().take(events.len().saturating_sub(known));
+        let forks = new.filter(|event| event["t"] == FORK_RECORD);
+        let agents: HashSet<AgentId> = forks
+            .filter_map(|fork| fork["agent"].as_str()?.parse().ok())
+            .collect();
+        for agent in agents {
+            if self.root_id() == Some(agent) {
+                let history = projection.root_history().cloned().unwrap_or_default();
+                self.show_history(0, &history);
+            } else if let Some(index) = self.agent_chat_index.get(&agent)
+                && let Some(history) = projection.histories.get(&agent)
+            {
+                self.show_history(*index, history);
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    fn refresh_from_fixture(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn refresh_from_fixture(&mut self) -> bool {
         let Some(journal) = self.journal() else {
             return false;
         };
@@ -78,75 +128,6 @@ impl App {
             && self.root_mode() == Mode::Build
     }
 
-    pub(crate) fn sync_writer_warning(&mut self) -> Dirty {
-        let warning = self
-            .journal()
-            .and_then(|journal| journal.persistence_error());
-        if self.writer_warning == warning {
-            return Dirty::NO;
-        }
-        self.writer_warning = warning;
-        Dirty::YES
-    }
-
-    /// Saves the drafts once typing pauses, or has gone on for a while. Every
-    /// save writes a whole draft to the log, so not every key gets one.
-    pub(crate) fn persist_typing(&mut self, now: Instant) {
-        let Some(journal) = self.journal() else {
-            return;
-        };
-        if self.unsaved_drafts(&journal.projection()).next().is_none() {
-            self.unsaved_typing = None;
-            return;
-        }
-        let buffer = &self.input_box.buffer;
-        let text_version = (buffer.generation(), buffer.version());
-        let typing = self.unsaved_typing.get_or_insert(UnsavedTyping {
-            since: now,
-            last_edit: now,
-            text_version,
-        });
-        if typing.text_version != text_version {
-            typing.text_version = text_version;
-            typing.last_edit = now;
-        }
-        if now.duration_since(typing.last_edit) >= DRAFT_SAVE_PAUSE
-            || now.duration_since(typing.since) >= DRAFT_SAVE_LIMIT
-        {
-            self.persist_input();
-        }
-    }
-
-    /// Saves every draft that changed, at once.
-    pub(crate) fn persist_input(&mut self) {
-        // The rewind saves its prompt as the draft before the input shows it.
-        if self.restore_in_progress || self.rewind_pending {
-            return;
-        }
-        if let Some(journal) = self.journal() {
-            for (chat, draft) in self.unsaved_drafts(&journal.projection()) {
-                journal.set_draft(chat, Some(draft));
-            }
-        }
-        self.unsaved_typing = None;
-    }
-
-    fn unsaved_drafts<'a>(
-        &'a self,
-        saved: &'a SessionJournalSnapshot,
-    ) -> impl Iterator<Item = (Option<AgentId>, String)> + 'a {
-        let saved = |chat| saved.draft(chat).unwrap_or_default();
-        let typed = self.input_box.unsaved_draft(saved(self.loaded_chat));
-        let parked = self
-            .parked_inputs
-            .iter()
-            .filter_map(move |(chat, input)| Some((*chat, input.unsaved_draft(saved(*chat))?)));
-        typed
-            .map(|draft| (self.loaded_chat, draft))
-            .into_iter()
-            .chain(parked)
-    }
-
     pub(super) fn session_cost(&self) -> Option<f64> {
         self.state.projection.usage().cost
     }
@@ -156,22 +137,25 @@ impl App {
     }
 
     pub(crate) fn set_title(&mut self, title: String) {
-        if let Some(journal) = self.journal() {
-            journal.set_title(title);
+        if let Some(client) = &self.session_client {
+            let answer = client.set_title(title);
             self.refresh_session_projection();
+            self.once_answered(answer, Self::on_told);
         }
     }
 
-    /// Read this before the projection, so that a call which ends in between is
-    /// in one of the two.
-    pub(super) fn running_calls(&self) -> RunningCalls {
-        running_calls(self.root_agent.as_ref())
+    /// Tells the user of a change that did not reach the worker.
+    pub(crate) fn on_told(&mut self, told: Result<(), String>) {
+        if let Err(error) = told {
+            self.notify(Notice::error(error));
+        }
     }
 
-    fn call_rows<'a>(&'a self, running: &'a RunningCalls) -> CallRows<'a> {
+    fn call_rows<'a>(&'a self, headings: &'a ToolHeadings) -> CallRows<'a> {
         CallRows {
             saved: &self.state.projection.calls,
-            running,
+            running: &self.running,
+            headings,
         }
     }
 
@@ -188,30 +172,25 @@ impl App {
     }
 
     fn root_fork_notes(&self) -> HashMap<MakimaId, String> {
-        self.fork_notes(
-            self.state
-                .projection
-                .root_agent_id()
-                .or_else(|| self.state.projection.id.to_string().parse().ok()),
-        )
+        self.fork_notes(self.root_id())
     }
 
-    pub(crate) fn finish_child_rewind(
-        &mut self,
-        agent: AgentRef,
-        history: HistorySnapshot,
-        draft: String,
-    ) {
-        let running = self.running_calls();
+    fn root_id(&self) -> Option<AgentId> {
+        let projection = &self.state.projection;
+        let by_session = || projection.id.to_string().parse().ok();
+        projection.root_agent_id().or_else(by_session)
+    }
+
+    pub(crate) fn finish_child_rewind(&mut self, id: AgentId, draft: String) {
         self.refresh_session_projection();
-        self.finish_rewind_input(Some(agent.id()), draft);
-        if let Some(&index) = self.agent_chat_index.get(&agent.id()) {
-            self.show_history(index, &history, &running);
+        self.show_rewound(self.chat_key(id), draft);
+        let history = self.state.projection.histories.get(&id).cloned();
+        if let (Some(&index), Some(history)) = (self.agent_chat_index.get(&id), history) {
+            self.show_history(index, &history);
         }
     }
 
     pub(crate) fn finish_root_rewind(&mut self, draft: String) {
-        let running = self.running_calls();
         self.refresh_session_projection();
         self.queue.unfocus_root();
         let history = self
@@ -220,58 +199,40 @@ impl App {
             .root_history()
             .cloned()
             .unwrap_or_default();
-        self.show_history(0, &history, &running);
-        self.finish_rewind_input(None, draft);
+        self.show_history(0, &history);
+        self.show_rewound(None, draft);
     }
 
-    /// Redraws the chat at {index} from {history} and the {running} calls.
-    pub(super) fn show_history(
-        &mut self,
-        index: usize,
-        history: &HistorySnapshot,
-        running: &RunningCalls,
-    ) {
+    /// Redraws the chat at {index} from {history} and the calls that run.
+    pub(super) fn show_history(&mut self, index: usize, history: &HistorySnapshot) {
         let child = self.chats[index].agent_id.filter(|_| index != 0);
-        let (notes, target) = match child {
-            Some(id) => (
-                self.fork_notes(child),
-                self.root_agent
-                    .as_ref()
-                    .map(|root| root.manager().reference(id)),
-            ),
-            None => (self.root_fork_notes(), self.root_agent.clone()),
+        let notes = match child {
+            Some(_) => self.fork_notes(child),
+            None => self.root_fork_notes(),
         };
-        let (display, items) = history_to_display_with_notes(
+        let headers = self.headings(&history.messages);
+        let (display, bodies) = history_to_display_with_notes(
             &history.messages,
-            self.call_rows(running),
-            &self.ui_config.tool_output_lines,
+            self.call_rows(&headers),
             &posts_for(&self.state.projection.posts, child),
-            target,
             (&history.ids, &notes),
         );
         let display = keep_shell_rows(self.chats[index].messages(), display);
         self.chats[index].load_messages(display);
         self.chats[index].retry_info = None;
-        self.fire_restore_items(items);
-    }
-
-    /// Another chat may have come to the front while the rewind was saved.
-    fn finish_rewind_input(&mut self, chat: Option<AgentId>, draft: String) {
-        if chat == self.loaded_chat {
-            self.refresh_at_ref_labels(&draft);
-            self.input_box.set_draft(draft);
-        } else if let Some(input) = self.parked_inputs.get_mut(&chat) {
-            self.input_box
-                .with_parked(input, |input| input.set_draft(draft));
-        }
-        self.pending_dirty |= Dirty::YES;
+        self.request_bodies(index, bodies, None);
     }
 
     pub(crate) fn restore_display(&mut self) {
-        let running = self.running_calls();
+        self.draw_chats(&HashMap::new());
+    }
+
+    /// Draws every chat from the projection. {shown} is what the chats of the
+    /// agents showed until now.
+    fn draw_chats(&mut self, shown: &HashMap<AgentId, Vec<DisplayMessage>>) {
         self.refresh_session_projection();
-        let restoring = Arc::new(AtomicBool::new(true));
-        self.restoring = restoring.clone();
+        self.restoring = Arc::new(AtomicBool::new(true));
+        let batch = RestoreBatch::new(Arc::clone(&self.restoring));
 
         let view = self.state.projection.fold().unwrap_or_else(|error| {
             tracing::warn!(%error, "could not fold restored child configuration");
@@ -293,10 +254,6 @@ impl App {
         if let Some(id) = main.agent_id {
             self.agent_chat_index.insert(id, 0);
         }
-        if let Some(draft) = self.state.projection.draft(None).map(str::to_owned) {
-            self.refresh_at_ref_labels(&draft);
-            self.input_box.set_draft(draft);
-        }
 
         let mut children: Vec<_> = view
             .agents
@@ -317,7 +274,7 @@ impl App {
                 self.lua_event_handle.clone(),
                 Arc::clone(&self.theme_provider),
             );
-            chat.set_restore_channel(self.restore_event_tx.clone());
+            chat.set_body_sink(self.body_sink.clone());
             chat.subagent_id = Some(record.transcript_key.clone());
             chat.agent_id = Some(record.id);
             chat.parent_agent_id = record.parent;
@@ -354,53 +311,49 @@ impl App {
         }
 
         for chat in &mut self.chats {
-            let target = chat.agent_id.and_then(|id| {
-                self.root_agent
-                    .as_ref()
-                    .map(|root| root.manager().reference(id))
-            });
-            chat.set_restore_target(target);
+            chat.set_restore_agent(chat.agent_id);
         }
 
         let projection = self.session_projection();
         let posts = &projection.posts;
         let notes = self.root_fork_notes();
-        let (messages, ids) = history_display_parts(self.state.projection.root_history());
-        let (display, items) = history_to_display_with_notes(
+        let projection = self.session_projection();
+        let (messages, ids) = history_display_parts(projection.root_history());
+        let headers = self.headings(messages);
+        let (display, bodies) = history_to_display_with_notes(
             messages,
-            self.call_rows(&running),
-            &self.ui_config.tool_output_lines,
+            self.call_rows(&headers),
             &posts_for(posts, None),
-            self.chats[0].agent_id.and_then(|id| {
-                self.root_agent
-                    .as_ref()
-                    .map(|root| root.manager().reference(id))
-            }),
             (ids, &notes),
         );
-        self.chats[0].load_messages(display);
-        self.fire_restore_items(items);
+        let rows_of = |chat: &Chat| chat.agent_id.and_then(|agent| shown.get(&agent));
+        let rows = rows_of(&self.chats[0]).map_or(&[][..], Vec::as_slice);
+        self.chats[0].load_messages(keep_shell_rows(rows, display));
+        self.request_bodies(0, bodies, Some(&batch));
 
         for index in 1..self.chats.len() {
             let history = self.chats[index]
                 .agent_id
-                .and_then(|id| self.state.projection.histories.get(&id));
+                .and_then(|id| projection.histories.get(&id));
             let (messages, ids) = history_display_parts(history);
             let notes = self.fork_notes(self.chats[index].agent_id);
-            let (display, items) = history_to_display_with_notes(
+            let headers = self.headings(messages);
+            let (display, bodies) = history_to_display_with_notes(
                 messages,
-                self.call_rows(&running),
-                &self.ui_config.tool_output_lines,
+                self.call_rows(&headers),
                 &posts_for(posts, self.chats[index].agent_id),
-                self.chats[index].agent_id.and_then(|id| {
-                    self.root_agent
-                        .as_ref()
-                        .map(|root| root.manager().reference(id))
-                }),
                 (ids, &notes),
             );
-            self.chats[index].load_messages(display);
-            self.fire_restore_items(items);
+            let rows = rows_of(&self.chats[index]).map_or(&[][..], Vec::as_slice);
+            self.chats[index].load_messages(keep_shell_rows(rows, display));
+            self.request_bodies(index, bodies, Some(&batch));
+            let agent = self.chats[index].agent_id;
+            let runs = agent
+                .and_then(|agent| self.queue.input(agent))
+                .is_some_and(|input| input.status != TurnStatus::Idle);
+            if runs {
+                continue;
+            }
             let ended = match self.chats[index]
                 .agent_id
                 .and_then(|id| view.agents.get(&id))
@@ -415,49 +368,96 @@ impl App {
                 None => self.chats[index].finish(),
             }
         }
-
-        let eh = &self.lua_event_handle;
-        if eh.is_disconnected() {
-            self.restoring
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            eh.send_restore_complete(restoring);
-        }
     }
 
-    fn fire_restore_items(&self, items: Vec<makima_lua::RestoreItem>) {
-        let Some(tx) = &self.restore_event_tx else {
-            return;
-        };
-        let eh = &self.lua_event_handle;
-        let theme_gen = self.theme_provider.generation();
-        for mut item in items {
-            item.theme_gen = Some(theme_gen);
-            eh.request_restore(item, tx.clone());
+    pub(crate) fn know_tool_headers(&mut self, headers: Vec<ToolHeader>) {
+        self.tool_headers.extend(headers);
+    }
+
+    /// How the calls in {messages} are headed. Calls the client has not seen
+    /// yet are asked for. When the worker is busy, they go by their names until
+    /// it answers.
+    fn headings(&mut self, messages: &[Message]) -> ToolHeadings {
+        let mut known = self.tool_headers.clone();
+        let unknown = known.missing(messages, &self.state.projection.calls);
+        if !unknown.is_empty()
+            && let Some(client) = &self.session_client
+        {
+            match client.headers_of(unknown) {
+                Ok(headers) => known.extend(headers),
+                late => self.once_answered(late, |app, headers| match headers {
+                    Ok(headers) => {
+                        app.know_tool_headers(headers);
+                        app.redraw_session();
+                    }
+                    Err(error) => tracing::warn!(%error, "tool calls are headed by their names"),
+                }),
+            }
+        }
+        known
+    }
+
+    fn request_bodies(&self, chat: usize, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
+        if !self.lua_event_handle.is_disconnected() {
+            self.chats[chat].request_bodies(calls, batch);
         }
     }
 
     pub(crate) fn restore_resumed_session(&mut self) {
         self.restore_display();
+        self.restore_draft();
         for warning in mem::take(&mut self.state.warnings) {
             self.notify(Notice::warn(warning));
         }
     }
 
+    /// Goes on with a session whose events were missed for a while. {running}
+    /// are the calls that run now.
+    pub(crate) fn resume_session(&mut self, running: RunningCalls) {
+        self.running = running;
+        self.doubt_draft();
+        self.redraw_session();
+        self.join_run();
+        let saved = &self.state.projection.calls;
+        for call in &mut self.background_calls {
+            if call.finished.is_none() && self.running.get(&call.id).is_none() {
+                let end = saved.get(&call.id).and_then(|call| call.end.as_ref());
+                call.finished = Some(end.is_none_or(|end| end.is_error));
+            }
+        }
+        self.sync_task_picker();
+    }
+
+    /// Draws every chat again from the projection, after events were missed.
+    /// What the user types and looks at stays.
+    pub(crate) fn redraw_session(&mut self) {
+        let in_front = self.chats[self.active_chat].agent_id;
+        let shown = self
+            .chats
+            .iter_mut()
+            .filter_map(|chat| {
+                // What streamed in so far would come once more after what is drawn.
+                chat.flush();
+                let has_shell_rows = chat.messages().iter().any(is_shell_row);
+                Some((
+                    chat.agent_id.filter(|_| has_shell_rows)?,
+                    chat.messages().to_vec(),
+                ))
+            })
+            .collect();
+        self.chats.truncate(1);
+        self.chat_index.clear();
+        self.agent_chat_index.clear();
+        self.active_chat = 0;
+        self.draw_chats(&shown);
+        self.active_chat = in_front
+            .and_then(|agent| self.agent_chat_index.get(&agent).copied())
+            .unwrap_or_default();
+        self.pending_dirty |= Dirty::YES;
+    }
+
     pub(super) fn reset_session(&mut self) -> Vec<Action> {
-        let ended_id = self.state.projection.id;
-        let config = self.root_config();
-        let session = AppSession::new(
-            config.model.id.clone(),
-            &config.context.cwd().to_string_lossy(),
-        );
-        vec![Action::ReplaceSession(Box::new(
-            SessionReplacementRequest {
-                session,
-                kind: SessionReplacementKind::Reset { ended_id },
-                provider: None,
-            },
-        ))]
+        vec![Action::ReplaceSession(SessionReplacementKind::Reset)]
     }
 
     pub(crate) fn apply_history_change(&mut self, change: HistoryChange) {
@@ -468,7 +468,6 @@ impl App {
         else {
             return;
         };
-        let draft = change.draft.user_text().unwrap_or("").to_owned();
         let config = self
             .chat_config(index)
             .unwrap_or_else(|| self.root_config());
@@ -481,35 +480,27 @@ impl App {
             .context_size
             .saturating_sub(previous_tokens)
             .saturating_add(estimate_message_tokens(&change.messages, limits));
-        let running = self.running_calls();
         self.refresh_session_projection();
-        let target = self
-            .root_agent
-            .as_ref()
-            .map(|root| root.manager().reference(change.agent_id));
         let projection = self.session_projection();
         let ids = projection
             .histories
             .get(&change.agent_id)
-            .filter(|history| history.epoch == change.epoch)
+            .filter(|history| *history.messages == *change.messages)
             .map_or(&[][..], |history| history.ids.as_slice());
-        let (display, items) = history_to_display_with_target(
+        let headers = self.headings(&change.messages);
+        let (display, bodies) = history_to_display_with_notes(
             &change.messages,
             CallRows {
                 saved: &projection.calls,
-                running: &running,
+                running: &self.running,
+                headings: &headers,
             },
-            &self.ui_config.tool_output_lines,
             &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
-            target,
-            ids,
+            (ids, &HashMap::new()),
         );
         self.chats[index].load_messages(display);
         self.chats[index].context_size = context_size;
-        self.fire_restore_items(items);
-        self.refresh_at_ref_labels(&draft);
-        self.input_box.set_input(draft);
-        self.input_box.buffer.move_to_end();
+        self.request_bodies(index, bodies, None);
     }
 }
 
@@ -529,7 +520,7 @@ fn posts_for(posts: &[StoredPost], agent: Option<AgentId>) -> Vec<&StoredPost> {
 #[cfg(test)]
 mod tests {
     use makima_agent::actor::{ConfigChange, ConfigPatch, HistoryChange};
-    use makima_agent::journal::SessionJournal;
+    use makima_agent::journal::{Draft, SessionJournal};
     use makima_agent::permissions::PermissionSnapshot;
     use makima_agent::{AgentId, HistorySnapshot, SubagentInfo, ToolOutput};
     use makima_domain::{Post, PostLevel};
@@ -669,7 +660,7 @@ mod tests {
     fn persisting_draft_does_not_change_live_config_or_permissions() {
         let mut app = super::super::tests::test_app();
         app.state.plan = super::super::mode::PlanState::Drafting(TRANSCRIPT.into());
-        let actor = app.queue.root_actor().unwrap();
+        let actor = app.root_actor().unwrap();
         smol::block_on(
             actor
                 .reserve_prepared_operation(None)
@@ -686,21 +677,24 @@ mod tests {
             scope: None,
             effect: StoredEffect::Allow,
         }];
-        app.permissions
-            .restore(PermissionSnapshot::from_stored(&rules, Some(true)).unwrap());
+        let permissions = app.fixture.permissions.clone().unwrap();
+        permissions.restore(PermissionSnapshot::from_stored(&rules, Some(true)).unwrap());
         app.input_box.set_input(TRANSCRIPT.into());
         let before = app.session_projection().state.to_vec();
         app.persist_input();
         assert!(app.refresh_session_projection());
-        assert_eq!(app.session_projection().draft(None), Some(TRANSCRIPT));
+        assert_eq!(
+            app.session_projection().draft(None).map(Draft::text),
+            Some(TRANSCRIPT)
+        );
         assert_eq!(app.session_projection().state.to_vec(), before);
         assert_eq!(
-            app.root_config().thinking,
+            app.root_config().settings.thinking,
             ThinkingConfig::Effort(Effort::High)
         );
         assert!(app.root_config().workflow);
-        assert_eq!(app.permissions.snapshot().stored_rules(), rules);
-        assert_eq!(app.permissions.snapshot().yolo, Some(true));
+        assert_eq!(permissions.snapshot().stored_rules(), rules);
+        assert_eq!(permissions.snapshot().yolo, Some(true));
     }
 
     #[test_case::test_case(false; "folded_config")]

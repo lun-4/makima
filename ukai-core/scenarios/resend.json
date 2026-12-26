@@ -1,0 +1,17 @@
+{
+  "about": "the answer of a resend takes the place of the one before, and going back after it works",
+  "behaviour": ["items-12"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "a1", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "assistant", "content": [{"type": "text", "text": "the first answer"}]}}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "u2", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "user", "content": [{"type": "text", "text": "another question"}]}}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "a2", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "assistant", "content": [{"type": "text", "text": "a bad answer"}]}}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "compaction", "agent": "CiM7WjYTqWDzhkpJRaNin", "covered": null, "ids": ["CiM7Wjev8MQbsJV7EtMb8", "a1", "u2", "a3"], "messages": [{"role": "user", "content": [{"type": "text", "text": "a question for the model"}]}, {"role": "assistant", "content": [{"type": "text", "text": "the first answer"}]}, {"role": "user", "content": [{"type": "text", "text": "another question"}]}, {"role": "assistant", "content": [{"type": "text", "text": "a good answer"}]}]}}}},
+    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"agent": "the first answer"}, {"user": "another question"}, {"agent": "a good answer"}]}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "fork", "agent": "CiM7WjYTqWDzhkpJRaNin", "target": "a1", "note_id": "n1", "note": "", "conversation": {"id": "c1"}}}}},
+    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"agent": "the first answer"}]}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "fork", "agent": "CiM7WjYTqWDzhkpJRaNin", "target": "a2", "note_id": "n2", "note": "", "conversation": {"id": "c2"}}}}},
+    {"see": {"thread": {"items": [{}, {}, {}, {"agent": "a bad answer"}]}}}
+  ]
+}

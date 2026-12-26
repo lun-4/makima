@@ -4,8 +4,10 @@ use super::{AgentManagerHandle, TOOL_RECONCILE_TIMEOUT};
 use crate::actor::{
     ActorState, ToolFact, ToolIdleFence, ToolLifecycleTrigger, ToolMailbox, ToolTransition,
 };
+use crate::input_watch::WatchedGuard;
 use crate::tools::{RegisteredTool, ToolActivation, ToolRegistry, ToolSource};
 use crate::{ActorLifecycle, AgentActorHandle, AgentId, CancelToken, TurnOutcome};
+use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use makima_storage::plugin_session::PluginSession;
 use std::collections::HashMap;
@@ -20,33 +22,20 @@ impl AgentManagerHandle {
     }
 
     pub fn bind_plugin_session(&self, session: PluginSession) {
-        let old = self
-            .0
-            .plugin_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(session);
+        let old = self.0.plugin_session.lock_unpoisoned().replace(session);
         if let Some(old) = old {
             old.retire();
         }
+        // A wake of the session may have waited for this.
+        self.0.inputs.mark_graph();
     }
 
     pub fn plugin_session(&self) -> Option<PluginSession> {
-        self.0
-            .plugin_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.0.plugin_session.lock_unpoisoned().clone()
     }
 
     pub fn retire_plugin_session(&self) {
-        if let Some(session) = self
-            .0
-            .plugin_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(session) = self.0.plugin_session.lock_unpoisoned().take() {
             session.retire();
         }
         if let Ok(root) = self.root_id() {
@@ -117,6 +106,15 @@ impl AgentManagerHandle {
         agent_id: AgentId,
         f: impl FnOnce(&mut ActorState, &AgentActorHandle) -> R,
     ) -> Result<R, ToolRootUnavailable> {
+        self.lock_tool_actor(agent_id, |state, actor| f(state, actor))
+    }
+
+    /// Only a write through the guard tells the watchers of the actor.
+    fn lock_tool_actor<R>(
+        &self,
+        agent_id: AgentId,
+        f: impl FnOnce(&mut WatchedGuard<'_, ActorState>, &AgentActorHandle) -> R,
+    ) -> Result<R, ToolRootUnavailable> {
         if !self.0.tool_attachments.load(Ordering::Acquire) {
             return Err(ToolRootUnavailable);
         }
@@ -131,11 +129,7 @@ impl AgentManagerHandle {
             return Err(ToolRootUnavailable);
         }
         let actor = node.actor.as_ref().ok_or(ToolRootUnavailable)?;
-        let mut state = actor
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state = actor.inner.state.lock_unpoisoned();
         if state.lifecycle != ActorLifecycle::Open {
             return Err(ToolRootUnavailable);
         }
@@ -306,42 +300,38 @@ impl AgentManagerHandle {
         }
     }
 
-    /// Select and acknowledge frontend notifications under the actor lock.
+    /// Select and acknowledge notifications under the actor lock.
     /// An idle attempt belongs to one exact settled turn, not an idle event.
+    /// Without any the actor does not count as changed, so its watchers can
+    /// ask on every change.
     pub fn tool_lifecycle_notifications(
         &self,
         agent_id: AgentId,
         idle: bool,
     ) -> Vec<(RegisteredTool, ToolLifecycleTrigger)> {
-        self.with_tool_actor(agent_id, |state, actor| {
+        self.lock_tool_actor(agent_id, |state, actor| {
             let idle = idle
                 && !state.tool_mailboxes.is_empty()
                 && state.tool_wake_ready(&actor.inner.queue);
-            let latest = state.latest.as_ref().map(TurnOutcome::turn_id);
+            let settled = state
+                .latest
+                .as_ref()
+                .filter(|_| idle)
+                .map(TurnOutcome::turn_id);
+            if state
+                .tool_mailboxes
+                .values()
+                .all(|mailbox| mailbox.due(settled).is_none())
+            {
+                return Vec::new();
+            }
             state
                 .tool_mailboxes
                 .values_mut()
                 .filter_map(|mailbox| {
-                    if mailbox.owner.is_cancelled()
-                        || mailbox.closing
-                        || mailbox.reservation.is_some()
-                    {
-                        return None;
-                    }
-                    if (mailbox.faulted || !mailbox.facts.is_empty()) && !mailbox.nudged {
-                        mailbox.nudged = true;
-                        return Some((mailbox.entry.clone(), ToolLifecycleTrigger::Facts));
-                    }
-                    if idle
-                        && mailbox.open
-                        && mailbox.facts.is_empty()
-                        && latest.is_some()
-                        && mailbox.idle_notified != latest
-                    {
-                        mailbox.idle_notified = latest;
-                        return Some((mailbox.entry.clone(), ToolLifecycleTrigger::Idle));
-                    }
-                    None
+                    let trigger = mailbox.due(settled)?;
+                    mailbox.notified(trigger, settled);
+                    Some((mailbox.entry.clone(), trigger))
                 })
                 .collect()
         })

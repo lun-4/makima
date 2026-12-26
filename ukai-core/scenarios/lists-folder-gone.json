@@ -1,0 +1,10 @@
+{
+  "about": "that the folder of a project is gone is told as a change of the threads",
+  "behaviour": ["lists-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"on": "main", "say": {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "threads_changed"}}},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}},
+    {"on": "main", "expect": {"method": "_ukai/projects/list", "params": {}}}
+  ]
+}

@@ -1,5 +1,6 @@
 use crate::AgentRef;
 use crate::ModeRegistry;
+use crate::journal::SessionJournalSnapshot;
 use crate::modes::{self, ModeError, ModeId, RestoredMode};
 use crate::state::{
     StateAccess, StateEdit, StateError, StateRevision, StateScope, StateSlot, StateSlotSpec,
@@ -33,21 +34,43 @@ pub fn slot(access: &StateAccess) -> Result<StateSlot<PlanSlot>, StateError> {
     })
 }
 
-pub fn plan_path_matches(target: &AgentRef, stored: &Path, requested: &Path) -> bool {
-    same_plan_path(&target.state_access(), stored, requested)
+/// What {projection} keeps of {agent}'s plan, unless that is another one than
+/// {path}.
+pub fn saved_plan(
+    projection: &SessionJournalSnapshot,
+    agent: AgentId,
+    path: &Path,
+) -> Option<PlanEntry> {
+    let stored = projection.plugin(None, PLAN_STATE_KEY)?;
+    if stored.version != PLAN_STATE_VERSION {
+        return None;
+    }
+    let mut plans: PlanSlot = serde_json::from_value(stored.value?).ok()?;
+    plans
+        .remove(&agent)
+        .filter(|entry| projects_same_plan(projection, agent, &entry.path, path))
 }
 
 fn same_plan_path(access: &StateAccess, stored: &Path, requested: &Path) -> bool {
+    let projection = access.journal().projection();
+    projects_same_plan(&projection, access.target(), stored, requested)
+}
+
+fn projects_same_plan(
+    projection: &SessionJournalSnapshot,
+    agent: AgentId,
+    stored: &Path,
+    requested: &Path,
+) -> bool {
     if stored == requested {
         return true;
     }
-    let snapshot = access.journal().snapshot();
-    let Ok(view) = snapshot.fold() else {
+    let Ok(view) = projection.fold() else {
         return false;
     };
     match (
-        resolved_plan_path(&view, access.target(), stored),
-        resolved_plan_path(&view, access.target(), requested),
+        resolved_plan_path(&view, agent, stored),
+        resolved_plan_path(&view, agent, requested),
     ) {
         (Ok(stored), Ok(requested)) => stored == requested,
         _ => false,
@@ -206,6 +229,24 @@ pub fn plan_entries(view: &SessionStateView) -> Result<PlanSlot, String> {
             serde_json::from_value(value).map_err(|error| format!("Invalid plan state: {error}"))
         },
     )
+}
+
+/// The plan file that {agent} goes on with, by its saved configuration or,
+/// from before sessions had one, by its plan entry.
+pub fn working_plan(view: &SessionStateView, agent: AgentId) -> Option<PathBuf> {
+    let config = view
+        .scopes
+        .get(&Some(agent))
+        .and_then(|scope| scope.config.as_ref());
+    match config {
+        Some(config) => (ModeId::parse(&config.mode.id) == ModeId::Plan)
+            .then(|| config.mode.restrict_write_to.clone())
+            .flatten(),
+        None => {
+            let mut entries = plan_entries(view).unwrap_or_default();
+            entries.remove(&agent).map(|entry| entry.path)
+        }
+    }
 }
 
 pub fn content_sha256(content: &str) -> String {

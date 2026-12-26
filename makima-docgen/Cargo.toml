@@ -21,8 +21,12 @@ makima-lua = { workspace = true }
 makima-plugins = { workspace = true }
 makima-providers = { workspace = true }
 makima-ui = { workspace = true }
+ukai-core = { workspace = true }
+ukai-plugins = { workspace = true }
 regex = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+syn = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-lua = { workspace = true }
 

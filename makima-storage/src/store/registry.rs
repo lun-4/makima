@@ -1,15 +1,16 @@
-//! The store each state dir resolves to. Holding strong references keeps one
-//! write connection per root for the life of the process.
+//! The store each state dir resolves to. Everybody gets the same [`SwapStore`]
+//! for a root, and never what is behind it, so nobody goes on with a store that
+//! was swapped for another.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use makima_domain::LockExt;
 
 use super::netfs::shared_mount;
-use super::{SqliteStore, Store, StoreError};
+use super::{SqliteStore, Store, StoreError, SwapStore};
 use crate::StateDir;
 use crate::paths::{canonicalize_clean, normalize_path};
 
@@ -17,16 +18,24 @@ static STORES: LazyLock<Mutex<HashMap<PathBuf, Entry>>> = LazyLock::new(Mutex::d
 const OTHER_STORE_INSTALLED: &str = "another kind of store is installed for this state dir";
 
 #[derive(Clone)]
-enum Entry {
-    Local(Arc<SqliteStore>),
-    Installed(Arc<dyn Store>),
+struct Entry {
+    store: Arc<SwapStore>,
+    /// The database behind `store`, for as long as it is there.
+    local: Weak<SqliteStore>,
 }
 
 impl Entry {
-    fn store(&self) -> Arc<dyn Store> {
-        match self {
-            Self::Local(store) => Arc::clone(store) as Arc<dyn Store>,
-            Self::Installed(store) => Arc::clone(store),
+    fn local(store: &Arc<SqliteStore>) -> Self {
+        Self {
+            local: Arc::downgrade(store),
+            ..Self::installed(Arc::clone(store) as Arc<dyn Store>)
+        }
+    }
+
+    fn installed(store: Arc<dyn Store>) -> Self {
+        Self {
+            store: Arc::new(SwapStore::new(store)),
+            local: Weak::new(),
         }
     }
 }
@@ -55,7 +64,7 @@ fn remember(stores: &mut Stores, dir: &StateDir, entry: Entry) {
 
 /// Makes `store` what `dir` resolves to for the rest of the process.
 pub fn install(dir: &StateDir, store: Arc<dyn Store>) {
-    remember(&mut STORES.lock_unpoisoned(), dir, Entry::Installed(store));
+    remember(&mut STORES.lock_unpoisoned(), dir, Entry::installed(store));
 }
 
 /// The one local store of `dir` in this process, opened on first use and
@@ -69,13 +78,10 @@ fn open_local(
     dir: &StateDir,
     detect: impl FnOnce(&Path) -> Option<String>,
 ) -> Result<Arc<SqliteStore>, StoreError> {
-    match entry(dir, detect)? {
-        Entry::Local(store) => Ok(store),
-        Entry::Installed(_) => Err(StoreError::Io(format!(
-            "{}: {OTHER_STORE_INSTALLED}",
-            key(dir).display()
-        ))),
-    }
+    entry(dir, detect)?
+        .local
+        .upgrade()
+        .ok_or_else(|| StoreError::Io(format!("{}: {OTHER_STORE_INSTALLED}", key(dir).display())))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -90,6 +96,11 @@ impl StateDir {
     /// on a shared mount is never opened here: SQLite locking does not hold
     /// across one, so such a dir needs a store installed by the caller.
     pub fn store(&self) -> Result<Arc<dyn Store>, StoreError> {
+        Ok(self.swap_store()? as Arc<dyn Store>)
+    }
+
+    /// The same store, for whoever has it go on with another one.
+    pub fn swap_store(&self) -> Result<Arc<SwapStore>, StoreError> {
         resolve(self, shared_mount)
     }
 }
@@ -97,8 +108,8 @@ impl StateDir {
 fn resolve(
     dir: &StateDir,
     detect: impl FnOnce(&Path) -> Option<String>,
-) -> Result<Arc<dyn Store>, StoreError> {
-    Ok(entry(dir, detect)?.store())
+) -> Result<Arc<SwapStore>, StoreError> {
+    Ok(entry(dir, detect)?.store)
 }
 
 /// The cached entry, or a local store opened on first use. The open runs
@@ -120,7 +131,7 @@ fn entry(
             fstype,
         });
     }
-    let opened = Entry::Local(Arc::new(SqliteStore::open(&key)?));
+    let opened = Entry::local(&Arc::new(SqliteStore::open(&key)?));
     let mut stores = STORES.lock_unpoisoned();
     if let Some(winner) = cached(&stores, dir) {
         return Ok(winner);
@@ -142,6 +153,34 @@ mod tests {
 
     const SHARED_FSTYPE: &str = "virtiofs";
     const HANG_GUARD: Duration = Duration::from_secs(30);
+
+    fn is_behind(swap: &SwapStore, store: Arc<dyn Store>) -> bool {
+        Arc::ptr_eq(&swap.hold(HANG_GUARD).unwrap().store(), &store)
+    }
+
+    /// The database is closed once its last holder is gone, which is the
+    /// handle that everybody has.
+    #[test]
+    fn a_swapped_database_is_let_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let database = Arc::downgrade(&local(&dir).unwrap());
+        let held = dir.store().unwrap();
+        let other: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+
+        drop(
+            dir.swap_store()
+                .unwrap()
+                .hold(HANG_GUARD)
+                .unwrap()
+                .swap(other),
+        );
+
+        assert!(database.upgrade().is_none());
+        assert!(local(&dir).is_err());
+        assert!(held.recent_models(1).unwrap().is_empty());
+        uninstall(&dir);
+    }
 
     #[test_case(true; "lazy")]
     #[test_case(false; "local")]
@@ -194,7 +233,7 @@ mod tests {
         let second = slow.join().unwrap();
 
         assert!(Arc::ptr_eq(&first, &second));
-        assert!(Arc::ptr_eq(&first, &dir.store().unwrap()));
+        assert!(Arc::ptr_eq(&first, &dir.swap_store().unwrap()));
         uninstall(&dir);
     }
 
@@ -243,11 +282,11 @@ mod tests {
         let first = resolve(&dir, |_| None).unwrap();
         fs::remove_dir_all(&root).unwrap();
 
-        let again = dir.store().unwrap();
+        let again = dir.swap_store().unwrap();
         let local = local(&dir).unwrap();
 
         assert!(Arc::ptr_eq(&first, &again));
-        assert!(Arc::ptr_eq(&first, &(local as Arc<dyn Store>)));
+        assert!(is_behind(&first, local));
         assert!(!root.exists());
         uninstall(&dir);
     }
@@ -262,7 +301,7 @@ mod tests {
         let again = local(&dir).unwrap();
 
         assert!(Arc::ptr_eq(&first, &again));
-        assert!(Arc::ptr_eq(&lazy, &(first as Arc<dyn Store>)));
+        assert!(is_behind(&lazy, first));
         uninstall(&dir);
     }
 
@@ -289,9 +328,7 @@ mod tests {
         let installed: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
         install(&dir, Arc::clone(&installed));
 
-        let resolved = dir.store().unwrap();
-
-        assert!(Arc::ptr_eq(&installed, &resolved));
+        assert!(is_behind(&dir.swap_store().unwrap(), installed));
         uninstall(&dir);
     }
 }

@@ -1,10 +1,9 @@
 use super::async_task::{BufsClaim, PendingAsyncTask, SpawnQueue, TaskCall, until_abandoned};
 use super::gate::{ActiveMutationTask, GateGuard, InflightGate, MUTATION_TASK, covered};
 use super::tool_call::strip_traceback;
-use super::watchdog::WATCHDOG_POLL_INTERVAL;
 use super::{
     ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG,
-    KILL_GRACE, MAX_FORGIVEN_WAIT,
+    MAX_FORGIVEN_WAIT,
 };
 use crate::api::autocmd::{self, EventData};
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
@@ -15,12 +14,14 @@ use crate::api::util::image::LuaImage;
 use crate::api::util::lua_serde::into_lua_serde;
 use crate::orchestration::{PinnedCommandTarget, TrustedTarget};
 use event_listener::Event;
+use luau_host::{KILL_GRACE, WATCHDOG_POLL_INTERVAL};
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
 use makima_agent::tools::Deadline;
 use makima_agent::{AgentRef, CallFeed, CurrentManagedTurn, MoveError, MovedBy, SharedBuf};
 use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
+use makima_protocol::hello::ClientId;
 use makima_storage::checkpoint::CheckpointPublication;
 use mlua::{Function, Lua, RegistryKey};
 use serde::Serialize;
@@ -118,6 +119,9 @@ pub(crate) struct TaskCell {
     /// The agent a keymap or event callback was pinned to, so nested
     /// `run_command` calls address it rather than current focus.
     pub(crate) pinned_target: Option<TrustedTarget>,
+    /// The client whose key or click led to this task. It gets what the task
+    /// asks a frontend for.
+    pub(crate) client: Option<ClientId>,
     /// The agent this task runs for. It grants no authority, so it is also set
     /// where the task gets none, and stays when the agent is gone.
     pub(crate) caller: Option<AgentRef>,
@@ -247,6 +251,7 @@ impl TaskCell {
             command_depth: 0,
             command_invocation: None,
             pinned_target: None,
+            client: None,
             caller: None,
         }
     }
@@ -894,6 +899,19 @@ pub(crate) fn pinned_target(lua: &Lua) -> Option<crate::orchestration::TrustedTa
         .and_then(|handle| lock_cell(&handle).pinned_target.clone())
 }
 
+/// The client whose key or click the running task goes back to.
+pub(crate) fn acting_client(lua: &Lua) -> Option<ClientId> {
+    lua.app_data_ref::<TaskHandle>()
+        .and_then(|handle| lock_cell(&handle).client)
+}
+
+/// What the running task does from now on is for {client}.
+pub(crate) fn act_for(lua: &Lua, client: ClientId) {
+    if let Some(handle) = lua.app_data_ref::<TaskHandle>() {
+        lock_cell(&handle).client = Some(client);
+    }
+}
+
 /// The agent the running task works for: the one whose turn it serves, or the
 /// one its command, keymap or event was for. `None` for code that no agent
 /// asked for, such as a timer. The agent may be gone by now.
@@ -1111,6 +1129,7 @@ pub(crate) fn enqueue_callback(
             event: Arc::from(event),
             depth,
             incarnation,
+            client: acting_client(lua),
         },
     };
     lua.app_data_ref::<SpawnQueue>()

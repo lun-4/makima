@@ -1,4 +1,4 @@
-use crate::theme;
+use crate::theme::{self, Theme};
 
 use makima_highlight::{HighlightTheme, StyledSegment};
 use ratatui::style::{Color, Modifier, Style};
@@ -16,7 +16,10 @@ pub(crate) fn is_ready() -> bool {
 }
 
 pub(crate) fn refresh_syntax_theme() {
-    let theme = theme::current();
+    makima_highlight::set_theme(syntax_theme(&theme::current()));
+}
+
+pub(crate) fn syntax_theme(theme: &Theme) -> HighlightTheme {
     let rgb = |name: &str, color: Option<Color>| -> Option<(String, (u8, u8, u8))> {
         match color {
             Some(Color::Rgb(r, g, b)) => Some((name.to_owned(), (r, g, b))),
@@ -25,7 +28,7 @@ pub(crate) fn refresh_syntax_theme() {
     };
     // The syntect settings only carry fg/bg, so `makima.ui.theme_color` would
     // miss accent / todo_in_progress without the UI's own colours.
-    makima_highlight::set_theme(HighlightTheme::new(
+    HighlightTheme::new(
         theme.syntax.clone(),
         [
             rgb("background", Some(theme.background)),
@@ -37,7 +40,7 @@ pub(crate) fn refresh_syntax_theme() {
         ]
         .into_iter()
         .flatten(),
-    ));
+    )
 }
 
 pub fn highlight_line(hl: &mut makima_highlight::Highlighter, text: &str) -> Vec<Span<'static>> {

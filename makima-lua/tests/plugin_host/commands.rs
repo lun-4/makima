@@ -194,6 +194,12 @@ fn bundled_commands_project_complete_metadata() {
                 false
             ),
             (
+                "/rc".into(),
+                "Hand this session to the ukai daemon, or call that off while it waits".into(),
+                None,
+                true
+            ),
+            (
                 "/rename".into(),
                 "Rename the current session".into(),
                 None,

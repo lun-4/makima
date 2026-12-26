@@ -1,0 +1,21 @@
+{
+  "about": "machines, projects and threads are asked for, and again when they changed",
+  "behaviour": ["lists-1", "lists-2"],
+  "steps": [
+    {"see": {"contact": {"state": "connecting"}}},
+    {"include": "parts/lists.json"},
+    {"see": {"threads": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "title": "New session", "state": "working", "is_online": true, "is_read_only": false}], "machines": [{"id": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "name": "desk"}], "projects": []}},
+    {"on": "main", "say": {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "threads_changed"}}},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "threads"},
+    {"on": "main", "answer": "threads", "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "project": null, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj", "title": "New session", "updated_at": 1798140965, "state": {"state": "idle"}, "attached": 0, "jobs": 0, "online": true, "folder_missing": false}]},
+    {"see": {"threads": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "state": "idle"}]}},
+    {"on": "main", "say": {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "directory_changed"}}},
+    {"on": "main", "expect": {"method": "_ukai/nodes/list", "params": {}}, "as": "nodes"},
+    {"on": "main", "answer": "nodes", "result": [{"id": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "name": "desk", "online": true, "this": true, "client_only": false}]},
+    {"on": "main", "expect": {"method": "_ukai/projects/list", "params": {}}, "as": "projects"},
+    {"on": "main", "answer": "projects", "result": [{"id": "prj_9f378f13baa4", "name": "app", "primary": {"machine": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "path": "/tmp/.tmpLx5MPZ/project"}, "copies": [], "missing": []}]},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "threads"},
+    {"on": "main", "answer": "threads", "result": []},
+    {"see": {"threads": [], "projects": [{"name": "app"}]}}
+  ]
+}

@@ -50,7 +50,7 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used → `provider.default_model` in config → the strong default (else medium) of the first provider in `makima auth status` order that has credentials |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
-| `-c`, `--continue [ID]` | Continue a specific session by ID (TUI / SDK). With no ID (TUI only), opens the session picker with this directory's sessions. A following positional is taken as the ID, so run `--continue` alone to open the picker. Resuming a session stored under another directory, or one open in another terminal, is an error. A session is saved with its first message, so one that was never prompted cannot be continued. In `--print` mode an ID is ignored (print mode always starts a new session) and a bare flag is an error |
+| `-c`, `--continue [ID]` | Continue a specific session by ID (TUI / SDK). With no ID (TUI only), opens the session picker with this directory's sessions. A following positional is taken as the ID, so run `--continue` alone to open the picker. Resuming a session stored under another directory, or one open in another terminal, is an error. A session that the [ukai daemon](#hand-a-session-to-the-daemon-with-rc) of this machine has opens there. A session is saved with its first message, so one that was never prompted cannot be continued. In `--print` mode an ID is ignored (print mode always starts a new session) and a bare flag is an error |
 | `-l`, `--last` | Continue the most recent session in this directory (TUI / SDK only). Errors the same way if it is open in another terminal |
 | `--output-format <text\|json\|stream-json>` | Output shape for `--print` (default `text`) |
 | `--input-format <text\|stream-json>` | With `--print`, `stream-json` enters SDK mode |
@@ -78,7 +78,7 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 
 `--allowed-tools` / `--disallowed-tools` accept Claude Code PascalCase (`Read,Edit,Bash`) or snake_case (`read,edit,bash`). Makima lowercases PascalCase to snake_case, so `CodeExecution` works but `MultiEdit` errors: it normalizes to `multi_edit`, and the tool is called `multiedit`. Write `multiedit` or `edit_lines` as-is. An unknown name in either list stops Makima with an error that lists the tools to choose from. The optional edit tools (`edit_lines`, `insert_lines`, `multiedit`) are valid names even while their option is off; listing one does nothing until you turn the option on.
 
-`--allowed-tools` knows only the built-in tools. `--disallowed-tools` takes any tool that a loaded plugin provides, your own plugins included, because Makima checks it after the plugins have loaded. Any other name stops the run, so a typo does not leave a tool on. The one exception is a tool name that a configured MCP server does not publish: it only gets a warning, described below. The names that stop the run include Claude Code tools Makima does not have, such as `NotebookEdit`, and the tool of a plugin you turned off: after `plugins.webfetch = { enabled = false }`, drop `webfetch` from the list.
+`--allowed-tools` knows only the built-in tools. The name of a plugin is not enough: `task` is an error, `task_spawn` is a tool. `--disallowed-tools` takes any tool that a loaded plugin provides, your own plugins included, because Makima checks it after the plugins have loaded. Any other name stops the run, so a typo does not leave a tool on. The one exception is a tool name that a configured MCP server does not publish: it only gets a warning, described below. The names that stop the run include Claude Code tools Makima does not have, such as `NotebookEdit`, and the tool of a plugin you turned off: after `plugins.webfetch = { enabled = false }`, drop `webfetch` from the list.
 
 `--disallowed-tools` blocks MCP tools too. Name one as `server.tool`, `server__tool`, or `mcp__server__tool` (the Claude Code form), and a whole server as `server.*` or `mcp__server`. If one of your servers is itself named `mcp`, a name like `mcp__srv__get` has two meanings, and Makima stops with an error: write `srv.get`, or `mcp.srv__get` for the tool of the server `mcp`. The model is not offered a blocked tool, [`tool_search`](/docs/mcp/) does not find it, and nobody can call it: not the model, not a subagent, not a `code_execution` script. You can block `tool_search` itself, and then every MCP tool is sent upfront instead of deferred.
 
@@ -105,7 +105,9 @@ Several other Claude Code flags are accepted and ignored so existing scripts kee
 
 Closing the terminal window, or ending Makima with `kill`, is a normal exit: running commands and MCP servers stop, your draft is saved (in a session that has a message), and the session can be opened again at once. This holds for `SIGHUP`, `SIGINT` and `SIGTERM`, and for a terminal that goes away while `SIGHUP` is ignored. The exit code is 128 plus the number of the signal, so 143 after `SIGTERM`. An editor that Makima opened gets `SIGTERM` and three seconds to save. While it is open, `SIGINT` is left to it: neither Ctrl+C there nor `kill -INT` ends Makima.
 
-The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. Makima then ends at once, and commands that still run are left behind.
+The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. The TUI then ends at once. Its sessions run in processes of their own, which notice that and end too, so give them a moment before you open one again.
+
+`makima ukai` ends the same way, and its threads go on. So does a session that the ukai daemon has since `/rc`.
 
 This is about the TUI on Linux and macOS. On Windows, closing the console ends Makima without a shutdown. Headless runs end at once on a signal on every system.
 
@@ -223,6 +225,115 @@ makima storage serve [--listen ADDR] [--advertise URL]
 ```
 
 `export` prints the session's records one JSON line each, header first, in the format older session files used. `prune-archive` shows the size of `sessions/archive/` and asks before it deletes it; `--yes` skips the question. `serve` shares the state dir's `makima.db` with makimas in VMs: it listens on `--listen` (default `127.0.0.1:7744`), writes `storage-server.json` for them to find, and runs until Ctrl-C. Listening on every interface needs `--advertise` with the `ws://` URL clients dial. See [Storage](/docs/storage/).
+
+### `makima daemon` and `makima ukai`
+
+```bash
+makima daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discovery] [--no-local-discovery]
+              [--web ADDR|off] [--phone-page URL] [--projects-dir DIR]
+makima daemon enroll --print-ticket
+makima daemon enroll <TICKET>
+makima daemon revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
+makima ukai
+makima ukai web [--log-out | --export DIR]
+makima ukai invite
+makima ukai nodes
+makima ukai project add [PATH] [--name NAME]
+makima ukai project list
+makima ukai project relocate <ID> <PATH>
+makima ukai project remove <ID>
+makima ukai project copy <ID> --to <NODE> [--from <NODE>] [--yes]
+makima ukai project make-primary <ID> --on <NODE>
+makima ukai project remove-copy <ID> --on <NODE>
+makima ukai thread list
+makima ukai thread start <MESSAGE> [--project ID] [--on NODE] [--model PROVIDER/MODEL] [--from NODE] [--yes]
+makima ukai thread send <ID> <MESSAGE>
+makima ukai thread show <ID>
+makima ukai thread stop <ID>
+makima ukai thread delete <ID>
+makima ukai models [--on NODE] [--refresh]
+makima ukai plugins
+makima ukai command [NAME] [ARGUMENTS]...
+makima ukai check
+makima ukai reload-plugins [--watch | --use-defaults]
+makima ukai force-release <ENTRY>
+```
+
+`daemon` runs ukai's daemon in the foreground until Ctrl-C or until its terminal closes, so keep it alive with your own supervisor. It also serves `makima.db` as `makima storage serve` does, with the same flags, and the two cannot run together. A plain makima never needs it.
+
+#### Hand a session to the daemon with `/rc`
+
+You started a long task and want your terminal back. Type `/rc` in the makima TUI, with a daemon running on the same machine, and the daemon takes the session over. Nothing restarts: the same process goes on with the turn, and only its owner changes. The top bar shows `[daemon]`, and from then on you can quit makima or lose the terminal, and the session keeps working.
+
+The switch waits for the first moment without a tool call under way, in the session and in all its subagents. Until then everything runs as usual, and the top bar shows what `/rc` waits for:
+
+```
+[to daemon, after bash: cargo test and 1 more]
+```
+
+A call that waits for your approval counts, so answer it. A call in the background counts too, because the daemon could not bring it back if the switch went wrong. A dev server in the background never ends by itself: stop it first. Type `/rc` again to call the switch off.
+
+What to know once the daemon has the session:
+
+- Its questions and approvals wait until somebody answers. Run [`makima ukai`](/docs/ukai/) on any of your machines to look at it and answer.
+- `makima -c <ID>`, `makima -l` and the session picker show it again, in the state it is in, and leaving makima leaves it running. The daemon starts it if it rests. Flags such as `--model` or `--yolo` do not change a session that runs already, and a notice names those you gave.
+- To get it back into a makima of its own, stop the daemon and open it with `makima -c <ID>`. A daemon that starts later leaves it to that makima.
+- `--print` with stream-json input and ACP cannot open it while the daemon runs it. Write to it with `makima ukai thread send <ID> <MESSAGE>`.
+- While the daemon has it, no makima can delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
+- If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.
+- What you restricted stays: `--disallowed-tools`, `--allowed-tools`, `--no-project`, `--no-plugins`, `--no-commands`, `--system-prompt`, `--append-system-prompt` and the other flags of the session are kept with it, also over a restart of the daemon. Only `--yolo` and `--trust` count for this one run. Opened again without the flags and handed over with `/rc` once more, the session loses them.
+- In the folder of a [project](#machines-and-projects), or in one below it, the session belongs to that project from then on, with the sandbox that you may have given it.
+- When the daemon starts a session again, it does so with its own environment. API keys that only your shell has are missing there, so save them with `makima auth login`, or start the daemon with them.
+
+If the daemon goes away before it has the session, the session stays with your makima, and a notice says so. The same happens when the daemon keeps its sessions in another database, because makima was started with `--storage-server`.
+
+#### Machines and projects
+
+To add a machine or a phone, run `ukai invite` on a machine you have. It prints a QR code for the phone, and the `enroll <TICKET>` command for the machine, which needs a daemon running too. `enroll --print-ticket` prints the ticket alone, for scripts. A ticket lets in one device, within 10 minutes. If the connection breaks before both know each other, `enroll` says so, and the same ticket works again on that device. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup. On the local network, daemons find each other by mDNS, without the internet; `--no-local-discovery` turns that off.
+
+Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. It lists the machines the revoked one had let in, which go with it unless you `--keep` them. That includes whoever came in because a phone asked one of your machines for a code, and codes it asked for that nobody has used yet stop working. It also lists the machines that any of those who go had revoked. These stay out unless you `--decline` that. Whom you keep changes both lists, so they are shown for your choice. A machine that another one of yours let in, before the machine you revoke from heard of it, is shut out too until you enroll it again.
+
+`ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
+
+`copy` brings a project to another machine, straight from its primary, the folder you added. It takes what git would keep: tracked files, plus untracked ones that no ignore rule matches, so a `.env` travels unless you ignore it. `.git/` and `.jj/` go along whole, apart from their `*.lock` files, which belong to whatever runs on the machine that has them. You see the size first, and Makima asks before it sends more than 1 GiB; `--yes` skips the question, and the entry `transfer-policy` sets the limit. If you commit in the middle of a copy, it starts over, and after three restarts it gives up. The copy shows up in its place only once all of it has arrived.
+
+Copies land in `projects/` in the [data directory](/docs/configuration/#directory-layout) of the machine that gets them, or in the `--projects-dir` its daemon was started with. That may be a folder you already use: ukai only deletes what it made itself. A copy is not kept in sync: run `git pull` in it. If the primary is offline, `copy` lists the other copies, and `--from` picks one of them. It may be older than the primary.
+
+Give `copy` the root of a repository. A folder inside one, a git worktree, or a second jj workspace has its history somewhere else, so it is refused. A git worktree of another repository further down in the project is copied with a warning, because git does not work there in the copy. The same goes for a clone made with `git clone --shared` or `--reference`, which borrows objects from another repository: the project itself is refused, and one further down gets the warning. `git repack -a -d` brings the objects in, and then you can delete `.git/objects/info/alternates`. Submodules come along whole.
+
+`make-primary` turns a copy into the primary, for example when you moved to another machine for good. The old primary becomes a copy, and both folders stay as they are: what differs between them is up to you.
+
+`remove-copy` shows the path and asks before it deletes the folder. Folders that ukai did not make itself, such as a former primary, only leave the list and stay on disk.
+
+#### Threads on any machine
+
+A thread is a session that a daemon runs. You start one from any of your machines, and it works on the machine you choose, with that machine's files, tools and API keys:
+
+```bash
+makima ukai thread start "@project:shop @node:desk run the tests and fix what fails"
+```
+
+`@project:` and `@node:` take a name or an ID, in quotes if the name has spaces, and the model never sees them. `--project` and `--on` do the same with IDs. A project's threads start where its primary is, unless you say otherwise; the entry `routing` decides that. Without a project, the thread gets an empty folder of its own under `scratch/`, next to the folder where copies land.
+
+If the machine has no copy of the project, the copy comes first, as with `project copy`: you are asked before a big one, and if the primary is offline you pick another copy with `--from`. You can send messages in the meantime, and they wait for the copy. If the copy fails, you get the notice "A thread failed", and the next message tries again. If the daemon of either machine stops during the copy, or the link between them breaks, the thread and its messages wait in its database, and the copy starts over once the daemon and the other machine are back.
+
+`list` shows the threads of all your machines and what they are doing. A machine that is away shows up as `offline`, with its threads as last heard; a lost connection takes about 15 seconds to notice. `stop` ends the process behind a thread, and the next message starts it again. `models` lists what the providers of a machine offer. If the model that you name with `--model` cannot be used there, the thread does not start, and you see why.
+
+A thread that asks for approval waits, and `list` says `waits for you`. Run `makima ukai` without an action to open threads, answer them and do all of this on screen. The [ukai guide](/docs/ukai/) shows how.
+
+`show` prints what was said in a thread. It needs no process behind the thread, so it also works when the thread's folder is gone, and then it says how to get the folder back.
+
+#### Browsers and phones
+
+`daemon` serves the web client on `127.0.0.1:7745`. `--web 127.0.0.1:8000` picks another port, and `--web off` serves none. If the port is taken, the daemon runs without the web client and `makima ukai web` tells you why. The same goes for a makima that was [built without it](/docs/quick-start/#living-on-the-edge-mistress-branch).
+
+`web` prints an address that logs one browser in, once and within two minutes. `--log-out` ends all browser sessions of this machine.
+
+A phone scans the QR code of `invite`; `phone` is another name for it. The phone's browser needs a relay, and the page from an `https://` server: `web --export` writes the files, and `daemon --phone-page` says where you put them, so that the code opens them by itself. The [ukai guide](/docs/ukai/#on-your-phone) goes through it.
+
+#### Plugins of the daemon
+
+`plugins` lists the entries that the daemon runs, with their state and what is wrong with them. `check` looks at `ukai.luau` and your plugins without a daemon, and exits with 1 if it finds a problem. `reload-plugins` reads all of it again, and with `--watch` whenever a file changes. With `--use-defaults` it goes on [without a `ukai.luau` that is gone](/docs/ukai-plugins/#your-sandbox-has-no-stand-in). `command` lists the commands that plugins registered, and with a name it runs one. `force-release` lets go of an entry that could not clean up. It does not bring back workers without a sandbox if you have a spawner of your own. See [ukai Plugins](/docs/ukai-plugins/).
 
 ### `makima mcp`
 

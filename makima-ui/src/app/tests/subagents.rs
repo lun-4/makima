@@ -724,8 +724,7 @@ fn session_view_names_the_cwd_and_branch() {
     let main = agent_view(&app, 0);
     assert_eq!((main.name.as_str(), main.subagent), (MAIN_CHAT_NAME, false));
     let view = session_view(&app);
-    assert_eq!(view.cwd, app.git_branch.cwd().to_string_lossy());
-    assert_eq!(view.branch.as_deref(), app.git_branch.branch());
+    assert_eq!(view.cwd, app.focused_cwd().to_string_lossy());
 }
 
 #[test]
@@ -854,25 +853,23 @@ fn retry_clears_subagent_in_progress_tools() {
 fn root_cancel_preserves_subagent_auth_retry() {
     let mut app = app_with_subagent_id("sub1");
     let root = register_root_answer(&mut app);
-    let answer = app
-        .answers
-        .as_ref()
-        .unwrap()
-        .register(app.chats[1].agent_id.unwrap());
-    app.update(agent_msg(AgentEvent::AuthRequired { ask: root.key() }));
-    app.update(subagent_msg(
+    let answer = register_answer(&app, app.chats[1].agent_id.unwrap());
+    ask(&mut app, AgentEvent::AuthRequired { ask: root.key() }, None);
+    ask(
+        &mut app,
         AgentEvent::AuthRequired { ask: answer.key() },
-        "sub1",
-        Some("research"),
-    ));
+        Some(subagent_info("sub1", "research")),
+    );
     assert_eq!(app.pending_auth.len(), 2);
 
     cancel_app(&mut app);
+    assert!(root.is_empty());
+    drop(root);
+    deliver_news(&mut app);
 
-    assert_eq!(app.pending_auth.front(), Some(&answer.key()));
+    assert_eq!(app.pending_auth.front(), Some(&shown_key(&answer)));
     auth_retry_enter(&mut app);
     assert_eq!(answer.try_recv().unwrap(), "");
-    assert!(root.is_empty());
     assert!(app.pending_auth.is_empty());
 }
 
@@ -880,18 +877,17 @@ fn root_cancel_preserves_subagent_auth_retry() {
 fn expired_subagent_auth_retry_does_not_fall_back() {
     let mut app = app_with_subagent_id("sub1");
     let root = register_root_answer(&mut app);
-    let router = app.answers.as_ref().unwrap();
     let child_id = app.chats[1].agent_id.unwrap();
-    let expired = router.register(child_id);
-    let next = router.register(child_id);
-    app.update(subagent_msg(
+    let expired = register_answer(&app, child_id);
+    let next = register_answer(&app, child_id);
+    ask(
+        &mut app,
         AgentEvent::AuthRequired { ask: expired.key() },
-        "sub1",
-        Some("research"),
-    ));
-    assert_eq!(app.pending_auth.front(), Some(&expired.key()));
+        Some(subagent_info("sub1", "research")),
+    );
+    assert_eq!(app.pending_auth.front(), Some(&shown_key(&expired)));
     drop(expired);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
 
     assert!(app.pending_auth.is_empty());
     assert!(root.is_empty());
@@ -1023,6 +1019,7 @@ fn child_mcp_command_preserves_full_input_while_root_busy() {
     let child = app.selected_agent_id().unwrap();
     app.queue_and_notify(queued_msg("root pending"));
     let producer = app
+        .fixture
         .command_runtime
         .registry
         .create_producer(makima_commands::ProducerPrecedence::Plugin);
@@ -1042,14 +1039,14 @@ fn child_mcp_command_preserves_full_input_while_root_busy() {
             argument_completions: vec![None],
         }])
         .unwrap();
-    app.handle_submit(Submission {
+    let actions = app.handle_submit(Submission {
         text: "/fixture-review subject".into(),
         images: vec![ImageSource::new(
             ImageMediaType::Png,
             Arc::from(TEST_IMAGE_DATA),
         )],
     });
-    assert!(app.execute_pending_commands().is_empty());
+    assert!(app.run_commands(actions).is_empty());
     let input = received_input(&rx);
     assert_eq!(input.images.len(), 1);
     assert_eq!(input.images[0].data.as_ref(), TEST_IMAGE_DATA);
@@ -1128,7 +1125,7 @@ fn tasks_selection_routes_keyboard_submission_to_child() {
     let (target, input_rx) = spawn_input_child(&mut app, TASK_ID, "research");
     app.update(Msg::Key(kb::TASKS.to_key_event()));
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.selected_agent_id(), Some(target.id()));
     bind_actor_target(&app, target);
     for character in INPUT.chars() {
@@ -1137,7 +1134,7 @@ fn tasks_selection_routes_keyboard_submission_to_child() {
                 .is_empty()
         );
     }
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(received_input(&input_rx).message, INPUT);
     assert!(app.queue.root_text_messages().is_empty());
 }
@@ -1184,7 +1181,7 @@ fn shared_submission_preserves_images(child: bool) {
     if child {
         assert!(matches!(outcome, SubmitOutcome::Queued));
     } else {
-        assert!(matches!(outcome, SubmitOutcome::Started(_)));
+        assert!(matches!(outcome, SubmitOutcome::Started));
     }
     let input = received_input(&input_rx);
     assert_eq!(input.images.len(), 1);
@@ -1219,9 +1216,9 @@ fn submit_after_subagent_completion_routes_to_reusable_child() {
 fn dormant_child_submission_requests_wake() {
     const INPUT: &str = "wake child";
     let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
-    let target = app.focused_input_target().unwrap();
+    let target = focused_target(&app);
     let manager = target.manager();
-    app.root_agent = Some(manager.root().unwrap());
+    follow_agents(&mut app);
     manager
         .detach_incarnation(&target.incarnation().unwrap())
         .unwrap();
@@ -1232,8 +1229,8 @@ fn dormant_child_submission_requests_wake() {
     });
     assert!(matches!(
         actions.as_slice(),
-        [Action::WakeForInput { target: waking, submission }]
-            if waking.id() == target.id() && submission.text == INPUT
+        [Action::WakeForInput { agent, submission }]
+            if *agent == target.id() && submission.text == INPUT
     ));
 }
 
@@ -1243,8 +1240,7 @@ fn dormant_child_submission_requests_wake() {
 fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
     const ROOT_DRAFT: &str = "for the root";
     let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
-    let child = app.focused_input_target().unwrap();
-    app.root_agent = Some(child.manager().root().unwrap());
+    let child = focused_target(&app);
     app.update(Msg::Paste(text.into()));
     let image = ImageSource::new(ImageMediaType::Png, Arc::from(TEST_IMAGE_DATA));
     app.input_box.attach_image(image.clone());
@@ -1378,26 +1374,29 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
     let child_id = app.chats[app.active_chat].agent_id.unwrap();
     let info = subagent_info_for_agent(child_id, TASK_ID, "research");
     let root = register_root_answer(&mut app);
-    let router = app.answers.as_ref().unwrap();
-    let child = router.register(child_id);
-    let auth = router.register(child_id);
+    let child = register_answer(&app, child_id);
+    let auth = register_answer(&app, child_id);
 
     if deferred {
-        app.last_input = Some(Instant::now());
+        keep_typing(&mut app);
     }
-    app.update(Msg::Agent(Box::new(Envelope {
-        event: permission_request_event(child.key()),
-        subagent: Some(info.clone()),
-        identity: Some(work_identity(1)),
-    })));
-    app.pending_auth.push_back(auth.key());
-    app.update(agent_msg(permission_request_event(root.key())));
+    ask(
+        &mut app,
+        permission_request_event(child.key()),
+        Some(info.clone()),
+    );
+    ask(
+        &mut app,
+        AgentEvent::AuthRequired { ask: auth.key() },
+        Some(info.clone()),
+    );
+    ask(&mut app, permission_request_event(root.key()), None);
     if deferred {
         assert_eq!(app.input_queue.len(), 2);
         assert!(!app.permission_prompt.is_open());
         app.last_input = None;
     } else {
-        assert_eq!(app.permission_prompt.answer_key(), Some(&child.key()));
+        assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&child)));
         assert_eq!(app.input_queue.len(), 1);
     }
 
@@ -1406,9 +1405,11 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));
+    drop((child, auth));
+    deliver_news(&mut app);
 
     assert!(app.permission_active());
-    assert_eq!(app.permission_prompt.answer_key(), Some(&root.key()));
+    assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&root)));
     assert!(app.input_queue.is_empty());
     assert!(app.pending_auth.is_empty());
 
@@ -1418,8 +1419,6 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
         root.try_recv().unwrap(),
         PermissionAnswer::AllowOnce.encode()
     );
-    assert!(child.is_empty());
-    assert!(auth.is_empty());
 }
 
 #[test_case(false, "reply", &DisplayRole::Assistant ; "completed")]
@@ -1707,7 +1706,7 @@ fn typing_in_subagent_chat_edits_input_and_submits_to_subagent() {
     app.update(Msg::Key(key(KeyCode::Char('i'))));
     assert_eq!(app.input_box.buffer.value(), "hi");
     // Enter submits to the subagent's driver queue, not the main agent.
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(received_input(&input_rx).message, "hi");
 }
 
@@ -1719,7 +1718,7 @@ fn paste_in_subagent_chat_edits_input_and_submits_to_subagent() {
     app.update(Msg::Paste("first\r\nsecond".into()));
     assert_eq!(app.input_box.buffer.value(), PASTED);
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(received_input(&input_rx).message, PASTED);
     assert!(app.chats[0].message_count() == 0);
 }
@@ -1804,7 +1803,7 @@ fn turn_complete_bell_disabled() {
 fn permission_request_emits_bell() {
     let mut app = streaming_app();
     let answer = register_root_answer(&mut app);
-    let actions = app.update(agent_msg(permission_request_event(answer.key())));
+    let actions = ask(&mut app, permission_request_event(answer.key()), None);
     assert!(
         actions.iter().all(|a| !matches!(a, Action::Bell)),
         "bell is routed via pending_bell, not Action::Bell"
@@ -1822,7 +1821,7 @@ fn permission_request_bell_disabled() {
     app.status = Status::Streaming;
     app.run_id = 1;
     let answer = register_root_answer(&mut app);
-    let actions = app.update(agent_msg(permission_request_event(answer.key())));
+    let actions = ask(&mut app, permission_request_event(answer.key()), None);
     assert!(
         !actions.iter().any(|a| matches!(a, Action::Bell)),
         "disabled permission should not bell"
@@ -1838,7 +1837,7 @@ fn test_idle_splash_pulls_lua_frame() {
     let (handle, _guard) =
         makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
-    let mut app = build_app_with_handle(dir, None, handle);
+    let mut app = build_app_with_handle(dir, None, handle.into());
     rendered(&mut app); // assigns the splash area in view
     // Cadence is SMOOTH at startup so ticks keep pulling; the first frame or
     // two can miss the pull timeout while the Lua JIT warms up, so loop.
@@ -1852,7 +1851,11 @@ fn test_idle_splash_pulls_lua_frame() {
             );
             continue;
         };
-        let all: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
+        let all: String = frame
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.text.as_str())
+            .collect();
         if all.contains("makima") {
             break all;
         }

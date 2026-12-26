@@ -15,7 +15,7 @@ use tracing::{debug, error, warn};
 use crate::actor::ActorHistory;
 use crate::actor::calls::RegisteredCall;
 use crate::calls::{
-    Answers, CallFeed, CallSaver, CallScope, CallSpec, ModelCall, MovedBy, StartedCall,
+    Answers, CallFeed, CallSaver, CallScope, CallSpec, ModelCall, MovedBy, StartedCall, ToolPass,
 };
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, wire_tool_name};
 use crate::permissions::PermissionError;
@@ -1355,9 +1355,14 @@ async fn execute_mcp_tool(
     let Some(TurnToolRoute::Mcp(binding)) = ctx.resolve_turn_route(name) else {
         return refused(format!("{UNAVAILABLE_TOOL_PREFIX}: {tool}"));
     };
+    if ctx.cancel.is_cancelled() {
+        return done(ERROR_CANCELLED.into(), true).into();
+    }
     mcp.mark_loaded(&tool, ctx.origin());
     let started = Instant::now();
-    let result = mcp.call_bound_tool(binding, input).await;
+    let Ok(result) = ctx.cancel.race(mcp.call_bound_tool(binding, input)).await else {
+        return done(ERROR_CANCELLED.into(), true).into();
+    };
     let run = finished_run(input, started);
     let done = match result {
         Ok(text) => done(text, false),
@@ -1387,11 +1392,7 @@ pub(super) async fn process_tool_calls(
         .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
         .collect();
 
-    history
-        .push_observation(response.message)
-        .map_err(|error| AgentError::Config {
-            message: error.to_string(),
-        })?;
+    history.push_observation(response.message)?;
 
     execute_tool_calls(
         tool_uses,
@@ -1469,16 +1470,15 @@ async fn execute_tool_calls(
     }
 
     let journal = history.journal().cloned();
-    for err in &immediate_errors {
+    let refuse = |done: &ToolDoneEvent, reason: &str| {
         if let Some(journal) = &journal {
-            journal.cut_call_short(
-                &err.call.id,
-                &err.tool,
-                super::history::RESTART_TOOL_INTERRUPTION,
-            );
+            journal.cut_call_short(&done.call.id, &done.tool, reason);
         }
-        CallFeed::of_ended(err.call.clone(), Arc::clone(&err.tool), event_tx.clone())
-            .end(err.clone());
+        CallFeed::of_ended(done.call.clone(), Arc::clone(&done.tool), event_tx.clone())
+            .end(done.clone());
+    };
+    for err in &immediate_errors {
+        refuse(err, super::history::RESTART_TOOL_INTERRUPTION);
     }
 
     let owner = ctx.managed_turn.as_ref().and_then(|turn| {
@@ -1489,6 +1489,19 @@ async fn execute_tool_calls(
             .ok()?;
         Some((actor, turn.turn_id()))
     });
+    // Kept until the results are in the history, and by a call that moves to
+    // the background until its agent has the result.
+    let passes = pass_gate(&runnable, ctx, cancel_reason).await;
+    if ctx.managed_turn.is_some() && passes.len() < runnable.len() {
+        if restarting || cancel_reason.is_some_and(ReasonedCancelToken::is_suspended) {
+            return Err(AgentError::Cancelled);
+        }
+        for (id, name, ..) in runnable.drain(..) {
+            let done = ToolDoneEvent::failed(id, Arc::from(name), ERROR_CANCELLED);
+            refuse(&done, ERROR_CANCELLED);
+            immediate_errors.push(done);
+        }
+    }
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
     let mut pending: HashMap<String, smol::Task<()>> = HashMap::new();
@@ -1500,7 +1513,8 @@ async fn execute_tool_calls(
         Some(CallSaver::new(journal, agent, &ctx.config))
     };
 
-    for (id, name, input, repeated) in runnable {
+    for (index, (id, name, input, repeated)) in runnable.into_iter().enumerate() {
+        let pass = passes.get(index).cloned();
         let scope = Arc::new(CallScope::new(
             ModelCall {
                 id: id.clone(),
@@ -1531,6 +1545,7 @@ async fn execute_tool_calls(
         }
         let guard = DispatchGuard(Arc::clone(&call));
         let task = smol::spawn(async move {
+            let _pass = pass;
             let call = &guard.0;
             let outcome = AssertUnwindSafe(run_call(&name, &input, &tool_ctx, repeated))
                 .catch_unwind()
@@ -1644,10 +1659,7 @@ async fn execute_tool_calls(
         match &owner {
             Some((actor, _)) if !moved.is_empty() => actor.save_receipts(&moved, push),
             _ => push(),
-        }
-        .map_err(|error| AgentError::Config {
-            message: error.to_string(),
-        })?;
+        }?;
         if !suspended {
             event_tx.send(AgentEvent::ToolResultsSubmitted {
                 message: Box::new(tool_msg),
@@ -1715,6 +1727,37 @@ impl Drop for DispatchGuard {
     fn drop(&mut self) {
         self.0.abandon();
     }
+}
+
+/// Waits until {calls} may start. Fewer passes than calls mean that the turn
+/// was cancelled meanwhile.
+async fn pass_gate(
+    calls: &[(String, String, Value, bool)],
+    ctx: &ToolContext,
+    cancel_reason: Option<&ReasonedCancelToken>,
+) -> Vec<ToolPass> {
+    let mut passes = Vec::with_capacity(calls.len());
+    let Some(turn) = &ctx.managed_turn else {
+        return passes;
+    };
+    let manager = turn.manager();
+    let passing = async {
+        for (_, name, input, _) in calls {
+            let summary = call_spec(&ctx.registry, name, input).summary;
+            let what = format!("{name}: {}", summary.lines().next().unwrap_or_default());
+            passes.push(manager.tool_gate().pass(what).await);
+        }
+    };
+    let cancelled = async {
+        match cancel_reason {
+            Some(cancel) => {
+                futures_lite::future::or(ctx.cancel.cancelled(), cancel.suspended()).await;
+            }
+            None => ctx.cancel.cancelled().await,
+        }
+    };
+    futures_lite::future::or(passing, cancelled).await;
+    passes
 }
 
 fn call_spec(

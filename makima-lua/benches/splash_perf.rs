@@ -10,7 +10,7 @@
 // Findings baked into this file:
 // - `raw_render_200x79`: luau native codegen makes code ~5x faster than the
 //   interpreter (aurora 32.5 -> 5.8 ms).
-// - `codegen_watchdog_200x79`: makima's 10ms watchdog interrupt does not disable
+// - `codegen_watchdog_200x79`: makima's watchdog interrupt does not disable
 //   codegen.
 // - `env_codegen_200x79`: codegen does NOT apply to chunks whose env table was
 //   never marked safe (`lua_setsafeenv`). makima's build_env now calls

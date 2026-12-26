@@ -30,7 +30,7 @@ use makima_storage::session_state::{
 };
 use makima_storage::sessions::{
     ContextEvents, DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule,
-    append_context_events,
+    append_context_events, clear_turns,
 };
 use thiserror::Error;
 
@@ -50,13 +50,21 @@ use crate::test_util::Checkpoints;
 use crate::tools::offload::OffloadStore;
 use crate::{HistorySnapshot, Post, ToolOutput, TurnOutcome};
 
+mod feed;
 mod records;
+mod replica;
+pub use feed::{Cursor, Head, JournalMessage, JournalSubscription, Pace, SubscribeError};
 pub use records::{JournalRecord, JournalRecords};
+pub use replica::{JournalReplica, ReplicaError};
+#[cfg(test)]
+mod replica_tests;
 
 /// Longest that a crash can take the record of a call inside another with it.
 pub(crate) const NESTED_CALL_DELAY: Duration = Duration::from_millis(100);
 const CONVERSION_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(200)];
+/// Clients that never come back leave them behind.
+const MOST_GIVEN_IMAGES: usize = 8;
 const CONVERSION_FAILED: &str = "turn result could not be saved: ";
 
 fn context_address(source: &str) -> String {
@@ -218,9 +226,12 @@ pub struct SessionUsage {
 
 impl SessionUsage {
     fn from_session(session: &StoredSession) -> Self {
-        let by_model = session.usage_by_model().clone();
+        Self::new(session.token_usage, session.usage_by_model().clone())
+    }
+
+    fn new(tokens: TokenUsage, by_model: HashMap<ModelId, StoredTokenUsage>) -> Self {
         Self {
-            tokens: session.token_usage,
+            tokens,
             cost: by_model
                 .values()
                 .filter_map(|usage| usage.cost)
@@ -252,11 +263,75 @@ pub struct SessionJournalSnapshot {
     rootless_history: Option<HistorySnapshot>,
     context_events: ContextEvents,
     seed_meta: Arc<SessionMeta>,
-    drafts: OrdMap<Option<AgentId>, Arc<str>>,
+    drafts: OrdMap<Option<AgentId>, Draft>,
     drafts_changed: bool,
     usage: Arc<SessionUsage>,
     reducer: Option<ReducerCache>,
     prepared_installed: Option<Arc<AtomicBool>>,
+}
+
+/// The images that somebody gave to a draft of theirs. They are large, and the
+/// text changes with every key, so they are only named after that.
+#[derive(Clone)]
+struct GivenImages {
+    draft: MakimaId,
+    agent: Option<AgentId>,
+    images: Arc<[serde_json::Value]>,
+}
+
+/// A message that the user has not sent. It may be nothing but images.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Draft {
+    text: Arc<str>,
+    images: Arc<[serde_json::Value]>,
+}
+
+impl Draft {
+    fn new(text: Option<&str>, images: &[serde_json::Value]) -> Self {
+        Self {
+            text: text.unwrap_or_default().into(),
+            images: images.into(),
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// What the user attached, as the frontend wrote it.
+    pub fn images(&self) -> &[serde_json::Value] {
+        &self.images
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.images.is_empty()
+    }
+
+    /// {images} is `None` when they stay as they are.
+    fn change(&mut self, text: Option<&str>, images: Option<Arc<[serde_json::Value]>>) {
+        self.text = text.unwrap_or_default().into();
+        if let Some(images) = images {
+            self.images = images;
+        }
+    }
+}
+
+fn stored_drafts(meta: &SessionMeta) -> OrdMap<Option<AgentId>, Draft> {
+    let children = meta
+        .child_drafts
+        .keys()
+        .chain(meta.child_draft_images.keys());
+    let child = |agent: &AgentId| {
+        let images = meta.child_draft_images.get(agent);
+        let text = meta.child_drafts.get(agent).map(String::as_str);
+        Draft::new(text, images.map_or(&[], Vec::as_slice))
+    };
+    let main = Draft::new(meta.input_draft.as_deref(), &meta.draft_images);
+    children
+        .map(|agent| (Some(*agent), child(agent)))
+        .chain([(None, main)])
+        .filter(|(_, draft)| !draft.is_empty())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -301,17 +376,51 @@ impl SessionJournalSnapshot {
         &self.seed_meta
     }
 
-    /// The unsent prompt in the chat of `agent`. `None` is the main chat.
-    pub fn draft(&self, agent: Option<AgentId>) -> Option<&str> {
-        self.drafts.get(&agent).map(Arc::as_ref)
+    /// The message not sent yet in the chat of `agent`, `None` for the main
+    /// chat. There is none without both text and images.
+    pub fn draft(&self, agent: Option<AgentId>) -> Option<&Draft> {
+        self.drafts.get(&agent)
     }
 
-    fn update_draft(&mut self, agent: Option<AgentId>, draft: Option<&str>) {
-        match draft {
-            Some(draft) => self.drafts.insert(agent, Arc::from(draft)),
-            None => self.drafts.remove(&agent),
-        };
+    /// Whether any chat has a message not sent yet.
+    pub fn has_drafts(&self) -> bool {
+        !self.drafts.is_empty()
+    }
+
+    fn update_draft(
+        &mut self,
+        agent: Option<AgentId>,
+        text: Option<&str>,
+        images: Option<Arc<[serde_json::Value]>>,
+    ) {
+        let mut draft = self.drafts.get(&agent).cloned().unwrap_or_default();
+        draft.change(text, images);
+        if draft.is_empty() {
+            self.drafts.remove(&agent);
+        } else {
+            self.drafts.insert(agent, draft);
+        }
         self.drafts_changed = true;
+    }
+
+    fn write_drafts(&self, meta: &mut SessionMeta) {
+        let text = |draft: &Draft| (!draft.text.is_empty()).then(|| draft.text.to_string());
+        let images = |draft: &Draft| draft.images.to_vec();
+        let main = self.draft(None);
+        meta.input_draft = main.and_then(text);
+        meta.draft_images = main.map(images).unwrap_or_default();
+        let children = || {
+            self.drafts
+                .iter()
+                .filter_map(|(agent, draft)| Some(((*agent)?, draft)))
+        };
+        meta.child_drafts = children()
+            .filter_map(|(agent, draft)| Some((agent, text(draft)?)))
+            .collect();
+        meta.child_draft_images = children()
+            .filter(|(_, draft)| !draft.images.is_empty())
+            .map(|(agent, draft)| (agent, images(draft)))
+            .collect();
     }
 
     /// How posts name the chat of `agent`, and the key of its draft: the main
@@ -375,12 +484,7 @@ impl SessionJournalSnapshot {
         self.rootless_history = self.root.is_none().then(|| session.history_snapshot());
         self.context_events = session.context_events().clone();
         self.seed_meta = Arc::new(session.meta.clone());
-        let main = session.meta.input_draft.iter().map(|draft| (None, draft));
-        let children = session.meta.child_drafts.iter();
-        self.drafts = main
-            .chain(children.map(|(agent, draft)| (Some(*agent), draft)))
-            .map(|(agent, draft)| (agent, Arc::from(draft.as_str())))
-            .collect();
+        self.drafts = stored_drafts(&session.meta);
         self.drafts_changed = false;
         self.usage = Arc::new(SessionUsage::from_session(session));
         self.calls = session.calls().clone();
@@ -427,6 +531,20 @@ impl SessionJournalSnapshot {
         });
     }
 
+    /// What a rewind of {agent} does to the {turns} that waited. Each still
+    /// ends by a record of its own, unless the worker dies before it.
+    fn clear_turns(&mut self, agent: AgentId, turns: &[TurnId]) -> Result<(), StateFoldError> {
+        if turns.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.to_vec();
+        let cleared = turns.iter().map(|turn| (Some(agent), *turn)).collect();
+        clear_turns(&mut state, &cleared);
+        self.state = JournalRecords::try_from_ordered(state, "state")?;
+        self.cache_reducer(self.reduced()?);
+        Ok(())
+    }
+
     pub fn fold(&self) -> Result<SessionStateView, StateFoldError> {
         Ok(self.reduced()?.materialize())
     }
@@ -453,6 +571,14 @@ impl SessionJournalSnapshot {
                 }),
                 _ => None,
             })
+    }
+
+    /// The newest record of {agent}.
+    pub fn agent_record(&self, agent: AgentId) -> Option<&StoredAgentRecord> {
+        self.agent_revisions
+            .iter()
+            .rev()
+            .find_map(|(_, record)| (record.id == agent).then_some(record))
     }
 
     pub(crate) fn latest_agent(&self, agent: AgentId) -> Option<StoredAgentRecord> {
@@ -583,12 +709,7 @@ impl SessionJournalSnapshot {
             session.set_title(title.to_string());
         }
         if self.drafts_changed {
-            session.meta.input_draft = self.draft(None).map(str::to_owned);
-            session.meta.child_drafts = self
-                .drafts
-                .iter()
-                .filter_map(|(agent, draft)| Some(((*agent)?, draft.to_string())))
-                .collect();
+            self.write_drafts(&mut session.meta);
         }
     }
 }
@@ -660,6 +781,10 @@ pub(crate) struct JournalState {
     unwritten: Vec<JournalSessionRecord>,
     emitted_histories: BTreeMap<AgentId, EmittedHistory>,
     captured_unwritten: usize,
+    compaction_watchers: Vec<flume::Sender<HistorySnapshot>>,
+    feeds: Vec<flume::Sender<Arc<JournalSessionRecord>>>,
+    /// Of the drafts that were written last, by whichever client.
+    given_images: VecDeque<GivenImages>,
     /// The store does not have this session, and gets it, with everything in
     /// `unwritten`, once it has content.
     held: bool,
@@ -842,12 +967,19 @@ impl JournalPrepared {
             state.plugin_state.reservations.remove(&address);
         }
         if let Some((agent, event)) = &self.fork {
+            let turns: Vec<TurnId> =
+                serde_json::from_value(event["cleared_turns"].clone()).unwrap_or_default();
+            state.snapshot.clear_turns(*agent, &turns)?;
+            for entry in state.staged.iter_mut().skip(index) {
+                entry.snapshot.clear_turns(*agent, &turns)?;
+            }
+            SessionJournal::feed_fork(state, event);
             let history = &self.commit.histories[agent];
             let snapshot = Arc::make_mut(&mut state.ready);
             snapshot.context_events.push_back(Arc::clone(event));
             if let Some(draft) = event["input_draft"].as_str() {
                 let chat = snapshot.chat_id(*agent);
-                snapshot.update_draft(chat, Some(draft).filter(|draft| !draft.is_empty()));
+                snapshot.update_draft(chat, Some(draft), Some(Arc::default()));
             }
             state.staged[index].histories.remove(agent);
             state.emitted_histories.insert(
@@ -953,6 +1085,9 @@ impl Default for SessionJournal {
                 unwritten: Vec::new(),
                 emitted_histories: BTreeMap::new(),
                 captured_unwritten: 0,
+                compaction_watchers: Vec::new(),
+                feeds: Vec::new(),
+                given_images: VecDeque::new(),
                 held: false,
             }),
             writer_error: Mutex::default(),
@@ -1186,6 +1321,16 @@ impl SessionJournal {
         state.held = true;
     }
 
+    /// Saves the session from now on, although it has no content yet: somebody
+    /// counts on finding it in the store.
+    pub fn save_held(&self) {
+        let mut state = self.lock();
+        state.held = false;
+        Self::emit_unwritten(&mut state);
+        drop(state);
+        self.conversion_changed.notify(usize::MAX);
+    }
+
     pub fn bind_writer(&self, writer: SessionWriter) -> Result<(), JournalError> {
         let mut state = self.lock();
         if state.session_id.is_some_and(|id| id != writer.session_id()) {
@@ -1195,6 +1340,11 @@ impl SessionJournal {
         state.writer.get_or_insert(writer);
         Self::emit_unwritten(&mut state);
         Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn record_call_for_test(&self, id: &str, op: CallOp<ToolOutput>) {
+        self.record_call(id, op);
     }
 
     #[doc(hidden)]
@@ -1214,7 +1364,18 @@ impl SessionJournal {
         self.lock().writer.is_some()
     }
 
+    /// Resolves once every change so far is saved, or with the error of a write that fails, also
+    /// while its retry waits.
     pub async fn flush(&self) -> Result<(), String> {
+        self.write_out(SessionWriter::drained).await
+    }
+
+    /// Like [`Self::flush`], but waits for the retries, and fails only once the writer gave up.
+    pub async fn settle(&self) -> Result<(), String> {
+        self.write_out(SessionWriter::mark).await
+    }
+
+    async fn write_out(&self, saved: fn(&SessionWriter) -> Receipt) -> Result<(), String> {
         if !self.persistent {
             return Ok(());
         }
@@ -1232,12 +1393,7 @@ impl SessionJournal {
                     .all(|entry| entry.snapshot.revision > target)
                 {
                     Self::emit_unwritten(&mut state);
-                    Some(
-                        state
-                            .writer
-                            .as_ref()
-                            .map(|writer| writer.append(Vec::new())),
-                    )
+                    Some(state.writer.as_ref().map(saved))
                 } else {
                     None
                 }
@@ -1300,29 +1456,70 @@ impl SessionJournal {
         }
     }
 
-    /// Keeps `draft` as the unsent prompt in the chat of `agent`. `None` is
-    /// the main chat, whose record names the root: a record without an agent
-    /// is how older builds wrote the one draft they had.
-    pub fn set_draft(&self, agent: Option<AgentId>, draft: Option<String>) {
-        let draft = draft.filter(|text| !text.is_empty());
+    /// Puts the draft {id} of one client in place of whichever there is in the
+    /// chat of {agent}, `None` for the main chat. {images} is `None` for those
+    /// that were given to {id} last, and never means the ones of another draft:
+    /// when they are not known any more, there are none.
+    pub fn set_draft(
+        &self,
+        id: MakimaId,
+        agent: Option<AgentId>,
+        text: Option<String>,
+        images: Option<Vec<serde_json::Value>>,
+    ) {
+        let text = text.filter(|text| !text.is_empty());
         let mut state = self.lock();
-        if state.ready.draft(agent) == draft.as_deref() {
+        let JournalState {
+            given_images: given,
+            ready,
+            ..
+        } = &mut *state;
+        let known = given.iter().position(|given| given.draft == id);
+        let known = known.and_then(|at| given.remove(at));
+        let images: Arc<[serde_json::Value]> = match images {
+            Some(images) => images.into(),
+            None => known.map_or_else(Arc::default, |known| known.images),
+        };
+        if !images.is_empty() {
+            // Whoever wrote the draft that a chat has goes on to count on them.
+            let is_current = |given: &GivenImages| {
+                let draft = ready.draft(given.agent);
+                draft.is_some_and(|draft| draft.images == given.images)
+            };
+            if given.len() >= MOST_GIVEN_IMAGES
+                && let Some(oldest) = given.iter().position(|given| !is_current(given))
+            {
+                given.remove(oldest);
+            }
+            given.push_back(GivenImages {
+                draft: id,
+                agent,
+                images: Arc::clone(&images),
+            });
+        }
+        let before = state.ready.draft(agent).cloned().unwrap_or_default();
+        let keeps_images = !images.is_empty() && before.images == images;
+        let changed = (!keeps_images).then_some(images);
+        let mut draft = before.clone();
+        draft.change(text.as_deref(), changed.clone());
+        if before == draft {
             return;
         }
         let snapshot = Arc::make_mut(&mut state.ready);
-        snapshot.update_draft(agent, draft.as_deref());
+        snapshot.update_draft(agent, text.as_deref(), changed.clone());
         snapshot.updated_at = now_epoch();
+        // The record of the main chat names the root: one without an agent is
+        // how older builds wrote the one draft they had.
         let agent = agent.or(snapshot.root);
-        if self.persistent {
-            match state.unwritten.last_mut() {
-                // Every keystroke changes the draft of a held session.
-                Some(SessionRecord::Draft { agent: held, text }) if *held == agent => *text = draft,
-                _ => state
-                    .unwritten
-                    .push(SessionRecord::Draft { agent, text: draft }),
-            }
-            Self::emit_unwritten(&mut state);
-        }
+        self.push_draft(
+            &mut state,
+            SessionRecord::Draft {
+                agent,
+                text,
+                images: changed.map(|images| images.to_vec()).unwrap_or_default(),
+                keeps_images,
+            },
+        );
     }
 
     pub fn usage(&self) -> SessionUsage {
@@ -1341,14 +1538,11 @@ impl SessionJournal {
         usage.tokens += tokens;
         add_cost(&mut usage.cost, cost);
         *usage.by_model.entry(model.clone()).or_default() += tokens.billed(cost);
-        if self.persistent {
-            let record = SessionRecord::Usage {
-                token_usage: usage.tokens,
-                usage_by_model: usage.by_model.clone(),
-            };
-            state.unwritten.push(record);
-            Self::emit_unwritten(&mut state);
-        }
+        let record = SessionRecord::Usage {
+            token_usage: usage.tokens,
+            usage_by_model: usage.by_model.clone(),
+        };
+        self.push_record(&mut state, record);
     }
 
     /// An id for a tool call that no other call of the session has, `id` itself
@@ -1402,17 +1596,13 @@ impl SessionJournal {
         snapshot.updated_at = now_epoch();
         let mut records = Vec::new();
         for op in ops {
-            if self.persistent {
-                let id = id.to_owned();
-                let d = op.clone();
-                records.push(SessionRecord::Call { id, d });
-            }
+            records.push(SessionRecord::Call {
+                id: id.to_owned(),
+                d: op.clone(),
+            });
             snapshot.calls.apply(id, op);
         }
-        if self.persistent {
-            state.unwritten.extend(records);
-            Self::emit_unwritten_by(&mut state, due);
-        }
+        self.push_records(&mut state, records, due);
     }
 
     pub fn record_post(&self, target: AgentId, post: Post) {
@@ -1431,10 +1621,14 @@ impl SessionJournal {
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.updated_at = now_epoch();
         Arc::make_mut(&mut snapshot.posts).push(stored.clone());
-        if self.persistent {
-            state.unwritten.push(SessionRecord::Post { d: stored });
-            Self::emit_unwritten(&mut state);
-        }
+        self.push_record(&mut state, SessionRecord::Post { d: stored });
+    }
+
+    /// Receives each history a compaction replaces from now on.
+    pub fn watch_compactions(&self) -> flume::Receiver<HistorySnapshot> {
+        let (watcher, dropped) = flume::unbounded();
+        self.lock().compaction_watchers.push(watcher);
+        dropped
     }
 
     pub fn projection(&self) -> Arc<SessionJournalSnapshot> {
@@ -1514,18 +1708,33 @@ impl SessionJournal {
             })
     }
 
+    /// Resolves once [`Self::persistence_error`] is not {known} any more.
+    /// Cancel-safe.
+    pub async fn persistence_error_changed(&self, known: Option<&str>) {
+        loop {
+            let changed = self.conversion_changed.listen();
+            if self.persistence_error().as_deref() != known {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     pub(crate) fn set_writer_error(&self, error: Option<String>) {
         *self.writer_error.lock_unpoisoned() = error;
+        self.conversion_changed.notify(usize::MAX);
     }
 
     pub fn set_checkpoint_error(&self, error: Option<String>) {
         self.lock().checkpoint_error = error;
+        self.conversion_changed.notify(usize::MAX);
     }
 
     /// Reports a turn that runs without its admission journaled, until that
     /// turn's terminal checkpoint saves it.
     pub(crate) fn set_admission_error(&self, agent: AgentId, turn: TurnId, error: String) {
         self.lock().admission_errors.insert((agent, turn), error);
+        self.conversion_changed.notify(usize::MAX);
     }
 
     /// Whether this turn's terminal record reached the published prefix.
@@ -1538,6 +1747,7 @@ impl SessionJournal {
 
     pub(crate) fn clear_admission_error(&self, agent: AgentId, turn: TurnId) {
         self.lock().admission_errors.remove(&(agent, turn));
+        self.conversion_changed.notify(usize::MAX);
     }
 
     pub(crate) fn listen_for_progress(&self) -> EventListener {
@@ -3007,6 +3217,7 @@ impl SessionJournal {
     }
 
     fn capture_unwritten(state: &mut JournalState) {
+        Self::feed_unwritten(state);
         for record in &state.unwritten[state.captured_unwritten.min(state.unwritten.len())..] {
             let records = match record {
                 SessionRecord::Group { records } => records.as_slice(),
@@ -3111,6 +3322,13 @@ impl SessionJournal {
                     d: message.clone(),
                 }));
             } else {
+                if history.compacted
+                    && let Some(dropped) = state.ready.histories.get(&agent)
+                {
+                    state
+                        .compaction_watchers
+                        .retain(|watcher| watcher.send(dropped.clone()).is_ok());
+                }
                 records.push(SessionRecord::Compaction {
                     agent,
                     messages: history.messages.as_ref().clone(),

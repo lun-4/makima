@@ -1,0 +1,28 @@
+{
+  "about": "what the agent writes shows as it comes, and its record takes the place of it",
+  "behaviour": ["live-1", "items-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "history", "agent": "CiM7WjYTqWDzhkpJRaNin", "compacted": false, "conversation": {"id": "CiM7WjbwiVLPeHKbwKeA4", "sent": 1}}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "text_delta", "text": "Hello "}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}
+    ]},
+    {"see": {"thread": {"live": {"text": "Hello "}}}},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal/saved", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ord": 9}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "text_delta", "text": "world"}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}
+    ]},
+    {"see": {"thread": {"live": {"text": "Hello world"}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "tool_pending", "id": "call_1", "name": "bash"}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}},
+    {"see": {"thread": {"live": {"text": "Hello world", "coming": ["bash"]}}}},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "usage", "token_usage": {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "usage_by_model": [{"provider": "mock", "id": "slow", "input": 1, "output": 1, "cache_creation": 0, "cache_read": 0}]}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7WjkcqCCZuW2CkA3AE", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "assistant", "content": [{"type": "text", "text": "Hello world"}, {"type": "tool_use", "id": "call_1", "name": "bash", "input": {"command": "echo one; echo two"}}]}}}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "turn_complete", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello world"}, {"type": "tool_use", "id": "call_1", "name": "bash", "input": {"command": "echo one; echo two"}}]}, "usage": {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "model": {"provider": "mock", "id": "slow"}, "context_size": 1, "context_window": 128000}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal/saved", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ord": 11}},
+      {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "tool_start", "id": "call_1", "tool": "bash", "summary": "echo one; echo two", "raw_input": {"command": "echo one; echo two"}}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}
+    ]},
+    {"see": {"thread": {"live": null, "items": [{"user": "a question for the model"}, {"agent": "Hello world"}, {"call": "call_1", "header": "echo one; echo two", "state": "running"}]}}}
+  ]
+}

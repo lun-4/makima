@@ -1,0 +1,16 @@
+{
+  "about": "a command that ran and failed says why, and does not come back",
+  "behaviour": ["slash-5"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "skip": true},
+    {"user": "send", "text": "/rename x"},
+    {"on": "thread", "expect": {"method": "_makima/commands/run", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "input": [{"type": "text", "text": "/rename x"}]}}, "as": "run"},
+    {"on": "thread", "expect": {"method": "_makima/session/sync", "params": {}}, "as": "sync"},
+    {"on": "thread", "answer": "sync", "result": null},
+    {"on": "thread", "answer": "run", "error": {"code": -32603, "message": "the name is taken"}},
+    {"see": {"notices": [{"text": {"has": "the name is taken"}, "is_error": true}]}},
+    {"see": {"thread": {"draft": {"text": ""}}}}
+  ]
+}
