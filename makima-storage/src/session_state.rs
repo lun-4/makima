@@ -46,8 +46,9 @@ impl StoredStateRecord {
 pub enum StateChange {
     InputHold {
         held: bool,
-        /// The hold keeps every origin waiting, not only the user's: a
-        /// child's unstarted turns held by a restart with continuation off.
+        /// The hold keeps every origin waiting, not only the user's: after a
+        /// stop, or a child's unstarted turns held by a restart with
+        /// continuation off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         every_origin: bool,
     },
@@ -644,6 +645,17 @@ impl StoredScopeState {
 
     pub fn holds_input(&self, origin: &StoredTurnOrigin) -> bool {
         self.input_held && (self.hold_every_origin || *origin == StoredTurnOrigin::User)
+    }
+
+    /// Whether the user stopped {turn} while it ran, and its end is not in the
+    /// log. A stop holds every turn that waits, and nothing starts under that
+    /// hold, so one without waiting input was running before.
+    pub fn was_stopped(&self, turn: &TurnId) -> bool {
+        self.input_held && self.hold_every_origin && !self.turn_inputs.contains_key(turn)
+    }
+
+    pub fn has_stopped_turn(&self) -> bool {
+        self.admitted.keys().any(|turn| self.was_stopped(turn))
     }
 
     /// Admits the messages again that joined {turn}, which ends before it took

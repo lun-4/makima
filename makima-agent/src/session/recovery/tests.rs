@@ -580,16 +580,29 @@ fn restart_policy_preserves_admissions_and_inflight_calls(continue_turns: bool) 
 #[test_case(true; "continuation_enabled")]
 fn recovery_preserves_held_user_admission(continue_turns: bool) {
     let (mut session, root, child, root_turn, child_turn) = fixture();
-    for agent in [root, child] {
-        session.push_state(StoredStateRecord {
-            seq: session.next_state_seq(),
-            agent: Some(agent),
-            generation: 0,
-            change: StateChange::InputHold {
+    for (agent, turn) in [(root, root_turn), (child, child_turn)] {
+        let changes = [
+            StateChange::TurnInput {
+                turn,
+                input: Some(json!({})),
+                promoted: None,
+                preambles: Vec::new(),
+                after_message: None,
+                policy_generation: None,
+            },
+            StateChange::InputHold {
                 held: true,
                 every_origin: agent == child,
             },
-        });
+        ];
+        for change in changes {
+            session.push_state(StoredStateRecord {
+                seq: session.next_state_seq(),
+                agent: Some(agent),
+                generation: 0,
+                change,
+            });
+        }
     }
     let candidate = RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap();
     let view = candidate.session().latest_state().unwrap();
@@ -846,6 +859,75 @@ fn recovery_terminalization_is_durable_and_idempotent() {
             recovered.session().subagent_messages()
         );
     });
+}
+
+/// The worker died before it saved the end of the turn. What waited behind it
+/// still waits, also where turns go on by themselves.
+#[test_case(false; "continuation_disabled")]
+#[test_case(true; "continuation_enabled")]
+fn a_turn_that_the_user_stopped_is_over_though_its_end_is_not_saved(continue_turns: bool) {
+    let (mut session, root, child, root_turn, child_turn) = fixture();
+    let mut waiting = Vec::new();
+    for agent in [root, child] {
+        let turn = TurnId::generate();
+        waiting.push((agent, turn));
+        let changes = [
+            StateChange::Admitted {
+                turn,
+                origin: StoredTurnOrigin::User,
+            },
+            StateChange::TurnInput {
+                turn,
+                input: Some(serde_json::to_value(AgentInput::new(DRAFT.into(), vec![])).unwrap()),
+                promoted: None,
+                preambles: Vec::new(),
+                after_message: None,
+                policy_generation: None,
+            },
+            StateChange::InputHold {
+                held: true,
+                every_origin: true,
+            },
+        ];
+        for change in changes {
+            session.push_state(StoredStateRecord {
+                seq: session.next_state_seq(),
+                agent: Some(agent),
+                generation: 0,
+                change,
+            });
+        }
+    }
+    let recovered = RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap();
+    let view = recovered.session.latest_state().unwrap();
+    for ((agent, waits), stopped) in waiting.into_iter().zip([root_turn, child_turn]) {
+        let scope = &view.scopes[&Some(agent)];
+        assert_eq!(scope.admitted.keys().collect::<Vec<_>>(), [&waits]);
+        assert!(scope.input_held && scope.hold_every_origin);
+        let (_, result) = scope.results.iter().find(|(id, _)| *id == stopped).unwrap();
+        assert_eq!(
+            result.outcome.status,
+            StoredTurnStatus::Cancelled {
+                reason: StoredCancellationReason::Interrupted
+            }
+        );
+    }
+    let calls_are_answered = |messages: &[Message]| {
+        let has = |wanted: fn(&ContentBlock) -> bool| {
+            messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(wanted)
+        };
+        !has(|block| matches!(block, ContentBlock::ToolUse { .. }))
+            || has(
+                |block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == TOOL),
+            )
+    };
+    assert!(calls_are_answered(recovered.session.messages()));
+    assert!(calls_are_answered(
+        &recovered.session.subagent_messages()[CHILD_KEY]
+    ));
 }
 
 #[test_case(false; "continuation_disabled")]

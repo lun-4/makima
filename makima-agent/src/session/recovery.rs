@@ -25,7 +25,7 @@ use makima_storage::{
     session_lock::SessionPublicationGuard, session_state::ParentLink, session_state::StateChange,
     session_state::StoredAgentLifecycle, session_state::StoredCallOp,
     session_state::StoredCancellationReason, session_state::StoredDelivery,
-    session_state::StoredDeliveryOp, session_state::StoredPayload,
+    session_state::StoredDeliveryOp, session_state::StoredPayload, session_state::StoredScopeState,
     session_state::StoredStateRecord, session_state::StoredTurnFailure,
     session_state::StoredTurnFailureKind, session_state::StoredTurnOrigin,
     session_state::StoredTurnOutcome, session_state::StoredTurnProvenance,
@@ -540,9 +540,13 @@ impl RecoveryCandidate {
             .chain(session.sequence_high_water())
             .max()
             .unwrap_or(0);
+        let goes_on = |agent: Option<AgentId>| {
+            let scope = view.scopes.get(&agent);
+            continue_turns && !scope.is_some_and(StoredScopeState::has_stopped_turn)
+        };
         let previous_epoch = session.history_snapshot().epoch;
         let covered = session.last_message_id();
-        let (history, closed) = if continue_turns {
+        let (history, closed) = if goes_on(session.root_agent_id()) {
             (session.history_snapshot(), Vec::new())
         } else {
             sanitize(session.history_snapshot())
@@ -594,17 +598,18 @@ impl RecoveryCandidate {
             let history = session.subagent_history_snapshot(&key).unwrap_or_default();
             let previous_epoch = history.epoch;
             let covered = session.chat_message_ids(Some(&key)).last().copied();
-            let (history, closed) = if continue_turns {
+            let agent = view
+                .agents
+                .values()
+                .find(|agent| agent.transcript_key == key);
+            let (history, closed) = if goes_on(agent.map(|agent| agent.id)) {
                 (history, Vec::new())
             } else {
                 sanitize(history)
             };
             close_calls(&mut session, closed, UNAVAILABLE_RESULT, &mut records);
             session.adopt_subagent_history(key.clone(), &history);
-            if let Some(agent) = view
-                .agents
-                .values()
-                .find(|agent| agent.transcript_key == key)
+            if let Some(agent) = agent
                 && history.epoch != previous_epoch
             {
                 let compaction = SessionRecord::Compaction {
@@ -644,7 +649,8 @@ impl RecoveryCandidate {
                 .filter(|record| record.parent.is_some());
             let mut hold = false;
             for (&turn, origin) in &scope.admitted {
-                if continue_turns || scope.holds_input(origin) {
+                let is_stopped = scope.was_stopped(&turn);
+                if !is_stopped && (continue_turns || scope.holds_input(origin)) {
                     continue;
                 }
                 if scope.turn_inputs.contains_key(&turn)
@@ -653,7 +659,7 @@ impl RecoveryCandidate {
                     hold = true;
                     continue;
                 }
-                let status = if child.is_some() {
+                let status = if child.is_some() && !is_stopped {
                     StoredTurnStatus::Failed {
                         failure: StoredTurnFailure {
                             kind: StoredTurnFailureKind::Internal,
