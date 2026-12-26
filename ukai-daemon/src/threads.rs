@@ -1177,10 +1177,14 @@ impl Threads {
                 let threads = self.clone();
                 smol::spawn(async move {
                     let _gate = thread.gate.lock().await;
-                    let Some(worker) = thread.running() else {
+                    // One that a signal reached first hung up, and is still saving.
+                    let worker = thread.worker.lock_unpoisoned().clone();
+                    let Some(worker) = worker else {
                         return;
                     };
-                    let working = thread.activity.is_working();
+                    let working = thread.activity.is_working()
+                        || thread.activity.cut_off().is_some()
+                        || thread.owned.lock_unpoisoned().is_given_up;
                     worker.stop().await;
                     if !working {
                         let _ = threads.rest(&thread).await;
