@@ -19,6 +19,7 @@ use tracing::warn;
 const CTL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// To look whether crossterm has anything that does not show on the terminal: a new size, or an event
 /// that it read before. It polls without a pause for as long as this.
+#[cfg(unix)]
 const GLANCE: Duration = Duration::from_micros(20);
 /// To read what is there. Only a part of an event takes that long.
 const READING: Duration = Duration::from_millis(1);
