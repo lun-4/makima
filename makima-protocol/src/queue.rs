@@ -98,6 +98,9 @@ pub enum QueueEntryKind {
         /// How many it has. They come along when it is removed.
         #[serde(default, skip_serializing_if = "is_zero")]
         images: usize,
+        /// Another agent or a plugin sent it, so it is nothing for the input.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_others: bool,
     },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]

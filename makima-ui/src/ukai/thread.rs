@@ -178,6 +178,8 @@ pub(super) struct Open {
     /// The last Enter that came too early for an answer, or when what was above the ask went. A
     /// terminal does not tell a held key from a new press.
     early_enter: Option<Instant>,
+    /// When Esc was pressed last, or something closed that it could be for.
+    escaped: Option<Instant>,
     status: Status,
     waiting: Waiting,
     draft: Draft,
@@ -295,6 +297,7 @@ impl Open {
             answers: Answers::default(),
             is_deferred: false,
             early_enter: None,
+            escaped: None,
             status: Status::default(),
             waiting: Waiting::default(),
             draft: Draft::default(),
@@ -853,6 +856,16 @@ impl Open {
         }
     }
 
+    /// From now on an Esc stops the agent only after a moment.
+    pub(super) fn pause_escape(&mut self) {
+        self.escaped = Some(Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_escaped(&mut self, at: Option<Instant>) {
+        self.escaped = at;
+    }
+
     /// From now on an Enter answers only after a moment.
     pub(super) fn pause_enter(&mut self) {
         self.early_enter = Some(Instant::now());
@@ -954,6 +967,10 @@ impl Open {
 
     fn handle_key(&mut self, key: KeyEvent) {
         self.selection = None;
+        let is_again = key.code == KeyCode::Esc && {
+            let before = self.escaped.replace(Instant::now());
+            before.is_some_and(|at| at.elapsed() < MOMENT)
+        };
         if key::LEAVE_THREAD.matches(key) {
             return self.wants.push(Want::Leave);
         }
@@ -1005,7 +1022,10 @@ impl Open {
         if let Some(id) = self.queue_focus.clone() {
             return self.queue_key(key, id);
         }
-        self.own_key(key);
+        // The one before it had something else to close, or this one is held.
+        if !(is_again && self.status.is_working) {
+            self.own_key(key);
+        }
     }
 
     fn tell_windows(&mut self) {
@@ -1208,7 +1228,7 @@ impl Open {
         }
         match key.code {
             KeyCode::Tab => self.next_mode(),
-            KeyCode::Esc if is_working => self.act(ThreadAction::Stop),
+            KeyCode::Esc if is_working => self.act(ThreadAction::Escape),
             KeyCode::Esc => self.go_back(),
             KeyCode::Up | KeyCode::Down if key.modifiers.is_empty() => {
                 let is_older = key.code == KeyCode::Up;

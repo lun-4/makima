@@ -6,7 +6,9 @@ use std::sync::{Arc, Weak};
 use makima_domain::id::MakimaId;
 use makima_providers::{ImageSource, Message};
 
-use super::{ActorInner, ActorLifecycle, EffectiveAgentConfig, TurnProvenance, TurnTicket};
+use super::{
+    ActorInner, ActorLifecycle, EffectiveAgentConfig, TurnOrigin, TurnProvenance, TurnTicket,
+};
 use crate::{AgentId, AgentInput, CurrentManagedTurn, TurnId};
 
 /// Safe-boundary input source. All methods are synchronous: draining observations
@@ -77,6 +79,18 @@ pub struct PendingSubmission {
     pub text: String,
     pub images: Vec<ImageSource>,
     pub already_displayed: bool,
+    /// Who sent it. A message that joined a turn before a restart does not say.
+    pub origin: Option<TurnOrigin>,
+}
+
+impl PendingSubmission {
+    /// Whether the user gets it back when it is thrown away, also if nobody
+    /// knows whose it is.
+    pub fn is_users(&self) -> bool {
+        self.origin
+            .as_ref()
+            .is_none_or(|origin| *origin == TurnOrigin::User)
+    }
 }
 
 pub(super) struct InstructionEntry {

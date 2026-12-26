@@ -316,6 +316,7 @@ pub enum ThreadAction {
     },
     Compose(ComposeAction),
     Stop,
+    Escape,
     StopAsker {
         ask: String,
     },

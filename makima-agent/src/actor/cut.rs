@@ -5,6 +5,7 @@ use super::calls::change;
 use super::delivery::{ChildDelivery, DeliveryEvent, DeliveryStatus};
 use super::finalize::{cancelled_outcome, finalize_turn, terminalize_work};
 use super::history_edit::HistoryEditWork;
+use super::inbox::{PendingQueueEntry, PendingSubmission};
 use super::state::{ActorOperation, ActorState};
 #[cfg(debug_assertions)]
 use super::test_support::ActorCheckpoint;
@@ -33,6 +34,9 @@ pub(crate) struct ActorCloseCut {
 pub(crate) struct LocalCancellationCut {
     pub(crate) turn_id: Option<TurnId>,
     pub(crate) fence: u64,
+    /// Messages of the user that were thrown away and whose sender is not here
+    /// to hear of it.
+    pub(crate) unheard: Vec<PendingSubmission>,
     pub(super) deferred: Vec<ActorOperation>,
     pub(super) drained: Vec<ActorWork>,
 }
@@ -150,6 +154,22 @@ impl AgentActorHandle {
         }
     }
 
+    /// Messages of the user that wait and that no sender waits for.
+    fn unheard(&self, state: &ActorState) -> Vec<PendingSubmission> {
+        let messages = self.queue_of(state).into_iter();
+        let messages = messages.filter_map(|entry| match entry {
+            PendingQueueEntry::Message(message) => Some(message),
+            PendingQueueEntry::Compact { .. } => None,
+        });
+        let is_unheard = |message: &PendingSubmission| {
+            let inbox = state.instructions.get(&message.turn_id);
+            message.is_users()
+                && !message.already_displayed
+                && !inbox.is_some_and(|inbox| inbox.ticket.is_awaited(message.id))
+        };
+        messages.filter(is_unheard).collect()
+    }
+
     /// The turn that the runner has.
     fn mark_cancelled(state: &mut ActorState) -> Option<TurnId> {
         let turn_id = state
@@ -200,6 +220,7 @@ impl AgentActorHandle {
         state: &mut ActorState,
         displayed: u64,
     ) -> LocalCancellationCut {
+        let mut unheard = self.unheard(state);
         state.end_cancelled_calls();
         state.stop_tools("cancelled");
         state.cancel_prepared_where(|turn| turn.is_some());
@@ -239,8 +260,11 @@ impl AgentActorHandle {
                 self.mark_dropped(admission.turn_id);
             }
         }
+        let kept: HashSet<_> = self.unheard(state).iter().map(|it| it.id).collect();
+        unheard.retain(|message| !kept.contains(&message.id));
         drive_operations(&self.inner, state);
         LocalCancellationCut {
+            unheard,
             turn_id,
             fence: state.reserve_presentation(displayed),
             deferred,

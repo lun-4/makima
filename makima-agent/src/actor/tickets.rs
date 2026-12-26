@@ -148,6 +148,18 @@ pub struct TurnTicket {
     provenance: TurnProvenance,
 }
 
+pub struct AwaitedMessage {
+    shared: Arc<Shared>,
+    message: SubmissionId,
+}
+
+impl Drop for AwaitedMessage {
+    fn drop(&mut self) {
+        let mut awaited = self.shared.awaited.lock_unpoisoned();
+        awaited.retain(|message| *message != self.message);
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     outcome: Mutex<Option<TurnOutcome>>,
@@ -156,6 +168,8 @@ struct Shared {
     taken_out: Mutex<Vec<SubmissionId>>,
     /// Messages that a stop threw out of this turn, which goes on.
     dropped_alone: Mutex<Vec<SubmissionId>>,
+    /// Messages whose senders hear how they end.
+    awaited: Mutex<Vec<SubmissionId>>,
     /// Input that did not come from the user joined this turn.
     joined_by_others: AtomicBool,
     /// A message joined this turn while it was live, so its sender waits for
@@ -241,6 +255,19 @@ impl TurnTicket {
 
     pub fn turn_id(&self) -> TurnId {
         self.turn_id
+    }
+
+    /// Whoever holds it tells the sender of {message} what became of it.
+    pub fn await_message(&self, message: SubmissionId) -> AwaitedMessage {
+        self.shared.awaited.lock_unpoisoned().push(message);
+        AwaitedMessage {
+            shared: Arc::clone(&self.shared),
+            message,
+        }
+    }
+
+    pub(super) fn is_awaited(&self, message: SubmissionId) -> bool {
+        self.shared.awaited.lock_unpoisoned().contains(&message)
     }
 
     /// Before it is resolved.

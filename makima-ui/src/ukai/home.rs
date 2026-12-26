@@ -557,12 +557,20 @@ impl Home {
             && let Some(above) = self.above.take()
         {
             self.held.push_front(above);
+            if let Some(thread) = &mut self.thread {
+                thread.pause_escape();
+            }
         }
     }
 
     #[cfg(test)]
     pub(super) fn set_early_enter(&mut self, at: Option<Instant>) {
         self.thread.as_mut().unwrap().set_early_enter(at);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_escaped(&mut self, at: Option<Instant>) {
+        self.thread.as_mut().unwrap().set_escaped(at);
     }
 
     #[cfg(test)]
@@ -1282,6 +1290,7 @@ impl Home {
             && let Some(thread) = &mut self.thread
         {
             thread.pause_enter();
+            thread.pause_escape();
             self.box_closed = Some(Instant::now());
         }
         // What opened just now is what the user asked for.

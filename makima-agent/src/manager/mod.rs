@@ -41,10 +41,10 @@ pub(crate) use work::{WorkAdmission, WorkLedger, WorkReservation};
 pub use manager_error::{ManagerError, ReactivationError, SubmitError, WakeError};
 pub use types::{
     AgentIncarnation, AgentInputState, AgentLimits, AgentMetadata, AgentNodeSnapshot, AgentRef,
-    AgentResidency, CurrentManagedTurn, GraphLifecycle, ManagedCompactionWait, ManagedPromptWait,
-    ManagedWait, PromptWaitError, ReactivationInput, ResidentAgent, ResidentInitialization,
-    ResidentInitializer, RetainedTurn, ShutdownReport, SpawnPublication, SpawnRestoration,
-    SubmitOptions, TurnPermitLease, UsageLedger,
+    AgentResidency, CurrentManagedTurn, GraphLifecycle, LocalCancel, ManagedCompactionWait,
+    ManagedPromptWait, ManagedWait, PromptWaitError, ReactivationInput, ResidentAgent,
+    ResidentInitialization, ResidentInitializer, RetainedTurn, ShutdownReport, SpawnPublication,
+    SpawnRestoration, SubmitOptions, TurnPermitLease, UsageLedger,
 };
 
 use makima_domain::LockExt;

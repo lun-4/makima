@@ -28,6 +28,7 @@ use serde_json::{Value, to_value};
 
 use super::convert::input::wire_prompt;
 use super::encode_notification;
+use super::session::Removed;
 
 pub struct Prompt {
     pub agent: AgentId,
@@ -360,18 +361,29 @@ impl OpenCalls {
         }
     }
 
-    pub(super) fn cancelled(&mut self, cancelled: Cancelled) {
+    /// Gives what ended with it and nobody else hears of, if this client asked
+    /// for it.
+    pub(super) fn cancelled(&mut self, cancelled: Cancelled) -> Vec<DroppedPrompt> {
         let waiting = self
             .cancels
             .iter()
             .position(|(agent, _)| *agent == cancelled.agent);
-        if let Some(index) = waiting {
-            let (_, reply) = self.cancels.remove(index);
-            let _ = reply.send(match cancelled.outcome {
-                CancelOutcome::Fence(fence) => Ok(fence),
-                CancelOutcome::Refused(error) => Err(error),
-            });
-        }
+        let Some(index) = waiting else {
+            return Vec::new();
+        };
+        let (agent, reply) = self.cancels.remove(index);
+        let _ = reply.send(match cancelled.outcome {
+            CancelOutcome::Fence(fence) => Ok(fence),
+            CancelOutcome::Refused(error) => Err(error),
+        });
+        let dropped = cancelled.dropped.into_iter();
+        let dropped = dropped.filter_map(Removed::from_wire);
+        let dropped = dropped.map(|Removed { text, images }| DroppedPrompt {
+            agent,
+            text,
+            images,
+        });
+        dropped.collect()
     }
 
     /// The end of a turn says nothing that its events did not, unless its

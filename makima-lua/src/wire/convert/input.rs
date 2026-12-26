@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use makima_agent::actor::{ActorInput, TurnOrigin};
+use makima_agent::actor::{ActorInput, AwaitedMessage, TurnOrigin};
 use makima_agent::manager::{AgentIncarnation, AgentInputState};
 use makima_agent::{
     ActorStatus, AgentId, AgentInput, DoneReason, GraphLifecycle, ImageMediaType, ImageSource,
@@ -122,6 +122,7 @@ fn wire_entry(entry: PendingQueueEntry) -> QueueEntry {
 
 fn wire_message(message: PendingSubmission) -> QueueEntry {
     let SubmissionId(id) = message.id;
+    let by_others = !message.is_users();
     QueueEntry {
         id: QueueEntryId::Submission(id),
         kind: QueueEntryKind::Message {
@@ -129,6 +130,7 @@ fn wire_message(message: PendingSubmission) -> QueueEntry {
             text: message.text,
             already_displayed: message.already_displayed,
             images: message.images.len(),
+            by_others,
         },
         goes_in: None,
     }
@@ -255,6 +257,7 @@ pub(in crate::wire) fn turn_origin(origin: PromptOrigin) -> TurnOrigin {
 pub(in crate::wire) async fn prompt_result(
     ticket: &TurnTicket,
     message: SubmissionId,
+    _awaited: AwaitedMessage,
 ) -> Result<PromptResult, RpcError> {
     let stop_reason = match ticket.wait_for(message).await {
         None | Some(TurnOutcome::Cancelled { .. }) => StopReason::Cancelled,

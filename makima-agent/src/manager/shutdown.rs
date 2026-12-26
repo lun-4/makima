@@ -1,7 +1,7 @@
 use super::manager_error::ManagerError;
 #[cfg(debug_assertions)]
 use super::test_support::ManagerCheckpoint;
-use super::types::{AgentIncarnation, AgentResidency, GraphLifecycle, ShutdownReport};
+use super::types::{AgentIncarnation, AgentResidency, GraphLifecycle, LocalCancel, ShutdownReport};
 use super::work::WorkLedger;
 use super::{
     AgentManagerHandle, CapturedNodeSnapshot, DeliveryWork, GraphState, Node,
@@ -20,6 +20,7 @@ use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredCallOp, StoredDeliveryOp,
 };
 use std::collections::HashSet;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -42,11 +43,26 @@ impl AgentManagerHandle {
         agent_id: AgentId,
         displayed: u64,
     ) -> Result<(Option<TurnId>, u64), ManagerError> {
-        let (actor, cut) = self.cut_local(agent_id, |actor, state| {
+        let cancelled = self.cancel_by_user(agent_id, displayed)?;
+        Ok((cancelled.turn_id, cancelled.fence))
+    }
+
+    /// As [`Self::local_cancel`], for somebody who gives back what nobody else
+    /// hears of.
+    pub fn cancel_by_user(
+        &self,
+        agent_id: AgentId,
+        displayed: u64,
+    ) -> Result<LocalCancel, ManagerError> {
+        let (actor, mut cut) = self.cut_local(agent_id, |actor, state| {
             let cut = actor.capture_local_cancel(state, displayed);
             (cut.turn_id, cut)
         })?;
-        let captured = (cut.turn_id, cut.fence);
+        let captured = LocalCancel {
+            turn_id: cut.turn_id,
+            fence: cut.fence,
+            unheard: mem::take(&mut cut.unheard),
+        };
         actor.settle_local_cancel(cut);
         Ok(captured)
     }

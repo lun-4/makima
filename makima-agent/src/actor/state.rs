@@ -370,6 +370,7 @@ impl ActorState {
         turn_id: TurnId,
         input: &AgentInput,
         presentation: SubmissionPresentation,
+        origin: Option<TurnOrigin>,
     ) -> PendingSubmission {
         self.next_submission_id += 1;
         PendingSubmission {
@@ -382,6 +383,7 @@ impl ActorState {
             // message of its own to show.
             already_displayed: presentation.already_displayed
                 || (input.message.trim().is_empty() && input.images.is_empty()),
+            origin,
         }
     }
 

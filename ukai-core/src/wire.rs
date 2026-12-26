@@ -1119,6 +1119,7 @@ tagged! {
             text: String,
             is_displayed = "already_displayed": bool = default,
             images: u32 = default,
+            by_others: bool = default,
             goes_in: Option<String>,
         },
         "compact" => Compaction { id: Raw, instructions: Option<String>, goes_in: Option<String> },
@@ -2879,6 +2880,7 @@ mod tests {
             text: NAME.to_owned(),
             already_displayed: true,
             images: 2,
+            by_others: true,
         };
         let instructions = Some(MESSAGE.to_owned());
         let written = input::InputState {
@@ -2908,6 +2910,7 @@ mod tests {
                     text: NAME.to_owned(),
                     is_displayed: true,
                     images: 2,
+                    by_others: true,
                     goes_in: Some("next_step".to_owned()),
                 },
                 Queueing::Compaction {
@@ -2972,6 +2975,7 @@ mod tests {
                 session_id: String::new(),
                 agent: AGENT.parse().unwrap(),
                 outcome,
+                dropped: Vec::new(),
             };
             let expected = Stopped {
                 agent: AGENT.to_owned(),

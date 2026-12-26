@@ -85,7 +85,8 @@ pub use actor_error::ActorError;
 pub use inbox::{PendingQueueEntry, PendingSubmission, SubmissionId};
 pub use queue::{ActorQueue, InterruptQueue, QueueProjection};
 pub use tickets::{
-    CompactionHandle, TurnOrigin, TurnOutput, TurnProvenance, TurnResult, TurnTicket,
+    AwaitedMessage, CompactionHandle, TurnOrigin, TurnOutput, TurnProvenance, TurnResult,
+    TurnTicket,
 };
 
 const TERMINAL_CHECKPOINT_PANICKED: &str = "terminal checkpoint callback panicked";
@@ -608,7 +609,7 @@ impl ActorInner {
         let (dropped, kept): (VecDeque<_>, _) = inbox
             .pending
             .drain(..)
-            .partition(|entry| entry.provenance.origin == TurnOrigin::User);
+            .partition(|entry| entry.presentation.is_users());
         inbox.pending = kept;
         for entry in &dropped {
             inbox.ticket.drop_message(entry.presentation.id);
@@ -1176,8 +1177,9 @@ fn materialize(
                 .get(&ticket.turn_id())
                 .is_some_and(|inbox| inbox.initial.is_none())
             {
+                let origin = Some(ticket.provenance().origin.clone());
                 let presentation =
-                    state.pending_submission(ticket.turn_id(), &input, Default::default());
+                    state.pending_submission(ticket.turn_id(), &input, Default::default(), origin);
                 state
                     .instructions
                     .get_mut(&ticket.turn_id())
@@ -1575,12 +1577,13 @@ impl AgentActorHandle {
                     .unwrap_or_else(|| AgentInput::new(String::new(), Vec::new()));
                 inbox.batchable = crate::batchable(&input);
                 if queued || state.input_held {
+                    let origin = Some(ticket.provenance().origin.clone());
                     inbox.initial =
-                        Some(state.pending_submission(turn_id, &input, Default::default()));
+                        Some(state.pending_submission(turn_id, &input, Default::default(), origin));
                 }
                 for (id, input) in admission.joined {
                     let presentation =
-                        state.pending_submission(turn_id, &input, Default::default());
+                        state.pending_submission(turn_id, &input, Default::default(), None);
                     let bytes = submission_bytes(&input).unwrap_or(MAX_PENDING_INSTRUCTION_BYTES);
                     // The record does not say who sent the input.
                     let provenance = TurnProvenance::default();
@@ -2418,6 +2421,7 @@ impl AgentActorHandle {
                     target,
                     &input,
                     options.presentation.settled(starting),
+                    Some(options.provenance.origin.clone()),
                 );
                 let inbox = state
                     .instructions
@@ -2477,7 +2481,8 @@ impl AgentActorHandle {
             inbox.operation = id;
             inbox.batchable = batchable;
             inbox.preambles = preambles;
-            let presentation = state.pending_submission(turn_id, &input, shown);
+            let origin = Some(ticket.provenance().origin.clone());
+            let presentation = state.pending_submission(turn_id, &input, shown, origin);
             let message = presentation.id;
             inbox.initial = Some(presentation);
             state.delivery_suspended = false;
@@ -2574,7 +2579,8 @@ impl AgentActorHandle {
             },
             presentation_id,
         );
-        let presentation = state.pending_submission(turn_id, &input, shown);
+        let origin = Some(ticket.provenance().origin.clone());
+        let presentation = state.pending_submission(turn_id, &input, shown, origin);
         let message = presentation.id;
         if let Some(inbox) = state.instructions.get_mut(&turn_id) {
             let follow_up = matches!(options.when, SubmitWhen::After { .. });

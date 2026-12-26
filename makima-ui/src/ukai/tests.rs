@@ -1073,6 +1073,28 @@ fn deleting_goes_on_with_the_next_message() {
     ));
 }
 
+/// The same key closes the search, and is pressed twice or held a little too long.
+#[test]
+fn an_escape_that_closes_something_else_does_not_stop_the_agent() {
+    let mut screen = opened();
+    let is_working = true;
+    screen.part(ThreadPart::Status(Status {
+        is_working,
+        failure: None,
+    }));
+    let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(search));
+    screen.key(KeyCode::Esc);
+    let long_ago = Instant::now() - view::MOMENT;
+    let not_yet = Instant::now() + Duration::from_secs(3_600);
+    screen.home.set_escaped(Some(not_yet));
+    screen.key(KeyCode::Esc);
+    assert!(!screen.told().contains(&ThreadAction::Escape));
+    screen.home.set_escaped(Some(long_ago));
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [ThreadAction::Escape]);
+}
+
 /// The first key would otherwise leave a thread that works.
 #[test_case(true, ThreadAction::Stop, 1 ; "that works")]
 #[test_case(false, ThreadAction::Stop, 0 ; "that rests")]

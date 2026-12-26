@@ -147,6 +147,9 @@ pub enum ThreadAction {
     Compose(ComposeAction),
     /// End the turn. What waits comes back into the field.
     Stop,
+    /// The same with Escape in the field, which may have been meant for something that came up or
+    /// went right before. Then it does nothing.
+    Escape,
     /// End the turn of the agent that asks this, whichever is on screen.
     StopAsker {
         ask: String,

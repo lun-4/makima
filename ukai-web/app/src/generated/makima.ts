@@ -382,7 +382,7 @@ export type AdmissionOutcome =
 
 export type Admission = { presentation: number; starting: boolean };
 
-export type Cancelled = { session_id: string; agent: AgentId; outcome: CancelOutcome };
+export type Cancelled = { session_id: string; agent: AgentId; outcome: CancelOutcome; dropped?: Array<QueueRemoveResult> };
 
 export type CancelOutcome =
   | { fence: number }
@@ -809,7 +809,7 @@ export type QueueEntryId =
   | { operation: number };
 
 export type QueueEntryKind =
-  | { type: "message"; turn_id: TurnId; text: string; already_displayed?: boolean; images?: number }
+  | { type: "message"; turn_id: TurnId; text: string; already_displayed?: boolean; images?: number; by_others?: boolean }
   | { type: "compact"; instructions?: string };
 
 export type QueueRemoveParams = { session_id: string; agent: AgentId; id: QueueEntryId };

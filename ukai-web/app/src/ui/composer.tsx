@@ -2,6 +2,7 @@ import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useEffect, use
 import type { Attached, ComposeAction } from "../generated/core.ts";
 import { PICTURES } from "../pictures.ts";
 import type { Here } from "./thread.tsx";
+import { isEscapeOfItsOwn } from "./escape.ts";
 import { TextField, isInEndRow, isTouch } from "./field.tsx";
 import { Completions, useChoices } from "./parts.tsx";
 import { usePicture, useShell } from "./use.ts";
@@ -48,7 +49,7 @@ export function Composer({ here }: { here: Here }) {
         return true;
       }
       if (event.key === "Escape" && is_working) {
-        tell("stop");
+        if (isEscapeOfItsOwn()) tell("escape");
         return true;
       }
       // Within a message of many rows, the arrows move between those first.

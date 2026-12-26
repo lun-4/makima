@@ -10,7 +10,7 @@ use std::time::Instant;
 use futures_lite::future::or;
 use makima_agent::actor::{ActorCheckpoint, ActorHistory, ConfigChange, ToolLifecycleTrigger};
 use makima_agent::journal::Draft;
-use makima_agent::manager::{ResidentAgent, SpawnPublication, SpawnRestoration};
+use makima_agent::manager::{ResidentAgent, SpawnPublication, SpawnRestoration, SubmitOptions};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::plan_state;
 use makima_agent::session::{AnswerRouter, SessionEventPump};
@@ -22,16 +22,17 @@ use makima_agent::{
     ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentActorHandle, AgentEvent, AgentId,
     AgentInput, AgentLimits, AgentManagerHandle, AgentMode, AgentRef, BackendResult, CancelToken,
     CompactionOutcome, DoneReason, EffectiveAgentConfig, Envelope, ImageMediaType, ImageSource,
-    ModeId, ModeRegistry, RunSettings, SessionMailbox, SubagentInfo, TurnContext, TurnFailure,
-    TurnFailureKind, TurnOutcome, WorkKind,
+    ModeId, ModeRegistry, RunSettings, SessionMailbox, SubagentInfo, SubmitWhen,
+    TurnAdmissionOptions, TurnContext, TurnFailure, TurnFailureKind, TurnOrigin, TurnOutcome,
+    TurnProvenance, WorkKind,
 };
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
 use makima_protocol::method::{
-    HELLO, METHODS, QUEUE_REMOVE, Route, SESSION_ADMITTED, SESSION_EVENT, SESSION_INPUT, SUBSCRIBE,
-    TOOL_BUF_RESYNC,
+    HELLO, METHODS, QUEUE_REMOVE, Route, SESSION_ADMITTED, SESSION_CANCELLED, SESSION_EVENT,
+    SESSION_INPUT, SUBSCRIBE, TOOL_BUF_RESYNC,
 };
 use makima_protocol::queue::{QueueEntryId, QueueRemoveParams};
 use makima_protocol::rpc::{METHOD_NOT_FOUND, Notification, Outcome, RequestId};
@@ -1361,6 +1362,54 @@ fn a_prompt_that_a_stop_throws_away_says_so(when: &str) {
             (3, cancelled(json!({ "dropped": true })))
         ]
     );
+}
+
+/// Its sender left, as a phone does, so whoever stops the agent gets it. What another agent sent is
+/// not for the user, and what a sender waits for comes back there.
+#[test_case(SubmitWhen::Queue ; "that_waits_for_the_next_turn")]
+#[test_case(SubmitWhen::Join ; "that_joined_the_turn")]
+fn whoever_stops_gets_what_nobody_else_hears_of(when: SubmitWhen) {
+    const BY_OTHERS: &str = "from another agent";
+    const HEARD: &str = "its sender is here";
+    let fixture = Fixture::new(false);
+    let (_stream, raw) = flume::unbounded();
+    let lines = Lines::follow(source(&fixture.root, raw));
+    let prompt = |id: i64, text: &str| {
+        let content = json!([{ "type": "text", "text": text }]);
+        let meta = json!({ "when": "queue" });
+        let params = json!({ "sessionId": SESSION, "prompt": content, "_meta": meta });
+        lines
+            .client
+            .send(request(id, SESSION_PROMPT, params))
+            .unwrap();
+        lines.notified(SESSION_ADMITTED);
+    };
+    prompt(2, FIRST);
+    fixture.running(FIRST);
+    for (text, origin) in [(SECOND, TurnOrigin::User), (BY_OTHERS, TurnOrigin::Plugin)] {
+        let admission = TurnAdmissionOptions {
+            when: when.clone(),
+            provenance: TurnProvenance {
+                origin,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let options = SubmitOptions {
+            admission,
+            ..Default::default()
+        };
+        let input = AgentInput::new(text.to_owned(), Vec::new());
+        fixture.root.admit(input, options).unwrap();
+    }
+    prompt(3, HEARD);
+    let params = json!({ "sessionId": SESSION });
+    let cancel = json!({ "jsonrpc": "2.0", "method": SESSION_CANCEL, "params": params });
+    lines.client.send(cancel.to_string()).unwrap();
+    let (_, cancelled) = lines.notified(SESSION_CANCELLED);
+    let dropped = cancelled["dropped"].as_array().unwrap().iter();
+    let dropped: Vec<_> = dropped.map(|it| &it["removed"]["text"]).collect();
+    assert_eq!(dropped, [SECOND]);
 }
 
 /// Two messages wait for one turn. Whoever took one of them out has it, so its

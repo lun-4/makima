@@ -11,6 +11,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use futures_lite::future::{or, pending};
 use makima_agent::actor::{ConfigCommit, PendingQueueEntry};
 use makima_agent::input_watch::{InputMarks, InputWatch};
+use makima_agent::manager::LocalCancel;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::plan_state;
 use makima_agent::rewind::{RewindError, RewindGuard, RewindOutcome, RewindTargetId};
@@ -921,15 +922,23 @@ impl SessionInput {
                     meta: CancelMeta { agent, displayed },
                 } = read::<SESSION_CANCEL>(params)?;
                 let agent = agent.unwrap_or_else(|| self.root.id());
-                let outcome = match self.root.manager().local_cancel(agent, displayed) {
-                    Ok((_, fence)) => CancelOutcome::Fence(fence),
-                    Err(error) => CancelOutcome::Refused(error.to_string()),
+                let (outcome, dropped) = match self.root.manager().cancel_by_user(agent, displayed)
+                {
+                    Ok(LocalCancel { fence, unheard, .. }) => {
+                        let dropped = unheard.into_iter().map(PendingQueueEntry::Message);
+                        (
+                            CancelOutcome::Fence(fence),
+                            dropped.map(wire_removed).collect(),
+                        )
+                    }
+                    Err(error) => (CancelOutcome::Refused(error.to_string()), Vec::new()),
                 };
                 self.push_changes(ready)?;
                 ready.push_back(notice::<SESSION_CANCELLED>(&Cancelled {
                     session_id: self.session_id.clone(),
                     agent,
                     outcome,
+                    dropped,
                 })?);
             }
             LOGIN => self.log_in(read::<LOGIN>(params)?),
@@ -1051,8 +1060,9 @@ impl SessionInput {
                 starting,
             }) => {
                 let id = id.clone();
+                let awaited = ticket.await_message(message);
                 self.answer_later(async move {
-                    match prompt_result(&ticket, message).await {
+                    match prompt_result(&ticket, message, awaited).await {
                         Ok(result) => encode_result(id, &result),
                         Err(error) => encode_error(id, error),
                     }

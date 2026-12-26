@@ -8,8 +8,8 @@ use futures_lite::future::or;
 use makima_storage::session_state::{StoredAgentConfig, StoredAgentRecord, StoredAgentSpec};
 
 use crate::actor::{
-    ActorInput, Admission, CompactionHandle, EffectiveAgentConfig, TranscriptRequest,
-    TranscriptSnapshot, TurnAdmissionOptions,
+    ActorInput, Admission, CompactionHandle, EffectiveAgentConfig, PendingSubmission,
+    TranscriptRequest, TranscriptSnapshot, TurnAdmissionOptions,
 };
 use crate::agent::compaction::CompactionOutcome;
 use crate::state::StateAccess;
@@ -316,6 +316,16 @@ impl AgentRef {
     pub fn close_subtree(&self) -> Result<(), super::ManagerError> {
         self.manager.close_subtree(self.agent_id)
     }
+}
+
+/// What a cancel by the user did.
+pub struct LocalCancel {
+    pub turn_id: Option<TurnId>,
+    /// Events up to this presentation belong to what was cancelled.
+    pub fence: u64,
+    /// Messages of the user that it threw away and whose senders are not here to
+    /// hear of it.
+    pub unheard: Vec<PendingSubmission>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

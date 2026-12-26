@@ -270,13 +270,17 @@ impl Queue {
         queued.map(|queued| queued.id)
     }
 
-    /// The messages that a stop would throw away, in their order.
+    /// The messages of the user that a stop would throw away, in their order.
     pub(crate) fn messages(&self, agent: &str) -> Vec<(Raw, Waits)> {
         let entries = self.standings.get(agent).into_iter();
         let entries = entries.flat_map(|standing| &standing.queue);
         let messages = entries.filter_map(|entry| match entry {
-            Queueing::Message { id, .. } => Some((id.clone(), entry.waits())),
-            Queueing::Compaction { .. } | Queueing::Unknown => None,
+            Queueing::Message {
+                id,
+                by_others: false,
+                ..
+            } => Some((id.clone(), entry.waits())),
+            Queueing::Message { .. } | Queueing::Compaction { .. } | Queueing::Unknown => None,
         });
         messages.collect()
     }

@@ -383,6 +383,7 @@ impl TurnInbox for FinishRaceInbox {
                     text: input.message.clone(),
                     images: input.images.clone(),
                     already_displayed: true,
+                    origin: None,
                 };
                 (presentation, input)
             })
@@ -487,6 +488,7 @@ fn input_gate_precedes_consumption(joined: bool) {
                 text: input.message,
                 images: input.images,
                 already_displayed: false,
+                origin: None,
             })
         }
         fn drain_instructions(&self) -> Vec<AgentInput> {
@@ -829,6 +831,7 @@ fn steering_capture_freshness(observation_only: bool) {
                         text: input.message.clone(),
                         images: input.images.clone(),
                         already_displayed: true,
+                        origin: None,
                     };
                     (presentation, input)
                 })

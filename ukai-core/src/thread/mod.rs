@@ -1390,7 +1390,8 @@ impl Thread {
                 answer_picture(turn, question, picture);
             }
             ThreadAction::Compose(act) => self.compose(turn, composer, act),
-            ThreadAction::Stop => {
+            ThreadAction::Escape if !self.attention.takes_escape(turn.now) => {}
+            ThreadAction::Stop | ThreadAction::Escape => {
                 if let Some(agent) = self.agent() {
                     self.stop(turn, composer, &agent);
                 }

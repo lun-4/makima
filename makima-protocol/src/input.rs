@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::queue::QueueEntry;
+use crate::queue::QueueRemoveResult;
 use crate::rpc::RequestId;
 
 /// Sent for each agent after a subscription, then whenever it changed, before
@@ -105,6 +106,10 @@ pub struct Cancelled {
     pub session_id: String,
     pub agent: AgentId,
     pub outcome: CancelOutcome,
+    /// Messages of the user that ended with it and whose sender is not there any
+    /// more, for whoever cancelled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<QueueRemoveResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

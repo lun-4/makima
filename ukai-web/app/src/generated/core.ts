@@ -70,6 +70,7 @@ export type ThreadAction =
   | { attachment: { question: QuestionId; id: number } }
   | { compose: ComposeAction }
   | "stop"
+  | "escape"
   | { stop_asker: { ask: string } }
   | "background"
   | { delete_queued: { id: string } }

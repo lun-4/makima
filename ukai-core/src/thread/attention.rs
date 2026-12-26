@@ -44,6 +44,8 @@ pub(crate) struct Attention {
     until: Option<Time>,
     /// When the user stops writing, if nothing more comes.
     writes_until: Option<Time>,
+    /// Until then, an Escape was meant for what is not there any more, or not yet.
+    escapes_from: Option<Time>,
     told: Answers,
 }
 
@@ -68,6 +70,7 @@ impl Attention {
             return;
         }
         self.raised = raised;
+        self.escapes_from = Some(now.after(MOMENT));
         if self.raised.is_nothing() {
             (self.answers, self.until) = (Answers::Taken, None);
         } else {
@@ -86,6 +89,15 @@ impl Attention {
     pub(crate) fn takes_answers(&mut self, now: Time) -> bool {
         self.late(now);
         self.answers == Answers::Taken
+    }
+
+    /// Whether an Escape stops the agent. One that is held begins the moment again.
+    pub(crate) fn takes_escape(&mut self, now: Time) -> bool {
+        let is_early = self.escapes_from.is_some_and(|from| from > now);
+        if is_early {
+            self.escapes_from = Some(now.after(MOMENT));
+        }
+        !is_early
     }
 
     pub(crate) fn deadline(&self) -> Option<Time> {
@@ -157,6 +169,20 @@ mod tests {
         assert!(!attention.takes_answers(Time(500)), "it is another one");
         attention.raise(Time(501), Raised::default());
         assert!(attention.takes_answers(Time(501)));
+    }
+
+    #[test_case(Raised::default(), ask("1") ; "as_something_comes_up")]
+    #[test_case(ask("1"), Raised::default() ; "as_something_goes")]
+    #[test_case(ask("1"), ask("2") ; "as_another_one_takes_its_place")]
+    #[test_case(Raised { is_covered: true, ..Raised::default() }, Raised::default() ; "as_a_window_closes")]
+    fn an_escape_stops_nothing(before: Raised, after: Raised) {
+        let mut attention = Attention::default();
+        assert!(attention.takes_escape(Time(0)));
+        attention.raise(Time(0), before);
+        attention.raise(Time(9_000), after);
+        assert!(!attention.takes_escape(Time(9_449)));
+        assert!(!attention.takes_escape(Time(9_898)), "it is held");
+        assert!(attention.takes_escape(Time(10_348)));
     }
 
     #[test]

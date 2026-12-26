@@ -116,6 +116,18 @@ pub struct Removed {
     pub images: Vec<ImageSource>,
 }
 
+impl Removed {
+    pub(super) fn from_wire(removed: QueueRemoveResult) -> Option<Self> {
+        let QueueRemoveResult { removed, images } = removed;
+        let text = removed?.label().into_owned();
+        let images = agent_input(images, None).map(|input| input.images);
+        Some(Self {
+            text,
+            images: images.unwrap_or_default(),
+        })
+    }
+}
+
 /// Changes of a tool buffer within one interval travel as one diff.
 const UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 /// Why there is no answer from a worker that is gone. It may have done what it was
@@ -1430,7 +1442,11 @@ impl SessionReceiver {
                 self.wake();
             }
             SESSION_ADMITTED => self.calls.admitted(read::<SESSION_ADMITTED>(params)?),
-            SESSION_CANCELLED => self.calls.cancelled(read::<SESSION_CANCELLED>(params)?),
+            SESSION_CANCELLED => {
+                for dropped in self.calls.cancelled(read::<SESSION_CANCELLED>(params)?) {
+                    let _ = self.events.send(SessionNews::Dropped(dropped));
+                }
+            }
             SHELL_NEWS => {
                 let news = read::<SHELL_NEWS>(params)?;
                 self.calls.shell(&news);
@@ -2010,14 +2026,7 @@ impl SessionClient {
             agent,
             id: entry,
         };
-        self.ask_for::<QUEUE_REMOVE, _>(&params, |QueueRemoveResult { removed, images }| {
-            let text = removed?.label().into_owned();
-            let images = agent_input(images, None).map(|input| input.images);
-            Some(Removed {
-                text,
-                images: images.unwrap_or_default(),
-            })
-        })
+        self.ask_for::<QUEUE_REMOVE, _>(&params, Removed::from_wire)
     }
 
     /// Queues a compaction for {agent}, as long as {incarnation} runs.
