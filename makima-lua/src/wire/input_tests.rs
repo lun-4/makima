@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures_lite::future::or;
-use makima_agent::actor::{ActorHistory, ConfigChange, ToolLifecycleTrigger};
+use makima_agent::actor::{ActorCheckpoint, ActorHistory, ConfigChange, ToolLifecycleTrigger};
 use makima_agent::journal::Draft;
 use makima_agent::manager::{ResidentAgent, SpawnPublication, SpawnRestoration};
 use makima_agent::permissions::PermissionManager;
@@ -403,6 +403,27 @@ fn a_prompt_that_joins_an_unseen_run_starts_it_for_the_client() {
     let admission = fixture.prompt(SECOND, Some(0)).unwrap();
     assert!(admission.starting);
     assert_eq!(admission.presentation, unseen.presentation);
+}
+
+/// Its prompt is not drawn yet, and this one comes after it.
+#[test_case(PromptWhen::Join; "joins_it")]
+#[test_case(PromptWhen::Queue; "waits_behind_it")]
+fn a_prompt_to_a_turn_that_is_about_to_start_starts_nothing(when: PromptWhen) {
+    let fixture = Fixture::new(true);
+    let (popped, start) = fixture.actor.checkpoints().pause(ActorCheckpoint::AfterPop);
+    let first = typed(fixture.root.id(), FIRST);
+    fixture.client.prompt(first).unwrap();
+    popped.recv_timeout(HANG_GUARD).unwrap();
+    let second = Prompt {
+        shown: Some(0),
+        draws: true,
+        when,
+        ..typed(fixture.root.id(), SECOND)
+    };
+    assert!(!fixture.client.prompt(second).unwrap().starting);
+    assert_eq!(fixture.queued(), [FIRST, SECOND]);
+    start.send(()).unwrap();
+    fixture.running(FIRST);
 }
 
 #[test]

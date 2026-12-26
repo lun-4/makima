@@ -1,6 +1,7 @@
 use super::*;
 use crate::SubmitWhen;
 use crate::TurnAdmissionOptions;
+use crate::actor::TurnOrigin;
 use crate::actor::{ActorCheckpoint, CompactionStatus};
 use crate::actor::{ActorEvent, ConfigChange, ConfigPatch};
 use crate::agent::CANCEL_MARKER;
@@ -4471,36 +4472,54 @@ fn a_message_reaches_the_next_request_of_the_turn_of_a_child_report() {
 
 /// A stop of the whole session keeps what the user said to the turn it ends, and
 /// nobody goes on before the user writes again.
-#[test_case(true; "turn_of_a_report")]
-#[test_case(false; "turn_of_a_user")]
-fn a_stop_keeps_the_message_that_joined_the_turn(report: bool) {
+#[test_case(TurnOrigin::Internal; "turn_of_a_report")]
+#[test_case(TurnOrigin::User; "turn_of_a_user")]
+#[test_case(TurnOrigin::Plugin; "follow_up_of_a_plugin")]
+fn a_stop_keeps_the_message_that_joined_the_turn(started_by: TurnOrigin) {
     const REPORT: &str = "report of the subagent";
+    const FOLLOW_UP: &str = "follow-up of a plugin";
     const MESSAGE: &str = "typed before the stop";
     smol::block_on(async {
         let (streaming_tx, streaming) = flume::unbounded();
         let (_release_stream, stream_released) = flume::unbounded();
         let (sent_tx, requests) = flume::unbounded();
-        let provider: Arc<dyn Provider> = Arc::new(RefusingProvider {
+        let provider = Arc::new(RefusingProvider {
             streaming: streaming_tx,
             release: stream_released,
             sent: sent_tx,
             calls: AtomicUsize::new(0),
         });
+        let refusing: Arc<dyn Provider> = Arc::clone(&provider) as Arc<dyn Provider>;
         let mut params = interactive_params(MakimaId::generate(), Vec::new());
         params.session_id = None;
         let handle = spawn_nonpersistent_with_binding(
             params,
             Box::new(move |model| {
-                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+                Box::pin(async move {
+                    Ok(PreparedProvider {
+                        model,
+                        provider: refusing,
+                    })
+                })
             }),
             None,
         );
         let root = bounded(handle.initialized_root()).await.unwrap();
         let actor = root.actor().unwrap();
-        if report {
-            actor.receive_report(REPORT).unwrap();
-        } else {
-            bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        match started_by {
+            TurnOrigin::Internal => actor.receive_report(REPORT).unwrap(),
+            TurnOrigin::Plugin => {
+                provider.calls.store(1, Ordering::SeqCst);
+                let first = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+                bounded(first.wait()).await;
+                bounded(actor.runtime_barrier()).await.unwrap();
+                requests.recv().unwrap();
+                provider.calls.store(0, Ordering::SeqCst);
+                actor.follow_up(FOLLOW_UP).unwrap();
+            }
+            _ => {
+                bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            }
         }
         bounded(streaming.recv_async()).await.unwrap();
         let input = AgentInput::new(MESSAGE.into(), Vec::new());
