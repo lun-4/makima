@@ -102,6 +102,7 @@ const MENUS: [&str; 6] = [
     HELP,
 ];
 const VISIBLE: &str = "visible";
+const FALSE: &str = "false";
 const NULL: &str = "null";
 const NOTHING: &str = "{}";
 const IS_OVER: &str = r#"{"exit_code":0}"#;
@@ -519,6 +520,21 @@ impl Surfaces {
 
     pub(crate) fn shows_windows(&self) -> bool {
         self.is_rich
+    }
+
+    /// Whether something of a plugin takes what the user types.
+    pub(crate) fn has_the_keys(&self) -> bool {
+        let is_visible = |window: &Window| {
+            window
+                .config
+                .get(VISIBLE)
+                .is_none_or(|it| it.text() != FALSE)
+        };
+        let mut windows = self.windows.values();
+        self.menu.is_some()
+            || self.editor.is_some()
+            || !self.pickers.is_empty()
+            || windows.any(|window| window.has_focus && is_visible(window))
     }
 
     /// After every call.
@@ -1740,6 +1756,7 @@ mod tests {
             (&shown["focus"], &shown["size"]),
             (&json!(true), &Value::Null)
         );
+        assert!(worker.surfaces.has_the_keys());
 
         let splice = Splice {
             start: 1,
@@ -1766,6 +1783,7 @@ mod tests {
         };
         let sized_by = ClientId(1);
         worker.says(WIN_COMMAND, &command(Command::SetSize { sized_by, size }));
+        assert!(!worker.surfaces.has_the_keys(), "it is hidden");
         let shown = worker.sees(WINDOW, WIN);
         let expected = WindowConfig {
             title: "Other".to_owned(),

@@ -83,7 +83,7 @@ use self::{
     writers::Writer,
 };
 use crate::{
-    action::{ComposeAction, DialogAction, ThreadAction},
+    action::{ComposeAction, ThreadAction},
     connection::{Call, Connection, Heard, NOT_HERE, Pushes, Question},
     input::{Screen, Start},
     known::{Known, NOT_CONNECTED},
@@ -1340,10 +1340,8 @@ impl Thread {
             | ThreadAction::Done { .. }
             | ThreadAction::StopAsker { .. }
                 if !self.attention.takes_answers(turn.now) => {}
-            ThreadAction::Dialog {
-                act: DialogAction::Choose { .. },
-                ..
-            } if self.dialogs.has_raised_plan() && !self.attention.takes_answers(turn.now) => {}
+            ThreadAction::Dialog { .. }
+                if self.dialogs.has_raised_plan() && !self.attention.takes_answers(turn.now) => {}
             ThreadAction::StopAsker { ask } => {
                 if let Some(agent) = self.asks.asker(&ask).map(str::to_owned) {
                     self.stop(turn, composer, &agent);
@@ -1824,6 +1822,7 @@ impl Thread {
                 since: *since,
                 reason: reason.clone(),
             },
+            is_covered: self.surfaces.has_the_keys() || self.dialogs.has_other_than_plan(),
             (_, None) => ThreadLink::Opening,
         }
     }
@@ -2259,7 +2258,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        action::{Action, Written},
+        action::{Action, DialogAction, Written},
         effect::Effect,
         input::Input,
         replay::Replay,

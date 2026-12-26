@@ -22,10 +22,18 @@ use crate::{
 const PAUSE: Duration = Duration::from_secs(2);
 
 /// What is on screen that the user did not call for.
-#[derive(Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct Raised {
     pub(crate) ask: Option<String>,
     pub(crate) has_plan: bool,
+    /// Something else is above that. Once it is gone, that comes up under the finger too.
+    pub(crate) is_covered: bool,
+}
+
+impl Raised {
+    fn is_nothing(&self) -> bool {
+        self.ask.is_none() && !self.has_plan
+    }
 }
 
 #[derive(Default)]
@@ -60,7 +68,7 @@ impl Attention {
             return;
         }
         self.raised = raised;
-        if self.raised == Raised::default() {
+        if self.raised.is_nothing() {
             (self.answers, self.until) = (Answers::Taken, None);
         } else {
             self.begin(now);
@@ -112,13 +120,29 @@ mod tests {
     const PLAN: Raised = Raised {
         ask: None,
         has_plan: true,
+        is_covered: false,
     };
 
     fn ask(id: &str) -> Raised {
         Raised {
             ask: Some(id.to_owned()),
             has_plan: false,
+            is_covered: false,
         }
+    }
+
+    #[test_case(ask("1") ; "an_ask")]
+    #[test_case(PLAN ; "the_plan")]
+    fn what_was_covered_comes_up_again(raised: Raised) {
+        let covered = Raised {
+            is_covered: true,
+            ..raised.clone()
+        };
+        let mut attention = Attention::default();
+        attention.raise(Time(0), covered);
+        attention.raise(Time(9_000), raised);
+        assert!(!attention.takes_answers(Time(9_449)));
+        assert!(attention.takes_answers(Time(9_450)));
     }
 
     #[test_case(ask("1") ; "an_ask")]

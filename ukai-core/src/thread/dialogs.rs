@@ -586,25 +586,29 @@ impl Dialogs {
         self.read_plan();
     }
 
-    /// `agent` submitted it, or the one on screen. It comes up once no other dialog is open, and that
-    /// of an agent behind another one once the user looks at it.
+    /// `agent` submitted it, or the one on screen. It comes up by itself, once no other dialog is
+    /// open, and that of an agent behind another one once the user looks at it.
     pub(crate) fn show_plan(&mut self, out: &mut Out, agent: Option<String>) {
-        if let Some(agent) = agent.filter(|agent| *agent != self.scene.agent) {
-            let plan = self.plan_of(agent);
-            plan.is_shown = true;
-            plan.is_raised = true;
-            plan.is_asked = false;
-            return;
+        let agent = agent.unwrap_or_else(|| self.scene.agent.clone());
+        let is_on_screen = agent == self.scene.agent;
+        if is_on_screen && self.scene.path.is_none() {
+            return out.notice(NO_PLAN.to_owned(), false);
         }
-        if self.open.is_none() || self.scene.path.is_none() {
-            self.plan().is_shown = false;
-            return self.toggle_plan(out);
-        }
-        let plan = self.plan();
+        let plan = self.plan_of(agent);
         plan.is_shown = true;
         plan.is_raised = true;
         plan.is_asked = false;
-        self.read_plan();
+        if is_on_screen {
+            if self.open.is_none() {
+                self.id += 1;
+            }
+            self.read_plan();
+        }
+    }
+
+    /// Whether something is above the asks and the plan.
+    pub(crate) fn has_other_than_plan(&self) -> bool {
+        self.open.is_some()
     }
 
     pub(crate) fn edit_plan(&mut self, out: &mut Out) {
@@ -1406,6 +1410,18 @@ mod tests {
         assert!(user.told().iter().all(|(method, _)| method == PLAN_READ));
         user.does(DialogAction::Close);
         assert_eq!(user.sees().unwrap().kind, DialogKind::Plan);
+    }
+
+    #[test_case(None ; "from_the_one_on_screen")]
+    #[test_case(Some(AGENT) ; "by_name")]
+    fn a_plan_that_the_agent_submits_comes_up_by_itself(agent: Option<&str>) {
+        let mut user = User::new();
+        user.dialogs.follow(scene(true, true));
+        user.dialogs
+            .show_plan(&mut user.out, agent.map(str::to_owned));
+        assert_eq!(user.sees().unwrap().kind, DialogKind::Plan);
+        assert!(user.dialogs.has_raised_plan());
+        assert_eq!(user.told()[0].0, PLAN_READ);
     }
 
     #[test]
