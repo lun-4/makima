@@ -49,6 +49,19 @@ struct Sent {
     /// The worker's queue has it, which it says just before it confirms it.
     is_queued: bool,
     is_confirmed: bool,
+    /// The request that takes it out of the worker's queue.
+    taken_by: Option<i64>,
+    /// The worker threw it away before it answered that.
+    is_dropped: bool,
+}
+
+impl Sent {
+    fn is(&self, agent: &str, waiting: &Waits) -> bool {
+        self.is_confirmed
+            && self.taken_by.is_none()
+            && self.agent == agent
+            && self.label == waiting.text
+    }
 }
 
 /// What is known here of something in the worker's queue.
@@ -162,6 +175,8 @@ impl Queue {
             way,
             is_queued: false,
             is_confirmed: false,
+            taken_by: None,
+            is_dropped: false,
         };
         self.sent.insert(request, sent);
     }
@@ -187,8 +202,15 @@ impl Queue {
         (!is_taken).then_some(sent.message)
     }
 
-    /// The worker had it in its queue, and threw it away.
+    /// The worker had it in its queue, and threw it away. While it is asked for it, that answer
+    /// decides: a message comes back once.
     pub(crate) fn dropped(&mut self, request: i64) -> Option<Message> {
+        if let Some(sent) = self.sent.get_mut(&request)
+            && sent.taken_by.is_some()
+        {
+            sent.is_dropped = true;
+            return None;
+        }
         self.sent.remove(&request).map(|sent| sent.message)
     }
 
@@ -256,18 +278,20 @@ impl Queue {
 
     /// The user took it out of the worker's queue, so it does not come back once more when its
     /// request is answered.
-    pub(crate) fn taken_out(&mut self, waiting: &Waits) {
-        let is_it = |sent: &Sent| sent.is_confirmed && sent.label == waiting.text;
-        let known = self.sent.iter().find(|(_, sent)| is_it(sent));
+    pub(crate) fn taken_out(&mut self, agent: &str, waiting: &Waits) {
+        let known = self.sent.iter().find(|(_, sent)| sent.is(agent, waiting));
         if let Some(request) = known.map(|(request, _)| *request) {
             self.sent.remove(&request);
         }
     }
 
     /// The worker was asked to give back these, by request, in the order they waited.
-    pub(crate) fn takes_back(&mut self, asked: Vec<(i64, Waits)>) {
-        for (_, waiting) in &asked {
-            self.taken_out(waiting);
+    pub(crate) fn takes_back(&mut self, agent: &str, asked: Vec<(i64, Waits)>) {
+        for (request, waiting) in &asked {
+            let mut sent = self.sent.values_mut();
+            if let Some(sent) = sent.find(|sent| sent.is(agent, waiting)) {
+                sent.taken_by = Some(*request);
+            }
         }
         let asked = asked.into_iter();
         let removing = asked.map(|(request, waiting)| Removing::Asked { request, waiting });
@@ -277,7 +301,7 @@ impl Queue {
     /// As [`Self::takes_back`] for all that a stop takes back. What was not sent yet waited behind
     /// the others, and nobody has to be asked for it. Gives what comes back at once.
     pub(crate) fn stops(&mut self, agent: &str, asked: Vec<(i64, Waits)>) -> Vec<Message> {
-        self.takes_back(asked);
+        self.takes_back(agent, asked);
         let place = self.removing.len() - 1;
         let is_it = |_: &i64, sent: &mut Sent| sent.way == Way::Expanding && sent.agent == agent;
         let unsent = self.sent.extract_if(.., is_it);
@@ -295,6 +319,13 @@ impl Queue {
         let Some(place) = place else {
             return Vec::new();
         };
+        let mut sent = self.sent.iter_mut();
+        let sent = sent.find(|(_, sent)| sent.taken_by == Some(request));
+        let over = sent.and_then(|(sent_as, sent)| {
+            sent.taken_by = None;
+            (pictures.is_some() || sent.is_dropped).then_some(*sent_as)
+        });
+        let mut dropped = over.and_then(|sent_as| self.sent.remove(&sent_as));
         let all = &mut self.removing[place];
         for removing in all.iter_mut().filter(|it| is_it(it)) {
             *removing = match (mem::replace(removing, Removing::Gone), &pictures) {
@@ -302,7 +333,9 @@ impl Queue {
                     text: waiting.text,
                     pictures: pictures.clone(),
                 }),
-                _ => Removing::Gone,
+                _ => dropped
+                    .take()
+                    .map_or(Removing::Gone, |sent| Removing::Removed(sent.message)),
             };
         }
         self.settled(place)
@@ -406,7 +439,7 @@ mod tests {
             pictures,
         };
         let mut queue = Queue::default();
-        queue.takes_back(vec![(1, waits(FIRST, 0)), (2, waits(SECOND, 1))]);
+        queue.takes_back(ROOT, vec![(1, waits(FIRST, 0)), (2, waits(SECOND, 1))]);
         queue
     }
 
@@ -441,6 +474,32 @@ mod tests {
         assert_eq!(queue.removed(4, Some(Vec::new())), expected);
         assert!(queue.answered(2).is_some() && queue.answered(3).is_some());
         assert!(queue.stops(ROOT, Vec::new()).is_empty() && queue.is_settled());
+    }
+
+    /// It began a turn that did not start yet, or joined one.
+    #[test_case(true ; "after_it_said_that")]
+    #[test_case(false ; "before_it_said_that")]
+    fn what_was_too_late_to_take_out_comes_back_once_it_is_thrown_away(is_late: bool) {
+        let mut queue = Queue::default();
+        for (request, agent) in [(1, "child"), (2, ROOT)] {
+            queue.sends(request, agent.to_owned(), message(FIRST), Way::Sent);
+            queue.confirmed(request);
+        }
+        let waits = Waits {
+            text: FIRST.to_owned(),
+            pictures: 0,
+        };
+        assert_eq!(queue.stops(ROOT, vec![(3, waits)]), []);
+        let mut back = Vec::new();
+        if is_late {
+            back.extend(queue.removed(3, None));
+            back.extend(queue.dropped(2));
+        } else {
+            back.extend(queue.dropped(2));
+            back.extend(queue.removed(3, None));
+        }
+        assert_eq!(back, [message(FIRST)]);
+        assert_eq!(queue.dropped(1), Some(message(FIRST)), "of another agent");
     }
 
     #[test_case(1, SECOND, true ; "with_a_picture")]

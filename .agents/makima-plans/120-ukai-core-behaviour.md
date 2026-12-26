@@ -114,7 +114,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **send-7** Blanks at the ends go. Nothing is no message, but pictures alone are one.
 - **send-8** To leave a thread closes its stream once the worker has what was sent. If the link breaks before, it is the draft of that thread, and a notice says so. *W: notice only.*
 - **send-9** An app that goes to the background keeps the network until what was sent has arrived, and what the user wanted done (a revocation, a thread stopped or deleted) is done, for 30 seconds at most. After that it is as with a link that breaks. *A let go at once.*
-- **send-10** A message that the worker has and the agent does not is kept here until its request is answered. If somebody else stops the agent or goes back meanwhile, the answer says `dropped`: the text is in the field again, and a notice says why.
+- **send-10** A message that the worker has and the agent does not is kept here until its request is answered. If somebody stops the agent or goes back meanwhile, the answer says `dropped`: the text is in the field again, and a notice says why. That is so for each message that never got into the conversation: one that waited for its turn, one that would have gone in with the next step of the running turn, and one whose turn waited for a free place. So a cancelled turn never takes a text with it without a word. A stop of the whole thread throws nothing away: what joined goes into the conversation, and what waits stays held until somebody writes.
 - **send-11** A subagent that is dormant is woken before a message or a change of its setup goes to it. If that fails, the message is back in the field.
 
 ## Pictures
@@ -131,10 +131,10 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **queue-3** Edit takes it back with its pictures, only into an empty field. *A loses the pictures.*
 - **queue-4** If the link breaks while something is taken back, it is in the field anyway: twice is better than not at all. *W may lose it.*
 - **stop-1** A stop takes the waiting messages out first, then cancels, without waiting for the answers. The worker throws away what waits. **ASK LUNA (5).** *A does this. W and T lose the messages.*
-- **stop-2** They come back in the order they waited. One that went in already is stopped with its turn, without a word. *A may turn the order around when the link breaks: it goes through a `HashMap`. New.*
+- **stop-2** They come back in the order they waited. One that went in already is part of the conversation and is stopped with its turn, without a word. *A may turn the order around when the link breaks: it goes through a `HashMap`. New.*
 - **stop-3** Nothing is stopped without a link, and a notice says so.
 - **stop-4** A message whose references are still being replaced was not sent yet. A stop takes it back, behind those that waited. *New.* One that waits for its pictures stays in the field.
-- **stop-5** A message that a stop caught in the queue before anybody listed it comes back with the answer to its request, which says `dropped`. What came back out of the queue does not come a second time.
+- **stop-5** A message that a stop caught in the queue before anybody listed it, or that the worker did not let out of it any more, comes back with the answer to its request, which says `dropped`. What came back out of the queue does not come a second time: while a message is asked for, the answer to that decides, whichever of the two comes first.
 - **stop-6** A stop that the worker did not confirm (`session/cancelled`) before the link broke may not have reached it, and a notice says so. What the stop took out of the queue is in the field, with the warning of send-3 for each message that nobody confirmed to be out. A thread that is left waits for the confirmation, for 30 seconds at most.
 
 ## The editor of a plugin

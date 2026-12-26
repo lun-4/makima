@@ -2,7 +2,7 @@ use super::*;
 use crate::SubmitWhen;
 use crate::TurnAdmissionOptions;
 use crate::actor::TurnOrigin;
-use crate::actor::{ActorCheckpoint, CompactionStatus};
+use crate::actor::{ActorCheckpoint, ActorStatus, CompactionStatus};
 use crate::actor::{ActorEvent, ConfigChange, ConfigPatch};
 use crate::agent::CANCEL_MARKER;
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
@@ -4609,6 +4609,83 @@ fn a_joined_report_turn_of_the_main_agent_does_not_wait_for_running_subagents() 
         assert!(working.peek().is_none());
         assert_eq!(sent.len(), 1);
         bounded(handle.task.cancel()).await;
+    });
+}
+
+/// The model never saw it, so its sender has it again. A stop keeps it for the
+/// next time that somebody writes.
+#[test_case(false; "cancel")]
+#[test_case(true; "stop")]
+fn a_message_that_waits_for_a_free_place_is_not_lost(stop: bool) {
+    const WORK: &str = "work that goes on";
+    smol::block_on(async {
+        let (provider, sent) = recording();
+        let session_id = MakimaId::generate();
+        let coordinator = coordinator(session_id, checkpoint());
+        let binding = coordinator_binding(coordinator.clone(), Arc::clone(&provider));
+        let mut params = interactive_params(session_id, Vec::new());
+        params.config.max_concurrent_agent_turns = 1;
+        let handle = spawn_interactive_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+            Some(binding),
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        let config = actor.effective_config().unwrap().as_ref().clone();
+        let (working_tx, working) = flume::unbounded();
+        let child = bounded(handle.manager.spawn_child_trusted_with_config(
+            &root,
+            config,
+            Default::default(),
+            Vec::new(),
+            None,
+            |_| {
+                let backend = MockBackend::STRICT.with_turn(move |_, _, _, _| {
+                    working_tx.send(()).unwrap();
+                    Box::pin(future::pending::<BackendResult>())
+                });
+                Ok::<_, String>(Box::new(backend) as Box<dyn ActorBackend>)
+            },
+        ))
+        .await
+        .unwrap();
+        let work = AgentInput::new(WORK.into(), Vec::new());
+        let child = child.actor().unwrap();
+        child
+            .submit(work, None, WORK.into(), Default::default())
+            .unwrap();
+        bounded(working.recv_async()).await.unwrap();
+
+        let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        let message = actor.pending_submissions()[0].id;
+        bounded(async {
+            while !matches!(actor.status(), ActorStatus::Running(_)) {
+                smol::future::yield_now().await;
+            }
+        })
+        .await;
+        if stop {
+            handle.manager.stop_turns();
+        } else {
+            handle.manager.local_cancel(root.id(), 0).unwrap();
+            assert!(matches!(
+                bounded(turn.wait()).await,
+                TurnOutcome::Cancelled { .. }
+            ));
+        }
+        bounded(actor.runtime_barrier()).await.unwrap();
+        assert_eq!(turn.has_dropped(message), !stop);
+        let view = handle.manager.journal().snapshot().fold().unwrap();
+        let scope = &view.scopes[&Some(root.id())];
+        assert_eq!(scope.turn_inputs.contains_key(&turn.turn_id()), stop);
+        assert_eq!(scope.input_held, stop);
+        assert!(sent.is_empty());
+        bounded(handle.task.cancel()).await;
+        coordinator.close().await.unwrap();
     });
 }
 

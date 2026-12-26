@@ -35,14 +35,25 @@ pub(super) fn retire_turn(
     let mut outcomes = inner.outcomes.lock_unpoisoned();
     let mut state = inner.state.lock_unpoisoned();
     let cancellation_reason = state.cancellation_reason(turn_id);
-    if state.resumes_after_restart(turn_id)
-        && !matches!(
-            outcome,
-            TurnOutcome::Cancelled {
-                reason: TurnCancellationReason::User,
-                ..
-            }
-        )
+    let started = {
+        let tickets = inner.tickets.lock_unpoisoned();
+        tickets.get(&turn_id).is_some_and(TurnTicket::has_started)
+    };
+    // The log has its input, and the hold of the stop keeps it for the user.
+    let waits_after_stop = !started
+        && state
+            .instructions
+            .get(&turn_id)
+            .is_some_and(|inbox| inbox.outlives_cancel && inbox.initial.is_some());
+    if waits_after_stop
+        || state.resumes_after_restart(turn_id)
+            && !matches!(
+                outcome,
+                TurnOutcome::Cancelled {
+                    reason: TurnCancellationReason::User,
+                    ..
+                }
+            )
     {
         state.instructions.remove(&turn_id);
         state.turn_work.remove(&turn_id);
@@ -79,7 +90,6 @@ pub(super) fn retire_turn(
         return None;
     };
     let mut tickets = inner.tickets.lock_unpoisoned();
-    let started = tickets.get(&turn_id).is_some_and(TurnTicket::has_started);
     vacant.insert(outcome.clone());
     state.tool_settled(turn_id, outcome, started);
     if state.release_idle_permission(turn_id) {
@@ -116,6 +126,16 @@ pub(super) fn retire_turn(
     state.pending_publications += 1;
     state.pending_terminal_publications += 1;
     let ticket = tickets.remove(&turn_id);
+    let is_cancelled = matches!(
+        outcome,
+        TurnOutcome::Cancelled {
+            reason: TurnCancellationReason::User,
+            ..
+        }
+    );
+    if let Some(ticket) = ticket.as_ref().filter(|_| is_cancelled && !started) {
+        ticket.mark_dropped();
+    }
     let mut retained = inner.retained_tickets.lock_unpoisoned();
     if ticket.as_ref().is_some_and(TurnTicket::known_to_user_only) {
         let mut latest_admitted = inner.latest_admitted.lock_unpoisoned();

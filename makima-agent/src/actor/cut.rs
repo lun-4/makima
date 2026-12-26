@@ -95,6 +95,14 @@ impl AgentActorHandle {
         }
     }
 
+    /// Gives the user back what joined {turn} and goes with it, before its inbox
+    /// is cut. A turn that did not take its input yet takes that too.
+    fn drop_joined(&self, state: &mut ActorState, turn: TurnId) {
+        if state.pre_input_turn() != Some(turn) {
+            self.inner.drop_user_input(state, turn);
+        }
+    }
+
     /// The turn that the runner has.
     fn mark_cancelled(state: &mut ActorState) -> Option<TurnId> {
         let turn_id = state
@@ -125,7 +133,8 @@ impl AgentActorHandle {
     }
 
     /// Cancels the turn under way alone. What joined it goes into its history,
-    /// and what waits is held until somebody writes again.
+    /// and what waits is held until somebody writes again, also a turn that the
+    /// runner has and that did not start.
     pub(crate) fn capture_stop(&self, state: &mut ActorState) -> Option<TurnId> {
         state.hold_every_turn(&self.inner);
         state.stop_tools("cancelled");
@@ -152,6 +161,9 @@ impl AgentActorHandle {
             .copied()
             .filter(|id| Some(*id) != turn_id)
             .collect();
+        if let Some(turn) = turn_id {
+            self.drop_joined(state, turn);
+        }
         state.cut_inboxes(|id| !deliveries.contains(&id));
         for id in &deliveries {
             self.inner.drop_user_input(state, *id);
@@ -259,6 +271,10 @@ impl AgentActorHandle {
         let mut state = self.inner.state.lock_unpoisoned();
         state.cancel_prepared_where(|turn| turn.is_some());
         state.stop_tools("cancelled");
+        let turns: Vec<_> = state.instructions.keys().copied().collect();
+        for turn in turns {
+            self.drop_joined(&mut state, turn);
+        }
         state.cut_inboxes(|_| true);
         state.cancellation_generation = state.cancellation_generation.wrapping_add(1);
         if let Some(processing) = &mut state.processing {
@@ -332,6 +348,9 @@ impl AgentActorHandle {
         turn_id: TurnId,
         reason: TurnCancellationReason,
     ) -> TurnCancelCut {
+        if reason == TurnCancellationReason::User {
+            self.drop_joined(state, turn_id);
+        }
         state.cut_inbox(turn_id);
         let running = state.status == ActorStatus::Running(turn_id);
         if let Some(processing) = &mut state.processing

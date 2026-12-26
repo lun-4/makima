@@ -597,9 +597,9 @@ impl ActorInner {
         .map_err(|error| ActorError::WorkAdmission(error.to_string()))
     }
 
-    /// Drops the user's messages from a turn which a cancel leaves waiting. The
-    /// log has to say so, or a restart would bring them back. Other agents
-    /// have a ticket for theirs, which the turn goes on to answer.
+    /// Drops the messages of the user that joined a turn. The log has to say so,
+    /// or a restart would bring them back. Other agents have a ticket for
+    /// theirs, which the turn answers.
     fn drop_user_input(&self, state: &mut ActorState, turn: TurnId) {
         let generation = state.policy_generation;
         let Some(inbox) = state.instructions.get_mut(&turn) else {
@@ -2079,17 +2079,19 @@ impl AgentActorHandle {
             .collect();
         let Some(mut next) = inbox.pending.pop_front() else {
             let reason = TurnCancellationReason::User;
+            let ticket = inbox.ticket.clone();
             let result = TurnResult {
                 outcome: cancelled_outcome(self.inner.agent_id, turn_id, reason),
                 text: String::new(),
                 output: Vec::new(),
-                provenance: inbox.ticket.provenance().clone(),
+                provenance: ticket.provenance().clone(),
                 duration_ms: 0,
                 background_calls: state.background_calls(),
             };
             // Settling the turn below releases the record. Staging it here
             // ends the turn and returns the preambles in one commit.
             let _terminal = record_terminal(&self.inner, result, changes).ok()?;
+            ticket.take_out(id);
             state.return_preambles(preambles);
             let cut = self.cut_turn(state, turn_id, reason);
             drop(guard);

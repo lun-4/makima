@@ -1712,8 +1712,8 @@ impl Thread {
             About::Delete
         };
         match self.remove(turn, &agent, &id, about) {
-            Some(request) if is_edited => self.queue.takes_back(vec![(request, waits)]),
-            _ => self.queue.taken_out(&waits),
+            Some(request) if is_edited => self.queue.takes_back(&agent, vec![(request, waits)]),
+            _ => self.queue.taken_out(&agent, &waits),
         }
     }
 

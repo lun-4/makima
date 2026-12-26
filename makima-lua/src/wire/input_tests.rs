@@ -1287,13 +1287,15 @@ fn a_plain_acp_prompt_is_admitted_at_once_and_answered_when_its_turn_ends() {
     assert_eq!(lines.answer(), json!({ "stopReason": "end_turn" }));
 }
 
-/// Whoever sent it has it back. One that the agent began with is in the conversation.
-#[test]
-fn a_prompt_that_a_stop_drops_from_the_queue_says_so() {
+/// Whoever sent it has it back, also if it would have gone in with the next step. One that the agent
+/// began with is in the conversation.
+#[test_case("queue" ; "that_waits_for_the_next_turn")]
+#[test_case("join" ; "that_joined_the_turn")]
+fn a_prompt_that_a_stop_throws_away_says_so(when: &str) {
     let fixture = Fixture::new(false);
     let (_stream, raw) = flume::unbounded();
     let lines = Lines::follow(source(&fixture.root, raw));
-    for (id, text, when) in [(2, FIRST, "join"), (3, SECOND, "queue")] {
+    for (id, text, when) in [(2, FIRST, "join"), (3, SECOND, when)] {
         let content = json!([{ "type": "text", "text": text }]);
         let meta = json!({ "when": when });
         let params = json!({ "sessionId": SESSION, "prompt": content, "_meta": meta });
