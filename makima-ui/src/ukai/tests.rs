@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use makima_storage::now_millis;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -828,21 +830,147 @@ fn an_enter_held_since_before_a_question_does_not_answer_it() {
     assert_eq!(screen.told(), [answer("left")]);
 }
 
-#[test_case(question() ; "a_question")]
-#[test_case(permission() ; "a_permission")]
-fn what_is_above_an_ask_has_the_keys(ask: Ask) {
+fn plan_on_screen() -> ThreadPart {
+    ThreadPart::Dialog(Some(dialog(DialogKind::Plan, &["Refine", "Implement"])))
+}
+
+fn window(state: Option<Value>) -> ThreadPart {
+    ThreadPart::Surface(view::Surface {
+        name: "window".to_owned(),
+        id: 7,
+        state: state.map(|state| serde_json::from_value(state).unwrap()),
+    })
+}
+
+/// As `/btw` has one: a click beside it closes it.
+fn answer_window() -> Value {
+    json!({
+        "config": {
+            "width": { "abs": 40 }, "height": { "abs": 6 }, "anchor": "nw",
+            "border": "rounded", "title": "Aside", "title_pos": "left", "footer": [],
+            "zindex": 50, "cursor_line": false, "reserved_bottom": 0, "reserved_top": 0,
+            "split": "none", "order": 0, "visible": true, "needs_input": false, "stack": false,
+            "close_on_click_outside": true,
+        },
+        "focus": true,
+        "buffer": { "version": 1, "lines": [{ "spans": [{ "text": "an answer" }] }] },
+        "size": null,
+        "cursor": null,
+        "cursor_before": null,
+        "moves": 0,
+    })
+}
+
+impl Screen {
+    /// What windows of plugins heard, and nothing else was told.
+    fn window_heard(&mut self) -> Vec<Value> {
+        let heard = self.told().into_iter().map(|act| match act {
+            ThreadAction::Surface { name, event, .. } if name == "window" => {
+                let event: Value = serde_json::from_str(event.text()).unwrap();
+                match event["type"].as_str().unwrap() {
+                    "key" => event["key"]["code"].clone(),
+                    "paste" => event["text"].clone(),
+                    kind => json!(kind),
+                }
+            }
+            act => panic!("the window did not get it: {act:?}"),
+        });
+        heard.filter(|event| event != "resize").collect()
+    }
+
+    fn paste(&mut self, text: &str) {
+        self.home.handle(Event::Paste(text.to_owned()));
+    }
+
+    fn click(&mut self, column: u16, row: u16) {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            self.home.handle(Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+    }
+}
+
+#[test_case(ThreadPart::Asks(vec![question()]) ; "a_question")]
+#[test_case(plan_on_screen() ; "a_plan")]
+fn a_window_goes_before_what_is_asked(asked: ThreadPart) {
+    for is_first in [true, false] {
+        let mut screen = opened();
+        screen.part(window(Some(answer_window())));
+        if is_first {
+            screen.part(asked.clone());
+        } else {
+            screen.part(window(None));
+            screen.part(asked.clone());
+            screen.part(window(Some(answer_window())));
+        }
+        screen.text();
+        screen.told();
+        for key in [KeyCode::Down, KeyCode::Enter, KeyCode::Esc] {
+            screen.key(key);
+        }
+        screen.paste("pasted");
+        assert_eq!(screen.window_heard(), ["down", "enter", "esc", "pasted"]);
+        screen.click(SMALL.0 - 1, 1);
+        assert_eq!(screen.window_heard(), ["close"]);
+        screen.part(window(None));
+        assert!(screen.home.is_enter_early());
+        screen.early_enter();
+    }
+}
+
+#[test_case(ThreadPart::Asks(vec![question()]) ; "a_question")]
+#[test_case(ThreadPart::Asks(vec![permission()]) ; "a_permission")]
+#[test_case(plan_on_screen() ; "a_plan")]
+fn what_is_above_an_ask_has_the_keys(asked: ThreadPart) {
     let mut screen = opened();
     let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
     screen.home.handle(Event::Key(search));
     screen.told();
-    screen.part(ThreadPart::Asks(vec![ask]));
+    screen.part(asked);
     screen.keys("y1");
+    screen.paste("23");
     screen.key(KeyCode::Down);
     assert_eq!(screen.told(), []);
-    assert!(screen.text().contains("y1"), "{}", screen.text());
+    assert!(screen.text().contains("y123"), "{}", screen.text());
     screen.key(KeyCode::Esc);
     assert!(screen.home.is_enter_early());
     screen.early_enter();
+}
+
+/// It is drawn above that, and the list would show what is typed for the login.
+#[test]
+fn a_login_goes_before_a_list() {
+    let mut screen = opened();
+    let menu = json!({ "action": "model_picker", "anchor": null });
+    screen.part(ThreadPart::Surface(view::Surface {
+        name: "menu".to_owned(),
+        id: 0,
+        state: Some(serde_json::from_value(menu).unwrap()),
+    }));
+    let field = Some(DialogField {
+        prompt: "API key".to_owned(),
+        text: String::new(),
+        is_secret: true,
+    });
+    screen.part(ThreadPart::Dialog(Some(Dialog {
+        field,
+        ..dialog(DialogKind::Login, &[])
+    })));
+    screen.told();
+    screen.keys("zq");
+    screen.paste("xj");
+    let shown = screen.draw(BIG).join("\n");
+    assert!(!shown.contains("zq"), "{shown}");
+    screen.key(KeyCode::Enter);
+    let text = "zqxj".to_owned();
+    assert_eq!(screen.told(), [in_dialog(DialogAction::Write { text })]);
 }
 
 #[test]

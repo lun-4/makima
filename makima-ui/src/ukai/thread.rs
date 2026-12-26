@@ -120,6 +120,24 @@ pub(super) enum Want {
     Appear,
 }
 
+/// What has the keys, the wheel and what is pasted. The later ones are drawn below the earlier ones,
+/// but for a permission, which goes before the windows of plugins as in the sessions of makima.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Front {
+    Menu,
+    Themes,
+    Search,
+    /// Any but a plan.
+    Dialog,
+    List,
+    Picker,
+    /// A permission or a question. Of the windows, only one that stands free goes before a question.
+    Ask,
+    Window,
+    Plan,
+    Field,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Edited {
     /// What is written to the agent, as it was before.
@@ -846,21 +864,58 @@ impl Open {
         self.early_enter = at;
     }
 
-    /// Whether the keys belong to something above the ask. A permission goes before the windows of
-    /// plugins, as in the sessions of makima.
-    fn is_ask_covered(&self) -> bool {
-        match &self.asking {
-            None => false,
-            Some(Asking::Permission { .. }) => self.is_above_windows(),
-            Some(_) => self.is_above_windows() || self.surfaces.floats.popup_focused(),
+    /// Asks and the plan count once they take answers. Until then the keys go where they would have
+    /// gone.
+    fn front(&self) -> Front {
+        if let Some(above) = self.above_all() {
+            return above;
         }
+        let takes = self.answers == Answers::Taken;
+        if takes && self.asking.is_some() && !self.is_deferred && !self.is_ask_covered() {
+            Front::Ask
+        } else if self.surfaces.floats.is_focused() {
+            Front::Window
+        } else if takes && self.has_plan() {
+            Front::Plan
+        } else {
+            Front::Field
+        }
+    }
+
+    /// What is above everything else, windows of plugins too.
+    fn above_all(&self) -> Option<Front> {
+        let is_open = [
+            (self.menu.is_open(), Front::Menu),
+            (self.theme_picker.is_open(), Front::Themes),
+            (self.search.is_open(), Front::Search),
+            (self.dialog.is_some() && !self.has_plan(), Front::Dialog),
+            (self.list.is_some(), Front::List),
+            (!self.surfaces.pickers.is_empty(), Front::Picker),
+        ];
+        let mut is_open = is_open.into_iter();
+        is_open.find_map(|(is_open, front)| is_open.then_some(front))
+    }
+
+    fn has_plan(&self) -> bool {
+        self.dialog.as_ref().is_some_and(Shown::is_plan)
+    }
+
+    /// Whether the keys belong to something above the ask or the plan.
+    fn is_ask_covered(&self) -> bool {
+        let floats = &self.surfaces.floats;
+        let is_below_a_window = match &self.asking {
+            Some(Asking::Permission { .. }) => false,
+            Some(_) => floats.popup_focused(),
+            None => self.has_plan() && floats.is_focused(),
+        };
+        is_below_a_window
+            || self.above_all().is_some() && (self.asking.is_some() || self.has_plan())
     }
 
     /// Whether this is an Enter that was hardly meant for what is asked, like the repeats of one that
     /// was held before that came up. Each begins the moment again.
     fn is_enter_early(&mut self, key: KeyEvent) -> bool {
-        let is_plan = self.dialog.as_ref().is_some_and(Shown::is_plan);
-        let is_asked = self.asks_now().is_some() || is_plan;
+        let is_asked = self.asks_now().is_some() || self.has_plan();
         if key.code != KeyCode::Enter || !key.modifiers.is_empty() || !is_asked {
             return false;
         }
@@ -884,28 +939,13 @@ impl Open {
         self.asks_now().filter(|_| is_taken)
     }
 
-    /// Whether the dialog is a plan that has to wait for keys like that.
-    fn is_plan_early(&self) -> bool {
-        self.answers != Answers::Taken && self.dialog.as_ref().is_some_and(Shown::is_plan)
-    }
-
     /// Whether nothing on screen takes letters.
     pub(super) fn is_plain(&self) -> bool {
         self.dialog.is_none() && self.asking.is_none() && !self.is_covered()
     }
 
     fn is_covered(&self) -> bool {
-        self.is_above_windows() || self.surfaces.floats.is_focused()
-    }
-
-    /// Whether something has the keys before a window of a plugin.
-    fn is_above_windows(&self) -> bool {
-        self.menu.is_open()
-            || self.list.is_some()
-            || self.dialog.as_ref().is_some_and(|dialog| !dialog.is_plan())
-            || self.search.is_open()
-            || self.theme_picker.is_open()
-            || !self.surfaces.pickers.is_empty()
+        self.above_all().is_some() || self.surfaces.floats.is_focused()
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -917,36 +957,31 @@ impl Open {
             self.is_deferred = !self.is_deferred;
             return;
         }
-        let is_covered = self.is_ask_covered();
-        if !is_covered && self.is_enter_early(key) {
+        if !self.is_ask_covered() && self.is_enter_early(key) {
             return;
         }
-        if !is_covered && self.answers_now().is_some() {
-            return self.answer_key(key);
-        }
-        if self.theme_picker.is_open() {
-            self.theme_picker.handle_key(key);
-            return;
-        }
-        if self.search.is_open() {
-            return self.search_key(key);
-        }
-        if self.menu.is_open() {
-            return self.menu_key(key);
-        }
-        if self.list.is_some() {
-            return self.list_key(key);
-        }
-        if let Some(picker) = self.surfaces.pickers.last_mut() {
-            let act = picker.handle_key(key);
-            return self.wants.extend(act.map(Want::Act));
+        let front = self.front();
+        match front {
+            Front::Ask => return self.answer_key(key),
+            Front::Menu => return self.menu_key(key),
+            Front::Themes => {
+                self.theme_picker.handle_key(key);
+                return;
+            }
+            Front::Search => return self.search_key(key),
+            Front::List => return self.list_key(key),
+            Front::Picker => {
+                let picker = self.surfaces.pickers.last_mut();
+                let act = picker.and_then(|picker| picker.handle_key(key));
+                return self.wants.extend(act.map(Want::Act));
+            }
+            Front::Dialog | Front::Window | Front::Plan | Front::Field => {}
         }
         if key::SEARCH.matches(key) {
             return self.open_search();
         }
-        let is_early = self.is_plan_early();
-        if let Some(dialog) = self.dialog.as_mut().filter(|_| !is_early) {
-            let act = dialog.handle_key(key);
+        if matches!(front, Front::Dialog | Front::Plan) {
+            let act = self.dialog.as_mut().and_then(|it| it.handle_key(key));
             return self.wants.extend(act.map(Want::Act));
         }
         if self.surfaces.floats.handle_key(key) {
@@ -1254,51 +1289,67 @@ impl Open {
     // Pictures and text from elsewhere
 
     fn paste(&mut self, text: &str) {
-        let is_early = self.is_plan_early();
-        let is_covered = self.is_ask_covered();
-        match self.answers_now().filter(|_| !is_covered) {
-            Some(Asking::Permission { prompt, .. }) => {
-                prompt.handle_paste(text);
-                return;
+        match self.front() {
+            Front::Menu => {}
+            Front::Themes => {
+                self.theme_picker.handle_paste(text);
             }
-            Some(Asking::Question(form)) => {
-                form.handle_paste(text);
-                return;
+            Front::Search => {
+                self.search.handle_paste(text);
+                let panel = &self.talk.panel;
+                self.search.update_matches(|| panel.search_texts());
+                self.show_match();
             }
-            Some(Asking::Other(_)) => return,
-            None => {}
+            Front::Dialog | Front::Plan => {
+                if let Some(dialog) = &mut self.dialog {
+                    dialog.paste(text);
+                }
+            }
+            Front::List => {
+                if let Some(list) = &mut self.list {
+                    list.picker.handle_paste(text);
+                }
+            }
+            Front::Picker => {
+                if let Some(picker) = self.surfaces.pickers.last_mut() {
+                    picker.list.handle_paste(text);
+                }
+            }
+            Front::Ask => match &mut self.asking {
+                Some(Asking::Permission { prompt, .. }) => {
+                    prompt.handle_paste(text);
+                }
+                Some(Asking::Question(form)) => {
+                    form.handle_paste(text);
+                }
+                Some(Asking::Other(_)) | None => {}
+            },
+            Front::Window => {
+                self.surfaces.floats.handle_paste(text);
+                self.tell_windows();
+            }
+            Front::Field => self.paste_into_message(text),
         }
-        if self.theme_picker.is_open() {
-            self.theme_picker.handle_paste(text);
-        } else if self.search.is_open() {
-            self.search.handle_paste(text);
-            let panel = &self.talk.panel;
-            self.search.update_matches(|| panel.search_texts());
-            self.show_match();
-        } else if let Some(dialog) = self.dialog.as_mut().filter(|_| !is_early) {
-            dialog.paste(text);
-        } else if let Some(list) = &mut self.list {
-            list.picker.handle_paste(text);
-        } else if let Some(picker) = self.surfaces.pickers.last_mut() {
-            picker.list.handle_paste(text);
-        } else if self.surfaces.floats.handle_paste(text) {
-            self.tell_windows();
-        } else if !self.is_read_only() && !self.draft.is_held {
-            if text.is_empty() {
-                return self.paste_clipboard();
-            }
-            let are_there = |all: &Vec<(PathBuf, _)>| all.iter().all(|(path, _)| path.is_file());
-            let Some(pictures) = listed_images(text).filter(are_there) else {
-                self.field.input.handle_paste(text);
-                self.typed();
-                return;
-            };
-            for (path, media_type) in pictures {
-                let bytes = path.metadata().map_or(0, |about| about.len());
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let id = self.attach(name.into_owned(), media_type.mime(), bytes);
-                self.wants.push(Want::Read(id, path));
-            }
+    }
+
+    fn paste_into_message(&mut self, text: &str) {
+        if self.is_read_only() || self.draft.is_held {
+            return;
+        }
+        if text.is_empty() {
+            return self.paste_clipboard();
+        }
+        let are_there = |all: &Vec<(PathBuf, _)>| all.iter().all(|(path, _)| path.is_file());
+        let Some(pictures) = listed_images(text).filter(are_there) else {
+            self.field.input.handle_paste(text);
+            self.typed();
+            return;
+        };
+        for (path, media_type) in pictures {
+            let bytes = path.metadata().map_or(0, |about| about.len());
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let id = self.attach(name.into_owned(), media_type.mime(), bytes);
+            self.wants.push(Want::Read(id, path));
         }
     }
 
@@ -1362,17 +1413,29 @@ impl Open {
     }
 
     fn wheel(&mut self, at: Position, rows: i32) {
-        if self.search.is_open() {
-            self.search.scroll(rows);
-        } else if let Some(dialog) = &mut self.dialog
-            && !dialog.is_plan()
-        {
-            dialog.wheel(rows);
-        } else if let Some(list) = &mut self.list {
-            list.picker.scroll(rows);
-        } else if let Some(picker) = self.surfaces.pickers.last_mut() {
-            picker.list.scroll(rows);
-        } else if let Some(Surface::Float(id)) = self.hits.scroll_surface_at(at) {
+        match self.above_all() {
+            Some(Front::Search) => return self.search.scroll(rows),
+            Some(Front::Dialog) => {
+                if let Some(dialog) = &mut self.dialog {
+                    dialog.wheel(rows);
+                }
+                return;
+            }
+            Some(Front::List) => {
+                if let Some(list) = &mut self.list {
+                    list.picker.scroll(rows);
+                }
+                return;
+            }
+            Some(Front::Picker) => {
+                if let Some(picker) = self.surfaces.pickers.last_mut() {
+                    picker.list.scroll(rows);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(Surface::Float(id)) = self.hits.scroll_surface_at(at) {
             self.surfaces.floats.scroll_window(id, rows);
         } else if let Some(Asking::Question(form)) = self.asks_now() {
             form.scroll(rows);
@@ -1387,7 +1450,7 @@ impl Open {
 
     fn click(&mut self, target: Option<ClickTarget>, at: Position) {
         let is_toast = matches!(target, Some(ClickTarget::ToastClose(_)));
-        let is_in_front = !self.is_above_windows() && self.answers_now().is_none();
+        let is_in_front = self.above_all().is_none() && self.front() != Front::Ask;
         if !is_toast && is_in_front && self.surfaces.floats.click_beside(at) {
             return self.tell_windows();
         }
@@ -1422,8 +1485,8 @@ impl Open {
             }
             ClickTarget::QueueRow(row) => self.focus_queued(row),
             ClickTarget::PlanRow(row) => {
-                let is_early = self.is_plan_early();
-                let dialog = self.dialog.as_mut().filter(|_| !is_early);
+                let takes = self.front() == Front::Plan;
+                let dialog = self.dialog.as_mut().filter(|_| takes);
                 let act = dialog.and_then(|dialog| dialog.click(usize::from(row)));
                 self.wants.extend(act.map(Want::Act));
             }
@@ -1552,13 +1615,12 @@ impl Open {
             let text = text.replace('\n', " ");
             Line::styled(format!("on its way: {text}"), t.tool_dim)
         }));
-        let has_plan = self.dialog.as_ref().is_some_and(Shown::is_plan);
         if self.is_deferred {
             notes.push(Line::from(vec![
                 Span::styled(key::DEFER_INPUT.label, t.keybind_key),
                 Span::styled(DEFERRED, t.tool_dim),
             ]));
-        } else if self.answers == Answers::Writing && (self.asking.is_some() || has_plan) {
+        } else if self.answers == Answers::Writing && (self.asking.is_some() || self.has_plan()) {
             notes.push(Line::styled(PAUSE_TO_ANSWER, t.todo_in_progress));
         }
         notes
