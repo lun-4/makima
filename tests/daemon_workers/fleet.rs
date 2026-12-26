@@ -17,7 +17,7 @@ use ukai_protocol::{
     ThreadState as State,
 };
 
-use ukai_daemon::{INTERRUPTED, RECOVERY_PAUSE};
+use ukai_daemon::{BROKEN_OFF, INTERRUPTED, RECOVERY_PAUSE};
 
 use super::follower::{LocalDoor, News, Thread};
 use super::rc::{DaemonProcess, Halt};
@@ -1654,6 +1654,49 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon(is_from_a_copy: bool) {
     laptop.stop();
 }
 
+/// The user closes the laptop with the project while it is still on its way.
+#[test]
+fn a_thread_goes_on_once_the_machine_with_its_project_is_back() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    let big = fs::File::create(desk.home.place.project().join("big")).unwrap();
+    big.set_len(8 << 30).unwrap();
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let new = New {
+        project: Some(project.id),
+        prompt: Some(FIRST.to_owned()),
+        confirmed: true,
+        ..on(&laptop.node)
+    };
+    let started = laptop.start(new).unwrap();
+    laptop.wait_state(&started.thread, "the copy to begin", |thread| {
+        matches!(thread.state, State::Copying { bytes: 1.., .. })
+    });
+    let Machine {
+        home, host, cli, ..
+    } = desk;
+    drop(cli);
+    host.stop();
+    laptop.wait_state(
+        &started.thread,
+        "the copy to break off",
+        |thread| matches!(&thread.state, State::Failed { reason } if reason == BROKEN_OFF),
+    );
+    big.set_len(1).unwrap();
+    let desk = {
+        let host = Host::start(&home.place);
+        Machine::on(home, host)
+    };
+    laptop.host.daemon.learn(desk.host.daemon.address());
+    let turn = laptop.home.provider.next_turn();
+    assert!(turn.request.contains(FIRST));
+    turn.finish(ANSWER);
+    desk.stop();
+    laptop.stop();
+}
+
 const DELEGATE: &str = "--!strict
 local plugin = require '@ukai-plugin'
 local commands = require '@ukai-contracts/commands'
@@ -2161,10 +2204,14 @@ fn a_thread_whose_copy_failed_tries_again_with_the_next_message() {
         prompt: Some(FIRST.to_owned()),
         ..on(&laptop.node)
     };
+    let mut phone = screen(&laptop.home.place);
     let started = laptop.start(new).unwrap();
     laptop.wait_state(&started.thread, "the copy to fail", |thread| {
         matches!(thread.state, State::Failed { .. })
     });
+    let push = next_push(&mut phone);
+    assert!(push.title.contains("failed"), "{}", push.title);
+    assert_eq!(push.thread.unwrap().thread, started.thread);
     let opened = connect(&laptop.home.place, "early").open(&laptop.node, &started.thread, true);
     let refused = opened.err().unwrap().to_string();
     assert!(refused.contains("Send a message to try again"), "{refused}");

@@ -94,7 +94,7 @@ Press `n` and write. Three fields above the message say where it goes:
 
 `Tab` goes to the fields, and `Enter` opens one. Or stay in the text: type `@`, and pick a project or a machine. The mention leaves the message, and the model never sees it.
 
-If the machine has no copy yet, the project is copied first, and the thread opens once it is there. You are asked before a big copy. If the primary is offline, you pick another copy to start from, which may be older. If a daemon stops during the copy, the thread waits with your messages, and goes on once both machines are back.
+If the machine has no copy yet, the project is copied first, and the thread opens once it is there. You are asked before a big copy. If the primary is offline, you pick another copy to start from, which may be older. If a daemon stops during the copy, or you close the laptop that has the project, the thread waits with your messages, and goes on once both machines are back.
 
 If the thread cannot take a message that waited, for example because its worker does not start, the message stays and the thread shows the reason. Your next message or opening the thread tries again, in order. If the system kills the daemon in the very moment it hands a message over, the agent may get that message twice. It never gets lost.
 

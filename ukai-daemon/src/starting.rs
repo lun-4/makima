@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -23,11 +23,11 @@ use serde::{Deserialize, Serialize};
 use smol::Timer;
 use thiserror::Error;
 use ukai_client::Failure;
+use ukai_plugins::contracts::Happening;
 use ukai_protocol::{CopyInfo, CopyPlan, FAILED_CODE, NewThread, ThreadState, TransferState};
 
 use crate::{
-    copies::{Copies, CopyError},
-    mesh::MeshError,
+    copies::{Copies, CopyError, CopyNews},
     projects,
     state::{State, StateError},
     threads::{self, ThreadError, Threads},
@@ -41,6 +41,12 @@ pub const TOO_MANY_PROMPTS: &str = "too many messages wait for the copy of the p
 pub const STILL_COPYING: &str = "the project of this thread is still being copied";
 pub const INTERRUPTED: &str =
     "the daemon stopped before the copy was done; it goes on once the other machine is there";
+pub const BROKEN_OFF: &str =
+    "the other machine went away before the copy was done; it goes on once that is there";
+/// Before a copy that broke off is tried again although its source looks online. Doubled each time.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
+const LONGEST_RETRY: Duration = Duration::from_secs(10 * 60);
+const MOST_DOUBLINGS: u32 = 10;
 
 #[derive(Debug, Error)]
 pub(crate) enum StartError {
@@ -102,8 +108,11 @@ struct Pending {
     state: Mutex<ThreadState>,
     /// The messages so far. `None` once the thread itself takes them, or is deleted.
     prompts: Mutex<Option<VecDeque<Arc<str>>>>,
-    /// An earlier daemon stopped during the copy, so it is tried again without a message.
+    /// Without a message, the copy is tried again once its source is there: this daemon or that of the
+    /// source stopped meanwhile.
     resumes: AtomicBool,
+    /// How often it broke off.
+    breaks: AtomicU32,
 }
 
 /// A [`Pending`] as `ukai.db` has it.
@@ -180,6 +189,7 @@ fn restored(state: &State) -> Result<BTreeMap<String, Arc<Pending>>, StateError>
             }),
             prompts: Mutex::new(Some(prompts.into_iter().map(Arc::from).collect())),
             resumes: AtomicBool::new(true),
+            breaks: AtomicU32::new(0),
         };
         all.insert(id, Arc::new(pending));
     }
@@ -236,22 +246,53 @@ impl Starter {
     pub(crate) async fn resume(self: &Arc<Self>) {
         let all = self.pending.lock_unpoisoned().clone();
         for (id, pending) in all {
-            if pending.resumes.load(Ordering::Acquire) && self.tries_again(&id, &pending) {
-                let copied = self.go_on(&id, &pending).await;
-                let waits = matches!(
-                    copied,
-                    Err(StartError::Offline { .. }
-                        | StartError::Copy(CopyError::Mesh(MeshError::Offline(_))))
-                );
-                pending.resumes.store(waits, Ordering::Release);
-                if waits {
-                    *pending.state.lock_unpoisoned() = ThreadState::Failed {
-                        reason: INTERRUPTED.to_owned(),
-                    };
-                    self.changed.notify(usize::MAX);
-                }
-            }
+            self.resume_one(&id, &pending).await;
         }
+    }
+
+    async fn resume_one(self: &Arc<Self>, id: &str, pending: &Arc<Pending>) {
+        let reason = match &*pending.state.lock_unpoisoned() {
+            ThreadState::Failed { reason } => reason.clone(),
+            _ => return,
+        };
+        if !pending.resumes.load(Ordering::Acquire) || !self.tries_again(id, pending) {
+            return;
+        }
+        match self.go_on(id, pending).await {
+            // Whoever waits for the copy sees to the rest.
+            Ok(()) => {}
+            Err(StartError::Offline { .. }) => self.wait(pending, reason),
+            Err(StartError::Copy(error)) if error.is_broken_off() => self.wait(pending, reason),
+            Err(_) => self.give_up(id, pending),
+        }
+    }
+
+    fn wait(&self, pending: &Pending, reason: String) {
+        *pending.state.lock_unpoisoned() = ThreadState::Failed { reason };
+        self.changed.notify(usize::MAX);
+    }
+
+    /// It goes on with the next message, so the user has to hear of it.
+    fn give_up(&self, id: &str, pending: &Pending) {
+        pending.resumes.store(false, Ordering::Release);
+        self.threads.tell(id, Happening::Failed);
+    }
+
+    /// Its source may be back already, and then no news of that comes any more.
+    fn broke_off(self: &Arc<Self>, id: String, pending: Arc<Pending>) {
+        pending.resumes.store(true, Ordering::Release);
+        self.fail(&id, &pending, BROKEN_OFF.to_owned());
+        let breaks = pending.breaks.fetch_add(1, Ordering::Relaxed);
+        let pause = RETRY_PAUSE.saturating_mul(1 << breaks.min(MOST_DOUBLINGS));
+        let starter = Arc::clone(self);
+        smol::spawn(async move {
+            Timer::after(pause.min(LONGEST_RETRY)).await;
+            let current = starter.pending.lock_unpoisoned().get(&id).cloned();
+            if current.is_some_and(|current| Arc::ptr_eq(&current, &pending)) {
+                starter.resume_one(&id, &pending).await;
+            }
+        })
+        .detach();
     }
 
     /// Writes down what a thread waits with, or that it waits no more.
@@ -357,6 +398,7 @@ impl Starter {
             }),
             prompts: Mutex::new(Some(prompt.into_iter().map(Arc::from).collect())),
             resumes: AtomicBool::new(false),
+            breaks: AtomicU32::new(0),
         });
         match folder {
             Some(cwd) => self.start_in(&name, pending, cwd).await?,
@@ -445,7 +487,7 @@ impl Starter {
         self: &Arc<Self>,
         pending: &Pending,
         confirmed: bool,
-    ) -> Result<flume::Receiver<TransferState>, StartError> {
+    ) -> Result<flume::Receiver<CopyNews>, StartError> {
         let starter = Arc::clone(self);
         let project = pending.project.clone().unwrap_or_default();
         let from = pending.from.clone();
@@ -458,7 +500,7 @@ impl Starter {
         project: &str,
         from: Option<String>,
         confirmed: bool,
-    ) -> Result<flume::Receiver<TransferState>, StartError> {
+    ) -> Result<flume::Receiver<CopyNews>, StartError> {
         let failed = |error| match error {
             CopyError::PrimaryOffline(_) => StartError::Offline {
                 error: Box::new(error),
@@ -487,7 +529,7 @@ impl Starter {
         match started() {
             // Another one was just finished.
             Err(StartError::Copy(CopyError::AlreadyThere { path, .. })) => {
-                let _ = watcher.send(TransferState::Copied { path });
+                let _ = watcher.send(TransferState::Copied { path }.into());
             }
             started => started?,
         }
@@ -547,13 +589,16 @@ impl Starter {
         self: &Arc<Self>,
         id: String,
         pending: Arc<Pending>,
-        news: flume::Receiver<TransferState>,
+        news: flume::Receiver<CopyNews>,
     ) {
         let starter = Arc::clone(self);
         smol::spawn(async move {
             let mut failure = "the copy ended without a result".to_owned();
-            while let Ok(state) = news.recv_async().await {
-                match state {
+            while let Ok(news) = news.recv_async().await {
+                if news.is_broken_off {
+                    return starter.broke_off(id, pending);
+                }
+                match news.state {
                     TransferState::Copying { bytes, total } => {
                         *pending.state.lock_unpoisoned() = ThreadState::Copying { bytes, total };
                         starter.changed.notify(usize::MAX);
@@ -572,6 +617,7 @@ impl Starter {
                 }
             }
             starter.fail(&id, &pending, failure);
+            starter.give_up(&id, &pending);
         })
         .detach();
     }
@@ -827,6 +873,7 @@ mod tests {
             state: Mutex::new(ThreadState::Working),
             prompts: Mutex::new(Some(VecDeque::new())),
             resumes: AtomicBool::new(false),
+            breaks: Default::default(),
         };
         let queued = texts
             .iter()

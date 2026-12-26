@@ -763,6 +763,11 @@ impl Threads {
         listed
     }
 
+    /// Tells what happened in a thread that has no worker yet.
+    pub(crate) fn tell(&self, session_id: &str, kind: Happening) {
+        let _ = self.0.happened.send((session_id.to_owned(), kind));
+    }
+
     fn activity(&self) -> Arc<Activity> {
         let Inner {
             state,

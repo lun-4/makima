@@ -80,6 +80,36 @@ pub enum CopyError {
     Receive(#[from] ReceiveError),
 }
 
+impl CopyError {
+    /// The source went away, so another try may work once it is back.
+    pub(crate) fn is_broken_off(&self) -> bool {
+        matches!(
+            self,
+            Self::PrimaryOffline(_)
+                | Self::Stream(_)
+                | Self::Mesh(MeshError::Offline(_))
+                | Self::Receive(ReceiveError::Stream(_) | ReceiveError::Incomplete)
+        )
+    }
+}
+
+/// How a copy stands, for whoever waits for it here.
+#[derive(Clone, Debug)]
+pub(crate) struct CopyNews {
+    pub(crate) state: TransferState,
+    /// As [`CopyError::is_broken_off`].
+    pub(crate) is_broken_off: bool,
+}
+
+impl From<TransferState> for CopyNews {
+    fn from(state: TransferState) -> Self {
+        Self {
+            state,
+            is_broken_off: false,
+        }
+    }
+}
+
 impl From<PeerError> for CopyError {
     fn from(error: PeerError) -> Self {
         match error {
@@ -106,7 +136,7 @@ enum Activity {
     Copying {
         id: String,
         /// Streams of other nodes that wait for news.
-        watchers: Vec<flume::Sender<TransferState>>,
+        watchers: Vec<flume::Sender<CopyNews>>,
     },
     Removing,
 }
@@ -197,7 +227,7 @@ impl Copies {
         let (watcher, news) = flume::unbounded();
         write_answer(&mut node, self.start(project, from, Some(watcher)))?;
         news.iter()
-            .try_for_each(|state| write_line(&mut node, &state))?;
+            .try_for_each(|news| write_line(&mut node, &news.state))?;
         node.finish()
     }
 
@@ -367,7 +397,7 @@ impl Copies {
         self: &Arc<Self>,
         project: &str,
         from: Option<String>,
-        watcher: Option<flume::Sender<TransferState>>,
+        watcher: Option<flume::Sender<CopyNews>>,
     ) -> Result<String, CopyError> {
         let mut active = self.active.lock_unpoisoned();
         match active.get_mut(project) {
@@ -393,12 +423,15 @@ impl Copies {
             let end = match copies.receive(&project, &started, &route) {
                 Ok(path) => {
                     copies.clients.broadcast(&Event::DirectoryChanged);
-                    TransferState::Copied { path }
+                    TransferState::Copied { path }.into()
                 }
                 Err(error) => {
                     tracing::warn!(%error, project, "copy failed");
-                    TransferState::Failed {
-                        message: error.to_string(),
+                    CopyNews {
+                        is_broken_off: error.is_broken_off(),
+                        state: TransferState::Failed {
+                            message: error.to_string(),
+                        },
                     }
                 }
             };
@@ -408,13 +441,13 @@ impl Copies {
     }
 
     /// Tells everyone who waits for a copy how it stands, and forgets it when it is over.
-    fn tell(&self, project: &str, state: TransferState) {
+    fn tell(&self, project: &str, news: CopyNews) {
         let mut active = self.active.lock_unpoisoned();
         if let Some(Activity::Copying { id, watchers }) = active.get_mut(project) {
-            watchers.retain(|watcher| watcher.send(state.clone()).is_ok());
-            self.broadcast(id, project, self.state.node, state.clone());
+            watchers.retain(|watcher| watcher.send(news.clone()).is_ok());
+            self.broadcast(id, project, self.state.node, news.state.clone());
         }
-        if !matches!(state, TransferState::Copying { .. }) {
+        if !matches!(news.state, TransferState::Copying { .. }) {
             active.remove(project);
             self.settled.notify_all();
         }
@@ -453,7 +486,7 @@ impl Copies {
             let step = (total / PROGRESS_STEPS).max(MIN_STEP_BYTES);
             if told.is_none_or(|told| bytes < told || bytes - told >= step) {
                 told = Some(bytes);
-                self.tell(project, TransferState::Copying { bytes, total });
+                self.tell(project, TransferState::Copying { bytes, total }.into());
             }
         })?;
         // The project may have been removed or moved here meanwhile.
