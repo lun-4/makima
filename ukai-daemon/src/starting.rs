@@ -48,6 +48,8 @@ pub(crate) enum StartError {
     PrimaryMissing { name: String, path: String },
     #[error("no folder for a thread without a project: {0}")]
     Scratch(io::Error),
+    #[error("{cwd} is not known to belong to the project {project} on this machine")]
+    OtherFolder { cwd: String, project: String },
     #[error("`id`: {0}")]
     Id(MakimaIdParseError),
     #[error("`model`: {0}")]
@@ -324,7 +326,16 @@ impl Starter {
         if self.has_begun(&name) || self.pending.lock_unpoisoned().contains_key(&name) {
             return Ok(name);
         }
-        // Its project may have a sandbox of its own, also for whoever names only the folder.
+        // Its project may have a sandbox of its own, also for whoever names only the folder. Who names
+        // both cannot have the thread work for one project in the folder of another.
+        if let (Some(project), Some(cwd)) = (&project, &cwd)
+            && !projects::has(&self.state, project, Path::new(cwd)).await
+        {
+            return Err(StartError::OtherFolder {
+                cwd: cwd.clone(),
+                project: project.clone(),
+            });
+        }
         let project = match (project, &cwd) {
             (None, Some(cwd)) => projects::around(&self.state, Path::new(cwd)).await,
             (project, _) => project,

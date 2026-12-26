@@ -19,6 +19,8 @@ const SHORT_ID_CHARS: usize = 8;
 /// File systems allow 255 for a whole name.
 const MAX_NAME_BYTES: usize = 100;
 /// How long the folders of projects are looked at.
+/// The folder itself, and then every project.
+const LOOKS: usize = 2;
 const LOOK_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error)]
@@ -137,14 +139,27 @@ pub(crate) fn at(state: &State, path: &str) -> Option<ProjectInfo> {
 /// with the links in `folder` followed, and then with those in the paths of the projects too, which
 /// had none when they were added.
 pub(crate) async fn around(state: &State, folder: &Path) -> Option<String> {
-    around_by(state, folder, canonicalize_clean).await
+    around_by(state, folder, canonicalize_clean).await.project
+}
+
+/// Whether a thread of `project` may work in `folder`: no other project is around it. Says no as well
+/// when that is not known in time.
+pub(crate) async fn has(state: &State, project: &str, folder: &Path) -> bool {
+    let around = around_by(state, folder, canonicalize_clean).await;
+    around.is_sure && around.project.as_deref() == Some(project)
+}
+
+struct Around {
+    project: Option<String>,
+    /// Links were followed, on every drive in question.
+    is_sure: bool,
 }
 
 async fn around_by(
     state: &State,
     folder: &Path,
     resolve: impl Fn(&Path) -> PathBuf + Send + 'static,
-) -> Option<String> {
+) -> Around {
     let mut places = places_here(state);
     let mut project = innermost(&places, &normalize_path(folder));
     let folder = folder.to_owned();
@@ -159,6 +174,7 @@ async fn around_by(
     })
     .detach();
     let mut limit = Timer::after(LOOK_LIMIT);
+    let mut looks = 0;
     loop {
         let next = async { news.recv_async().await.ok() };
         let late = async {
@@ -167,9 +183,11 @@ async fn around_by(
             None
         };
         let Some(found) = next.or(late).await else {
-            return project;
+            let is_sure = looks == LOOKS;
+            return Around { project, is_sure };
         };
         project = found;
+        looks += 1;
     }
 }
 
@@ -485,7 +503,7 @@ mod tests {
             canonicalize_clean(path)
         };
         let found = smol::block_on(around_by(&state, &folders[0], resolve));
-        assert_eq!(found, Some(app.id));
+        assert_eq!((found.project, found.is_sure), (Some(app.id), false));
         drop(answers);
     }
 

@@ -900,6 +900,8 @@ return plugin.consumer<<unknown>> {
           known:prompt(words[2], 'from a plugin')
         elseif words[1] == 'start' then
           return known:start { cwd = words[2], machine = words[3] }
+        elseif words[1] == 'start-for' then
+          return known:start { project = words[2], cwd = words[3] }
         elseif words[1] == 'stop' then
           context:require(workers):stop(words[2])
         elseif words[1] == 'models' then
@@ -917,6 +919,47 @@ return plugin.consumer<<unknown>> {
   end,
 }
 ";
+
+/// Neither with the name of the project that it may use, nor through a link in there.
+#[test]
+fn a_plugin_starts_nothing_in_the_folder_of_another_project() {
+    let home = Home::new();
+    write(&home, "ukai/operator.luau", OPERATOR);
+    let host = Host::start(&home.place);
+    let mut cli = Cli::new(&home);
+    let [mine, other] = ["mine", "other"].map(|name| home.place.0.join(name));
+    fs::create_dir_all(mine.join("inside")).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&other, mine.join("link")).unwrap();
+    let [project, _] = [&mine, &other].map(|folder| {
+        let add = Request::AddProject {
+            path: folder.to_str().unwrap().to_owned(),
+            name: None,
+        };
+        cli.ask::<ProjectInfo>(&add).unwrap().id
+    });
+    compose(
+        &home,
+        &format!(
+            "return {{ add = {{ {{ id = 'operator', package = 'operator' }} }}, grants = {{ operator = {{ 'ukai/commands', 'ukai/models', 'ukai/threads', 'ukai/workers' }} }}, narrow = {{ operator = {{ ['ukai/threads'] = {{ projects = {{ '{project}' }} }} }} }} }}"
+        ),
+    );
+    cli.reload().unwrap();
+    let mut start = |folder: &Path| -> Result<Option<String>, ClientError> {
+        cli.ask(&Request::RunCommand {
+            name: "operate".to_owned(),
+            arguments: format!("start-for {project} {}", folder.display()),
+        })
+    };
+    for folder in [&other, &mine.join("link"), &home.place.project()] {
+        let refused = start(folder).unwrap_err().to_string();
+        assert!(refused.contains("belong to the project"), "{refused}");
+    }
+    assert!(host.threads.list().is_empty());
+    let started = start(&mine.join("inside")).unwrap().unwrap();
+    assert_eq!(host.info(&started).project, Some(project.clone()));
+    host.stop();
+}
 
 #[test]
 fn a_plugin_operates_threads_within_its_narrowing() {
