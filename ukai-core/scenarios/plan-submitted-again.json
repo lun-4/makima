@@ -1,0 +1,28 @@
+{
+  "about": "the agent submits its plan, the user refines it, and it comes up again when the agent submits it again, but not at the end of the turn",
+  "behaviour": ["dialog-5"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/session/config", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "config": {"generation": 0, "model": {"id": {"provider": "mock", "id": "slow"}, "context_window": 128000, "thinking": "yes", "vision": false}, "settings": {"thinking": "off", "fast": false}, "workflow": false, "mode": {"id": "plan", "label": "[PLAN]", "plan_path": "/plans/one.md"}, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj"}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "record": {"t": "state", "d": {"seq": 30, "agent": null, "generation": 0, "change": {"kind": "plugin", "key": "plan/state", "version": 1, "value": {"CiM7WjYTqWDzhkpJRaNin": {"path": "/plans/one.md", "written": true}}}}}}}
+    ]},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "builtin", "asker": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin"}, "action": "plan_submit"}}},
+    {"on": "thread", "expect": {"method": "_makima/session/plan/read", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin"}}, "as": "first"},
+    {"on": "thread", "answer": "first", "result": {"path": "/plans/one.md", "content": "# A plan"}},
+    {"see": {"thread": {"dialog": {"kind": "plan", "text": "# A plan"}, "is_working": true}}},
+    {"wait": 500},
+    {"user": "choose", "option": "Refine the plan"},
+    {"see": {"thread": {"dialog": null}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 1, "background_calls": 0}}},
+    {"see": {"thread": {"dialog": null, "is_working": false}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 2, "background_calls": 0}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "builtin", "asker": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin"}, "action": "plan_submit"}}},
+    {"on": "thread", "expect": {"method": "_makima/session/plan/read", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin"}}, "as": "second"},
+    {"on": "thread", "answer": "second", "result": {"path": "/plans/one.md", "content": "# A better plan"}},
+    {"see": {"thread": {"dialog": {"kind": "plan", "text": "# A better plan"}, "is_working": true}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 2, "background_calls": 0}}},
+    {"see": {"thread": {"dialog": {"kind": "plan"}, "is_working": false}}}
+  ]
+}

@@ -173,7 +173,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **dialog-1** One at a time: going back, a plan, a login, MCP servers. Closing it ends what the worker still does for it.
 - **dialog-2** Going back offers the newest prompt first. The one that was chosen is in the field again.
 - **dialog-3** With the link, all of them go but the plan.
-- **dialog-5** A plan is offered when it is written and the agent rests. Closed, it stays away until the next such turn, or until the user wants it. While another dialog is open, it waits behind it. That of an agent behind another one waits until the user looks at that agent.
+- **dialog-5** A plan is offered when it is written and the agent rests. Closed, it stays away until the next such turn, or until the user wants it. One that the agent submits (`plan_submit`) comes up at once, also when the user closed it before, and the end of that turn does not offer it again. While another dialog is open, it waits behind it. That of an agent behind another one waits until the user looks at that agent.
 - **dialog-6** A login goes on in the background for 10 minutes, as the user goes to a browser for it. One that ends with the link is told.
 - **shell-1** `!make` runs in a shell of the machine, and the agent reads the output with the next message. It does not with `!!make`. Stop ends both.
 - **shell-2** They are in no journal, so they are on screen only while the thread is open. One that the link was lost for has failed.

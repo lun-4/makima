@@ -100,6 +100,8 @@ struct Plan {
     is_shown: bool,
     /// By itself, since the agent is done with it.
     is_raised: bool,
+    /// In the turn that goes on, so the end of that turn does not offer it again.
+    is_submitted: bool,
     is_parallel: bool,
     text: Option<String>,
     is_asked: bool,
@@ -535,19 +537,23 @@ impl Dialogs {
     pub(crate) fn follow(&mut self, scene: Scene) {
         self.scene = scene;
         let has_mode = self.scene.path.is_some();
-        let is_ready = has_mode && self.scene.plan.is_written && !self.scene.is_working;
+        let is_working = self.scene.is_working;
+        let is_ready = has_mode && self.scene.plan.is_written && !is_working;
         let plan = self.plan();
         if is_ready != plan.was_ready {
             plan.was_ready = is_ready;
             plan.text = None;
             plan.is_asked = false;
-            plan.is_shown = is_ready;
-            plan.is_raised = is_ready;
+            if !plan.is_submitted {
+                plan.is_shown = is_ready;
+                plan.is_raised = is_ready;
+            }
             // What the user does in another dialog goes on in it.
             if self.open.is_none() {
                 self.id += 1;
             }
         }
+        self.plan().is_submitted &= has_mode && is_working;
         if !has_mode {
             self.plan().is_shown = false;
             if self.wants_models() {
@@ -594,7 +600,9 @@ impl Dialogs {
         if is_on_screen && self.scene.path.is_none() {
             return out.notice(NO_PLAN.to_owned(), false);
         }
+        let is_working = !is_on_screen || self.scene.is_working;
         let plan = self.plan_of(agent);
+        plan.is_submitted = is_working;
         plan.is_shown = true;
         plan.is_raised = true;
         plan.is_asked = false;
@@ -1427,6 +1435,48 @@ mod tests {
         assert_eq!(user.sees().unwrap().kind, DialogKind::Plan);
         assert!(user.dialogs.has_raised_plan());
         assert_eq!(user.told()[0].0, PLAN_READ);
+    }
+
+    #[test]
+    fn a_plan_that_was_submitted_again_is_offered_once() {
+        let mut user = User::new();
+        for _ in 0..2 {
+            user.dialogs.follow(scene(true, true));
+            assert_eq!(user.sees(), None);
+            user.dialogs.show_plan(&mut user.out, None);
+            assert!(user.dialogs.has_raised_plan());
+            user.chooses("Refine");
+            user.dialogs.follow(scene(true, false));
+            assert_eq!(
+                user.sees(),
+                None,
+                "the end of the turn does not bring it back"
+            );
+        }
+        user.dialogs.follow(scene(true, true));
+        user.dialogs.follow(scene(true, false));
+        assert!(user.sees().is_some(), "nobody submitted it in this turn");
+    }
+
+    #[test]
+    fn a_plan_submitted_behind_another_agent_is_there_while_its_turn_goes_on() {
+        const CHILD: &str = "child";
+        let child = |is_working| Scene {
+            agent: CHILD.to_owned(),
+            ..scene(true, is_working)
+        };
+        let mut user = User::new();
+        user.dialogs.follow(child(false));
+        user.chooses("Refine");
+        user.dialogs.follow(scene(false, false));
+        user.dialogs
+            .show_plan(&mut user.out, Some(CHILD.to_owned()));
+        user.dialogs.follow(child(true));
+        assert_eq!(user.sees().unwrap().kind, DialogKind::Plan);
+        user.dialogs.follow(child(false));
+        assert_eq!(user.sees().unwrap().kind, DialogKind::Plan);
+        user.dialogs.follow(child(true));
+        assert_eq!(user.sees(), None);
     }
 
     #[test]
