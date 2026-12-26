@@ -131,17 +131,23 @@ fn is_snapshot(name: &OsStr, prefix: &OsStr) -> bool {
     !version.is_empty() && version.iter().all(u8::is_ascii_digit)
 }
 
-fn remove_snapshots(database: &Path) {
+pub(super) fn snapshots(database: &Path) -> Vec<PathBuf> {
     let (Some(dir), Some(name)) = (database.parent(), database.file_name()) else {
-        return;
+        return Vec::new();
     };
     let mut prefix = name.to_owned();
     prefix.push(SNAPSHOT_SUFFIX);
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if is_snapshot(&entry.file_name(), &prefix)
-            && let Err(error) = fs::remove_file(entry.path())
-        {
-            warn!(%error, path = %entry.path().display(), "old snapshot not removed");
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| is_snapshot(&entry.file_name(), &prefix))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn remove_snapshots(database: &Path) {
+    for path in snapshots(database) {
+        if let Err(error) = fs::remove_file(&path) {
+            warn!(%error, path = %path.display(), "old snapshot not removed");
         }
     }
 }

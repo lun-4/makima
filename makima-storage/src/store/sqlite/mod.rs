@@ -191,6 +191,17 @@ pub struct SqliteStore {
     durable_commits: Mutex<Vec<i64>>,
 }
 
+/// The database, what it was before an upgrade, and what was imported into it.
+fn keep_sessions_private(root: &Path, database: &Path) -> Result<(), StoreError> {
+    ukai::keep_files_private(database)?;
+    let archive = root.join(SESSIONS_DIR).join(ARCHIVE_DIR);
+    let paths = upgrade::snapshots(database).into_iter().chain([archive]);
+    paths.into_iter().try_for_each(|path| {
+        let metadata = fs::symlink_metadata(&path);
+        ukai::close_to_others(&path, metadata)
+    })
+}
+
 impl SqliteStore {
     pub fn open(root: &Path) -> Result<Self, StoreError> {
         Self::open_with_clock(root, system_clock())
@@ -210,7 +221,7 @@ impl SqliteStore {
         let path = root.join(DB_FILE);
         ukai::create_private_file(&path)?;
         // Everything that was ever said is in there, and what tools printed.
-        if let Err(error) = ukai::keep_files_private(&path) {
+        if let Err(error) = keep_sessions_private(root, &path) {
             warn!(%error, "other users may read the sessions");
         }
         let mut write = connection::open(&path, Role::Write)?;

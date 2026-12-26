@@ -183,9 +183,17 @@ fn nobody_else_reads_the_sessions() {
     assert_eq!(mode(DB_FILE), 0o600);
     assert_eq!(mode(&format!("{DB_FILE}-wal")), 0o600);
     drop(store);
-    fs::set_permissions(dir.path().join(DB_FILE), fs::Permissions::from_mode(0o644)).unwrap();
+    let archive = format!("{SESSIONS_DIR}/{ARCHIVE_DIR}");
+    let snapshot = format!("{DB_FILE}.schema-0");
+    fs::create_dir_all(dir.path().join(&archive)).unwrap();
+    fs::write(dir.path().join(&snapshot), "").unwrap();
+    for (name, open) in [(DB_FILE, 0o644), (&archive, 0o755), (&snapshot, 0o644)] {
+        let permissions = fs::Permissions::from_mode(open);
+        fs::set_permissions(dir.path().join(name), permissions).unwrap();
+    }
     let _store = SqliteStore::open(dir.path()).unwrap();
     assert_eq!(mode(DB_FILE), 0o600);
+    assert_eq!((mode(&archive), mode(&snapshot)), (0o700, 0o600));
 }
 
 #[test]

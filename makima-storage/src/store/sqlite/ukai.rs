@@ -562,7 +562,10 @@ pub(super) fn keep_files_private(database: &Path) -> Result<(), StoreError> {
 }
 
 #[cfg(unix)]
-fn close_to_others(path: &Path, metadata: io::Result<Metadata>) -> Result<(), StoreError> {
+pub(super) fn close_to_others(
+    path: &Path,
+    metadata: io::Result<Metadata>,
+) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt;
     const OTHERS: u32 = 0o077;
     let mode = match metadata {
@@ -588,7 +591,10 @@ fn close_to_others(path: &Path, metadata: io::Result<Metadata>) -> Result<(), St
 }
 
 #[cfg(not(unix))]
-fn close_to_others(_path: &Path, _metadata: io::Result<Metadata>) -> Result<(), StoreError> {
+pub(super) fn close_to_others(
+    _path: &Path,
+    _metadata: io::Result<Metadata>,
+) -> Result<(), StoreError> {
     Ok(())
 }
 
