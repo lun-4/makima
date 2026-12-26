@@ -888,6 +888,57 @@ impl OpenedEditor {
     }
 }
 
+/// Like `code` without `--wait`.
+#[test]
+fn what_is_written_after_the_editor_returned_is_saved() {
+    let served = Served::new();
+    let client = served.connect(LAPTOP);
+    let mut editor = OpenedEditor::new(&served, &client);
+    editor.done.send(0).unwrap();
+    editor.held = None;
+    assert_eq!(editor.reply.recv_timeout(HANG_GUARD), Ok(0));
+    for text in [AFTER, "and once more"] {
+        fs::write(&editor.copy, text).unwrap();
+        poll_until("the text to be in the file", || {
+            (fs::read_to_string(&editor.file).unwrap() == text).then_some(())
+        });
+    }
+    let told: Vec<_> = client.actions().try_iter().collect();
+    let is_about_it = |action: &UiAction| matches!(action, UiAction::Notice { text, level: NoticeLevel::Info } if text.contains("plan.md"));
+    assert!(!told.is_empty() && told.iter().all(is_about_it));
+    remove_unchanged_copies();
+    assert!(!editor.copy.exists());
+}
+
+/// Nobody can save it, so it stays where it is.
+#[test]
+fn what_is_written_after_the_editor_and_the_worker_are_gone_is_named() {
+    let served = Served::new();
+    let client = served.connect(LAPTOP);
+    let mut editor = OpenedEditor::new(&served, &client);
+    editor.done.send(0).unwrap();
+    editor.held = None;
+    assert_eq!(editor.reply.recv_timeout(HANG_GUARD), Ok(0));
+    drop(served);
+    poll_until("the client to give up", || {
+        client.port().is_disconnected().then_some(())
+    });
+    assert_eq!(unsaved_edits(), [""; 0]);
+    fs::write(&editor.copy, AFTER).unwrap();
+    remove_unchanged_copies();
+    let [told] = &unsaved_edits()[..] else {
+        panic!("one edit is not saved");
+    };
+    assert!(told.contains(editor.copy.to_str().unwrap()), "{told}");
+    let other = Served::new();
+    let tab = other.connect(LAPTOP);
+    let UiAction::Notice { text, .. } = tab.actions().recv_timeout(HANG_GUARD).unwrap() else {
+        panic!("another tab tells of it");
+    };
+    assert!(text.contains(editor.copy.to_str().unwrap()), "{text}");
+    fs::remove_dir_all(editor.copy.parent().unwrap()).unwrap();
+}
+
 /// The line breaks while the user still writes, or with the text on its way.
 #[test_case(false ; "while the editor is open")]
 #[test_case(true ; "while it is saved")]

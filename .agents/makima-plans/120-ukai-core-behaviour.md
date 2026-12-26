@@ -142,6 +142,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 - **editor-1** To close it ends it only if nothing is lost. A tap beside it, Escape and its button are the same, and any of them is easily a mistake: with a text that is not saved it stays and asks (`asks_to_discard`). `discard` is the answer, and to go on writing or to save takes the question back. A screen that has the text in a program of its own says `discard`. *W closed it, and the text was gone.*
 - **editor-2** Who leaves the thread meanwhile gets the text as a notice that stays (tell-2).
+- **editor-3** A program of its own may return before the user wrote anything. What it writes after that (`late`) goes into the file as well, for as long as the thread is on screen, and a notice says so. What the worker does not take is told like in editor-2.
 
 ## Notices
 

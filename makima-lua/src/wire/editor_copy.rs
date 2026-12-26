@@ -3,8 +3,9 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use std::{fs, io};
 
 use makima_domain::LockExt;
@@ -18,6 +19,9 @@ use crate::api::top::NoticeLevel;
 const NOT_CONFIRMED: &str = "the session worker went away before it saved it";
 const NOT_TAKEN: &str = "you closed the editor without saving it";
 const FILE_CHANGED: &str = "the file has something else in it by now";
+const SESSION_GONE: &str = "the session it belongs to is not open here any more";
+/// An editor may still be writing what is newer.
+const SETTLES_IN: Duration = Duration::from_millis(200);
 
 /// Every copy that nobody saved yet, for when the same file is opened again. The
 /// worker that asks then may be a new one.
@@ -38,18 +42,66 @@ struct Unsaved {
     path: PathBuf,
     /// Somebody still has the [`EditorCopy`].
     is_held: bool,
+    /// Its editor returned with nothing changed, and may go on in a window of
+    /// its own.
+    is_late: bool,
+    /// The text in it that the user knows is not saved.
+    told: Option<String>,
+}
+
+impl Unsaved {
+    /// What is in it, if nobody saved that.
+    fn edited(&self) -> Option<String> {
+        let text = fs::read_to_string(&self.path).ok()?;
+        (text != self.original).then_some(text)
+    }
 }
 
 /// What the user wrote and nobody saved, for when this process ends. The copies
 /// stay.
 pub fn unsaved_edits() -> Vec<String> {
     let all = UNSAVED.lock_unpoisoned();
-    let edited = all
-        .iter()
-        .filter(|copy| fs::read_to_string(&copy.path).is_ok_and(|text| text != copy.original));
+    let edited = all.iter().filter(|copy| copy.edited().is_some());
     edited
         .map(|copy| not_saved(&copy.shown, NOT_CONFIRMED, &copy.path))
         .collect()
+}
+
+/// Removes the copies in which the user wrote nothing. For the end of this
+/// process: an editor that is still open has nobody left who looks at them.
+pub fn remove_unchanged_copies() {
+    let mut all = UNSAVED.lock_unpoisoned();
+    for copy in all.extract_if(.., |copy| copy.edited().is_none()) {
+        remove(&copy.path);
+    }
+}
+
+/// Whether an editor may still write into a copy that no worker saves.
+pub(super) fn has_abandoned() -> bool {
+    UNSAVED.lock_unpoisoned().iter().any(|copy| !copy.is_held)
+}
+
+/// Tells of what was written into such copies since the last time.
+pub(super) fn tell_abandoned(ui: &flume::Sender<UiAction>) {
+    let mut all = UNSAVED.lock_unpoisoned();
+    for copy in all.iter_mut().filter(|copy| !copy.is_held) {
+        let text = copy
+            .edited()
+            .filter(|text| copy.told.as_ref() != Some(text));
+        if let Some(text) = text {
+            copy.told = Some(text);
+            let text = not_saved(&copy.shown, SESSION_GONE, &copy.path);
+            let level = NoticeLevel::Error;
+            let _ = ui.send(UiAction::Notice { text, level });
+        }
+    }
+}
+
+/// With its folder, which has nothing else.
+fn remove(copy: &Path) {
+    if let Some(dir) = copy.parent() {
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 /// An earlier edit that is in the copy when the editor opens. The user takes it
@@ -66,8 +118,11 @@ pub struct EditorCopy {
     /// As the user knows the file.
     shown: String,
     file: Option<FileOf>,
-    original: String,
+    original: Mutex<String>,
     offer: Option<Offer>,
+    /// When the text was written that was looked at last.
+    seen: Mutex<Option<SystemTime>>,
+    is_late: AtomicBool,
     dir: Option<TempDir>,
     refusal: Mutex<Option<String>>,
     ui: flume::Sender<UiAction>,
@@ -96,8 +151,10 @@ impl EditorCopy {
             file: session_id
                 .zip(file)
                 .map(|(session, path)| FileOf { session, path }),
-            original,
+            original: Mutex::new(original.clone()),
             offer: None,
+            seen: Mutex::default(),
+            is_late: AtomicBool::new(false),
             dir: Some(dir),
             refusal: Mutex::default(),
             ui,
@@ -106,9 +163,11 @@ impl EditorCopy {
         UNSAVED.lock_unpoisoned().push(Unsaved {
             file: copy.file.clone(),
             shown: copy.shown.clone(),
-            original: copy.original.clone(),
+            original,
             path: copy.path.clone(),
             is_held: true,
+            is_late: false,
+            told: None,
         });
         Ok(copy)
     }
@@ -126,7 +185,10 @@ impl EditorCopy {
         }
         let kept = {
             let mut all = UNSAVED.lock_unpoisoned();
-            let is_kept = |copy: &Unsaved| !copy.is_held && copy.file == self.file;
+            let is_kept = |copy: &Unsaved| {
+                let is_edited = !copy.is_late || copy.edited().is_some();
+                !copy.is_held && copy.file == self.file && is_edited
+            };
             let Some(at) = all.iter().rposition(is_kept) else {
                 return;
             };
@@ -136,8 +198,9 @@ impl EditorCopy {
             return;
         };
         // Else the worker had saved it, and only the answer got lost.
-        if text != self.original {
-            if kept.original != self.original {
+        let original = self.original();
+        if text != original {
+            if kept.original != original {
                 let level = NoticeLevel::Warn;
                 return self.tell(level, not_saved(&self.shown, FILE_CHANGED, &kept.path));
             }
@@ -146,7 +209,7 @@ impl EditorCopy {
                 Err(error) => {
                     let reason = error.to_string();
                     // It may be half written.
-                    let _ = fs::write(&self.path, &self.original);
+                    let _ = fs::write(&self.path, &original);
                     self.tell(
                         NoticeLevel::Warn,
                         not_saved(&self.shown, &reason, &kept.path),
@@ -160,9 +223,11 @@ impl EditorCopy {
             );
             self.tell(NoticeLevel::Info, text);
         }
-        if let Some(dir) = kept.path.parent() {
-            let _ = fs::remove_dir_all(dir);
-        }
+        remove(&kept.path);
+    }
+
+    fn original(&self) -> String {
+        self.original.lock_unpoisoned().clone()
     }
 
     fn write_offer(&self, text: String) -> io::Result<Offer> {
@@ -186,11 +251,59 @@ impl EditorCopy {
     /// can be saved.
     pub(super) fn changed(&self) -> Option<String> {
         let text = fs::read_to_string(&self.path).ok()?;
-        (text != self.original && !self.is_untaken(&text)).then_some(text)
+        (text != self.original() && !self.is_untaken(&text)).then_some(text)
     }
 
+    /// The worker has the text that the editor left.
     pub(super) fn saved(&self) {
         self.forget();
+    }
+
+    /// Its editor returned with nothing changed. False if the copy is to be
+    /// given up all the same.
+    pub(super) fn stays(&self, returned_at_once: bool) -> bool {
+        if self.offer.is_some() {
+            return false;
+        }
+        self.is_late.store(true, Ordering::Relaxed);
+        self.registered(|copy| copy.is_late = true);
+        if returned_at_once {
+            let text = format!(
+                "{} did not change so far. If your editor goes on in a window of its own, what you save there still goes into the file while makima runs.",
+                self.shown
+            );
+            self.tell(NoticeLevel::Info, text);
+        }
+        true
+    }
+
+    /// Whether somebody wrote into it since the last look.
+    pub(super) fn has_news(&self) -> bool {
+        let modified = fs::metadata(&self.path).and_then(|file| file.modified());
+        let Ok(modified) = modified else {
+            return false;
+        };
+        let age = SystemTime::now().duration_since(modified);
+        let settled = age.is_ok_and(|age| age >= SETTLES_IN);
+        settled && self.seen.lock_unpoisoned().replace(modified) != Some(modified)
+    }
+
+    /// The worker has this text, and the next one may come.
+    pub(super) fn saved_late(&self, text: String) {
+        self.registered(|copy| copy.original.clone_from(&text));
+        *self.original.lock_unpoisoned() = text;
+        let text = format!(
+            "{} has now what you wrote after your editor returned",
+            self.shown
+        );
+        self.tell(NoticeLevel::Info, text);
+    }
+
+    fn registered(&self, change: impl FnOnce(&mut Unsaved)) {
+        let mut all = UNSAVED.lock_unpoisoned();
+        if let Some(copy) = all.iter_mut().find(|copy| copy.path == self.path) {
+            change(copy);
+        }
     }
 
     pub(super) fn refused(&self, reason: String) {
@@ -223,10 +336,23 @@ impl Drop for EditorCopy {
         if is_saved {
             return;
         }
+        let mut told = None;
         let reason = match fs::read_to_string(&self.path) {
-            Ok(text) if text == self.original => return self.forget(),
+            Ok(text) if text == self.original() => {
+                if self.is_late.load(Ordering::Relaxed) {
+                    if let Some(dir) = self.dir.take() {
+                        let _ = dir.keep();
+                    }
+                    return self.registered(|copy| copy.is_held = false);
+                }
+                return self.forget();
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return self.forget(),
-            Ok(text) => self.is_untaken(&text).then(|| NOT_TAKEN.to_owned()),
+            Ok(text) => {
+                let is_untaken = self.is_untaken(&text);
+                told = Some(text);
+                is_untaken.then(|| NOT_TAKEN.to_owned())
+            }
             Err(error) => Some(error.to_string()),
         };
         if let Some(dir) = self.dir.take() {
@@ -241,10 +367,10 @@ impl Drop for EditorCopy {
         let text = not_saved(&self.shown, &reason, &self.path);
         tracing::warn!(path = %self.path.display(), reason, "an edit was not saved");
         self.tell(NoticeLevel::Error, text);
-        let mut all = UNSAVED.lock_unpoisoned();
-        if let Some(copy) = all.iter_mut().find(|copy| copy.path == self.path) {
+        self.registered(|copy| {
             copy.is_held = false;
-        }
+            copy.told = told;
+        });
     }
 }
 

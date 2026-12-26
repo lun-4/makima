@@ -11,6 +11,7 @@ mod daemon;
 mod dialog;
 mod field;
 mod home;
+mod late;
 mod local;
 mod look;
 mod parts;
@@ -26,6 +27,7 @@ mod views;
 mod world;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
@@ -44,12 +46,16 @@ use crate::terminal::{self, TerminalGuard};
 use crate::theme::{self, ThemesProvider};
 
 use home::{Go, Home, WINDOW_TITLE, Wake};
+use late::ReturnedCopy;
 pub use local::{DaemonThread, LocalDaemon};
 pub use look::web_look;
 pub use parts::format_size;
 pub use qr::{invitation_help, qr_lines};
 use shell::Shell;
 pub use transcript::{Said, transcript};
+
+/// An editor that returns faster than anybody reads may not have waited.
+const AT_ONCE: Duration = Duration::from_secs(2);
 
 pub struct UkaiParams {
     pub state: StateDir,
@@ -66,7 +72,7 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
     check_built()?;
     // The terminal prints when it is dropped, so a closed one must be known
     // before that.
-    let (_guard, mut terminal) = TerminalGuard::init().inspect_err(|_| stop.check_terminal())?;
+    let (guard, mut terminal) = TerminalGuard::init().inspect_err(|_| stop.check_terminal())?;
     let env = ClientEnv::of_global_file();
     color_compat::init(&env);
     EventLoop::prepare_theme();
@@ -89,7 +95,11 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
         };
         match go {
             Go::Quit => {
-                home.close();
+                let unsaved = home.close();
+                drop(guard);
+                for notice in unsaved {
+                    eprintln!("Warning: {notice}");
+                }
                 return Ok(());
             }
             Go::Suspend => {
@@ -98,10 +108,23 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
             }
             Go::Edit { what, name, text } => {
                 home.go_away();
+                let began = Instant::now();
                 let edited = {
                     let _paused = input.pause();
-                    terminal::edit_temp_content(&name, &text, &env, &mut terminal, &stop)
+                    terminal::edit_copy(&name, &text, &env, &mut terminal, &stop)
                 };
+                let edited = edited.map(|(edited, path)| {
+                    if edited == text {
+                        let copy = ReturnedCopy {
+                            name,
+                            path,
+                            known: text,
+                            at_once: began.elapsed() < AT_ONCE,
+                        };
+                        home.watch_copy(&what, copy);
+                    }
+                    edited
+                });
                 home.come_back(what, edited);
             }
         }

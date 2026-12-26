@@ -82,7 +82,7 @@ pub(crate) use convert::command::wire_candidate;
 pub use convert::input::activation;
 pub(crate) use convert::input::wire_incarnation;
 pub(crate) use convert::wire_prompts;
-pub use editor_copy::{EditorCopy, unsaved_edits};
+pub use editor_copy::{EditorCopy, remove_unchanged_copies, unsaved_edits};
 #[cfg(debug_assertions)]
 use link::in_process;
 use link::{Connection, Peer};

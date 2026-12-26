@@ -21,7 +21,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use smol::Timer;
 use ukai_core_host::view::{Contact, MOMENT, Project, ProjectCopy, StartQuestion, ThreadState};
 use ukai_core_host::{
@@ -48,8 +48,10 @@ use crate::wrap::total_rows;
 
 use super::compose::{Compose, Field, Wish};
 use super::daemon::ui_config;
+use super::late::{LateCopies, LateNews, ReturnedCopy};
 use super::parts::{Above, Choice, Deed, Purpose, Revoking, Rows, Wanted, date, format_size};
 use super::shell::{Away, Happened, News, Shell};
+use super::surfaces::{EDITOR, touch};
 use super::thread::{Edited, Open, Want};
 use super::views::{self, Spot, Tab};
 use super::world::{Remedy, World};
@@ -200,6 +202,7 @@ pub(super) struct Home {
     /// What the window of the terminal is to be called.
     title: Option<String>,
     editing: Option<Go>,
+    late: LateCopies,
     /// Opens once it can be: it may not be listed yet, or its project may still
     /// be on the way.
     awaited: Option<String>,
@@ -247,6 +250,7 @@ impl Home {
             thread: None,
             title: None,
             editing: None,
+            late: LateCopies::default(),
             awaited: None,
             said: Vec::new(),
             clipboard: ClipboardState::new(),
@@ -259,9 +263,36 @@ impl Home {
     }
 
     /// The threads go on, and what was typed is kept.
-    pub(super) fn close(self) {
+    /// Gives what to tell on the terminal.
+    pub(super) fn close(self) -> Vec<String> {
         if let Some(shell) = self.shell {
             shell.close();
+        }
+        self.late.end()
+    }
+
+    /// The user may go on in an editor that returned.
+    pub(super) fn watch_copy(&mut self, what: &Edited, copy: ReturnedCopy) {
+        if let (Edited::File { id, .. }, Some(thread)) = (what, &self.thread) {
+            let said = copy.at_once.then(|| copy.may_change());
+            self.late.watch(thread.id.clone(), *id, copy);
+            if let Some(said) = said {
+                self.say(said);
+            }
+        }
+    }
+
+    fn look_at_copies(&mut self) {
+        let thread = self.thread.as_ref().map(|thread| thread.id.clone());
+        for news in self.late.look(thread.as_deref()) {
+            match news {
+                LateNews::Save { editor, text } => {
+                    let act = touch(EDITOR, editor, &json!({ "type": "late", "text": text }));
+                    let thread = thread.clone().unwrap_or_default();
+                    self.act(Action::Thread { thread, act });
+                }
+                LateNews::Unsaved(text) => self.complain(text),
+            }
         }
     }
 
@@ -323,6 +354,7 @@ impl Home {
                 Happened::Anew => {
                     if let Some(mut open) = self.thread.take() {
                         open.end();
+                        self.late.opened(&open.id);
                         self.thread = Some(self.blank(open.id));
                     }
                 }
@@ -567,6 +599,7 @@ impl Home {
         }
         self.show_held();
         self.open_awaited();
+        self.look_at_copies();
         self.follow_thread();
         self.editing.take()
     }
@@ -706,6 +739,7 @@ impl Home {
 
     fn open(&mut self, thread: String) {
         self.said.clear();
+        self.late.opened(&thread);
         self.thread = Some(self.blank(thread.clone()));
         self.act(Action::Open { thread });
     }

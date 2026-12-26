@@ -190,6 +190,8 @@ enum About {
     Name(Writer),
     /// What the user wrote into a file.
     Saved,
+    /// The same, after the editor with this number was over.
+    SavedLate(u64, String),
     /// For what the core itself has open.
     Dialog(Asked),
     /// Only a failure is told.
@@ -912,6 +914,9 @@ impl Thread {
                 Todo::Save(call) => {
                     self.ask(turn, &call, About::Saved);
                 }
+                Todo::SaveLate { call, id, text } => {
+                    self.ask(turn, &call, About::SavedLate(id, text));
+                }
                 Todo::Reply(reply) => self.answer(turn, &reply),
                 Todo::Refuse {
                     request,
@@ -1247,6 +1252,11 @@ impl Thread {
             }
             (About::Saved, answer) => {
                 self.surfaces.saved(turn.out, answer.as_ref().map(drop));
+                self.do_todos(turn, composer);
+            }
+            (About::SavedLate(id, text), answer) => {
+                let answer = answer.as_ref().map(drop);
+                self.surfaces.saved_late(turn.out, (id, text), answer);
                 self.do_todos(turn, composer);
             }
             (About::Dialog(about), answer) => {

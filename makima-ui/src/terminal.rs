@@ -28,6 +28,7 @@ use futures_lite::future::or;
 use makima_config::NotificationMethod;
 use makima_config::env::ClientEnv;
 use smol::process::Command as AsyncCommand;
+use tempfile::{Builder, TempPath};
 
 use crate::stop::StopRequest;
 use crate::terminal_da::Da1Feature;
@@ -579,7 +580,6 @@ fn pop_keyboard_enhancement() {
     }
 }
 
-/// {name} is at the end of the name that the user sees.
 pub(crate) fn edit_temp_content(
     name: &str,
     content: &str,
@@ -587,17 +587,32 @@ pub(crate) fn edit_temp_content(
     terminal: &mut ratatui::DefaultTerminal,
     stop: &StopRequest,
 ) -> Result<String, String> {
-    let tmp = tempfile::Builder::new()
+    edit_copy(name, content, env, terminal, stop).map(|(text, _)| text)
+}
+
+/// Gives what is in the copy when the editor returns, and the copy. {name} is
+/// at the end of the name that the user sees.
+pub(crate) fn edit_copy(
+    name: &str,
+    content: &str,
+    env: &ClientEnv,
+    terminal: &mut ratatui::DefaultTerminal,
+    stop: &StopRequest,
+) -> Result<(String, TempPath), String> {
+    let tmp = Builder::new()
         .prefix("makima-")
         .suffix(&format!("-{name}"))
         .tempfile()
-        .map_err(|e| format!("Failed to create temp file: {e}"))?;
+        .map_err(|e| format!("Failed to create temp file: {e}"))?
+        .into_temp_path();
 
-    std::fs::write(tmp.path(), content).map_err(|e| format!("Failed to write temp file: {e}"))?;
+    std::fs::write(&tmp, content).map_err(|e| format!("Failed to write temp file: {e}"))?;
 
-    open_in_editor(tmp.path(), env, terminal, stop)?;
+    open_in_editor(&tmp, env, terminal, stop)?;
 
-    std::fs::read_to_string(tmp.path()).map_err(|e| format!("Failed to read edited content: {e}"))
+    let edited = std::fs::read_to_string(&tmp);
+    let edited = edited.map_err(|e| format!("Failed to read edited content: {e}"))?;
+    Ok((edited, tmp))
 }
 
 pub(crate) fn open_in_editor(

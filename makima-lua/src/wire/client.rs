@@ -39,7 +39,7 @@ use super::asks::is_ask;
 use super::call::{Answer, ClickedChats, HostRequest};
 use super::convert::command::menu;
 use super::convert::{list_picker, stored_prompts, win_command, wire_event};
-use super::editor_copy::EditorCopy;
+use super::editor_copy::{self, EditorCopy};
 use super::link::{Outbound, Peer};
 use super::port::{CallInbox, LuaPort, PortMessage};
 use super::session::{Mirror, SessionReceiver, Subscribing, named_session};
@@ -55,6 +55,12 @@ use crate::{UiAction, WinCommand, WinEvent};
 
 /// What an editor exits with that could not be started.
 pub(super) const EDITOR_FAILED: i32 = -1;
+/// An editor that returns faster than anybody reads may not have waited.
+const AT_ONCE: Duration = Duration::from_secs(2);
+/// Looking at a copy costs one `stat`.
+const LOOKS_EVERY: Duration = Duration::from_secs(2);
+/// As many as the worker knows.
+const MOST_LATE: usize = 32;
 const NO_COPY: &str = "no local copy to edit";
 /// Before each attempt to get back to a worker. The frontend waits meanwhile,
 /// so it gives up after a few seconds.
@@ -114,6 +120,10 @@ pub(super) struct Client {
     saving: HashMap<RequestId, Edit>,
     /// Edits that go out again once the worker is back.
     unsaved: Vec<Edit>,
+    /// Copies that their editors may still write into.
+    late: Vec<(MakimaId, Arc<EditorCopy>)>,
+    /// When such copies are looked at next.
+    looks_at: Instant,
     /// Counts the connections, as a request is only answered over its own.
     link: u64,
     /// The sessions whose agents this client let run.
@@ -167,6 +177,8 @@ enum Wake {
     Detached,
     Disconnected,
     Silent,
+    /// It is time to look at the copies that may still change.
+    Look,
     PortClosed,
 }
 
@@ -176,7 +188,13 @@ struct Edit {
     copy: Arc<EditorCopy>,
     /// `None` when the user changed nothing.
     changed: Option<String>,
+    /// `None` for what was written after the editor returned.
+    asked: Option<AskedEdit>,
+}
+
+struct AskedEdit {
     exit_code: i32,
+    opened: Instant,
     /// Asked for the editor, over that connection.
     request: RequestId,
     link: u64,
@@ -217,6 +235,8 @@ impl Client {
             resuming: HashMap::new(),
             saving: HashMap::new(),
             unsaved: Vec::new(),
+            late: Vec::new(),
+            looks_at: Instant::now(),
             link: 0,
             activated: HashSet::new(),
         }
@@ -275,6 +295,7 @@ impl Client {
                     self.resume()
                 }
                 Wake::Silent => self.ask_for_a_sign(),
+                Wake::Look => self.look(),
                 Wake::PortClosed => return,
             };
             if let Err(error) = handled {
@@ -505,6 +526,9 @@ impl Client {
 
     async fn next_wake(&mut self) -> Wake {
         let (silent, patience) = (self.silent, self.patience);
+        let may_change = !self.late.is_empty() || editor_copy::has_abandoned();
+        let looks_at = self.looks_at.max(Instant::now());
+        let looks_at = may_change.then_some(looks_at);
         let delivered = self.delivered.get();
         let Self {
             worker,
@@ -532,13 +556,22 @@ impl Client {
                     async { Wake::Task(next_done(tasks).await) },
                     or(
                         async { calls.next().await.map_or(Wake::PortClosed, Wake::Port) },
-                        async {
-                            let Some(silent) = silent else {
-                                return pending().await;
-                            };
-                            Timer::at(silent.since.max(delivered) + patience).await;
-                            Wake::Silent
-                        },
+                        or(
+                            async {
+                                let Some(silent) = silent else {
+                                    return pending().await;
+                                };
+                                Timer::at(silent.since.max(delivered) + patience).await;
+                                Wake::Silent
+                            },
+                            async {
+                                let Some(looks_at) = looks_at else {
+                                    return pending().await;
+                                };
+                                Timer::at(looks_at).await;
+                                Wake::Look
+                            },
+                        ),
                     ),
                 ),
             ),
@@ -991,6 +1024,7 @@ impl Client {
             reply_tx,
         });
         let link = self.link;
+        let opened = Instant::now();
         self.tasks.push(Box::pin(async move {
             let Ok(exit_code) = reply.recv_async().await else {
                 return answered(id, Err::<(), _>(RpcError::no_client_attached()));
@@ -1001,9 +1035,12 @@ impl Client {
                 id: edit,
                 copy,
                 changed,
-                exit_code,
-                request: id,
-                link,
+                asked: Some(AskedEdit {
+                    exit_code,
+                    opened,
+                    request: id,
+                    link,
+                }),
             })
         }));
         Ok(())
@@ -1013,7 +1050,14 @@ impl Client {
     /// it did.
     fn save_edit(&mut self, edit: Edit) -> Result<(), CodecError> {
         let Some(content) = &edit.changed else {
-            return self.end_edit(&edit, edit.exit_code);
+            if let Some(asked) = &edit.asked {
+                let at_once = asked.opened.elapsed() < AT_ONCE;
+                if asked.exit_code == 0 && edit.copy.stays(at_once) {
+                    self.watch(edit.id, Arc::clone(&edit.copy));
+                }
+                self.end_edit(asked, asked.exit_code)?;
+            }
+            return Ok(());
         };
         let save = ui::EditorSave {
             edit: edit.id,
@@ -1025,28 +1069,79 @@ impl Client {
         Ok(())
     }
 
+    /// An editor that returned may go on in a window of its own.
+    fn watch(&mut self, edit: MakimaId, copy: Arc<EditorCopy>) {
+        if self.late.is_empty() {
+            self.looks_at = Instant::now() + LOOKS_EVERY;
+        }
+        if self.late.len() == MOST_LATE {
+            self.late.remove(0);
+        }
+        self.late.push((edit, copy));
+    }
+
+    /// Has the worker save what was written after editors returned.
+    fn look(&mut self) -> Result<(), CodecError> {
+        self.looks_at = Instant::now() + LOOKS_EVERY;
+        editor_copy::tell_abandoned(&self.ui);
+        let written: Vec<_> = self
+            .late
+            .extract_if(.., |(_, copy)| copy.has_news())
+            .collect();
+        for (id, copy) in written {
+            let changed = copy.changed();
+            if changed.is_none() {
+                self.late.push((id, copy));
+                continue;
+            }
+            self.save_edit(Edit {
+                id,
+                copy,
+                changed,
+                asked: None,
+            })?;
+        }
+        Ok(())
+    }
+
     fn on_saved(&mut self, edit: Edit, response: Response) {
-        let exit_code = match response.into_result::<()>() {
-            Ok(()) => {
-                edit.copy.saved();
-                edit.exit_code
+        let Edit {
+            id,
+            copy,
+            changed,
+            asked,
+        } = edit;
+        let saved = response.into_result::<()>();
+        let is_saved = saved.is_ok();
+        if let Err(error) = saved {
+            copy.refused(error.message);
+        }
+        let Some(asked) = asked else {
+            if let Some(text) = changed.filter(|_| is_saved) {
+                copy.saved_late(text);
+                self.watch(id, copy);
             }
-            Err(error) => {
-                edit.copy.refused(error.message);
-                EDITOR_FAILED
-            }
+            return;
         };
-        if let Err(error) = self.end_edit(&edit, exit_code) {
+        if is_saved {
+            copy.saved();
+        }
+        let exit_code = if is_saved {
+            asked.exit_code
+        } else {
+            EDITOR_FAILED
+        };
+        if let Err(error) = self.end_edit(&asked, exit_code) {
             tracing::error!(%error, "the end of an edit did not encode");
         }
     }
 
     /// Answers the request for an editor, unless another connection brought it:
     /// nobody waits for it any more.
-    fn end_edit(&self, edit: &Edit, exit_code: i32) -> Result<(), CodecError> {
-        if edit.link == self.link {
+    fn end_edit(&self, asked: &AskedEdit, exit_code: i32) -> Result<(), CodecError> {
+        if asked.link == self.link {
             let result = ui::EditorResult { exit_code };
-            self.send(encode_result(edit.request.clone(), &result)?);
+            self.send(encode_result(asked.request.clone(), &result)?);
         }
         Ok(())
     }

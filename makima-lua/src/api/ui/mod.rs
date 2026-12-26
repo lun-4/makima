@@ -752,6 +752,10 @@ fn record_submission(agent: &AgentRef) -> Result<(), String> {
 /// with a notice. If the file changed in the meantime, it stays as it is, and
 /// a notice names the file that has the user's text.
 ///
+/// An editor that opens a window of its own may return before the user wrote
+/// anything. What is saved there later is still written to {path} while the
+/// TUI runs, but nothing tells the plugin.
+///
 /// @param path string File to open.
 /// @return (integer) Editor exit code, or -1 if no editor opened or the changes could not be saved.
 /// @example

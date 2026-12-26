@@ -194,6 +194,8 @@ struct OpenEdit {
     path: PathBuf,
     /// What the file has, as far as the client knows.
     known: String,
+    /// The editor returned. The client may still save what comes later.
+    is_over: bool,
 }
 
 /// A file on its way through a client's editor.
@@ -1020,12 +1022,14 @@ impl Worker {
                     content: content.clone(),
                 };
                 if self.open_edits.len() == MOST_OPEN_EDITS {
-                    self.open_edits.pop_front();
+                    let over = self.open_edits.iter().position(|open| open.is_over);
+                    self.open_edits.remove(over.unwrap_or(0));
                 }
                 self.open_edits.push_back(OpenEdit {
                     id: edit,
                     path: file.path.clone(),
                     known: content,
+                    is_over: false,
                 });
                 let asked_by = file.client;
                 let reply = PendingReply::Editor { file, edit };
@@ -1675,7 +1679,11 @@ impl Worker {
                 }
             },
             PendingReply::Editor { file, edit } => {
-                self.open_edits.retain(|open| open.id != edit);
+                // Its editor may go on in a window of its own.
+                let mut open = self.open_edits.iter_mut();
+                if let Some(open) = open.find(|open| open.id == edit) {
+                    open.is_over = true;
+                }
                 match response.into_result::<ui::EditorResult>() {
                     Ok(ui::EditorResult { exit_code }) => self.finish_edit(file, Ok(exit_code)),
                     Err(error) if error.code == NO_CLIENT_ATTACHED_CODE => {

@@ -115,6 +115,7 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
             let session = report.resumable();
             let started = Instant::now();
             drop(report);
+            makima_lua::remove_unchanged_copies();
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "session buffers dropped"

@@ -8781,6 +8781,10 @@ editor closes. A file over 8 MiB or one that is not UTF-8 text is refused
 with a notice. If the file changed in the meantime, it stays as it is, and
 a notice names the file that has the user's text.
 
+An editor that opens a window of its own may return before the user wrote
+anything. What is saved there later is still written to {path} while the
+TUI runs, but nothing tells the plugin.
+
 **Parameters:**
 
 - `{path}` (`string`) File to open.

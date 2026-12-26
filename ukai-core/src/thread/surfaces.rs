@@ -12,7 +12,7 @@
 //! | `picker` | its own | a `ListPicker` | `change`, `choice`, `delete` with an `index`, and `close` |
 //! | `menu` | 0 | `action`, a `BuiltinAction` or one of [`Screen::own_menus`](crate::Screen::own_menus), its `anchor`, and the `name` of a theme | `close` |
 //! | `splash` | 0 | a `BufferSnapshot`, while there is one | `show` with `width`, `height` and `elapsed_secs`, and `hide` |
-//! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `is_refused`, `asks_to_discard`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close`, `discard` |
+//! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `is_refused`, `asks_to_discard`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close`, `discard`, and `late` with a `text` that was written after the editor was over |
 //! | `view` | another one for each wish | `type`: `save`, `restore` with `scroll_top`, or `follow` | once it is done: the `WinView` for `save`, else anything |
 //! | `toasts` | 0 | a list of `ToastEntry` | `dismissed` with an `id` |
 //! | `bars` | 0 | `items`, a list of `BarEntry`, and `provider_stale` | `click` with a `handle`, and with the `id` of the `span` if that has one |
@@ -111,6 +111,10 @@ const NOTHING: &str = "{}";
 const IS_OVER: &str = r#"{"exit_code":0}"#;
 const ERROR_LEVEL: &str = "error";
 const THINKING: &str = "thinking";
+const SAVED_LATE: &str = "has now what you wrote after your editor returned";
+const UNKNOWN_FILE: &str = "A file that is not open any more";
+/// As many as the worker knows.
+const MOST_DONE: usize = 32;
 const WAITS: &str =
     "Not connected. Your text stays here, and can be saved once the connection is back.";
 
@@ -121,6 +125,12 @@ pub(crate) enum Todo {
     Tell(Call),
     /// A request, whose answer goes to [`Surfaces::saved`].
     Save(Call),
+    /// With the editor that was over, and what it wrote.
+    SaveLate {
+        call: Call,
+        id: u64,
+        text: String,
+    },
     Reply(Reply),
     Refuse {
         request: Raw,
@@ -250,6 +260,12 @@ impl Editor {
     }
 }
 
+struct Done {
+    file: File,
+    /// What came late, until the worker has it.
+    late: Option<String>,
+}
+
 #[derive(Clone, Serialize)]
 struct Unsaved {
     name: String,
@@ -285,6 +301,8 @@ pub(crate) struct Surfaces {
     last_editor: u64,
     /// Files that lost their place to another one, by their editor.
     replaced: BTreeMap<u64, File>,
+    /// Files that the user was done with, by their editor. One that did not wait may still write.
+    done: BTreeMap<u64, Done>,
     wishes: BTreeMap<u64, Wish>,
     last_wish: u64,
     toasts: Vec<Shown>,
@@ -461,6 +479,7 @@ tagged! {
         "save" => Save,
         "close" => Close,
         "discard" => Discard,
+        "late" => Late { text: String },
     }
 }
 
@@ -509,6 +528,7 @@ impl Surfaces {
             next_files: VecDeque::new(),
             last_editor: 0,
             replaced: BTreeMap::new(),
+            done: BTreeMap::new(),
             wishes: BTreeMap::new(),
             last_wish: 0,
             toasts: Vec::new(),
@@ -1042,16 +1062,16 @@ impl Surfaces {
                     self.splash(&wish);
                 }
             }
-            EDITOR if id == self.last_editor => {
+            EDITOR if self.editor.is_some() && id == self.last_editor => {
                 if let Some(edited) = read(out, name, event) {
                     self.edited(out, edited);
                 }
             }
-            EDITOR => {
-                if let Some(Edited::Write { text, .. }) = read(out, name, event) {
-                    self.written_late(out, id, text);
-                }
-            }
+            EDITOR => match read(out, name, event) {
+                Some(Edited::Write { text, .. }) => self.written_late(out, id, text),
+                Some(Edited::Late { text }) => self.save_late(out, id, text),
+                _ => {}
+            },
             VIEW => {
                 if let Some(Wish { request, .. }) = self.wishes.remove(&id) {
                     self.is_changed = true;
@@ -1217,7 +1237,62 @@ impl Surfaces {
                 self.is_changed = true;
             }
             Edited::Save | Edited::Close | Edited::Discard => self.end_edit(out),
-            Edited::Write { .. } | Edited::Unknown => {}
+            Edited::Write { .. } | Edited::Late { .. } | Edited::Unknown => {}
+        }
+    }
+
+    /// What an editor wrote that had returned before.
+    fn save_late(&mut self, out: &mut Out, id: u64, text: String) {
+        let Some(done) = self.done.get_mut(&id) else {
+            let name = UNKNOWN_FILE.to_owned();
+            return tell_unsaved(out, &[Unsaved { name, text }]);
+        };
+        // One that is on its way is followed by this one.
+        if done.late.replace(text).is_none() {
+            self.send_late(id);
+        }
+    }
+
+    fn send_late(&mut self, id: u64) {
+        let late = self.done.get(&id).filter(|_| self.is_linked);
+        if let Some(Done {
+            file,
+            late: Some(text),
+        }) = late
+        {
+            let params = SaveParams {
+                edit: &file.edit,
+                content: text,
+            };
+            let (call, text) = (Call::new(EDITOR_SAVE, &params), text.clone());
+            self.todos.push(Todo::SaveLate { call, id, text });
+        }
+    }
+
+    /// The answer to a [`Todo::SaveLate`].
+    pub(crate) fn saved_late(
+        &mut self,
+        out: &mut Out,
+        (id, text): (u64, String),
+        answer: Result<(), &Failure>,
+    ) {
+        let Some(done) = self.done.get_mut(&id) else {
+            return;
+        };
+        let place = done.file.place().to_owned();
+        match answer {
+            Ok(()) => {
+                out.notice(format!("{place} {SAVED_LATE}"), false);
+                done.late.take_if(|late| *late == text);
+                done.file.content = text;
+                self.send_late(id);
+            }
+            Err(failure) => {
+                out.notice(format!("{place}: {}", failure.message), true);
+                let late = done.late.take();
+                let text = late.unwrap_or(text);
+                tell_unsaved(out, &[Unsaved { name: place, text }]);
+            }
         }
     }
 
@@ -1270,6 +1345,13 @@ impl Surfaces {
         };
         self.is_changed = true;
         tell_unsaved(out, &editor.earlier);
+        if !editor.is_unsaved() {
+            if self.done.len() == MOST_DONE {
+                self.done.pop_first();
+            }
+            let (file, late) = (editor.file, None);
+            self.done.insert(self.last_editor, Done { file, late });
+        }
         if let Some(request) = editor.request {
             self.reply(request, IS_OVER);
         }
@@ -1281,6 +1363,7 @@ impl Surfaces {
     /// Nobody may close the link before the text is saved.
     pub(crate) fn is_saving(&self) -> bool {
         self.editor.as_ref().is_some_and(|editor| editor.is_saving)
+            || self.done.values().any(|done| done.late.is_some())
     }
 
     /// The user leaves the thread. What was not saved is told, since nobody else has it.
@@ -1306,6 +1389,10 @@ impl Surfaces {
             self.is_changed |= editor.problem.take_if(|it| it == WAITS).is_some();
         }
         self.save();
+        let done: Vec<_> = self.done.keys().copied().collect();
+        for id in done {
+            self.send_late(id);
+        }
     }
 
     pub(crate) fn lost(&mut self) {
@@ -1993,6 +2080,46 @@ mod tests {
         assert_eq!(shown["is_refused"], true);
         worker.save();
         assert_eq!(worker.editor()["is_refused"], false);
+    }
+
+    /// Like `code` without `--wait`.
+    #[test]
+    fn what_an_editor_writes_after_it_returned_is_saved() {
+        let mut worker = Worker::new(true);
+        worker.asks(UI_ACTION, &file(EDIT, NOTE, "before"));
+        let id = worker.surfaces.last_editor;
+        worker.save();
+        worker.todos();
+        let late = |text: &str| json!({ "type": "late", "text": text });
+        let save_late = |text: &str| Todo::SaveLate {
+            call: Call::new(
+                EDITOR_SAVE,
+                &EditorSave {
+                    edit: EDIT.parse().unwrap(),
+                    content: text.to_owned(),
+                },
+            ),
+            id,
+            text: text.to_owned(),
+        };
+        worker.user(EDITOR, id, &late("one"));
+        assert_eq!(worker.todos(), [save_late("one")]);
+        assert!(worker.surfaces.is_saving());
+        worker.user(EDITOR, id, &late("two"));
+        assert!(worker.todos().is_empty());
+        let (surfaces, out) = (&mut worker.surfaces, &mut worker.out);
+        surfaces.saved_late(out, (id, "one".to_owned()), Ok(()));
+        assert_eq!(worker.todos(), [save_late("two")]);
+        // It goes out again after a lost link.
+        worker.surfaces.lost();
+        worker.surfaces.ready();
+        assert_eq!(worker.todos(), [save_late("two")]);
+        assert_eq!(worker.notices(), [format!("{NOTE} {SAVED_LATE}")]);
+        let (surfaces, out) = (&mut worker.surfaces, &mut worker.out);
+        surfaces.saved_late(out, (id, "two".to_owned()), Err(&Failure::here(REFUSED)));
+        assert!(!worker.surfaces.is_saving());
+        let unsaved = format!("{NOTE} was not saved:\ntwo");
+        assert!(worker.notices().contains(&unsaved));
     }
 
     #[test]
