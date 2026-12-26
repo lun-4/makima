@@ -32,6 +32,9 @@ pub enum Action {
     NewThread(NewThreadAction),
     /// How tool output is drawn from now on, as [`Screen::appearance`](crate::Screen::appearance).
     Appear { appearance: Raw },
+    /// How much text the screen has room for, in letters of one width and in lines. Before a thread
+    /// is opened, and on every change. One that never says it does not count in those.
+    Resize { width: u16, height: u16 },
     /// Follow a thread, over lost links too, until it is left.
     Open { thread: String },
     /// Nobody looks at it any more. What was sent still goes out.

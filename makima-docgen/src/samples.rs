@@ -89,6 +89,10 @@ impl<'de> Deserializer<'de> for &mut Maker {
         visitor.visit_u8(1)
     }
 
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_u16(1)
+    }
+
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         visitor.visit_u32(1)
     }
@@ -161,7 +165,7 @@ impl<'de> Deserializer<'de> for &mut Maker {
     }
 
     forward_to_deserialize_any! {
-        i8 i16 i32 i64 i128 u16 u128 f32 f64 char bytes byte_buf unit unit_struct tuple_struct
+        i8 i16 i32 i64 i128 u128 f32 f64 char bytes byte_buf unit unit_struct tuple_struct
         identifier ignored_any
     }
 }

@@ -8,6 +8,7 @@ use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::tool::ToolCallReply;
 use crate::api::top::HostNotice;
+use crate::api::ui::Screens;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::ToastEvent;
 use crate::api::util::ctx::LuaCtx;
@@ -82,6 +83,7 @@ pub(crate) enum Request {
     /// Print saves nothing, saved preferences included.
     SaveNoPreferences,
     SetClockFormat(makima_config::ClockFormat),
+    SetScreens(Screens),
     SetShell(ResolvedShell),
     LoadSource {
         name: Arc<str>,
@@ -322,6 +324,7 @@ impl Request {
         match self {
             Self::SetVersion { .. }
             | Self::SetClockFormat(_)
+            | Self::SetScreens(_)
             | Self::ProviderUsageChanged { .. }
             | Self::RunKeybindCallback { .. }
             | Self::PickerEvent { .. } => Lane::Priority,

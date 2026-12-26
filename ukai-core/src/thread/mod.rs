@@ -53,7 +53,7 @@ use makima_protocol::{
         ANSWERED, APPEARANCE, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
         COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
         JOURNAL_START, LOGIN_NEWS, MCP_LIST, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE,
-        REFERENCES_EXPAND, REFERENCES_LIST, SESSION_ADMITTED, SESSION_BACKGROUND,
+        REFERENCES_EXPAND, REFERENCES_LIST, SCREEN, SESSION_ADMITTED, SESSION_BACKGROUND,
         SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT, SESSION_STATE,
         SESSION_SYNC, SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, STATE_GET, STATE_SET,
         SUBSCRIBE, TOOL_BUF, TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
@@ -226,9 +226,17 @@ struct Thread {
     pauses: Pauses,
     alive_by: Option<Time>,
     /// The link of a thread that was left ends then, if a stop is not confirmed.
+/// As `makima_protocol::window::Size`.
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+pub(crate) struct Cells {
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+}
+
     stopped_by: Option<Time>,
     journal: Journal,
     /// From a replay that started over. It takes the place of the other one once it is complete.
+    cells: Option<Cells>,
     coming: Option<Journal>,
     cursor: Cursor,
     lives: Lives,
@@ -274,6 +282,7 @@ impl Thread {
             coming: None,
             cursor: Cursor::default(),
             lives: Lives::default(),
+            cells: None,
             calls: Calls::new(screen.is_rich),
             items: Items::default(),
             asks: Asks::default(),
@@ -533,6 +542,9 @@ impl Thread {
         }
         self.surfaces.ready();
     }
+        if let Some(cells) = &self.cells {
+            self.notify(turn, &Call::new(SCREEN, cells));
+        }
 
     fn ask_history(&mut self, turn: &mut Turn<'_>) {
         let limit = MOST_RECALLED;
@@ -1972,7 +1984,8 @@ impl Threads {
         let composer = composer.or_insert_with(|| Composer::new(id.clone(), turn.known));
         composer.opens();
         turn.known.open_threads.insert(id.clone());
-        let thread = Thread::new(id.clone(), &self.screen);
+        let mut thread = Thread::new(id.clone(), &self.screen);
+        thread.cells = self.cells;
         self.open.insert(id, thread);
     }
 
@@ -1983,6 +1996,7 @@ impl Threads {
             if thread.is_ready() {
                 thread.notify(turn, &Call::new(APPEARANCE, &appearance));
                 for (call, asked) in thread.calls.ask_again(&thread.journal) {
+    cells: Option<Cells>,
                     thread.ask(turn, &asked, About::Body(call));
                 }
             }
@@ -1995,6 +2009,7 @@ impl Threads {
         if let Some(mut thread) = self.open.remove(id) {
             thread.is_left = true;
             if !thread.stopping.is_empty() {
+            cells: None,
                 thread.stopped_by = Some(turn.now.after(STOP_LIMIT));
             }
             self.leaving.push(thread);
@@ -2041,6 +2056,18 @@ impl Threads {
             return;
         };
         let Some(agent) = composer.due() else {
+    pub(crate) fn resize(&mut self, turn: &mut Turn<'_>, cells: Cells) {
+        if self.cells.replace(cells) == Some(cells) {
+            return;
+        }
+        for thread in self.open.values_mut().chain(&mut self.leaving) {
+            thread.cells = Some(cells);
+            if thread.is_ready() || matches!(thread.step, Step::Subscribing) {
+                thread.notify(turn, &Call::new(SCREEN, &cells));
+            }
+        }
+    }
+
             return;
         };
         let mut threads = self.open.get_mut(id).into_iter().chain(&mut self.leaving);
@@ -2534,6 +2561,21 @@ mod tests {
         let effects = replay.says(WORKER, &admitted);
         assert!(closes(&effects));
         assert!(!is_back(&drawn(&mut replay, effects)));
+        replay.assert_same_again();
+    }
+
+    #[test]
+    fn the_worker_hears_how_large_the_screen_is() {
+        let size = |width: u16| Input::Act(Action::Resize { width, height: 45 });
+        let told = |effects: &[Effect]| -> Vec<Value> {
+            let calls = Replay::written(effects, WORKER).into_iter();
+            let calls = calls.filter(|call| call["method"] == SCREEN);
+            calls.map(|call| call["params"]["width"].clone()).collect()
+        };
+        let mut replay = ready();
+        assert_eq!(told(&replay.give(size(170))), [170]);
+        assert_eq!(told(&replay.give(size(170))), Vec::<Value>::new());
+        assert_eq!(told(&replay.give(size(90))), [90]);
         replay.assert_same_again();
     }
 

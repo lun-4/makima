@@ -23,7 +23,7 @@ use makima_protocol::mcp::McpToggle;
 use makima_protocol::method::{
     APPEARANCE, AUTOCMD, BAR_CLICK, CHAT_CLOSED, CLOCK_FORMAT, FILES_CANCEL, KEYMAP_PRESS,
     MCP_TOGGLE, MESSAGE_LABEL, MODELS_REFRESH, Method, NOTIFY, PICKER_EVENT, PLAN_EDIT,
-    REFERENCES_EXPAND, REFERENCES_LIST, RequestMethod, SESSION_ACTIVATE, SESSION_CLOSED,
+    REFERENCES_EXPAND, REFERENCES_LIST, RequestMethod, SCREEN, SESSION_ACTIVATE, SESSION_CLOSED,
     SESSION_NOTIFY, SESSION_RESTORED, SYNC, TOAST_EVENT, TOOL_BODY, VERSION, VIEWS,
 };
 use makima_protocol::mode::ModeList;
@@ -36,6 +36,7 @@ use makima_protocol::status::{BarClick, ToastEventParams};
 use makima_protocol::subscribe::SessionParams;
 use makima_protocol::tool::{ToolBodyParams, ToolClick};
 use makima_protocol::ui::PickerEventParams;
+use makima_protocol::window::Size;
 use serde_json::Value;
 
 use super::asks::AskAnswer;
@@ -506,6 +507,11 @@ impl LuaPort {
             }
             Err(error) => tracing::warn!(%error, "the appearance does not encode"),
         }
+    }
+
+    /// In columns and rows, before plugins are to use it and on every change.
+    pub fn set_screen(&self, (width, height): (u16, u16)) {
+        self.tell::<SCREEN>(&Size { width, height });
     }
 
     /// Makes the worker know a session that a fixture made, after every call

@@ -91,7 +91,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
                 is Action.Open -> threads[action.thread] = FakeThread(action.thread).also { it.begin() }
                 is Action.Leave -> threads.remove(action.thread)?.leave()
                 is Action.Thread -> threads[action.thread]?.act(action.act)
-                is Action.Rename, is Action.Ask, is Action.Revoke, is Action.Appear -> Unit
+                is Action.Rename, is Action.Ask, is Action.Revoke, is Action.Appear, is Action.Resize -> Unit
             }
         }
     }

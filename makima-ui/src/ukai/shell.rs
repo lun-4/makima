@@ -203,6 +203,8 @@ pub(super) struct Shell {
     /// The thread on screen, which the next core has to open as well.
     open: Option<String>,
     world: Arc<World>,
+    /// How large the screen is, for the next core too.
+    size: Option<Action>,
     happened: Vec<Happened>,
 }
 
@@ -269,6 +271,7 @@ impl Shell {
             last_question: 0,
             open: None,
             world: Arc::default(),
+            size: None,
             happened: Vec::new(),
         }
     }
@@ -317,6 +320,7 @@ impl Shell {
         }
         #[cfg(test)]
         if let Core::Played(acted) = &mut self.core {
+            Action::Resize { .. } => self.size = Some(action.clone()),
             return acted.push(action);
         }
         self.give(Input::Act(action));
@@ -361,6 +365,9 @@ impl Shell {
             let answers = session.questions.iter().map(|question| Happened::Answer {
                 question: *question,
                 answer: Err(fault.to_string()),
+        if let Some(size) = self.size.clone() {
+            self.give(Input::Act(size));
+        }
             });
             self.happened.extend(answers);
         }

@@ -31,6 +31,7 @@ export const inputs: Input[] = [
   {"act":{"revoke":{"open":{"machine":"1"}}}},
   {"act":{"new_thread":{"open":{"project":"1"}}}},
   {"act":{"appear":{"appearance":1}}},
+  {"act":{"resize":{"width":1,"height":1}}},
   {"act":{"open":{"thread":"1"}}},
   {"act":{"leave":{"thread":"1"}}},
   {"act":{"thread":{"thread":"1","act":"earlier"}}},

@@ -15,7 +15,7 @@ use makima_lua::passed_on;
 use makima_providers::{ImageMediaType, ImageSource};
 use makima_storage::now_millis;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Flex, Layout, Margin, Position, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Position, Rect, Size};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
@@ -191,6 +191,8 @@ pub(super) struct Home {
     came_up: Option<Instant>,
     /// When the user closed a box above a thread, or held Enter since then.
     box_closed: Option<Instant>,
+    /// Of the screen, as the core knows it.
+    size: Option<(u16, u16)>,
     /// When the user last wrote in the thread on screen.
     wrote: Option<Instant>,
     form: Option<Compose>,
@@ -239,6 +241,7 @@ impl Home {
             held: VecDeque::new(),
             came_up: None,
             box_closed: None,
+            size: None,
             wrote: None,
             form: None,
             thread: None,
@@ -1219,6 +1222,13 @@ impl Home {
             Event::Paste(text) => Event::Paste(pasted_lines(&text)),
             event => event,
         };
+    /// Before a frame of {size}.
+    pub(super) fn resized(&mut self, Size { width, height }: Size) {
+        if self.size.replace((width, height)) != Some((width, height)) {
+            self.act(Action::Resize { width, height });
+        }
+    }
+
         if self.is_enter_of_a_box(&event) {
             self.box_closed = Some(Instant::now());
             return None;

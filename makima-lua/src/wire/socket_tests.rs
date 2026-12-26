@@ -1409,6 +1409,56 @@ end)"#;
     assert!(phone.actions().is_empty());
 }
 
+/// A worker has no terminal of its own. Its plugins see that of the client that
+/// they work for, or else of the one that the user is at.
+#[test]
+fn a_plugin_sees_the_screen_of_the_client_that_it_works_for() {
+    const PLUGIN: &str = "measures";
+    const SOURCE: &str = r#"
+local function tell()
+  local size = makima.ui.terminal_size()
+  makima.ui.toast({ body = size.cols .. "x" .. size.rows, timeout_ms = 0 })
+end
+makima.keymap.set("n", "<C-y>", tell)
+makima.api.create_autocmd("Measure", { callback = tell })"#;
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(PLUGIN, SOURCE).unwrap();
+    let worker = ServedWorker::start(&host).unwrap();
+    let connect = |name| Frontend::connect(worker.address().clone(), name, None).unwrap();
+    let (laptop, phone) = (connect(LAPTOP), connect(PHONE));
+    let key = poll_until("the keymap", || {
+        let keymaps = laptop.surfaces().keymaps.0.load_full();
+        keymaps.entries.first().map(|entry| entry.id)
+    });
+    let mut told = 0;
+    let mut sees = |size: &str| {
+        told += 1;
+        let toast = poll_until(size, || {
+            let toasts = laptop.surfaces().toasts.snapshot.load_full();
+            toasts.entries.get(told - 1).cloned()
+        });
+        assert_eq!(toast.spec.body.spans[0].text, size);
+    };
+    let measure = |by: &Frontend| by.port().fire_autocmd("Measure", Value::Null);
+
+    laptop.port().set_screen((170, 45));
+    measure(&laptop);
+    sees("170x45");
+    phone.port().set_screen((60, 90));
+    settle(&phone);
+    measure(&phone);
+    settle(&phone);
+    sees("170x45");
+    phone.port().run_keybind_callback(key, None);
+    sees("60x90");
+    phone.port().set_screen((90, 60));
+    settle(&phone);
+    laptop.port().run_keybind_callback(key, None);
+    sees("170x45");
+    phone.port().run_keybind_callback(key, None);
+    sees("90x60");
+}
+
 /// {for_phone} says whom the plugin acts for. Without that the client that the
 /// user is at gets it: here the laptop, which came first.
 #[test_case(true ; "of_the_client_that_asked")]

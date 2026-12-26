@@ -716,6 +716,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::SetClockFormat(format) => {
                             rt.lua.set_app_data(format);
                         }
+                        Request::SetScreens(screens) => {
+                            rt.lua.set_app_data(screens);
+                        }
                         Request::SetShell(shell) => {
                             rt.lua.set_app_data(shell);
                         }

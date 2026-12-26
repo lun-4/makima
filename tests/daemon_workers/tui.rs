@@ -553,6 +553,10 @@ makima.api.register_command({
   handler = function() assert(makima.ui.action("permission_menu", { anchor = "mine" })) end,
 })
 makima.api.register_command({
+  name = "rows", tui_only = true, description = "Says how large the terminal is",
+  handler = function() makima.notify(makima.ui.terminal_size().rows .. " rows") end,
+})
+makima.api.register_command({
   name = "files", tui_only = true, description = "Opens the file picker",
   handler = function() assert(makima.ui.action("file_picker")) end,
 })
@@ -601,6 +605,9 @@ fn use_everything(tui: &mut Tui, folder: &Path, provider: &Provider, found: &str
     tui.type_keys(ESCAPE);
     // Together with the next key it would be another one.
     tui.wait_for_frame("YOLO", false);
+
+    command(tui, "/rows");
+    tui.wait_for_text("40 rows");
 
     command(tui, "/files");
     tui.wait_for_text("note.txt");

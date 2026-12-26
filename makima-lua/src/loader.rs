@@ -24,6 +24,7 @@ use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::session::HeadlessSession;
 use crate::api::top::HostNotice;
+use crate::api::ui::Screens;
 use crate::api::ui::bar::BarReader;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::{ToastEvent, ToastReader};
@@ -1038,6 +1039,10 @@ impl EventHandle {
 
     pub fn set_clock_format(&self, format: makima_config::ClockFormat) {
         self.post(Request::SetClockFormat(format));
+    }
+
+    pub(crate) fn set_screens(&self, screens: Screens) {
+        self.post(Request::SetScreens(screens));
     }
 
     pub fn provider_usage_changed(

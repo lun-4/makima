@@ -177,6 +177,32 @@ function useWishes({ thread, tell }: Here, scroller: { current: HTMLElement | nu
   }, [wishes, tell]);
 }
 
+/** Plugins wrap text and place windows by how much fits. */
+function useSize(column: { current: HTMLElement | null }, cell: { current: HTMLElement | null }): void {
+  const shell = useShell();
+  useLayoutEffect(() => {
+    const [box, letters] = [column.current, cell.current];
+    if (!box || !letters) return;
+    const measure = () => {
+      const { width, height } = letters.getBoundingClientRect();
+      if (!width || !height) return;
+      const { paddingLeft, paddingRight } = getComputedStyle(box);
+      const room = box.clientWidth - Number.parseFloat(paddingLeft) - Number.parseFloat(paddingRight);
+      const cells = (pixels: number, one: number) => Math.min(0xffff, Math.max(1, Math.floor(pixels / one)));
+      const of = width / (letters.textContent?.length || 1);
+      shell.act({ resize: { width: cells(room, of), height: cells(innerHeight, height) } });
+    };
+    const watch = new ResizeObserver(measure);
+    watch.observe(box);
+    addEventListener("resize", measure);
+    measure();
+    return () => {
+      watch.disconnect();
+      removeEventListener("resize", measure);
+    };
+  }, [shell]);
+}
+
 function Conversation({ here }: { here: Here }) {
   const { id, thread, tell } = here;
   const scroller = useRef<HTMLDivElement>(null);
@@ -201,6 +227,9 @@ function Conversation({ here }: { here: Here }) {
     return () => watch.disconnect();
   }, []);
   useWishes(here, scroller, follows);
+  const column = useRef<HTMLDivElement>(null);
+  const cell = useRef<HTMLSpanElement>(null);
+  useSize(column, cell);
 
   return (
     <div
@@ -212,7 +241,7 @@ function Conversation({ here }: { here: Here }) {
         else if (sizes.current === sizeOf(box)) follows.current = false;
       }}
     >
-      <div className="column" aria-live="polite">
+      <div ref={column} className="column" aria-live="polite">
         {first > 0 && (
           <button type="button" className="quiet" onClick={() => tell("earlier")}>
             Show earlier messages
@@ -250,6 +279,9 @@ function Conversation({ here }: { here: Here }) {
           </p>
         )}
       </div>
+      <span ref={cell} className="cell" aria-hidden="true">
+        MMMMMMMMMM
+      </span>
     </div>
   );
 }

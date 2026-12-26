@@ -8383,8 +8383,11 @@ makima.ui.humantime(3661) -- "1h1m1s"
 makima.ui.terminal_size()
 ```
 
-Returns the current terminal size. Handy for sizing floating windows
-or wrapping text to fit the screen.
+Returns the size of the terminal of whoever uses makima. Handy for sizing
+floating windows or wrapping text to fit the screen. When several clients
+show the session, it is the one whose command, key or click runs this, or
+else the one that was used last. Without any, or for one that does not count
+in characters, it is 80 by 24.
 
 **Returns:** (`table`) `{cols, rows}`, terminal width and height in characters.
 

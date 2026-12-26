@@ -668,6 +668,13 @@ makima.api.register_command({
   handler = function() assert(makima.ui.action("permission_menu", { anchor = "mine" })) end,
 })
 makima.api.register_command({
+  name = "cells", tui_only = true, description = "Says how large the screen is",
+  handler = function()
+    local size = makima.ui.terminal_size()
+    makima.notify(("%d by %d cells"):format(size.cols, size.rows))
+  end,
+})
+makima.api.register_command({
   name = "note", tui_only = true, description = "Edits a file",
   handler = function(_, ctx)
     makima.ui.open_editor(makima.uv.cwd() .. "/note.txt")
@@ -740,6 +747,18 @@ fn ui_bridge() {
     page.click("teal");
     page.click("Send");
     page.wait_for_text("painted teal");
+
+    send(&page, "/cells");
+    page.wait_for_text(" cells");
+    let fits = page.eval(
+        "(() => {
+            const [, columns, rows] = /(\\d+) by (\\d+) cells/.exec(document.body.innerText);
+            const cell = document.querySelector('.cell').getBoundingClientRect();
+            const near = (cells, one, room) => cells * one <= room && (cells + 6) * one > room;
+            return near(columns, cell.width / 10, innerWidth) && near(rows, cell.height, innerHeight);
+        })()",
+    );
+    assert_eq!(fits, true);
 
     page.click("Message");
     page.write("see @need");

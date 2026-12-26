@@ -125,6 +125,7 @@ impl TabCtx {
     pub(super) fn publish_appearance(&self) {
         self.worker
             .publish_appearance(&self.lua_event_handle, &self.ui_config);
+        self.worker.publish_screen(&self.lua_event_handle);
     }
 
     /// Has the worker open a session, and resolves with all that its first

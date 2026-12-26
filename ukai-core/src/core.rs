@@ -14,7 +14,7 @@ use crate::{
     questions::{Answered, Asker, Questions},
     revocation::Revoking,
     stored::{DRAFTS_SLOT, Drafts, SLOT, Stored},
-    thread::Threads,
+    thread::{Cells, Threads},
     time::Time,
     values::SaveId,
     view::View,
@@ -283,6 +283,10 @@ impl Core {
             Action::Appear { appearance } => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 self.threads.appear(&mut turn, appearance);
+            }
+            Action::Resize { width, height } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.threads.resize(&mut turn, Cells { width, height });
             }
             Action::Leave { thread } => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);

@@ -31,6 +31,7 @@ export type Action =
   | { revoke: RevokeAction }
   | { new_thread: NewThreadAction }
   | { appear: { appearance: Raw } }
+  | { resize: { width: number; height: number } }
   | { open: { thread: string } }
   | { leave: { thread: string } }
   | { thread: { thread: string; act: ThreadAction } };

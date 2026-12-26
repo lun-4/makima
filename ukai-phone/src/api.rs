@@ -239,6 +239,10 @@ pub enum Action {
     Appear {
         appearance: Raw,
     },
+    Resize {
+        width: u16,
+        height: u16,
+    },
     Open {
         thread: String,
     },

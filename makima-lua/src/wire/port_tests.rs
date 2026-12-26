@@ -15,8 +15,8 @@ use makima_config::ClockFormat;
 use makima_domain::id::TurnId;
 use makima_domain::{ModelId, ModelSelection, ModelSettings};
 use makima_protocol::method::{
-    FILES_CANCEL, METHODS, Route, SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, UNSUBSCRIBE, WIN_EVENT,
-    WIN_RESYNC,
+    FILES_CANCEL, METHODS, Route, SCREEN, SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, UNSUBSCRIBE,
+    WIN_EVENT, WIN_RESYNC,
 };
 use makima_protocol::rpc::Notification;
 use makima_providers::ModelReport;
@@ -180,8 +180,8 @@ fn open(port: &LuaPort, root: &AgentRef) -> flume::Sender<Envelope> {
     stream
 }
 
-/// What a worker keeps for each client by itself, and tells no plugin.
-const OWN_TO_THE_WORKER: [&str; 7] = [
+/// What a worker keeps for each client by itself.
+const OWN_TO_THE_WORKER: [&str; 8] = [
     UNSUBSCRIBE,
     WIN_EVENT,
     WIN_RESYNC,
@@ -189,6 +189,7 @@ const OWN_TO_THE_WORKER: [&str; 7] = [
     SPLASH_TAKEN,
     SPLASH_HIDE,
     FILES_CANCEL,
+    SCREEN,
 ];
 
 /// One without its params is refused by a host that knows it, and passed over

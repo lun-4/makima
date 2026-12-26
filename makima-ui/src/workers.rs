@@ -12,7 +12,7 @@ use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::session_host::SHUTDOWN_LIMIT;
-use makima_lua::{Frontend, Handover, LuaPort, UiAction};
+use makima_lua::{Frontend, Handover, LuaPort, UiAction, tty_size};
 use makima_providers::ModelId;
 use makima_storage::store::StoreStatus;
 use tracing::warn;
@@ -67,6 +67,8 @@ pub(crate) struct WorkerLink {
     pub(crate) actions: flume::Receiver<UiAction>,
     /// The theme generation the worker has.
     appearance: Arc<Mutex<Option<u64>>>,
+    /// The size of the terminal that it knows, in columns and rows.
+    screen: Arc<Mutex<Option<(u16, u16)>>>,
     pub(crate) state: Arc<Mutex<WorkerState>>,
     attached: Option<Arc<Attached>>,
 }
@@ -127,6 +129,7 @@ impl WorkerLink {
             id: NEXT_LINK.fetch_add(1, Ordering::Relaxed),
             actions,
             appearance: Arc::default(),
+            screen: Arc::default(),
             state: Arc::default(),
             attached: None,
         }
@@ -155,6 +158,16 @@ impl WorkerLink {
         let generation = makima_highlight::theme_generation();
         if self.appearance.lock_unpoisoned().replace(generation) != Some(generation) {
             port.set_appearance(ui_config.tool_output_lines);
+        }
+    }
+
+    /// Its plugins wrap text and place windows by it, and it has no terminal.
+    pub(crate) fn publish_screen(&self, port: &LuaPort) {
+        let Some(size) = tty_size() else {
+            return;
+        };
+        if self.screen.lock_unpoisoned().replace(size) != Some(size) {
+            port.set_screen(size);
         }
     }
 

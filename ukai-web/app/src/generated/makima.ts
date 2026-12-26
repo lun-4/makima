@@ -679,6 +679,8 @@ export const VERSION = "_makima/ui/version";
 
 export const CLOCK_FORMAT = "_makima/ui/clock_format";
 
+export const SCREEN = "_makima/ui/screen";
+
 export const MESSAGE_LABEL = "_makima/ui/label";
 
 export const REFERENCES_LIST = "_makima/references/list";
@@ -1452,6 +1454,7 @@ export type Notices = {
   "_makima/ui/autocmd": Autocmd;
   "_makima/ui/version": VersionInfo;
   "_makima/ui/clock_format": ClockFormatParams;
+  "_makima/ui/screen": Size;
   "_makima/files/cancel": FilesCancel;
   "_makima/commands/complete": CompleteParams;
   "_makima/commands/complete/event": CompletionEventParams;

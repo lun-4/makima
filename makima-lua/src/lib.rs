@@ -48,6 +48,7 @@ pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
 pub use api::ui::toast::{
     ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,
 };
+pub use api::ui::tty_size;
 pub use api::ui::view::{
     AGENT_VIEW_CHANGED, AgentStatus, AgentView, AgentViewEntry, ContextView, DaemonStatus,
     DaemonView, InputPrefix, ModeView, ModelView, RetryView, SESSION_VIEW_CHANGED, SessionView,

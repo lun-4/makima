@@ -121,6 +121,7 @@ fn show(
         if let Some(go) = home.catch_up() {
             return Ok(go);
         }
+        home.resized(terminal.size()?);
         terminal.draw(|frame| {
             home.draw(frame);
             color_compat::downgrade_if_needed(frame.buffer_mut());

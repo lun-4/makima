@@ -58,7 +58,7 @@ use crate::tool::{
 use crate::ui::{EditorSave, PickerEventParams, UiAction};
 use crate::view::ViewSnapshot;
 use crate::window::{
-    WindowCommandParams, WindowEventParams, WindowOpen, WindowResync, WindowUpdate,
+    Size, WindowCommandParams, WindowEventParams, WindowOpen, WindowResync, WindowUpdate,
 };
 
 /// What a method carries. Its type has the name of its constant.
@@ -248,7 +248,6 @@ methods! {
     "_makima/session/login/answer" => LOGIN_ANSWER: ToSession(LoginAnswer);
     "_makima/session/login/cancel" => LOGIN_CANCEL: ToSession(LoginParams);
     "_makima/session/login/news" => LOGIN_NEWS: FromSession(LoginNewsParams);
-    /// Answered once the question was taken.
 
     "_makima/queue/list" => QUEUE_LIST: ToSession(QueueListParams) -> QueueList;
     "_makima/queue/remove" => QUEUE_REMOVE: ToSession(QueueRemoveParams) -> QueueRemoveResult;
@@ -310,6 +309,9 @@ methods! {
     "_makima/ui/autocmd" => AUTOCMD: ToWorker(Autocmd);
     "_makima/ui/version" => VERSION: ToWorker(VersionInfo), Kept;
     "_makima/ui/clock_format" => CLOCK_FORMAT: ToWorker(ClockFormatParams), Kept, Shown;
+    /// In cells, for those that have some. Plugins see that of the client that they
+    /// work for.
+    "_makima/ui/screen" => SCREEN: ToWorker(Size), Kept;
     "_makima/ui/label" => MESSAGE_LABEL: ToWorker(LabelParams) -> LabelResult;
 
     "_makima/references/list" => REFERENCES_LIST: ToWorker(ReferenceListParams) -> ReferenceList;

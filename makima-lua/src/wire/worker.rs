@@ -20,7 +20,7 @@ use makima_protocol::files::FilesCancel;
 use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::hello::{ClientId, ClientsParams};
 use makima_protocol::method::{
-    self, CLIENTS, EDITOR_SAVE, FILES_CANCEL, FILES_LIST, Mark, Method, PLAN_EDIT, Route,
+    self, CLIENTS, EDITOR_SAVE, FILES_CANCEL, FILES_LIST, Mark, Method, PLAN_EDIT, Route, SCREEN,
     SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHUTDOWN,
     SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION,
     UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
@@ -68,6 +68,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{LOOPBACK_CLIENT, LOOPBACK_NAME};
+use crate::api::ui::Screens;
 use crate::provider_usage::{UsageNews, UsageService};
 use crate::session_host::AGENT_SHUTDOWN_TIMEOUT;
 use crate::tool_wake::admit_tool_wake;
@@ -99,6 +100,8 @@ pub(super) struct Worker {
     clients: Vec<Attached>,
     /// The client that the user did something in last, while there is one.
     active: Option<ClientId>,
+    /// As the host knows them.
+    screens: Screens,
     last_activity: u64,
     last_request: i64,
     last_window: u64,
@@ -149,6 +152,8 @@ struct Attached {
     /// How the client shows things, by method. The host knows this of the
     /// active client only.
     shows: HashMap<&'static str, Notification>,
+    /// In columns and rows.
+    screen: Option<(u16, u16)>,
 }
 
 enum ClientWake {
@@ -288,6 +293,7 @@ impl Attached {
             splash: None,
             walks: FileWalks::default(),
             shows: HashMap::new(),
+            screen: None,
         }
     }
 
@@ -374,6 +380,7 @@ impl Worker {
             connections: Some(connections),
             clients: Vec::new(),
             active: None,
+            screens: Screens::default(),
             last_activity: 0,
             last_request: 0,
             last_window: 0,
@@ -663,6 +670,8 @@ impl Worker {
             let next = self.frontends().max_by_key(|client| client.activity);
             self.active = next.map(|client| client.id);
             self.show_as_active();
+        } else if gone.screen.is_some() {
+            self.tell_screens();
         }
         let windows: Vec<WindowId> = self.windows.keys().copied().collect();
         for win in windows {
@@ -705,6 +714,7 @@ impl Worker {
 
     /// Plugins see what the active client shows.
     fn show_as_active(&mut self) {
+        self.tell_screens();
         let Some(active) = self.active else {
             return;
         };
@@ -716,6 +726,18 @@ impl Worker {
             if let Err(error) = self.perform(active, shown) {
                 tracing::error!(%error, "what a client shows did not decode twice");
             }
+        }
+    }
+
+    fn tell_screens(&mut self) {
+        let sizes = self.clients.iter();
+        let sizes = sizes.filter_map(|client| Some((client.id, client.screen?)));
+        let sizes: Vec<_> = sizes.collect();
+        let active = self.active.filter(|_| !sizes.is_empty());
+        let screens = Screens { active, sizes };
+        if self.screens != screens {
+            self.screens.clone_from(&screens);
+            self.bridge.host.set_screens(screens);
         }
     }
 
@@ -1551,6 +1573,11 @@ impl Worker {
             SPLASH_HIDE => {
                 let SplashHide { show } = read::<SPLASH_HIDE>(notification.params)?;
                 client.splash.take_if(|splash| splash.is(show));
+            }
+            SCREEN => {
+                let Size { width, height } = read::<SCREEN>(notification.params)?;
+                client.screen = Some((width, height));
+                self.tell_screens();
             }
             FILES_CANCEL => {
                 let FilesCancel { walk } = read::<FILES_CANCEL>(notification.params)?;
