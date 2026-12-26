@@ -1,5 +1,5 @@
 use std::iter;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -40,6 +40,8 @@ use crate::protocol::{
 use crate::server::{Limits, NOT_READING, Server};
 
 const LOOPBACK: &str = "127.0.0.1:0";
+/// Where every connect fails at once: no listener ever holds port 0.
+const REFUSED_ADDR: &str = "127.0.0.1:0";
 const LATER: &str = "a small message after the large one";
 const PID: u32 = 11;
 const THIEF_PID: u32 = 12;
@@ -1136,12 +1138,9 @@ fn refusal_clears_once_the_server_is_simply_gone() {
         generate_token(),
     )));
     wait_for_refusal(&client);
-    let gone = StdTcpListener::bind(LOOPBACK).unwrap();
-    let gone_url = format!("ws://{}{STORE_PATH}", gone.local_addr().unwrap());
-    drop(gone);
 
     *found.lock_unpoisoned() = Some(Endpoint {
-        url: gone_url,
+        url: format!("ws://{REFUSED_ADDR}{STORE_PATH}"),
         token: harness.token.clone(),
     });
 
