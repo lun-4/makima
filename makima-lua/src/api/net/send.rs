@@ -369,8 +369,7 @@ pub(super) mod tests {
     use crate::api::net::{NON_HTTP_URL_ERR, create_net_table};
     use crate::plugin_permissions::PluginPermissions;
     use crate::runtime::TaskScope;
-    use crate::test_support::refused_addr;
-    use crate::test_support::{HANG_GUARD, bounded};
+    use crate::test_support::{HANG_GUARD, REFUSED_ADDR, bounded};
 
     const SHORT_IDLE_SECS: f64 = 0.2;
     const CHUNKED_HEAD: &[u8] =
@@ -648,8 +647,7 @@ pub(super) mod tests {
 
     #[test]
     fn refused_connection_is_a_connect_failure() {
-        let refused = refused_addr();
-        let url = format!("http://{}/", refused.addr);
+        let url = format!("http://{REFUSED_ADDR}/");
         let err = smol::block_on(bounded(open(params(&url)))).err().unwrap();
         assert!(err.starts_with(CONNECT_FAILED_ERR), "{err}");
     }
