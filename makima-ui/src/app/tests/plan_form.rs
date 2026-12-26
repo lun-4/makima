@@ -1,12 +1,15 @@
 use super::*;
 use crate::BUNDLE;
 use crate::app::session::DRAFT_SAVE_PAUSE;
+use makima_agent::plan_state;
 use makima_lua::InputPrefix;
 use test_case::test_case;
 
 /// Long enough that a second Esc always lands in the double-Esc window.
 const LONG_FLASH_MS: u64 = 3_600_000;
 const EDITED_STORED_PROMPT: &str = "a prompt from an earlier run!";
+const APPROVED_PLAN: &str = "# Plan";
+const REFINED_PLAN: &str = "# Refined plan";
 
 #[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
 #[test_case(Mode::Build, false ; "build_mode_tooldone_no_form")]
@@ -71,9 +74,15 @@ fn plan_submit_builtin_shows_form_marks_ready_pushes_message() {
 
     let mut app = test_app();
     set_root_mode(&mut app, Mode::Plan);
+    let root = app
+        .command_runtime
+        .target_agent(&app.command_target)
+        .unwrap();
+    commit_target_plan_path(&mut app, &root, plan_path.to_str().unwrap(), true);
     app.state.plan = PlanState::Drafting(plan_path);
 
     let actions = app.run_builtin(BuiltinAction::PlanSubmit);
+    app.sync_focused_plan_form();
     assert!(actions.is_empty());
     assert!(app.plan_form.is_visible());
     assert!(app.state.plan.is_ready());
@@ -90,6 +99,113 @@ fn plan_submit_builtin_shows_form_marks_ready_pushes_message() {
             ))),
         "plan body must not enter the model session context (display-only)"
     );
+}
+
+#[test_case(|_, _| {}, true ; "while_the_form_is_open")]
+#[test_case(|app, _| { app.update(Msg::Key(key(KeyCode::Esc))); }, false ; "after_esc")]
+#[test_case(|app, _| { app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event())); }, false ; "after_the_toggle_key")]
+#[test_case(|app, path| {
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    std::fs::write(path, REFINED_PLAN).unwrap();
+}, false ; "after_refine")]
+#[test_case(|app, _| app.transition_plan(PlanTrigger::InteractivePrompt), false ; "after_a_question")]
+fn a_repeated_plan_submit_leaves_the_form_open(between: fn(&mut App, &Path), open_between: bool) {
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, "# Plan").unwrap();
+    let mut app = test_app();
+    set_root_mode(&mut app, Mode::Plan);
+    app.root_agent = app.command_runtime.target_agent(&app.command_target);
+    ready_root_plan(&mut app, plan_path.to_str().unwrap());
+
+    between(&mut app, &plan_path);
+    app.sync_focused_plan_form();
+    assert_eq!(app.plan_form.is_visible(), open_between);
+
+    app.last_input = None;
+    app.run_builtin(BuiltinAction::PlanSubmit);
+    app.sync_focused_plan_form();
+    assert!(app.plan_form.is_visible());
+}
+
+#[test_case(APPROVED_PLAN, Some(APPROVED_PLAN) ; "of_the_approved_plan")]
+#[test_case(REFINED_PLAN, None ; "of_a_plan_changed_since")]
+fn a_repeated_plan_submit_keeps_only_a_current_approval(submitted: &str, kept: Option<&str>) {
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, submitted).unwrap();
+    let mut app = test_app();
+    set_root_mode(&mut app, Mode::Plan);
+    ready_root_plan(&mut app, plan_path.to_str().unwrap());
+    let root = app
+        .command_runtime
+        .target_agent(&app.command_target)
+        .unwrap();
+    let approval =
+        plan_state::approval_edit(&root, &plan_path, APPROVED_PLAN.into(), Default::default());
+    root.manager()
+        .journal()
+        .commit(JournalCommit {
+            state_edits: vec![approval.unwrap()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    app.run_builtin(BuiltinAction::PlanSubmit);
+    let access = root.state_access();
+    let plans = plan_state::slot(&access).unwrap().get(&access).unwrap();
+    let approved = plans.value.unwrap()[&root.id()].approved.clone();
+    assert_eq!(approved.map(|plan| plan.content).as_deref(), kept);
+}
+
+#[test]
+fn a_repeated_plan_submit_waits_until_the_user_stops_typing() {
+    const TYPED: [&str; 2] = ["drop ", "step two"];
+    let type_text = |app: &mut App, text: &str| {
+        for char in text.chars() {
+            app.update(Msg::Key(key(KeyCode::Char(char))));
+        }
+    };
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, "# Plan").unwrap();
+    let mut app = test_app();
+    set_root_mode(&mut app, Mode::Plan);
+    ready_root_plan(&mut app, plan_path.to_str().unwrap());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+
+    type_text(&mut app, TYPED[0]);
+    app.run_builtin(BuiltinAction::PlanSubmit);
+    app.run_builtin(BuiltinAction::PlanSubmit);
+    app.sync_focused_plan_form();
+    type_text(&mut app, TYPED[1]);
+    let _ = app.tick();
+    assert!(!app.plan_form.is_visible());
+    assert!(!app.plan_form.parallel());
+    assert_eq!(app.input_box.buffer.value(), TYPED.concat());
+    assert!(app.cadence().frame().is_some(), "wakes up to open the form");
+
+    app.last_input = Some(Instant::now() - IDLE_AGE);
+    assert_eq!(app.tick(), Dirty::YES);
+    assert!(app.plan_form.is_visible());
+}
+
+#[test]
+fn a_plan_submit_of_a_subagent_behind_another_chat_opens_its_form() {
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, "# Plan").unwrap();
+    let mut app = test_app();
+    let (child, _input) =
+        spawn_input_child_with_mode(&mut app, TASK_ID, SUBAGENT_NAME, AgentMode::Plan(plan_path));
+
+    app.submit_plan(Some(&child));
+    app.sync_focused_plan_form();
+    assert!(!app.plan_form.is_visible());
+
+    focus_chat(&mut app, 1, &child);
+    app.sync_focused_plan_form();
+    assert!(app.plan_form.is_visible());
 }
 
 #[test]

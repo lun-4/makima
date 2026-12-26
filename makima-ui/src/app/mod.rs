@@ -165,6 +165,7 @@ pub(crate) const RECALLED_PREFIX: &str = "The prompt is in the input of ";
 const FLASH_NO_AGENT_CHAT: &str = "Agent chat is unavailable";
 const FLASH_NO_PLAN: &str = "No plan file";
 const FLASH_NO_PLAN_BODY: &str = "Plan file is empty or unreadable";
+const FLASH_NOT_SUBMITTED: &str = "The plan was not submitted, try again";
 const PLAN_SUBMIT_TOOL: &str = "plan_submit";
 const SESSION_PICKER_REQUESTED_EVENT: &str = "SessionPickerRequested";
 const THEME_APPLIED_PREFIX: &str = "Theme";
@@ -2517,14 +2518,21 @@ impl App {
                 return vec![];
             }
         };
+        if let Some(target) = agent.cloned().or_else(|| self.focused_plan_agent())
+            && let Err(error) = makima_agent::plan_state::mark_submitted(&target, &path, &content)
+        {
+            self.notify(Notice::error(format!("{FLASH_NOT_SUBMITTED}: {error}")));
+            return vec![];
+        }
         let key = if chat == 0 {
             self.state.plan.mark_ready();
             None
         } else {
             self.chats[chat].agent_id
         };
+        let typing = self.loaded_chat == key && self.is_busy();
         if let Some((form, _)) = self.plan_form_entry(key) {
-            form.on_plan_ready();
+            form.on_plan_submitted(typing);
         }
         self.chats[chat].push(DisplayMessage::plan(content, path.display().to_string()));
         vec![]
@@ -4601,8 +4609,17 @@ impl App {
         // `float_mgr.tick` above may have closed the active question float; the
         // promote call reconciles that, then pops the queue head when idle.
         dirty |= self.promote_deferred_if_ready();
+        dirty |= self.open_waiting_plan_form();
         dirty |= self.tick_middle_scroll_at(now);
         dirty
+    }
+
+    fn open_waiting_plan_form(&mut self) -> Dirty {
+        if !self.plan_form.is_waiting() || self.is_busy() {
+            return Dirty::NO;
+        }
+        self.plan_form.open();
+        Dirty::YES
     }
 
     fn tick_chats(&mut self) -> Dirty {
@@ -4667,6 +4684,10 @@ impl App {
                     && self.input_queue.front().is_some_and(|demand| {
                         !demand.hold_until_submit && !self.waits_for_popup(demand.kind)
                     }),
+                Cadence::after(self.defer_remaining()),
+            ),
+            Cadence::when(
+                self.plan_form.is_waiting(),
                 Cadence::after(self.defer_remaining()),
             ),
         ])

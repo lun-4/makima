@@ -133,7 +133,7 @@ makima.setup({
 ```
 
 - `mode_plan_override` replaces the built-in `plan` directive with one based on polytoken's planning workflow. It focuses the model on producing a reviewable artifact, restricts native writes to the plan file, inherits the normal toolset, and adds `/plan` and `/build` slash commands. The directive and the plan reviewer splice one shared plan specification, so both always see the exact same document.
-- `plan_submit_tool` prints the finished plan inline as a display-only message (kept out of the model context) and opens the [plan form](#plan-approval). Its handler rejects calls outside plan mode. While `plan_submit` is available in the active plan mode's toolset, the built-in auto-hooks that open the plan form on a plan-file write are skipped; the model calls `plan_submit` explicitly when the plan is ready. The form works the same way as after a plan-file write.
+- `plan_submit_tool` prints the finished plan inline as a display-only message (kept out of the model context) and opens the [plan form](#plan-approval). Its handler rejects calls outside plan mode. While `plan_submit` is available in the active plan mode's toolset, the built-in auto-hooks that open the plan form on a plan-file write are skipped; the model calls `plan_submit` explicitly when the plan is ready. Each call opens the form, also after you closed it or chose `Refine plan`. If you are typing then, it waits until you pause. Otherwise the form works the same way as after a plan-file write.
 
 The built-in task tools grow a `plan_reviewer` subagent type when the plan
 override is active: a read-only audit that verifies the plan follows the shared
