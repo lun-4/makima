@@ -251,7 +251,7 @@ fn sanitize_notification_message(message: &str) -> String {
 
 /// Control bytes would terminate the OSC payload early or inject new
 /// sequences; whitespace runs collapse so spinner frames stay tidy.
-fn visible_text(text: &str) -> String {
+pub(crate) fn visible_text(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()

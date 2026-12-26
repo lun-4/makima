@@ -103,10 +103,11 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
     let stop = params.stop.clone();
     let report = show(params, initial_prompt)?;
     for notice in report.unsaved.iter().chain(&makima_lua::unsaved_edits()) {
-        eprintln!("Warning: {notice}");
+        eprintln!("Warning: {}", notice.replace(char::is_control, " "));
     }
     for title in &report.kept {
-        eprintln!("{KEPT_BY_DAEMON}: {title}");
+        // The first message, which may be a pasted log.
+        eprintln!("{KEPT_BY_DAEMON}: {}", terminal::visible_text(title));
     }
     let stopped = stop.exit_code();
     Ok(match report.exit {
