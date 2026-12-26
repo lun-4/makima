@@ -99,9 +99,9 @@ use makima_lua::{
     AgentLifecycle, AnswerKey, AskAnswer, AskNews, Asked, AskedFor, BarReader, BarSnapshot,
     BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig, FrontendAnswer,
     FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
-    PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split, StateSetParams,
-    ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, Unanswered, WinCommand,
-    WinEvent, WinView, activation, normalize_key,
+    NoticeLevel, PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split,
+    StateSetParams, ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, Unanswered,
+    WinCommand, WinEvent, WinView, activation, normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -1121,8 +1121,13 @@ impl App {
         tracing::info!(notice = %notice.text, level = notice.level.as_str(), "host notice");
         #[cfg(test)]
         self.fixture.notices.push(notice.clone());
+        // Nobody draws a toast now, and the row of a hint would stay.
         if matches!(self.phase, Phase::WorkerLost { .. }) {
-            return self.say_without_worker(&notice.text);
+            if notice.level != NoticeLevel::Info {
+                say_in(&mut self.chats[self.active_chat], &notice.text);
+                self.pending_dirty |= Dirty::YES;
+            }
+            return;
         }
         self.lua_event_handle.notify(
             self.state.projection.id.to_string(),

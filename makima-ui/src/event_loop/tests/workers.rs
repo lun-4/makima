@@ -421,6 +421,19 @@ fn a_lost_worker_is_told_and_replaced_only_on_request(typed: &str) {
     });
 }
 
+/// It would stay in the transcript, one more row for each press.
+#[test]
+fn a_hint_is_not_written_down_when_the_worker_is_gone() {
+    const PROBLEM: &str = "the disk is full";
+    with_lost_worker(false, |event_loop| {
+        let app = &mut event_loop.sessions[0].app;
+        app.update(Msg::Key(KeyEvent::from(KeyCode::Esc)));
+        assert!(app.chats[0].last_message_text().contains(KILLED));
+        app.notify(Notice::error(PROBLEM));
+        assert!(app.chats[0].last_message_text().contains(PROBLEM));
+    });
+}
+
 /// No worker is there that could draw a toast.
 #[test]
 fn a_restart_that_fails_says_so_in_the_transcript() {
