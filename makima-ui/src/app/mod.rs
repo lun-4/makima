@@ -2011,7 +2011,7 @@ impl App {
             self.help_modal.handle_key(key);
             return Some(vec![]);
         }
-        if self.form_active() {
+        if self.form_has_keys() {
             self.act_on_question(|form| form.handle_key(key));
             return Some(vec![]);
         }
@@ -3952,9 +3952,14 @@ impl App {
         self.form_active() || self.question_window_active()
     }
 
-    /// The `question` tool's form has the keyboard.
+    /// The `question` tool's form is open, in place of the input box.
     pub(crate) fn form_active(&self) -> bool {
         self.active_input == Some(InputKind::Question) && self.question.is_some()
+    }
+
+    /// A popup that opened over the form goes before it.
+    fn form_has_keys(&self) -> bool {
+        self.form_active() && !self.float_mgr.popup_focused()
     }
 
     /// A plugin's own below-split input window has the keyboard.
@@ -3973,7 +3978,9 @@ impl App {
             return None;
         }
         match &self.question {
-            Some(question) => Some(QuestionId::Asked(question.ask)),
+            Some(question) => self
+                .form_has_keys()
+                .then_some(QuestionId::Asked(question.ask)),
             None => self.float_mgr.focused_form().map(QuestionId::Window),
         }
     }
@@ -4405,7 +4412,7 @@ impl App {
         if self.help_modal.is_open() {
             return;
         }
-        if self.form_active() {
+        if self.form_has_keys() {
             if let Some(question) = &mut self.question {
                 question.form.handle_paste(text);
             }

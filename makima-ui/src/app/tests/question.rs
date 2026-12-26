@@ -45,6 +45,25 @@ fn answer_to(pending: &PendingAnswer) -> Value {
     from_str(&pending.try_recv().unwrap()).unwrap()
 }
 
+/// Esc in it would dismiss the question, and Enter would answer it.
+#[test]
+fn a_popup_over_the_form_has_the_keys_until_it_closes() {
+    let mut app = test_app();
+    let pending = ask_colour(&mut app, false);
+    let (popup_events, popup) = open_popup(&mut app);
+    press(&mut app, &[KeyCode::Down, KeyCode::Enter, KeyCode::Esc]);
+    app.update(Msg::Paste("pasted".into()));
+    assert!(pending.try_recv().is_err(), "the popup has the keys");
+    assert_eq!(keys_in(&popup_events), 3);
+    assert_eq!(app.question_with_keys(), None);
+
+    popup.send(makima_lua::WinCommand::Close).unwrap();
+    let _ = app.tick();
+    assert!(app.question_with_keys().is_some());
+    press(&mut app, &[KeyCode::Esc]);
+    assert!(pending.try_recv().is_ok());
+}
+
 /// Where {text} is on screen.
 fn find(app: &mut App, text: &str) -> (u16, u16) {
     rendered_area(app)
