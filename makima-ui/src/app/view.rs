@@ -86,13 +86,11 @@ impl App {
             .menu
             .area()
             .filter(|_| !self.has_modal_overlay() && !self.permission_active());
+        let shared: Vec<_> = self.shared_toasts.entries().cloned().collect();
         let toast_snapshot = self.toasts.shared();
-        let stack = toast_snapshot.as_deref().map_or_else(Vec::new, |snapshot| {
-            toasts::layout(
-                toasts::visible(snapshot, &self.session_key),
-                layout.toast_area,
-            )
-        });
+        let own = toast_snapshot.as_deref().into_iter();
+        let own = own.flat_map(|snapshot| toasts::visible(snapshot, &self.session_key));
+        let stack = toasts::layout(shared.iter().chain(own), layout.toast_area);
         self.register_zones(&layout, overlay_rect, menu_rect, &stack);
         let dirty = self.validate_middle_scroll();
         self.pending_dirty |= dirty;

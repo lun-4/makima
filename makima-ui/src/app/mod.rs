@@ -14,6 +14,7 @@ mod queue;
 mod rewind;
 mod session;
 pub(crate) mod session_state;
+mod shared_toasts;
 pub(crate) mod shell;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -100,8 +101,8 @@ use makima_lua::{
     BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig, FrontendAnswer,
     FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
     NoticeLevel, PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split,
-    StateSetParams, ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, Unanswered,
-    WinCommand, WinEvent, WinView, activation, normalize_key,
+    StateSetParams, ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, TurnStatus,
+    Unanswered, WinCommand, WinEvent, WinView, activation, normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -144,6 +145,8 @@ pub(crate) use queue::REPLACEMENT_IN_PROGRESS;
 pub(crate) use queue::{CLOSED_AGENT_ERR, EMPTY_PROMPT_ERR, MessageQueue, SubmitOutcome};
 use queue::{Removal, removal_of};
 use session_state::{ConfigSource, SessionState};
+pub(crate) use shared_toasts::OtherToast;
+use shared_toasts::SharedToasts;
 
 const IMAGE_NOT_READ: &str = "The image is still being read. Send the message once it is attached";
 const EXIT_COMMAND: &str = "exit";
@@ -522,6 +525,7 @@ pub struct App {
     pub(crate) bar: Watch<BarSnapshot>,
     pub(super) toast_reader: ToastReader,
     toasts: Watch<ToastSnapshot>,
+    shared_toasts: SharedToasts,
     pub(crate) body_sink: Option<BodySink>,
     /// How the finished calls of the transcripts are headed.
     tool_headers: ToolHeadings,
@@ -713,6 +717,7 @@ impl App {
             hint_reader,
             bar_reader,
             toasts: Watch::seeded(toast_reader.load_full()),
+            shared_toasts: SharedToasts::default(),
             toast_reader,
             body_sink: None,
             tool_headers: ToolHeadings::default(),
@@ -1414,7 +1419,7 @@ impl App {
                 vec![]
             }
             ClickTarget::ToastClose(id) => {
-                self.lua_event_handle.toast_event(id, ToastEvent::Dismissed);
+                self.toast_event(id, ToastEvent::Dismissed);
                 vec![]
             }
             ClickTarget::BarItem(handle) => {
@@ -4265,16 +4270,43 @@ impl App {
         bar::cadence(spans, bar::Clock::now().unix_ms)
     }
 
+    /// The global toasts that this tab's worker has open.
+    pub(crate) fn global_toasts(&self) -> Vec<Arc<ToastEntry>> {
+        let snapshot = self.toast_reader.load_full();
+        let entries = snapshot.entries.iter();
+        entries
+            .filter(|entry| entry.spec.scope == ToastScope::Global)
+            .cloned()
+            .collect()
+    }
+
+    /// Shows the toasts of {others} here too.
+    pub(crate) fn share_toasts(&mut self, others: Vec<OtherToast>) -> Dirty {
+        let own = self.toasts.get();
+        let own = own.into_iter().flat_map(|snapshot| &snapshot.entries);
+        let own = own.filter(|entry| entry.spec.scope == ToastScope::Global);
+        self.shared_toasts.update(own, others)
+    }
+
+    /// Tells every worker that has the toast.
+    pub(crate) fn toast_event(&self, id: u32, event: ToastEvent) {
+        if !self.shared_toasts.tell(id, &event) {
+            self.lua_event_handle.toast_event(id, event);
+        }
+    }
+
     /// The toasts the last frame drew, which are the ones whose timers run.
     pub(crate) fn shown_toasts(&self) -> impl Iterator<Item = &ToastEntry> + Clone {
         let entries = self
             .toasts
             .get()
             .map_or(&[][..], |snapshot| &snapshot.entries[..]);
-        self.hits
-            .toasts()
-            .filter_map(move |id| entries.iter().find(|entry| entry.id == id))
-            .map(Arc::as_ref)
+        self.hits.toasts().filter_map(move |id| {
+            let mut own = entries.iter().map(Arc::as_ref);
+            let mut shared = self.shared_toasts.entries();
+            own.find(|entry| entry.id == id)
+                .or_else(|| shared.find(|entry| entry.id == id))
+        })
     }
 
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {

@@ -18,7 +18,7 @@ use makima_lua::{AskNews, OpenSession, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
-use crate::app::{App, Msg, Notice, QuestionId};
+use crate::app::{App, Msg, Notice, OtherToast, QuestionId};
 use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::{Action, ExitRequest};
@@ -461,6 +461,7 @@ impl<'t> EventLoop<'t> {
                 runtime.view_dirty |= changed;
                 dirty |= Dirty::from(changed && index == self.focused);
             }
+            dirty |= self.share_toasts();
             let changed = dirty.take();
             if self.settle_frame(changed, motion.take()) {
                 paint_due = None;
@@ -637,6 +638,24 @@ impl<'t> EventLoop<'t> {
         Ok(())
     }
 
+    /// What a plugin in any tab says to everybody shows in the focused one.
+    fn share_toasts(&mut self) -> Dirty {
+        let mut others = Vec::new();
+        for (index, runtime) in self.sessions.iter().enumerate() {
+            if index == self.focused {
+                continue;
+            }
+            for entry in runtime.app.global_toasts() {
+                others.push(OtherToast {
+                    tab: runtime.id().to_string(),
+                    entry,
+                    port: runtime.app.lua_event_handle.clone(),
+                });
+            }
+        }
+        self.sessions[self.focused].app.share_toasts(others)
+    }
+
     /// Runs the timers of the toasts the focused session drew, so a toast
     /// expires within one idle poll of its deadline.
     fn expire_toasts(&mut self) {
@@ -646,8 +665,7 @@ impl<'t> EventLoop<'t> {
         for (id, epoch) in
             toast_timers.tick(Instant::now(), app.shown_toasts(), app.hovered_toast())
         {
-            app.lua_event_handle
-                .toast_event(id, ToastEvent::Expired { epoch });
+            app.toast_event(id, ToastEvent::Expired { epoch });
         }
     }
 
