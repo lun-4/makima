@@ -226,15 +226,25 @@ pub(crate) fn mounts_for(mounts: &[Mount], cwd: Option<&Path>) -> (Vec<Mount>, O
     let exposed = mounts.iter().filter(|mount| mount.access < Access::Write);
     let mut exposed = exposed.filter(|mount| {
         let (named, real) = (normalize_path(&mount.path), canonical_key(&mount.path));
+        let has_link_in = |cwd: &Path| named.ancestors().any(|at| is_link_in(cwd, at));
         // A folder that is mounted itself stays where it is. One around it can be renamed, and a
         // link replaced.
         cwd.as_ref().is_some_and(|cwd| {
             cwd.starts_with(&real)
                 || real.starts_with(cwd) && real.parent() != Some(cwd)
-                || named != real && canonical_key(named.parent().unwrap_or(&named)).starts_with(cwd)
+                || has_link_in(cwd)
         })
     });
     (all, exposed.next().map(|mount| mount.path.clone()))
+}
+
+/// Whether `path` itself, and not only a folder around it, is a link that lies in `cwd`.
+fn is_link_in(cwd: &Path, path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let lies_at = canonical_key(parent).join(name);
+    lies_at.starts_with(cwd) && lies_at != canonical_key(path)
 }
 
 /// What the innermost mount around `path` says.
@@ -400,9 +410,15 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_thread_cannot_replace_a_link_to_what_is_kept_from_it() {
-        cannot_replace("links", "links/makima", Some("links/makima"));
+    #[test_case("links", "links/makima", Some("links/makima") ; "the_last_step")]
+    #[test_case("links", "links/config/makima", Some("links/config/makima") ; "a_step_before")]
+    #[test_case("home/.config", "links/config/makima", None ; "a_link_out_of_its_reach")]
+    fn a_thread_cannot_replace_a_link_to_what_is_kept_from_it(
+        cwd: &str,
+        config: &str,
+        exposed: Option<&str>,
+    ) {
+        cannot_replace(cwd, config, exposed);
     }
 
     fn cannot_replace(cwd: &str, config: &str, exposed: Option<&str>) {
@@ -412,7 +428,12 @@ mod tests {
             std::fs::create_dir_all(at(folder)).unwrap();
         }
         #[cfg(unix)]
-        std::os::unix::fs::symlink(at("home/.config/makima"), at("links/makima")).unwrap();
+        for (to, link) in [
+            ("home/.config/makima", "links/makima"),
+            ("home/.config", "links/config"),
+        ] {
+            std::os::unix::fs::symlink(at(to), at(link)).unwrap();
+        }
         let kept = [Mount::new(at(config), Access::Read)];
         let (mounts, found) = mounts_for(&kept, Some(&at(cwd)));
         assert_eq!(found, exposed.map(at));
