@@ -8655,7 +8655,8 @@ closes the menu.
 
 The action runs in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
 `plan_submit` submits the plan of that agent, also when another chat is in
-front. From a tool, it returns an error when the agent has no plan yet.
+front. From a tool, it returns an error when the agent has no plan yet, or
+when the submission could not be recorded.
 
 For slash commands rather than keybound actions, see
 `makima.api.run_command`.

@@ -18,6 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use strum::VariantNames;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use makima_agent::plan_state;
 use makima_agent::types::InlineStyle;
 use makima_agent::{AgentRef, POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
 
@@ -63,6 +64,7 @@ const POST_OPTIONS: &[&str] = &[POST_AGENT_KEY, "level"];
 const POST_AGENT_KEY: &str = "agent";
 const NO_PLAN_FILE_ERR: &str = "this agent has no plan file";
 const NO_PLAN_ERR: &str = "write the plan first, this file is missing or empty";
+const NOT_SUBMITTED_ERR: &str = "the plan was not submitted, try again";
 const POST_OPTS_TYPE: &str = "post options";
 const DIMENSION_EXPECTED: &str = "a cell count or a \"N%\" string";
 const PERCENT_SUFFIX: char = '%';
@@ -624,7 +626,8 @@ fn set_window_title(
 ///
 /// The action runs in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
 /// `plan_submit` submits the plan of that agent, also when another chat is in
-/// front. From a tool, it returns an error when the agent has no plan yet.
+/// front. From a tool, it returns an error when the agent has no plan yet, or
+/// when the submission could not be recorded.
 ///
 /// For slash commands rather than keybound actions, see
 /// `makima.api.run_command`.
@@ -669,7 +672,7 @@ fn action(
     if action == BuiltinAction::PlanSubmit
         && let Some(agent) = tool_call_agent(lua)
     {
-        try_pair!(require_plan(&agent));
+        try_pair!(record_submission(&agent));
     }
     try_pair!(ui_send(
         Some(&tx),
@@ -682,9 +685,9 @@ fn action(
     Ok((Some(true), None))
 }
 
-/// The frontend warns the user when there is no plan to show, but it does not
-/// answer, so a tool would tell the model that its plan was submitted.
-fn require_plan(agent: &AgentRef) -> Result<(), String> {
+/// The frontend warns the user when it cannot show a plan for review, but it
+/// does not answer, so a tool would tell the model that its plan was submitted.
+fn record_submission(agent: &AgentRef) -> Result<(), String> {
     let config = agent
         .effective_config()
         .map_err(|error| error.to_string())?;
@@ -693,7 +696,8 @@ fn require_plan(agent: &AgentRef) -> Result<(), String> {
         .and_then(|config| config.mode.plan_path())
         .ok_or(NO_PLAN_FILE_ERR)?;
     match fs::read_to_string(path) {
-        Ok(plan) if !plan.trim().is_empty() => Ok(()),
+        Ok(plan) if !plan.trim().is_empty() => plan_state::mark_submitted(agent, path)
+            .map_err(|error| format!("{NOT_SUBMITTED_ERR}: {error}")),
         _ => Err(format!("{NO_PLAN_ERR}: {}", path.display())),
     }
 }

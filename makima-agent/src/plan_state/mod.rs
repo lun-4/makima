@@ -134,6 +134,21 @@ pub(crate) fn set_written_with_access(
     })
 }
 
+/// Marks the plan at {path} as ready for review. A plan that is marked keeps
+/// its entry, which an approval may be using.
+pub fn mark_submitted(target: &AgentRef, path: &Path) -> Result<(), StateError> {
+    let access = target.state_access();
+    let marked = slot(&access)?.get(&access)?.value.is_some_and(|plans| {
+        plans
+            .get(&target.id())
+            .is_some_and(|entry| entry.written && same_plan_path(&access, &entry.path, path))
+    });
+    if marked {
+        return Ok(());
+    }
+    set_written(target, path, true).map(drop)
+}
+
 pub fn set_staged_model(
     target: &AgentRef,
     path: &Path,

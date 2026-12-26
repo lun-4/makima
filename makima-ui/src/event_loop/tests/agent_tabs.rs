@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_agent::session::AnswerRouter;
-use makima_agent::{ActorWorkIdentity, ActorWorkKind, AgentRef};
+use makima_agent::{ActorWorkIdentity, ActorWorkKind, AgentRef, plan_state};
 use makima_config::ToolKey;
 use makima_lua::orchestration::OrchestrationServices;
 use makima_lua::session_snapshot::STATUS_NEEDS_INPUT;
@@ -876,6 +876,32 @@ fn plan_submit_tells_the_model_that_there_is_no_plan() {
         no_input,
         |event_loop, _, actions, answered| {
             write_plan(event_loop, 0, BLANK);
+            event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
+            serve_until(event_loop, actions, |_| !answered.is_empty());
+            let told = answered.recv().unwrap();
+            assert!(!told.contains(SUBMITTED), "{told}");
+            assert!(told.contains("\"is_error\":true"), "{told}");
+        },
+    );
+}
+
+#[test]
+fn plan_submit_tells_the_model_that_the_submission_was_not_recorded() {
+    with_agents(
+        1,
+        &["plan_submit_tool"],
+        "plan_submit",
+        no_input,
+        |event_loop, _, actions, answered| {
+            write_plan(event_loop, 0, "a plan");
+            let access = root(event_loop, 0).state_access();
+            let slot = plan_state::slot(&access).unwrap();
+            let current = slot.get(&access).unwrap();
+            let mut plans = current.value.unwrap();
+            plans
+                .values_mut()
+                .for_each(|plan| plan.path = "/another-plan.md".into());
+            slot.set(&access, plans, Some(current.revision)).unwrap();
             event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
             serve_until(event_loop, actions, |_| !answered.is_empty());
             let told = answered.recv().unwrap();

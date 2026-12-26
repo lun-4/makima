@@ -84,6 +84,8 @@ enum Visibility {
     Shown,
     Hidden,
     UserDismissed,
+    /// The user closed the form, and a plan was submitted while they typed.
+    Waiting,
 }
 
 pub struct PlanForm {
@@ -113,16 +115,36 @@ impl PlanForm {
         self.visibility == Visibility::Shown
     }
 
-    /// Shows the form, also when the user closed it before.
     pub(crate) fn open(&mut self) {
         self.visibility = Visibility::Shown;
         self.selected = 0;
     }
 
     pub fn on_plan_ready(&mut self) {
-        if self.visibility != Visibility::UserDismissed {
+        if !self.closed_by_user() {
             self.open();
         }
+    }
+
+    /// Opens the form also when the user closed it, but then not while they are
+    /// {typing}: the form takes the keys.
+    pub(crate) fn on_plan_submitted(&mut self, typing: bool) {
+        if typing && self.closed_by_user() {
+            self.visibility = Visibility::Waiting;
+        } else {
+            self.open();
+        }
+    }
+
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.visibility == Visibility::Waiting
+    }
+
+    fn closed_by_user(&self) -> bool {
+        matches!(
+            self.visibility,
+            Visibility::UserDismissed | Visibility::Waiting
+        )
     }
 
     pub(crate) fn restore_ready(&mut self, ready: bool) {
@@ -211,7 +233,7 @@ impl PlanForm {
     }
 
     pub fn hint_line(&self) -> Option<Line<'static>> {
-        if self.visibility != Visibility::UserDismissed {
+        if !self.closed_by_user() {
             return None;
         }
         let t = theme::current();
