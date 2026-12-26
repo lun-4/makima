@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,10 +39,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -254,6 +257,7 @@ private fun Held(navigation: Navigation, thread: Thread, back: () -> Unit) {
 @Composable
 private fun NoticeView(notice: Notice?, opened: String?, hush: () -> Unit, modifier: Modifier, open: (String) -> Unit) {
     val colors = Look.colors
+    val clipboard = LocalClipboardManager.current
     var shown by remember { mutableStateOf(notice) }
     LaunchedEffect(notice) {
         if (notice == null) return@LaunchedEffect
@@ -270,14 +274,21 @@ private fun NoticeView(notice: Notice?, opened: String?, hush: () -> Unit, modif
                 .clip(BLOCK)
                 .background(if (said.isError) colors.failedTint else colors.high)
                 .border(1.dp, if (said.isError) colors.failed.copy(alpha = 0.5f) else colors.line, BLOCK)
-                .clickable(role = Role.Button, onClickLabel = "Dismiss", onClick = hush)
+                // A text that is nowhere else is not closed by a tap on it.
+                .clickable(!said.isKept, role = Role.Button, onClickLabel = "Dismiss", onClick = hush)
                 .padding(start = 14.dp, end = 4.dp)
                 .semantics { liveRegion = LiveRegionMode.Polite },
             verticalAlignment = Alignment.CenterVertically,
         ) {
             key(said) {
                 val whole = Modifier.weight(1f).heightIn(max = NOTICE_HEIGHT).verticalScroll(rememberScrollState())
-                Text(said.text, whole.padding(vertical = 13.dp), style = Look.small)
+                SelectionContainer(whole) { Text(said.text, Modifier.padding(vertical = 13.dp), style = Look.small) }
+            }
+            if (said.isKept) {
+                Column {
+                    Action("Copy", Kind.QUIET) { clipboard.setText(AnnotatedString(said.text)) }
+                    Action("Close", Kind.QUIET, onClick = hush)
+                }
             }
             said.thread?.takeIf { it != opened }?.let { id ->
                 Action("Open", Kind.QUIET) {

@@ -40,9 +40,10 @@ class Navigation(val client: Client, private val saved: SavedStateHandle) : View
         saved.get<String>(OPEN)?.let(::open)
     }
 
-    /** The list of threads says already what became of a thread, unless a sheet is over it. */
+    /** The list of threads says already what became of a thread, unless a sheet is over it. A text
+     * that is nowhere else is not in there. */
     fun showsItself(notice: Notice): Boolean =
-        !notice.isError && notice.thread != null && screen == null && answering?.id != notice.thread
+        !notice.isError && !notice.isKept && notice.thread != null && screen == null && answering?.id != notice.thread
 
     fun open(id: String) {
         close()
