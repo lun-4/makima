@@ -392,6 +392,40 @@ fn what_was_sent_before_quitting_is_the_draft() {
 }
 
 /// A TUI that nobody wants any more takes its worker along.
+/// How long a thread of `process` ran, and how many times it got to.
+#[cfg(target_os = "linux")]
+fn runs_of(process: u32, thread: &str) -> (u64, u64) {
+    let tasks = fs::read_dir(format!("/proc/{process}/task")).unwrap();
+    let mut tasks = tasks.flatten().map(|task| task.path());
+    let is_it = |task: &PathBuf| {
+        let name = fs::read_to_string(task.join("comm")).unwrap_or_default();
+        name.trim_end() == thread
+    };
+    let said = fs::read_to_string(tasks.find(is_it).unwrap().join("schedstat")).unwrap();
+    let mut said = said.split_whitespace().map(|it| it.parse().unwrap());
+    let (nanos, _waited, times) = (said.next().unwrap(), said.next(), said.next().unwrap());
+    (nanos, times)
+}
+
+/// Crossterm alone polls for a millisecond without a pause at the end of each wait.
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_typed_costs_nearly_nothing() {
+    const WAITS: u64 = 40;
+    const MOST: Duration = Duration::from_micros(300);
+    let home = Home::new();
+    let tui = open_tui(&home, &[]);
+    tui.wait_for_word(PROMPT_MARK);
+    let runs = || runs_of(tui.child.id(), "input-reader");
+    let before = runs();
+    let after = wait_for("the reader to wait many times", || {
+        Some(runs()).filter(|(_, times)| *times >= before.1 + WAITS)
+    });
+    let each = Duration::from_nanos((after.0 - before.0) / (after.1 - before.1));
+    eprintln!("{each:?} for each wait");
+    assert!(each < MOST);
+}
+
 #[test]
 fn quitting_leaves_no_worker() {
     let home = Home::new();
