@@ -1,10 +1,12 @@
 //! What it costs to open a long session with many subagents: the worker loads
-//! and recovers it, and each client replays the same journal.
+//! and recovers it, and each client replays the same journal. The TUI then looks
+//! in it for the notes of the rewinds of each chat.
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use makima_agent::journal::{Head, JournalMessage, JournalReplica};
+use makima_agent::journal::{Head, JournalMessage, JournalReplica, SessionJournalSnapshot};
 use makima_agent::session::recovery::RecoveryCandidate;
 use makima_agent::session::writer::StoredSession;
 use makima_agent::{AgentId, HistorySnapshot};
@@ -50,7 +52,7 @@ fn open_in_worker(log: &str) {
     black_box(RecoveryCandidate::prepare(loaded).unwrap());
 }
 
-fn replay_in_client(log: &str) {
+fn replay_in_client(log: &str) -> Arc<SessionJournalSnapshot> {
     let mut replica = JournalReplica::default();
     let mut receive = |message| replica.receive(message).unwrap();
     receive(JournalMessage::Start { after_ord: None });
@@ -59,7 +61,13 @@ fn replay_in_client(log: &str) {
         receive(JournalMessage::Stored { ord: None, record });
     }
     receive(JournalMessage::CaughtUp(Head::default()));
-    black_box(replica.projection().unwrap());
+    replica.projection().unwrap()
+}
+
+fn read_notes(shown: &SessionJournalSnapshot) {
+    for agent in shown.histories.keys() {
+        black_box(shown.context_events().entries(*agent).unwrap());
+    }
 }
 
 fn bench_open(c: &mut Criterion) {
@@ -67,7 +75,9 @@ fn bench_open(c: &mut Criterion) {
     let mut group = c.benchmark_group("open_with_many_subagents");
     group.sample_size(10);
     group.bench_function("worker", |b| b.iter(|| open_in_worker(&log)));
-    group.bench_function("client", |b| b.iter(|| replay_in_client(&log)));
+    group.bench_function("client", |b| b.iter(|| black_box(replay_in_client(&log))));
+    let shown = replay_in_client(&log);
+    group.bench_function("notes", |b| b.iter(|| read_notes(&shown)));
     group.finish();
 }
 
