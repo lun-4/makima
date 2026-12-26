@@ -319,7 +319,8 @@ impl Worker {
         within(self.patience, settled).await
     }
 
-    /// Returns once an agent has the prompt.
+    /// Returns once an agent has the prompt. A worker that is slow after that has it nevertheless, and
+    /// whoever sent it again would have the agent get it twice.
     pub(crate) async fn prompt(&self, session_id: &str, text: String) -> Result<(), WorkerError> {
         let params = PromptParams {
             session_id: session_id.to_owned(),
@@ -327,7 +328,13 @@ impl Worker {
             meta: PromptMeta::default(),
         };
         match within(self.patience, self.control.prompt(&params)).await? {
-            AdmissionOutcome::Admitted(_) => self.settle(session_id).await,
+            AdmissionOutcome::Admitted(_) => match self.settle(session_id).await {
+                Err(error @ WorkerError::Stuck) => {
+                    tracing::warn!(pid = self.pid, session_id, %error, "it has the prompt already");
+                    Ok(())
+                }
+                settled => settled,
+            },
             AdmissionOutcome::Refused(reason) => Err(WorkerError::PromptRefused(reason)),
         }
     }
@@ -830,6 +837,8 @@ impl Waiting {
 
 #[cfg(test)]
 mod tests {
+    use makima_protocol::input::Admission;
+
     use super::*;
 
     #[test]
@@ -841,6 +850,54 @@ mod tests {
         let said = [&b"\xff\n"[..], ready, b"\n"].concat();
         let started = smol::block_on(started(said.as_slice())).unwrap();
         assert_eq!(started.listening.port, 7);
+    }
+
+    #[test]
+    fn a_prompt_that_a_slow_worker_took_is_not_refused() {
+        let (to_worker, lines) = flume::unbounded();
+        let waiting = Arc::new(Waiting {
+            lines: Mutex::new(Some(to_worker)),
+            ..Waiting::default()
+        });
+        let (kill, _killed) = flume::unbounded();
+        let (_gone, gone) = flume::unbounded();
+        let worker = Worker {
+            pid: 0,
+            needs_login: false,
+            warnings: Vec::new(),
+            listening: Listening {
+                port: 0,
+                token: WorkerToken(String::new()),
+                needs_login: false,
+            },
+            patience: Duration::from_millis(50),
+            _stdin: None,
+            kill,
+            gone,
+            status: Arc::default(),
+            stopping: AtomicBool::new(false),
+            control: Control {
+                last_request: AtomicI64::new(0),
+                waiting: Arc::clone(&waiting),
+            },
+        };
+        let taken = std::thread::spawn(move || {
+            let prompt = Message::decode(&lines.recv().unwrap()).unwrap();
+            let Message::Request(Request { id, .. }) = prompt else {
+                panic!("the prompt comes first");
+            };
+            let reply = waiting.admissions.lock_unpoisoned().remove(&id).unwrap();
+            let admitted = Admission {
+                presentation: 1,
+                starting: true,
+            };
+            reply.send(AdmissionOutcome::Admitted(admitted)).unwrap();
+            // It does not get to anything else.
+            lines
+        });
+        let prompted = smol::block_on(worker.prompt("session", "hello".to_owned()));
+        taken.join().unwrap();
+        assert!(prompted.is_ok(), "{prompted:?}");
     }
 
     /// The task that reads has not heard of it yet: here there is none.
