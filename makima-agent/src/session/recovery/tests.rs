@@ -543,7 +543,8 @@ fn opening_reads_only_the_events_of_an_agent_for_it() {
 
     let projection = candidate.journal.projection();
     let events = projection.context_events().len();
-    assert!(read <= events * READS_PER_EVENT, "{read} of {events}");
+    let expected = events..=events * READS_PER_EVENT;
+    assert!(expected.contains(&read), "{read} of {events}");
     for fork in &forks {
         let SessionRecord::Fork {
             agent,

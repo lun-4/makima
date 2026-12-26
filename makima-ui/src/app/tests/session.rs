@@ -920,8 +920,8 @@ fn restore_reads_only_the_events_of_an_agent_for_its_chat() {
     let read = context_events_read() - before;
 
     let events = app.state.projection.context_events().len();
-    assert!(events >= CHILDREN * 2);
-    assert!(read <= events * READS_PER_EVENT, "{read} of {events}");
+    let expected = CHILDREN * 2..=events * READS_PER_EVENT;
+    assert!(expected.contains(&read), "{read} of {events}");
 }
 
 #[test_case(false; "main")]

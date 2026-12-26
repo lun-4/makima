@@ -740,6 +740,7 @@ impl Index<usize> for ContextEvents {
     type Output = Arc<serde_json::Value>;
 
     fn index(&self, index: usize) -> &Self::Output {
+        count_event_read();
         &self.log[index]
     }
 }
