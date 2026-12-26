@@ -1693,6 +1693,38 @@ fn notices_that_come_together_are_all_seen(in_a_thread: bool) {
     assert!(!screen.text().contains("stopped?"));
 }
 
+/// The message would go out half written.
+#[test_case(1 ; "that_is_held")]
+#[test_case(2 ; "pressed_for_each_box")]
+fn an_enter_that_closes_a_box_does_not_reach_the_field(boxes: usize) {
+    let mut screen = opened();
+    screen.keys("half a mess");
+    screen.home.pass_a_moment();
+    for text in ["first", "second"].iter().take(boxes) {
+        screen.show(View::Notice(Notice {
+            text: (*text).to_owned(),
+            is_error: false,
+            thread: None,
+            is_kept: true,
+        }));
+    }
+    screen.home.pass_a_moment();
+    screen.told();
+    for _ in 0..=boxes {
+        screen.key(KeyCode::Enter);
+        screen.home.catch_up();
+    }
+    assert_eq!(screen.told(), []);
+    for _ in 1..boxes {
+        assert!(screen.text().contains("second"));
+        screen.home.pass_a_moment();
+        screen.key(KeyCode::Enter);
+    }
+    screen.home.pass_a_moment();
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.told(), [ThreadAction::Compose(ComposeAction::Send)]);
+}
+
 /// The copy to the laptop is gone, and made again.
 fn copying(world: World) -> Screen {
     let mut screen = Screen::of(world);

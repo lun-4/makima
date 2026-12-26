@@ -189,6 +189,8 @@ pub(super) struct Home {
     held: VecDeque<Above>,
     /// When one of them opened by itself.
     came_up: Option<Instant>,
+    /// When the user closed a box above a thread, or held Enter since then.
+    box_closed: Option<Instant>,
     /// When the user last wrote in the thread on screen.
     wrote: Option<Instant>,
     form: Option<Compose>,
@@ -236,6 +238,7 @@ impl Home {
             above: None,
             held: VecDeque::new(),
             came_up: None,
+            box_closed: None,
             wrote: None,
             form: None,
             thread: None,
@@ -534,7 +537,7 @@ impl Home {
 
     #[cfg(test)]
     pub(super) fn pass_a_moment(&mut self) {
-        (self.came_up, self.wrote) = (None, None);
+        (self.came_up, self.box_closed, self.wrote) = (None, None, None);
         self.catch_up();
     }
 
@@ -1216,6 +1219,10 @@ impl Home {
             Event::Paste(text) => Event::Paste(pasted_lines(&text)),
             event => event,
         };
+        if self.is_enter_of_a_box(&event) {
+            self.box_closed = Some(Instant::now());
+            return None;
+        }
         if matches!(event, Event::Key(_) | Event::Paste(_)) {
             self.duck();
         }
@@ -1226,10 +1233,18 @@ impl Home {
             && let Some(thread) = &mut self.thread
         {
             thread.pause_enter();
+            self.box_closed = Some(Instant::now());
         }
         // What opened just now is what the user asked for.
         self.came_up = None;
         go
+    }
+
+    /// Whether this is an Enter right after one that closed a box. In the field below, it would send
+    /// what is half written there.
+    fn is_enter_of_a_box(&self, event: &Event) -> bool {
+        let is_enter = matches!(event, Event::Key(key) if key.code == KeyCode::Enter);
+        is_enter && self.box_closed.is_some_and(|at| at.elapsed() < MOMENT)
     }
 
     fn handle_event(&mut self, event: Event) -> Option<Go> {
