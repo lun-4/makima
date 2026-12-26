@@ -640,6 +640,8 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
   const { agents, shown, link } = thread;
   const at = agents.findIndex((agent) => agent.id === shown);
   const isReadOnly = link === "read_only";
+  // It comes up by itself, and takes the keys neither from a message nor from what is above it.
+  const waits = thread.dialog?.kind === "plan" && (isCovered || thread.answers === "writing");
   return (
     <section className="thread" aria-label={title}>
       <header className="top">
@@ -672,8 +674,6 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
         )}
       </header>
       <Bar here={here} row="top" />
-  // It comes up by itself, and takes the keys neither from a message nor from what is above it.
-  const waits = thread.dialog?.kind === "plan" && (isCovered || thread.answers === "writing");
       <Trouble here={here} ask={ask} />
       <div className="toasts">
         <Toasts here={here} />

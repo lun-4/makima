@@ -215,9 +215,17 @@ struct Told {
     agents: (Vec<Agent>, Option<String>),
 }
 
+/// As `makima_protocol::window::Size`.
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+pub(crate) struct Cells {
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+}
+
 struct Thread {
     id: String,
     appearance: Raw,
+    cells: Option<Cells>,
     /// Nobody looks at it any more.
     is_left: bool,
     step: Step,
@@ -226,17 +234,9 @@ struct Thread {
     pauses: Pauses,
     alive_by: Option<Time>,
     /// The link of a thread that was left ends then, if a stop is not confirmed.
-/// As `makima_protocol::window::Size`.
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
-pub(crate) struct Cells {
-    pub(crate) width: u16,
-    pub(crate) height: u16,
-}
-
     stopped_by: Option<Time>,
     journal: Journal,
     /// From a replay that started over. It takes the place of the other one once it is complete.
-    cells: Option<Cells>,
     coming: Option<Journal>,
     cursor: Cursor,
     lives: Lives,
@@ -271,6 +271,7 @@ impl Thread {
         Self {
             id,
             appearance: screen.appearance.clone(),
+            cells: None,
             is_left: false,
             step: Step::Unreachable,
             connection: None,
@@ -282,7 +283,6 @@ impl Thread {
             coming: None,
             cursor: Cursor::default(),
             lives: Lives::default(),
-            cells: None,
             calls: Calls::new(screen.is_rich),
             items: Items::default(),
             asks: Asks::default(),
@@ -511,6 +511,9 @@ impl Thread {
     /// The daemon let go of the stream, and has the worker at its other end from here on.
     fn opened(&mut self, turn: &mut Turn<'_>) {
         self.notify(turn, &Call::new(APPEARANCE, &self.appearance));
+        if let Some(cells) = &self.cells {
+            self.notify(turn, &Call::new(SCREEN, cells));
+        }
         let after_ord = self.cursor.after();
         let params = SubscribeParams {
             session_id: self.id.clone(),
@@ -542,9 +545,6 @@ impl Thread {
         }
         self.surfaces.ready();
     }
-        if let Some(cells) = &self.cells {
-            self.notify(turn, &Call::new(SCREEN, cells));
-        }
 
     fn ask_history(&mut self, turn: &mut Turn<'_>) {
         let limit = MOST_RECALLED;
@@ -1822,6 +1822,7 @@ impl Thread {
         let raised = Raised {
             ask: self.asks.first().map(str::to_owned),
             has_plan: self.dialogs.has_raised_plan(),
+            is_covered: self.surfaces.has_the_keys() || self.dialogs.has_other_than_plan(),
         };
         self.attention.raise(now, raised);
     }
@@ -1834,7 +1835,6 @@ impl Thread {
                 since: *since,
                 reason: reason.clone(),
             },
-            is_covered: self.surfaces.has_the_keys() || self.dialogs.has_other_than_plan(),
             (_, None) => ThreadLink::Opening,
         }
     }
@@ -1957,6 +1957,7 @@ fn pictures(images: Vec<Attachment>) -> Vec<Picture> {
 /// Every thread that somebody looks at, or that still has something to send.
 pub(crate) struct Threads {
     screen: Screen,
+    cells: Option<Cells>,
     is_awake: bool,
     open: BTreeMap<String, Thread>,
     /// Nobody looks at them any more. They go once the worker has what was sent.
@@ -1969,6 +1970,7 @@ impl Threads {
     pub(crate) fn new(start: &Start) -> Self {
         Self {
             screen: start.screen.clone(),
+            cells: None,
             is_awake: false,
             open: BTreeMap::new(),
             leaving: Vec::new(),
@@ -1996,7 +1998,6 @@ impl Threads {
             if thread.is_ready() {
                 thread.notify(turn, &Call::new(APPEARANCE, &appearance));
                 for (call, asked) in thread.calls.ask_again(&thread.journal) {
-    cells: Option<Cells>,
                     thread.ask(turn, &asked, About::Body(call));
                 }
             }
@@ -2004,12 +2005,23 @@ impl Threads {
         self.screen.appearance = appearance;
     }
 
+    pub(crate) fn resize(&mut self, turn: &mut Turn<'_>, cells: Cells) {
+        if self.cells.replace(cells) == Some(cells) {
+            return;
+        }
+        for thread in self.open.values_mut().chain(&mut self.leaving) {
+            thread.cells = Some(cells);
+            if thread.is_ready() || matches!(thread.step, Step::Subscribing) {
+                thread.notify(turn, &Call::new(SCREEN, &cells));
+            }
+        }
+    }
+
     pub(crate) fn leave(&mut self, turn: &mut Turn<'_>, id: &str) {
         turn.known.open_threads.remove(id);
         if let Some(mut thread) = self.open.remove(id) {
             thread.is_left = true;
             if !thread.stopping.is_empty() {
-            cells: None,
                 thread.stopped_by = Some(turn.now.after(STOP_LIMIT));
             }
             self.leaving.push(thread);
@@ -2056,18 +2068,6 @@ impl Threads {
             return;
         };
         let Some(agent) = composer.due() else {
-    pub(crate) fn resize(&mut self, turn: &mut Turn<'_>, cells: Cells) {
-        if self.cells.replace(cells) == Some(cells) {
-            return;
-        }
-        for thread in self.open.values_mut().chain(&mut self.leaving) {
-            thread.cells = Some(cells);
-            if thread.is_ready() || matches!(thread.step, Step::Subscribing) {
-                thread.notify(turn, &Call::new(SCREEN, &cells));
-            }
-        }
-    }
-
             return;
         };
         let mut threads = self.open.get_mut(id).into_iter().chain(&mut self.leaving);
@@ -2514,6 +2514,21 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_hears_how_large_the_screen_is() {
+        let size = |width: u16| Input::Act(Action::Resize { width, height: 45 });
+        let told = |effects: &[Effect]| -> Vec<Value> {
+            let calls = Replay::written(effects, WORKER).into_iter();
+            let calls = calls.filter(|call| call["method"] == SCREEN);
+            calls.map(|call| call["params"]["width"].clone()).collect()
+        };
+        let mut replay = ready();
+        assert_eq!(told(&replay.give(size(170))), [170]);
+        assert_eq!(told(&replay.give(size(170))), Vec::<Value>::new());
+        assert_eq!(told(&replay.give(size(90))), [90]);
+        replay.assert_same_again();
+    }
+
+    #[test]
     fn a_worker_that_only_looks_alive_is_given_up() {
         let mut replay = ready();
         let effects = replay.give(Input::Awake);
@@ -2561,21 +2576,6 @@ mod tests {
         let effects = replay.says(WORKER, &admitted);
         assert!(closes(&effects));
         assert!(!is_back(&drawn(&mut replay, effects)));
-        replay.assert_same_again();
-    }
-
-    #[test]
-    fn the_worker_hears_how_large_the_screen_is() {
-        let size = |width: u16| Input::Act(Action::Resize { width, height: 45 });
-        let told = |effects: &[Effect]| -> Vec<Value> {
-            let calls = Replay::written(effects, WORKER).into_iter();
-            let calls = calls.filter(|call| call["method"] == SCREEN);
-            calls.map(|call| call["params"]["width"].clone()).collect()
-        };
-        let mut replay = ready();
-        assert_eq!(told(&replay.give(size(170))), [170]);
-        assert_eq!(told(&replay.give(size(170))), Vec::<Value>::new());
-        assert_eq!(told(&replay.give(size(90))), [90]);
         replay.assert_same_again();
     }
 
