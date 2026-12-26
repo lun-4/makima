@@ -38,6 +38,8 @@ const LATE_EVENT: &str = "OpenLate";
 const LATE_PLUGIN: &str = "opens_late";
 const CLOSED: &str = "closed";
 const SUBMITTED: &str = "Plan submitted for review.";
+/// The first row of the plan form.
+const PLAN_FORM_ROW: &str = "Refine plan";
 const SCREEN: (u16, u16) = (80, 24);
 
 /// Calls {tool} on its first request, with the input {input} makes of the
@@ -828,6 +830,8 @@ fn plan_submit_shows_the_plan_of_its_agent_behind_another_chat() {
             assert!(!shows(app, PLAN));
             app.run_builtin(BuiltinAction::PrevChat);
             assert!(shows(app, PLAN));
+            event_loop.sync_orchestration();
+            assert!(shows(&mut event_loop.sessions[0].app, PLAN_FORM_ROW));
         },
     );
 }

@@ -2517,6 +2517,11 @@ impl App {
                 return vec![];
             }
         };
+        if let Some(target) = agent.cloned().or_else(|| self.focused_plan_agent())
+            && let Err(error) = makima_agent::plan_state::set_written(&target, &path, true)
+        {
+            self.notify(Notice::error(error.to_string()));
+        }
         let key = if chat == 0 {
             self.state.plan.mark_ready();
             None
@@ -2524,7 +2529,7 @@ impl App {
             self.chats[chat].agent_id
         };
         if let Some((form, _)) = self.plan_form_entry(key) {
-            form.on_plan_ready();
+            form.open();
         }
         self.chats[chat].push(DisplayMessage::plan(content, path.display().to_string()));
         vec![]

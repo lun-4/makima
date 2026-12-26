@@ -113,10 +113,15 @@ impl PlanForm {
         self.visibility == Visibility::Shown
     }
 
+    /// Shows the form, also when the user closed it before.
+    pub(crate) fn open(&mut self) {
+        self.visibility = Visibility::Shown;
+        self.selected = 0;
+    }
+
     pub fn on_plan_ready(&mut self) {
         if self.visibility != Visibility::UserDismissed {
-            self.visibility = Visibility::Shown;
-            self.selected = 0;
+            self.open();
         }
     }
 
@@ -133,12 +138,11 @@ impl PlanForm {
     }
 
     pub fn toggle(&mut self) {
-        self.visibility = if self.is_visible() {
-            Visibility::UserDismissed
+        if self.is_visible() {
+            self.visibility = Visibility::UserDismissed;
         } else {
-            self.selected = 0;
-            Visibility::Shown
-        };
+            self.open();
+        }
     }
 
     pub fn hide(&mut self) {

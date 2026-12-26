@@ -7,6 +7,7 @@ use test_case::test_case;
 /// Long enough that a second Esc always lands in the double-Esc window.
 const LONG_FLASH_MS: u64 = 3_600_000;
 const EDITED_STORED_PROMPT: &str = "a prompt from an earlier run!";
+const REFINED_PLAN: &str = "# Refined plan";
 
 #[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
 #[test_case(Mode::Build, false ; "build_mode_tooldone_no_form")]
@@ -90,6 +91,50 @@ fn plan_submit_builtin_shows_form_marks_ready_pushes_message() {
             ))),
         "plan body must not enter the model session context (display-only)"
     );
+}
+
+#[test_case(|_, _| {}, true ; "while_the_form_is_open")]
+#[test_case(|app, _| { app.update(Msg::Key(key(KeyCode::Esc))); }, false ; "after_esc")]
+#[test_case(|app, _| { app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event())); }, false ; "after_the_toggle_key")]
+#[test_case(|app, path| {
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    std::fs::write(path, REFINED_PLAN).unwrap();
+}, false ; "after_refine")]
+#[test_case(|app, _| app.transition_plan(PlanTrigger::InteractivePrompt), false ; "after_a_question")]
+fn a_repeated_plan_submit_leaves_the_form_open(between: fn(&mut App, &Path), open_between: bool) {
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, "# Plan").unwrap();
+    let mut app = test_app();
+    set_root_mode(&mut app, Mode::Plan);
+    app.root_agent = app.command_runtime.target_agent(&app.command_target);
+    ready_root_plan(&mut app, plan_path.to_str().unwrap());
+
+    between(&mut app, &plan_path);
+    app.sync_focused_plan_form();
+    assert_eq!(app.plan_form.is_visible(), open_between);
+
+    app.run_builtin(BuiltinAction::PlanSubmit);
+    app.sync_focused_plan_form();
+    assert!(app.plan_form.is_visible());
+}
+
+#[test]
+fn a_plan_submit_of_a_subagent_behind_another_chat_opens_its_form() {
+    let dir = TempDir::new().unwrap();
+    let plan_path = dir.path().join("plan.md");
+    std::fs::write(&plan_path, "# Plan").unwrap();
+    let mut app = test_app();
+    let (child, _input) =
+        spawn_input_child_with_mode(&mut app, TASK_ID, SUBAGENT_NAME, AgentMode::Plan(plan_path));
+
+    app.submit_plan(Some(&child));
+    app.sync_focused_plan_form();
+    assert!(!app.plan_form.is_visible());
+
+    focus_chat(&mut app, 1, &child);
+    app.sync_focused_plan_form();
+    assert!(app.plan_form.is_visible());
 }
 
 #[test]
