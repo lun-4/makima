@@ -50,7 +50,7 @@ Bundled Lua plugins register these commands at startup. Plugin commands have hig
 | `/memory` | View, edit, and delete memory files | none |  | TUI only |
 | `/options` | Browse and change session options | none |  | TUI only |
 | `/plan` | Switch to plan mode (analyse and write only the plan file) | none |  | all |
-| `/rc` | Hand this session to the ukai daemon, or call that off while it waits | none |  | TUI only |
+| `/rc` | Hand this session to the ukai daemon, or call that off while it waits | raw (optional) | [stop] | TUI only |
 | `/rename` | Rename the current session | raw (required) |  | TUI only |
 | `/resend` | Send the last request again with the current model and options | none |  | TUI only |
 | `/sessions` | Browse and switch sessions | typed | [query] | TUI only |
@@ -98,9 +98,9 @@ Sessions run concurrently. `/new` starts a fresh session while the old one keeps
 
 `/rc` hands the session to the ukai daemon of this machine, where it goes on after you quit makima. See [Hand a session to the daemon](/docs/cli/#hand-a-session-to-the-daemon-with-rc).
 
-Each open session runs in a process of its own, with its own plugins and MCP servers. It ends with the TUI: when you quit, close the terminal or the TUI crashes, the running turn is cancelled and the session is saved and free to resume. If the process of one session dies, the others go on. That session says so, and `Enter` starts it again.
+All open sessions run in the one process of makima, and share its plugins and MCP servers. They end with it: when you quit or close the terminal, running turns are cancelled, and the sessions are saved and free to resume.
 
-A new session reads the config as it is on disk at that moment. The sessions that are open already see a change after `/reload`.
+All sessions, new ones too, use the config that makima has loaded. They see a change after `/reload`.
 
 ## Prompt history
 

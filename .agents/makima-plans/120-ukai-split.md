@@ -65,7 +65,7 @@ Each leaves everything green, and each is a commit or more.
 
 1. The bugs of the review (section 3), the keys of the ukai TUI, and the small fixes of ukai (section 4).
 2. The core natively in the TUI, then on the phone. wasmtime goes.
-3. makima's sessions in its own process, and `/rc` as above. The workers of the TUI, custody, the change of store and adopting a live process go.
+3. makima's sessions in its own process, and `/rc` as above. The workers of the TUI, custody, the change of store and adopting a live process go. Done. `/rc stop` ends the jobs in the background that it waits for. The request of `/rc` (`GivenThread` in `ukai-protocol`) names no giver.
 4. The interfaces between makima and ukai (`SessionsElsewhere`, the request of `/rc`), the feature `ukai` and its checks in CI.
 5. `ukai-store`, `ukai-tui`, `ukai-cli` with the name `ukai`, and ukai's own directories.
 6. Everything that makes machines enrol again, in one update: the directories of step 5, a prefix in front of signed entries, and no `kept` in a revocation.

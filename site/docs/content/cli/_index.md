@@ -105,7 +105,7 @@ Several other Claude Code flags are accepted and ignored so existing scripts kee
 
 Closing the terminal window, or ending Makima with `kill`, is a normal exit: running commands and MCP servers stop, your draft is saved (in a session that has a message), and the session can be opened again at once. This holds for `SIGHUP`, `SIGINT` and `SIGTERM`, and for a terminal that goes away while `SIGHUP` is ignored. The exit code is 128 plus the number of the signal, so 143 after `SIGTERM`. An editor that Makima opened gets `SIGTERM` and three seconds to save. While it is open, `SIGINT` is left to it: neither Ctrl+C there nor `kill -INT` ends Makima.
 
-The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. The TUI then ends at once. Its sessions run in processes of their own, which notice that and end too, so give them a moment before you open one again.
+The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. The TUI then ends at once. What it could not save by then is lost, and a session can be opened again after a few seconds.
 
 `makima ukai` ends the same way, and its threads go on. So does a session that the ukai daemon has since `/rc`.
 
@@ -263,15 +263,15 @@ makima ukai force-release <ENTRY>
 
 #### Hand a session to the daemon with `/rc`
 
-You started a long task and want your terminal back. Type `/rc` in the makima TUI, with a daemon running on the same machine, and the daemon takes the session over. Nothing restarts: the same process goes on with the turn, and only its owner changes. The top bar shows `[daemon]`, and from then on you can quit makima or lose the terminal, and the session keeps working.
+You started a long task and want your terminal back. Type `/rc` in the makima TUI, with a daemon running on the same machine, and the daemon takes the session over. Makima closes it, the daemon opens it again, and your tab shows it there, in the same place. The top bar shows `[daemon]`, and from then on you can quit makima or lose the terminal, and the session keeps working. Your other sessions stay with makima.
 
-The switch waits for the first moment without a tool call under way, in the session and in all its subagents. Until then everything runs as usual, and the top bar shows what `/rc` waits for:
+The switch waits until nothing runs in the session: no turn, no tool call, no subagent, no job in the background, and no open question. Until then everything runs as usual, and the top bar shows what `/rc` waits for:
 
 ```
 [to daemon, after bash: cargo test and 1 more]
 ```
 
-A call that waits for your approval counts, so answer it. A call in the background counts too, because the daemon could not bring it back if the switch went wrong. A dev server in the background never ends by itself: stop it first. Type `/rc` again to call the switch off.
+So answer what the session asks you. A dev server in the background never ends by itself: `/rc stop` ends what runs in the background, and then hands the session over. Type `/rc` again to call the switch off. What you typed and what you queued goes along.
 
 What to know once the daemon has the session:
 
@@ -281,11 +281,12 @@ What to know once the daemon has the session:
 - `--print` with stream-json input and ACP cannot open it while the daemon runs it. Write to it with `makima ukai thread send <ID> <MESSAGE>`.
 - While the daemon has it, no makima can delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
 - If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.
-- What you restricted stays: `--disallowed-tools`, `--allowed-tools`, `--no-project`, `--no-plugins`, `--no-commands`, `--system-prompt`, `--append-system-prompt` and the other flags of the session are kept with it, also over a restart of the daemon. Only `--yolo` and `--trust` count for this one run. Opened again without the flags and handed over with `/rc` once more, the session loses them.
-- In the folder of a [project](#machines-and-projects), or in one below it, the session belongs to that project from then on, with the sandbox that you may have given it. The process stays the same, so the sandbox starts only with the next one: `makima ukai thread stop <ID>` and a new message get you there at once.
-- When the daemon starts a session again, it does so with its own environment. API keys that only your shell has are missing there, so save them with `makima auth login`, or start the daemon with them.
+- What you restricted stays: `--disallowed-tools`, `--allowed-tools`, `--no-project`, `--no-plugins`, `--no-commands`, `--system-prompt`, `--append-system-prompt` and the other flags of the session are kept with it, also over a restart of the daemon. `--yolo` and `--trust` end with the first process that the daemon starts for the session, and `/rc` tells you so. What you set with `/yolo` stays. Opened again without the flags and handed over with `/rc` once more, the session loses them.
+- In the folder of a [project](#machines-and-projects), or in one below it, the session belongs to that project from then on, with the sandbox that you may have given it, from its first moment there.
+- The first process gets the environment of your shell. The daemon keeps it in memory only, and never writes it down. When it starts the session again, after a rest or a restart, it does so with its own environment. API keys that only your shell has are missing then, so save them with `makima auth login`, or start the daemon with them.
+- What plugins kept in memory is gone, apart from what they keep in `makima.state`.
 
-If the daemon goes away before it has the session, the session stays with your makima, and a notice says so. The same happens when the daemon keeps its sessions in another database, because makima was started with `--storage-server`.
+If the daemon refuses, or goes away before it has the session, your makima opens the session again, and a notice says why. The same happens when the daemon keeps its sessions in another database, because makima was started with `--storage-server`.
 
 #### Machines and projects
 

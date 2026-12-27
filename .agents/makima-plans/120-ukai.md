@@ -416,7 +416,7 @@ Integration scenarios (T1b), each a short test against real daemons with real da
 - `revoke`: revoking a node refuses it at hello on every daemon, closes its live connections and invalidates its per-device tokens; a daemon that was offline refuses the node after its next sync with any peer; a revoked node that reaches an un-updated daemon cannot undo the revocation with newer stamps; entries it wrote after the revocation are rejected; nodes it introduced are revoked with it unless kept; a node enrolled after the revocation still sees the revoked phone's kept project and can dial a kept node it introduced; after A revokes the phone and B later revokes A, the phone stays refused on every daemon, including one enrolled later, and a project A had removed stays removed after an offline peer syncs; a backdated entry from the revoked node and an entry with a forged `introduced_by` or a bad signature are rejected (I6b to I6e, I13).
 
 **Local plumbing and lifecycle**
-- `hello`: a wrong token and an unsupported protocol version are refused with their messages, on the daemon and on a worker (P2c); a stale `daemon.json` (dead pid, other `host_id`) counts as no daemon (P1).
+- `hello`, and `a_worker_refuses` in `tui_sessions`: a wrong token and an unsupported protocol version are refused with their messages, on the daemon and on a worker (P2c); a stale `daemon.json` (dead pid, other `host_id`) counts as no daemon (P1).
 - `db_modes`: a plain worker opens `makima.db` directly while a daemon runs; a daemon-owned worker uses Store RPC; the daemon and `makima storage serve` refuse to run together (S1, V3, V4).
 - `migration_detect`: a newer plain makima migrates `makima.db`; the daemon's poll notices, logs it, and every attached client gets the restart warning (V1).
 - `daemon_death`: killing the daemon cancels and stops its workers at once, and a cancelling worker never reconnects its Store; a makima TUI attached after `/rc` shows that the session stopped with the daemon (V1b).
@@ -429,7 +429,7 @@ Integration scenarios (T1b), each a short test against real daemons with real da
 **`/rc`**
 - `rc_no_daemon`: `/rc` without a daemon fails with its message (I9).
 - `rc_mid_turn`: `/rc` in the middle of a turn with a tool call and a `task` subagent working: everything finishes first, a live `bash` stream keeps updating the TUI meanwhile, and then a worker of the daemon has the session; the TUI shows it as a client, exits, and the thread stays (S2, S2b, S1, V3).
-- `rc_handoff_failure`: a daemon that refuses, or is gone before the session is closed or before it recorded the thread, leaves the session to makima with a message; a daemon that dies after it recorded the thread recovers it at its next start; at no moment do two processes have the session (S2c).
+- `rc_handoff_failure`: a daemon that refuses, or is gone before the session is closed or before it recorded the thread, leaves the session to makima with a message; a daemon that dies after it recorded the thread leaves it to the makima that is still there and gets the lease, and recovers it at its next start when there is none; at no moment do two processes have the session (S2c).
 - `rc_cancel`: `/rc` again while pending cancels it and the session continues unchanged (S2).
 - `rc_waits_on_prompt`: a permission prompt, a question or a background job holds `/rc`; a background job can be stopped from there (S2).
 

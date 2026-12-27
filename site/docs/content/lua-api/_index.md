@@ -1091,14 +1091,12 @@ Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 also has `data.previous_session_id` except on initial startup.
 `"SessionStatusChanged"` carries `data.session_id`, `data.title`,
 `data.focused`, and `data.status` and `data.previous` (`"working"`,
-`"needs_input"` or `"idle"`). In the TUI each tab runs plugins of its own;
-`"SessionStatusChanged"` and `"SessionFocusChanged"` fire only in the tab
-that has the focus. In a ukai thread `"SessionFocusChanged"` fires whenever a
+`"needs_input"` or `"idle"`). In a ukai thread `"SessionFocusChanged"` fires whenever a
 client opens the thread or comes back to it, and no other event tells of a
 change of its status: `"SessionStatusChanged"`, `"SessionReset"`,
 `"SessionCwdChanged"`, `"SplashShown"` and `"SplashHidden"` come from the
-makima TUI alone. `"TurnEnd"` fires everywhere. `"SessionViewChanged"` fires in every tab, once for each change to what the
-interactive frontend shows for a session, and its `ev.data` is the view,
+makima TUI alone. `"TurnEnd"` fires everywhere. `"SessionViewChanged"` fires once
+for each change to what the interactive frontend shows for a session, and its `ev.data` is the view,
 as `makima.ui.session_view` returns it; a session that closes fires once
 more with `closed = true`, after its chats' closed views.
 `"SessionCwdChanged"` carries `data.cwd`, the session's new working
@@ -6140,14 +6138,18 @@ local _, err = makima.session.set_title({ id = id, title = "refactor" })
 ### `makima.session.hand_over()` {#makima-session-hand_over}
 
 ```lua
-makima.session.hand_over()
+makima.session.hand_over({opts?})
 ```
 
-Hands the session to the ukai daemon of this machine, so that it goes on
-when makima exits. That happens at the first moment without a tool call
-under way, background calls included, and the session's `daemon` view is
-"pending" until then. Called again meanwhile, it calls the handover off. A
-notice tells how it went.
+Closes the session here and has the ukai daemon of this machine open it, so
+that it goes on when makima exits. The tab shows it there. That happens once
+nothing runs in it: no turn, tool call, background job, open question or
+subagent. Until then the session's `daemon` view is "pending". Called again
+meanwhile, it calls the handover off. A notice tells how it went.
+
+**Parameters:**
+
+- `{opts?}` (`table?`) `stops_jobs` (boolean?) ends the background jobs instead of waiting for them, and calls nothing off.
 
 **Returns:** (`boolean|nil`, `string|nil`) `true` once it is under way or called off, or nil and an error, for example when the daemon has the session already.
 
@@ -6155,6 +6157,7 @@ notice tells how it went.
 
 ```lua
 local ok, err = makima.session.hand_over()
+local ok, err = makima.session.hand_over({ stops_jobs = true })
 ```
 
 ---
@@ -8604,8 +8607,7 @@ end
 makima.ui.agent_views({session_id?})
 ```
 
-Every chat's view, as `makima.ui.agent_view` returns it. In the TUI each
-session runs plugins of its own, which see the chats of that session. A plugin that
+Every chat's view, as `makima.ui.agent_view` returns it. A plugin that
 loads after the views were published seeds itself from this instead of
 waiting for `AgentViewChanged`.
 
@@ -8777,14 +8779,14 @@ Returns the editor's exit code so you can check if the user saved.
 The editor takes the whole terminal, whichever tab is on screen. A
 relative {path} starts at the working directory of the agent that asked.
 
-The user edits a copy, and the changes are written to {path} when the
-editor closes. A file over 8 MiB or one that is not UTF-8 text is refused
-with a notice. If the file changed in the meantime, it stays as it is, and
-a notice names the file that has the user's text.
+In a session that the ukai daemon runs, the user edits a copy, and the changes
+are written to {path} when the editor closes. A file over 8 MiB or one that is
+not UTF-8 text is refused with a notice. If the file changed in the meantime,
+it stays as it is, and a notice names the file that has the user's text.
 
 An editor that opens a window of its own may return before the user wrote
-anything. What is saved there later is still written to {path} while the
-TUI runs, but nothing tells the plugin.
+anything. What is saved in a copy later is still written to {path} while the
+client runs, but nothing tells the plugin.
 
 **Parameters:**
 
