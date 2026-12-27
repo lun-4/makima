@@ -20,8 +20,8 @@ use makima_protocol::method::{
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
-    CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, Notification, Request, RequestId,
-    Response, RpcError,
+    CodecError, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Message, Notification, Request,
+    RequestId, Response, RpcError,
 };
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
 use makima_protocol::subscribe::{SessionParams, SubscribeParams, SubscribeResult};
@@ -61,6 +61,7 @@ const AT_ONCE: Duration = Duration::from_secs(2);
 const LOOKS_EVERY: Duration = Duration::from_secs(2);
 /// As many as the worker knows.
 const MOST_LATE: usize = 32;
+pub(super) const TOO_LARGE: &str = "too large to send";
 const NO_COPY: &str = "no local copy to edit";
 /// Before each attempt to get back to a worker. The frontend waits meanwhile,
 /// so it gives up after a few seconds.
@@ -92,6 +93,9 @@ pub(super) struct Client {
     delivered: Cell<Instant>,
     /// See [`WireLimits::silence`](super::socket::WireLimits::silence).
     patience: Duration,
+    /// The longest line that the worker reads. A longer one would end the
+    /// connection.
+    frame_bytes: usize,
     /// Since the worker last had everything again.
     redials: usize,
     ui: flume::Sender<UiAction>,
@@ -212,6 +216,9 @@ impl Client {
             patience: dialer
                 .as_ref()
                 .map_or(Duration::MAX, |dialer| dialer.limits.silence),
+            frame_bytes: dialer
+                .as_ref()
+                .map_or(usize::MAX, |dialer| dialer.limits.frame_bytes),
             dialer: dialer.map(Arc::new),
             silent: None,
             delivered: Cell::new(Instant::now()),
@@ -579,8 +586,24 @@ impl Client {
         .await
     }
 
+    /// Sends the request {id}, whose answer somebody waits for by now.
+    fn send_request(&mut self, id: RequestId, line: String) {
+        let bytes = line.len();
+        if bytes <= self.frame_bytes {
+            return self.send(line);
+        }
+        let limit = self.frame_bytes;
+        let error = format!("{TOO_LARGE}: {bytes} bytes, and the limit is {limit}");
+        let error = RpcError::new(INVALID_REQUEST, error);
+        self.on_response(Response::error(Some(id), error));
+    }
+
     /// A worker that is gone shows up as the end of its lines.
     fn send(&self, line: String) {
+        if line.len() > self.frame_bytes {
+            tracing::error!(bytes = line.len(), limit = self.frame_bytes, "{TOO_LARGE}");
+            return;
+        }
         let takes = Duration::from_secs_f64(line.len() as f64 / SLOWEST_LINK);
         self.delivered
             .set(self.delivered.get().max(Instant::now()) + takes);
@@ -669,8 +692,8 @@ impl Client {
         } = request;
         let id = self.next_request();
         let line = Message::Request(Request::new(id.clone(), method, &params)?).encode()?;
-        self.pending.insert(id, answer);
-        self.send(line);
+        self.pending.insert(id.clone(), answer);
+        self.send_request(id, line);
         Ok(())
     }
 
@@ -720,9 +743,11 @@ impl Client {
         };
         let Outgoing { line, answered } = receiver.open_call(id.clone(), call)?;
         if answered {
-            self.session_requests.insert(id, session.to_owned());
+            self.session_requests.insert(id.clone(), session.to_owned());
+            self.send_request(id, line);
+        } else {
+            self.send(line);
         }
-        self.send(line);
         Ok(())
     }
 
@@ -1064,8 +1089,9 @@ impl Client {
             content: content.clone(),
         };
         let id = self.next_request();
-        self.send(Message::Request(Request::new(id.clone(), EDITOR_SAVE, &save)?).encode()?);
-        self.saving.insert(id, edit);
+        let line = Message::Request(Request::new(id.clone(), EDITOR_SAVE, &save)?).encode()?;
+        self.saving.insert(id.clone(), edit);
+        self.send_request(id, line);
         Ok(())
     }
 
