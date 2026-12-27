@@ -56,7 +56,7 @@ use test_case::test_case;
 use ukai_daemon::{
     Access, Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, Mount,
     NO_PROVIDER, NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE,
-    PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web, Wish,
+    PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web,
     WorkerOptions,
 };
 
@@ -71,6 +71,7 @@ const BROKEN_INIT: &str = "error('init is broken')";
 const PERMISSION: &str = "session/request_permission";
 const PROMPT: &str = "a question for the model";
 const ANSWER: &str = "the answer of the model";
+const AGAIN: &str = "try it another way";
 const REFUSED: &str = "the model is on holiday";
 /// Says so once it runs, and ends when there is a file `go`.
 const WAITS: &str =
@@ -780,11 +781,7 @@ impl Host {
     }
 
     fn attach(&self, session: &str) -> Client {
-        self.attach_as(session, Wish::GoOn)
-    }
-
-    fn attach_as(&self, session: &str, wish: Wish) -> Client {
-        let attachment = smol::block_on(self.threads.attach(session, PHONE, wish)).unwrap();
+        let attachment = smol::block_on(self.threads.attach(session, PHONE)).unwrap();
         let client = Client {
             to_worker: attachment.to_worker().clone(),
             from_worker: attachment.from_worker().clone(),

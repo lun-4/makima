@@ -72,7 +72,7 @@ const MODELS_TIMEOUT: Duration = Duration::from_secs(60);
 pub const NO_PROVIDER: &str = "no provider configured on";
 pub const BUSY: &str =
     "the ukai daemon is starting or stopping a worker for this session; try again in a moment";
-const GIVEN_UP: &str = "its turn was cut off twice within an hour, so it does not go on by itself. Open the thread or send a message";
+const GIVEN_UP: &str = "its turn was cut off twice within an hour, so it does not go on by itself. Send a message to go on";
 /// To whoever has such a thread open.
 pub const RESTS: &str = "The turn of this thread was cut off twice within an hour, so it does not go on by itself. Send a message to go on.";
 pub const SHUTTING_DOWN: &str = "the daemon is shutting down";
@@ -158,12 +158,12 @@ pub struct WorkerOptions {
     pub patience: Duration,
 }
 
-/// What whoever needs a worker wants of a turn that was given up after crashes.
+/// What somebody needs a worker for. Whichever it is, a turn that was given up after crashes is over.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Wish {
-    /// It goes on.
+enum Wish {
+    /// The thread goes on, with a message or with a turn that was cut off.
     GoOn,
-    /// It is over, and the thread goes on with the next message.
+    /// To look at the thread. Whoever looks hears why it rests.
     Look,
 }
 
@@ -530,13 +530,8 @@ impl Threads {
     }
 
     /// Connects a client, which the others know as `client`, to a thread.
-    pub async fn attach(
-        &self,
-        session_id: &str,
-        client: &str,
-        wish: Wish,
-    ) -> Result<Attachment, ThreadError> {
-        let (socket, attached) = self.connect(session_id, client, wish).await?;
+    pub async fn attach(&self, session_id: &str, client: &str) -> Result<Attachment, ThreadError> {
+        let (socket, attached) = self.connect(session_id, client).await?;
         Ok(Attachment {
             channel: Channel::over(socket),
             _attached: attached,
@@ -544,13 +539,8 @@ impl Threads {
     }
 
     /// As [`Self::attach`], to pass on as it is.
-    pub(crate) async fn open(
-        &self,
-        session_id: &str,
-        client: &str,
-        wish: Wish,
-    ) -> Result<Pipe, ThreadError> {
-        let (Socket { reader, writer }, attached) = self.connect(session_id, client, wish).await?;
+    pub(crate) async fn open(&self, session_id: &str, client: &str) -> Result<Pipe, ThreadError> {
+        let (Socket { reader, writer }, attached) = self.connect(session_id, client).await?;
         Ok(Pipe {
             incoming: Incoming::socket(reader),
             outgoing: Outgoing::Socket(writer),
@@ -562,13 +552,12 @@ impl Threads {
         &self,
         session_id: &str,
         client: &str,
-        wish: Wish,
     ) -> Result<(Socket, Attached), ThreadError> {
         let thread = self.find(session_id)?;
         // First, so that the worker does not leave meanwhile.
         let attached = thread.activity.attach();
         let gate = thread.hold().await;
-        let worker = self.ensure(&thread, &gate, wish).await?;
+        let worker = self.ensure(&thread, &gate, Wish::Look).await?;
         let socket = worker.connect(client, &thread.activity).await?;
         Ok((socket, attached))
     }
@@ -917,6 +906,7 @@ impl Threads {
 
     async fn resume(&self, thread: &Thread, wish: Wish) -> Result<Arc<Worker>, ThreadError> {
         let mut owned = thread.owned.lock_unpoisoned().clone();
+        let is_over = owned.is_stopped || owned.is_given_up;
         let rests = owned.is_given_up && wish == Wish::Look;
         let session_id = owned.session_id.clone();
         let unknown = || ThreadError::Unknown(session_id.clone());
@@ -947,7 +937,7 @@ impl Threads {
             });
             let params = OpenParams {
                 session: OpenSession::Stored { id },
-                reason: match owned.is_stopped || rests {
+                reason: match is_over {
                     true => OpenReason::Stopped,
                     false => OpenReason::Restart,
                 },

@@ -1300,7 +1300,6 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
         machine: node.clone(),
         thread: thread.clone(),
         worker_protocol: PROTOCOL_VERSION,
-        by_user: true,
     };
     device.send_request(&open).unwrap();
     device.wait_at_most(HANG_GUARD).unwrap();

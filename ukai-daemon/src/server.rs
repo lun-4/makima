@@ -708,13 +708,11 @@ async fn converse(
                             machine,
                             thread,
                             worker_protocol,
-                            by_user,
                         } = asked;
                         let opening = Opening {
                             thread,
                             client: guest.name.clone(),
                             worker_protocol,
-                            by_user,
                         };
                         match shared.fleet.open(&machine, opening).await {
                             Ok(pipe) => return Ok(Some((id, pipe))),
@@ -772,14 +770,12 @@ fn asks_for_channel(line: &str) -> Option<(RequestId, ask::OpenThread)> {
             machine,
             thread,
             worker_protocol,
-            by_user,
         }) => Some((
             request.id,
             ask::OpenThread {
                 machine,
                 thread,
                 worker_protocol,
-                by_user,
             },
         )),
         _ => None,

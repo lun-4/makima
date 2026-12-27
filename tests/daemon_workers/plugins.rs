@@ -717,9 +717,9 @@ fn a_turn_goes_on_after_one_crash_and_the_user_hears_of_the_next() {
     assert_eq!(push.thread.unwrap().thread, session);
     assert!(!home.provider.has_turn());
 
-    // A client has it go on whenever it wants, and later the daemon does so again.
+    // A message has the thread go on whenever the user wants, and later the daemon does so again.
     host.pass(RECOVERY_PAUSE);
-    let _phone = host.attach(&session);
+    host.prompt(&session, PROMPT);
     let turn = home.provider.next_turn();
     host.wait_working(&session);
     crash_again(turn);
@@ -745,10 +745,8 @@ fn a_client_that_comes_back_does_not_keep_a_turn_crashing() {
     );
     let (session, turn) = host.asking(&home);
     let come_back = || {
-        host.wait_for(&session, "the crash", |state| {
-            matches!(state, ThreadState::Failed { .. })
-        });
-        host.attach_as(&session, Wish::Look)
+        wait_failed(&host, &session);
+        host.attach(&session)
     };
     let _phone = host.attach(&session);
     host.crash(&session, &turn);
@@ -757,23 +755,43 @@ fn a_client_that_comes_back_does_not_keep_a_turn_crashing() {
     host.wait_working(&session);
     host.crash(&session, &turn);
 
-    let phone = come_back();
-    let mut unseen = vec![PROMPT, RESTS];
-    phone.wait_for("the thread, and why it rests", |message| {
-        let message = message.to_string();
-        unseen.retain(|text| !message.contains(text));
-        unseen.is_empty()
-    });
+    wait_failed(&host, &session);
+    opens_at_rest(&home, &host, &session);
     signal(host.pid(&session), libc::SIGKILL);
     let _phone = come_back();
     assert!(!home.provider.has_turn());
 
-    host.prompt(&session, "try again");
-    let turn = home.provider.next_turn();
-    assert!(turn.request.contains("try again"), "{}", turn.request);
-    turn.finish(ANSWER);
-    host.wait_idle(&session);
+    goes_on_with_a_message(&home, &host, &session);
     host.stop();
+}
+
+/// The turn that was given up does not come first: it may end the worker before the message is there.
+fn goes_on_with_a_message(home: &Home, host: &Host, session: &str) {
+    host.prompt(session, AGAIN);
+    let turn = home.provider.next_turn();
+    assert!(turn.request.contains(AGAIN), "{}", turn.request);
+    turn.finish(ANSWER);
+    host.wait_idle(session);
+    assert!(!home.provider.has_turn());
+}
+
+/// Whoever opens a thread that was given up sees it, and why it rests. Nothing goes on.
+fn opens_at_rest(home: &Home, host: &Host, session: &str) {
+    let mut unseen = vec![PROMPT, RESTS];
+    host.attach(session)
+        .wait_for("the thread, and why it rests", |message| {
+            let message = message.to_string();
+            unseen.retain(|text| !message.contains(text));
+            unseen.is_empty()
+        });
+    host.wait_idle(session);
+    assert!(!home.provider.has_turn());
+}
+
+fn wait_failed(host: &Host, session: &str) {
+    host.wait_for(session, "the thread to have failed", |state| {
+        matches!(state, ThreadState::Failed { .. })
+    });
 }
 
 /// Waits for the news that a crashed turn does not go on by itself.
@@ -781,7 +799,7 @@ fn wait_given_up(client: &mut Ukai) {
     while !next_push(client).title.contains("failed") {}
 }
 
-/// Nor does the next daemon go on with it. A client does.
+/// Nor does the next daemon go on with it, or whoever opens it. A message does.
 #[test]
 fn a_turn_that_was_given_up_stays_so_under_the_next_daemon() {
     let home = Home::new();
@@ -797,9 +815,7 @@ fn a_turn_that_was_given_up_stays_so_under_the_next_daemon() {
     host.stop();
 
     let host = Host::start(&home.place);
-    host.wait_for(&session, "why it rests", |state| {
-        matches!(state, ThreadState::Failed { .. })
-    });
+    wait_failed(&host, &session);
     // By the end of this one the daemon looked at all of them.
     let (other, turn) = host.asking(&home);
     turn.finish(ANSWER);
@@ -810,9 +826,8 @@ fn a_turn_that_was_given_up_stays_so_under_the_next_daemon() {
         ThreadState::Failed { .. }
     ));
 
-    let _phone = host.attach(&session);
-    home.provider.next_turn().finish(ANSWER);
-    host.wait_idle(&session);
+    opens_at_rest(&home, &host, &session);
+    goes_on_with_a_message(&home, &host, &session);
     host.stop();
 }
 
@@ -840,9 +855,9 @@ fn crashes_count_across_daemons() {
 }
 
 /// What a turn does may be what ends the whole daemon, and a supervisor starts it again and again.
-#[test_case(false ; "and goes on once somebody opens it")]
-#[test_case(true ; "also with a client that comes back by itself")]
-fn a_turn_that_ends_its_daemon_twice_is_given_up(comes_back: bool) {
+#[test_case(true ; "and only shown when somebody opens it")]
+#[test_case(false ; "and a message goes on without it")]
+fn a_turn_that_ends_its_daemon_twice_is_given_up(is_opened: bool) {
     let home = Home::new();
     let doomed = Doomed::start(&home.place);
     let session = doomed.session.clone();
@@ -855,21 +870,12 @@ fn a_turn_that_ends_its_daemon_twice_is_given_up(comes_back: bool) {
     turn.assert_cancelled();
 
     let host = Host::start(&home.place);
-    if comes_back {
-        let phone = host.attach_as(&session, Wish::Look);
-        phone.wait_for("why it rests", |message| {
-            message.to_string().contains(RESTS)
-        });
-        assert!(!home.provider.has_turn());
-        host.stop();
-        return;
+    if is_opened {
+        opens_at_rest(&home, &host, &session);
+    } else {
+        wait_failed(&host, &session);
     }
-    host.wait_for(&session, "why it rests", |state| {
-        matches!(state, ThreadState::Failed { .. })
-    });
-    let _phone = host.attach(&session);
-    home.provider.next_turn().finish(ANSWER);
-    host.wait_idle(&session);
+    goes_on_with_a_message(&home, &host, &session);
     host.stop();
 }
 

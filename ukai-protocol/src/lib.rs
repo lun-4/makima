@@ -200,10 +200,6 @@ requests! {
         machine: String,
         thread: String,
         worker_protocol: u32,
-        // The user opens it, and it is no client that comes back by itself. Only then a turn goes on
-        // that was given up after crashes.
-        #[serde(default)]
-        by_user: bool,
     } -> (), Slow;
     // Of this machine without `machine`.
     "_ukai/models/list" => ListModels { machine: Option<String>, refresh: bool }

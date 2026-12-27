@@ -37,7 +37,7 @@ use crate::{
     server::Clients,
     starting::Starter,
     state::{State, StateError},
-    threads::{self, ThreadError, Threads, Wish},
+    threads::{self, ThreadError, Threads},
 };
 
 /// Before a node that is there and does not tell of its threads is asked again.
@@ -635,7 +635,6 @@ impl Fleet {
             thread,
             client,
             worker_protocol,
-            by_user,
         } = opening;
         if *worker_protocol != WORKER_PROTOCOL_VERSION {
             return Err(failed(ThreadError::OtherProtocol {
@@ -645,11 +644,7 @@ impl Fleet {
             }));
         }
         self.starter.started(thread).await?;
-        let wish = match by_user {
-            true => Wish::GoOn,
-            false => Wish::Look,
-        };
-        let opened = self.threads.open(thread, client, wish);
+        let opened = self.threads.open(thread, client);
         opened.await.map_err(failed)
     }
 
