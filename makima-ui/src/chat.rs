@@ -21,6 +21,7 @@ use crate::components::event_rows::{
 use crate::components::messages::RowName;
 use crate::components::messages::labels::MessageLabels;
 use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress, ScrollPlace};
+use crate::components::talk::{Talk, calls_in};
 use crate::components::{DisplayMessage, DisplayRole, LabelOrigin};
 
 use crate::selection::Selection;
@@ -31,6 +32,7 @@ use makima_agent::{
     AgentEvent, AgentId, BufferSnapshot, CompactionStatus, Post, PostLevel, RetryInfo,
     ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId,
 };
+use makima_client::view::SessionPart;
 use makima_config::UiConfig;
 use makima_domain::id::MakimaId;
 #[cfg(test)]
@@ -110,7 +112,9 @@ pub struct Chat {
     /// session's.
     pub opts: Option<makima_providers::ModelSettings>,
     pending_turn_usage: Option<String>,
-    messages_panel: MessagesPanel,
+    talk: Talk,
+    /// The rows are those of the client's session. Events only bring what tools draw into them.
+    has_items: bool,
     finished: bool,
     started_at: Option<SystemTime>,
     turn: Option<TurnId>,
@@ -144,7 +148,12 @@ impl Chat {
             parent_agent_id: None,
             opts: None,
             pending_turn_usage: None,
-            messages_panel: MessagesPanel::new(ui_config, lua_event_handle, theme_provider),
+            talk: Talk::of(
+                ui_config.clock_format,
+                MessagesPanel::new(ui_config, lua_event_handle, theme_provider),
+            )
+            .with_coming_rows(),
+            has_items: false,
             finished: false,
             started_at: None,
             turn: None,
@@ -170,48 +179,162 @@ impl Chat {
     }
 
     pub(crate) fn set_body_sink(&mut self, sink: Option<BodySink>) {
-        self.messages_panel.set_body_sink(sink);
+        self.talk.panel.set_body_sink(sink);
     }
 
     pub(crate) fn set_restore_agent(&mut self, agent: Option<AgentId>) {
-        self.messages_panel.set_restore_agent(agent);
+        self.talk.panel.set_restore_agent(agent);
     }
 
     pub(crate) fn request_bodies(&self, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
-        self.messages_panel.request_bodies(calls, batch);
+        self.talk.panel.request_bodies(calls, batch);
+    }
+
+    /// From now on the rows come from the client's session.
+    pub(crate) fn follow_items(&mut self) {
+        self.has_items = true;
+    }
+
+    pub(crate) fn has_items(&self) -> bool {
+        self.has_items
+    }
+
+    /// What is new in the conversation, with what the worker saved and runs of its calls.
+    /// Of a session that `was_saved`, plugins draw the bodies again.
+    pub(crate) fn show_items(
+        &mut self,
+        part: SessionPart,
+        known: Option<&KnownCalls<'_>>,
+        was_saved: bool,
+    ) {
+        match part {
+            SessionPart::Items { total, at, items } => {
+                let mut calls = calls_in(&items);
+                self.talk.show(total, at, items);
+                if let Some(known) = known {
+                    calls.retain(|id| !self.talk.panel.knows_call(id));
+                    self.know_calls(calls, known, was_saved);
+                }
+            }
+            SessionPart::Live(live) => {
+                let is_written = !live.text.is_empty() || !live.thinking.is_empty();
+                if is_written {
+                    self.talk.panel.clear_prompt_progress();
+                }
+                self.talk.live(&live);
+            }
+            _ => {}
+        }
+    }
+
+    /// Everything that is known of the calls on screen, after events were missed.
+    pub(crate) fn know_all_calls(&mut self, known: &KnownCalls<'_>) {
+        self.know_calls(self.talk.calls(), known, true);
+    }
+
+    fn know_calls(&mut self, calls: Vec<String>, known: &KnownCalls<'_>, was_saved: bool) {
+        let panel = &mut self.talk.panel;
+        for id in &calls {
+            panel.know_call(id, known.row_of(id));
+        }
+        if was_saved {
+            let mut bodies = drawn_by_tools(panel.messages());
+            bodies.retain(|id| calls.contains(id));
+            panel.request_bodies(bodies, None);
+        }
+    }
+
+    pub(crate) fn has_unknown_calls(&self, part: &SessionPart) -> bool {
+        let SessionPart::Items { items, .. } = part else {
+            return false;
+        };
+        let mut calls = calls_in(items).into_iter();
+        calls.any(|id| !self.talk.panel.knows_call(&id))
+    }
+
+    /// What only this chat said, as that nobody runs its agent any more.
+    pub(crate) fn clear_own_rows(&mut self) {
+        self.talk.clear_own();
+    }
+
+    /// The conversation of the same agent in {other}, which goes.
+    pub(crate) fn take_items(&mut self, other: Self) {
+        self.talk = other.talk;
+        self.has_items = other.has_items;
+    }
+
+    /// For a chat with [items](Self::has_items). Gives an event back that is no part of the
+    /// conversation, or that has what a tool drew.
+    fn without_rows(&mut self, event: AgentEvent) -> Result<ChatEventResult, AgentEvent> {
+        let result = match event {
+            AgentEvent::ToolStart(start) => {
+                self.talk.panel.started(*start);
+                ChatEventResult::Continue
+            }
+            AgentEvent::ToolDone(done) => {
+                self.talk.panel.ended(*done);
+                ChatEventResult::Continue
+            }
+            AgentEvent::CompactionDone { status, error, .. } => {
+                ChatEventResult::CompactionDone { status, error }
+            }
+            AgentEvent::Nudge => {
+                if self.talk.panel.last_message_text() != NUDGE_TEXT {
+                    let role = DisplayRole::Assistant;
+                    self.talk
+                        .push_own(DisplayMessage::new(role, NUDGE_TEXT.into()));
+                }
+                ChatEventResult::Continue
+            }
+            AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ThinkingBlockEnd
+            | AgentEvent::TextDelta { .. }
+            | AgentEvent::ToolPending { .. }
+            | AgentEvent::TurnComplete(_)
+            | AgentEvent::ToolResultsSubmitted { .. }
+            | AgentEvent::CompactionStarted { .. } => ChatEventResult::Continue,
+            event => return Err(event),
+        };
+        Ok(result)
     }
 
     pub fn handle_event(&mut self, event: AgentEvent, plan_path: Option<&Path>) -> ChatEventResult {
+        let event = match self.has_items {
+            true => match self.without_rows(event) {
+                Ok(result) => return result,
+                Err(event) => event,
+            },
+            false => event,
+        };
         match event {
             AgentEvent::ThinkingDelta { text } => {
-                self.messages_panel.clear_prompt_progress();
-                self.messages_panel.thinking_delta(&text);
+                self.talk.panel.clear_prompt_progress();
+                self.talk.panel.thinking_delta(&text);
             }
-            AgentEvent::ThinkingBlockEnd => self.messages_panel.end_thinking_block(),
+            AgentEvent::ThinkingBlockEnd => self.talk.panel.end_thinking_block(),
             AgentEvent::TextDelta { text } => {
-                self.messages_panel.clear_prompt_progress();
-                self.messages_panel.text_delta(&text);
+                self.talk.panel.clear_prompt_progress();
+                self.talk.panel.text_delta(&text);
             }
-            AgentEvent::ToolPending { call, name } => {
-                self.messages_panel.tool_pending(&call, &name)
-            }
-            AgentEvent::ToolStart(e) => self.messages_panel.tool_start(*e),
+            AgentEvent::ToolPending { call, name } => self.talk.panel.tool_pending(&call, &name),
+            AgentEvent::ToolStart(e) => self.talk.panel.tool_start(*e),
             AgentEvent::ToolExecutionStart { .. } => {}
             AgentEvent::ToolDone(e) => {
                 let plan_write = plan_path.filter(|pp| e.wrote_to(pp));
                 let content = plan_write.and_then(|_| written_content(&e));
-                self.messages_panel.tool_done(*e);
+                self.talk.panel.tool_done(*e);
                 if let Some(pp) = plan_write {
                     let content = content.unwrap_or_default();
-                    self.messages_panel
+                    self.talk
+                        .panel
                         .push(DisplayMessage::plan(content, pp.display().to_string()));
                 }
             }
             AgentEvent::TurnComplete(turn) => {
                 for block in turn.message.content {
                     if let ContentBlock::Image { source } = block {
-                        self.messages_panel.flush();
-                        self.messages_panel.push(DisplayMessage::with_images(
+                        self.talk.panel.flush();
+                        self.talk.panel.push(DisplayMessage::with_images(
                             DisplayRole::Assistant,
                             String::new(),
                             vec![source],
@@ -221,7 +344,7 @@ impl Chat {
             }
             AgentEvent::ToolResultsSubmitted { .. } => {
                 if let Some(usage) = self.pending_turn_usage.take() {
-                    self.messages_panel.set_turn_usage_on_last_tool(usage);
+                    self.talk.panel.set_turn_usage_on_last_tool(usage);
                 }
             }
             AgentEvent::CompactionStarted {
@@ -236,7 +359,7 @@ impl Chat {
                 error,
                 ..
             } => {
-                self.messages_panel.flush();
+                self.talk.panel.flush();
                 let running = self.compaction.as_ref();
                 let header = compaction_header(
                     status,
@@ -265,7 +388,7 @@ impl Chat {
             AgentEvent::ModelSwitched { .. } | AgentEvent::QueueSettled => {}
             AgentEvent::Retry { .. } => unreachable!("handled before handle_event"),
             AgentEvent::TurnOutcome(outcome) => {
-                self.messages_panel.flush();
+                self.talk.panel.flush();
                 return match outcome {
                     makima_agent::TurnOutcome::Completed { .. }
                     | makima_agent::TurnOutcome::Cancelled { .. } => ChatEventResult::Done,
@@ -275,11 +398,11 @@ impl Chat {
                 };
             }
             AgentEvent::ControlComplete { .. } => {
-                self.messages_panel.flush();
+                self.talk.panel.flush();
                 return ChatEventResult::ControlComplete;
             }
             AgentEvent::ControlError { message } => {
-                self.messages_panel.flush();
+                self.talk.panel.flush();
                 return ChatEventResult::Error(message);
             }
             // The app asks the user itself.
@@ -287,14 +410,13 @@ impl Chat {
             | AgentEvent::PermissionWithdrawn { .. }
             | AgentEvent::Question { .. }
             | AgentEvent::AuthRequired { .. } => {}
-            AgentEvent::ToolBodyCleared { call } => self.messages_panel.clear_tool_body(&call.id),
+            AgentEvent::ToolBodyCleared { call } => self.talk.panel.clear_tool_body(&call.id),
             AgentEvent::ToolSnapshot {
                 call,
                 snapshot,
                 theme_gen,
             } => {
-                self.messages_panel
-                    .tool_snapshot(&call.id, snapshot, theme_gen);
+                self.talk.panel.tool_snapshot(&call.id, snapshot, theme_gen);
             }
             AgentEvent::ToolHeaderSnapshot {
                 call,
@@ -302,7 +424,7 @@ impl Chat {
                 theme_gen,
                 agent,
             } => {
-                self.messages_panel.tool_header_snapshot(
+                self.talk.panel.tool_header_snapshot(
                     &call.id,
                     snapshot,
                     theme_gen,
@@ -310,9 +432,9 @@ impl Chat {
                 );
             }
             AgentEvent::Nudge => {
-                self.messages_panel.flush();
-                if self.messages_panel.last_message_text() != NUDGE_TEXT {
-                    self.messages_panel.push(DisplayMessage::new(
+                self.talk.panel.flush();
+                if self.talk.panel.last_message_text() != NUDGE_TEXT {
+                    self.talk.panel.push(DisplayMessage::new(
                         DisplayRole::Assistant,
                         NUDGE_TEXT.into(),
                     ));
@@ -325,11 +447,11 @@ impl Chat {
             | AgentEvent::Post(_)
             | AgentEvent::StreamClosed => {}
             AgentEvent::LiveToolBuf { call, body } => {
-                self.messages_panel.register_live_buf(call.id, body);
+                self.talk.panel.register_live_buf(call.id, body);
             }
             AgentEvent::ToolAgentLink { call, agent } => {
                 if let Some(link) = parse_agent_link(Some(&agent)) {
-                    self.messages_panel.tool_agent_link(&call.id, link);
+                    self.talk.panel.tool_agent_link(&call.id, link);
                 }
             }
             AgentEvent::PromptProgress {
@@ -337,7 +459,8 @@ impl Chat {
                 total,
                 cache,
             } => {
-                self.messages_panel
+                self.talk
+                    .panel
                     .set_prompt_progress((processed < total).then_some(PromptProgress {
                         processed,
                         total,
@@ -349,72 +472,72 @@ impl Chat {
     }
 
     pub(crate) fn show_all_thinking(&mut self) {
-        self.messages_panel.show_all_thinking();
+        self.talk.panel.show_all_thinking();
     }
 
     pub(crate) fn collapse_all_thinking(&mut self) {
-        self.messages_panel.collapse_all_thinking();
+        self.talk.panel.collapse_all_thinking();
     }
 
     pub fn scroll(&mut self, delta: i32) {
-        self.messages_panel.scroll(delta);
+        self.talk.panel.scroll(delta);
     }
 
     pub fn set_scroll_top(&mut self, top: u32) {
-        self.messages_panel.set_scroll_top(top);
+        self.talk.panel.set_scroll_top(top);
     }
 
     pub fn return_to_line(&mut self, top: u32) {
-        self.messages_panel.return_to_line(top);
+        self.talk.panel.return_to_line(top);
     }
 
     pub fn half_page(&self) -> i32 {
-        self.messages_panel.half_page()
+        self.talk.panel.half_page()
     }
 
     pub fn win_view(&self) -> WinView {
-        self.messages_panel.win_view()
+        self.talk.panel.win_view()
     }
 
     pub fn auto_scroll(&self) -> bool {
-        self.messages_panel.auto_scroll()
+        self.talk.panel.auto_scroll()
     }
 
     pub fn scroll_to_top(&mut self) {
-        self.messages_panel.scroll_to_top();
+        self.talk.panel.scroll_to_top();
     }
 
     pub fn enable_auto_scroll(&mut self) {
-        self.messages_panel.enable_auto_scroll();
+        self.talk.panel.enable_auto_scroll();
     }
 
     pub fn scroll_to_row(&mut self, row: &RowName) {
-        self.messages_panel.scroll_to_row(row);
+        self.talk.panel.scroll_to_row(row);
     }
 
     pub fn scroll_place(&self) -> ScrollPlace {
-        self.messages_panel.scroll_place()
+        self.talk.panel.scroll_place()
     }
 
     pub fn return_to(&mut self, place: ScrollPlace) {
-        self.messages_panel.return_to(place);
+        self.talk.panel.return_to(place);
     }
 
     #[cfg(test)]
     pub fn restore_scroll(&mut self, scroll_top: u32, auto_scroll: bool) {
-        self.messages_panel.restore_scroll(scroll_top, auto_scroll);
+        self.talk.panel.restore_scroll(scroll_top, auto_scroll);
     }
 
     pub fn set_highlight_row(&mut self, row: Option<RowName>) {
-        self.messages_panel.set_highlight_row(row);
+        self.talk.panel.set_highlight_row(row);
     }
 
     pub fn set_accent(&mut self, color: Color) {
-        self.messages_panel.set_accent(color);
+        self.talk.panel.set_accent(color);
     }
 
     pub fn tick(&mut self) -> Dirty {
-        self.messages_panel.tick()
+        self.talk.panel.tick()
     }
 
     /// Labels this chat's messages as its agent, or as {root} for a main
@@ -425,51 +548,51 @@ impl Chat {
         labels: &mut MessageLabels,
     ) -> Dirty {
         match self.agent_id.or(root) {
-            Some(agent) => self.messages_panel.sync_labels(agent, labels),
-            None => Dirty::NO,
+            Some(agent) if !self.has_items => self.talk.panel.sync_labels(agent, labels),
+            _ => Dirty::NO,
         }
     }
 
     pub(crate) fn hide_splash(&mut self) {
-        self.messages_panel.hide_splash();
+        self.talk.panel.hide_splash();
     }
 
     pub fn take_splash_event(&mut self) -> Option<bool> {
-        self.messages_panel.take_splash_event()
+        self.talk.panel.take_splash_event()
     }
 
     #[cfg(test)]
     pub fn splash_frame(&self) -> Option<&SplashLines> {
-        self.messages_panel.splash_frame()
+        self.talk.panel.splash_frame()
     }
 
     #[cfg(test)]
     pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
-        self.messages_panel.set_splash_frame(frame);
+        self.talk.panel.set_splash_frame(frame);
     }
 
     #[cfg(test)]
     pub(crate) fn advance_splash_past_fade(&mut self) {
-        self.messages_panel.advance_splash_past_fade();
+        self.talk.panel.advance_splash_past_fade();
     }
 
     #[cfg(test)]
     pub(crate) fn advance_splash(&mut self, by: Duration) {
-        self.messages_panel.advance_splash(by);
+        self.talk.panel.advance_splash(by);
     }
 
     #[cfg(test)]
     pub(crate) fn set_latest_version(&mut self, latest_version: LatestVersion) {
-        self.messages_panel.set_latest_version(latest_version);
+        self.talk.panel.set_latest_version(latest_version);
     }
 
     #[cfg(test)]
     pub(crate) fn await_splash_reply(&mut self, timeout: Duration) {
-        self.messages_panel.await_splash_reply(timeout);
+        self.talk.panel.await_splash_reply(timeout);
     }
 
     pub fn cadence(&self) -> Cadence {
-        self.messages_panel.cadence()
+        self.talk.panel.cadence()
     }
 
     pub fn view(
@@ -479,61 +602,62 @@ impl Chat {
         has_selection: bool,
         images_visible: bool,
     ) {
-        self.messages_panel
+        self.talk
+            .panel
             .view(frame, area, has_selection, images_visible);
     }
 
     pub fn scroll_top(&self) -> u32 {
-        self.messages_panel.scroll_top()
+        self.talk.panel.scroll_top()
     }
 
     pub fn scrollbar_hit(&self) -> Option<crate::components::scrollbar::ScrollbarHit> {
-        self.messages_panel.scrollbar_hit()
+        self.talk.panel.scrollbar_hit()
     }
 
     pub fn content_len(&self) -> u32 {
-        self.messages_panel.content_len()
+        self.talk.panel.content_len()
     }
 
     pub fn scroll_to_line(&mut self, line: u32) {
-        self.messages_panel.scroll_to_line(line);
+        self.talk.panel.scroll_to_line(line);
     }
 
     pub fn search_texts(&self) -> Vec<(RowName, String)> {
-        self.messages_panel.search_texts()
+        self.talk.panel.search_texts()
     }
 
     pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {
-        self.messages_panel.extract_selection_text(sel, msg_area)
+        self.talk.panel.extract_selection_text(sel, msg_area)
     }
 
     #[cfg(test)]
     pub fn message_at_row(&self, row: u16, area: Rect) -> Option<&DisplayMessage> {
-        self.messages_panel.message_at_row(row, area)
+        self.talk.panel.message_at_row(row, area)
     }
 
     pub fn is_text_at(&self, row: u16, col: u16, area: Rect) -> bool {
-        self.messages_panel.is_text_at(row, col, area)
+        self.talk.panel.is_text_at(row, col, area)
     }
 
     pub fn result_navigation_at(&self, row: u16, area: Rect) -> Option<AgentId> {
-        self.messages_panel.result_navigation_at(row, area)
+        self.talk.panel.result_navigation_at(row, area)
     }
 
     pub fn agent_link_at(&self, row: u16, area: Rect) -> Option<AgentId> {
-        self.messages_panel.agent_link_at(row, area)
+        self.talk.panel.agent_link_at(row, area)
     }
 
     pub fn handle_click(&mut self, row: u16, area: Rect) {
-        self.messages_panel.handle_click(row, area);
+        self.talk.panel.handle_click(row, area);
     }
 
     pub fn has_tool(&self, tool_id: &str) -> bool {
-        self.messages_panel.has_tool(tool_id)
+        self.talk.panel.has_tool(tool_id)
     }
 
     pub fn awaits_output(&self, tool_id: &str) -> bool {
-        self.messages_panel.awaits_output(tool_id)
+        self.talk.panel.awaits_output(tool_id)
     }
 
     pub fn tool_snapshot(
@@ -542,8 +666,7 @@ impl Chat {
         snapshot: BufferSnapshot,
         theme_gen: Option<u64>,
     ) {
-        self.messages_panel
-            .tool_snapshot(tool_id, snapshot, theme_gen);
+        self.talk.panel.tool_snapshot(tool_id, snapshot, theme_gen);
     }
 
     pub fn tool_header_snapshot(
@@ -553,27 +676,33 @@ impl Chat {
         theme_gen: Option<u64>,
         agent: Option<&str>,
     ) {
-        self.messages_panel.tool_header_snapshot(
-            tool_id,
-            snapshot,
-            theme_gen,
-            parse_agent_link(agent),
-        );
+        self.talk
+            .panel
+            .tool_header_snapshot(tool_id, snapshot, theme_gen, parse_agent_link(agent));
     }
 
     pub fn stream_reset(&mut self) {
-        self.messages_panel.stream_reset();
+        if !self.has_items {
+            self.talk.panel.stream_reset();
+        }
     }
 
     pub fn drop_stream(&mut self) {
-        self.messages_panel.drop_stream();
+        if !self.has_items {
+            self.talk.panel.drop_stream();
+        }
     }
 
     pub fn flush(&mut self) {
-        self.messages_panel.flush();
+        if !self.has_items {
+            self.talk.panel.flush();
+        }
     }
 
     pub fn cancel_in_progress(&mut self) {
+        if self.has_items {
+            return;
+        }
         if self.compaction.is_some() {
             self.settle_compaction_row(
                 COMPACTION_CANCELLED.into(),
@@ -581,18 +710,20 @@ impl Chat {
                 None,
             );
         }
-        self.messages_panel.cancel_in_progress();
+        self.talk.panel.cancel_in_progress();
     }
 
     /// Ends what the closed agent of this chat had running.
     pub fn stop_all(&mut self) {
-        self.cancel_in_progress();
-        self.messages_panel.stop_all_calls();
+        if !self.has_items {
+            self.cancel_in_progress();
+            self.talk.panel.stop_all_calls();
+        }
     }
 
     fn start_compaction_row(&mut self, strategy: String, context_size: u32) {
         let id = format!("{COMPACTION_ROW_PREFIX}{}", self.message_count());
-        self.messages_panel.tool_start(compaction_row_event(
+        self.talk.panel.tool_start(compaction_row_event(
             id.clone(),
             compacting_header(&strategy),
         ));
@@ -615,9 +746,10 @@ impl Chat {
             Some(row) => row.id,
             None => format!("{COMPACTION_ROW_PREFIX}{}", self.message_count()),
         };
-        self.messages_panel
+        self.talk
+            .panel
             .tool_start(compaction_row_event(id.clone(), header));
-        self.messages_panel.tool_done(ToolDoneEvent {
+        self.talk.panel.tool_done(ToolDoneEvent {
             output: ToolOutput::Markdown(summary.unwrap_or_default().into()),
             is_error: status != CompactionStatus::Completed,
             ..ToolDoneEvent::failed(id, Arc::from(COMPACTION_TOOL), "")
@@ -625,12 +757,14 @@ impl Chat {
     }
 
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
-        self.messages_panel
-            .fail_in_progress_except(message, excluded);
+        self.talk.panel.fail_in_progress_except(message, excluded);
     }
 
     pub fn push(&mut self, msg: DisplayMessage) {
-        self.messages_panel.push(msg);
+        match self.has_items {
+            true => self.talk.push_own(msg),
+            false => self.talk.panel.push(msg),
+        }
     }
 
     /// Marks the chat running for {turn}. The age restarts only for a new
@@ -649,7 +783,7 @@ impl Chat {
 
     pub fn finish(&mut self) {
         self.finished = true;
-        self.messages_panel.flush();
+        self.flush();
     }
 
     pub fn mark_finished(&mut self, role: DisplayRole, text: &str) {
@@ -657,14 +791,20 @@ impl Chat {
             return;
         }
         self.finish();
-        self.messages_panel
-            .push(DisplayMessage::new(role, text.into()));
+        self.push(DisplayMessage::new(role, text.into()));
+    }
+
+    /// The user stopped it. That is in the conversation.
+    pub(crate) fn mark_stopped(&mut self) {
+        match self.has_items {
+            true => self.finish(),
+            false => self.mark_finished(DisplayRole::Error, CANCELLED_TEXT),
+        }
     }
 
     pub fn mark_failed(&mut self, text: &str) {
         self.finish();
-        self.messages_panel
-            .push(DisplayMessage::new(DisplayRole::Error, text.into()));
+        self.push(DisplayMessage::new(DisplayRole::Error, text.into()));
     }
 
     pub fn is_finished(&self) -> bool {
@@ -672,37 +812,50 @@ impl Chat {
     }
 
     pub fn update_tool_summary(&mut self, tool_id: &str, summary: &str) {
-        self.messages_panel.update_tool_summary(tool_id, summary);
+        if self.has_items {
+            return;
+        }
+        self.talk.panel.update_tool_summary(tool_id, summary);
     }
 
     pub fn mark_tool_backgrounded(&mut self, tool_id: &str) {
-        self.messages_panel.mark_backgrounded(tool_id);
+        self.talk.panel.mark_backgrounded(tool_id);
     }
 
     pub fn update_tool_model(&mut self, tool_id: &str, model: &str) {
-        self.messages_panel.update_tool_model(tool_id, model);
+        if self.has_items {
+            return;
+        }
+        self.talk.panel.update_tool_model(tool_id, model);
     }
 
     pub fn set_tool_turn_usage(&mut self, tool_id: &str, usage: String) {
-        self.messages_panel.set_tool_turn_usage(tool_id, usage);
+        if self.has_items {
+            return;
+        }
+        self.talk.panel.set_tool_turn_usage(tool_id, usage);
     }
 
     pub fn messages(&self) -> &[DisplayMessage] {
-        self.messages_panel.messages()
+        self.talk.panel.messages()
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
-        self.messages_panel.load_messages(msgs);
+        self.talk.panel.load_messages(msgs);
     }
 
     pub fn push_post(&mut self, post: &Post) {
+        if self.has_items {
+            return;
+        }
         self.flush();
-        self.messages_panel.push(post_message(post));
+        self.talk.panel.push(post_message(post));
     }
 
     #[cfg(test)]
     pub fn push_user_message(&mut self, text: impl Into<String>) {
-        self.messages_panel
+        self.talk
+            .panel
             .push(DisplayMessage::new(DisplayRole::User, text.into()));
     }
 
@@ -713,7 +866,7 @@ impl Chat {
     }
 
     pub fn annotate_last_user_message(&mut self, notice: String) {
-        self.messages_panel.annotate_last_user_message(notice);
+        self.talk.panel.annotate_last_user_message(notice);
     }
 
     pub fn show_user_message_with_notice(
@@ -722,20 +875,33 @@ impl Chat {
         images: Vec<ImageSource>,
         notice: Option<String>,
     ) {
-        self.flush();
-        let mut message = DisplayMessage::with_images(DisplayRole::User, text.into(), images);
-        message.annotation = notice;
-        self.messages_panel.push(message);
+        if self.has_items {
+            if let Some(notice) = notice {
+                self.annotate_last_user_message(notice);
+            }
+        } else {
+            self.flush();
+            let mut message = DisplayMessage::with_images(DisplayRole::User, text.into(), images);
+            message.annotation = notice;
+            self.talk.panel.push(message);
+        }
         self.enable_auto_scroll();
     }
 
     pub fn show_cancel_notice(&mut self, text: &str) {
-        self.messages_panel.push_cancel_notice(text.into());
+        if self.has_items {
+            return;
+        }
+        self.talk.panel.push_cancel_notice(text.into());
     }
 
     /// Shows input that a cancelled run had taken above its cancel notice.
     pub fn show_cancelled_input(&mut self, text: String, images: Vec<ImageSource>) {
-        self.messages_panel
+        if self.has_items {
+            return;
+        }
+        self.talk
+            .panel
             .insert_above_cancel_notice(DisplayMessage::with_images(
                 DisplayRole::User,
                 text,
@@ -744,58 +910,105 @@ impl Chat {
     }
 
     pub fn shell_tool_start(&mut self, event: ToolStartEvent) {
-        self.messages_panel.tool_start(event);
+        if self.has_items {
+            return;
+        }
+        self.talk.panel.tool_start(event);
     }
 
     pub fn shell_tool_output(&mut self, id: &str, content: &str) {
-        self.messages_panel.tool_output(id, content);
+        if self.has_items {
+            return;
+        }
+        self.talk.panel.tool_output(id, content);
     }
 
     pub fn shell_tool_done(&mut self, event: ToolDoneEvent) {
-        self.messages_panel.tool_done(event);
+        if self.has_items {
+            return;
+        }
+        self.talk.panel.tool_done(event);
     }
 
     pub fn message_count(&self) -> usize {
-        self.messages_panel.message_count()
+        self.talk.panel.message_count()
     }
 
     #[cfg(test)]
     pub fn message_at(&self, index: usize) -> Option<&DisplayMessage> {
-        self.messages_panel.message_at(index)
+        self.talk.panel.message_at(index)
     }
 
     #[cfg(test)]
     pub fn in_progress_count(&self) -> usize {
-        self.messages_panel.in_progress_count()
+        self.talk.panel.in_progress_count()
     }
 
     pub fn last_message_text(&self) -> &str {
-        self.messages_panel.last_message_text()
+        self.talk.panel.last_message_text()
     }
 
     #[cfg(test)]
     pub fn last_message_is_plan(&self) -> bool {
-        self.messages_panel.last_message_is_plan()
+        self.talk.panel.last_message_is_plan()
     }
 
     #[cfg(test)]
     pub fn last_message_role(&self) -> Option<&DisplayRole> {
-        self.messages_panel.last_message_role()
+        self.talk.panel.last_message_role()
     }
 
     #[cfg(test)]
     pub fn streaming_text_is_empty(&self) -> bool {
-        self.messages_panel.streaming_text_is_empty()
+        self.talk.panel.streaming_text_is_empty()
     }
 
     #[cfg(test)]
     pub fn streaming_thinking_is_empty(&self) -> bool {
-        self.messages_panel.streaming_thinking_is_empty()
+        self.talk.panel.streaming_thinking_is_empty()
     }
 
     #[cfg(test)]
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
-        self.messages_panel.tool_turn_usage(tool_id)
+        self.talk.panel.tool_turn_usage(tool_id)
+    }
+}
+
+/// What the worker saved and runs of the calls of an agent.
+pub(crate) struct KnownCalls<'a> {
+    rows: CallRows<'a>,
+    by_model: HashMap<&'a str, ToolUse<'a>>,
+}
+
+impl<'a> KnownCalls<'a> {
+    pub(crate) fn of(rows: CallRows<'a>, messages: &'a [Message]) -> Self {
+        let results = build_tool_results_map(messages);
+        let blocks = messages.iter().flat_map(|message| &message.content);
+        let by_model = blocks.filter_map(|block| match block {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => Some((
+                id.as_str(),
+                ToolUse {
+                    id,
+                    tool: name,
+                    input,
+                    result: results.get(id.as_str()).copied(),
+                },
+            )),
+            _ => None,
+        });
+        Self {
+            rows,
+            by_model: by_model.collect(),
+        }
+    }
+
+    fn row_of(&self, id: &str) -> DisplayMessage {
+        match self.by_model.get(id) {
+            Some(call) => self.rows.of_history(*call),
+            None => self.rows.of_nested(id),
+        }
     }
 }
 

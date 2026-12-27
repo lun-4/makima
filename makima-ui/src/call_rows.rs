@@ -16,6 +16,7 @@ use crate::components::tool_display::append_annotation;
 use crate::components::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
 
 /// A call as the history has it.
+#[derive(Clone, Copy)]
 pub(crate) struct ToolUse<'a> {
     pub id: &'a str,
     pub tool: &'a str,
@@ -54,6 +55,11 @@ impl<'a> CallRows<'a> {
 }
 
 impl CallRows<'_> {
+    /// The row of a call that another one made.
+    pub fn of_nested(self, id: &str) -> DisplayMessage {
+        self.nested(id, self.saved.get(id))
+    }
+
     /// The row of a call the model made, with those of the calls under it.
     pub fn of_history(self, call: ToolUse<'_>) -> DisplayMessage {
         let saved = self.saved.get(call.id);

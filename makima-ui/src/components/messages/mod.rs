@@ -637,6 +637,69 @@ impl MessagesPanel {
         self.redraw_call(&event.call.id);
     }
 
+    /// Whether the row has what the worker knows of its call.
+    pub fn knows_call(&self, tool_id: &str) -> bool {
+        self.find_call(tool_id)
+            .is_some_and(|msg| msg.tool_raw_input.is_some())
+    }
+
+    /// {known} is another row of the call. This one keeps what it says and how far it got.
+    pub fn know_call(&mut self, tool_id: &str, known: DisplayMessage) {
+        let Some(msg) = self.find_call_mut(tool_id) else {
+            return;
+        };
+        msg.tool_input = known.tool_input;
+        msg.tool_raw_input = known.tool_raw_input;
+        // One that is about to start is saved as if it had been interrupted.
+        let is_over = msg.role.tool_status() != Some(ToolStatus::InProgress);
+        if is_over || known.role.tool_status() == Some(ToolStatus::InProgress) {
+            msg.tool_output = known.tool_output;
+            msg.cut_short = known.cut_short;
+        }
+        msg.render_header = known.render_header.or(msg.render_header.take());
+        msg.agent_link = known.agent_link.or(msg.agent_link);
+        if msg.tool_output.is_some() {
+            truncate_to_header(&mut msg.text);
+        }
+        let body = known.live_body;
+        if let Some(body) = &body {
+            msg.render_snapshot = Some(BufferSnapshot::from_arc(body.read()));
+        }
+        self.live_bufs
+            .extend(body.map(|body| (tool_id.to_owned(), body)));
+        if known.backgrounded {
+            self.backgrounded_tools.insert(tool_id.to_owned());
+        }
+        self.redraw_call(tool_id);
+    }
+
+    /// The event for a call that has its row by other ways.
+    pub fn started(&mut self, event: ToolStartEvent) {
+        self.update_tool(&event.call.id, |msg| {
+            msg.tool_input = event.input.map(Arc::new);
+            msg.tool_raw_input = event.raw_input.map(Arc::new);
+            msg.tool_output = event.output.map(Arc::new);
+            msg.render_header = event.render_header;
+        });
+    }
+
+    /// As [`Self::started`].
+    pub fn ended(&mut self, event: ToolDoneEvent) {
+        self.retire_live_buf(&event.call.id);
+        self.backgrounded_tools.remove(&event.call.id);
+        self.update_tool(&event.call.id, |msg| {
+            truncate_to_header(&mut msg.text);
+            let nothing_found =
+                matches!(&event.output, ToolOutput::GrepResult { entries } if entries.is_empty());
+            if nothing_found {
+                msg.text = format!("{}\n{NO_FILES_FOUND}", msg.text);
+            }
+            msg.tool_output = Some(Arc::new(event.output));
+            msg.awaits_output = false;
+            msg.cut_short = event.cut_short;
+        });
+    }
+
     pub fn mark_backgrounded(&mut self, tool_id: &str) {
         self.backgrounded_tools.insert(tool_id.to_owned());
         self.redraw_call(tool_id);
@@ -2049,7 +2112,7 @@ impl MessagesPanel {
         tl
     }
 
-    fn flush_thinking(&mut self) {
+    pub fn flush_thinking(&mut self) {
         if self.streaming_thinking.is_empty() {
             return;
         }
@@ -2434,6 +2497,11 @@ fn keep_drawn(known: DisplayMessage, now: &mut DisplayMessage) {
     now.render_snapshot = known.render_snapshot;
     now.render_header = known.render_header;
     now.tool_output = now.tool_output.take().or(known.tool_output);
+    now.tool_input = now.tool_input.take().or(known.tool_input);
+    now.tool_raw_input = now.tool_raw_input.take().or(known.tool_raw_input);
+    now.agent_link = now.agent_link.or(known.agent_link);
+    now.cut_short |= known.cut_short;
+    now.awaits_output |= known.awaits_output;
     if now.tool_output.is_some() {
         truncate_to_header(&mut now.text);
     }

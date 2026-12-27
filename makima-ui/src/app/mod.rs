@@ -92,6 +92,7 @@ use makima_agent::tools::ToolFilter;
 use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentMode, CompactionStatus, Envelope,
     HistorySnapshot, ImageSource, Post, RetryInfo, SharedBuf, SubagentInfo, ToolDoneEvent,
+    TurnCancellationReason,
 };
 use makima_client::Drafts;
 use makima_commands::{CommandError, SlashClass, classify_input};
@@ -3306,9 +3307,7 @@ impl App {
                 if let Some(&chat_idx) = self.agent_chat_index.get(&subagent.agent_id) {
                     self.chats[chat_idx].stop_all();
                     self.chats[chat_idx].retry_info = None;
-                    if !self.chats[chat_idx].is_finished() {
-                        self.chats[chat_idx].mark_finished(DisplayRole::Error, CANCELLED_TEXT);
-                    }
+                    self.chats[chat_idx].mark_finished(DisplayRole::Error, CANCELLED_TEXT);
                     self.sync_task_picker();
                 }
                 return vec![];
@@ -3341,6 +3340,10 @@ impl App {
                 makima_agent::TurnOutcome::Completed { .. } => {
                     self.chats[chat_idx].finish();
                 }
+                makima_agent::TurnOutcome::Cancelled {
+                    reason: TurnCancellationReason::User,
+                    ..
+                } => self.chats[chat_idx].mark_stopped(),
                 makima_agent::TurnOutcome::Cancelled { .. } => {
                     self.chats[chat_idx].mark_finished(DisplayRole::Error, CANCELLED_TEXT);
                 }
@@ -3753,6 +3756,7 @@ impl App {
         chat.parent_agent_id = subagent.parent_agent_id;
         chat.set_started_at_now();
         self.chats.push(chat);
+        self.give_items_to(idx);
         self.sync_task_picker();
         idx
     }

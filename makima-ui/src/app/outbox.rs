@@ -8,6 +8,7 @@ use std::iter;
 use std::mem;
 use std::time::Instant;
 
+use makima_client::view::SessionPart;
 use makima_client::{
     Around, Call, Composer, Departed, Effect, FieldNews, Message, Notice as Told, Out, Picture,
     QuestionId, Raw, Screen, Session, Time, Turn, Unsettled, Whereabouts, Why, Word, ask_named,
@@ -102,6 +103,9 @@ pub(super) struct Outbox {
     is_ahead: bool,
     /// What came back while another message was sent, which may still be in the field.
     held_back: Vec<FieldNews>,
+    /// What is new in the conversation of each agent, and whether it comes from what was saved.
+    items: HashMap<AgentId, Vec<(SessionPart, bool)>>,
+    was_replayed: bool,
     #[cfg(debug_assertions)]
     beside: Beside,
 }
@@ -138,6 +142,8 @@ impl Outbox {
             is_away: false,
             is_ahead: false,
             held_back: Vec::new(),
+            items: HashMap::new(),
+            was_replayed: false,
             #[cfg(debug_assertions)]
             beside: Beside::default(),
         };
@@ -196,7 +202,10 @@ impl Outbox {
             }),
             Passed::Login(news) => self.talks.login(news),
             Passed::Completed(update) => self.talks.completed(update),
-            Passed::CaughtUp => self.session.catches_up(),
+            Passed::CaughtUp => {
+                self.session.catches_up();
+                self.was_replayed = true;
+            }
             Passed::Lost => self.let_go(),
             Passed::Back(link) => {
                 self.link = link;
@@ -212,6 +221,31 @@ impl Outbox {
         self.is_away = true;
         self.talks = Talks::default();
         self.act(|session, turn, composer| session.lost(turn, composer, WORKER_GONE.to_owned()));
+    }
+
+    pub(super) fn follow_conversations(&mut self) {
+        let was_replayed = mem::take(&mut self.was_replayed);
+        for (agent, part) in self.act(|session, turn, _| session.show_all(turn)) {
+            if let Some(agent) = agent_of(&agent) {
+                let parts = self.items.entry(agent).or_default();
+                parts.push((part, was_replayed));
+            }
+        }
+        self.flush();
+    }
+
+    /// Those that nobody took yet.
+    pub(super) fn items_for(&mut self, agent: AgentId) -> Vec<(SessionPart, bool)> {
+        self.items.remove(&agent).unwrap_or_default()
+    }
+
+    // TODO: the main chat draws what events tell it.
+    pub(super) fn leave_items_of(&mut self, root: AgentId) {
+        let parts = self.items_for(root);
+        #[cfg(debug_assertions)]
+        self.beside.wait_for(parts);
+        #[cfg(not(debug_assertions))]
+        drop(parts);
     }
 
     /// Sends a request of the app itself. The answer comes with a [`flush`](Self::flush).
@@ -576,6 +610,8 @@ impl App {
         self.follow_notices();
         self.follow_answers();
         self.keep_departed();
+        let dirty = self.follow_conversations();
+        self.pending_dirty |= dirty;
     }
 
     fn follow_answers(&mut self) {

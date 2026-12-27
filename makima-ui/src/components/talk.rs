@@ -3,6 +3,7 @@
 //! asks its holder for.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::sync::Arc;
 
 use makima_agent::CompactionStatus;
@@ -25,6 +26,8 @@ use super::{DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus
 use crate::selection::Selection;
 use crate::theme::ThemesProvider;
 
+/// Calls that are still written have no id here.
+const COMING_PREFIX: &str = "coming-";
 /// Between a header and its annotation, as the client writes them in one line.
 const ANNOTATION: &str = " · ";
 
@@ -47,11 +50,26 @@ pub enum Clicked {
     Body { call: String, line: Option<u32> },
 }
 
+/// A row that is in no conversation. Only this screen knows of it.
+struct OwnRow {
+    /// It is in front of the item with this number. Without one it is behind all of them, until there
+    /// are some.
+    before: Option<usize>,
+    message: DisplayMessage,
+}
+
+/// The panel has the items with the rows of the holder among them, and then `written`.
 pub struct Talk {
     pub panel: MessagesPanel,
     /// Where `items` begin in the conversation. Each has one message in the panel.
     first: usize,
     items: Vec<Item>,
+    /// In the order of their places.
+    own: Vec<OwnRow>,
+    /// Of the answer that the model still writes, once it has a call in it. Only for a holder that
+    /// shows calls as rows from [their names](Self::coming) on.
+    written: Vec<DisplayMessage>,
+    has_coming_rows: bool,
     /// Calls whose bodies the holder follows.
     looked: BTreeSet<String>,
     /// More was asked for, and is not here yet.
@@ -71,11 +89,21 @@ pub struct Talk {
 
 impl Talk {
     pub fn new(config: UiConfig, themes: Arc<dyn ThemesProvider>) -> Self {
+        Self::of(
+            config.clock_format,
+            MessagesPanel::new(config, None, themes),
+        )
+    }
+
+    pub fn of(clock: ClockFormat, panel: MessagesPanel) -> Self {
         Self {
-            clock: config.clock_format,
-            panel: MessagesPanel::new(config, None, themes),
+            clock,
+            panel,
             first: 0,
             items: Vec::new(),
+            own: Vec::new(),
+            written: Vec::new(),
+            has_coming_rows: false,
             looked: BTreeSet::new(),
             wants_earlier: false,
             below: None,
@@ -87,6 +115,77 @@ impl Talk {
         }
     }
 
+    pub fn with_coming_rows(mut self) -> Self {
+        self.has_coming_rows = true;
+        self
+    }
+
+    /// Behind everything there is.
+    pub fn push_own(&mut self, message: DisplayMessage) {
+        let end = self.end();
+        self.own.push(OwnRow {
+            before: (end > 0).then_some(end),
+            message: message.clone(),
+        });
+        match self.written.is_empty() {
+            true => self.panel.push(message),
+            false => self.lay(self.items.len(), Vec::new()),
+        }
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        calls_in(&self.items)
+    }
+
+    pub fn clear_own(&mut self) {
+        if !self.own.is_empty() {
+            self.own.clear();
+            let items = mem::take(&mut self.items);
+            self.write(0, items);
+        }
+    }
+
+    /// One more than the number of the last item.
+    fn end(&self) -> usize {
+        self.first + self.items.len()
+    }
+
+    /// How many rows of the holder are in front of the item with this number, or behind the last one.
+    fn own_before(&self, item: usize) -> usize {
+        let own = self.own.iter();
+        own.take_while(|row| row.before.is_some_and(|it| it <= item))
+            .count()
+    }
+
+    /// The place of an item in the panel.
+    fn place_of(&self, index: usize) -> usize {
+        index + self.own_before(self.first + index)
+    }
+
+    /// Puts the messages of items in place of everything from the one at `from` on.
+    fn lay(&mut self, from: usize, messages: Vec<DisplayMessage>) {
+        let mut own = self.own_before(self.first + from);
+        // The rows in front of it are there already, unless the item was not.
+        let start = (from + own).min(self.panel.message_count());
+        own = start - from;
+        let end = from + messages.len();
+        let mut all = Vec::new();
+        for (index, message) in (from..).zip(messages) {
+            let before = self.own_before(self.first + index);
+            all.extend(self.own[own.min(before)..before].iter().map(own_message));
+            own = own.max(before);
+            all.push(message);
+        }
+        if end > 0 {
+            for row in &mut self.own {
+                row.before = row.before.or(Some(self.first + end));
+            }
+        }
+        all.extend(self.own[own..].iter().map(own_message));
+        all.extend(self.written.iter().cloned());
+        self.panel.rewrite(start, all);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -95,6 +194,8 @@ impl Talk {
     pub fn clear(&mut self) {
         self.first = 0;
         self.items.clear();
+        self.own.clear();
+        self.written.clear();
         self.panel.rewrite(0, Vec::new());
         self.looked.clear();
         self.wants_earlier = false;
@@ -151,7 +252,12 @@ impl Talk {
         let kept = total.saturating_sub(self.first);
         if kept < self.items.len() {
             self.items.truncate(kept);
-            self.panel.rewrite(kept, Vec::new());
+            if total == 0 {
+                self.own.iter_mut().for_each(|row| row.before = None);
+            }
+            self.own
+                .retain(|row| row.before.is_none_or(|it| it <= total));
+            self.lay(kept, Vec::new());
         }
     }
 
@@ -166,7 +272,7 @@ impl Talk {
             message
         });
         let messages = messages.collect();
-        self.panel.rewrite(from, messages);
+        self.lay(from, messages);
         for (index, item) in items.iter().enumerate() {
             let at = (self.first + from + index) as u32;
             if let Item::User { pictures, .. } = item {
@@ -178,7 +284,7 @@ impl Talk {
     }
 
     pub fn take_wanted(&mut self) -> Vec<(u32, u32)> {
-        std::mem::take(&mut self.wanted)
+        mem::take(&mut self.wanted)
     }
 
     pub fn have_picture(&mut self, (item, picture): (u32, u32), source: ImageSource) {
@@ -186,13 +292,16 @@ impl Talk {
         pictures.insert(picture, source);
         let pictures = pictures.values().cloned().collect();
         if let Some(index) = (item as usize).checked_sub(self.first) {
-            self.panel.set_images(index, pictures);
+            self.panel.set_images(self.place_of(index), pictures);
         }
     }
 
     pub fn live(&mut self, live: &Live) {
         self.coming.clone_from(&live.coming);
         self.retry.clone_from(&live.retry);
+        if live.is_anew && !mem::take(&mut self.written).is_empty() {
+            self.lay(self.items.len(), Vec::new());
+        }
         let panel = &mut self.panel;
         if live.is_anew {
             panel.streaming_text.clear();
@@ -209,6 +318,35 @@ impl Talk {
         if !live.thinking.is_empty() {
             panel.streaming_thinking.push(&live.thinking);
         }
+        if self.has_coming_rows {
+            self.write_coming();
+        }
+    }
+
+    /// Text is behind the thoughts and in front of the calls, and does not move any more then.
+    fn write_coming(&mut self) {
+        let is_coming = |row: &&DisplayMessage| row.role.tool_id().is_some();
+        let known = self.written.iter().filter(is_coming).count();
+        let before = self.panel.message_count();
+        if self.coming.len() > known {
+            self.panel.flush();
+        } else if !self.panel.streaming_text.is_empty() {
+            self.panel.flush_thinking();
+        }
+        for index in known..self.coming.len() {
+            let role = ToolRole {
+                id: format!("{COMING_PREFIX}{index}"),
+                status: ToolStatus::InProgress,
+                name: self.coming[index].as_str().into(),
+            };
+            let role = DisplayRole::Tool(Box::new(role));
+            self.panel.push(DisplayMessage {
+                timestamp: Some(format_timestamp_now(self.clock)),
+                ..DisplayMessage::new(role, String::new())
+            });
+        }
+        let new = self.panel.messages().iter().skip(before).cloned();
+        self.written.extend(new);
     }
 
     /// All that a call shows, once it is known. What no plugin draws is folded here.
@@ -253,6 +391,7 @@ impl Talk {
     /// What the last frame lacked.
     pub fn drawn(&mut self) -> Vec<Need> {
         let drawn = self.panel.drawn_calls();
+        let drawn = drawn.filter(|call| !call.starts_with(COMING_PREFIX));
         let new = drawn.filter(|call| !self.looked.contains(*call) && !self.is_compaction(call));
         let new: Vec<String> = new.map(str::to_owned).collect();
         self.looked.extend(new.iter().cloned());
@@ -303,6 +442,22 @@ impl Talk {
     pub fn win_view(&self) -> WinView {
         self.panel.win_view()
     }
+}
+
+/// All calls of these items, also those that others made.
+pub fn calls_in(items: &[Item]) -> Vec<String> {
+    let mut calls = Vec::new();
+    for item in items {
+        if let Item::Tool { call, made, .. } = item {
+            calls.push(call.clone());
+            calls.extend(made.iter().map(|made| made.call.clone()));
+        }
+    }
+    calls
+}
+
+fn own_message(row: &OwnRow) -> DisplayMessage {
+    row.message.clone()
 }
 
 fn status_of(state: ToolState) -> ToolStatus {
