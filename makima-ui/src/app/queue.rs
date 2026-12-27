@@ -286,6 +286,7 @@ impl App {
             return Err(error);
         }
         self.accept_submission_in(agent.and_then(|agent| self.chat_key(agent)), &sub);
+        self.follow_outbox();
         Ok(vec![])
     }
 
@@ -315,6 +316,7 @@ impl App {
         if let Err(error) = self.send(target, sub.clone(), false) {
             self.give_back_to(chat, sub.text, sub.images, &error);
         }
+        self.follow_outbox();
         self.keep_draft_of(chat);
         Ok(vec![])
     }

@@ -768,6 +768,7 @@ fn app_without_splash() -> App {
     let mut app = streaming_app();
     app.update(agent_msg(AgentEvent::TextDelta { text: "hi".into() }));
     app.update(done_event());
+    while app.hear_lines() {}
     app
 }
 

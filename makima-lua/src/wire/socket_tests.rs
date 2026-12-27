@@ -1074,6 +1074,25 @@ fn an_edit_outlives_its_worker() {
     fs::remove_dir_all(editor.copy.parent().unwrap()).unwrap();
 }
 
+/// It writes lines only for the connection that it knows of.
+#[test]
+fn who_follows_a_session_after_a_cut_hears_of_the_connection() {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let phone = cable.connect(&address, PHONE);
+    let [first, second] = [(); 2].map(|()| sessions.open(&phone).to_string());
+    let client = follow(&phone, &first);
+    cable.cut();
+    cable.plug_in();
+    poll_until("the session goes on", || {
+        matches!(client.try_next(), Some(SessionNews::Resumed(_))).then_some(())
+    });
+    let later = follow(&phone, &second);
+    let told = block_on_bounded(later.next_line());
+    assert!(matches!(told, Some(Passed::Back(link)) if link > 0));
+}
+
 /// The turn goes on while the client is away, and its records neither get lost
 /// nor come twice, however often the line is cut.
 #[test]

@@ -1,5 +1,8 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use makima_domain::LockExt;
 use makima_domain::id::AgentId;
 use makima_lua::Passed;
 use makima_protocol::method::{QUEUE_REMOVE, SESSION_ADMITTED, SESSION_INPUT};
@@ -17,12 +20,15 @@ const PRESENTATION: u64 = 1;
 pub(crate) struct FarEnd {
     written: flume::Receiver<(String, u64)>,
     passed: flume::Sender<Passed>,
+    meanwhile: Arc<Mutex<VecDeque<Passed>>>,
     link: u64,
 }
 
 struct NearEnd {
     written: flume::Sender<(String, u64)>,
     passed: flume::Receiver<Passed>,
+    /// Comes only while the client waits for an answer.
+    meanwhile: Arc<Mutex<VecDeque<Passed>>>,
 }
 
 impl Lines for NearEnd {
@@ -39,7 +45,8 @@ impl Lines for NearEnd {
     }
 
     fn next_soon(&self, _: Instant) -> Option<Passed> {
-        self.passed.try_recv().ok()
+        let passed = self.passed.try_recv().ok();
+        passed.or_else(|| self.meanwhile.lock_unpoisoned().pop_front())
     }
 }
 
@@ -55,15 +62,18 @@ impl App {
     pub(crate) fn far_end(&mut self) -> FarEnd {
         let (written, asked) = flume::unbounded();
         let (passed, heard) = flume::unbounded();
+        let meanwhile = Arc::default();
         let near = NearEnd {
             written,
             passed: heard,
+            meanwhile: Arc::clone(&meanwhile),
         };
         let id = self.state.projection.id.to_string();
         self.queue.outbox = Some(Outbox::new(id, Box::new(near)));
         FarEnd {
             written: asked,
             passed,
+            meanwhile,
             link: 0,
         }
     }
@@ -149,6 +159,26 @@ impl FarEnd {
 
     pub(crate) fn asked_to_give_back(&self) -> Option<i64> {
         self.asked(QUEUE_REMOVE)
+    }
+
+    /// As [`Self::refuses`], while the client waits for the answer to what it sends next.
+    pub(crate) fn refuses_meanwhile(&self, request: i64, reason: &str) {
+        let error = json!({ "code": REFUSED_CODE, "message": reason });
+        let line = json!({ "jsonrpc": "2.0", "id": request, "error": error });
+        let mut meanwhile = self.meanwhile.lock_unpoisoned();
+        meanwhile.push_back(Passed::Line(line.to_string()));
+    }
+
+    /// As [`Self::breaks`], while the client waits for the answer to what it sends next.
+    pub(crate) fn breaks_meanwhile(&mut self) {
+        self.link += 1;
+        let mut meanwhile = self.meanwhile.lock_unpoisoned();
+        meanwhile.extend([Passed::Lost, Passed::Back(self.link)]);
+    }
+
+    /// The link is gone, and nobody knows when it is back.
+    pub(crate) fn loses(&self) {
+        let _ = self.passed.send(Passed::Lost);
     }
 
     pub(crate) fn breaks(&mut self) {

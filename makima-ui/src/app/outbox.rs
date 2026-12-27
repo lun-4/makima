@@ -96,6 +96,8 @@ pub(super) struct Outbox {
     is_away: bool,
     /// Something was heard that the app did not follow yet.
     is_ahead: bool,
+    /// What came back while another message was sent, which may still be in the field.
+    held_back: Vec<FieldNews>,
 }
 
 impl Outbox {
@@ -129,6 +131,7 @@ impl Outbox {
             answers: Vec::new(),
             is_away: false,
             is_ahead: false,
+            held_back: Vec::new(),
         };
         outbox.joins();
         outbox.flush();
@@ -282,7 +285,7 @@ impl Outbox {
             is_news = true;
         }
         self.run_errands();
-        self.is_ahead |= is_news || !self.answers.is_empty();
+        self.is_ahead |= is_news || !(self.answers.is_empty() && self.held_back.is_empty());
         is_news
     }
 
@@ -373,7 +376,8 @@ fn agent_of(agent: &str) -> Option<AgentId> {
 impl App {
     /// Sends what the user wrote to {agent}, and waits for the worker for a moment. Fails if it did
     /// not go out, and then it is nowhere. If it `is_plain`, nothing in it is a command. Whoever has
-    /// it in a field clears that after this, and [keeps the draft](Self::keep_draft_of).
+    /// it in a field clears that after this, [goes on](Self::follow_outbox) with what came back meanwhile,
+    /// and [keeps the draft](Self::keep_draft_of).
     pub(super) fn send(
         &mut self,
         agent: AgentId,
@@ -395,25 +399,36 @@ impl App {
         outbox.act(|session, turn, _| session.send(turn, &agent, message, is_plain));
         outbox.wait_until(|outbox| outbox.whereabouts(number).is_none());
         let whereabouts = outbox.whereabouts(number);
-        let is_it = |news: &FieldNews| {
-            matches!(news, FieldNews::Back { messages, why: Why::Refused(_) | Why::Lost(_), .. }
-                if messages.iter().any(|message| message.number == number))
-        };
-        let (refused, news): (Vec<_>, Vec<_>) =
-            outbox.out.take_field_news().into_iter().partition(is_it);
-        self.follow_news(news);
-        self.follow_notices();
-        for news in refused {
-            let FieldNews::Back { why, messages, .. } = news else {
-                continue;
-            };
-            debug_assert!(messages.len() == 1, "the others were taken back already");
-            self.tell_departed();
-            return Err(match why {
-                Why::Refused(reason) => reason,
-                _ => WORKER_GONE.to_owned(),
-            });
+        let mut refused = None;
+        let mut all_news = outbox.out.take_field_news();
+        // A link that is gone gives back whatever was on its way at once.
+        for news in &mut all_news {
+            if let FieldNews::Back {
+                messages,
+                why: why @ (Why::Refused(_) | Why::Lost(_)),
+                ..
+            } = news
+                && let Some(place) = messages.iter().position(|it| it.number == number)
+            {
+                messages.remove(place);
+                refused = Some(match why {
+                    Why::Refused(reason) => reason.clone(),
+                    _ => WORKER_GONE.to_owned(),
+                });
+            }
         }
+        if let Some(reason) = refused {
+            self.follow_news(all_news);
+            self.follow_notices();
+            self.tell_departed();
+            return Err(reason);
+        }
+        // In front of this message it would keep that from being cleared, and it would go out again.
+        let is_back = |news: &FieldNews| matches!(news, FieldNews::Back { .. });
+        let (back, others): (Vec<_>, Vec<_>) = all_news.into_iter().partition(is_back);
+        outbox.held_back.extend(back);
+        self.follow_news(others);
+        self.follow_notices();
         if whereabouts == Some(Whereabouts::Here) {
             // The user sent it, so the session is no blank one to forget.
             self.tell(SessionCalls::save);
@@ -429,6 +444,7 @@ impl App {
     pub(crate) fn submit_text(&mut self, agent: AgentId, text: String) -> Result<(), String> {
         let images = Vec::new();
         self.send(agent, Submission { text, images }, true)?;
+        self.follow_outbox();
         self.keep_draft_of(self.chat_key(agent));
         Ok(())
     }
@@ -440,6 +456,9 @@ impl App {
         let Some(outbox) = self.outbox() else {
             return;
         };
+        if outbox.is_away {
+            return self.notify(Notice::error(WORKER_GONE));
+        }
         let number = is_edited.then(|| outbox.depart(Vec::new()));
         let agent = agent.to_string();
         outbox.act(|session, turn, _| session.take_out(turn, &agent, id, number));
@@ -533,12 +552,13 @@ impl App {
     }
 
     /// Does what there is to do after lines came.
-    fn follow_outbox(&mut self) {
+    pub(super) fn follow_outbox(&mut self) {
         let Some(outbox) = self.outbox() else {
             return;
         };
         outbox.is_ahead = false;
-        let news = outbox.out.take_field_news();
+        let mut news = mem::take(&mut outbox.held_back);
+        news.extend(outbox.out.take_field_news());
         self.follow_news(news);
         self.follow_notices();
         self.follow_answers();
@@ -783,9 +803,7 @@ impl App {
         self.follow_lines();
         let sent = self.drafts.departed().to_vec();
         if let Some(outbox) = self.outbox() {
-            outbox.act(|session, turn, composer| session.forgets(turn, composer));
-            // What it says of them is known.
-            mem::take(&mut outbox.out);
+            outbox.session.forgets_messages();
         }
         self.drafts.depart(Vec::new());
         let (unsent, delivered): (Vec<Sent>, Vec<Sent>) = sent

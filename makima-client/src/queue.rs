@@ -48,8 +48,8 @@ struct Sent {
     /// What the worker's queue calls it.
     label: String,
     way: Way,
-    /// The worker's queue has it, which it says just before it confirms it.
-    is_queued: bool,
+    /// What the worker's queue has it under, which it says just before it confirms it.
+    queued_as: Option<Raw>,
     is_confirmed: bool,
     /// The request that takes it out of the worker's queue.
     taken_by: Option<i64>,
@@ -62,13 +62,17 @@ impl Sent {
         self.is_confirmed
             && self.taken_by.is_none()
             && self.agent == agent
-            && self.label == waiting.text
+            && match &self.queued_as {
+                Some(id) => waiting.id.as_ref() == Some(id),
+                None => self.label == waiting.text,
+            }
     }
 }
 
 /// What is known here of something in the worker's queue.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Waits {
+    pub(crate) id: Option<Raw>,
     pub(crate) text: String,
     /// How many. Only the worker has them.
     pub(crate) pictures: u32,
@@ -111,6 +115,9 @@ enum Removing {
         waiting: Waits,
     },
     Removed(Message),
+    /// Nobody asked for it, and the worker says with the answer to this request whether it threw it
+    /// away.
+    Undecided(i64),
     /// The agent has it already.
     Gone,
 }
@@ -155,6 +162,7 @@ impl Queueing {
             Self::Compaction { .. } | Self::Unknown => 0,
         };
         Waits {
+            id: self.id().cloned(),
             text: self.label(),
             pictures,
             number: 0,
@@ -198,7 +206,7 @@ impl Queue {
             label: message.text.clone(),
             message,
             way,
-            is_queued: false,
+            queued_as: None,
             is_confirmed: false,
             taken_by: None,
             is_dropped: false,
@@ -257,13 +265,13 @@ impl Queue {
             let mut sent = self.sent.values_mut();
             let is_it = |sent: &&mut Sent| {
                 sent.way != Way::Expanding
-                    && !sent.is_queued
+                    && sent.queued_as.is_none()
                     && !sent.is_confirmed
                     && sent.agent == standing.agent
                     && sent.label == label
             };
             if let Some(sent) = sent.find(is_it) {
-                sent.is_queued = true;
+                sent.queued_as = entry.id().cloned();
             }
         }
         self.standings.insert(standing.agent.clone(), standing);
@@ -352,12 +360,66 @@ impl Queue {
     /// the others, and nobody has to be asked for it. Gives what comes back at once.
     pub(crate) fn stops(&mut self, agent: &str, asked: Vec<(i64, Waits)>) -> Vec<Message> {
         self.takes_back(agent, asked);
+        self.takes_unsent(agent)
+    }
+
+    /// As [`Self::stops`], when the worker says by itself what it throws away of these. What was not
+    /// sent yet comes back behind them.
+    pub(crate) fn stops_unasked(&mut self, agent: &str) -> Vec<Message> {
+        let waiting = self.messages(agent);
+        let is_waiting = |sent: &Sent| waiting.iter().any(|(_, waits)| sent.is(agent, waits));
+        let undecided = self.sent.iter().filter(|(_, sent)| is_waiting(sent));
+        let undecided = undecided.map(|(request, _)| Removing::Undecided(*request));
+        let taking = Taking {
+            agent: agent.to_owned(),
+            all: undecided.collect(),
+        };
+        self.removing.push(taking);
+        self.takes_unsent(agent)
+    }
+
+    /// Adds what was not sent yet to what was taken back last.
+    fn takes_unsent(&mut self, agent: &str) -> Vec<Message> {
         let place = self.removing.len() - 1;
         let is_it = |_: &i64, sent: &mut Sent| sent.way == Way::Expanding && sent.agent == agent;
         let unsent = self.sent.extract_if(.., is_it);
         let unsent = unsent.map(|(_, sent)| Removing::Removed(sent.message));
         self.removing[place].all.extend(unsent);
         self.settled(place).1
+    }
+
+    /// The worker is through with this request, and threw the message away if there is one. Gives what
+    /// comes back now.
+    pub(crate) fn decided(&mut self, request: i64, dropped: Option<Message>) -> Vec<Message> {
+        let is_it = |it: &Removing| matches!(it, Removing::Undecided(of) if *of == request);
+        let mut taking = self.removing.iter();
+        let Some(place) = taking.position(|taking| taking.all.iter().any(is_it)) else {
+            return dropped.into_iter().collect();
+        };
+        let mut all = self.removing[place].all.iter_mut();
+        if let Some(undecided) = all.find(|it| is_it(it)) {
+            *undecided = dropped.map_or(Removing::Gone, Removing::Removed);
+        }
+        self.settled(place).1
+    }
+
+    /// The agent goes on, so nothing of it is thrown away.
+    pub(crate) fn goes_on(&mut self, agent: &str) -> Vec<Message> {
+        let is_undecided = |it: &Removing| matches!(it, Removing::Undecided(_));
+        let is_it =
+            |taking: &mut Taking| taking.agent == agent && taking.all.iter().any(is_undecided);
+        let taken: Vec<Taking> = self.removing.extract_if(.., is_it).collect();
+        taken
+            .into_iter()
+            .flat_map(|taking| back(taking.all))
+            .collect()
+    }
+
+    /// The agents whose commands run.
+    pub(crate) fn running_commands(&self) -> Vec<String> {
+        let running = self.sent.values();
+        let running = running.filter(|sent| sent.way == Way::Doubtful && sent.is_confirmed);
+        running.map(|sent| sent.agent.clone()).collect()
     }
 
     /// The answer to one of them, with its pictures if it was still there. Gives what comes back once
@@ -397,8 +459,8 @@ impl Queue {
     }
 
     fn settled(&mut self, place: usize) -> (String, Vec<Message>) {
-        let is_asked = |it: &Removing| matches!(it, Removing::Asked { .. });
-        if self.removing[place].all.iter().any(is_asked) {
+        let is_open = |it: &Removing| matches!(it, Removing::Asked { .. } | Removing::Undecided(_));
+        if self.removing[place].all.iter().any(is_open) {
             return (String::new(), Vec::new());
         }
         let Taking { agent, all } = self.removing.remove(place);
@@ -456,7 +518,7 @@ impl Queue {
                         whereabouts: Whereabouts::ComesBack,
                     }),
                     Removing::Removed(message) => Some(of(agent, message, Whereabouts::Here)),
-                    Removing::Gone => None,
+                    Removing::Undecided(_) | Removing::Gone => None,
                 })
         });
         let sent = self.sent.values().filter(|sent| !sent.is_confirmed);
@@ -522,8 +584,8 @@ impl Queue {
 
     fn rows_of(&self, agent: &str) -> Waiting {
         let sending = self.sent.values();
-        let sending =
-            sending.filter(|sent| !sent.is_queued && !sent.is_confirmed && sent.agent == agent);
+        let sending = sending
+            .filter(|sent| sent.queued_as.is_none() && !sent.is_confirmed && sent.agent == agent);
         let standing = self.standings.get(agent).into_iter();
         let queued = standing.flat_map(|standing| {
             let entries = standing.queue.iter();
@@ -545,7 +607,7 @@ fn back(removing: Vec<Removing>) -> impl Iterator<Item = Message> {
             pictures: Vec::new(),
         }),
         Removing::Removed(message) => Some(message),
-        Removing::Gone => None,
+        Removing::Undecided(_) | Removing::Gone => None,
     })
 }
 
@@ -578,7 +640,7 @@ mod tests {
         let waits = |text: &str, pictures| Waits {
             text: text.to_owned(),
             pictures,
-            number: 0,
+            ..Waits::default()
         };
         let mut queue = Queue::default();
         queue.takes_back(ROOT, vec![(1, waits(FIRST, 0)), (2, waits(SECOND, 1))]);
@@ -735,6 +797,69 @@ mod tests {
             queue.lost().messages,
             [(ROOT.to_owned(), message("@first"))]
         );
+    }
+
+    /// Else the one that still waits would not come back.
+    #[test]
+    fn of_two_that_are_the_same_the_right_one_is_taken_out() {
+        let with_picture = |name: &str| Message {
+            pictures: vec![Picture {
+                name: name.to_owned(),
+                media_type: String::new(),
+                data: String::new(),
+            }],
+            ..message(FIRST)
+        };
+        let entry = |id| json!({ "id": { "submission": id }, "type": "message", "text": FIRST });
+        let mut queue = Queue::default();
+        for (request, entries) in [(1, vec![entry(7)]), (2, vec![entry(7), entry(8)])] {
+            let sent = with_picture(&request.to_string());
+            queue.sends(request, ROOT.to_owned(), sent, Way::Sent);
+            let standing =
+                json!({ "agent": ROOT, "status": "running", "presentation": 3, "queue": entries });
+            queue.stands(from_str(&standing.to_string()).unwrap());
+            queue.confirmed(request);
+        }
+        let newest = queue.newest(ROOT).unwrap();
+        let (_, waits) = queue.entry(ROOT, &newest).unwrap();
+        queue.taken_out(ROOT, &waits);
+        assert_eq!(queue.dropped(2), None);
+        assert_eq!(queue.dropped(1), Some(with_picture("1")));
+    }
+
+    #[test_case(Some(true), &[FIRST, SECOND] ; "it_was_thrown_away")]
+    #[test_case(Some(false), &[SECOND] ; "the_agent_had_it")]
+    #[test_case(None, &[SECOND] ; "the_agent_was_not_stopped")]
+    fn what_was_not_sent_comes_back_behind_what_the_worker_throws_away(
+        is_dropped: Option<bool>,
+        expected: &[&str],
+    ) {
+        let entry = json!({ "id": { "submission": 7 }, "type": "message", "text": FIRST });
+        let standing =
+            json!({ "agent": ROOT, "status": "running", "presentation": 3, "queue": [entry] });
+        let mut queue = Queue::default();
+        queue.sends(1, ROOT.to_owned(), message(FIRST), Way::Sent);
+        queue.stands(from_str(&standing.to_string()).unwrap());
+        queue.confirmed(1);
+        queue.sends(2, ROOT.to_owned(), message(SECOND), Way::Expanding);
+        assert_eq!(queue.stops_unasked(ROOT), []);
+        let on_its_way: Vec<&str> = queue.unsettled().map(|it| it.text).collect();
+        assert_eq!(on_its_way, [SECOND], "it is kept until then");
+        let back = match is_dropped {
+            Some(is_dropped) => {
+                let answered = match is_dropped {
+                    true => queue.dropped(1),
+                    false => queue.answered(1),
+                };
+                queue.decided(1, answered)
+            }
+            None => queue.goes_on(ROOT),
+        };
+        assert_eq!(
+            back,
+            expected.iter().copied().map(message).collect::<Vec<_>>()
+        );
+        assert_eq!(queue.unsettled().count(), 0);
     }
 
     /// The second click of a double one would delete the message that took its place.
