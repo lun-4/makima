@@ -800,6 +800,40 @@ fn a_child_gets_no_more_than_its_entry_was_granted() {
     assert_eq!(lines, ["begun", "begun", "connected", "connected"]);
 }
 
+/// Only the child uses the contract, so the entry may start without the grant, and then fails.
+#[test]
+fn a_grant_that_was_taken_away_ends_what_ran_with_it() {
+    let subject = noting(
+        "context:child(plugin.consumer {
+           name = 'inner', requires = { require '@test/other' },
+           init = function(inner)
+             log:note('connected')
+             inner:effect(function() return function() log:note('ended') end end)
+           end,
+         })",
+    );
+    let other = THING.replace("@test/guarded", "@test/other");
+    let mut fixture = Fixture::new(sources(&[
+        ("@test/other", OTHER),
+        ("@bundled/other", &other),
+        ("@test/subject", &subject),
+    ]));
+    let other = Entry::plugin("other", Package::luau("@bundled/other"), json!({}));
+    let entries = [journal(), other, plugin("subject")];
+    let allowed = granted(&entries, "subject", &["guarded/other"]);
+    fixture.host.compose(&allowed).unwrap();
+    fixture.settle();
+    assert_eq!(fixture.lines(), ["connected"]);
+
+    fixture.compose(&entries);
+
+    assert_eq!(fixture.lines(), ["ended"]);
+    let mut entries = fixture.host.entries().into_iter();
+    let status = entries.find(|entry| entry.path == "subject").unwrap();
+    assert_eq!(status.state, Some(LifecycleState::Failed));
+    assert!(status.diagnostic.unwrap().contains(NOT_GRANTED));
+}
+
 /// The composition names who decides, so a child that nobody sees there does not.
 #[test_case("plugin.provider { name = 'inner', contract = require '@test/guarded', build = function() return {} end }" ; "serving what decides")]
 #[test_case("plugin.provider { name = 'inner', contract = require '@test/other', build = function() return {} end }" ; "serving something guarded")]

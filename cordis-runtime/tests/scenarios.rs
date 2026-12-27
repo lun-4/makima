@@ -943,6 +943,28 @@ fn the_same_lineage_goes_on_from_its_previous_source_and_says_so(exclusive: bool
     );
 }
 
+#[test_case(&["models"], None ; "one was taken away")]
+#[test_case(&["models", "notify", "threads"], Some("clock") ; "it got another one")]
+fn a_source_goes_on_for_a_new_one_only_with_grants_that_are_still_there(
+    now: &[&str],
+    serves: Option<&str>,
+) {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"]);
+    let grant = |host: &mut Host, granted: &[&str]| {
+        let granted = granted.iter().map(|name| (*name).to_owned()).collect();
+        host.declarations.get_mut("clock").unwrap().authority = Some(granted);
+    };
+    grant(&mut host, &["models", "threads"]);
+    host.compose(&[plugin("clock")]);
+    assert_eq!(host.serving("clock", None), Some("clock"));
+
+    grant(&mut host, now);
+    host.broken_init.insert("clock");
+    host.compose(&[plugin("clock")]);
+    assert_eq!(host.serving("clock", None), serves);
+}
+
 #[test]
 fn children_stop_before_their_parent() {
     let mut host = Host::new();

@@ -135,6 +135,8 @@ return plugin.compose {
 
 Only `~/.config/makima/ukai.luau` can grant. An included file cannot, and the daemon never reads a composition from a project. `narrow` goes one step further: here `audit` can watch threads, but not start or prompt one. It comes on top of the limits that the entry was added with. A misspelled contract or dimension in `narrow` is an error, because it would limit nothing.
 
+A grant that you take away is gone at once. An entry that had it stops and starts again without it, and if it cannot, it stays off.
+
 A child that a plugin starts with `context:child` or `plugin.connectOptional` gets what its entry has, and no more. If it needs `ukai/spawner` or `ukai/transfer`, or serves a `ukai/` contract, the entry has to declare that itself, so that you see in the composition who decides.
 
 **Grants limit mistakes, not malicious code.** All plugins share one VM in the daemon, and the daemon runs as you. A spawner decides which program runs. Read a plugin before you put it in the folder, as you would with a shell script.
@@ -259,7 +261,7 @@ return plugin.compose {
 makima ukai reload-plugins --watch
 ```
 
-This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on, and `makima ukai plugins` says that the previous source still runs. The same goes while the source before that could not clean up and still holds a contract: the new one starts after `force-release`.
+This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on, and `makima ukai plugins` says that the previous source still runs, unless you took one of its grants away meanwhile. The same goes while the source before that could not clean up and still holds a contract: the new one starts after `force-release`.
 
 A plugin that failed is tried again with the next change, with each `makima ukai reload-plugins`, and once a name that another plugin had is free.
 
