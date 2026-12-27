@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::AtomicUsize;
 
 use makima_agent::RetryInfo;
 use makima_config::project::GatedFile;
@@ -37,6 +39,7 @@ const CHAT_COST: f64 = 0.25;
 const CONTEXT_SIZE: u32 = 12_000;
 const SAVE_ERROR: &str = "Session not saved";
 pub(super) const BARS_PLUGIN: &str = "bars";
+const USAGE_PLUGIN: &str = "usage";
 const ITEM_ID_SEPARATOR: char = '/';
 const STAND_IN_PLUGIN: &str = "stand_in";
 /// Stands in for the plugin items (usage, goal), at usage's order and
@@ -617,6 +620,41 @@ fn bars_disabled_top_row_absent_and_plugin_items_render() {
             );
             let buffer = draw(&mut event_loop.sessions[0].app, WIDE);
             assert_eq!(collapse(&row(&buffer, HEIGHT - 1)), STAND_IN_TEXT);
+        },
+    );
+}
+
+/// They share a host, and so its plugins and the quota.
+#[test]
+fn tabs_that_come_to_the_front_ask_for_the_quota_once() {
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[USAGE_PLUGIN]);
+    let actions = harness._host.ui_action_rx();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asking = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for action in actions {
+            if matches!(action, UiAction::UsageFetch { .. }) {
+                asking.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    let other = Cell::new(None);
+    run_event_loop_with_host(
+        harness,
+        |harness| {
+            other.set(Some(harness.runtime(harness.session())));
+            harness.runtime(harness.session())
+        },
+        |event_loop, host| {
+            event_loop.sessions.extend(other.take());
+            for tab in [0, 1, 0] {
+                event_loop.set_focused(tab);
+                publish(event_loop, host);
+                event_loop.emit_focus_change();
+                host.drain_tasks_for_test();
+            }
+            assert_eq!(asked.load(Ordering::Relaxed), 1);
         },
     );
 }

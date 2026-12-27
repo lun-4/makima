@@ -9,7 +9,7 @@ use std::{
 
 use ed25519_dalek::SigningKey;
 use test_case::test_case;
-use ukai_directory::{Body, Directory, Key, Location, NodeId, Project};
+use ukai_directory::{Body, Copy, Directory, Key, Location, NodeId, Project};
 use ukai_net::{ByteStream, ByteWriter, Link};
 use ukai_protocol::{CopyInfo, CopyPlan, PRIMARY_OFFLINE_CODE, Place, PluginsInfo, TransferState};
 use ukai_transfer::{INSIDE_REPOSITORY, Source, WORKTREE};
@@ -316,7 +316,7 @@ fn the_reason_for_a_refusal_reaches_the_client(folder: fn(&Machine) -> String, r
 
 struct Puppet {
     _net: Net,
-    _link: Link,
+    link: Link,
     streams: flume::Receiver<ByteStream>,
 }
 
@@ -367,7 +367,7 @@ impl Puppet {
         Self {
             _net: net,
             streams: link.streams.accept(),
-            _link: link,
+            link,
         }
     }
 
@@ -452,6 +452,41 @@ impl Halfway {
             id,
         }
     }
+}
+
+/// Any machine that is let in can write that, and `revoke` keeps what it wrote.
+#[test]
+fn a_folder_that_only_another_machine_calls_a_copy_is_not_deleted() {
+    let host = Machine::new();
+    let folder = host.folder("own");
+    fs::write(Path::new(&folder).join("a"), "a").unwrap();
+    let (up, mut client) = host.up();
+    let puppet = Puppet::join(&up, &mut client);
+    let machine = NodeId::try_from(client.welcome.node.clone()).unwrap();
+    let key = SigningKey::from_bytes(&PUPPET_KEY);
+    let node = NodeId::of(&key);
+    let copy = Copy {
+        path: folder.clone(),
+        copied_at_ms: 1,
+        from: node,
+        created_by_ukai: true,
+    };
+    let id = Key::Copy {
+        project: PUPPET_PROJECT.to_owned(),
+        machine,
+    };
+    let planted = Directory::new(node).write(id, Body::Copy(copy), &key, 1);
+    let line = json!({ "type": "entries", "entries": [planted.unwrap()] });
+    puppet.link.outgoing.send(format!("{line}\n")).unwrap();
+    wait_until(&mut client, |client| {
+        copies(client).iter().any(|copy| copy.created_by_ukai)
+    });
+
+    remove(&mut client, PUPPET_PROJECT, &machine.to_string(), &folder).unwrap();
+    assert!(copies(&mut client).is_empty());
+    assert_eq!(names(Path::new(&folder)), ["a"]);
+    drop((client, puppet));
+    up.stop();
 }
 
 #[test]

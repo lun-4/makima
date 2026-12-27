@@ -435,6 +435,30 @@ fn a_tab_that_stopped_is_told_on_screen() {
     );
 }
 
+/// The status of the tab goes from working to idle, as at the end of a turn.
+#[test]
+fn a_tab_that_stopped_in_a_turn_has_not_finished() {
+    with_worker_lost_after(
+        |event_loop| {
+            let other = event_loop.push_runtime(test_runtime(model_named("other-model")));
+            event_loop.set_focused(other);
+            event_loop.sessions[0].app.status = Status::Streaming;
+            event_loop.emit_status_changes();
+        },
+        |event_loop| {
+            let lost = &mut event_loop.sessions[0];
+            let status = SessionStatus::shown(&lost.app, false);
+            assert!(status == SessionStatus::Idle);
+            assert!(status == lost.last_status, "plugins hear that it finished");
+            let is_queue_empty = lost.queue_is_empty();
+            let told = lost
+                .notifications
+                .reconcile(None, status, is_queue_empty, false);
+            assert_eq!(told, Some(Notification::error_completion()));
+        },
+    );
+}
+
 /// It would stay in the transcript, one more row for each press.
 #[test]
 fn a_hint_is_not_written_down_when_the_worker_is_gone() {

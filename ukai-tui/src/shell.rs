@@ -833,6 +833,17 @@ mod tests {
     }
 
     #[test]
+    fn what_was_saved_is_there_after_the_core_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell = running(&StateDir::from_path(dir.path().join("makima")));
+        write(&mut shell, TYPED);
+        shell.break_core();
+        assert!(shell.world.form.is_none(), "it is another core");
+        shell.act(Action::NewThread(NewThreadAction::Open { project: None }));
+        assert_eq!(shell.world.form.as_ref().unwrap().field.text, TYPED);
+    }
+
+    #[test]
     fn two_that_close_keep_the_drafts_of_both() {
         const THREAD: &str = "a thread";
         /// The core wrote into the field when it made it, and when the thread was opened.
