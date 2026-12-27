@@ -9,11 +9,11 @@ use makima_store_remote::protocol::generate_token;
 use smol::Timer;
 use thiserror::Error;
 use ukai_directory::{Body, Copy, Directory, Key, Location, NodeId, Project};
+use ukai_plugins::contracts::PROJECT_PREFIX;
 use ukai_protocol::{CopyInfo, Place, ProjectInfo};
 
 use crate::state::{State, StateError};
 
-const PROJECT_PREFIX: &str = "prj_";
 const PROJECT_ID_CHARS: usize = 12;
 const SHORT_ID_CHARS: usize = 8;
 /// File systems allow 255 for a whole name.

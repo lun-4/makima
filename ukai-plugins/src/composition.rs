@@ -13,7 +13,7 @@ use serde_json::{Map, Value as Json};
 use ukai_lua::{Package, Plan};
 
 use crate::{
-    contracts::{DAEMON_ENTRIES, Spawner},
+    contracts::{DAEMON_ENTRIES, PROJECT_PREFIX, Spawner},
     files::{BUNDLED, Sources},
     luau::List,
 };
@@ -281,6 +281,12 @@ fn entry(added: Added, folder: &Path, sources: &Sources) -> Result<Item, String>
         return wrong("only a plugin has a `config`");
     }
     let selectors = projects.unwrap_or_default().0;
+    // A group that selects nothing would leave its project without the sandbox in it.
+    if let Some(other) = selectors.iter().find(|id| !id.starts_with(PROJECT_PREFIX)) {
+        return wrong(&format!(
+            "`projects` takes ids that begin with '{PROJECT_PREFIX}', as `makima ukai project list` shows them, and not '{other}'"
+        ));
+    }
     let body = match (package, entries, include) {
         (Some(package), None, None) => Body::Plugin {
             package: package_named(&package, sources)?,

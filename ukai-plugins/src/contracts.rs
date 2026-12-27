@@ -15,6 +15,8 @@ pub const AUTHORITY: &str = "ukai/";
 pub const MODULES: &str = "@ukai-contracts/";
 pub const PROJECTS: &str = "projects";
 pub const MACHINES: &str = "machines";
+/// What the ids of projects begin with.
+pub const PROJECT_PREFIX: &str = "prj_";
 const REGENERATE: &str = "Generated from ukai-plugins/src/contracts.rs by `just gen-contracts`.";
 
 shared! {

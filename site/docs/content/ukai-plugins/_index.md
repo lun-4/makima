@@ -164,7 +164,7 @@ return plugin.compose {
 }
 ```
 
-`makima ukai project list` shows the ids. If `infra/sandbox` does not run, new threads of that project fail and say why. They never fall back to the spawner outside, because isolation means isolation.
+`makima ukai project list` shows the ids. A name in place of an id is an error. An id that no project has is not: a project that you removed and added again has a new id, and its threads use the spawner outside until you write the new one here. If `infra/sandbox` does not run, new threads of that project fail and say why. They never fall back to the spawner outside, because isolation means isolation.
 
 Two groups can name the same project only if one is inside the other, and then the inner one counts. Anywhere else it is an error that names both, whatever they isolate, because one of them could be the sandbox. The same goes for a group that an include brings.
 
