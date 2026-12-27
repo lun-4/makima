@@ -165,7 +165,7 @@ mod tests {
     use makima_lua::AskAnswer;
     use makima_protocol::acp::SESSION_PROMPT;
     use makima_protocol::ask::AnswerKey;
-    use makima_protocol::method::{REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE};
+    use makima_protocol::method::{COMMANDS_RUN, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE};
     use makima_providers::ImageMediaType;
     use serde_json::json;
 
@@ -409,6 +409,30 @@ mod tests {
         worker.answers(waking, &json!(null));
         assert!(app.hear_lines());
         assert_eq!(woken.try_recv(), Ok(Ok(())));
+    }
+
+    /// The client drops lines for a connection that is gone.
+    #[test]
+    fn the_first_question_of_a_tab_goes_over_the_connection_that_is_there() {
+        let mut app = test_app();
+        let worker = app.far_end_over(2);
+        let agent = app.agent_in(None);
+        app.ask_later(|calls| calls.wake(agent), |_, _| {});
+        assert!(worker.asked(SESSION_WAKE).is_some());
+    }
+
+    /// A plugin could undo what its command did, as with a preview that is cancelled.
+    #[test]
+    fn what_a_part_of_the_screen_said_goes_out_before_a_command() {
+        let mut app = test_app();
+        let worker = app.far_end();
+        worker.methods();
+        let desk = app.desk().unwrap().clone();
+        let telling = desk.calls().save();
+        let told = telling.method;
+        desk.tell(telling);
+        app.run_command(None, "/theme".to_owned(), Vec::new());
+        assert_eq!(worker.methods()[..2], [told, COMMANDS_RUN]);
     }
 
     /// Its text may be nowhere else.

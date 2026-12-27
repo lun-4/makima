@@ -61,6 +61,11 @@ fn blocks(images: &[ImageSource]) -> Vec<Value> {
 impl App {
     /// From now on a test answers what this client sends.
     pub(crate) fn far_end(&mut self) -> FarEnd {
+        self.far_end_over(0)
+    }
+
+    /// Over the connection with this number.
+    pub(crate) fn far_end_over(&mut self, link: u64) -> FarEnd {
         let (written, asked) = flume::unbounded();
         let (passed, heard) = flume::unbounded();
         let meanwhile = Arc::default();
@@ -69,13 +74,16 @@ impl App {
             passed: heard,
             meanwhile: Arc::clone(&meanwhile),
         };
+        if link > 0 {
+            let _ = passed.send(Passed::Back(link));
+        }
         let id = self.state.projection.id.to_string();
         self.queue.outbox = Some(Outbox::new(id, Box::new(near)));
         FarEnd {
             written: asked,
             passed,
             meanwhile,
-            link: 0,
+            link,
         }
     }
 
@@ -102,6 +110,16 @@ impl FarEnd {
             (line["method"] == method).then(|| line["id"].as_i64())?
         });
         asked.last()
+    }
+
+    /// The methods of what the client wrote, which is not looked at again.
+    pub(crate) fn methods(&self) -> Vec<String> {
+        let lines = self.written.try_iter();
+        let methods = lines.filter_map(|(line, _)| {
+            let line: Value = serde_json::from_str(&line).unwrap();
+            line["method"].as_str().map(str::to_owned)
+        });
+        methods.collect()
     }
 
     fn says(&self, line: &Value) {
