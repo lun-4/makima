@@ -186,10 +186,12 @@ impl Lives {
     /// After every record.
     pub(crate) fn recorded(&mut self, change: &Change) {
         for agent in &change.spoke {
-            // A compaction has a record too, and belongs to no answer.
-            if self.writing.contains_key(agent) && !self.is_complete(agent) {
+            // Also when nothing of it is here yet: all of its events may come behind it.
+            if !self.is_complete(agent) {
                 self.recorded_early.insert(agent.clone());
             }
+        }
+        for agent in change.spoke.iter().chain(&change.turned) {
             self.over(agent);
             self.failures.remove(agent);
         }
@@ -504,15 +506,27 @@ mod tests {
     }
 
     #[test]
-    fn a_record_of_something_else_does_not_take_the_next_answer_away() {
+    fn a_compaction_does_not_take_the_next_answer_away() {
         let mut lives = lives(&[]);
-        lives.stands(ROOT, false);
-        lives.recorded(&answer());
+        lives.recorded(&Change {
+            turned: vec![ROOT.to_owned()],
+            ..Change::default()
+        });
         hear(
             &mut lives,
             &[text("all of it"), json!({ "type": "turn_complete" })],
         );
         assert_eq!(show(&mut lives, ROOT).0, Some(live(false, "all of it")));
+    }
+
+    /// Else its call stands there as one that is still coming.
+    #[test]
+    fn an_answer_whose_events_all_come_behind_its_record_leaves_nothing() {
+        let mut lives = lives(&[]);
+        show(&mut lives, ROOT);
+        lives.recorded(&answer());
+        hear(&mut lives, &[call(), json!({ "type": "turn_complete" })]);
+        assert_eq!(show(&mut lives, ROOT).0, None);
     }
 
     /// The record may overtake the last events of its answer, and so may what the worker says of the
