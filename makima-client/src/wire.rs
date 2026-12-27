@@ -439,6 +439,8 @@ record! {
         /// Requests to the model.
         pub(crate) num_turns: Option<u32>,
         pub(crate) context_size: Option<u32>,
+        /// The last message of the last request.
+        pub(crate) request_end: Option<String>,
         /// Why it ended, unless it failed.
         pub(crate) reason: Option<String>,
         /// Only of a turn that failed.
@@ -468,7 +470,8 @@ impl TurnOutcome {
     /// Of a message that the user took out of the queue before its turn began. It says nothing of
     /// how the agent stands.
     pub(crate) fn never_ran(&self) -> bool {
-        self.num_turns == Some(0) && self.context_size == Some(0) && self.failure.is_none()
+        let asked_nothing = self.num_turns == Some(0) && self.request_end.is_none();
+        asked_nothing && self.context_size == Some(0) && self.failure.is_none()
     }
 }
 

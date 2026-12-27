@@ -576,6 +576,35 @@ fn a_picture_that_the_agent_looks_at_is_no_message_on_both() {
     both.end();
 }
 
+#[test]
+fn a_stop_in_an_answer_looks_the_same_on_both() {
+    const HALF: &str = "half of an ans";
+    let (mut both, turn) = Both::new(YOLO, |_| {});
+    turn.say(HALF);
+    both.same("half", PROMPT, HALF);
+    both.makima.type_keys(ESCAPE_TWICE);
+    both.makima.wait_for_text("Cancelled");
+    turn.assert_cut_off();
+    // makima shows its marker in the answer only after it opened the session again.
+    let stops = |tui: &Tui, count: usize| {
+        tui.wait_until("each stop once", |frame| {
+            let rows = rows(frame);
+            rows.iter().filter(|row| row.contains("Cancelled")).count() == count
+        });
+    };
+    stops(&both.ukai, 1);
+    Both::write(&mut both.ukai, "once more");
+    let turn = both.next_turn();
+    turn.say("as little");
+    both.makima.wait_for_text("as little");
+    both.makima.type_keys(ESCAPE_TWICE);
+    turn.assert_cut_off();
+    for tui in [&both.makima, &both.ukai] {
+        stops(tui, 2);
+    }
+    both.end();
+}
+
 /// The model hears of it with the next prompt. The user has seen it already.
 #[test]
 fn a_command_of_the_user_is_shown_once() {

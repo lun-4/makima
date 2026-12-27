@@ -1354,6 +1354,7 @@ mod tests {
     #[test_case(json!({ "reason": "shutdown" }), false ; "with_the_machine")]
     #[test_case(json!({ "reason": "end_turn" }), false ; "by_itself")]
     #[test_case(json!({ "reason": "user", "num_turns": 0, "context_size": 0 }), false ; "before_it_began")]
+    #[test_case(json!({ "reason": "user", "num_turns": 0, "context_size": 0, "request_end": "1" }), true ; "in_its_first_answer")]
     fn a_turn_that_was_stopped_says_so(how: Value, is_told: bool) {
         let mut record = turn(None);
         let outcome = &mut record["d"]["change"]["result"]["outcome"];
