@@ -195,10 +195,10 @@ impl Talk {
             before: Some(before),
             message,
         };
-        self.panel.rewrite(self.place_of(place), Vec::new());
+        let start = self.place_of(place);
         self.own.insert(self.own_before(before), row);
         let items = self.items.split_off(place);
-        self.write(place, items);
+        self.write_from(start, place, items);
     }
 
     pub fn clear_own(&mut self) {
@@ -227,12 +227,20 @@ impl Talk {
         index + self.own_before(self.first + index)
     }
 
+    /// Where the row of an item is, or has to go. The rows of the holder in front of it are there
+    /// already, unless the item was not.
+    fn start_of(&self, index: usize) -> usize {
+        self.place_of(index).min(self.panel.message_count())
+    }
+
     /// Puts the messages of items in place of everything from the one at `from` on.
     fn lay(&mut self, from: usize, messages: Vec<DisplayMessage>) {
-        let mut own = self.own_before(self.first + from);
-        // The rows in front of it are there already, unless the item was not.
-        let start = (from + own).min(self.panel.message_count());
-        own = start - from;
+        self.lay_from(self.start_of(from), from, messages);
+    }
+
+    /// The panel changes from its row `start` on.
+    fn lay_from(&mut self, start: usize, from: usize, messages: Vec<DisplayMessage>) {
+        let mut own = start - from;
         let end = from + messages.len();
         let mut all = Vec::new();
         for (index, message) in (from..).zip(messages) {
@@ -334,6 +342,10 @@ impl Talk {
     }
 
     fn write(&mut self, from: usize, items: Vec<Item>) {
+        self.write_from(self.start_of(from), from, items);
+    }
+
+    fn write_from(&mut self, start: usize, from: usize, items: Vec<Item>) {
         let is_new = |index: usize| from > 0 && from + index >= self.items.len();
         let messages = items.iter().enumerate().map(|(index, item)| {
             let mut message = message_of(item);
@@ -345,7 +357,7 @@ impl Talk {
         });
         let messages = messages.collect();
         self.replace_early(from, &items);
-        self.lay(from, messages);
+        self.lay_from(start, from, messages);
         for (index, item) in items.iter().enumerate() {
             let at = (self.first + from + index) as u32;
             if let Item::User { pictures, .. } | Item::Agent { pictures, .. } = item {

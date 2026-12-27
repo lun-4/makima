@@ -123,6 +123,6 @@ fn all_that_a_command_said_is_there(fails: bool) {
     assert!(rendered_rows(&mut app, 80, 200).concat().contains(MIDDLE));
 
     // Another row comes in front of it.
-    app.chats[0].show_implementation("plan".into(), "path".into(), "hello".into());
+    app.chats[0].show_implementation("plan".into(), "path".into(), "! seq".into());
     assert_eq!(row(&app).tool_output.unwrap().as_text(), output);
 }
