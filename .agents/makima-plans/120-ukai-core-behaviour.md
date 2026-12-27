@@ -118,6 +118,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **send-9** An app that goes to the background keeps the network until what was sent has arrived, and what the user wanted done (a revocation, a thread stopped or deleted) is done, for 30 seconds at most. After that it is as with a link that breaks. *A let go at once.*
 - **send-10** A message that the worker has and the agent does not is kept here until its request is answered. If somebody stops the agent or goes back meanwhile, the answer says `dropped`: the text is in the field again, and a notice says why. If its sender is not there any more, whoever stopped the agent gets it. That is so for each message of the user that never got into the conversation: one that waited for its turn, one that would have gone in with the next step of the running turn, and one whose turn waited for a free place. So a cancelled turn never takes a text with it without a word. A stop of the whole thread throws nothing away: what joined goes into the conversation, and what waits stays held until somebody writes.
 - **send-11** A subagent that is dormant is woken before a message or a change of its setup goes to it. If that fails, the message is back in the field.
+- **send-12** The text of a message that nobody confirmed yet outlives the client too. If the client ends before that, the next one has it in the field, before what was written since, and says once that it may have arrived. Until then no other tab shows it. A tab that begins in that very moment has it in the field until it hears from the one that sends. Pictures are lost with the client.
 
 ## Pictures
 
@@ -153,7 +154,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Drafts, history
 
 - **draft-1** Each thread has its own, with pictures, while the client runs.
-- **draft-2** The text outlives the client, on this device. **ASK LUNA (2).** *W keeps it until the page goes, as the docs say. T shares it with all clients through the session.*
+- **draft-2** The text outlives the client, on this device, also one that was sent and not confirmed (send-12). **ASK LUNA (2).** *W keeps it until the page goes, as the docs say. T shares it with all clients through the session.*
 - **draft-3** Two tabs of a browser have the same drafts. Of each thread the text that was written last counts, in both, also when it was sent. The form for a new thread keeps what is on screen, as two tabs may start two threads.
 - **history-1** What was sent is pushed into the history of the worker's machine and can be recalled. *A does neither.*
 - **history-2** What the user chooses from the list of a plugin (`recall_prompt`) is in the field as if they had gone back to it, and `history_prev` and `history_next` go on from there. What was written before is behind the newest one.
@@ -231,7 +232,7 @@ Found bugs worth a fix in today's clients, if the core takes long: stop-1 and se
 
 ## The scenarios
 
-163 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
+170 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
 
 The messages are recordings of real daemons and workers (`tests/daemon_workers`), some with one field changed. Records, ids and order are as they came. The Rust types read all of them and write them back the same, but for the four that are unknown on purpose (`from_the_future`). That check was a throwaway test.
 

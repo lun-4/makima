@@ -14,6 +14,7 @@ use crate::{
     field::Writing,
     known::Known,
     out::Out,
+    stored::BETWEEN,
     thread::commands::{BLANK, MARK},
     view::{Attached, Draft, ThreadPart},
 };
@@ -24,8 +25,6 @@ const MOST_BYTES: u64 = 20 << 20;
 const MOST_TOGETHER: usize = 120 << 20;
 /// As many as the TUI keeps by default.
 pub(crate) const MOST_RECALLED: usize = 100;
-/// Between a message that came back and what was written since.
-const BETWEEN: &str = "\n\n";
 /// The ids of pictures that came back begin here. A shell counts its own up from the beginning.
 const FIRST_RETURNED: u32 = 1 << 31;
 const NO_PICTURES: &str = "This model takes no images.";

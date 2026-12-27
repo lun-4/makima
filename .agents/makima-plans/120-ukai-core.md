@@ -171,7 +171,7 @@ Slots with names, as text. The shell knows no format.
 | Slot | |
 |---|---|
 | `ukai.core` | the key, name, token, machines, directory, and the ticket being used |
-| `ukai.drafts` | text that was not sent or not confirmed, by thread. Added by the composer, saved at most once a second. Without pictures. With when each was written, also of those that were sent, so that two tabs can merge them |
+| `ukai.drafts` | text that was not sent or not confirmed, by thread. Added by the composer, saved at most once a second. Without pictures. With when each was written, also of those that were sent, so that two tabs can merge them. What was sent and not confirmed is under `<thread>/<core>`, which only that core writes; the next core that begins makes a draft of it |
 
 - **Phones** have one encrypted file, which is `ukai.core`. The new format is the old one with more fields and `version: 2`. So a phone that is enrolled reads as it is, and an older app could read what the new one wrote. The drafts get a second file.
 - **Browsers** have `ukai.phone`, `ukai.phone.enrolling`, `ukai.token` and `ukai.name`. They are read when `ukai.core` is not there, written into it, and deleted once `Saved` says that it is safe.

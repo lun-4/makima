@@ -90,6 +90,7 @@ use crate::{
     known::{Known, NOT_CONNECTED},
     part::{Part, Turn, json, read},
     questions::{Asker, BROKEN},
+    stored::BETWEEN,
     time::{Pauses, Time},
     values::{AskId, QuestionId, Raw, StreamId},
     view::{Agent, Notice, Place, Thread as Listed, ThreadLink, ThreadPart, View},
@@ -2017,6 +2018,8 @@ pub(crate) struct Threads {
     leaving: Vec<Thread>,
     /// By thread, also of those that were left with more in the field than a text.
     composers: BTreeMap<String, Composer>,
+    /// The texts that no worker confirmed yet, by thread, as the drafts have them.
+    sent: BTreeMap<String, String>,
 }
 
 impl Threads {
@@ -2028,6 +2031,7 @@ impl Threads {
             open: BTreeMap::new(),
             leaving: Vec::new(),
             composers: BTreeMap::new(),
+            sent: BTreeMap::new(),
         }
     }
 
@@ -2038,6 +2042,9 @@ impl Threads {
         let composer = self.composers.entry(id.clone());
         let composer = composer.or_insert_with(|| Composer::new(id.clone(), turn.known));
         composer.opens();
+        if turn.known.drafts.has_returned(&id) {
+            turn.out.notice(MAY_HAVE_ARRIVED.to_owned(), true);
+        }
         turn.known.open_threads.insert(id.clone());
         // One with a command that runs goes on over its link, as only that can stop the command.
         let mut leaving = self.leaving.iter();
@@ -2121,10 +2128,37 @@ impl Threads {
     }
 
     /// Another core of this device wrote some of them.
-    pub(crate) fn drafts_changed(&mut self, known: &Known) {
+    pub(crate) fn drafts_changed(&mut self, known: &mut Known) {
+        for (thread, text) in &self.sent {
+            known.drafts.claim(thread, text);
+        }
         for composer in self.composers.values_mut() {
             composer.follow(known);
         }
+    }
+
+    /// What was sent and may not arrive outlives this client too.
+    pub(crate) fn keep_sent(&mut self, known: &mut Known) {
+        let mut sent: BTreeMap<String, String> = BTreeMap::new();
+        for thread in self.leaving.iter().chain(self.open.values()) {
+            for text in thread.queue.unsettled().filter(|text| !text.is_empty()) {
+                let all = sent.entry(thread.id.clone()).or_default();
+                if !all.is_empty() {
+                    all.push_str(BETWEEN);
+                }
+                all.push_str(text);
+            }
+        }
+        if sent == self.sent {
+            return;
+        }
+        for thread in self.sent.keys().filter(|id| !sent.contains_key(*id)) {
+            known.drafts.sends(thread, "");
+        }
+        for (thread, text) in &sent {
+            known.drafts.sends(thread, text);
+        }
+        self.sent = sent;
     }
 
     /// Sends a message that waited for its pictures.
@@ -2309,6 +2343,7 @@ impl Part for Threads {
         self.open.clear();
         self.leaving.clear();
         self.composers.clear();
+        self.sent.clear();
         turn.known.open_threads.clear();
     }
 
@@ -2352,8 +2387,9 @@ mod tests {
     use crate::{
         action::{Action, DialogAction, Written},
         effect::Effect,
-        input::Input,
+        input::{Input, SEED_BYTES},
         replay::Replay,
+        stored::DRAFTS_SLOT,
         view::{Answers, Item, MOMENT, ToolState},
     };
 
@@ -2433,7 +2469,10 @@ mod tests {
 
     /// A thread that is ready, on a page.
     fn ready() -> Replay {
-        let mut start = Replay::start("");
+        ready_from(Replay::start(""))
+    }
+
+    fn ready_from(mut start: Start) -> Replay {
         start.is_served = true;
         let mut replay = Replay::new(start);
         replay.give(Input::Awake);
@@ -2664,6 +2703,42 @@ mod tests {
         replay.give(Input::Asleep);
         replay.give(Input::Awake);
         assert!(!closes(&replay.says(WORKER, &admitted)));
+    }
+
+    /// What is in the slot of the drafts after it was written last.
+    fn drafts(effects: &[Effect]) -> Option<String> {
+        let saves = Replay::saves(effects).into_iter();
+        let mut saves = saves.filter(|(_, slot, _)| slot == DRAFTS_SLOT);
+        saves.next_back()?.2
+    }
+
+    #[test_case(true, "" ; "that_arrives")]
+    #[test_case(false, TEXT ; "that_is_lost")]
+    fn a_message_that_a_new_tab_took_for_lost_is_there_once(arrives: bool, expected: &str) {
+        let later = |replay: &mut Replay| {
+            replay.wait(1_000);
+            drafts(&replay.give(Input::Tick)).unwrap()
+        };
+        let mut one = ready();
+        let admitted = sends(&mut one);
+        let mut start = Replay::start("");
+        start.seed = [1; SEED_BYTES];
+        start.stored.insert(DRAFTS_SLOT.to_owned(), later(&mut one));
+        let taken = drafts(&Replay::new(start).give(Input::Awake));
+        assert!(taken.is_some());
+        let slot = DRAFTS_SLOT.to_owned();
+        one.give(Input::Stored { slot, text: taken });
+        if arrives {
+            one.says(WORKER, &admitted);
+        } else {
+            one.give(Input::Closed {
+                stream: WORKER,
+                reason: None,
+            });
+        }
+        let stored: Value = serde_json::from_str(&later(&mut one)).unwrap();
+        assert_eq!(stored["drafts"][THREAD]["text"], expected);
+        one.assert_same_again();
     }
 
     #[test]
