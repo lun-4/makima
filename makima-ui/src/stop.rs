@@ -83,6 +83,9 @@ impl StopRequest {
 }
 
 #[cfg(unix)]
+pub use unix::is_ignored;
+
+#[cfg(unix)]
 mod unix {
     use std::env;
     use std::fs::{File, OpenOptions};
@@ -417,7 +420,8 @@ mod unix {
         unsafe { libc::isatty(fd) == 1 }
     }
 
-    fn is_ignored(signal: i32) -> bool {
+    /// Whether nothing in this process, or in what it starts, hears of {signal}.
+    pub fn is_ignored(signal: i32) -> bool {
         // SAFETY: a zeroed sigaction is valid, and without a new action the
         // call only reads the current one into it.
         unsafe {

@@ -173,7 +173,7 @@ fn leave_on_signal(leaving: LeaveNow) {
     let watching = thread::Builder::new()
         .name(SIGNAL_THREAD.into())
         .spawn(move || {
-            let mut signals = match Signals::new(STOP_SIGNALS) {
+            let mut signals = match Signals::new(stop_signals()) {
                 Ok(signals) => signals,
                 Err(error) => return warn!(%error, "signals are not handled"),
             };
@@ -188,9 +188,17 @@ fn leave_on_signal(leaving: LeaveNow) {
 
 /// A hangup that `nohup` had ignored stays so, for what the agents start too.
 #[cfg(unix)]
-const STOP_SIGNALS: [Signal; 2] = [Signal::Int, Signal::Term];
+fn stop_signals() -> Vec<Signal> {
+    let mut signals = vec![Signal::Int, Signal::Term];
+    if !makima_ui::is_ignored(libc::SIGHUP) {
+        signals.push(Signal::Hup);
+    }
+    signals
+}
 #[cfg(not(unix))]
-const STOP_SIGNALS: [Signal; 1] = [Signal::Int];
+fn stop_signals() -> Vec<Signal> {
+    vec![Signal::Int]
+}
 
 /// Nobody reads what is printed from here on, and once the launcher is gone
 /// printing would fail, which panics.

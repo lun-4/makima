@@ -34,9 +34,14 @@ local function fetch(force)
   end
 end
 
--- Every tab runs this plugin, and one that is behind another shows no quota.
+-- The session on screen may run in another process, which asks for itself.
+local function is_in_front()
+  local session = makima.ui.session_view()
+  return session ~= nil and #(makima.ui.agent_views(session.session_id) or {}) > 0
+end
+
 local function refresh()
-  if makima.ui.session_view() and os.time() - refreshed_at >= REFRESH_SECONDS then
+  if is_in_front() and os.time() - refreshed_at >= REFRESH_SECONDS then
     refreshed_at = os.time()
     fetch(false)
   end

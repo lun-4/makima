@@ -271,6 +271,18 @@ fn an_ask_that_is_over_closes(kind: Kind, deferred: bool) {
     }
 }
 
+/// An answer would go nowhere, and the text of it with it.
+#[test_case(Kind::Permission; "permission")]
+#[test_case(Kind::Question; "question")]
+fn an_ask_closes_when_nobody_can_take_the_answer(kind: Kind) {
+    let mut app = test_app();
+    let _pending = ask_kind(&mut app, kind);
+    assert!(app.any_input_active());
+    app.worker_lost();
+    assert!(!app.any_input_active());
+    assert!(app.input_queue.is_empty());
+}
+
 /// The child goes on while the root stops, and it waits for good without an
 /// answer.
 #[test_case(false; "active")]

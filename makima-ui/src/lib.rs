@@ -46,6 +46,8 @@ mod agent;
 mod event_loop;
 mod input;
 mod stop;
+#[cfg(unix)]
+pub use stop::is_ignored;
 pub use stop::{Deferral, StopRequest};
 mod terminal;
 mod terminal_da;

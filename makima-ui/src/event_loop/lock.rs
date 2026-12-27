@@ -4,7 +4,7 @@ use tracing::{error, warn};
 use crate::app::{Notice, Phase};
 use crate::components::ExitRequest;
 
-use super::SessionRuntime;
+use super::{SessionRuntime, SessionStatus};
 
 pub(super) const LOCK_LOST_MSG: &str =
     "Session lock lost to another process; stopping without saving";
@@ -45,7 +45,12 @@ impl SessionRuntime {
         }
         self.ctx.worker.state().is_lost = true;
         self.pending_approval = None;
-        self.notifications.reset();
+        match SessionStatus::of(&self.app) {
+            SessionStatus::Idle => self.notifications.reset(),
+            SessionStatus::Working | SessionStatus::NeedsInput => self.notifications.fail(),
+        }
+        // It did not finish, which a change to idle would say.
+        self.last_status = SessionStatus::Idle;
         // The client is on its way out, and the user knows why.
         if self.app.phase == Phase::Ended {
             return false;

@@ -1365,13 +1365,6 @@ impl SessionReceiver {
         None
     }
 
-    /// Closes {ask} unless this client answered it itself.
-    fn close(&mut self, ask: AnswerKey, news: AskNews) {
-        if self.asks.remove(&ask).is_some() {
-            self.tell(news);
-        }
-    }
-
     fn tell(&self, news: AskNews) {
         let _ = self.events.send(SessionNews::Ask(news));
     }
@@ -1464,12 +1457,18 @@ impl SessionReceiver {
                 .calls
                 .completed(read::<COMMANDS_COMPLETE_UPDATE>(params)?),
             ANSWERED => {
+                // Told to those whose answer did not count, also when they gave one.
                 let answered = read::<ANSWERED>(params)?;
-                self.close(answered.ask, AskNews::Answered(answered));
+                let was_late = self.given.remove(&answered.ask).is_some();
+                if self.asks.remove(&answered.ask).is_some() || was_late {
+                    self.tell(AskNews::Answered(answered));
+                }
             }
             ASK_WITHDRAWN => {
                 let Withdrawn { session_id: _, ask } = read::<ASK_WITHDRAWN>(params)?;
-                self.close(ask, AskNews::Withdrawn(ask));
+                if self.asks.remove(&ask).is_some() {
+                    self.tell(AskNews::Withdrawn(ask));
+                }
             }
             _ => tracing::warn!(%method, "unknown session notification"),
         }

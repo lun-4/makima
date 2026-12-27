@@ -77,6 +77,7 @@ const SEND_POLL: Duration = Duration::from_millis(10);
 const STILL_SENDING: &str = "Waiting until the session worker has what you sent";
 const WORKER_STUCK: &str = "the session worker did not finish in time";
 const NOT_LIVE_ERR: &str = "session not live";
+const TAB_STOPPED: &str = "A session in another tab stopped";
 const TAB_LOST: &str = "A tab did not come back with the reload";
 const NO_TABS_ERR: &str = "event loop needs at least one session";
 const DAEMON_KEEPS_WORKER: &str =
@@ -725,10 +726,14 @@ impl<'t> EventLoop<'t> {
         let mut dirty = Dirty::NO;
         let now = Instant::now();
         let mut login_actions: Vec<(usize, Vec<Action>)> = Vec::new();
+        let mut lost = Vec::new();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
             let mut runtime_dirty = Dirty::from(rt.follow_end());
             runtime_dirty |= Dirty::from(rt.app.take_late_answers());
-            runtime_dirty |= Dirty::from(rt.follow_worker());
+            if rt.follow_worker() {
+                runtime_dirty = Dirty::YES;
+                lost.push((i, rt.app.title()));
+            }
             runtime_dirty |= Dirty::from(rt.follow_config());
             let (session_dirty, actions) = tick_session(&mut rt.app, i == self.focused, now);
             runtime_dirty |= session_dirty;
@@ -741,6 +746,12 @@ impl<'t> EventLoop<'t> {
         }
         for (i, actions) in login_actions {
             self.dispatch(i, actions);
+        }
+        // Each tab says why. The one in front does not show that.
+        lost.retain(|(i, _)| *i != self.focused);
+        for (_, title) in lost {
+            let text = format!("{TAB_STOPPED}: {title}");
+            self.focused_app().notify(Notice::error(text));
         }
         dirty
     }

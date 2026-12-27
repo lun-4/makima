@@ -35,6 +35,14 @@ impl RunNotificationState {
         *self = Self::default();
     }
 
+    /// The run is over with an error.
+    pub(super) fn fail(&mut self) {
+        *self = Self {
+            pending_completion: Some(PendingCompletion::Due(Notification::error_completion())),
+            ..Self::default()
+        };
+    }
+
     pub(super) fn on_queue_item_consumed(&mut self) {
         self.response_candidate = None;
         self.pending_completion = None;

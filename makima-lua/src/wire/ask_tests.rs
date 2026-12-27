@@ -419,7 +419,7 @@ fn the_first_client_to_answer_wins_and_the_other_hears_who_it_was(kind: Kind) {
 
 /// The phone answers before it heard that the laptop did.
 #[test]
-fn a_late_answer_changes_nothing() {
+fn a_late_answer_changes_nothing_and_is_told() {
     let Pair {
         session,
         laptop,
@@ -431,6 +431,10 @@ fn a_late_answer_changes_nothing() {
     laptop.answer(shown, AskAnswer::Permission(PermissionAnswer::Deny));
     phone.answer(shown, AskAnswer::Permission(PermissionAnswer::AllowOnce));
     assert_eq!(payload(&pending), PermissionAnswer::Deny.encode());
+    let AskNews::Answered(answered) = next_ask(&phone) else {
+        panic!("the phone may think that the call runs");
+    };
+    assert_eq!((answered.ask, &*answered.client), (shown, LAPTOP_NAME));
     let next = session.ask(Kind::Permission);
     assert_key(next_asked(&phone).key, &next);
 }

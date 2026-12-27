@@ -10,6 +10,7 @@ use super::views::spawn_child_chat;
 use super::*;
 use crate::app::late::Sent;
 use crate::components::{Action, DisplayRole};
+use crate::event_loop::TAB_STOPPED;
 use crossterm::event::{KeyCode, KeyEvent};
 
 const DRAFT: &str = "not sent yet";
@@ -342,6 +343,16 @@ fn a_tab_is_resumable_although_a_daemon_keeps_one_of_the_same_title() {
 
 /// Runs {test} on a tab whose worker was lost. Its session holds something.
 fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
+    with_worker_lost_after(
+        |event_loop| event_loop.sessions[0].app.exit_on_done = exit_on_done,
+        test,
+    );
+}
+
+fn with_worker_lost_after(
+    prepare: impl FnOnce(&mut EventLoop<'_>),
+    test: impl FnOnce(&mut EventLoop<'_>),
+) {
     let mut harness = RuntimeHarness::new();
     let (alive, now) = flume::bounded(0);
     let (running, gone) = flume::bounded(0);
@@ -362,7 +373,7 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
     post(&manager, root);
     let mut terminal = test_tty();
     let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
-    event_loop.sessions[0].app.exit_on_done = exit_on_done;
+    prepare(&mut event_loop);
     let stored = poll_until(HANG_GUARD, || {
         let app = &mut event_loop.sessions[0].app;
         app.refresh_session_projection();
@@ -402,6 +413,26 @@ fn a_lost_worker_is_told_and_replaced_only_on_request(typed: &str) {
         event_loop.dispatch(0, actions);
         assert!(workers.recv_timeout(HANG_GUARD).is_ok());
     });
+}
+
+/// The reason is in a transcript that nobody looks at.
+#[test]
+fn a_tab_that_stopped_is_told_on_screen() {
+    with_worker_lost_after(
+        |event_loop| {
+            let other = event_loop.push_runtime(test_runtime(model_named("other-model")));
+            event_loop.set_focused(other);
+        },
+        |event_loop| {
+            let notices = event_loop.sessions[1].app.notices();
+            assert!(
+                notices
+                    .iter()
+                    .any(|notice| notice.text.contains(TAB_STOPPED)),
+                "{notices:?}"
+            );
+        },
+    );
 }
 
 /// It would stay in the transcript, one more row for each press.

@@ -152,6 +152,7 @@ const IMAGE_NOT_READ: &str = "The image is still being read. Send the message on
 const EXIT_COMMAND: &str = "exit";
 const WORKER_LOST_MSG: &str =
     "What runs the sessions of this makima stopped unexpectedly, and the log says why.";
+const ANSWERED_BEFORE: &str = "before you, so your answer did not count";
 const RESTART_HINT: &str = "Press Enter to go on with the session here.";
 pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima daemon` runs again. Without the daemon:";
 pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
@@ -2903,6 +2904,7 @@ impl App {
     /// worker: nothing that a worker draws, such as a toast, shows any more.
     pub(crate) fn worker_lost(&mut self) {
         self.phase = Phase::WorkerLost { restarts: false };
+        self.close_asks();
         self.plan_approval_pending = false;
         self.status = Status::Idle;
         let text = match self.worker.lock_unpoisoned().is_daemons {
@@ -3612,8 +3614,15 @@ impl App {
         match news {
             AskNews::Asked(asked) => self.show_ask(*asked),
             AskNews::Answered(answered) => {
-                self.drop_ask(answered.ask);
-                self.notify(Notice::info(answered.to_string()));
+                let ask = answered.ask;
+                let was_open = self.permission_prompt.answer_key() == Some(ask)
+                    || self.question.as_ref().is_some_and(|open| open.ask == ask)
+                    || self.input_queue.iter().any(|open| open.ask() == Some(ask));
+                self.drop_ask(ask);
+                self.notify(match was_open {
+                    true => Notice::info(answered.to_string()),
+                    false => Notice::warn(format!("{answered} {ANSWERED_BEFORE}")),
+                });
             }
             AskNews::Withdrawn(ask) => self.drop_ask(ask),
         }
@@ -3666,6 +3675,20 @@ impl App {
                     self.main_chat().push(expired());
                 }
             }
+        }
+    }
+
+    /// Nobody is there to take an answer. The agents ask again once the session
+    /// goes on.
+    fn close_asks(&mut self) {
+        let waiting = self.input_queue.iter().filter_map(InputDemand::ask);
+        let open = self.question.as_ref().map(|question| question.ask);
+        let asks: Vec<_> = waiting
+            .chain(open)
+            .chain(self.permission_prompt.answer_key())
+            .collect();
+        for ask in asks {
+            self.drop_ask(ask);
         }
     }
 
