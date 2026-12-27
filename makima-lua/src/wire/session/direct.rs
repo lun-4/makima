@@ -10,15 +10,19 @@ use futures_lite::future::{or, pending};
 use makima_agent::actor::ActorEvent;
 use makima_protocol::ask::AnswerKey;
 use makima_protocol::hello::ClientId;
-use makima_protocol::rpc::{CodecError, Message, Notification, RequestId};
+use makima_protocol::method::{REFERENCES_EXPAND, read};
+use makima_protocol::reference::{ExpandParams, Expansion};
+use makima_protocol::rpc::{CodecError, Message, Notification, Request, RequestId};
 
 use super::{ClientEnd, Link, SessionClient, SessionReceiver, SessionSources, SessionStream, ends};
 use crate::tool_calls::SessionSource;
 use crate::wire::asks::{AskAnswer, Asks, SessionAsks};
 use crate::wire::input::Shared;
+use crate::wire::passed::{asked_by, ids_after, is_passed};
 use crate::wire::session_call::{Outgoing, SessionCall};
-use crate::wire::{LOOPBACK_CLIENT, LOOPBACK_NAME, encode_error};
+use crate::wire::{LOOPBACK_CLIENT, LOOPBACK_NAME, LuaPort, encode_error, encode_result};
 
+const ONLY_SUBSCRIPTION: u64 = 1;
 /// How soon a caller looks again while somebody else drives.
 const POLL: Duration = Duration::from_millis(1);
 
@@ -26,21 +30,31 @@ struct DirectLink {
     session: async_lock::Mutex<DirectSession>,
     /// Read by whoever drives the session, who may wait for something
     /// that only a later call brings about.
-    calls: flume::Sender<SessionCall>,
+    calls: flume::Sender<Outward>,
+}
+
+enum Outward {
+    Call(SessionCall),
+    /// Of the client itself.
+    Line(String),
 }
 
 struct DirectSession {
     stream: SessionStream,
     receiver: SessionReceiver,
-    calls: flume::Receiver<SessionCall>,
+    calls: flume::Receiver<Outward>,
     asks: Option<SessionAsks>,
     hub: Asks,
     client: ClientId,
     last_request: i64,
+    /// Has the plugins that replace references.
+    host: Option<LuaPort>,
+    /// Of the host, for the client itself.
+    answers: (flume::Sender<String>, flume::Receiver<String>),
 }
 
 enum DirectWoken {
-    Call(SessionCall),
+    Call(Outward),
     Line(Result<String, CodecError>),
     Asks(bool),
 }
@@ -48,6 +62,9 @@ enum DirectWoken {
 impl DirectSession {
     fn deliver(&mut self, line: &str) -> Result<(), CodecError> {
         match Message::decode(line)? {
+            Message::Response(response) if response.id.as_ref().is_some_and(is_clients) => {
+                self.receiver.pass(line);
+            }
             Message::Request(request) => {
                 let id = request.id.clone();
                 if let Err(error) = self.receiver.asked(request) {
@@ -55,8 +72,15 @@ impl DirectSession {
                 }
             }
             message => {
+                let method = match &message {
+                    Message::Notification(notification) => notification.method.clone(),
+                    Message::Request(_) | Message::Response(_) => String::new(),
+                };
                 if let Some(call) = deliver(&mut self.receiver, message, line.len())? {
                     self.call(call)?;
+                }
+                if is_passed(&method) {
+                    self.receiver.pass(line);
                 }
             }
         }
@@ -70,6 +94,38 @@ impl DirectSession {
         Ok(())
     }
 
+    fn send(&mut self, outward: Outward) -> Result<(), CodecError> {
+        match outward {
+            Outward::Call(call) => self.call(call),
+            Outward::Line(line) => match Message::decode(line.trim_end())? {
+                Message::Request(request) if request.method == REFERENCES_EXPAND => {
+                    self.expand(request)
+                }
+                message => smol::block_on(self.stream.on_message(message)),
+            },
+        }
+    }
+
+    fn expand(&self, request: Request) -> Result<(), CodecError> {
+        let Request { id, params, .. } = request;
+        let params = read::<REFERENCES_EXPAND>(params)?;
+        let (answers, asked) = (self.answers.0.clone(), id.clone());
+        let is_taken = self.host.as_ref().is_some_and(|host| {
+            host.request::<REFERENCES_EXPAND>(&params, move |expanded| {
+                let line = match expanded {
+                    Ok(expansion) => encode_result(asked, &expansion),
+                    Err(error) => encode_error(asked, error),
+                };
+                let _ = answers.send(line.expect("an answer encodes"));
+            })
+        });
+        if !is_taken {
+            let ExpandParams { text } = params;
+            let _ = self.answers.0.send(encode_result(id, &Expansion { text })?);
+        }
+        Ok(())
+    }
+
     fn call(&mut self, call: SessionCall) -> Result<(), CodecError> {
         self.last_request += 1;
         let id = RequestId::Number(self.last_request);
@@ -79,7 +135,7 @@ impl DirectSession {
 
     fn drain(&mut self) {
         while let Ok(call) = self.calls.try_recv() {
-            self.call(call).expect("a session call passes the codec");
+            self.send(call).expect("a session call passes the codec");
         }
         if let Some(asks) = &self.asks {
             asks.catch_up();
@@ -87,7 +143,14 @@ impl DirectSession {
         while let Some(line) = self.stream.try_next().expect("a session line encodes") {
             self.deliver(&line).expect("a session line decodes");
         }
+        while let Ok(line) = self.answers.1.try_recv() {
+            self.deliver(&line).expect("an answer decodes");
+        }
     }
+}
+
+fn is_clients(id: &RequestId) -> bool {
+    asked_by(id).is_some()
 }
 
 fn deliver(
@@ -121,6 +184,22 @@ impl SessionClient {
         .await
     }
 
+    /// Like [`Self::direct`], with the plugins of {host}.
+    pub async fn direct_on(
+        session_id: String,
+        source: SessionSource,
+        host: LuaPort,
+    ) -> Result<Self, String> {
+        Self::direct_to(
+            (LOOPBACK_CLIENT, LOOPBACK_NAME),
+            &Asks::default(),
+            session_id,
+            source,
+            Some(host),
+        )
+        .await
+    }
+
     /// Like [`Self::direct`], for one of several clients that share {hub}.
     pub(in crate::wire) async fn direct_as(
         client: ClientId,
@@ -128,6 +207,16 @@ impl SessionClient {
         hub: &Asks,
         session_id: String,
         source: SessionSource,
+    ) -> Result<Self, String> {
+        Self::direct_to((client, name), hub, session_id, source, None).await
+    }
+
+    async fn direct_to(
+        (client, name): (ClientId, &str),
+        hub: &Asks,
+        session_id: String,
+        source: SessionSource,
+        host: Option<LuaPort>,
     ) -> Result<Self, String> {
         let (mut receiver, inbound) = ends(session_id.clone());
         let (sources, asks) = SessionSources::new(source).follow(
@@ -163,6 +252,8 @@ impl SessionClient {
                     hub: hub.clone(),
                     client,
                     last_request: 0,
+                    host,
+                    answers: flume::unbounded(),
                 }),
             }),
         })))
@@ -171,8 +262,17 @@ impl SessionClient {
 
 impl Link for DirectLink {
     fn call(&self, call: SessionCall) {
-        let _ = self.calls.send(call);
+        let _ = self.calls.send(Outward::Call(call));
         self.drive();
+    }
+
+    fn write(&self, line: String, _: u64) {
+        let _ = self.calls.send(Outward::Line(line));
+        self.drive();
+    }
+
+    fn last_id(&self) -> i64 {
+        ids_after(ONLY_SUBSCRIPTION)
     }
 
     fn answer(&self, ask: AnswerKey, answer: AskAnswer) {
@@ -228,7 +328,7 @@ impl Link for DirectLink {
                 .await;
                 match woken {
                     DirectWoken::Call(call) => {
-                        direct.call(call).expect("a session call passes the codec");
+                        direct.send(call).expect("a session call passes the codec");
                     }
                     DirectWoken::Line(line) => {
                         let line = line.expect("a session line encodes");

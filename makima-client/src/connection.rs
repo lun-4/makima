@@ -99,6 +99,11 @@ impl<P> Connection<P> {
         self.last_id
     }
 
+    /// Whether an answer to such a request is still to come.
+    pub(crate) fn waits_for(&self, is_it: impl Fn(&P) -> bool) -> bool {
+        self.pending.values().any(is_it)
+    }
+
     /// Gives the id of the request too, which the other end may name before it answers.
     #[must_use]
     pub fn ask(&mut self, Call(call): &Call, about: P) -> (i64, String) {

@@ -30,7 +30,8 @@ use makima_protocol::window::{
     WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen, WindowResync,
     WindowUpdate,
 };
-use serde::Serialize;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use smol::Timer;
 use smol::future::{or, pending};
@@ -41,6 +42,7 @@ use super::convert::command::menu;
 use super::convert::{list_picker, stored_prompts, win_command, wire_event};
 use super::editor_copy::{self, EditorCopy};
 use super::link::{Outbound, Peer};
+use super::passed::{asked_by, is_passed};
 use super::port::{CallInbox, LuaPort, PortMessage};
 use super::session::{Mirror, SessionReceiver, Subscribing, named_session};
 use super::session_call::{Outgoing, Reply, SessionCall};
@@ -115,6 +117,8 @@ pub(super) struct Client {
     subscribing: HashMap<RequestId, (Arc<Mirror>, Reply<()>)>,
     /// By session id, with the number of the subscription that feeds it.
     sessions: HashMap<String, (u64, SessionReceiver)>,
+    /// The open requests in lines that the clients of sessions wrote themselves.
+    passed: HashSet<RequestId>,
     /// The session that each of its open requests is about.
     session_requests: HashMap<RequestId, String>,
     /// What a worker that comes back has to hear again, by method.
@@ -237,6 +241,7 @@ impl Client {
             pending: HashMap::new(),
             subscribing: HashMap::new(),
             sessions: HashMap::new(),
+            passed: HashSet::new(),
             session_requests: HashMap::new(),
             kept: BTreeMap::new(),
             resuming: HashMap::new(),
@@ -351,6 +356,7 @@ impl Client {
         let is_due = !(self.pending.is_empty()
             && self.subscribing.is_empty()
             && self.session_requests.is_empty()
+            && self.passed.is_empty()
             && self.saving.is_empty()
             && self.resuming.is_empty());
         let minds = self
@@ -373,6 +379,7 @@ impl Client {
                 .retain(|_, (_, receiver)| !Arc::ptr_eq(&receiver.mirror(), &mirror));
         }
         self.session_requests.clear();
+        self.passed.clear();
         self.resuming.clear();
         self.unsaved
             .extend(self.saving.drain().map(|(_, edit)| edit));
@@ -472,6 +479,7 @@ impl Client {
             .sessions
             .iter()
             .map(|(session, (_, receiver))| {
+                receiver.reconnected(self.link);
                 (session.clone(), receiver.cursor(), receiver.is_held())
             })
             .collect();
@@ -592,9 +600,7 @@ impl Client {
         if bytes <= self.frame_bytes {
             return self.send(line);
         }
-        let limit = self.frame_bytes;
-        let error = format!("{TOO_LARGE}: {bytes} bytes, and the limit is {limit}");
-        let error = RpcError::new(INVALID_REQUEST, error);
+        let error = self.too_large(bytes);
         self.on_response(Response::error(Some(id), error));
     }
 
@@ -666,6 +672,18 @@ impl Client {
                     self.send(line?);
                 }
             }
+            PortMessage::Write {
+                session_id,
+                subscription,
+                link,
+                line,
+            } => {
+                let current = self.sessions.get(&session_id);
+                let is_current = current.is_some_and(|(current, _)| *current == subscription);
+                if is_current && link == self.link {
+                    self.pass_on(line)?;
+                }
+            }
             PortMessage::Respond(line) => self.send(line),
             PortMessage::Unsubscribe {
                 session_id,
@@ -682,6 +700,45 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Sends {line}, which the client of a session wrote.
+    fn pass_on(&mut self, line: String) -> Result<(), CodecError> {
+        #[derive(Deserialize)]
+        struct Asking {
+            id: Option<RequestId>,
+            method: Option<IgnoredAny>,
+        }
+        let asking: Asking = serde_json::from_str(&line)?;
+        let Some(id) = asking.id.filter(|_| asking.method.is_some()) else {
+            self.send(line);
+            return Ok(());
+        };
+        if line.len() <= self.frame_bytes {
+            self.passed.insert(id);
+            self.send(line);
+            return Ok(());
+        }
+        let error = self.too_large(line.len());
+        self.pass_answer(&id, &encode_error(id.clone(), error)?);
+        Ok(())
+    }
+
+    /// Hands the answer {line} to the client that asked for it.
+    fn pass_answer(&mut self, id: &RequestId, line: &str) {
+        self.passed.remove(id);
+        let asker = asked_by(id);
+        let mut sessions = self.sessions.values();
+        if let Some((_, receiver)) = sessions.find(|(subscription, _)| Some(*subscription) == asker)
+        {
+            receiver.pass(line);
+        }
+    }
+
+    fn too_large(&self, bytes: usize) -> RpcError {
+        let limit = self.frame_bytes;
+        let error = format!("{TOO_LARGE}: {bytes} bytes, and the limit is {limit}");
+        RpcError::new(INVALID_REQUEST, error)
     }
 
     fn request(&mut self, request: HostRequest) -> Result<(), CodecError> {
@@ -807,7 +864,14 @@ impl Client {
         match Message::decode(line)? {
             Message::Notification(notification) => {
                 let method = notification.method.clone();
-                match self.on_notification(notification, line.len()) {
+                let session = named_session(&notification.params);
+                let session = session.filter(|_| is_passed(&method)).map(str::to_owned);
+                let handled = self.on_notification(notification, line.len());
+                let session = session.and_then(|session| self.sessions.get(&session));
+                if let Some((_, receiver)) = session {
+                    receiver.pass(line);
+                }
+                match handled {
                     // Without its beginning nothing of a session can be read.
                     Err(error) if method != JOURNAL_START => {
                         tracing::warn!(%error, method, "skipped what the worker told");
@@ -829,7 +893,10 @@ impl Client {
                 }
             }
             Message::Response(response) => {
-                self.on_response(response);
+                match response.id.clone().filter(|id| asked_by(id).is_some()) {
+                    Some(id) => self.pass_answer(&id, line),
+                    None => self.on_response(response),
+                }
                 Ok(())
             }
         }

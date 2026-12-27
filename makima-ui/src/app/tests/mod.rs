@@ -76,7 +76,7 @@ use makima_storage::store::{Store, StoreError, install};
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Weak};
@@ -698,7 +698,12 @@ pub(crate) fn bind_root(app: &mut App, root: AgentRef) {
             permissions: app.fixture.permissions.clone(),
             ..Default::default()
         });
-    let client = smol::block_on(SessionClient::direct(root.id().to_string(), source)).unwrap();
+    let client = smol::block_on(SessionClient::direct_on(
+        root.id().to_string(),
+        source,
+        app.lua_event_handle.clone(),
+    ))
+    .unwrap();
     app.command_palette.connect(client.clone());
     app.login_picker.connect(client.clone());
     app.queue.set_session(client, root.id());
@@ -2007,6 +2012,8 @@ pub(crate) struct Fixture {
     pub(crate) asks: Option<AskFixture>,
     /// Every notice raised, for tests to assert on.
     pub(crate) notices: Vec<Notice>,
+    /// What came of the commands that this client ran.
+    pub(crate) ran: VecDeque<Result<CommandOutcome, String>>,
 }
 
 impl Fixture {
@@ -2023,6 +2030,7 @@ impl Fixture {
             permissions: None,
             asks: None,
             notices: Vec::new(),
+            ran: VecDeque::new(),
         }
     }
 }
@@ -2582,15 +2590,6 @@ fn expand_for_test(app: &App, text: &str) -> String {
         .expect("expander rejected a recognized token")
 }
 
-/// `build_agent_input` reads already-expanded text; this applies the
-/// expansion first so the assertion sees the rewritten message.
-fn queued_msg_with(text: &str, app: &App) -> QueuedMessage {
-    QueuedMessage {
-        text: expand_for_test(app, text),
-        images: vec![],
-    }
-}
-
 struct PromptTurnBehavior;
 
 impl makima_commands::CommandBehavior for PromptTurnBehavior {
@@ -2703,8 +2702,13 @@ struct ParsedCommand {
 
 /// Runs commands as the event loop does.
 impl App {
+    /// What came of the next of the commands that this client ran.
+    pub(crate) fn next_ran(&mut self) -> Option<Result<CommandOutcome, String>> {
+        self.fixture.ran.pop_front()
+    }
+
     fn execute_command(&mut self, command: ParsedCommand) -> Vec<Action> {
-        self.run_command(format!("{} {}", command.name, command.args), Vec::new())
+        self.run_and_hear(format!("{} {}", command.name, command.args), Vec::new())
     }
 
     fn press_enter(&mut self) -> Vec<Action> {
@@ -2717,22 +2721,21 @@ impl App {
         let mut rest = Vec::new();
         for action in actions {
             match action {
-                Action::RunCommand { text, images } => rest.extend(self.run_command(text, images)),
+                Action::RunCommand { text, images } => rest.extend(self.run_and_hear(text, images)),
                 action => rest.push(action),
             }
         }
         rest
     }
 
-    fn run_command(&mut self, text: String, images: Vec<ImageSource>) -> Vec<Action> {
+    fn run_and_hear(&mut self, text: String, images: Vec<ImageSource>) -> Vec<Action> {
         if self.queue.session().is_none() {
             bind_root(self, parked_root());
         }
         let session = self.queue.session().cloned().unwrap();
         let target = self.selected_activation();
-        let shown = (self.status != Status::Streaming).then_some(self.run_id);
-        session.run_command(target, text, images, shown);
-        self.hear_command(&session, |_| false)
+        self.run_command(target.map(|target| target.agent_id), text, images);
+        self.hear_command(&session, |app| !app.runs_command())
     }
 
     /// Takes the news of a command until it is over. One whose handler waits
@@ -2747,15 +2750,22 @@ impl App {
         while !over(self) && quiet_since.elapsed() < COMMAND_IDLE_WINDOW {
             match session.try_next() {
                 Some(news) => {
-                    if self.hear(session, news, &mut actions) {
-                        break;
-                    }
+                    self.hear(session, news, &mut actions);
                     quiet_since = Instant::now();
                 }
+                None if self.hear_lines() => quiet_since = Instant::now(),
                 None => std::thread::yield_now(),
             }
         }
+        self.hear_all(session, &mut actions);
         actions
+    }
+
+    /// All that came by now.
+    fn hear_all(&mut self, session: &SessionClient, actions: &mut Vec<Action>) {
+        while let Some(news) = session.try_next() {
+            self.hear(session, news, actions);
+        }
     }
 
     /// Runs {cmdline} for a plugin, {depth} hops deep.
@@ -2772,24 +2782,13 @@ impl App {
         if running.is_finished() {
             smol::block_on(running)?;
         }
-        while let Some(news) = session.try_next() {
-            self.hear(&session, news, &mut actions);
-        }
+        self.hear_all(&session, &mut actions);
         Ok(actions)
     }
 
-    /// Whether a command that this client ran is over.
-    fn hear(
-        &mut self,
-        session: &SessionClient,
-        news: SessionNews,
-        actions: &mut Vec<Action>,
-    ) -> bool {
+    fn hear(&mut self, session: &SessionClient, news: SessionNews, actions: &mut Vec<Action>) {
         match news {
-            SessionNews::Command(CommandEvent::Ran(outcome)) => {
-                self.show_command_outcome(outcome);
-                return true;
-            }
+            SessionNews::Command(CommandEvent::Ran(outcome)) => self.show_command_outcome(outcome),
             SessionNews::Command(CommandEvent::News(news)) => self.hear_command_news(news),
             SessionNews::Command(CommandEvent::Frontend(request, asked)) => {
                 let answer = self.execute_frontend_request(asked);
@@ -2800,13 +2799,12 @@ impl App {
                 session.answer_frontend(request, answer);
             }
             SessionNews::Agent(envelope) => actions.extend(self.update(Msg::Agent(envelope))),
-            SessionNews::Dropped(prompt) => self.take_back_dropped(prompt),
+            SessionNews::Dropped(prompt) => panic!("nobody sends typed prompts: {prompt:?}"),
             SessionNews::Root(event) => self.handle_actor_event(*event),
             SessionNews::Resumed(running) => self.resume_session(*running),
             SessionNews::Ask(news) => actions.extend(self.update(Msg::Ask(news))),
             SessionNews::Approval(news) => panic!("only the event loop approves plans: {news:?}"),
         }
-        false
     }
 }
 
@@ -2937,6 +2935,7 @@ fn permission_request_event(ask: makima_agent::session::AnswerKey) -> AgentEvent
     }
 }
 
+const SHELL_ID: &str = "shell-1";
 const PERM_TOOL: &str = "bash";
 const PERM_SCOPE: &str = "execute";
 const QUESTION_TEXT: &str = "QUESTIONLINE";

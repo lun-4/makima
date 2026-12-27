@@ -1339,13 +1339,21 @@ fn queued_command_admission_keeps_agent_after_ui_selection_changes() {
     let mut first = first;
     let target = first.app.selected_activation();
     let events = first.handles.events.clone();
-    events.run_command(target, "/admission-race".into(), Vec::new(), None);
+    let target = target.map(|target| target.agent_id);
+    first
+        .app
+        .run_command(target, "/admission-race".into(), Vec::new());
     first.app.active_chat = 1;
     assert_eq!(first.app.selected_activation(), None);
-    while !matches!(
-        smol::block_on(events.next()),
-        Some(SessionNews::Command(CommandEvent::Ran(_)))
-    ) {}
+    while first.app.next_ran().is_none() {
+        assert!(
+            events
+                .try_next()
+                .is_none_or(|news| !matches!(news, SessionNews::Ask(_)))
+        );
+        first.app.hear_lines();
+        thread::yield_now();
+    }
     assert_eq!(*seen.lock().unwrap(), Some(first_id));
     release_runtime(first);
     release_runtime(second);

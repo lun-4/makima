@@ -856,11 +856,22 @@ record! {
 }
 
 record! {
+    /// Of `makima_protocol::input::Admission`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AdmittedAs {
+        pub(crate) presentation: u64,
+        pub(crate) is_starting = "starting": bool,
+    }
+}
+
+record! {
     /// Of `makima_protocol::input::Cancelled`.
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Stopped {
         pub(crate) agent: String,
         pub(crate) outcome: StopOutcome,
+        /// What ended with it, and nobody else hears of.
+        pub(crate) dropped: Vec<Unqueued> = default,
     }
 }
 
@@ -1255,6 +1266,8 @@ pub(crate) struct PromptMeta<'a> {
     pub(crate) agent: Option<&'a str>,
     pub(crate) when: &'a str,
     pub(crate) origin: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shown: Option<u64>,
     pub(crate) draws: bool,
 }
 
@@ -1281,6 +1294,8 @@ pub(crate) struct RunOf<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) agent: Option<&'a str>,
     pub(crate) input: Vec<Content<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shown: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) text_only: bool,
 }
@@ -1727,6 +1742,7 @@ mod tests {
 
     use super::*;
 
+    const PRESENTATION: u64 = 5;
     const MESSAGE: &str = "a \"reason\"\n";
     const NODE: &str = "c1fd";
     const NAME: &str = "déjà 😀";
@@ -2081,7 +2097,8 @@ mod tests {
                 agent: Some(AGENT),
                 when: "join",
                 origin: "user",
-                draws: false,
+                shown: Some(PRESENTATION),
+                draws: true,
             },
         };
         let expected = acp::PromptParams {
@@ -2089,6 +2106,8 @@ mod tests {
             prompt: content(),
             meta: acp::PromptMeta {
                 agent: AGENT.parse().ok(),
+                shown: Some(PRESENTATION),
+                draws: true,
                 ..acp::PromptMeta::default()
             },
         };
@@ -2097,6 +2116,7 @@ mod tests {
             session_id: TOKEN,
             agent: None,
             input: written_content(),
+            shown: Some(PRESENTATION),
             text_only: true,
         };
         let expected = command::CommandRunParams {
@@ -2104,7 +2124,7 @@ mod tests {
             agent: None,
             incarnation: None,
             input: content(),
-            shown: None,
+            shown: Some(PRESENTATION),
             text_only: true,
         };
         assert_written(&run, &expected);
@@ -2290,6 +2310,7 @@ mod tests {
             let expected = Stopped {
                 agent: AGENT.to_owned(),
                 outcome: StopOutcome { fence, refused },
+                dropped: Vec::new(),
             };
             assert_read(&written, expected);
         }

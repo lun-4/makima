@@ -78,17 +78,13 @@ impl From<ShellNewsParams> for ShellEvent {
 #[derive(Default)]
 pub(crate) struct ShellState {
     targets: HashMap<String, AgentId>,
-    id_counter: u64,
     active_ids: HashSet<String>,
 }
 
 impl ShellState {
-    pub(crate) fn reserve_for(&mut self, target: AgentId) -> String {
-        self.id_counter += 1;
-        let id = format!("{SHELL_ID_PREFIX}{}", self.id_counter);
+    pub(crate) fn begins(&mut self, id: String, target: AgentId) {
         self.active_ids.insert(id.clone());
-        self.targets.insert(id.clone(), target);
-        id
+        self.targets.insert(id, target);
     }
 
     pub fn active_ids(&self) -> &HashSet<String> {
@@ -98,15 +94,6 @@ impl ShellState {
     pub fn release_id(&mut self, id: &str) {
         self.active_ids.remove(id);
         self.targets.remove(id);
-    }
-
-    /// The commands that run for {target}.
-    pub fn running(&self, target: AgentId) -> Vec<String> {
-        self.targets
-            .iter()
-            .filter(|(_, owner)| **owner == target)
-            .map(|(id, _)| id.clone())
-            .collect()
     }
 }
 
@@ -214,6 +201,22 @@ fn is_same_row(row: &DisplayMessage, other: &DisplayMessage) -> bool {
 }
 
 impl App {
+    /// The worker runs {command} beside {agent}.
+    pub(super) fn show_shell_command(
+        &mut self,
+        agent: AgentId,
+        id: String,
+        command: String,
+        is_visible: bool,
+    ) {
+        let sigil = if is_visible { "!" } else { "!!" };
+        if let Some(chat) = self.chat_of(agent) {
+            self.chats[chat].show_user_message(format!("{sigil} {command}"), Vec::new());
+        }
+        self.shell.begins(id.clone(), agent);
+        self.handle_shell_event(ShellEvent::Start { id, command });
+    }
+
     pub(crate) fn handle_shell_event(&mut self, event: ShellEvent) {
         let id = match &event {
             ShellEvent::Start { id, .. }

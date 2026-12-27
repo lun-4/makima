@@ -1018,11 +1018,8 @@ fn mixed_list_includes_skills_subagents_and_models() {
 fn submit_expands_subagent_reference_in_place() {
     let (_tmp, app, backend) = completion_app();
     seed_subagents(&backend, "build");
-    let input = app.build_agent_input(&queued_msg_with(
-        "@subagent:research review this package",
-        &app,
-    ));
-    assert_eq!(input.message, "<subagent:research> review this package");
+    let message = expand_for_test(&app, "@subagent:research review this package");
+    assert_eq!(message, "<subagent:research> review this package");
 }
 
 #[test]
@@ -1055,6 +1052,6 @@ fn submit_standalone_model_expands_in_place_no_action() {
 #[test]
 fn unrecognized_references_pass_through_at_submit() {
     let (_tmp, app, _backend) = completion_app();
-    let input = app.build_agent_input(&queued_msg_with("foo@bar @nothing:whatever fix it", &app));
-    assert_eq!(input.message, "foo@bar @nothing:whatever fix it");
+    let message = expand_for_test(&app, "foo@bar @nothing:whatever fix it");
+    assert_eq!(message, "foo@bar @nothing:whatever fix it");
 }

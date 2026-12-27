@@ -112,6 +112,7 @@ impl Route for DirectRoute {
             | PortMessage::Subscribe(_)
             | PortMessage::Session { .. }
             | PortMessage::Answer { .. }
+            | PortMessage::Write { .. }
             | PortMessage::Respond(_)
             | PortMessage::Unsubscribe { .. } => {
                 unreachable!("a direct session or splash has no port messages")
@@ -131,9 +132,10 @@ impl Route for DirectRoute {
     fn subscribe(&self, session_id: String) -> BoxFuture<'_, Result<SessionClient, String>> {
         self.bridge.lock_unpoisoned().meet_sessions();
         let source = self.sessions.source(&session_id);
-        Box::pin(
-            async move { SessionClient::direct(session_id, source.ok_or(UNKNOWN_SESSION)?).await },
-        )
+        let host = LuaPort::direct_on(self.host.clone(), self.sessions.clone());
+        Box::pin(async move {
+            SessionClient::direct_on(session_id, source.ok_or(UNKNOWN_SESSION)?, host).await
+        })
     }
 
     fn show_splash(&self, show: SplashShow) -> Option<SplashFeed> {

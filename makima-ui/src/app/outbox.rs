@@ -1,0 +1,532 @@
+//! What leaves the input boxes, and what became of it. [`Session`] sends, wakes, queues and stops by
+//! the rules that all clients of a session share, and its queue is the one answer to whether
+//! something was sent. This file brings it the lines of the worker, and does what it says to the
+//! fields. The way back into a field is in [`super::late`].
+
+use std::collections::HashMap;
+use std::iter;
+use std::mem;
+use std::time::Instant;
+
+use makima_client::{
+    Around, Composer, Departed, Effect, FieldNews, Message, Notice as Told, Out, Picture, Raw,
+    Screen, Session, Time, Turn, Unsettled, Whereabouts, Why, Word,
+};
+use makima_domain::id::AgentId;
+use makima_lua::{Passed, SessionClient, WORKER_GONE};
+use makima_providers::{ImageMediaType, ImageSource};
+
+use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
+use super::shell::ShellEvent;
+use super::{App, Notice};
+use crate::components::Status;
+use crate::components::input::Submission;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+
+/// What the user is told of a command of theirs that nobody hears of any more.
+const SHELL_LOST: &str =
+    "the connection to the session worker was lost, so this may have happened or not";
+const TAKEN_BACK: &str = "You wrote something else meanwhile";
+
+/// The way of whole lines to the worker and back.
+pub(super) trait Lines: Send {
+    /// The ids of requests are above this one.
+    fn last_id(&self) -> i64;
+    fn write(&self, line: String, link: u64);
+    fn try_next(&self) -> Result<Passed, flume::TryRecvError>;
+    /// For a caller that draws and waited since then.
+    fn next_soon(&self, since: Instant) -> Option<Passed>;
+}
+
+impl Lines for SessionClient {
+    fn last_id(&self) -> i64 {
+        Self::last_id(self)
+    }
+
+    fn write(&self, line: String, link: u64) {
+        self.write_line(line, link);
+    }
+
+    fn try_next(&self) -> Result<Passed, flume::TryRecvError> {
+        self.try_line()
+    }
+
+    fn next_soon(&self, since: Instant) -> Option<Passed> {
+        self.line_soon(since)
+    }
+}
+
+pub(super) struct Outbox {
+    lines: Box<dyn Lines>,
+    session: Session,
+    out: Out,
+    /// The number of the connection.
+    link: u64,
+    is_over: bool,
+    began: Instant,
+    last_number: u64,
+    /// As in [`Session::shows`].
+    shown: Option<u64>,
+    /// The images of messages that are on their way, by the numbers of those.
+    images: HashMap<u64, Vec<ImageSource>>,
+}
+
+impl Outbox {
+    pub(super) fn new(session_id: String, lines: Box<dyn Lines>) -> Self {
+        let screen = Screen {
+            word: Word::Session,
+            is_rich: true,
+            has_milestones: true,
+            appearance: Raw::default(),
+            themes: Vec::new(),
+            own_menus: Vec::new(),
+        };
+        let mut session = Session::new(session_id, &screen).without_fields();
+        session.joins(lines.last_id());
+        Self {
+            lines,
+            session,
+            out: Out::default(),
+            link: 0,
+            is_over: false,
+            began: Instant::now(),
+            last_number: 0,
+            shown: None,
+            images: HashMap::new(),
+        }
+    }
+
+    fn act<T>(&mut self, act: impl FnOnce(&mut Session, &mut Turn<'_>, &mut Composer) -> T) -> T {
+        let millis = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut turn = Turn {
+            now: Time(millis),
+            around: Around::default(),
+            out: &mut self.out,
+        };
+        self.session.shows(self.shown);
+        act(
+            &mut self.session,
+            &mut turn,
+            &mut Composer::new(iter::empty()),
+        )
+    }
+
+    /// Whatever has to be in the draft before the worker acts is written before this.
+    fn flush(&mut self) {
+        for effect in self.out.take() {
+            match effect {
+                Effect::Write(line) => self.lines.write(line, self.link),
+                Effect::Log(text) => tracing::warn!(text, "a line of the worker"),
+                Effect::HangUp | Effect::Answer { .. } | Effect::Sessions { .. } => {}
+            }
+        }
+    }
+
+    fn hear(&mut self, passed: Passed) {
+        match passed {
+            Passed::Line(line) => self.act(|session, turn, composer| {
+                session.hear(turn, composer, line.as_bytes());
+            }),
+            Passed::Lost => self.let_go(),
+            Passed::Back(link) => {
+                self.link = link;
+                self.session.joins(self.lines.last_id());
+            }
+        }
+        self.flush();
+    }
+
+    /// Nobody answers what was asked any more.
+    fn let_go(&mut self) {
+        self.act(|session, turn, composer| session.lost(turn, composer, WORKER_GONE.to_owned()));
+    }
+
+    /// Whether there was anything.
+    fn hear_all(&mut self) -> bool {
+        let mut is_news = false;
+        while !self.is_over {
+            match self.lines.try_next() {
+                Ok(passed) => self.hear(passed),
+                Err(flume::TryRecvError::Empty) => break,
+                Err(flume::TryRecvError::Disconnected) => {
+                    self.is_over = true;
+                    self.let_go();
+                }
+            }
+            is_news = true;
+        }
+        is_news
+    }
+
+    /// Waits a moment at most, until {is_known}.
+    fn wait_until(&mut self, is_known: impl Fn(&Self) -> bool) {
+        let since = Instant::now();
+        self.flush();
+        while !is_known(self) {
+            match self.lines.next_soon(since) {
+                Some(passed) => self.hear(passed),
+                None => {
+                    // It may be over.
+                    self.hear_all();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn whereabouts(&self, number: u64) -> Option<Whereabouts> {
+        let mut unsettled = self.session.unsettled();
+        let found = unsettled.find(|it| it.number == number);
+        found.map(|it| it.whereabouts)
+    }
+
+    /// A number for a message that has these.
+    fn depart(&mut self, images: Vec<ImageSource>) -> u64 {
+        self.last_number += 1;
+        self.images.insert(self.last_number, images);
+        self.last_number
+    }
+
+    /// Everything that is on its way, as it was typed.
+    fn departed(&mut self, chat_of: impl Fn(&str) -> Option<AgentId>) -> Vec<Sent> {
+        let Self {
+            session, images, ..
+        } = self;
+        let unsettled: Vec<Unsettled<'_>> = session.unsettled().collect();
+        images.retain(|number, _| unsettled.iter().any(|it| it.number == *number));
+        let unsettled = unsettled.into_iter().map(|it| Departed {
+            chat: chat_of(it.agent),
+            text: it.text.to_owned(),
+            pictures: images.get(&it.number).cloned().unwrap_or_default(),
+            whereabouts: it.whereabouts,
+        });
+        unsettled.collect()
+    }
+}
+
+fn picture_of(image: &ImageSource) -> Picture {
+    Picture {
+        name: String::new(),
+        media_type: image.media_type.mime().to_owned(),
+        data: image.data.as_ref().to_owned(),
+    }
+}
+
+fn image_of(picture: Picture) -> Option<ImageSource> {
+    let media_type = ImageMediaType::from_mime(&picture.media_type)?;
+    Some(ImageSource::new(media_type, picture.data.into()))
+}
+
+fn typed_of(message: Message) -> Submission {
+    Submission {
+        text: message.text,
+        images: message.pictures.into_iter().filter_map(image_of).collect(),
+    }
+}
+
+/// The name of an agent in lines.
+fn agent_of(agent: &str) -> Option<AgentId> {
+    agent.parse().ok()
+}
+
+impl App {
+    /// Sends what the user wrote to {agent}, and waits for the worker for a moment. Fails if it did
+    /// not go out, and then it is nowhere. If it `is_plain`, nothing in it is a command. Whoever has
+    /// it in a field clears that after this, and [keeps the draft](Self::keep_draft_of).
+    pub(super) fn send(
+        &mut self,
+        agent: AgentId,
+        Submission { text, images }: Submission,
+        is_plain: bool,
+    ) -> Result<(), String> {
+        self.hear_lines();
+        let Some(outbox) = self.outbox() else {
+            return Err(super::CLOSED_AGENT_ERR.to_owned());
+        };
+        let pictures = images.iter().map(picture_of).collect();
+        let number = outbox.depart(images);
+        let message = Message {
+            number,
+            text,
+            pictures,
+        };
+        let agent = agent.to_string();
+        outbox.act(|session, turn, _| session.send(turn, &agent, message, is_plain));
+        outbox.wait_until(|outbox| outbox.whereabouts(number).is_none());
+        let whereabouts = outbox.whereabouts(number);
+        let is_it = |news: &FieldNews| {
+            matches!(news, FieldNews::Back { messages, why: Why::Refused(_) | Why::Lost(_), .. }
+                if messages.iter().any(|message| message.number == number))
+        };
+        let (refused, news): (Vec<_>, Vec<_>) =
+            outbox.out.take_field_news().into_iter().partition(is_it);
+        self.follow_news(news);
+        self.follow_notices();
+        for news in refused {
+            let FieldNews::Back { why, messages, .. } = news else {
+                continue;
+            };
+            debug_assert!(messages.len() == 1, "the others were taken back already");
+            self.tell_departed();
+            return Err(match why {
+                Why::Refused(reason) => reason,
+                _ => WORKER_GONE.to_owned(),
+            });
+        }
+        if whereabouts == Some(Whereabouts::Here)
+            && let Some(client) = &self.session_client
+        {
+            // The user sent it, so the session is no blank one to forget.
+            client.save();
+        }
+        if whereabouts.is_some() {
+            self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
+        }
+        self.tell_departed();
+        Ok(())
+    }
+
+    /// Sends {text}, which no field has.
+    pub(crate) fn submit_text(&mut self, agent: AgentId, text: String) -> Result<(), String> {
+        let images = Vec::new();
+        self.send(agent, Submission { text, images }, true)?;
+        self.keep_draft_of(self.chat_key(agent));
+        Ok(())
+    }
+
+    /// Takes the entry {id} out of the queue of {agent}. One that is to be edited is kept as the draft
+    /// before that, as it is nowhere else once the worker let go of it.
+    pub(super) fn take_out(&mut self, agent: AgentId, id: &str, is_edited: bool) {
+        self.hear_lines();
+        let Some(outbox) = self.outbox() else {
+            return;
+        };
+        let number = is_edited.then(|| outbox.depart(Vec::new()));
+        let agent = agent.to_string();
+        outbox.act(|session, turn, _| session.take_out(turn, &agent, id, number));
+        self.keep_departed();
+        if let Some(outbox) = self.outbox() {
+            outbox.wait_until(|outbox| match number {
+                Some(number) => outbox.whereabouts(number).is_none(),
+                None => !outbox.session.is_taking_out(),
+            });
+        }
+        self.follow_outbox();
+    }
+
+    /// Stops {agent}, and tells whether the worker did or still may.
+    pub(super) fn stop_agent(&mut self, agent: AgentId) -> bool {
+        self.hear_lines();
+        let Some(outbox) = self.outbox() else {
+            return false;
+        };
+        let name = agent.to_string();
+        outbox.act(|session, turn, composer| session.stop(turn, composer, &name));
+        outbox.wait_until(|outbox| !outbox.session.is_stopping(&name));
+        let is_late = outbox.session.is_stopping(&name);
+        let news = outbox.out.take_field_news();
+        let is_stopped =
+            |news: &FieldNews| matches!(news, FieldNews::Stopped { agent, .. } if *agent == name);
+        let is_stopped = news.iter().any(is_stopped);
+        self.follow_news(news);
+        self.follow_outbox();
+        if is_late {
+            self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
+        }
+        is_late || is_stopped
+    }
+
+    fn outbox(&mut self) -> Option<&mut Outbox> {
+        let shown = (self.status != Status::Streaming).then_some(self.run_id);
+        let outbox = self.queue.outbox.as_mut()?;
+        outbox.shown = shown;
+        Some(outbox)
+    }
+
+    /// Takes one more line.
+    pub(crate) fn hear_line(&mut self, passed: Passed) {
+        if let Some(outbox) = self.outbox() {
+            outbox.hear(passed);
+        }
+        self.follow_outbox();
+    }
+
+    /// Goes on with all that the worker said, and tells whether it said anything.
+    pub(crate) fn hear_lines(&mut self) -> bool {
+        let is_news = self.outbox().is_some_and(Outbox::hear_all);
+        if is_news {
+            self.follow_outbox();
+        }
+        is_news
+    }
+
+    /// Does what there is to do after lines came.
+    fn follow_outbox(&mut self) {
+        let Some(outbox) = self.outbox() else {
+            return;
+        };
+        let news = outbox.out.take_field_news();
+        self.follow_news(news);
+        self.follow_notices();
+        self.keep_departed();
+    }
+
+    fn follow_notices(&mut self) {
+        let outbox = self.outbox();
+        let notices = outbox.map(|outbox| outbox.out.take_notices());
+        for Told { text, is_error, .. } in notices.unwrap_or_default() {
+            self.notify(match is_error {
+                true => Notice::error(text),
+                false => Notice::info(text),
+            });
+        }
+    }
+
+    fn follow_news(&mut self, news: Vec<FieldNews>) {
+        for news in news {
+            match news {
+                FieldNews::Back {
+                    agent,
+                    messages,
+                    why,
+                } => self.takes_back(&agent, messages, &why),
+                FieldNews::Admitted {
+                    number,
+                    text,
+                    presentation,
+                    is_starting: true,
+                    ..
+                } => {
+                    let outbox = self.queue.outbox.as_ref();
+                    let images = outbox.and_then(|outbox| outbox.images.get(&number).cloned());
+                    self.record_run_start(presentation);
+                    self.main_chat()
+                        .show_user_message(text, images.unwrap_or_default());
+                }
+                FieldNews::Admitted { .. } => {}
+                FieldNews::Ran { outcome } => match serde_json::from_str(outcome.text()) {
+                    Ok(outcome) => self.show_command_outcome(Ok(outcome)),
+                    Err(error) => tracing::warn!(%error, "the end of a command is unknown"),
+                },
+                FieldNews::Stopped { agent, fence } => {
+                    let agent = agent_of(&agent);
+                    if agent.is_some() && self.selected_agent_id() == agent {
+                        self.stopped(fence);
+                    }
+                }
+                FieldNews::ShellRuns {
+                    id,
+                    agent,
+                    command,
+                    is_visible,
+                } => {
+                    if let Some(agent) = agent_of(&agent) {
+                        self.show_shell_command(agent, id, command, is_visible);
+                    }
+                }
+                FieldNews::ShellLost { id } => self.handle_shell_event(ShellEvent::Done {
+                    id,
+                    output: SHELL_LOST.to_owned(),
+                    is_error: true,
+                }),
+            }
+        }
+    }
+
+    fn takes_back(&mut self, agent: &str, messages: Vec<Message>, why: &Why) {
+        let agent = agent_of(agent);
+        let chat = agent.and_then(|agent| self.chat_key(agent));
+        // Each goes before what is there, but for those that were dropped.
+        let is_behind = *why == Why::Dropped;
+        let messages: Vec<Message> = match is_behind {
+            true => messages,
+            false => messages.into_iter().rev().collect(),
+        };
+        for Submission { text, images } in messages.into_iter().map(typed_of) {
+            match why {
+                Why::Refused(reason) => self.give_back_to(chat, text, images, reason),
+                Why::Lost(_) => self.give_back_to(chat, text, images, WORKER_GONE),
+                Why::Dropped => self.take_back_dropped(chat, Submission { text, images }),
+                Why::Taken if chat == self.loaded_chat && self.input_box.is_empty() => {
+                    self.show_typed(Submission { text, images });
+                }
+                Why::Taken => self.give_back_to(chat, text, images, TAKEN_BACK),
+                Why::Spare => self.put_before(chat, String::new(), images),
+                // The history has it.
+                Why::Failed(reason) => {
+                    self.put_before(chat, String::new(), images);
+                    self.show_command_outcome(Err(reason.clone()));
+                }
+            }
+        }
+    }
+
+    /// The drafts know what is on its way. Gives the chats whose drafts are others by that.
+    fn tell_departed(&mut self) -> Vec<Option<AgentId>> {
+        let main = self.chats[0].agent_id;
+        let Some(outbox) = self.outbox() else {
+            return Vec::new();
+        };
+        let departed = outbox.departed(|agent| agent_of(agent).filter(|_| agent_of(agent) != main));
+        self.drafts.depart(departed).into_iter().collect()
+    }
+
+    /// Keeps every draft that is another one by what is on its way now.
+    pub(super) fn keep_departed(&mut self) {
+        for chat in self.tell_departed() {
+            self.keep_draft_of(chat);
+        }
+        if let Some(outbox) = self.outbox() {
+            outbox.flush();
+        }
+    }
+
+    /// Whether a message is on its way that nobody has answered for.
+    pub(crate) fn is_sending(&self) -> bool {
+        !self.drafts.departed().is_empty()
+    }
+
+    /// Nobody waits for an answer any more. Puts what never reached the worker back in front of what is
+    /// typed, and hands out what may have.
+    pub(super) fn take_back_sent(&mut self) -> Vec<Sent> {
+        self.hear_lines();
+        let sent = self.drafts.departed().to_vec();
+        if let Some(outbox) = self.outbox() {
+            outbox.act(|session, turn, composer| session.forgets(turn, composer));
+            // What it says of them is known.
+            mem::take(&mut outbox.out);
+        }
+        self.drafts.depart(Vec::new());
+        let (unsent, delivered): (Vec<Sent>, Vec<Sent>) = sent
+            .into_iter()
+            .partition(|sent| sent.whereabouts == Whereabouts::Here);
+        for sent in unsent.into_iter().rev() {
+            self.put_before(sent.chat, sent.text, sent.pictures);
+        }
+        delivered
+    }
+
+    /// Runs a command of the user on {agent}, or on none. What comes of it is told later.
+    pub(crate) fn run_command(
+        &mut self,
+        agent: Option<AgentId>,
+        text: String,
+        images: Vec<ImageSource>,
+    ) {
+        let Some(outbox) = self.outbox() else {
+            return;
+        };
+        let pictures = images.iter().map(picture_of).collect();
+        let message = Message {
+            number: outbox.depart(images),
+            text,
+            pictures,
+        };
+        let agent = agent.map(|agent| agent.to_string()).unwrap_or_default();
+        outbox.act(|session, turn, _| session.send(turn, &agent, message, false));
+        outbox.flush();
+        self.follow_outbox();
+    }
+}

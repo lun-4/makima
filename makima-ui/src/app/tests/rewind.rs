@@ -349,7 +349,8 @@ fn a_resend_keeps_the_rows_of_a_running_shell_command() {
     app.chats[0].agent_id = Some(agent);
     app.main_chat().push_user_message(PROMPT);
     app.main_chat().push_user_message(COMMAND);
-    let id = app.shell.reserve_for(agent);
+    let id = SHELL_ID.to_owned();
+    app.shell.begins(id.clone(), agent);
     app.handle_shell_event(ShellEvent::Start {
         id: id.clone(),
         command: "make".into(),
@@ -379,7 +380,8 @@ fn a_redraw_keeps_the_rows_of_a_running_shell_command() {
     app.redraw_session();
     let agent = app.chats[0].agent_id.unwrap();
     app.main_chat().push_user_message(COMMAND);
-    let id = app.shell.reserve_for(agent);
+    let id = SHELL_ID.to_owned();
+    app.shell.begins(id.clone(), agent);
     app.handle_shell_event(ShellEvent::Start {
         id: id.clone(),
         command: "make".into(),

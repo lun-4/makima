@@ -3,13 +3,13 @@
 
 use std::convert::Infallible;
 
-use makima_client::Whereabouts;
-use makima_lua::{CloseReason, Frontend, Leaving, ServedWorker, Unanswered};
+use makima_lua::{CloseReason, Frontend, Leaving, ServedWorker};
+use makima_protocol::acp::SESSION_PROMPT;
 use test_case::test_case;
 
 use super::views::spawn_child_chat;
 use super::*;
-use crate::app::late::Sent;
+use crate::app::outbox::test_support::FarEnd;
 use crate::components::{Action, DisplayRole};
 use crate::event_loop::TAB_STOPPED;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -46,24 +46,21 @@ fn ask(event_loop: &mut EventLoop<'_>, request: SessionRequest) -> UiReply {
     reply.recv().unwrap()
 }
 
-fn send_late(event_loop: &mut EventLoop<'_>, tab: usize) -> flume::Sender<Result<(), String>> {
-    let (reply, late) = Unanswered::late_for_test();
-    let sent = Sent {
-        text: SENT.to_owned(),
-        pictures: Vec::new(),
-        whereabouts: Whereabouts::Here,
-        chat: None,
-    };
+/// Something is on its way to a worker that does not answer.
+fn send_late(event_loop: &mut EventLoop<'_>, tab: usize) -> FarEnd {
     let app = &mut event_loop.sessions[tab].app;
-    app.once_taken(Err(late), sent, |_, _: Result<(), String>| {});
-    reply
+    let far_end = app.far_end();
+    app.submit_text(app.agent_in(None), SENT.to_owned())
+        .unwrap();
+    far_end
 }
 
 #[test]
 fn leaving_waits_a_moment_for_what_was_sent() {
     with_event_loop(|event_loop| {
         assert!(!event_loop.is_still_sending());
-        let reply = send_late(event_loop, 0);
+        let worker = send_late(event_loop, 0);
+        let agent = event_loop.sessions[0].app.agent_in(None);
         assert!(event_loop.is_still_sending());
         let notices = event_loop.sessions[0].app.notices();
         let says = |notice: &Notice| notice.text.contains(STILL_SENDING);
@@ -75,8 +72,8 @@ fn leaving_waits_a_moment_for_what_was_sent() {
         assert!(!event_loop.is_still_sending());
 
         event_loop.leaving_by = None;
-        reply.send(Ok(())).unwrap();
-        assert!(event_loop.sessions[0].app.take_late_answers());
+        worker.admits(worker.asked(SESSION_PROMPT).unwrap(), agent);
+        assert!(event_loop.sessions[0].app.hear_lines());
         assert!(!event_loop.is_still_sending());
     });
 }

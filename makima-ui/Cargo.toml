@@ -57,6 +57,7 @@ windows-sys = { workspace = true }
 test-support = []
 
 [dev-dependencies]
+makima-protocol = { workspace = true }
 fastrand = { workspace = true }
 makima-plugins = { workspace = true }
 makima-storage = { workspace = true, features = ["test-support"] }

@@ -10,7 +10,6 @@ use makima_lua::{
 };
 use tracing::warn;
 
-use crate::app::shell::ShellEvent;
 use crate::app::{App, CLOSED_AGENT_ERR, Notice};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::input::Submission;
@@ -315,29 +314,6 @@ impl EventLoop<'_> {
                 self.run_command(idx, Some(target), text, images);
                 let app = &mut self.sessions[idx].app;
                 app.accept_submission_in(app.chat_key(agent), &submission);
-            }
-            Action::ShellCommand {
-                agent,
-                submission,
-                command,
-                visible,
-            } => {
-                let rt = &mut self.sessions[idx];
-                let Some(target) = agent.filter(|agent| rt.is_live(*agent)) else {
-                    match agent {
-                        Some(agent) => rt.app.notify_not_sent(agent, CLOSED_AGENT_ERR),
-                        None => rt.app.notify(Notice::error(CLOSED_TARGET_ERR)),
-                    }
-                    return;
-                };
-                let id = rt.app.shell.reserve_for(target);
-                rt.app
-                    .accept_shell_command(target, &submission, &command, visible);
-                rt.app.handle_shell_event(ShellEvent::Start {
-                    id: id.clone(),
-                    command: command.clone(),
-                });
-                rt.handles.events.run_shell(target, id, command, visible);
             }
             Action::SubmitPlan(agent) => self.submit_plan(idx, agent),
             Action::RunCommand { text, images } => {

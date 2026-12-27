@@ -42,18 +42,21 @@ pub const MAY_HAVE_ARRIVED: &str =
     "The link broke, and this may have arrived. Look before you send it again.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Picture {
-    pub(crate) name: String,
-    pub(crate) media_type: String,
+pub struct Picture {
+    pub name: String,
+    pub media_type: String,
     /// In base64.
-    pub(crate) data: String,
+    pub data: String,
 }
 
 /// What the user sends at once.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Message {
-    pub(crate) text: String,
-    pub(crate) pictures: Vec<Picture>,
+pub struct Message {
+    /// From a holder that [has the fields](crate::Session::without_fields), who tells its messages apart by
+    /// it. Zero for all others.
+    pub number: u64,
+    pub text: String,
+    pub pictures: Vec<Picture>,
 }
 
 struct Attachment {
@@ -168,7 +171,11 @@ impl Input {
         let caret = written.len();
         self.writing.change(written, caret);
         self.keep();
-        Message { text, pictures }
+        Message {
+            number: 0,
+            text,
+            pictures,
+        }
     }
 }
 
@@ -492,7 +499,7 @@ impl Composer {
         }
         let mut texts = Vec::new();
         let mut attachments = Vec::new();
-        for Message { text, pictures } in messages {
+        for Message { text, pictures, .. } in messages {
             texts.extend(Some(text).filter(|text| !text.is_empty()));
             for picture in pictures {
                 attachments.push(Attachment {
@@ -609,6 +616,7 @@ mod tests {
         Message {
             text: text.to_owned(),
             pictures: vec![picture(PNG)],
+            ..Message::default()
         }
     }
 

@@ -867,17 +867,42 @@ pub(super) fn command_outcome(
     event_loop: &mut EventLoop<'_>,
     idx: usize,
 ) -> Result<CommandOutcome, String> {
+    let deadline = Instant::now() + PUMP_TIMEOUT;
     loop {
-        let event = next_command_event(event_loop, idx);
-        let ran = match &event {
-            CommandEvent::Ran(outcome) => Some(outcome.clone()),
-            CommandEvent::News(_) | CommandEvent::Frontend(..) => None,
-        };
-        event_loop.handle_command(idx, event);
-        if let Some(outcome) = ran {
+        // What the command changed is told after it.
+        event_loop.sessions[idx].app.hear_lines();
+        if let Some(outcome) = event_loop.sessions[idx].app.next_ran() {
             return outcome;
         }
+        if let Some(event) = pump_command(event_loop, idx) {
+            event_loop.handle_command(idx, event);
+        } else {
+            std::thread::yield_now();
+        }
+        assert!(Instant::now() < deadline, "nothing came of the command");
     }
+}
+
+/// Shows what session {idx} was told of its commands by now.
+pub(super) fn show_command_news(event_loop: &mut EventLoop<'_>, idx: usize) {
+    while let Some(event) = pump_command(event_loop, idx) {
+        event_loop.handle_command(idx, event);
+    }
+}
+
+/// Shows all that session {idx} hears up to the next news of its commands.
+fn pump_command(event_loop: &mut EventLoop<'_>, idx: usize) -> Option<CommandEvent> {
+    while let Ok(event) = event_loop.internal_rx.try_recv() {
+        event_loop.handle_internal(event);
+    }
+    event_loop.sessions[idx].app.hear_lines();
+    while let Some(news) = event_loop.sessions[idx].handles.events.try_next() {
+        match news {
+            SessionNews::Command(event) => return Some(event),
+            news => event_loop.handle_wake(Wake::session(idx, news)).unwrap(),
+        }
+    }
+    None
 }
 
 /// The next thing session {idx} hears of its commands, not yet shown.
@@ -885,15 +910,11 @@ pub(super) fn command_outcome(
 pub(super) fn next_command_event(event_loop: &mut EventLoop<'_>, idx: usize) -> CommandEvent {
     let deadline = Instant::now() + PUMP_TIMEOUT;
     loop {
-        while let Ok(event) = event_loop.internal_rx.try_recv() {
-            event_loop.handle_internal(event);
-        }
-        match event_loop.sessions[idx].handles.events.try_next() {
-            Some(SessionNews::Command(event)) => return event,
-            Some(news) => event_loop.handle_wake(Wake::session(idx, news)).unwrap(),
-            None => std::thread::yield_now(),
+        if let Some(event) = pump_command(event_loop, idx) {
+            return event;
         }
         assert!(Instant::now() < deadline, "nothing came of the command");
+        std::thread::yield_now();
     }
 }
 

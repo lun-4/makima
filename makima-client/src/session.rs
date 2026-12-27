@@ -17,7 +17,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    mem,
+    iter, mem,
     time::Duration,
 };
 
@@ -48,7 +48,7 @@ use crate::{
     asks::{self, Asks},
     attention::{Attention, Raised},
     calls::Calls,
-    commands::{self, BLANK, Commands, ModelOf, Search, Wish},
+    commands::{self, BLANK, Commands, ModelOf, Search, Wish, unescaped},
     composer::{
         Composer, MAIN, MAY_HAVE_ARRIVED, MOST_RECALLED, Message, Picture, refuse_pictures,
     },
@@ -60,8 +60,8 @@ use crate::{
     items::Items,
     journal::{Cursor, Journal},
     live::Lives,
-    out::{Effect, Go, Notice, Out, Reply, json, read},
-    queue::{Queue, Way},
+    out::{Effect, FieldNews, Go, Notice, Out, Reply, Why, json, read},
+    queue::{Queue, Unsettled, Waits, Way},
     setup::Setups,
     surfaces::{Surfaces, Todo, Wanted},
     tasks::{Known, Tasks},
@@ -69,12 +69,12 @@ use crate::{
     values::{QuestionId, Raw},
     view::{Agent, SessionLink, SessionPart},
     wire::{
-        Admission, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf, CommandList,
-        CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content, Entry,
-        Expansion, Failure, Happened, Headers, History, HistoryOf, PathCompletion, PromptMeta,
-        PromptOf, Prompted, Redrawn, References, ReplayStart, RunOf, SavedUpTo, SessionNews,
-        ShellNews, ShellReport, Standing, Stopped, Subscribed, UnqueueOf, Unqueued, Walked,
-        Workplace, WriterName,
+        Admission, AdmittedAs, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf,
+        CommandList, CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content,
+        Entry, Expansion, Failure, Happened, Headers, History, HistoryOf, PathCompletion,
+        PromptMeta, PromptOf, Prompted, Queueing, Redrawn, References, ReplayStart, RunOf,
+        SavedUpTo, SessionNews, ShellNews, ShellReport, Standing, Stopped, Subscribed, UnqueueOf,
+        Unqueued, Walked, Workplace, WriterName,
     },
     writers::Writer,
 };
@@ -266,6 +266,11 @@ pub struct Cells {
 pub struct Session {
     id: String,
     word: Word,
+    /// See [`Self::without_fields`].
+    has_fields: bool,
+    /// The last run that the holder shows, if none goes on there. As
+    /// `makima_protocol::acp::PromptMeta::shown`.
+    shown: Option<u64>,
     /// No agent goes on by itself while its holder waits for something.
     is_held: bool,
     appearance: Raw,
@@ -313,6 +318,8 @@ impl Session {
         let dialogs = Dialogs::new(&id, screen.is_rich, screen.word);
         Self {
             word: screen.word,
+            has_fields: false,
+            shown: None,
             is_held: false,
             id,
             appearance: screen.appearance.clone(),
@@ -344,6 +351,22 @@ impl Session {
             configuring: Vec::new(),
             told: Told::default(),
         }
+    }
+
+    /// For a holder that has the fields of the user itself, with their drafts and the history. So messages
+    /// come with [`Self::send`], and what comes back goes out as [`FieldNews`].
+    #[must_use]
+    pub fn without_fields(self) -> Self {
+        Self {
+            has_fields: true,
+            ..self
+        }
+    }
+
+    /// Which run its holder showed last, if none goes on there. What is sent then may start one, and the
+    /// holder draws the message itself.
+    pub fn shows(&mut self, last_run: Option<u64>) {
+        self.shown = last_run;
     }
 
     /// On a new screen, after it was left and its link stayed.
@@ -408,11 +431,17 @@ impl Session {
         self.dialogs.is_logging_in()
     }
 
-    /// What no worker confirmed yet: the agent as in [`Composer::take_drafts`], the text, and whether
-    /// the message has pictures.
-    pub fn unsettled(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+    /// What no worker confirmed yet, with the agent as in [`Composer::take_drafts`]. Whoever [has the
+    /// fields](Self::without_fields) gets its id.
+    pub fn unsettled(&self) -> impl Iterator<Item = Unsettled<'_>> {
         let unsettled = self.queue.unsettled();
-        unsettled.map(|(agent, text, has_pictures)| (self.draft_of(agent), text, has_pictures))
+        unsettled.map(|unsettled| match self.has_fields {
+            true => unsettled,
+            false => Unsettled {
+                agent: self.draft_of(unsettled.agent),
+                ..unsettled
+            },
+        })
     }
 
     /// The agent on screen, once one is known.
@@ -572,6 +601,9 @@ impl Session {
         }
         for (id, _) in mem::take(&mut self.shells) {
             self.end_shell(&id, SHELL_LOST.to_owned(), true);
+            if self.has_fields {
+                turn.out.field_news(FieldNews::ShellLost { id });
+            }
         }
         self.lives.lost();
         self.journal.lost();
@@ -589,10 +621,8 @@ impl Session {
             messages.entry(agent).or_default().push(message);
         }
         for (agent, messages) in messages {
-            if returned.may_have_arrived {
-                self.tell_of(turn, &agent, MAY_HAVE_ARRIVED, true);
-            }
-            composer.take_back(self.draft_of(&agent), messages);
+            let why = Why::Lost(returned.may_have_arrived);
+            self.comes_back(turn, composer, &agent, messages, why);
         }
         if returned.lacks_pictures {
             self.tell(turn, LACKS_PICTURES.to_owned(), true);
@@ -604,6 +634,14 @@ impl Session {
         self.connection = None;
         self.let_go(turn, composer);
         self.away(turn.now, reason);
+    }
+
+    /// The holder waits for nothing that was asked any more, and the link stays.
+    pub fn forgets(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        if let Some(connection) = &mut self.connection {
+            *connection = Connection::after(connection.last_id());
+        }
+        self.void(turn, composer);
     }
 
     /// Ends the link, for this reason.
@@ -639,6 +677,14 @@ impl Session {
         };
         self.ask(turn, &Call::new(SUBSCRIBE, &params), About::Subscribe);
         self.step = Step::Subscribing;
+    }
+
+    /// The holder follows the session already, over a connection that has other things on it too. It
+    /// brings what is about the session from here on, and answers with a number above `last_id`.
+    pub fn joins(&mut self, last_id: i64) {
+        self.connection = Some(Connection::after(last_id));
+        self.step = Step::Ready;
+        self.lost = None;
     }
 
     /// Whether agents wait for the user from here on, also over the next link. It can be said before
@@ -891,15 +937,32 @@ impl Session {
             SESSION_ADMITTED => {
                 // A refused one is answered with an error, and that gives it back.
                 if let Some(Admission { request, outcome }) = read(out, method, params)
-                    && outcome.admitted.is_some()
+                    && let Some(admitted) = outcome.admitted
                     && let Ok(request) = request.text().parse()
                 {
+                    if self.has_fields
+                        && let Some((agent, number, text)) = self.queue.sent(request)
+                        && let Some(admitted) = read::<AdmittedAs>(out, method, &admitted)
+                    {
+                        out.field_news(FieldNews::Admitted {
+                            agent: agent.to_owned(),
+                            number,
+                            text: text.to_owned(),
+                            presentation: admitted.presentation,
+                            is_starting: admitted.is_starting,
+                        });
+                    }
                     self.queue.confirmed(request);
                 }
             }
             SESSION_CANCELLED => {
-                if let Some(Stopped { agent, outcome }) = read(out, method, params) {
-                    self.stopping.remove(&agent);
+                if let Some(Stopped {
+                    agent,
+                    outcome,
+                    dropped,
+                }) = read(out, method, params)
+                {
+                    let is_own = self.stopping.remove(&agent);
                     self.stopped_by.take_if(|_| self.stopping.is_empty());
                     if let Some(fence) = outcome.fence {
                         self.lives.stopped(&agent, fence);
@@ -908,6 +971,14 @@ impl Session {
                     }
                     if let Some(reason) = outcome.refused {
                         out.notice(reason, true);
+                    }
+                    if self.has_fields && is_own {
+                        if let Some(fence) = outcome.fence {
+                            let agent = agent.clone();
+                            out.field_news(FieldNews::Stopped { agent, fence });
+                        }
+                        let messages = dropped.into_iter().filter_map(message_of).collect();
+                        self.comes_back(turn, composer, &agent, messages, Why::Dropped);
                     }
                 }
             }
@@ -1067,8 +1138,10 @@ impl Session {
                 }
                 Do::Tell(call) => self.notify(turn, &call),
                 Do::Draft { agent, text } => {
-                    let pictures = Vec::new();
-                    let prompt = Message { text, pictures };
+                    let prompt = Message {
+                        text,
+                        ..Message::default()
+                    };
                     composer.take_back(self.draft_of(&agent), vec![prompt]);
                 }
                 Do::Plan { agent, path, text } => self.journal.show_plan(&agent, path, text),
@@ -1268,8 +1341,7 @@ impl Session {
                 if !result.is_some_and(|result| result.meta.is_dropped) {
                     self.queue.answered(request);
                 } else if let Some(message) = self.queue.dropped(request) {
-                    composer.take_back(self.draft_of(&agent), vec![message]);
-                    self.tell_of(turn, &agent, DROPPED, false);
+                    self.comes_back(turn, composer, &agent, vec![message], Why::Dropped);
                 }
             }
             (About::Prompt { agent }, Err(failure)) => match self.queue.answered(request) {
@@ -1279,9 +1351,21 @@ impl Session {
             },
             (About::Run { .. }, Ok(outcome)) => {
                 self.queue.answered(request);
-                if let Some(outcome) = read(turn.out, COMMANDS_RUN, &outcome) {
+                if self.has_fields {
+                    turn.out.field_news(FieldNews::Ran { outcome });
+                } else if let Some(outcome) = read(turn.out, COMMANDS_RUN, &outcome) {
                     self.ran(turn, outcome);
                 }
+            }
+            (About::Run { agent, .. }, Err(failure)) if self.has_fields => {
+                let message = self.queue.dropped(request).unwrap_or_default();
+                let why = Why::Failed(failure.message);
+                let messages = vec![message];
+                turn.out.field_news(FieldNews::Back {
+                    agent,
+                    messages,
+                    why,
+                });
             }
             (About::Run { agent, is_known }, Err(failure)) => {
                 if let Some(mut message) = self.queue.dropped(request) {
@@ -1392,7 +1476,36 @@ impl Session {
             }
         };
         let (agent, messages) = self.queue.removed(request, found);
-        composer.take_back(self.draft_of(&agent), messages);
+        self.comes_back(turn, composer, &agent, messages, Why::Taken);
+    }
+
+    /// The user has them again, before what was written to that agent since.
+    fn comes_back(
+        &self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        agent: &str,
+        messages: Vec<Message>,
+        why: Why,
+    ) {
+        if messages.is_empty() {
+            return;
+        }
+        if self.has_fields {
+            let agent = agent.to_owned();
+            return turn.out.field_news(FieldNews::Back {
+                agent,
+                messages,
+                why,
+            });
+        }
+        composer.take_back(self.draft_of(agent), messages);
+        match why {
+            Why::Refused(reason) | Why::Failed(reason) => self.tell_of(turn, agent, &reason, true),
+            Why::Lost(true) => self.tell_of(turn, agent, MAY_HAVE_ARRIVED, true),
+            Why::Dropped => self.tell_of(turn, agent, DROPPED, false),
+            Why::Lost(false) | Why::Taken | Why::Spare => {}
+        }
     }
 
     fn give_back(
@@ -1403,8 +1516,8 @@ impl Session {
         message: Message,
         failure: &Failure,
     ) {
-        composer.take_back(self.draft_of(agent), vec![message]);
-        self.tell_of(turn, agent, &failure.message, true);
+        let why = Why::Refused(failure.message.clone());
+        self.comes_back(turn, composer, agent, vec![message], why);
     }
 
     fn found(
@@ -1686,7 +1799,7 @@ impl Session {
                 let message = composer.send(turn.out, self.barred().as_deref());
                 if let Some(message) = message {
                     let agent = self.agent().unwrap_or_default();
-                    self.send(turn, composer, agent, message);
+                    self.goes_out(turn, composer, agent, message);
                 }
             }
             ComposeAction::Unhold => composer.unhold(),
@@ -1748,13 +1861,29 @@ impl Session {
             if message != Message::default() {
                 let main = self.journal.root().filter(|_| agent == MAIN);
                 let agent = main.map_or(agent.clone(), str::to_owned);
-                self.send(turn, composer, agent, message);
+                self.goes_out(turn, composer, agent, message);
             }
         }
     }
 
+    /// Sends what the user wrote to this agent, from a holder that [has the fields](Self::without_fields).
+    /// If it `is_plain`, nothing in it is a command.
+    pub fn send(&mut self, turn: &mut Turn<'_>, agent: &str, message: Message, is_plain: bool) {
+        let composer = &mut Composer::new(iter::empty());
+        match self.barred() {
+            Some(reason) => {
+                self.comes_back(turn, composer, agent, vec![message], Why::Refused(reason));
+            }
+            None if is_plain => {
+                let text = message.text.clone();
+                self.goes_to_agent(turn, agent.to_owned(), message, &text);
+            }
+            None => self.goes_out(turn, composer, agent.to_owned(), message),
+        }
+    }
+
     /// Only over a link that is [ready](Step::Ready).
-    fn send(
+    fn goes_out(
         &mut self,
         turn: &mut Turn<'_>,
         composer: &mut Composer,
@@ -1768,19 +1897,10 @@ impl Session {
             self.run_shell(turn, composer, agent, message, (command, is_visible));
         } else if Commands::is_command(&text) {
             self.run_command(turn, agent, message);
-        } else if has_references(&text) {
-            let about = About::Expand {
-                agent: agent.clone(),
-            };
-            let expand = ExpandParams { text: text.clone() };
-            let request = self.ask(turn, &Call::new(REFERENCES_EXPAND, &expand), about);
-            if let Some(request) = request {
-                self.queue.sends(request, agent, message, Way::Expanding);
-            }
         } else {
-            self.prompt(turn, agent, message, &text);
+            self.goes_to_agent(turn, agent, message, unescaped(&text));
         }
-        if composer.remember(&text) {
+        if !self.has_fields && composer.remember(&text) {
             let push = HistoryOf::PushInputHistory {
                 entry: &text,
                 limit: MOST_RECALLED,
@@ -1788,6 +1908,22 @@ impl Session {
             self.ask(turn, &Call::new(STATE_SET, &push), About::Alive);
             // Other clients add to it too.
             self.ask_history(turn);
+        }
+    }
+
+    /// `text` is what it reads as, before plugins replace the references in it. What is sent before it
+    /// goes first.
+    fn goes_to_agent(&mut self, turn: &mut Turn<'_>, agent: String, message: Message, text: &str) {
+        if !has_references(text) && !self.queue.has_unsent(&agent) {
+            return self.prompt(turn, agent, message, text);
+        }
+        let about = About::Expand {
+            agent: agent.clone(),
+        };
+        let text = text.to_owned();
+        let expand = Call::new(REFERENCES_EXPAND, &ExpandParams { text });
+        if let Some(request) = self.ask(turn, &expand, about) {
+            self.queue.sends(request, agent, message, Way::Expanding);
         }
     }
 
@@ -1807,11 +1943,13 @@ impl Session {
         }
         // They are for the next message.
         if !message.pictures.is_empty() {
-            let text = String::new();
-            let pictures = message.pictures;
-            composer.take_back(self.draft_of(&agent), vec![Message { text, pictures }]);
+            let spare = Message {
+                text: String::new(),
+                ..message
+            };
+            self.comes_back(turn, composer, &agent, vec![spare], Why::Spare);
         }
-        if command == "cd" || command.starts_with("cd ") {
+        if !self.has_fields && (command == "cd" || command.starts_with("cd ")) {
             turn.out.notice(ONLY_CD.to_owned(), false);
         }
         self.last_shell += 1;
@@ -1827,6 +1965,14 @@ impl Session {
         let said = format!("{} {command}", if is_visible { "!" } else { "!!" });
         let input = format!("{{\"command\":{}}}", json(&command));
         let input = from_str(&input).unwrap_or_default();
+        if self.has_fields {
+            turn.out.field_news(FieldNews::ShellRuns {
+                id: id.clone(),
+                agent: agent.clone(),
+                command: command.to_owned(),
+                is_visible,
+            });
+        }
         self.journal.run_shell(&agent, id.clone(), said, input);
         self.calls.shell_started(&id, command);
         self.shells.insert(id, agent);
@@ -1847,6 +1993,7 @@ impl Session {
             session_id: &self.id,
             agent: Some(agent.as_str()).filter(|agent| !agent.is_empty()),
             input: content(&message.pictures, &message.text),
+            shown: self.shown,
             text_only: !self.surfaces.shows_windows(),
         };
         let run = Call::new(COMMANDS_RUN, &run);
@@ -1896,7 +2043,8 @@ impl Session {
                 agent: named.filter(|agent| self.journal.root() != Some(agent)),
                 when: JOIN,
                 origin: USER,
-                draws: false,
+                shown: self.shown,
+                draws: self.shown.is_some(),
             },
         };
         let prompt = Call::new(SESSION_PROMPT, &prompt);
@@ -1914,18 +2062,46 @@ impl Session {
             return turn.out.notice(reason, true);
         }
         let agent = self.agent().unwrap_or_default();
-        let Some((id, waits)) = self.queue.entry(&agent, id) else {
+        self.take_out(turn, &agent, id, is_edited.then_some(0));
+    }
+
+    /// Takes this entry out of the queue of an agent. With a [number](Message::number) the user gets it
+    /// back.
+    pub fn take_out(&mut self, turn: &mut Turn<'_>, agent: &str, id: &str, edited_as: Option<u64>) {
+        let Some((id, waits)) = self.queue.entry(agent, id) else {
             return turn.out.notice(RAN_ALREADY.to_owned(), false);
         };
-        let about = if is_edited {
-            About::Edit
-        } else {
-            About::Delete
+        let about = match edited_as {
+            Some(_) => About::Edit,
+            None => About::Delete,
         };
-        match self.remove(turn, &agent, &id, about) {
-            Some(request) if is_edited => self.queue.takes_back(&agent, vec![(request, waits)]),
-            _ => self.queue.taken_out(&agent, &waits),
+        match (self.remove(turn, agent, &id, about), edited_as) {
+            (Some(request), Some(number)) => {
+                let waits = Waits { number, ..waits };
+                self.queue.takes_back(agent, vec![(request, waits)]);
+            }
+            _ => self.queue.taken_out(agent, &waits),
         }
+    }
+
+    /// Whether the worker did not say yet what became of something that was taken out of a queue.
+    #[must_use]
+    pub fn is_taking_out(&self) -> bool {
+        let is_it = |about: &About| matches!(about, About::Delete | About::Edit);
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| connection.waits_for(is_it))
+    }
+
+    /// Whether a command that is not in the list of commands runs.
+    #[must_use]
+    pub fn has_commands(&self) -> bool {
+        self.queue.has_commands()
+    }
+
+    /// Whether the user stopped this agent, and the worker did not say yet what came of it.
+    #[must_use]
+    pub fn is_stopping(&self, agent: &str) -> bool {
+        self.stopping.contains(agent)
     }
 
     fn remove(&mut self, turn: &mut Turn<'_>, agent: &str, id: &Raw, about: About) -> Option<i64> {
@@ -1938,8 +2114,9 @@ impl Session {
         self.ask(turn, &call, about)
     }
 
-    /// Whatever waits would end with the turn, and nobody would have it.
-    fn stop(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, agent: &str) {
+    /// Whatever waits would end with the turn, and nobody would have it. A holder that has the fields
+    /// hears of it when the worker threw it away.
+    pub fn stop(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, agent: &str) {
         if let Some(reason) = self.barred() {
             return turn.out.notice(reason, true);
         }
@@ -1960,14 +2137,21 @@ impl Session {
             self.end_shell(&id, SHELL_STOPPED.to_owned(), true);
         }
         let mut asked = Vec::new();
-        for (id, waits) in self.queue.messages(agent) {
+        let waiting = match self.has_fields {
+            true => Vec::new(),
+            false => self.queue.messages(agent),
+        };
+        for (id, waits) in waiting {
             let request = self.remove(turn, agent, &id, About::Stop);
             asked.extend(request.map(|request| (request, waits)));
         }
-        let draft = self.draft_of(agent);
-        composer.stops(draft);
+        composer.stops(self.draft_of(agent));
         let messages = self.queue.stops(agent, asked);
-        composer.take_back(draft, messages);
+        let why = match self.has_fields {
+            true => Why::Dropped,
+            false => Why::Taken,
+        };
+        self.comes_back(turn, composer, agent, messages, why);
         let cancel = CancelOf {
             session_id: &self.id,
             meta: CancelMeta {
@@ -2138,6 +2322,18 @@ fn content<'a>(pictures: &'a [Picture], text: &'a str) -> Vec<Content<'a>> {
     });
     let written = (!text.is_empty()).then_some(Content::Text { text });
     pictures.chain(written).collect()
+}
+
+/// One that ended with a stop.
+fn message_of(dropped: Unqueued) -> Option<Message> {
+    match from_str(dropped.removed?.text()) {
+        Ok(Queueing::Message { text, .. }) => Some(Message {
+            number: 0,
+            text,
+            pictures: pictures(dropped.images),
+        }),
+        Ok(Queueing::Compaction { .. } | Queueing::Unknown) | Err(_) => None,
+    }
 }
 
 /// Those of a message that came out of the queue, which has no names for them.

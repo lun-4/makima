@@ -2334,7 +2334,8 @@ fn shell_output_renders_in_original_agent_after_focus_switch() {
     const OUTPUT: &str = "shell output after focus switch";
     let mut app = app_with_active_subagent();
     let target = app.selected_agent_id().unwrap();
-    let id = app.shell.reserve_for(target);
+    let id = SHELL_ID.to_owned();
+    app.shell.begins(id.clone(), target);
     app.active_chat = 0;
     app.handle_shell_event(crate::app::shell::ShellEvent::Start {
         id: id.clone(),

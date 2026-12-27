@@ -6,17 +6,12 @@ use std::time::Instant;
 use makima_agent::AgentId;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::recovery::continuation_notice;
-use makima_client::Whereabouts;
 use makima_domain::id::MakimaId;
-use makima_lua::{
-    Admission, AgentLifecycle, InputState, Interrupted, Prompt, PromptWhen, SessionClient,
-    ShownConfig, TurnStatus, UiReply, Unanswered, activation,
-};
+use makima_lua::{AgentLifecycle, InputState, Interrupted, ShownConfig, UiReply, activation};
 use tracing::warn;
 
 use crate::agent::RuntimeChannels;
-use crate::app::late::Sent;
-use crate::app::{App, EMPTY_PROMPT_ERR, Msg, Notice, Phase, SubmitOutcome};
+use crate::app::{App, EMPTY_PROMPT_ERR, Msg, Notice, Phase, SubmitOutcome, takes_input_now};
 use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
 
@@ -196,24 +191,7 @@ impl SessionRuntime {
             .root_input()
             .filter(|input| input.lifecycle == AgentLifecycle::Live)
             .ok_or(NOT_LIVE_ERR)?;
-        let (events, agent) = (self.handles.events.clone(), root.agent);
-        match self.app.lua_event_handle.expand_references(&text) {
-            Ok(text) => {
-                // One that was sent before this waited for the same worker, and goes first.
-                self.app.take_late_answers();
-                submit(&mut self.app, &events, agent, text)?;
-            }
-            Err(Unanswered::Refused(error)) => return Err(error),
-            late => {
-                let sent = sent(text.clone(), Whereabouts::Here);
-                self.app.once_taken(late, sent, move |app, expanded| {
-                    let sent = expanded.and_then(|text| submit(app, &events, agent, text));
-                    if let Err(error) = sent {
-                        app.give_back(text, Vec::new(), &error);
-                    }
-                });
-            }
-        }
+        self.app.submit_text(root.agent, text)?;
         self.reset_run_notifications();
         Ok(if takes_input_now(&root) {
             SubmitOutcome::Started
@@ -307,62 +285,6 @@ impl SessionRuntime {
             && SessionStatus::of(&self.app) == SessionStatus::Idle
             && self.root_is_free()
     }
-}
-
-/// Prompts {agent}. The run is drawn from its events, like any this client did
-/// not type.
-fn prompt(
-    events: &SessionClient,
-    agent: AgentId,
-    text: String,
-) -> Result<Admission, Unanswered<Admission>> {
-    events.prompt(Prompt {
-        agent,
-        incarnation: None,
-        text,
-        images: Vec::new(),
-        mcp_prompt: None,
-        when: PromptWhen::Join,
-        shown: None,
-        draws: false,
-    })
-}
-
-fn sent(text: String, whereabouts: Whereabouts) -> Sent {
-    Sent {
-        text,
-        pictures: Vec::new(),
-        whereabouts,
-        chat: None,
-    }
-}
-
-/// Fails for a prompt that was refused, and gives it back to the user when that
-/// comes late.
-fn submit(
-    app: &mut App,
-    events: &SessionClient,
-    agent: AgentId,
-    text: String,
-) -> Result<(), String> {
-    let admission = prompt(events, agent, text.clone());
-    if let Err(Unanswered::Refused(error)) = admission {
-        return Err(error);
-    }
-    app.once_taken(
-        admission,
-        sent(text.clone(), Whereabouts::WithWorker),
-        |app, admission| {
-            if let Err(error) = admission {
-                app.give_back(text, Vec::new(), &error);
-            }
-        },
-    );
-    Ok(())
-}
-
-fn takes_input_now(input: &InputState) -> bool {
-    input.status == TurnStatus::Idle && input.queue.is_empty() && !input.held
 }
 
 pub(super) fn tick_session(app: &mut App, focused: bool, now: Instant) -> (Dirty, Vec<Action>) {

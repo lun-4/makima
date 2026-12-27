@@ -1,0 +1,159 @@
+use std::time::Instant;
+
+use makima_domain::id::AgentId;
+use makima_lua::Passed;
+use makima_protocol::method::{QUEUE_REMOVE, SESSION_ADMITTED, SESSION_INPUT};
+use makima_providers::ImageSource;
+use serde_json::{Value, json};
+
+use super::{Lines, Outbox};
+use crate::app::App;
+use crate::components::input::Submission;
+
+const REFUSED_CODE: i64 = -32_000;
+const PRESENTATION: u64 = 1;
+
+/// The worker's end of an outbox, played by a test. Nothing is answered before the test does it.
+pub(crate) struct FarEnd {
+    written: flume::Receiver<(String, u64)>,
+    passed: flume::Sender<Passed>,
+    link: u64,
+}
+
+struct NearEnd {
+    written: flume::Sender<(String, u64)>,
+    passed: flume::Receiver<Passed>,
+}
+
+impl Lines for NearEnd {
+    fn last_id(&self) -> i64 {
+        0
+    }
+
+    fn write(&self, line: String, link: u64) {
+        let _ = self.written.send((line, link));
+    }
+
+    fn try_next(&self) -> Result<Passed, flume::TryRecvError> {
+        self.passed.try_recv()
+    }
+
+    fn next_soon(&self, _: Instant) -> Option<Passed> {
+        self.passed.try_recv().ok()
+    }
+}
+
+fn blocks(images: &[ImageSource]) -> Vec<Value> {
+    let blocks = images.iter().map(|image| {
+        json!({ "type": "image", "data": &*image.data, "mimeType": image.media_type.mime() })
+    });
+    blocks.collect()
+}
+
+impl App {
+    /// From now on a test answers what this client sends.
+    pub(crate) fn far_end(&mut self) -> FarEnd {
+        let (written, asked) = flume::unbounded();
+        let (passed, heard) = flume::unbounded();
+        let near = NearEnd {
+            written,
+            passed: heard,
+        };
+        let id = self.state.projection.id.to_string();
+        self.queue.outbox = Some(Outbox::new(id, Box::new(near)));
+        FarEnd {
+            written: asked,
+            passed,
+            link: 0,
+        }
+    }
+
+    pub(crate) fn runs_command(&self) -> bool {
+        let outbox = self.queue.outbox.as_ref();
+        outbox.is_some_and(|outbox| outbox.session.has_commands())
+    }
+
+    /// The agent of a chat.
+    pub(crate) fn agent_in(&self, chat: Option<AgentId>) -> AgentId {
+        chat.or(self.chats[0].agent_id).expect("the root is known")
+    }
+}
+
+impl FarEnd {
+    /// The newest request of this kind, and nothing before it is looked at again.
+    pub(crate) fn asked(&self, method: &str) -> Option<i64> {
+        let lines = self
+            .written
+            .try_iter()
+            .filter(|(_, link)| *link == self.link);
+        let asked = lines.filter_map(|(line, _)| {
+            let line: Value = serde_json::from_str(&line).unwrap();
+            (line["method"] == method).then(|| line["id"].as_i64())?
+        });
+        asked.last()
+    }
+
+    fn says(&self, line: &Value) {
+        let _ = self.passed.send(Passed::Line(line.to_string()));
+    }
+
+    pub(crate) fn answers(&self, request: i64, result: &Value) {
+        self.says(&json!({ "jsonrpc": "2.0", "id": request, "result": result }));
+    }
+
+    pub(crate) fn refuses(&self, request: i64, reason: &str) {
+        let error = json!({ "code": REFUSED_CODE, "message": reason });
+        self.says(&json!({ "jsonrpc": "2.0", "id": request, "error": error }));
+    }
+
+    fn tells(&self, method: &str, params: &Value) {
+        self.says(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    pub(crate) fn admits(&self, request: i64, agent: AgentId) {
+        let admission = json!({ "presentation": PRESENTATION, "starting": false });
+        let outcome = json!({ "admitted": admission });
+        let admitted = json!({ "request": request, "agent": agent, "outcome": outcome });
+        self.tells(SESSION_ADMITTED, &admitted);
+    }
+
+    /// The agent was stopped before it took a message.
+    pub(crate) fn drops(&self, request: i64) {
+        let meta = json!({ "dropped": true });
+        self.answers(
+            request,
+            &json!({ "stopReason": "cancelled", "_meta": meta }),
+        );
+    }
+
+    /// Only {text} waits for {agent}, under this id.
+    pub(crate) fn queues(&self, agent: AgentId, id: u64, text: &str) {
+        let entry = json!({ "id": { "submission": id }, "type": "message", "text": text });
+        self.tells(
+            SESSION_INPUT,
+            &json!({ "agent": agent, "status": "running", "presentation": PRESENTATION, "queue": [entry] }),
+        );
+    }
+
+    /// The answer to whoever takes this out of the queue, if it was still there.
+    pub(crate) fn gives_back(&self, request: i64, removed: Option<&Submission>) {
+        let result = removed.map_or_else(
+            || json!({}),
+            |Submission { text, images }| {
+                let entry = json!({ "id": { "submission": 1 }, "type": "message", "text": text });
+                json!({ "removed": entry, "images": blocks(images) })
+            },
+        );
+        self.answers(request, &result);
+    }
+
+    pub(crate) fn asked_to_give_back(&self) -> Option<i64> {
+        self.asked(QUEUE_REMOVE)
+    }
+
+    pub(crate) fn breaks(&mut self) {
+        let _ = self.passed.send(Passed::Lost);
+        self.link += 1;
+        let _ = self.passed.send(Passed::Back(self.link));
+    }
+}

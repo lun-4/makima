@@ -283,10 +283,13 @@ impl App {
             return Vec::new();
         }
         self.take_late_answers();
+        self.hear_lines();
         let _ = self.poll_image_paste();
         self.attach_parked_images();
         let departed = self.drafts.departed();
-        let unsent = departed.filter(|sent| sent.whereabouts == Whereabouts::Here);
+        let unsent = departed
+            .iter()
+            .filter(|sent| sent.whereabouts == Whereabouts::Here);
         let unsent = unsent.map(|sent| sent.text.as_str());
         let unsent = unsent.collect::<Vec<_>>().join("\n");
         let mut told: Vec<String> = self.take_back_sent().into_iter().map(maybe_sent).collect();
@@ -424,15 +427,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::mem;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use makima_agent::journal::Draft;
-    use makima_domain::LockExt;
     use makima_domain::id::AgentId;
-    use makima_lua::{DroppedPrompt, Removed, Unanswered, WORKER_GONE};
+    use makima_protocol::acp::SESSION_PROMPT;
+    use makima_protocol::method::REFERENCES_EXPAND;
     use makima_providers::ImageMediaType;
     use test_case::test_case;
 
+    use super::super::outbox::test_support::FarEnd;
     use super::super::phase::Rewind;
     use super::super::tests::test_app;
     use super::*;
@@ -823,10 +827,13 @@ mod tests {
         ("an agent drops a message", User::drop_message),
     ];
 
-    type QueueReply = flume::Sender<Result<Option<Removed>, String>>;
+    /// Plugins replace it before the message goes out.
+    const REFERENCE: &str = "@skill:one";
 
+    #[derive(Clone)]
     struct Waiting {
-        reply: flume::Sender<Result<(), String>>,
+        request: i64,
+        agent: AgentId,
         sent: Submission,
         is_delivered: bool,
     }
@@ -837,15 +844,18 @@ mod tests {
         seed: u64,
         random: fastrand::Rng,
         app: App,
+        worker: FarEnd,
         texts: Vec<String>,
         images: Vec<String>,
         /// Texts and images that must not come back.
         cleared: Vec<String>,
         given: usize,
-        sent: Arc<Mutex<Vec<Submission>>>,
+        /// What the agents have, with the request that brought it unless that was forgotten.
+        sent: Vec<(Option<i64>, Submission)>,
         waiting: Vec<Waiting>,
         /// Queued messages on their way back into the input.
-        taken: Vec<(QueueReply, Submission)>,
+        taken: Vec<(i64, Submission)>,
+        entries: u64,
         child: Option<AgentId>,
         /// The chat that is taken back.
         rewound: Option<AgentId>,
@@ -877,17 +887,20 @@ mod tests {
 
     impl User {
         fn new(seed: u64) -> Self {
+            let mut app = test_app();
             Self {
                 seed,
                 random: fastrand::Rng::with_seed(seed),
-                app: test_app(),
+                worker: app.far_end(),
+                app,
                 texts: Vec::new(),
                 images: Vec::new(),
                 cleared: Vec::new(),
                 given: 0,
-                sent: Arc::default(),
+                sent: Vec::new(),
                 waiting: Vec::new(),
                 taken: Vec::new(),
+                entries: 0,
                 child: Some(AgentId::generate()),
                 rewound: None,
                 reading: Vec::new(),
@@ -947,38 +960,55 @@ mod tests {
             self.with_app(|app| app.swap_input(chat));
         }
 
-        fn some_sent(&mut self) -> Option<Submission> {
-            let mut sent = self.sent.lock_unpoisoned();
-            let index = self.random.usize(..sent.len().max(1));
-            (index < sent.len()).then(|| sent.remove(index))
+        /// Another client goes on, or this one begins anew. Nobody answers it for what was before.
+        fn goes_on_as(&mut self, app: App) -> App {
+            self.waiting.clear();
+            self.taken.clear();
+            for (request, _) in &mut self.sent {
+                *request = None;
+            }
+            let old = mem::replace(&mut self.app, app);
+            self.worker = self.app.far_end();
+            old
+        }
+
+        fn some_sent(&mut self) -> Option<(Option<i64>, Submission)> {
+            let index = self.random.usize(..self.sent.len().max(1));
+            (index < self.sent.len()).then(|| self.sent.remove(index))
         }
 
         fn edit_queued(&mut self) {
             if self.is_cut || self.app.phase.is_rewinding() || !self.app.input_box.is_empty() {
                 return;
             }
-            let Some(sent) = self.some_sent() else {
+            let Some((request, sent)) = self.some_sent() else {
                 return;
             };
             // Only the worker knows its images.
             if !sent.images.is_empty() {
-                return self.sent.lock_unpoisoned().push(sent);
+                return self.sent.push((request, sent));
             }
-            let (reply, late) = Unanswered::late_for_test();
-            let text = sent.text.clone();
-            self.taken.push((reply, sent));
-            self.with_app(|app| app.take_back_once(text, || Err(late)));
+            self.entries += 1;
+            let (entry, agent) = (self.entries, self.app.agent_in(self.app.loaded_chat));
+            self.worker.queues(agent, entry, &sent.text);
+            let id = json!({ "submission": entry }).to_string();
+            self.with_app(|app| {
+                app.hear_lines();
+                app.take_out(agent, &id, true);
+            });
+            let request = self.worker.asked_to_give_back().unwrap();
+            self.taken.push((request, sent));
         }
 
         fn answer_queued(&mut self) {
             if self.is_cut || self.app.phase == Phase::Rewinding(Rewind::Commits) {
                 return;
             }
-            if let Some((reply, Submission { text, images })) = self.random.choice(&self.taken) {
-                let _ = reply.try_send(Ok(Some(Removed {
-                    text: text.clone(),
-                    images: images.clone(),
-                })));
+            let index = self.random.usize(..self.taken.len().max(1));
+            if index < self.taken.len() {
+                let (request, sent) = self.taken.remove(index);
+                self.worker.gives_back(request, Some(&sent));
+                self.frame();
             }
         }
 
@@ -986,16 +1016,13 @@ mod tests {
             if self.is_cut || self.app.phase == Phase::Rewinding(Rewind::Commits) {
                 return;
             }
-            let main = self.app.chats[0].agent_id;
-            let agent = if self.random.bool() { main } else { self.child };
-            if let (Some(agent), Some(Submission { text, images })) = (agent, self.some_sent()) {
-                self.with_app(|app| {
-                    app.take_back_dropped(DroppedPrompt {
-                        agent,
-                        text,
-                        images,
-                    });
-                });
+            match self.some_sent() {
+                Some((Some(request), _)) => {
+                    self.worker.drops(request);
+                    self.frame();
+                }
+                Some(kept) => self.sent.push(kept),
+                None => {}
             }
         }
 
@@ -1010,14 +1037,11 @@ mod tests {
 
         fn frame(&mut self) {
             self.with_app(|app| {
-                app.take_late_answers();
+                app.hear_lines();
                 let _ = app.poll_image_paste();
                 app.persist_input();
             });
-            self.waiting
-                .retain(|waiting| !waiting.reply.is_disconnected());
             self.reading.retain(|(read, _)| !read.is_disconnected());
-            self.taken.retain(|(reply, _)| !reply.is_disconnected());
             if !self.is_cut {
                 self.app.refresh_session_projection();
             }
@@ -1057,31 +1081,35 @@ mod tests {
             if self.app.phase.is_rewinding() || reads_images || sent.is_empty() {
                 return;
             }
-            let chat = self.app.loaded_chat;
-            let is_delivered = self.random.bool();
-            let (reply, late) = Unanswered::late_for_test();
-            self.waiting.push(Waiting {
-                reply,
-                sent: sent.clone(),
-                is_delivered,
-            });
-            let all = Arc::clone(&self.sent);
+            if self.is_cut {
+                return;
+            }
+            let agent = self.app.agent_in(self.app.loaded_chat);
+            let is_unsent = |waiting: &Waiting| !waiting.is_delivered && waiting.agent == agent;
+            // What waits for plugins holds back what is sent behind it.
+            let waits_behind = self.waiting.iter().any(is_unsent);
+            let is_delivered = self.random.bool() && !waits_behind;
+            let typed = sent.clone();
+            let mut sent = sent;
+            if !is_delivered {
+                sent.text = format!("{REFERENCE} {}", sent.text);
+            }
+            let is_delivered = is_delivered && !sent.text.contains(REFERENCE);
+            let on_its_way = sent.clone();
             self.with_app(move |app| {
-                let on_its_way = Sent {
-                    text: sent.text.clone(),
-                    pictures: sent.images.clone(),
-                    whereabouts: match is_delivered {
-                        true => Whereabouts::WithWorker,
-                        false => Whereabouts::Here,
-                    },
-                    chat,
-                };
-                let taken = sent.clone();
-                app.once_taken(Err(late), on_its_way, move |app, answer| match answer {
-                    Ok(()) => all.lock_unpoisoned().push(taken),
-                    Err(error) => app.give_back_to(chat, taken.text, taken.images, &error),
-                });
-                app.accept_submission(&sent);
+                app.send(agent, on_its_way, true).unwrap();
+                app.accept_submission(&typed);
+            });
+            let method = match is_delivered {
+                true => SESSION_PROMPT,
+                false => REFERENCES_EXPAND,
+            };
+            let request = self.worker.asked(method).unwrap();
+            self.waiting.push(Waiting {
+                request,
+                agent,
+                sent,
+                is_delivered,
             });
         }
 
@@ -1089,14 +1117,29 @@ mod tests {
             if self.is_cut || self.app.phase == Phase::Rewinding(Rewind::Commits) {
                 return;
             }
-            let answer = self.random.u8(..3);
-            if let Some(waiting) = self.random.choice(&self.waiting) {
-                let _ = waiting.reply.try_send(match answer {
-                    0 => Err(REFUSED.to_owned()),
-                    1 if waiting.is_delivered => Err(WORKER_GONE.to_owned()),
-                    _ => Ok(()),
-                });
+            let index = self.random.usize(..self.waiting.len().max(1));
+            if index >= self.waiting.len() {
+                return;
             }
+            let waiting = self.waiting.remove(index);
+            let request = waiting.request;
+            if self.random.u8(..3) == 0 {
+                self.worker.refuses(request, REFUSED);
+                return self.frame();
+            }
+            if waiting.is_delivered {
+                self.worker.admits(request, waiting.agent);
+                self.sent.push((Some(request), waiting.sent));
+                return self.frame();
+            }
+            self.worker
+                .answers(request, &json!({ "text": waiting.sent.text }));
+            self.frame();
+            self.waiting.push(Waiting {
+                request: self.worker.asked(SESSION_PROMPT).unwrap(),
+                is_delivered: true,
+                ..waiting
+            });
         }
 
         /// The app saw by then what it wrote itself, if that arrived.
@@ -1112,7 +1155,16 @@ mod tests {
         fn connect(&mut self) {
             self.frame();
             self.is_cut = !self.is_cut;
-            if !self.is_cut {
+            if self.is_cut {
+                // None of it had arrived. The draft of this moment is the first that gets lost.
+                self.worker.breaks();
+                self.waiting.clear();
+                self.taken.clear();
+                for (request, _) in &mut self.sent {
+                    *request = None;
+                }
+                self.frame();
+            } else {
                 self.app.doubt_draft();
                 self.app.redraw_session();
                 self.frame();
@@ -1171,14 +1223,12 @@ mod tests {
             let found = self.drafts();
             let mut next = test_app();
             next.hold_draft();
-            let mut old = mem::replace(&mut self.app, next);
+            let mut old = self.goes_on_as(next);
             self.write_both(MakimaId::generate, &found);
             self.app.restore_resumed_session();
             Arc::make_mut(&mut self.app.state.projection).id = old.state.projection.id;
             old.phase = Phase::WorkerLost { restarts: true };
             self.app.take_over_input(&mut old);
-            self.waiting.clear();
-            self.taken.clear();
             self.remember_notices(&old);
             self.is_cut = false;
             self.go_on_with(&self.held());
@@ -1194,7 +1244,7 @@ mod tests {
         /// {found} is the user's from here on, whose ever it was.
         fn go_on_with(&mut self, found: &Submission) {
             for text in words(&found.text) {
-                if !self.texts.contains(&text) {
+                if text != REFERENCE && !self.texts.contains(&text) {
                     self.texts.push(text);
                 }
             }
@@ -1240,7 +1290,7 @@ mod tests {
             self.cleared.retain(|cleared| !is_found(cleared));
             self.check(&found);
 
-            let old = mem::replace(&mut self.app, test_app());
+            let old = self.goes_on_as(test_app());
             self.remember_notices(&old);
             self.find(&drafts);
         }
@@ -1255,14 +1305,14 @@ mod tests {
             let waiting = mem::take(&mut self.waiting).into_iter();
             let (delivered, unsent): (Vec<_>, Vec<_>) =
                 waiting.partition(|waiting| waiting.is_delivered);
-            let delivered = delivered.into_iter().map(|waiting| waiting.sent);
-            self.sent.lock_unpoisoned().extend(delivered);
+            let delivered = delivered.into_iter().map(|waiting| (None, waiting.sent));
+            self.sent.extend(delivered);
             for (_, unread) in mem::take(&mut self.reading) {
                 self.images.retain(|image| *image != unread);
             }
             let drafts = self.drafts();
             // Another client may have written over the draft, which nobody hears any more.
-            let is_mine = |text: String| self.texts.contains(&text);
+            let is_mine = |text: String| text == REFERENCE || self.texts.contains(&text);
             if !words(&drafts[0].text).all(is_mine) {
                 let unsent = unsent.into_iter().map(|waiting| waiting.sent);
                 for Submission { text, images } in unsent.chain([self.held()]) {
@@ -1270,7 +1320,7 @@ mod tests {
                 }
             }
             self.check(&both(drafts.clone()));
-            let old = mem::replace(&mut self.app, test_app());
+            let old = self.goes_on_as(test_app());
             self.remember_notices(&old);
             self.find(&drafts);
         }
@@ -1295,10 +1345,10 @@ mod tests {
             let story = self.story();
             let notices = self.app.notices().iter().map(|notice| &*notice.text);
             let shown = notices.fold(self.shown.clone(), |shown, notice| shown + notice + "\n");
-            let sent = self.sent.lock_unpoisoned();
+            let sent = self.sent.iter().map(|(_, sent)| sent);
             let waiting = self.waiting.iter().map(|waiting| &waiting.sent);
             let waiting = waiting.chain(self.taken.iter().map(|(_, sent)| sent));
-            let kept: Vec<&Submission> = sent.iter().chain(waiting).chain([held]).collect();
+            let kept: Vec<&Submission> = sent.chain(waiting).chain([held]).collect();
             for name in words(&held.text).chain(names(&held.images)) {
                 let is_back = self.cleared.contains(&name);
                 assert!(!is_back, "{name} was cleared and is back. {story}");
@@ -1327,7 +1377,8 @@ mod tests {
             assert!(gone <= counts.sum(), "{gone} images are lost. {story}");
 
             let draft = self.draft(None);
-            let texts = words(&draft.text).map(|text| self.texts.contains(&text));
+            let texts = words(&draft.text).filter(|text| text != REFERENCE);
+            let texts = texts.map(|text| self.texts.contains(&text));
             let images = names(&draft.images).map(|image| self.images.contains(&image));
             let mine: Vec<bool> = texts.chain(images).collect();
             let is_of_one = mine.iter().all(|one| *one == mine[0]);

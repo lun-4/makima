@@ -2,9 +2,8 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::queue::QueuedMessage;
 use crate::theme;
-use makima_agent::{AgentInput, AgentMode, ModeId};
+use makima_agent::{AgentMode, ModeId};
 use makima_lua::PlanChange;
 use makima_lua::{ModeInfo, ModeList};
 use ratatui::style::{Color, Style};
@@ -185,12 +184,6 @@ impl App {
             None => {}
         }
         self.file_completion.close();
-    }
-
-    pub(crate) fn build_agent_input(&self, msg: &QueuedMessage) -> AgentInput {
-        // `msg.text` is already `@`-expanded at submit time (`submit_prompt`);
-        // no second expansion here.
-        AgentInput::new(msg.text.clone(), msg.images.clone())
     }
 
     pub(crate) fn is_bash_input(&self) -> bool {

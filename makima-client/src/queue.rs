@@ -23,6 +23,7 @@ use makima_protocol::queue::{
 
 use crate::{
     composer::{Message, Picture},
+    drafts::Whereabouts,
     time::Time,
     values::Raw,
     view::{MOMENT, Queued, SessionPart, Waiting},
@@ -71,6 +72,19 @@ pub(crate) struct Waits {
     pub(crate) text: String,
     /// How many. Only the worker has them.
     pub(crate) pictures: u32,
+    /// As in [`Message::number`], of whoever takes it back.
+    pub(crate) number: u64,
+}
+
+/// Something that no worker confirmed yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Unsettled<'a> {
+    /// As in [`Message::number`].
+    pub number: u64,
+    pub agent: &'a str,
+    pub text: &'a str,
+    pub has_pictures: bool,
+    pub whereabouts: Whereabouts,
 }
 
 /// What a link that is gone gives back.
@@ -143,6 +157,7 @@ impl Queueing {
         Waits {
             text: self.label(),
             pictures,
+            number: 0,
         }
     }
 
@@ -196,6 +211,12 @@ impl Queue {
         if let Some(sent) = self.sent.get_mut(&request) {
             text.clone_into(&mut sent.label);
         }
+    }
+
+    /// Who it is for, its [number](Message::number), and what the agent gets.
+    pub(crate) fn sent(&self, request: i64) -> Option<(&str, u64, &str)> {
+        let sent = self.sent.get(&request)?;
+        Some((&sent.agent, sent.message.number, &sent.label))
     }
 
     /// The worker has it.
@@ -252,6 +273,18 @@ impl Queue {
     pub(crate) fn is_dormant(&self, agent: &str) -> bool {
         let standing = self.standings.get(agent);
         standing.is_some_and(|it| it.lifecycle.as_deref() == Some(DORMANT))
+    }
+
+    /// Whether something waits for plugins, or for this agent to be woken. What is sent after it must
+    /// not overtake it.
+    pub(crate) fn has_unsent(&self, agent: &str) -> bool {
+        let mut sent = self.sent.values();
+        sent.any(|sent| sent.way == Way::Expanding && sent.agent == agent)
+    }
+
+    /// Whether a command did not come to its end yet.
+    pub(crate) fn has_commands(&self) -> bool {
+        self.sent.values().any(|sent| sent.way == Way::Doubtful)
     }
 
     /// The last presentation that the agent gave out.
@@ -351,6 +384,7 @@ impl Queue {
         for removing in all.iter_mut().filter(|it| is_it(it)) {
             *removing = match (mem::replace(removing, Removing::Gone), &pictures) {
                 (Removing::Asked { waiting, .. }, Some(pictures)) => Removing::Removed(Message {
+                    number: waiting.number,
                     text: waiting.text,
                     pictures: pictures.clone(),
                 }),
@@ -397,11 +431,16 @@ impl Queue {
         }
     }
 
-    /// What [`Self::lost`] would give back now: the agent and the text of each, and whether the
-    /// message has pictures.
-    pub(crate) fn unsettled(&self) -> impl Iterator<Item = (&str, &str, bool)> {
-        fn of<'a>(agent: &'a str, message: &'a Message) -> (&'a str, &'a str, bool) {
-            (agent, &message.text, !message.pictures.is_empty())
+    /// What [`Self::lost`] would give back now.
+    pub(crate) fn unsettled(&self) -> impl Iterator<Item = Unsettled<'_>> {
+        fn of<'a>(agent: &'a str, message: &'a Message, whereabouts: Whereabouts) -> Unsettled<'a> {
+            Unsettled {
+                number: message.number,
+                agent,
+                text: &message.text,
+                has_pictures: !message.pictures.is_empty(),
+                whereabouts,
+            }
         }
         let removing = self.removing.iter().flat_map(|taking| {
             let agent = taking.agent.as_str();
@@ -409,15 +448,26 @@ impl Queue {
                 .all
                 .iter()
                 .filter_map(move |removing| match removing {
-                    Removing::Asked { waiting, .. } => {
-                        Some((agent, waiting.text.as_str(), waiting.pictures > 0))
-                    }
-                    Removing::Removed(message) => Some(of(agent, message)),
+                    Removing::Asked { waiting, .. } => Some(Unsettled {
+                        number: waiting.number,
+                        agent,
+                        text: &waiting.text,
+                        has_pictures: waiting.pictures > 0,
+                        whereabouts: Whereabouts::ComesBack,
+                    }),
+                    Removing::Removed(message) => Some(of(agent, message, Whereabouts::Here)),
                     Removing::Gone => None,
                 })
         });
         let sent = self.sent.values().filter(|sent| !sent.is_confirmed);
-        removing.chain(sent.map(|sent| of(&sent.agent, &sent.message)))
+        let sent = sent.map(|sent| {
+            let whereabouts = match sent.way {
+                Way::Expanding => Whereabouts::Here,
+                Way::Sent | Way::Doubtful => Whereabouts::WithWorker,
+            };
+            of(&sent.agent, &sent.message, whereabouts)
+        });
+        removing.chain(sent)
     }
 
     /// Whether nothing would be missed if the link ended now.
@@ -490,6 +540,7 @@ impl Queue {
 fn back(removing: Vec<Removing>) -> impl Iterator<Item = Message> {
     removing.into_iter().filter_map(|removing| match removing {
         Removing::Asked { waiting, .. } => Some(Message {
+            number: waiting.number,
             text: waiting.text,
             pictures: Vec::new(),
         }),
@@ -518,7 +569,7 @@ mod tests {
     fn message(text: &str) -> Message {
         Message {
             text: text.to_owned(),
-            pictures: Vec::new(),
+            ..Message::default()
         }
     }
 
@@ -527,6 +578,7 @@ mod tests {
         let waits = |text: &str, pictures| Waits {
             text: text.to_owned(),
             pictures,
+            number: 0,
         };
         let mut queue = Queue::default();
         queue.takes_back(ROOT, vec![(1, waits(FIRST, 0)), (2, waits(SECOND, 1))]);
@@ -557,7 +609,7 @@ mod tests {
         }
         let waits = Waits {
             text: FIRST.to_owned(),
-            pictures: 0,
+            ..Waits::default()
         };
         assert_eq!(queue.stops(ROOT, vec![(4, waits)]), []);
         assert_eq!(queue.answered(1), None);
@@ -578,7 +630,7 @@ mod tests {
         }
         let waits = Waits {
             text: FIRST.to_owned(),
-            pictures: 0,
+            ..Waits::default()
         };
         assert_eq!(queue.stops(ROOT, vec![(3, waits)]), []);
         let mut back = Vec::new();
@@ -599,7 +651,14 @@ mod tests {
         let mut queue = removing();
         queue.removed(gone, None);
         let unsettled: Vec<_> = queue.unsettled().collect();
-        assert_eq!(unsettled, [(ROOT, text, lacks_pictures)]);
+        let expected = Unsettled {
+            number: 0,
+            agent: ROOT,
+            text,
+            has_pictures: lacks_pictures,
+            whereabouts: Whereabouts::ComesBack,
+        };
+        assert_eq!(unsettled, [expected]);
         let expected = Returned {
             messages: vec![(ROOT.to_owned(), message(text))],
             // The worker did not say whether the other one is out of the queue.
@@ -625,7 +684,7 @@ mod tests {
             queue.confirmed(1);
         }
         assert_eq!(queue.is_settled(), is_confirmed);
-        let unsettled: Vec<&str> = queue.unsettled().map(|(_, text, _)| text).collect();
+        let unsettled: Vec<&str> = queue.unsettled().map(|it| it.text).collect();
         assert_eq!(unsettled, expected);
         let expected = Returned {
             messages: expected

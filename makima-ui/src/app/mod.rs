@@ -9,6 +9,7 @@ pub(crate) mod late;
 pub(crate) mod mode;
 mod mouse;
 mod notice;
+pub(crate) mod outbox;
 mod phase;
 mod queue;
 mod rewind;
@@ -144,7 +145,9 @@ pub(crate) use notice::Notice;
 pub(crate) use phase::{LOCK_LOST_ERR, Phase};
 #[cfg(test)]
 pub(crate) use queue::REPLACEMENT_IN_PROGRESS;
-pub(crate) use queue::{CLOSED_AGENT_ERR, EMPTY_PROMPT_ERR, MessageQueue, SubmitOutcome};
+pub(crate) use queue::{
+    CLOSED_AGENT_ERR, EMPTY_PROMPT_ERR, MessageQueue, SubmitOutcome, takes_input_now,
+};
 use queue::{Removal, removal_of};
 use session_state::{ConfigSource, SessionState};
 pub(crate) use shared_toasts::OtherToast;
@@ -3023,43 +3026,17 @@ impl App {
         self.notify(Notice::error(format!("{NOT_SENT_PREFIX}{name}: {error}")));
     }
 
-    pub(crate) fn accept_shell_command(
-        &mut self,
-        agent: AgentId,
-        sub: &Submission,
-        command: &str,
-        visible: bool,
-    ) {
-        if command == "cd" || command.starts_with("cd ") {
-            self.notify(Notice::warn("Only /cd can change the working directory"));
-        }
-        let sigil = if visible { "!" } else { "!!" };
-        if let Some(chat) = self.chat_of(agent) {
-            self.chats[chat].show_user_message(format!("{sigil} {command}"), Vec::new());
-        }
-        self.accept_submission_in(self.chat_key(agent), sub);
-    }
-
     fn handle_cancel(&mut self) -> Vec<Action> {
         let target = self
             .focused_input()
             .filter(|input| input.lifecycle == AgentLifecycle::Live)
             .map(|input| input.agent);
-        let (Some(target), Some(session)) = (target, self.queue.session().cloned()) else {
+        let Some(target) = target else {
             self.notify(Notice::error(queue::CLOSED_AGENT_ERR));
             return Vec::new();
         };
-        match session.cancel(target, self.run_id) {
-            Ok(fence) => self.stopped(target, fence),
-            Err(Unanswered::Refused(error)) => {
-                self.notify(Notice::error(error));
-                return Vec::new();
-            }
-            late => self.once_answered(late, move |app, fence| match fence {
-                Ok(fence) if app.selected_agent_id() == Some(target) => app.stopped(target, fence),
-                Ok(_) => {}
-                Err(error) => app.notify(Notice::error(error)),
-            }),
+        if !self.stop_agent(target) {
+            return Vec::new();
         }
         match self.is_main_chat() {
             true => vec![Action::CancelAgent],
@@ -3067,14 +3044,8 @@ impl App {
         }
     }
 
-    /// Shows that the work of {target}, which is on screen, was cut. {fence} is
-    /// the last presentation of it.
-    fn stopped(&mut self, target: AgentId, fence: u64) {
-        if let Some(session) = self.queue.session() {
-            for command in self.shell.running(target) {
-                session.cancel_shell(command);
-            }
-        }
+    /// Shows that the work of the agent on screen was cut. {fence} is the last presentation of it.
+    fn stopped(&mut self, fence: u64) {
         self.active_chat().flush();
         self.active_chat().cancel_in_progress();
         self.active_chat().retry_info = None;
@@ -3869,6 +3840,8 @@ impl App {
 
     /// Shows what came of a command. A prompt is drawn from its events.
     pub(crate) fn show_command_outcome(&mut self, outcome: Result<CommandOutcome, String>) {
+        #[cfg(test)]
+        self.fixture.ran.push_back(outcome.clone());
         match outcome {
             Ok(CommandOutcome::Completed) => {}
             Ok(CommandOutcome::Prompted { admission }) => {

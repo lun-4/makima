@@ -85,6 +85,7 @@ fn a_model_command_makes_one_change(arguments: String, expected: ModelSelectionP
         if let Some(fast) = expected.settings.fast {
             assert_eq!(after.config.fast, fast);
         }
+        show_command_news(event_loop, 0);
         let app = &event_loop.sessions[0].app;
         assert!(!app.model_picker.is_open());
         if let Some(model) = model {
@@ -183,7 +184,8 @@ fn a_command_goes_on_once_its_client_answered(wire: bool) {
 
             // The client refuses, and the command says so.
             let events = event_loop.sessions[0].handles.events.clone();
-            events.run_command(None, "/help".into(), Vec::new(), None);
+            let app = &mut event_loop.sessions[0].app;
+            app.run_command(None, "/help".into(), Vec::new());
             let CommandEvent::Frontend(request, _) = next_command_event(event_loop, 0) else {
                 panic!("the client was not asked");
             };
@@ -210,19 +212,21 @@ fn a_prompt_of_a_command_is_admitted_before_its_run_is_told(wire: bool) {
             start_command(event_loop, 0, PROBE_COMMAND);
             let events = event_loop.sessions[0].handles.events.clone();
             let mut before = Vec::new();
-            let admission = loop {
-                match smol::block_on(events.next()).unwrap() {
-                    SessionNews::Agent(envelope) => before.extend(envelope.presentation()),
-                    SessionNews::Command(CommandEvent::Ran(Ok(CommandOutcome::Prompted {
-                        admission,
-                    }))) => break admission,
-                    _ => {}
+            let app = &mut event_loop.sessions[0].app;
+            let ran = loop {
+                app.hear_lines();
+                if let Some(ran) = app.next_ran() {
+                    break ran;
                 }
+                if let Some(SessionNews::Agent(envelope)) = events.try_next() {
+                    before.extend(envelope.presentation());
+                }
+            };
+            let Ok(CommandOutcome::Prompted { admission }) = ran else {
+                panic!("the command sent no prompt: {ran:?}");
             };
             assert!(admission.starting);
             assert!(!before.contains(&admission.presentation), "{before:?}");
-            let app = &mut event_loop.sessions[0].app;
-            app.show_command_outcome(Ok(CommandOutcome::Prompted { admission }));
             assert_eq!(app.status, Status::Streaming);
             assert_eq!(app.run_id, admission.presentation);
         });

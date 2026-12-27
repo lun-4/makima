@@ -139,12 +139,6 @@ pub enum Action {
         agent: AgentId,
         submission: Submission,
     },
-    ShellCommand {
-        agent: Option<AgentId>,
-        submission: Submission,
-        command: String,
-        visible: bool,
-    },
     CancelAgent,
     /// Move the running tool call of this chat to the background.
     MoveToBackground {

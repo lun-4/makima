@@ -14,7 +14,10 @@
 //!   that is there until then.
 //! - The holder has the fields, and brings what is to be [written](NewDraft) to the session.
 
-use std::{collections::BTreeMap, iter, mem};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter, mem,
+};
 
 use makima_domain::id::{AgentId, MakimaId};
 
@@ -41,6 +44,12 @@ pub struct Departed<P> {
     pub text: String,
     pub pictures: Vec<P>,
     pub whereabouts: Whereabouts,
+}
+
+impl<P> Departed<P> {
+    fn is_draft_of(&self, chat: Chat) -> bool {
+        self.chat == chat && self.whereabouts != Whereabouts::WithWorker
+    }
 }
 
 /// The session is to have this draft.
@@ -95,9 +104,8 @@ impl<P> Kept<P> {
 pub struct Drafts<P> {
     is_shown: bool,
     kept: BTreeMap<Chat, Kept<P>>,
-    /// By number, in the order they left.
-    departed: BTreeMap<u64, Departed<P>>,
-    last_departed: u64,
+    /// In the order they left.
+    departed: Vec<Departed<P>>,
 }
 
 impl<P> Default for Drafts<P> {
@@ -106,8 +114,7 @@ impl<P> Default for Drafts<P> {
         Self {
             is_shown: true,
             kept: BTreeMap::new(),
-            departed: BTreeMap::new(),
-            last_departed: 0,
+            departed: Vec::new(),
         }
     }
 }
@@ -270,39 +277,36 @@ impl<P: Clone + PartialEq> Drafts<P> {
 
     // What is not in its field
 
-    /// Something is on its way. Gives the number to [settle](Self::settle) it by.
-    pub fn depart(&mut self, departed: Departed<P>) -> u64 {
-        self.last_departed += 1;
-        self.departed.insert(self.last_departed, departed);
-        self.last_departed
-    }
-
-    /// It is known now what became of it, so it is up to whoever knows. Gives the agent that it was
-    /// for, whose draft is another one then.
-    pub fn settle(&mut self, number: u64) -> Option<Chat> {
-        self.departed.remove(&number).map(|departed| departed.chat)
+    /// All that is on its way now, the oldest first. Gives the agents whose drafts are others by
+    /// that.
+    pub fn depart(&mut self, departed: Vec<Departed<P>>) -> BTreeSet<Chat> {
+        let before = mem::replace(&mut self.departed, departed);
+        let of = |all: &[Departed<P>], chat: Chat| -> Vec<Departed<P>> {
+            all.iter()
+                .filter(|it| it.is_draft_of(chat))
+                .cloned()
+                .collect()
+        };
+        let chats = before.iter().chain(&self.departed).map(|it| it.chat);
+        let chats: BTreeSet<Chat> = chats.collect();
+        let is_another = |chat: &Chat| of(&before, *chat) != of(&self.departed, *chat);
+        chats.into_iter().filter(is_another).collect()
     }
 
     /// The oldest first.
-    pub fn departed(&self) -> impl Iterator<Item = &Departed<P>> {
-        self.departed.values()
-    }
-
-    /// Nobody waits for any of it any more. The oldest first.
-    pub fn recall(&mut self) -> Vec<Departed<P>> {
-        mem::take(&mut self.departed).into_values().collect()
+    #[must_use]
+    pub fn departed(&self) -> &[Departed<P>] {
+        &self.departed
     }
 
     fn unsent(&self, chat: Chat) -> impl Iterator<Item = &Departed<P>> + Clone {
-        let departed = self.departed.values();
-        departed.filter(move |it| it.chat == chat && it.whereabouts != Whereabouts::WithWorker)
+        let departed = self.departed.iter();
+        departed.filter(move |it| it.is_draft_of(chat))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use makima_domain::id::RANDOM_BYTES;
     use proptest::{collection::vec, prelude::*};
 
@@ -392,9 +396,8 @@ mod tests {
     struct World {
         drafts: Drafts<String>,
         fields: [Draft; CHATS],
-        /// By the numbers that they were given. The flag says whether the worker let go of what comes
-        /// back.
-        waiting: Vec<(u64, usize, bool)>,
+        /// The flag says whether the worker let go of what comes back.
+        waiting: Vec<(Departed<String>, usize, bool)>,
         /// What the session keeps, and whether it is of the other client.
         there: [(Draft, bool); CHATS],
         /// By the id of the draft.
@@ -429,13 +432,19 @@ mod tests {
         }
 
         fn depart(&mut self, chat_at: usize, draft: Draft, whereabouts: Whereabouts, is_out: bool) {
-            let number = self.drafts.depart(Departed {
+            let departed = Departed {
                 chat: chat(chat_at),
                 text: draft.text,
                 pictures: draft.pictures,
                 whereabouts,
-            });
-            self.waiting.push((number, chat_at, is_out));
+            };
+            self.waiting.push((departed, chat_at, is_out));
+            self.tell_departed();
+        }
+
+        fn tell_departed(&mut self) {
+            let departed = self.waiting.iter().map(|(departed, ..)| departed.clone());
+            self.drafts.depart(departed.collect());
         }
 
         /// One that waits and is there, if there is any.
@@ -444,21 +453,17 @@ mod tests {
             at: impl Fn(usize) -> usize,
             which: impl Fn(Whereabouts) -> bool,
         ) -> Option<(usize, Draft, Whereabouts, bool)> {
-            let is_it = |(number, ..): &&(u64, usize, bool)| {
-                which(self.drafts.departed[number].whereabouts)
-            };
-            let numbers: Vec<_> = self.waiting.iter().filter(is_it).copied().collect();
-            let some = Some(numbers.len()).filter(|len| *len > 0);
-            let (number, chat, is_out) = numbers[at(some?)];
-            self.waiting.retain(|(waiting, ..)| *waiting != number);
-            let departed = &self.drafts.departed[&number];
+            let waiting = self.waiting.iter().enumerate();
+            let places = waiting.filter(|(_, (it, ..))| which(it.whereabouts));
+            let places: Vec<usize> = places.map(|(place, _)| place).collect();
+            let some = Some(places.len()).filter(|len| *len > 0);
+            let (departed, chat, is_out) = self.waiting.remove(places[at(some?)]);
+            self.tell_departed();
             let draft = Draft {
-                text: departed.text.clone(),
-                pictures: departed.pictures.clone(),
+                text: departed.text,
+                pictures: departed.pictures,
             };
-            let whereabouts = departed.whereabouts;
-            self.drafts.settle(number);
-            Some((chat, draft, whereabouts, is_out))
+            Some((chat, draft, departed.whereabouts, is_out))
         }
 
         fn does(&mut self, step: &Step) {
@@ -570,7 +575,7 @@ mod tests {
         fn die(&mut self) {
             self.frame();
             let drafts = mem::take(&mut self.drafts);
-            for departed in drafts.departed.values() {
+            for departed in &drafts.departed {
                 let draft = Draft {
                     text: departed.text.clone(),
                     pictures: departed.pictures.clone(),

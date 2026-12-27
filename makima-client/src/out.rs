@@ -3,6 +3,7 @@ use std::mem;
 use makima_json::{FromJson, from_str};
 
 use crate::{
+    composer::Message,
     values::{QuestionId, Raw},
     wire::SessionsAsk,
 };
@@ -37,6 +38,57 @@ pub struct Notice {
     pub is_kept: bool,
 }
 
+/// What a holder that [has the fields](crate::Session::without_fields) does about them. An agent is called
+/// by its id here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FieldNews {
+    /// The user has them again.
+    Back {
+        agent: String,
+        messages: Vec<Message>,
+        why: Why,
+    },
+    /// The agent has a message, which reads as `text`. If it starts a run by that, nobody draws the
+    /// message but the holder.
+    Admitted {
+        agent: String,
+        number: u64,
+        text: String,
+        presentation: u64,
+        is_starting: bool,
+    },
+    /// What came of a command, as a `makima_protocol::command::CommandOutcome`.
+    Ran { outcome: Raw },
+    /// The user stopped the agent. What it did up to this presentation is over.
+    Stopped { agent: String, fence: u64 },
+    /// A command of the user runs beside the agent, under this id.
+    ShellRuns {
+        id: String,
+        agent: String,
+        command: String,
+        is_visible: bool,
+    },
+    /// Nobody will hear more of it.
+    ShellLost { id: String },
+}
+
+/// Why something did not arrive, or did not stay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Why {
+    /// Nobody has it, for this reason.
+    Refused(String),
+    /// The link broke. Whether one of them may have arrived before.
+    Lost(bool),
+    /// The agent was stopped or went back, and did not get it.
+    Dropped,
+    /// The user took it out of the queue.
+    Taken,
+    /// The command failed, or nobody knows it.
+    Failed(String),
+    /// Pictures beside a command that takes none.
+    Spare,
+}
+
 /// What is to be on screen instead.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Go {
@@ -58,6 +110,7 @@ pub enum Reply {
 pub struct Out {
     effects: Vec<Effect>,
     notices: Vec<Notice>,
+    field_news: Vec<FieldNews>,
     go: Option<Go>,
 }
 
@@ -98,6 +151,10 @@ impl Out {
         self.notices.push(notice);
     }
 
+    pub(crate) fn field_news(&mut self, news: FieldNews) {
+        self.field_news.push(news);
+    }
+
     /// The last one counts.
     pub(crate) fn go(&mut self, go: Go) {
         self.go = Some(go);
@@ -121,6 +178,11 @@ impl Out {
     #[must_use]
     pub fn take_notices(&mut self) -> Vec<Notice> {
         mem::take(&mut self.notices)
+    }
+
+    #[must_use]
+    pub fn take_field_news(&mut self) -> Vec<FieldNews> {
+        mem::take(&mut self.field_news)
     }
 
     #[must_use]

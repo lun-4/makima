@@ -651,7 +651,7 @@ impl<'t> EventLoop<'t> {
             | Wake::Ask(index, _)
             | Wake::Approval(index, _)
             | Wake::Command(index, _)
-            | Wake::Dropped(index, _)
+            | Wake::Line(index, _)
             | Wake::Resumed(index, _)
             | Wake::Actor(index, _)
             | Wake::Shell(index, _)
@@ -669,7 +669,9 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(i, action) => self.render_in(i, action),
             Wake::Agent(i, envelope) => {
-                self.sessions[i].app.take_late_answers();
+                let app = &mut self.sessions[i].app;
+                app.hear_lines();
+                app.take_late_answers();
                 self.handle_agent(i, envelope);
             }
             Wake::Ask(i, news) => self.handle_ask(i, news),
@@ -679,7 +681,7 @@ impl<'t> EventLoop<'t> {
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}
             Wake::Command(i, event) => self.handle_command(i, event),
-            Wake::Dropped(i, prompt) => self.sessions[i].app.take_back_dropped(prompt),
+            Wake::Line(i, line) => self.sessions[i].app.hear_line(line),
             Wake::Resumed(i, running) => self.sessions[i].app.resume_session(*running),
             Wake::Internal(event) => self.handle_internal(event),
         }
@@ -728,6 +730,7 @@ impl<'t> EventLoop<'t> {
         let mut lost = Vec::new();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
             let mut runtime_dirty = Dirty::from(rt.follow_end());
+            runtime_dirty |= Dirty::from(rt.app.hear_lines());
             runtime_dirty |= Dirty::from(rt.app.take_late_answers());
             if rt.follow_worker() {
                 runtime_dirty = Dirty::YES;

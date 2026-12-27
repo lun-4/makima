@@ -97,6 +97,7 @@ use super::convert::input::{agent_input, wire_content, wire_incarnation};
 use super::convert::model::{model_capabilities, model_listing, wire_tier};
 use super::convert::wire_lines;
 use super::input::{Answer, InputWoken, SessionInput, Shared};
+use super::passed::{Passed, ids_after};
 use super::patience::{PATIENCE, Unanswered, wait};
 use super::port::{CallQueue, PortMessage};
 use super::session_call::{
@@ -1055,6 +1056,7 @@ pub(super) struct SessionReceiver {
     asks: HashMap<AnswerKey, RequestId>,
     events: flume::Sender<SessionNews>,
     shell: flume::Sender<ShellNewsParams>,
+    lines: flume::Sender<Passed>,
     changed: flume::Sender<()>,
     subagents: HashMap<AgentId, SubagentInfo>,
     bufs: CallBufs<ShownBuffer>,
@@ -1093,9 +1095,22 @@ impl SessionReceiver {
         self.mirror.replica.lock_unpoisoned().cursor()
     }
 
+    /// Hands {line} on as it is, once all that it tells is in the mirror.
+    pub(super) fn pass(&self, line: &str) {
+        if self.started {
+            let _ = self.lines.send(Passed::Line(line.to_owned()));
+        }
+    }
+
+    /// Before anything comes over the connection with the number {link}.
+    pub(super) fn reconnected(&self, link: u64) {
+        let _ = self.lines.send(Passed::Back(link));
+    }
+
     /// Fails what the worker was to answer. What it asked stays, because it
     /// asks again.
     pub(super) fn disconnected(&mut self) {
+        let _ = self.lines.send(Passed::Lost);
         let LostCalls {
             commands,
             approvals,
@@ -1575,6 +1590,7 @@ struct Inbound {
     /// Weak, so that the events still end with the worker.
     bodies: flume::WeakSender<SessionNews>,
     shell: flume::Receiver<ShellNewsParams>,
+    lines: flume::Receiver<Passed>,
     changed: flume::Receiver<()>,
 }
 
@@ -1585,6 +1601,10 @@ trait Link: Send + Sync {
     fn answer(&self, ask: AnswerKey, answer: AskAnswer);
     /// Sends an encoded response.
     fn respond(&self, line: String);
+    /// Sends a line as it is, unless the connection {link} is over.
+    fn write(&self, line: String, link: u64);
+    /// Those of the requests in lines that are written come after it.
+    fn last_id(&self) -> i64;
     /// {done} hears once this client has everything that happened before.
     fn sync(&self, done: flume::Sender<()>);
 
@@ -1633,6 +1653,19 @@ impl Link for WireLink {
         self.queue.send(PortMessage::Respond(line));
     }
 
+    fn write(&self, line: String, link: u64) {
+        self.queue.send(PortMessage::Write {
+            session_id: self.session_id.clone(),
+            subscription: self.subscription,
+            link,
+            line,
+        });
+    }
+
+    fn last_id(&self) -> i64 {
+        ids_after(self.subscription)
+    }
+
     fn sync(&self, done: flume::Sender<()>) {
         let session_id = self.session_id.clone();
         match HostRequest::sync::<SESSION_SYNC>(&SessionParams { session_id }, done) {
@@ -1665,6 +1698,7 @@ pub(super) struct Subscribing {
 fn ends(session_id: String) -> (SessionReceiver, Inbound) {
     let (event_tx, events) = flume::unbounded();
     let (shell_tx, shell) = flume::unbounded();
+    let (lines_tx, lines) = flume::unbounded();
     let (changed_tx, changed) = flume::bounded(1);
     let receiver = SessionReceiver {
         session_id,
@@ -1673,6 +1707,7 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
         asks: HashMap::new(),
         events: event_tx,
         shell: shell_tx,
+        lines: lines_tx,
         changed: changed_tx,
         subagents: HashMap::new(),
         bufs: CallBufs::default(),
@@ -1685,6 +1720,7 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
         events,
         bodies: receiver.events.downgrade(),
         shell,
+        lines,
         changed,
     };
     (receiver, inbound)
@@ -1791,6 +1827,43 @@ impl SessionClient {
             },
         )
         .await
+    }
+
+    /// The next of the lines about messages and the queue. Fails once the worker let go of the
+    /// session.
+    pub fn try_line(&self) -> Result<Passed, flume::TryRecvError> {
+        self.drive();
+        self.0.inbound.lines.try_recv()
+    }
+
+    /// `None` once the worker let go of the session.
+    pub async fn next_line(&self) -> Option<Passed> {
+        or(
+            async { self.0.inbound.lines.recv_async().await.ok() },
+            async {
+                self.drive_on().await;
+                None
+            },
+        )
+        .await
+    }
+
+    /// As [`Self::try_line`], for a caller that draws and waited since then. It has little time.
+    pub fn line_soon(&self, since: Instant) -> Option<Passed> {
+        let lines = &self.0.inbound.lines;
+        let is_settled = || !lines.is_empty() || lines.is_disconnected();
+        self.0.link.settle(&is_settled);
+        lines.recv_deadline(since + PATIENCE).ok()
+    }
+
+    /// Sends a line as it is, unless the connection {link} is over.
+    pub fn write_line(&self, line: String, link: u64) {
+        self.0.link.write(line, link);
+    }
+
+    /// The ids of requests in such lines are above this one.
+    pub fn last_id(&self) -> i64 {
+        self.0.link.last_id()
     }
 
     /// Whether something changed that no event tells of, since the last call.

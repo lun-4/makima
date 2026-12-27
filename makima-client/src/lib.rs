@@ -46,12 +46,13 @@ mod journals;
 
 pub use self::{
     action::{ComposeAction, DialogAction, PermissionChoice, SessionAction, Written},
-    composer::{BETWEEN, Composer, MAIN, MAY_HAVE_ARRIVED},
+    composer::{BETWEEN, Composer, MAIN, MAY_HAVE_ARRIVED, Message, Picture},
     connection::{Call, Connection, Heard, NOT_HERE, Question, refusal_of_unknown},
     drafts::{Chat, Departed, Drafts, NewDraft, Whereabouts},
     field::{Candidate, Writing},
     lines::Lines,
-    out::{Effect, Go, Notice, Out, Reply, decode},
+    out::{Effect, FieldNews, Go, Notice, Out, Reply, Why, decode},
+    queue::Unsettled,
     session::{Around, Cells, NOT_CONNECTED, Screen, Session, Turn, Word},
     time::{Clock, Time},
     transcript::Transcript,

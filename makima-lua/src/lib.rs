@@ -113,7 +113,7 @@ pub use wire::files::{FileFeed, WalkStatus};
 pub use wire::{
     ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
     DroppedPrompt, EditorCopy, Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk,
-    LuaPort, McpReader, Passage, Prompt, Removed, RestoreBatch, RewindOffer, ServedWorker,
+    LuaPort, McpReader, Passage, Passed, Prompt, Removed, RestoreBatch, RewindOffer, ServedWorker,
     SessionClient, SessionNews, ShownConfig, ShownModel, SplashFeed, Surfaces, ToolClickRequest,
     Unanswered, WORKER_GONE, WorkerAddress, activation, remove_unchanged_copies, unsaved_edits,
 };

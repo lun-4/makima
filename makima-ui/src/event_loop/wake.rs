@@ -9,7 +9,7 @@ use makima_agent::calls::RunningCalls;
 use makima_agent::{AgentId, Envelope};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
-    ApprovalNews, AskNews, CommandEvent, Configured, DroppedPrompt, PlanContent, RewindResult,
+    ApprovalNews, AskNews, CommandEvent, Configured, Passed, PlanContent, RewindResult,
     SessionNews, UiAction,
 };
 use makima_providers::provider::BoxFuture;
@@ -64,7 +64,8 @@ pub(super) enum Wake {
     Ask(usize, AskNews),
     Approval(usize, ApprovalNews),
     Command(usize, CommandEvent),
-    Dropped(usize, DroppedPrompt),
+    /// Of the worker, about messages and the queue.
+    Line(usize, Passed),
     /// See [`SessionNews::Resumed`].
     Resumed(usize, Box<RunningCalls>),
     Actor(usize, Box<ActorEvent>),
@@ -81,7 +82,8 @@ impl Wake {
             SessionNews::Ask(news) => Self::Ask(index, news),
             SessionNews::Approval(news) => Self::Approval(index, news),
             SessionNews::Command(event) => Self::Command(index, event),
-            SessionNews::Dropped(prompt) => Self::Dropped(index, prompt),
+            // TODO: goes with the typed prompts, which only tests of the worker send now.
+            SessionNews::Dropped(_) => Self::Changed(index),
             SessionNews::Root(event) => Self::Actor(index, event),
             SessionNews::Resumed(running) => Self::Resumed(index, running),
         }
@@ -103,13 +105,21 @@ impl GlobalSource {
 #[derive(Clone, Copy)]
 pub(super) enum TabSource {
     Ui,
+    /// Before the events that follow from them.
+    Lines,
     Agent,
     Shell,
     Changed,
 }
 
 impl TabSource {
-    const ALL: [Self; 4] = [Self::Ui, Self::Agent, Self::Shell, Self::Changed];
+    const ALL: [Self; 5] = [
+        Self::Ui,
+        Self::Lines,
+        Self::Agent,
+        Self::Shell,
+        Self::Changed,
+    ];
 }
 
 #[derive(Clone, Copy)]
@@ -179,6 +189,10 @@ impl EventLoop<'_> {
                         let action = rt.ctx.worker.actions.try_recv().ok();
                         action.map(|action| Wake::Ui(i, action))
                     }
+                    TabSource::Lines => {
+                        let line = rt.handles.events.try_line().ok();
+                        line.map(|line| Wake::Line(i, line))
+                    }
                     TabSource::Agent => rt
                         .handles
                         .events
@@ -222,6 +236,15 @@ impl EventLoop<'_> {
                     Source::Session(i, TabSource::Ui) => {
                         let actions = &self.sessions[i].ctx.worker.actions;
                         Box::pin(wake_of(actions, move |action| Wake::Ui(i, action)))
+                    }
+                    Source::Session(i, TabSource::Lines) => {
+                        let events = &self.sessions[i].handles.events;
+                        Box::pin(async move {
+                            match events.next_line().await {
+                                Some(line) => Wake::Line(i, line),
+                                None => pending().await,
+                            }
+                        })
                     }
                     Source::Session(i, TabSource::Agent) => {
                         let events = &self.sessions[i].handles.events;

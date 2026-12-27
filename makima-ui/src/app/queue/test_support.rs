@@ -1,7 +1,7 @@
-use makima_agent::AgentId;
+use makima_agent::{AgentId, AgentInput};
 use makima_lua::{InputState, QueueEntryKind};
 
-use super::{MessageQueue, QueuedMessage, visible};
+use super::{MessageQueue, QueuedMessage, SubmitOutcome, visible};
 use crate::agent::shared_queue::{QueueItem, actor_queue};
 use crate::app::App;
 
@@ -35,6 +35,10 @@ impl MessageQueue {
 }
 
 impl App {
+    pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
+        self.submit_prompt_to(self.selected_agent_id(), msg)
+    }
+
     /// Deferred path: the agent is busy, so park the message and let
     /// `QueueItemConsumed` draw it once the agent picks it up. Returns
     /// false when there is no root, meaning the message was dropped.
@@ -42,7 +46,8 @@ impl App {
         let Some(root) = self.root_actor() else {
             return false;
         };
-        let input = self.build_agent_input(&msg);
+        let QueuedMessage { text, images } = msg;
+        let input = AgentInput::new(text, images);
         actor_queue(root.into())
             .try_push(QueueItem {
                 input,

@@ -215,6 +215,13 @@ pub(super) enum PortMessage {
         ask: AnswerKey,
         answer: AskAnswer,
     },
+    /// A line of the client of a session, for the connection with this number.
+    Write {
+        session_id: String,
+        subscription: u64,
+        link: u64,
+        line: String,
+    },
     /// An encoded response.
     Respond(String),
     Unsubscribe {

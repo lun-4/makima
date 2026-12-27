@@ -33,6 +33,8 @@ use crate::{
 };
 
 const SLASH: char = '/';
+/// How a message begins that has a slash there and is no command.
+const ESCAPED: &str = "//";
 /// Begins the path of a file.
 pub(crate) const MARK: char = '@';
 pub(crate) const BLANK: char = ' ';
@@ -138,7 +140,7 @@ impl Commands {
     }
 
     pub(crate) fn is_command(text: &str) -> bool {
-        text.starts_with(SLASH)
+        text.starts_with(SLASH) && !text.starts_with(ESCAPED)
     }
 
     /// Whether the command that `text` calls is in the list.
@@ -562,6 +564,11 @@ fn distance(name: &str, wanted: &str) -> Option<(u8, usize, usize)> {
         3
     };
     Some((place, gaps, name.len()))
+}
+
+/// What the agent gets of a message that is no command.
+pub(crate) fn unescaped(text: &str) -> &str {
+    text.strip_prefix(ESCAPED).map_or(text, |_| &text[1..])
 }
 
 #[cfg(test)]

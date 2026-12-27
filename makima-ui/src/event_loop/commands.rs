@@ -6,7 +6,6 @@ use makima_providers::ImageSource;
 use serde_json::json;
 
 use crate::app::{App, LOCK_LOST_ERR, Phase};
-use crate::components::Status;
 
 use super::{EventLoop, InternalEvent, NOT_LIVE_ERR, NewTab, SessionRuntime, SessionStatus};
 
@@ -36,10 +35,8 @@ impl EventLoop<'_> {
     ) {
         self.sessions[idx].view_dirty = true;
         self.publish_views();
-        let app = &self.sessions[idx].app;
-        let shown = (app.status != Status::Streaming).then_some(app.run_id);
-        let events = &self.sessions[idx].handles.events;
-        events.run_command(target, text, images, shown);
+        let agent = target.map(|target| target.agent_id);
+        self.sessions[idx].app.run_command(agent, text, images);
     }
 
     pub(super) fn handle_command(&mut self, idx: usize, event: CommandEvent) {

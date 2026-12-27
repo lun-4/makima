@@ -171,7 +171,7 @@ fn folded_tui_inputs_render_once_with_images(displayed: bool) {
 }
 
 #[test]
-fn confirmed_local_builtin_rejects_pending_images() {
+fn confirmed_local_builtin_leaves_pending_images_in_the_input() {
     let mut app = test_app();
     with_image(&mut app);
 
@@ -179,7 +179,8 @@ fn confirmed_local_builtin_rejects_pending_images() {
 
     assert!(actions.is_empty());
     assert_eq!(app.last_notice(), Some(LOCAL_COMMAND_ATTACHMENTS_ERROR));
-    assert!(app.input_box.is_empty());
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert_eq!(app.input_box.pending_images().len(), 1);
 }
 
 #[test_case(

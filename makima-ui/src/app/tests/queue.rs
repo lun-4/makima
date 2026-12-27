@@ -1,9 +1,10 @@
 use super::*;
-use crate::app::late::Sent;
 use crate::app::queue::Removal;
 use makima_agent::agent::{PromptSlotSource, TurnSetup};
-use makima_client::Whereabouts;
-use makima_lua::{FIELD_IN_USE, RAN_ALREADY, Unanswered};
+use makima_lua::{FIELD_IN_USE, RAN_ALREADY};
+use makima_protocol::acp::SESSION_PROMPT;
+use makima_protocol::method::REFERENCES_EXPAND;
+use serde_json::json;
 use test_case::test_case;
 
 const RUNNING_PROMPT: &str = "long task";
@@ -26,15 +27,11 @@ fn starting_submit_follows_the_turn_it_folds_into() {
     )
     .unwrap();
     let mut app = app_with_root(root.clone());
-    let message = |text: &str| QueuedMessage {
-        text: text.into(),
-        images: Vec::new(),
-    };
     let (_, host) = root
         .actor()
         .unwrap()
         .submit_presented(
-            app.build_agent_input(&message(RUNNING_TURN_TEXT)),
+            AgentInput::new(RUNNING_TURN_TEXT.into(), Vec::new()),
             None,
             String::new(),
             Default::default(),
@@ -42,12 +39,17 @@ fn starting_submit_follows_the_turn_it_folds_into() {
         .unwrap();
     rx.recv_timeout(SETTLE_TIMEOUT).unwrap();
     assert_ne!(app.status, Status::Streaming);
-    let typed = app.build_agent_input(&message(FOLDED_TEXT));
-    assert!(
-        app.admit_user_turn(root.id(), typed, FOLDED_TEXT.into())
-            .unwrap()
-    );
-    assert_eq!(app.run_id, host);
+    app.submit_prompt(queued_msg(FOLDED_TEXT));
+    app.update(agent_msg_with_run_id(
+        AgentEvent::QueueItemConsumed {
+            text: FOLDED_TEXT.into(),
+            images: Vec::new(),
+            mcp_startup_notice: None,
+            already_displayed: false,
+        },
+        host,
+    ));
+    assert_eq!((app.run_id, &app.status), (host, &Status::Streaming));
 }
 
 /// A prompt submitted while a `/compact` waits waits behind it, so the
@@ -72,12 +74,7 @@ fn prompt_queued_behind_compaction_keeps_its_failure_visible() {
     let run_id = actor.reserve_presentation(app.run_id);
     actor.push_compact(run_id, None).unwrap();
     started.recv_timeout(SETTLE_TIMEOUT).unwrap();
-    app.admit_user_turn(
-        root.id(),
-        AgentInput::new(QUEUED_PROMPT.into(), Vec::new()),
-        QUEUED_PROMPT.into(),
-    )
-    .unwrap();
+    app.submit_prompt(queued_msg(QUEUED_PROMPT));
     let compact = |event| {
         Msg::Agent(Box::new(Envelope {
             event,
@@ -203,30 +200,31 @@ fn a_message_that_a_cancel_dropped_is_in_the_input_again() {
     assert_eq!(app.input_box.buffer.value(), "typed since\nqueued");
 }
 
-/// The worker answered for the first one while the second was asked about.
+/// Plugins replace the references of the first one meanwhile.
 #[test]
 fn a_message_does_not_overtake_the_one_before() {
-    const TEXTS: [&str; 2] = ["first", "second"];
+    const TEXTS: [&str; 2] = ["@skill:first", "second"];
     let mut app = streaming_app();
-    bind_root(&mut app, parked_root());
-    let (reply, late) = Unanswered::late_for_test();
-    let sent = Sent {
-        text: TEXTS[0].into(),
-        pictures: Vec::new(),
-        whereabouts: Whereabouts::Here,
-        chat: None,
-    };
-    app.once_taken(Err(late), sent, |app, _: Result<(), String>| {
-        app.submit_prompt(queued_msg(TEXTS[0]));
+    let mut worker = app.far_end();
+    let agent = app.agent_in(None);
+    let asked = TEXTS.map(|text| {
+        app.submit_text(agent, text.to_owned()).unwrap();
+        worker.asked(REFERENCES_EXPAND).unwrap()
     });
-    reply.send(Ok(())).unwrap();
-    app.submit_prompt(queued_msg(TEXTS[1]));
-    let waiting = app
-        .queue
-        .panel_entries()
-        .into_iter()
-        .map(|entry| entry.text);
-    assert_eq!(waiting.collect::<Vec<_>>(), TEXTS);
+    let mut sent = Vec::new();
+    for (request, text) in asked.into_iter().zip(TEXTS) {
+        worker.answers(request, &json!({ "text": text }));
+        assert!(app.hear_lines());
+        sent.push(worker.asked(SESSION_PROMPT).unwrap());
+    }
+    assert!(sent[0] < sent[1]);
+    worker.breaks();
+    app.hear_lines();
+    let told = app.main_chat().last_message_text().to_owned();
+    assert!(
+        app.input_box.buffer.value().contains(TEXTS[1]) && told.contains(TEXTS[0]),
+        "{told}"
+    );
 }
 
 #[test]

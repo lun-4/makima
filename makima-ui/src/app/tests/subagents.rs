@@ -1310,18 +1310,12 @@ fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
 
     let actions = app.finish_input_wake(child.id(), sub, Ok(()));
 
-    if let [
-        Action::ShellCommand {
-            agent,
-            submission,
-            command,
-            visible,
-        },
-    ] = actions.as_slice()
-    {
-        assert_eq!(*agent, Some(child.id()));
-        app.accept_shell_command(child.id(), submission, command, *visible);
-        assert_eq!(app.chats[1].last_message_text(), "! ls");
+    assert!(actions.is_empty());
+    if text == "!ls" {
+        let messages = app.chats[1].messages().iter();
+        assert!(messages.rev().any(|message| message.text == "! ls"));
+        // It is for the next message.
+        assert_eq!(app.parked_inputs[&Some(child.id())].typed().images.len(), 1);
     } else {
         assert_eq!(received_input(&input_rx).message, text);
     }
@@ -1329,7 +1323,7 @@ fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
     assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
     app.active_chat = 1;
     app.update(Msg::Key(kb::UNDO.to_key_event()));
-    assert!(app.input_box.is_empty());
+    assert_eq!(app.input_box.buffer.value(), "");
 }
 
 /// A closed agent gets no more events, and what its last call drew stays to be

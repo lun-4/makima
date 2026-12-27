@@ -28,6 +28,7 @@ mod input;
 #[cfg(test)]
 mod input_tests;
 mod link;
+mod passed;
 mod patience;
 mod port;
 #[cfg(test)]
@@ -84,6 +85,7 @@ pub(crate) use convert::input::wire_incarnation;
 pub(crate) use convert::wire_prompts;
 pub use editor_copy::{EditorCopy, remove_unchanged_copies, unsaved_edits};
 use link::{Connection, Peer, in_process};
+pub use passed::Passed;
 pub use patience::{Late, Unanswered};
 pub use port::LuaPort;
 pub use session::{

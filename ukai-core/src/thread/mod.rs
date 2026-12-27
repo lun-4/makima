@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, time::Duration};
 use makima_client::{
     self as client, Around, BETWEEN, Call, Cells, ComposeAction, Composer, Effect, Failure, Go,
     Lines, MAY_HAVE_ARRIVED, NOT_CONNECTED, NOT_HERE, Raw, Reply, Session, SessionAction,
-    SessionsAsk, Time,
+    SessionsAsk, Time, Unsettled,
 };
 use makima_protocol::hello::PROTOCOL_VERSION;
 use ukai_protocol::REFUSED_CODE;
@@ -642,7 +642,13 @@ impl Threads {
         let mut sent: BTreeMap<String, Sent> = BTreeMap::new();
         for thread in self.leaving.iter().chain(self.open.values()) {
             let unsettled = thread.session.unsettled();
-            for (agent, text, has_pictures) in unsettled {
+            for unsettled in unsettled {
+                let Unsettled {
+                    agent,
+                    text,
+                    has_pictures,
+                    ..
+                } = unsettled;
                 if text.is_empty() && !has_pictures {
                     continue;
                 }
