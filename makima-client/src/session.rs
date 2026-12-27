@@ -2377,6 +2377,9 @@ impl Session {
                 let about = writer.map_or(About::Headers, About::Name);
                 self.ask(turn, &call, about);
             }
+            for (call, asked) in self.calls.ask_refused(&self.journal) {
+                self.ask(turn, &asked, About::LateBody(call));
+            }
         }
         parts
     }
@@ -2486,7 +2489,7 @@ fn pictures(images: Vec<Attachment>) -> Vec<Picture> {
 mod tests {
     use std::iter;
 
-    use makima_protocol::method::SESSION_CONFIGURE;
+    use makima_protocol::method::{SESSION_CONFIGURE, TOOL_BODY};
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -2633,6 +2636,42 @@ mod tests {
             })
             .collect();
         assert_eq!(answers, [(QUESTION, expected.map_err(str::to_owned))]);
+    }
+
+    /// The worker has no body as long as the call runs.
+    #[test]
+    fn a_body_is_asked_for_again_once_its_call_is_over() {
+        const CALL: &str = "call";
+        let mut holder = Holder::new(Word::Session);
+        let record = |record: Value| {
+            let params = json!({ "session_id": ID, "live": true, "record": record });
+            json!({ "jsonrpc": "2.0", "method": JOURNAL, "params": params }).to_string()
+        };
+        let said = |id: &str, role: &str, block: Value| {
+            let message = json!({ "role": role, "content": [block] });
+            record(json!({ "t": "msg", "id": id, "agent": "root", "d": message }))
+        };
+        let hears = |holder: &mut Holder, line: String| {
+            let mut composer = Composer::new(iter::empty());
+            holder.does(|session, turn| session.hear(turn, &mut composer, line.as_bytes()));
+        };
+        holder.does(|session, turn| session.joins(turn, 0));
+        let call = json!({ "type": "tool_use", "id": CALL, "name": "bash", "input": {} });
+        hears(&mut holder, said("first", "assistant", call));
+        holder.does(|session, turn| session.look(turn, "root", CALL.to_owned(), true));
+        let lines = holder.lines();
+        let asked = lines.iter().find(|line| line["method"] == TOOL_BODY);
+        let id = &asked.unwrap()["id"];
+        let error = json!({ "code": 1, "message": REFUSED });
+        let refusal = json!({ "jsonrpc": "2.0", "id": id, "error": error });
+        hears(&mut holder, refusal.to_string());
+        holder.does(|session, turn| drop(session.show_all(turn)));
+        assert_eq!(holder.told(TOOL_BODY), [] as [Value; 0]);
+        let outcome = json!({ "type": "tool_result", "tool_use_id": CALL, "content": "done" });
+        hears(&mut holder, said("second", "user", outcome));
+        holder.does(|session, turn| drop(session.show_all(turn)));
+        let expected = json!({ "id": CALL, "agent": "root" });
+        assert_eq!(holder.told(TOOL_BODY), [expected]);
     }
 
     #[test_case(Word::Session, "The session is still being opened" ; "a_session")]
