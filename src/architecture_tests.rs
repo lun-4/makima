@@ -361,7 +361,6 @@ const MACHINE_CRATES: &[&str] = &[
 ];
 const SQLITE_CRATE: &str = "rusqlite";
 const WEBSOCKET_CRATES: &[&str] = &["async-tungstenite", "tungstenite"];
-/// Stores that are always the same one.
 const RAW_STORES: &[&str] = &["SqliteStore", "RemoteStore"];
 const RAW_STORE_OWNERS: &[&str] = &[
     STORAGE_SOURCE,
@@ -370,10 +369,7 @@ const RAW_STORE_OWNERS: &[&str] = &[
     "makima-agent/src/test_util",
     "src/storage_setup.rs",
     "src/cmd/storage.rs",
-    "ukai-daemon/src/handover.rs",
 ];
-const STORE_SWAP: &str = "swap_store";
-const STORE_SWAPPERS: &[&str] = &[STORAGE_SOURCE, "makima-lua/src/session_host/handover.rs"];
 const STORE_DB_FILE: &str = "makima.db";
 const TABLE_SCAN_ROOTS: &[&str] = &["makima-lua/src", "makima-lua-macro/src"];
 const TABLE_TYPES: &[&str] = &["Table", "LuaTable"];
@@ -1220,11 +1216,10 @@ fn only_the_store_and_the_web_client_use_websockets() {
     assert_only_owners_depend_on(&[STORE_REMOTE_CRATE, UKAI_DAEMON_CRATE], WEBSOCKET_CRATES);
 }
 
-/// Everybody else gets the swappable store of a state directory, so that `/rc`
-/// can move a whole process to another store. A store kept beside it would go
-/// on writing where the session is no longer saved.
+/// Everybody else gets the store of a state directory, which can be the one that
+/// a daemon or another machine serves.
 #[test]
-fn only_a_setup_holds_a_store_that_cannot_be_swapped() {
+fn only_a_setup_names_a_kind_of_store() {
     let roots = workspace_source_roots();
     let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
     let mut found = Vec::new();
@@ -1232,10 +1227,9 @@ fn only_a_setup_holds_a_store_that_cannot_be_swapped() {
         let path = source.path.strip_prefix(".").unwrap_or(&source.path);
         let mut named = source.identifiers.iter();
         let allowed = |files: &[&str]| files.iter().any(|file| path.starts_with(file));
-        if let Some(name) = named.find(|name| {
-            RAW_STORES.contains(&name.as_str()) && !allowed(RAW_STORE_OWNERS)
-                || *name == STORE_SWAP && !allowed(STORE_SWAPPERS)
-        }) {
+        if let Some(name) =
+            named.find(|name| RAW_STORES.contains(&name.as_str()) && !allowed(RAW_STORE_OWNERS))
+        {
             found.push(format!("{}: {name}", path.display()));
         }
     }

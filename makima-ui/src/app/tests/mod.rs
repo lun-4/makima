@@ -28,7 +28,7 @@ use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{AnswerRouter, PendingAnswer, SessionEventPump};
-use makima_agent::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
+use makima_agent::test_util::{ForbidStoreCalls, GateStore, poll_until};
 use makima_agent::tools::{
     BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
 };
@@ -416,9 +416,8 @@ fn gate_once(dir: &StateDir) {
     let Ok(store) = dir.store() else {
         return;
     };
-    let installed = dir.swap_store().unwrap().hold(HANG_GUARD).unwrap().store();
     let gate = gates.get(dir.path()).and_then(Weak::upgrade);
-    if gate.is_some_and(|gate| Arc::ptr_eq(&gate, &installed)) {
+    if gate.is_some_and(|gate| Arc::ptr_eq(&gate, &store)) {
         return;
     }
     let gate: Arc<dyn Store> = Arc::new(GateStore::new(store, |_| Ok(())));

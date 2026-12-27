@@ -562,7 +562,6 @@ fn log_status_transitions(store: Arc<dyn Store>, url: String) {
 pub(crate) mod tests {
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
 
     use clap::Parser;
     use makima_domain::id::MakimaId;
@@ -810,9 +809,7 @@ pub(crate) mod tests {
 
         assert!(Arc::ptr_eq(&lazy, &dir.store().unwrap()));
         let local: Arc<dyn Store> = store::local(&dir).unwrap();
-        let swap = dir.swap_store().unwrap();
-        let hold = swap.hold(Duration::ZERO).unwrap();
-        assert!(Arc::ptr_eq(&hold.store(), &local));
+        assert!(Arc::ptr_eq(&lazy, &local));
     }
 
     #[test]
