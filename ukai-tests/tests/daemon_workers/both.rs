@@ -571,7 +571,10 @@ fn a_picture_that_the_agent_looks_at_is_no_message_on_both() {
     both.ukai
         .wait_until("only the prompt from the user", |frame| {
             let rows = rows(frame);
-            rows.iter().filter(|row| row.starts_with("you")).count() == 1
+            let said = rows
+                .iter()
+                .filter(|row| row.trim_start().starts_with("you "));
+            said.count() == 1
         });
     both.end();
 }
