@@ -109,6 +109,8 @@ const NO_AGENT: &str = "The agent is not there yet";
 const LOGIN_LOST: &str =
     "The connection broke, and the login ended with it. Begin it again with /login.";
 const SHELL_LOST: &str = "The link broke while this ran";
+const COMMAND_LOST: &str =
+    "The link broke while this command ran, so it may have done its work or not";
 const SHELL_LOST_BEHIND: &str =
     "The link broke, and the command that you left running in this {it} ended with it";
 const SHELL_STOPPED: &str = "Stopped";
@@ -616,6 +618,15 @@ impl Session {
         if !mem::take(&mut self.stopping).is_empty() {
             self.tell(turn, self.word.within(MAY_GO_ON), true);
         }
+        if self.has_fields {
+            for agent in self.queue.running_commands() {
+                turn.out.field_news(FieldNews::Back {
+                    agent,
+                    messages: vec![Message::default()],
+                    why: Why::Failed(COMMAND_LOST.to_owned()),
+                });
+            }
+        }
         let returned = self.queue.lost();
         let mut messages: BTreeMap<String, Vec<Message>> = BTreeMap::new();
         for (agent, message) in returned.messages {
@@ -972,16 +983,18 @@ impl Session {
                         let change = self.journal.stopped(&agent);
                         self.calls.recorded(&change);
                     }
+                    let mut back = Vec::new();
                     if let Some(reason) = outcome.refused {
                         out.notice(reason, true);
+                        back = self.queue.goes_on(&agent);
                     }
                     if self.has_fields && is_own {
                         if let Some(fence) = outcome.fence {
                             let agent = agent.clone();
                             out.field_news(FieldNews::Stopped { agent, fence });
                         }
-                        let messages = dropped.into_iter().filter_map(message_of).collect();
-                        self.comes_back(turn, composer, &agent, messages, Why::Dropped);
+                        back.extend(dropped.into_iter().filter_map(message_of));
+                        self.comes_back(turn, composer, &agent, back, Why::Dropped);
                     }
                 }
             }
@@ -1382,17 +1395,25 @@ impl Session {
             (About::Configured(question), answer) => self.configured(turn, question, answer),
             (About::Prompt { agent }, Ok(result)) => {
                 let result = read::<Prompted>(turn.out, SESSION_PROMPT, &result);
-                if !result.is_some_and(|result| result.meta.is_dropped) {
-                    self.queue.answered(request);
-                } else if let Some(message) = self.queue.dropped(request) {
-                    self.comes_back(turn, composer, &agent, vec![message], Why::Dropped);
-                }
+                let dropped = match result.is_some_and(|result| result.meta.is_dropped) {
+                    true => self.queue.dropped(request),
+                    false => {
+                        self.queue.answered(request);
+                        None
+                    }
+                };
+                let back = self.queue.decided(request, dropped);
+                self.comes_back(turn, composer, &agent, back, Why::Dropped);
             }
-            (About::Prompt { agent }, Err(failure)) => match self.queue.answered(request) {
-                Some(message) => self.give_back(turn, composer, &agent, message, &failure),
-                // The agent had it, and its turn failed.
-                None => self.lives.failed(&agent, &failure.message),
-            },
+            (About::Prompt { agent }, Err(failure)) => {
+                match self.queue.answered(request) {
+                    Some(message) => self.give_back(turn, composer, &agent, message, &failure),
+                    // The agent had it, and its turn failed.
+                    None => self.lives.failed(&agent, &failure.message),
+                }
+                let back = self.queue.decided(request, None);
+                self.comes_back(turn, composer, &agent, back, Why::Dropped);
+            }
             (About::Run { .. }, Ok(outcome)) => {
                 self.queue.answered(request);
                 if self.has_fields {
@@ -2190,10 +2211,9 @@ impl Session {
             asked.extend(request.map(|request| (request, waits)));
         }
         composer.stops(self.draft_of(agent));
-        let messages = self.queue.stops(agent, asked);
-        let why = match self.has_fields {
-            true => Why::Dropped,
-            false => Why::Taken,
+        let (messages, why) = match self.has_fields {
+            true => (self.queue.stops_unasked(agent), Why::Dropped),
+            false => (self.queue.stops(agent, asked), Why::Taken),
         };
         self.comes_back(turn, composer, agent, messages, why);
         let cancel = CancelOf {

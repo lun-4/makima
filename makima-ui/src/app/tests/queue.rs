@@ -5,6 +5,7 @@ use makima_lua::{FIELD_IN_USE, RAN_ALREADY};
 use makima_protocol::acp::SESSION_PROMPT;
 use makima_protocol::method::REFERENCES_EXPAND;
 use serde_json::json;
+use std::thread;
 use test_case::test_case;
 
 const RUNNING_PROMPT: &str = "long task";
@@ -40,15 +41,11 @@ fn starting_submit_follows_the_turn_it_folds_into() {
     rx.recv_timeout(SETTLE_TIMEOUT).unwrap();
     assert_ne!(app.status, Status::Streaming);
     app.submit_prompt(queued_msg(FOLDED_TEXT));
-    app.update(agent_msg_with_run_id(
-        AgentEvent::QueueItemConsumed {
-            text: FOLDED_TEXT.into(),
-            images: Vec::new(),
-            mcp_startup_notice: None,
-            already_displayed: false,
-        },
-        host,
-    ));
+    let since = Instant::now();
+    while app.is_sending() && since.elapsed() < SETTLE_TIMEOUT {
+        app.hear_lines();
+        thread::yield_now();
+    }
     assert_eq!((app.run_id, &app.status), (host, &Status::Streaming));
 }
 

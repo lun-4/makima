@@ -163,7 +163,7 @@ mod tests {
     use makima_agent::journal::Draft;
     use makima_domain::id::MakimaId;
     use makima_protocol::acp::SESSION_PROMPT;
-    use makima_protocol::method::REFERENCES_EXPAND;
+    use makima_protocol::method::{REFERENCES_EXPAND, SESSION_SYNC};
     use makima_providers::ImageMediaType;
     use serde_json::json;
 
@@ -235,6 +235,57 @@ mod tests {
         again.restore_resumed_session();
         assert_eq!(again.input_box.buffer.value(), draft);
         assert_eq!(again.input_box.pending_images().len(), 1);
+    }
+
+    /// The user sends this, as with Enter.
+    fn enter(app: &mut App, text: &str) -> Result<(), String> {
+        app.input_box.set_input(text.into());
+        let agent = app.agent_in(None);
+        let typed = app.input_box.typed();
+        app.send_submission(Some(agent), typed).map(|_| ())
+    }
+
+    #[test]
+    fn a_link_that_breaks_while_a_message_is_sent_loses_none_before_it() {
+        const FIRST: &str = "the @skill:first";
+        let mut app = test_app();
+        let mut worker = app.far_end();
+        enter(&mut app, FIRST).unwrap();
+        worker.breaks_meanwhile();
+        assert_eq!(enter(&mut app, TEXT), Err(WORKER_GONE.to_owned()));
+        assert_eq!(app.input_box.buffer.value(), TEXT);
+        assert!(app.main_chat().last_message_text().contains(FIRST));
+        assert!(!app.is_sending());
+    }
+
+    #[test]
+    fn a_command_that_runs_when_the_link_breaks_is_told() {
+        let mut app = test_app();
+        let mut worker = app.far_end();
+        let agent = app.agent_in(None);
+        app.run_command(Some(agent), "/deploy".to_owned(), Vec::new());
+        let synced = worker.asked(SESSION_SYNC).unwrap();
+        worker.answers(synced, &json!({}));
+        assert!(app.hear_lines() && !app.is_sending() && app.runs_command());
+        worker.breaks();
+        app.hear_lines();
+        assert!(!app.runs_command());
+        let told = app.last_notice().unwrap();
+        assert!(told.contains("while this command ran"), "{told}");
+        assert!(app.input_box.is_empty());
+    }
+
+    /// Else the next Enter would send it once more.
+    #[test]
+    fn a_message_leaves_the_field_although_the_one_before_is_refused_meanwhile() {
+        const FIRST: &str = "the @skill:first";
+        let mut app = test_app();
+        let worker = app.far_end();
+        enter(&mut app, FIRST).unwrap();
+        worker.refuses_meanwhile(worker.asked(REFERENCES_EXPAND).unwrap(), REFUSED);
+        enter(&mut app, TEXT).unwrap();
+        assert_eq!(app.input_box.buffer.value(), FIRST);
+        assert!(app.is_sending(), "the second one is on its way");
     }
 
     #[test]
