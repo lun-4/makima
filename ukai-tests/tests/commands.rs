@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -27,7 +28,9 @@ fn run(program: &Path, home: &Path, arguments: &[&str]) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
-    let _open = child.stdin.take();
+    let mut open = child.stdin.take().unwrap();
+    // Only a worker reads it, and the others may have ended by now.
+    let _ = writeln!(open, "the token of a store");
     child.wait_with_output().unwrap()
 }
 

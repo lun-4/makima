@@ -41,7 +41,7 @@ pub const TICKET_LIFETIME: Duration = Duration::from_secs(600);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const REVOKED: &str = "this node was revoked";
-pub const NOT_ENROLLED: &str = "this node is not enrolled here";
+pub const NOT_ENROLLED: &str = "this node is not enrolled here; it needs a new ticket";
 pub const TOO_OLD: &str =
     "this version of ukai is too old for the other machine; update it, then enroll again";
 pub const NO_MACHINE: &str = "a phone cannot let anybody in";
