@@ -60,6 +60,7 @@ use crate::{
     queue::{Queue, Way},
     setup::Setups,
     surfaces::{Surfaces, Todo, Wanted},
+    tasks::{Known, Tasks},
     time::Time,
     values::{QuestionId, Raw},
     view::{Agent, SessionLink, SessionPart},
@@ -259,6 +260,7 @@ pub struct Session {
     setups: Setups,
     surfaces: Surfaces,
     dialogs: Dialogs,
+    tasks: Tasks,
     /// Commands of the user that run, each with the agent that they are beside.
     shells: BTreeMap<String, String>,
     /// Agents that the user stopped, and that the worker said nothing about yet.
@@ -296,6 +298,7 @@ impl Session {
             setups: Setups::new(screen.is_rich),
             surfaces,
             dialogs,
+            tasks: Tasks::default(),
             shells: BTreeMap::new(),
             stopping: BTreeSet::new(),
             last_shell: 0,
@@ -315,6 +318,7 @@ impl Session {
         self.setups.opens();
         self.surfaces.opens();
         self.dialogs.opens();
+        self.tasks.wanted(false);
         self.asks.opens();
         self.queue.opens();
     }
@@ -1306,6 +1310,7 @@ impl Session {
         match act {
             SessionAction::Earlier => self.items.earlier(),
             SessionAction::Agent { agent } => self.turn_to(agent),
+            SessionAction::Tasks { are_shown } => self.tasks.wanted(are_shown),
             SessionAction::Look { call, is_seen } => {
                 let agent = self.agent().unwrap_or_default();
                 let asked = self.calls.look(&self.journal, &agent, &call, is_seen);
@@ -1873,6 +1878,13 @@ impl Session {
             self.dialogs.show(parts);
             self.calls.show(&self.journal, parts);
             self.queue.show(&agent, parts);
+            let known = Known {
+                journal: &self.journal,
+                calls: &self.calls,
+                lives: &self.lives,
+                setups: &self.setups,
+            };
+            self.tasks.show(known, parts);
         }
         self.asks.show(parts);
         self.attention.show(parts);

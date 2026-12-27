@@ -77,6 +77,9 @@ pub enum SessionPart {
     Setup(Setup),
     /// What the core itself has open, if anything.
     Dialog(Option<Dialog>),
+    /// What every agent does, and what runs in the background. Only while somebody
+    /// [looks](crate::SessionAction::Tasks).
+    Tasks(Vec<Task>),
     /// Something that a plugin shows. Only for a rich screen.
     Surface(Surface),
 }
@@ -447,6 +450,30 @@ pub struct DialogOption {
     pub section: Option<String>,
     /// For what is switched on and off. The dialog stays open then.
     pub is_on: Option<bool>,
+}
+
+/// An agent, or a call that one of them has in the background.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Task {
+    /// Whose conversation it is in.
+    pub agent: String,
+    /// Absent for the agent itself.
+    pub call: Option<String>,
+    /// Empty for the main agent.
+    pub name: String,
+    /// How many are above the one that it goes back to.
+    pub depth: u32,
+    /// Absent for the main agent.
+    pub is_over: Option<bool>,
+    /// Only of a call.
+    pub has_failed: bool,
+    /// The beginning of what was said there last.
+    pub last: String,
+    /// In tokens, and 0 if nobody knows.
+    pub context_size: u32,
+    /// The id of its last turn or of the call. The time that it began is in there, as in
+    /// `makima_domain::id::MakimaId`.
+    pub began: Option<String>,
 }
 
 /// Something that a plugin shows. A client that does not know its name leaves it out.

@@ -44,6 +44,7 @@ pub struct SeenThread {
     choices: Vec<Choice>,
     setup: Value,
     surfaces: BTreeMap<String, Value>,
+    tasks: Value,
 }
 
 impl SeenThread {
@@ -66,6 +67,7 @@ impl SeenThread {
             choices: Vec::new(),
             setup: Value::Null,
             surfaces: BTreeMap::new(),
+            tasks: Value::Null,
         }
     }
 
@@ -113,6 +115,7 @@ impl SeenThread {
                 self.choices = draft.choices;
             }
             SessionPart::Dialog(dialog) => self.dialog = dialog,
+            SessionPart::Tasks(tasks) => self.tasks = json!(tasks),
             SessionPart::Setup(setup) => self.setup = json!(setup),
             SessionPart::Surface(Surface { name, state, .. }) => {
                 match state {
@@ -142,6 +145,7 @@ impl SeenThread {
             "choices": self.choices.iter().map(|choice| &choice.label).collect::<Vec<_>>(),
             "setup": self.setup,
             "surfaces": self.surfaces,
+            "tasks": self.tasks,
             "dialog": self.dialog,
             "agents": agents.collect::<Vec<_>>(),
         })

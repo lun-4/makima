@@ -239,6 +239,12 @@ impl Setups {
     }
 
     /// The models that `agent` may use.
+    /// Of its context, in tokens.
+    pub(crate) fn size(&self, journal: &Journal, agent: &str) -> u32 {
+        let size = self.sizes.get(agent).copied();
+        size.unwrap_or_else(|| journal.context_size(agent))
+    }
+
     pub(crate) fn models(&self, agent: &str) -> impl Iterator<Item = &ModelName> {
         let Models { models, limits, .. } = &self.models;
         let limit = limits.iter().find(|limit| limit.agent == agent);
@@ -342,7 +348,6 @@ impl Setups {
         let agents = setups.iter().map(|(agent, is_main, setup)| {
             let id = agent.id.as_str();
             let is_working = is_working(id);
-            let size = self.sizes.get(id).copied();
             let AgentSetup {
                 model,
                 settings,
@@ -379,7 +384,7 @@ impl Setups {
                     label: mode.label.as_ref().unwrap_or(&mode.id),
                 },
                 context: Context {
-                    size: size.unwrap_or_else(|| journal.context_size(id)),
+                    size: self.size(journal, id),
                     window: self.windows.get(id).copied().unwrap_or_default(),
                 },
                 // Nothing says what one of them cost.

@@ -230,7 +230,7 @@ impl App {
     pub(crate) fn resolve_render_chat(&self) -> usize {
         self.task_picker
             .selected_item()
-            .map_or(self.active_chat, |entry| entry.chat_index)
+            .map_or(self.active_chat, |entry| entry.of.chat_index)
     }
 
     fn render_background(&self, frame: &mut Frame) {

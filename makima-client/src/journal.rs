@@ -134,10 +134,18 @@ impl Outcome {
     }
 }
 
+/// One that is not over.
+pub(crate) struct Running<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) call: &'a str,
+    pub(crate) agent: &'a str,
+}
+
 /// A call that went to the background. It runs until the job is over: its result in the conversation
 /// is only a receipt.
 struct Job {
     call: String,
+    agent: String,
     has_receipt: bool,
     is_over: bool,
 }
@@ -281,6 +289,8 @@ pub(crate) struct Journal {
     configs: BTreeMap<String, Vec<(u64, Config)>>,
     /// The generation that each turn was let in with, by turn.
     admitted: BTreeMap<String, u64>,
+    /// The turn that was let in last, by agent.
+    turns: BTreeMap<String, String>,
     /// That of the turn an agent is in, or was in last.
     generations: BTreeMap<String, u64>,
     /// Until they are over and have their receipt, by the ids that the journal gives them.
@@ -475,6 +485,20 @@ impl Journal {
     pub(crate) fn is_job(&self, call: &str) -> bool {
         let mut jobs = self.jobs.values();
         jobs.any(|job| job.call == call && !job.is_over)
+    }
+
+    pub(crate) fn running_jobs(&self) -> impl Iterator<Item = Running<'_>> {
+        let running = self.jobs.iter().filter(|(_, job)| !job.is_over);
+        running.map(|(id, job)| Running {
+            id,
+            call: &job.call,
+            agent: &job.agent,
+        })
+    }
+
+    /// The id of the turn that an agent is in, or was in last.
+    pub(crate) fn last_turn(&self, agent: &str) -> Option<&str> {
+        self.turns.get(agent).map(String::as_str)
     }
 
     /// `tool_done` of a job. It usually has a record before that, which says more.
@@ -800,9 +824,12 @@ impl Journal {
                 conversation.outcome = Some(outcome.clone());
                 change.turns.push((agent, outcome));
             }
-            StateChange::Job { id, call, result } => self.work_on(id, call, result, change),
+            StateChange::Job { id, call, result } => {
+                self.work_on((id, agent), call, result, change);
+            }
             StateChange::Admitted { turn } => {
-                self.admitted.insert(turn, generation);
+                self.admitted.insert(turn.clone(), generation);
+                self.turns.insert(agent, turn);
             }
             StateChange::TurnInput {
                 turn,
@@ -836,7 +863,7 @@ impl Journal {
 
     fn work_on(
         &mut self,
-        id: String,
+        (id, agent): (String, String),
         moved: Option<JobCall>,
         result: Option<JobResult>,
         change: &mut Change,
@@ -845,6 +872,7 @@ impl Journal {
             change.calls.push(call.clone());
             let job = Job {
                 call,
+                agent,
                 has_receipt: false,
                 is_over: false,
             };

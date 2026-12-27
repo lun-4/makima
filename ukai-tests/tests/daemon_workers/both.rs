@@ -380,8 +380,22 @@ fn a_subagent_looks_the_same_on_both() {
     let scout = both.next_turn();
     for tui in [&mut both.makima, &mut both.ukai] {
         tui.type_keys(AGENTS);
-        tui.wait_for_text("a scout");
+        tui.wait_for_text(" Tasks ");
         tui.type_keys(DOWN);
+    }
+    // The conversation of the one at the cursor is behind the list.
+    both.compare_rows("tasks", "from the scout", |rows| {
+        let is_age = |word: &str| {
+            let number = word.strip_suffix('s');
+            number.is_some_and(|number| number.parse::<u32>().is_ok())
+        };
+        let rows = part(rows, TASK)?.iter().map(|row| {
+            let words = row.split(' ').filter(|word| !is_age(word));
+            words.collect::<Vec<_>>().join(" ")
+        });
+        Some(rows.collect())
+    });
+    for tui in [&mut both.makima, &mut both.ukai] {
         tui.type_keys(ENTER);
     }
     both.same("scout", TASK, "from the scout");

@@ -533,15 +533,53 @@ impl Calls {
         (self.has_milestones && spent != Spent::default()).then_some(spent)
     }
 
+    /// Without what there is to know besides.
+    fn header(&self, call: &ToolCall) -> String {
+        let header = self.seen.get(&call.id).and_then(|seen| seen.header.clone());
+        // A worker that does not have the tool, or not yet, only says its name.
+        let header = header.filter(|header| *header != call.name);
+        header.unwrap_or_else(|| summary(&call.input))
+    }
+
+    /// How a call of this agent is called in a list.
+    pub(crate) fn title(&self, journal: &Journal, agent: &str, call: &str) -> String {
+        let mut pieces = journal.pieces(agent, 0).rev();
+        let found = pieces.find_map(|piece| match piece {
+            Piece::Call(found) if found.id == call => Some(found),
+            _ => None,
+        });
+        let Some(found) = found else {
+            return call.to_owned();
+        };
+        let header = self.header(found);
+        let first = header.lines().next().filter(|line| !line.is_empty());
+        first.unwrap_or(&found.name).to_owned()
+    }
+
+    /// The beginning of what is last in the conversation of this agent.
+    pub(crate) fn last_said(&self, journal: &Journal, agent: &str) -> Option<String> {
+        let mut texts = journal
+            .pieces(agent, 0)
+            .rev()
+            .filter_map(|piece| match piece {
+                Piece::User { text, .. }
+                | Piece::Answer { text, .. }
+                | Piece::Note { text, .. } => {
+                    Some(text.chars().take(SHOWN_CHARS).collect::<String>())
+                }
+                Piece::Call(call) => Some(self.header(call)),
+                Piece::Milestone(_) | Piece::Compaction(_) => None,
+            });
+        texts.find(|text| !text.trim().is_empty())
+    }
+
     fn call(&self, journal: &Journal, call: &ToolCall) -> Item {
         let unseen = Seen::default();
         let seen = self.seen.get(&call.id).unwrap_or(&unseen);
         let outcome = journal.outcome(&call.id);
         let has_failed = outcome.map(|outcome| outcome.is_error);
         let has_failed = has_failed.or(seen.has_failed);
-        // A worker that does not have the tool, or not yet, only says its name.
-        let header = seen.header.clone().filter(|header| *header != call.name);
-        let header = header.unwrap_or_else(|| summary(&call.input));
+        let header = self.header(call);
         let annotation = annotation(journal, &call.id, seen);
         Item::Tool {
             call: call.id.clone(),

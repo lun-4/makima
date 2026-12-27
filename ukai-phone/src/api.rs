@@ -18,8 +18,8 @@ pub use ukai_core_host::{
         DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, MadeCall, Milestone,
         Model, NewThread, Notice, Place, Placement, PlanChoice, PlanOffer, Project, ProjectCopy,
         Question, QuestionOption, Queued, Revocation, SessionLink as ThreadLink,
-        SessionPart as ThreadPart, Setup, Spent, StartQuestion, Status, Surface, ThinkingChoice,
-        Thread, ThreadState, ToolState, Used, Waiting,
+        SessionPart as ThreadPart, Setup, Spent, StartQuestion, Status, Surface, Task,
+        ThinkingChoice, Thread, ThreadState, ToolState, Used, Waiting,
     },
 };
 use ukai_core_host::{Input, Screen, Start, fresh_seed};
@@ -292,6 +292,9 @@ pub enum ThreadAction {
     Earlier,
     Agent {
         agent: Option<String>,
+    },
+    Tasks {
+        are_shown: bool,
     },
     Look {
         call: String,
@@ -626,7 +629,21 @@ pub enum ThreadPart {
     Draft(Draft),
     Setup(Setup),
     Dialog(Option<Dialog>),
+    Tasks(Vec<Task>),
     Surface(Surface),
+}
+
+#[uniffi::remote(Record)]
+pub struct Task {
+    pub agent: String,
+    pub call: Option<String>,
+    pub name: String,
+    pub depth: u32,
+    pub is_over: Option<bool>,
+    pub has_failed: bool,
+    pub last: String,
+    pub context_size: u32,
+    pub began: Option<String>,
 }
 
 #[uniffi::remote(Enum)]

@@ -157,6 +157,7 @@ export type Written = { revision: number; text: string; caret: number };
 export type SessionAction =
   | "earlier"
   | { agent: { agent: string | null } }
+  | { tasks: { are_shown: boolean } }
   | { look: { call: string; is_seen: boolean } }
   | { click: { call: string; line: number | null } }
   | { picture: { question: QuestionId; item: number; picture: number } }
@@ -229,6 +230,7 @@ export type SessionPart =
   | { draft: Draft }
   | { setup: Setup }
   | { dialog: Dialog | null }
+  | { tasks: Array<Task> }
   | { surface: Surface };
 
 export type SessionLink =
@@ -255,7 +257,9 @@ export type Milestone =
   | { post: { text: string; level: string; agent: string | null } }
   | { plan: { path: string; text: string } };
 
-export type Spent = { tokens: string | null; model: string | null };
+export type Spent = { used: Used | null; noted: string | null; model: string | null };
+
+export type Used = { input: number; output: number; cost: number | null; is_total: boolean };
 
 export type MadeCall = { call: string; depth: number; name: string; header: string; state: ToolState; annotation: string | null; output_lines: number; shows_made: boolean; spent: Spent | null };
 
@@ -312,6 +316,8 @@ export type DialogKind =
 export type DialogField = { prompt: string; text: string; is_secret: boolean };
 
 export type DialogOption = { label: string; detail: string | null; section: string | null; is_on: boolean | null };
+
+export type Task = { agent: string; call: string | null; name: string; depth: number; is_over: boolean | null; has_failed: boolean; last: string; context_size: number; began: string | null };
 
 export type Surface = { name: string; id: number; state: Raw | null };
 

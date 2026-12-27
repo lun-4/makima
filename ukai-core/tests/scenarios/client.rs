@@ -424,6 +424,10 @@ impl Client {
                 let agent = step["agent"].as_str().map(str::to_owned);
                 self.in_thread(SessionAction::Agent { agent })
             }
+            "tasks" => {
+                let are_shown = step["are_shown"] != false;
+                self.in_thread(SessionAction::Tasks { are_shown })
+            }
             "look" => self.look_at(text(&step["call"])),
             "answer" => self.answer(step),
             "rewind" => self.in_thread(SessionAction::Rewind),

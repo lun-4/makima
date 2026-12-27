@@ -31,6 +31,7 @@ mod queue;
 mod session;
 mod setup;
 mod surfaces;
+mod tasks;
 mod time;
 mod transcript;
 mod values;

@@ -28,7 +28,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 pub use self::rewind::REWIND_WARNING;
 #[cfg(test)]
@@ -49,7 +49,7 @@ use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
 use crate::components::input::{InputAction, InputBox, ParkedInput, Submission};
 use crate::components::keybindings::key;
-use crate::components::list_picker::{ClockSample, ListPicker, PickerAction, PickerItem};
+use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
 use crate::components::lua_picker::{LuaPicker, LuaPickerAction};
@@ -63,6 +63,7 @@ use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::question_form::{QuestionAction, QuestionForm};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
+use crate::components::task_list;
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::tool_display;
 use crate::components::truncate;
@@ -109,9 +110,7 @@ use makima_lua::{
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
 use makima_providers::Model;
-use makima_providers::{
-    ContentBlock, Message, ModelId, ModelSelectionPatch, ModelSettingsPatch, format_tokens,
-};
+use makima_providers::{ContentBlock, Message, ModelId, ModelSelectionPatch, ModelSettingsPatch};
 #[cfg(test)]
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
@@ -186,10 +185,7 @@ pub(crate) const UNKNOWN_PROMPT_ERR: &str = "no such prompt in the latest list";
 pub(crate) const NOTHING_TO_TRUST_MSG: &str = "nothing to trust in this folder";
 const TRUSTED_PREFIX: &str = "Trusted this folder: ";
 
-const TASK_DONE_DETAIL: &str = "✓ ";
 const MISSING_TOOL_COMPLETION: &str = "Tool did not report completion before the turn ended";
-/// Length cap for the `/tasks` row message snippet (AC.10).
-const SNIPPET_CHARS: usize = 64;
 
 const NOTIFICATION_PREVIEW_CHARS: usize = 120;
 
@@ -280,60 +276,13 @@ pub(super) struct BackgroundCallView {
 }
 
 #[derive(Clone)]
-pub(super) struct TaskEntry {
-    name: String,
-    finished: Option<bool>,
+pub(super) struct ChatTask {
     chat_index: usize,
     identity: TaskIdentity,
     parent_chat_index: Option<usize>,
-    depth: usize,
-    /// First `SNIPPET_CHARS` of the subagent chat's last message, shown dimly.
-    snippet: String,
-    context: String,
-    started_at: Option<SystemTime>,
 }
 
-impl PickerItem for TaskEntry {
-    fn label(&self) -> &str {
-        &self.name
-    }
-    fn depth(&self) -> usize {
-        self.depth
-    }
-    fn detail(&self) -> Option<&str> {
-        matches!(self.finished, Some(true)).then_some(TASK_DONE_DETAIL)
-    }
-    fn suffix(&self) -> Option<&str> {
-        (!self.snippet.is_empty()).then_some(self.snippet.as_str())
-    }
-    fn is_spinning(&self) -> bool {
-        matches!(self.finished, Some(false))
-    }
-    fn context_str(&self) -> Option<&str> {
-        (!self.context.is_empty()).then_some(self.context.as_str())
-    }
-    fn age(&self, now: &ClockSample) -> Option<Duration> {
-        let started = self.started_at?.duration_since(UNIX_EPOCH).ok()?;
-        Some(now.unix.saturating_sub(started))
-    }
-    fn is_finished(&self) -> bool {
-        matches!(self.finished, Some(true))
-    }
-}
-
-/// {text} on one line, cut to `SNIPPET_CHARS`. Each word takes at least one of
-/// them, so a long reply is not read past that many words.
-fn truncate_snippet(text: &str) -> String {
-    let words: Vec<&str> = text.split_whitespace().take(SNIPPET_CHARS).collect();
-    let line = words.join(" ");
-    let mut chars = line.chars();
-    let truncated: String = chars.by_ref().take(SNIPPET_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{truncated}…")
-    } else {
-        truncated
-    }
-}
+pub(super) type TaskEntry = task_list::TaskEntry<ChatTask>;
 
 pub enum Msg {
     Key(KeyEvent),
@@ -1570,23 +1519,17 @@ impl App {
                     }
                     PickerAction::Select(entry) => {
                         self.task_picker_original = None;
-                        match &entry.identity {
+                        match &entry.of.identity {
                             TaskIdentity::Background(id) => {
-                                self.active_chat = entry.chat_index;
-                                let status = self
-                                    .background_calls
-                                    .iter()
-                                    .find(|call| &call.id == id)
-                                    .map_or("running", |call| match call.finished {
-                                        None => "running",
-                                        Some(true) => "failed",
-                                        Some(false) => "finished",
-                                    });
-                                self.notify(Notice::info(format!(
-                                    "Background task {id}: {status}"
+                                self.active_chat = entry.of.chat_index;
+                                let mut calls = self.background_calls.iter();
+                                let call = calls.find(|call| call.id == *id);
+                                let has_failed = call.and_then(|call| call.finished);
+                                self.notify(Notice::info(task_list::background_status(
+                                    id, has_failed,
                                 )));
                             }
-                            _ => self.active_chat = entry.chat_index,
+                            _ => self.active_chat = entry.of.chat_index,
                         }
                         vec![]
                     }
@@ -1763,36 +1706,39 @@ impl App {
             .chats
             .iter()
             .enumerate()
-            .map(|(chat_index, chat)| TaskEntry {
-                name: chat.name.clone(),
-                finished: (chat_index > 0).then_some(chat.is_finished()),
-                chat_index,
-                identity: if chat_index == 0 {
-                    TaskIdentity::Main
-                } else if let Some(agent_id) = chat.agent_id {
-                    TaskIdentity::Agent(agent_id)
-                } else if let Some(subagent_id) = &chat.subagent_id {
-                    TaskIdentity::Restored(subagent_id.clone())
-                } else {
-                    TaskIdentity::Unidentified(chat_index)
-                },
-                parent_chat_index: chat.parent_agent_id.and_then(|parent_id| {
-                    self.chats
-                        .iter()
-                        .position(|parent| parent.agent_id == Some(parent_id))
-                }),
-                depth: 0,
-                snippet: if chat_index == 0 {
-                    String::new()
-                } else {
-                    truncate_snippet(chat.last_message_text())
-                },
-                context: if chat_index > 0 && chat.context_size > 0 {
-                    format_tokens(chat.context_size)
-                } else {
-                    String::new()
-                },
-                started_at: (chat_index > 0).then_some(chat.started_at()).flatten(),
+            .map(|(chat_index, chat)| {
+                let is_task = chat_index > 0;
+                TaskEntry {
+                    name: chat.name.clone(),
+                    finished: is_task.then_some(chat.is_finished()),
+                    depth: 0,
+                    snippet: match is_task {
+                        true => task_list::truncate_snippet(chat.last_message_text()),
+                        false => String::new(),
+                    },
+                    context: match is_task {
+                        true => task_list::context(chat.context_size),
+                        false => String::new(),
+                    },
+                    started_at: is_task.then_some(chat.started_at()).flatten(),
+                    of: ChatTask {
+                        chat_index,
+                        identity: if !is_task {
+                            TaskIdentity::Main
+                        } else if let Some(agent_id) = chat.agent_id {
+                            TaskIdentity::Agent(agent_id)
+                        } else if let Some(subagent_id) = &chat.subagent_id {
+                            TaskIdentity::Restored(subagent_id.clone())
+                        } else {
+                            TaskIdentity::Unidentified(chat_index)
+                        },
+                        parent_chat_index: chat.parent_agent_id.and_then(|parent_id| {
+                            self.chats
+                                .iter()
+                                .position(|parent| parent.agent_id == Some(parent_id))
+                        }),
+                    },
+                }
             })
             .collect();
         entries[1..].sort_by(|a, b| {
@@ -1809,16 +1755,18 @@ impl App {
                     .filter(|line| !line.is_empty())
                     .map_or_else(|| call.tool.clone(), str::to_owned),
                 finished: Some(call.finished.is_some()),
-                chat_index: call.chat_index,
-                identity: TaskIdentity::Background(call.id.clone()),
-                parent_chat_index: Some(call.chat_index),
                 depth: 0,
                 snippet: String::new(),
                 context: match call.finished {
-                    Some(true) => "failed".into(),
+                    Some(true) => task_list::FAILED.into(),
                     _ => String::new(),
                 },
                 started_at: Some(call.started_at),
+                of: ChatTask {
+                    chat_index: call.chat_index,
+                    identity: TaskIdentity::Background(call.id.clone()),
+                    parent_chat_index: Some(call.chat_index),
+                },
             }
         }));
         Self::order_task_hierarchy(entries)
@@ -1832,15 +1780,15 @@ impl App {
             ordered: &mut Vec<TaskEntry>,
         ) {
             entry.depth = depth;
-            let parent = entry.chat_index;
-            let leaf = matches!(entry.identity, TaskIdentity::Background(_));
+            let parent = entry.of.chat_index;
+            let leaf = matches!(entry.of.identity, TaskIdentity::Background(_));
             ordered.push(entry);
             if leaf {
                 return;
             }
             while let Some(index) = remaining
                 .iter()
-                .position(|entry| entry.parent_chat_index == Some(parent))
+                .position(|entry| entry.of.parent_chat_index == Some(parent))
             {
                 let child = remaining.remove(index);
                 append_subtree(child, depth + 1, remaining, ordered);
@@ -1851,7 +1799,7 @@ impl App {
         while !entries.is_empty() {
             let index = entries
                 .iter()
-                .position(|entry| entry.parent_chat_index.is_none())
+                .position(|entry| entry.of.parent_chat_index.is_none())
                 .unwrap_or(0);
             let root = entries.remove(index);
             append_subtree(root, 0, &mut entries, &mut ordered);
@@ -1861,9 +1809,9 @@ impl App {
 
     fn open_tasks(&mut self) {
         self.task_picker_original = Some(self.active_chat);
-        self.task_picker.open(self.task_entries(), " Tasks ");
+        self.task_picker.open(self.task_entries(), task_list::TITLE);
         self.task_picker
-            .select_item_by(|entry| entry.chat_index == self.active_chat);
+            .select_item_by(|entry| entry.of.chat_index == self.active_chat);
     }
 
     fn sync_task_picker(&mut self) {
@@ -1873,21 +1821,21 @@ impl App {
         let selected = self
             .task_picker
             .selected_item()
-            .map(|entry| entry.identity.clone());
+            .map(|entry| entry.of.identity.clone());
         let previous = self
             .task_picker
             .items()
             .unwrap_or_default()
             .iter()
-            .map(|entry| entry.identity.clone())
+            .map(|entry| entry.of.identity.clone())
             .collect::<Vec<_>>();
         self.task_picker.replace_items_preserving_order(
             Self::reconcile_task_entries(&previous, self.task_entries()),
-            |previous, current| previous.identity == current.identity,
+            |previous, current| previous.of.identity == current.of.identity,
         );
         if let Some(identity) = selected {
             self.task_picker
-                .select_item_by(|entry| entry.identity == identity);
+                .select_item_by(|entry| entry.of.identity == identity);
         }
     }
 
@@ -1897,7 +1845,10 @@ impl App {
     ) -> Vec<TaskEntry> {
         let mut ordered = Vec::with_capacity(current.len());
         for identity in previous {
-            if let Some(index) = current.iter().position(|entry| &entry.identity == identity) {
+            if let Some(index) = current
+                .iter()
+                .position(|entry| &entry.of.identity == identity)
+            {
                 ordered.push(current.remove(index));
             }
         }

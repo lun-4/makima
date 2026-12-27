@@ -872,7 +872,7 @@ fn a_moved_call_appears_in_tasks_until_it_finishes() {
     let entry = app
         .task_entries()
         .into_iter()
-        .find(|entry| matches!(&entry.identity, TaskIdentity::Background(id) if id == "call_moved"))
+        .find(|entry| matches!(&entry.of.identity, TaskIdentity::Background(id) if id == "call_moved"))
         .expect("a moved call is a task");
     assert_eq!(entry.name, "cargo test");
     assert_eq!(entry.finished, Some(false), "a running call spins");
@@ -892,7 +892,7 @@ fn a_moved_call_appears_in_tasks_until_it_finishes() {
     let entry = app
         .task_entries()
         .into_iter()
-        .find(|entry| matches!(&entry.identity, TaskIdentity::Background(id) if id == "call_moved"))
+        .find(|entry| matches!(&entry.of.identity, TaskIdentity::Background(id) if id == "call_moved"))
         .expect("a finished call stays listed");
     assert_eq!(entry.finished, Some(true));
 }
@@ -914,7 +914,9 @@ fn a_lost_background_call_reads_as_failed() {
     let entry = app
         .task_entries()
         .into_iter()
-        .find(|entry| matches!(&entry.identity, TaskIdentity::Background(id) if id == "call_lost"))
+        .find(
+            |entry| matches!(&entry.of.identity, TaskIdentity::Background(id) if id == "call_lost"),
+        )
         .expect("a lost call stays listed");
     assert_eq!(entry.finished, Some(true));
     assert_eq!(entry.context, "failed");
@@ -976,7 +978,7 @@ fn selecting_a_background_task_row_renders_its_chat() {
         .items()
         .unwrap()
         .iter()
-        .position(|entry| matches!(&entry.identity, TaskIdentity::Background(_)))
+        .position(|entry| matches!(&entry.of.identity, TaskIdentity::Background(_)))
         .expect("the moved call is listed");
     app.task_picker.select(index);
     assert_eq!(app.resolve_render_chat(), 0);

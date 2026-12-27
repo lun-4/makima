@@ -852,6 +852,66 @@ fn a_dialog_is_read_and_chosen_from(kind: DialogKind, title: &str, has_text: boo
     assert!(!screen.text().contains(title));
 }
 
+fn task(agent: &str, name: &str, call: Option<&str>) -> view::Task {
+    view::Task {
+        agent: agent.to_owned(),
+        call: call.map(str::to_owned),
+        name: name.to_owned(),
+        depth: u32::from(!name.is_empty()),
+        is_over: (!name.is_empty()).then_some(false),
+        has_failed: false,
+        last: format!("{name} said"),
+        context_size: 1_500,
+        began: None,
+    }
+}
+
+fn on_agent(agent: &str) -> SessionAction {
+    let agent = Some(agent.to_owned());
+    SessionAction::Agent { agent }
+}
+
+/// Each conversation is behind the list while the cursor is on it, and Esc has the first one back.
+#[test]
+fn a_list_of_agents_shows_what_each_of_them_said() {
+    let mut screen = opened();
+    screen.part(SessionPart::Agents {
+        agents: Vec::new(),
+        shown: Some("main".to_owned()),
+    });
+    let open = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let list = [true, false].map(|are_shown| SessionAction::Tasks { are_shown });
+    for leaves in [KeyCode::Esc, KeyCode::Enter] {
+        screen.told();
+        screen.home.handle(Event::Key(open));
+        assert_eq!(screen.told(), list[..1]);
+        let tasks = |scout: &str| {
+            let call = task("scout", "make", Some("c1"));
+            SessionPart::Tasks(vec![
+                task("main", "", None),
+                task("scout", scout, None),
+                call,
+            ])
+        };
+        screen.part(tasks("a scout"));
+        let shown = screen.draw(BIG).join("\n");
+        for text in ["Tasks", "Main", "a scout", "a scout said", "1.5k", "make"] {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+        screen.key(KeyCode::Down);
+        assert_eq!(screen.told(), [on_agent("scout")]);
+        // The cursor stays, and nothing is asked again.
+        screen.part(tasks("another name"));
+        screen.key(leaves);
+        let after = match leaves {
+            KeyCode::Esc => vec![on_agent("main"), list[1].clone()],
+            _ => vec![list[1].clone()],
+        };
+        assert_eq!(screen.told(), after);
+        assert!(!screen.draw(BIG).join("\n").contains("Tasks"));
+    }
+}
+
 const PLAN_CHOICES: [PlanChoice; 6] = [
     PlanChoice::Refine,
     PlanChoice::Implement,

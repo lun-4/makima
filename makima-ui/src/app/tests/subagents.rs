@@ -571,13 +571,15 @@ fn task_age_uses_wall_clock_start() {
     let entry = |started_at| TaskEntry {
         name: "task".into(),
         finished: Some(true),
-        chat_index: 1,
-        identity: TaskIdentity::Unidentified(1),
-        parent_chat_index: None,
         depth: 0,
         snippet: String::new(),
         context: String::new(),
         started_at,
+        of: ChatTask {
+            chat_index: 1,
+            identity: TaskIdentity::Unidentified(1),
+            parent_chat_index: None,
+        },
     };
 
     assert_eq!(
@@ -638,7 +640,7 @@ fn task_entries_sorted_running_first() {
     finish_subagent(&mut app, "task1", false);
 
     let entries = app.task_entries();
-    assert_eq!(entries[0].chat_index, 0, "main chat stays first");
+    assert_eq!(entries[0].of.chat_index, 0, "main chat stays first");
     assert!(
         !entries[1].is_finished(),
         "running subagent before finished"
@@ -667,7 +669,7 @@ fn task_entries_sort_alive_then_most_recent() {
     assert_eq!(
         entries
             .iter()
-            .map(|entry| entry.chat_index)
+            .map(|entry| entry.of.chat_index)
             .collect::<Vec<_>>(),
         vec![0, 2, 1, 3]
     );
@@ -680,7 +682,7 @@ fn task_entry_shows_context_and_age() {
     let entries = app.task_entries();
 
     let clock = clock_at(SystemTime::now());
-    let sub = entries.iter().find(|e| e.chat_index == 1).unwrap();
+    let sub = entries.iter().find(|e| e.of.chat_index == 1).unwrap();
     assert_eq!(sub.context_str(), Some("5.0k"));
     assert!(sub.age(&clock).is_some());
 
@@ -701,7 +703,7 @@ fn finished_subagent_entry_is_finished_flag() {
 
     finish_subagent_task(&mut app, false);
     let done_entries = app.task_entries();
-    let done = done_entries.iter().find(|e| e.chat_index == 1).unwrap();
+    let done = done_entries.iter().find(|e| e.of.chat_index == 1).unwrap();
     assert!(done.is_finished());
 }
 
@@ -992,7 +994,7 @@ fn parent_error_preserves_running_and_completed_children() {
         .items()
         .unwrap()
         .iter()
-        .find(|entry| entry.chat_index == 2)
+        .find(|entry| entry.of.chat_index == 2)
         .unwrap();
     assert_eq!(running.finished, Some(false));
     for (index, (id, model, finished)) in [

@@ -211,6 +211,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **agents-1** Every agent has its own items, live text, state, queue and failure. *A knows only the main one.*
 - **agents-2** Messages and stops are for the agent on screen.
 - **agents-3** One that has ended refuses, and the message is back.
+- **agents-4** A list of all agents has what each does, the beginning of what it said last, the size of its context and when it began, and the calls in the background below their agents. Who works is first, and the newest of those. While the list is there nothing in it changes its place. *Only for a client that has such a list on screen (`SessionAction::Tasks`), which is the ukai TUI.*
 - **plugin-1** The worker asks its client to list, rename, start or read threads, and gets an answer. *A refuses, so `/rename` fails there. New.*
 - **plugin-2** Notices of plugins are told, errors as such. The plugin that is on by default makes toasts of them. A screen that has no toasts tells what each of them says, once. One that has no windows says that there is one.
 - **plugin-6** A screen without windows of plugins says so with each command (`text_only`), so that a plugin can answer in text instead. No client knows such a command by name.

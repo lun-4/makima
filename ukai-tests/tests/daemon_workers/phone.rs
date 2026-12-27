@@ -135,7 +135,8 @@ impl Open {
             | ThreadPart::Agents { .. }
             | ThreadPart::Dialog(_)
             | ThreadPart::Setup(_)
-            | ThreadPart::Surface(_) => {}
+            | ThreadPart::Surface(_)
+            | ThreadPart::Tasks(_) => {}
         }
     }
 

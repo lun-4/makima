@@ -348,7 +348,7 @@ fn a_subagent_has_its_path_and_a_batch_lists_its_calls() {
     tui.type_keys(ENTER);
     tui.wait_for_text(ANSWER);
     tui.type_keys(AGENTS);
-    tui.wait_for_text(" Agents ");
+    tui.wait_for_text(" Tasks ");
     tui.type_keys(DOWN);
     tui.type_keys(ENTER);
     shows(&mut tui, PATH);

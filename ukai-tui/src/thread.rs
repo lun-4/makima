@@ -58,6 +58,7 @@ use super::surfaces::{
     discard, run_keymap, touch,
 };
 use super::talk::Talk;
+use super::tasks::{Done, TaskList};
 
 const WHEEL_ROWS: i32 = 3;
 const PAGE_OVERLAP: i32 = 2;
@@ -89,7 +90,6 @@ const THINKING_MENU: &str = "thinking_menu";
 const PERMISSION_MENU: &str = "permission_menu";
 const TASKS: &str = "tasks";
 const HELP: &str = "help";
-const MAIN: &str = "Main";
 
 /// Something for whoever has the thread.
 #[derive(Debug, PartialEq)]
@@ -138,6 +138,7 @@ enum Front {
     /// Any but a plan.
     Dialog,
     List,
+    Tasks,
     Picker,
     /// A permission or a question. Of the windows, only one that stands free goes before a question.
     Ask,
@@ -199,6 +200,7 @@ pub(super) struct Open {
     menu: Menu,
     is_plugins_menu: bool,
     list: Option<List>,
+    tasks: Option<TaskList>,
     dialog: Option<Shown>,
     /// The address that the browser has already.
     browsed: Option<String>,
@@ -316,6 +318,7 @@ impl Open {
             menu: Menu::default(),
             is_plugins_menu: false,
             list: None,
+            tasks: None,
             dialog: None,
             browsed: None,
             search: SearchModal::new(),
@@ -419,6 +422,11 @@ impl Open {
                 self.setup = setup;
                 self.refresh_list();
             }
+            SessionPart::Tasks(tasks) => {
+                if let Some(list) = &mut self.tasks {
+                    list.show(tasks);
+                }
+            }
             SessionPart::Dialog(dialog) => {
                 match (&mut self.dialog, dialog) {
                     (Some(shown), Some(dialog)) => shown.update(dialog),
@@ -462,6 +470,9 @@ impl Open {
                     self.menu.close();
                 }
                 self.list.take_if(|list| list.is_plugins);
+                if self.tasks.take_if(|list| list.is_plugins).is_some() {
+                    self.act(SessionAction::Tasks { are_shown: false });
+                }
             }
         }
     }
@@ -592,11 +603,14 @@ impl Open {
             self.is_plugins_menu = is_plugins;
             return;
         }
+        if action == TASKS {
+            self.tasks = Some(TaskList::new(self.shown.clone(), is_plugins));
+            return self.act(SessionAction::Tasks { are_shown: true });
+        }
         let known = [
             (MODEL_PICKER, " Model "),
             (MODE_MENU, " Mode "),
             (THINKING_MENU, " Thinking "),
-            (TASKS, " Agents "),
             (HELP, " Keys "),
         ];
         let Some((of, title)) = known.into_iter().find(|(name, _)| *name == action) else {
@@ -679,18 +693,6 @@ impl Open {
                     choice(option.label.clone(), None, setting)
                 });
                 (options.collect(), now.unwrap_or_default())
-            }
-            TASKS => {
-                let agents = self.agents.iter().enumerate();
-                let agents = agents.map(|(index, Agent { id, name })| {
-                    let label = match (index, name.is_empty()) {
-                        (0, _) => MAIN,
-                        (_, true) => id,
-                        (_, false) => name,
-                    };
-                    choice(label.to_owned(), None, id.clone())
-                });
-                (agents.collect(), self.shown.clone().unwrap_or_default())
             }
             _ => {
                 let entries = self.surfaces.keymaps.entries.iter();
@@ -783,7 +785,6 @@ impl Open {
                     &json!({ "type": "model", "selection": selection, "save": "nothing" }),
                 );
             }
-            TASKS => self.act(SessionAction::Agent { agent: Some(value) }),
             _ => {
                 if let Ok(id) = value.parse() {
                     self.act(run_keymap(id));
@@ -924,6 +925,7 @@ impl Open {
             (self.search.is_open(), Front::Search),
             (self.dialog.is_some() && !self.has_plan(), Front::Dialog),
             (self.list.is_some(), Front::List),
+            (self.tasks.is_some(), Front::Tasks),
             (!self.surfaces.pickers.is_empty(), Front::Picker),
         ];
         let mut is_open = is_open.into_iter();
@@ -1008,6 +1010,7 @@ impl Open {
             }
             Front::Search => return self.search_key(key),
             Front::List => return self.list_key(key),
+            Front::Tasks => return self.tasks_key(key),
             Front::Picker => {
                 let Some(picker) = self.surfaces.pickers.last_mut() else {
                     return;
@@ -1126,6 +1129,25 @@ impl Open {
         }
         if list.is_plugins {
             self.act(close(MENU, ONLY));
+        }
+    }
+
+    fn tasks_key(&mut self, key: KeyEvent) {
+        let Some(list) = &mut self.tasks else {
+            return;
+        };
+        let Done {
+            acts,
+            said,
+            is_closed,
+        } = list.handle_key(key);
+        self.wants.extend(acts.into_iter().map(Want::Act));
+        self.wants.extend(said.map(Want::Say));
+        if let Some(list) = self.tasks.take_if(|_| is_closed) {
+            self.act(SessionAction::Tasks { are_shown: false });
+            if list.is_plugins {
+                self.act(close(MENU, ONLY));
+            }
         }
     }
 
@@ -1376,6 +1398,10 @@ impl Open {
                     list.picker.handle_paste(text);
                 }
             }
+            Front::Tasks => {
+                let act = self.tasks.as_mut().and_then(|list| list.paste(text));
+                self.wants.extend(act.map(Want::Act));
+            }
             Front::Picker => {
                 if let Some(picker) = self.surfaces.pickers.last_mut() {
                     picker.list.handle_paste(text);
@@ -1490,6 +1516,12 @@ impl Open {
             Some(Front::List) => {
                 if let Some(list) = &mut self.list {
                     list.picker.scroll(rows);
+                }
+                return;
+            }
+            Some(Front::Tasks) => {
+                if let Some(list) = &mut self.tasks {
+                    list.scroll(rows);
                 }
                 return;
             }
@@ -1923,6 +1955,10 @@ impl Open {
         }
         if let Some(list) = &mut self.list {
             let rect = list.picker.view(frame, area);
+            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+        }
+        if let Some(list) = &mut self.tasks {
+            let rect = list.draw(frame, area);
             self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
         }
         let theme = self.themes.generation();

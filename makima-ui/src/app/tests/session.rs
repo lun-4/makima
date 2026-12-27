@@ -690,11 +690,11 @@ fn restored_subagents_keep_age_and_context_and_are_finished(with_turn: bool) {
     assert_eq!(app.chats[1].subagent_id.as_deref(), Some(KEY));
 
     let entries = app.task_entries();
-    let sub = entries.iter().find(|e| e.chat_index == 1).unwrap();
+    let sub = entries.iter().find(|e| e.of.chat_index == 1).unwrap();
     assert!(sub.is_finished());
     assert!(sub.age(&clock_at(SystemTime::now())).is_some());
     assert_eq!(sub.depth(), 1);
-    assert_eq!(sub.parent_chat_index, Some(0));
+    assert_eq!(sub.of.parent_chat_index, Some(0));
 
     let root = AgentId::generate();
     let child = AgentId::generate();
@@ -746,15 +746,15 @@ fn task_picker_reopen_restores_default_status_sorting() {
         Some("build"),
     ));
     open_tasks_picker(&mut app);
-    let first_task = app.task_picker.item(1).unwrap().chat_index;
+    let first_task = app.task_picker.item(1).unwrap().of.chat_index;
     app.chats[first_task].mark_finished(DisplayRole::Assistant, "done");
     app.sync_task_picker();
-    assert_eq!(app.task_picker.item(1).unwrap().chat_index, first_task);
+    assert_eq!(app.task_picker.item(1).unwrap().of.chat_index, first_task);
 
     app.task_picker.close();
     open_tasks_picker(&mut app);
     assert_eq!(app.task_picker.item(1).unwrap().finished, Some(false));
-    assert_eq!(app.task_picker.item(2).unwrap().chat_index, first_task);
+    assert_eq!(app.task_picker.item(2).unwrap().of.chat_index, first_task);
 }
 
 #[test]

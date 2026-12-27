@@ -22,6 +22,11 @@ pub enum SessionAction {
     Agent {
         agent: Option<String>,
     },
+    /// Whether a list of all agents is on screen. Then
+    /// [`SessionPart::Tasks`](crate::view::SessionPart::Tasks) follows them.
+    Tasks {
+        are_shown: bool,
+    },
     /// Whether the whole body of a call is on screen. Then
     /// [`SessionPart::Body`](crate::view::SessionPart::Body) follows it.
     Look {

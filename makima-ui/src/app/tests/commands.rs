@@ -689,7 +689,7 @@ fn open_tasks_picker_highlights_active_chat_after_sort() {
     app.update(Msg::Key(kb::TASKS.to_key_event()));
     assert!(app.task_picker.is_open());
     assert_eq!(
-        app.task_picker.selected_item().unwrap().chat_index,
+        app.task_picker.selected_item().unwrap().of.chat_index,
         1,
         "picker highlights the active chat, not the sorted row"
     );
@@ -707,12 +707,12 @@ fn task_picker_preview_tracks_selected_chat_across_concurrent_reorder() {
     app.active_chat = 1;
     app.open_tasks();
 
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 1);
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 1);
     assert_eq!(app.resolve_render_chat(), 1);
 
     finish_subagent(&mut app, "task2", false);
 
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 1);
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 1);
     assert_eq!(app.resolve_render_chat(), 1);
 }
 
@@ -732,7 +732,7 @@ fn task_picker_finished_ages_advance_without_row_refresh() {
     let selected_chat = app
         .task_picker
         .selected_item()
-        .map(|entry| entry.chat_index);
+        .map(|entry| entry.of.chat_index);
 
     let rows = picker_rows(&mut app.task_picker, &second);
     assert!(rows.iter().any(|row| row.contains("6s")));
@@ -741,7 +741,7 @@ fn task_picker_finished_ages_advance_without_row_refresh() {
     assert_eq!(
         app.task_picker
             .selected_item()
-            .map(|entry| entry.chat_index),
+            .map(|entry| entry.of.chat_index),
         selected_chat
     );
 
@@ -762,7 +762,10 @@ fn task_picker_preserves_missing_and_completed_age_semantics() {
     let started = app.chats[1].started_at().unwrap();
     let clock = clock_at(started + Duration::from_secs(5));
     let entries = app.task_entries();
-    let sub = entries.iter().find(|entry| entry.chat_index == 1).unwrap();
+    let sub = entries
+        .iter()
+        .find(|entry| entry.of.chat_index == 1)
+        .unwrap();
     assert_eq!(sub.age(&clock), Some(Duration::from_secs(5)));
     assert!(entries[0].age(&clock).is_none(), "the main chat has no age");
     let later = clock_at(started + Duration::from_secs(6));
@@ -830,7 +833,7 @@ fn open_task_picker_refreshes_after_tool_done() {
     assert!(
         app.task_picker
             .selected_item()
-            .is_some_and(|entry| entry.chat_index == 0)
+            .is_some_and(|entry| entry.of.chat_index == 0)
     );
 
     finish_subagent_task(&mut app, false);
@@ -850,7 +853,7 @@ fn filtered_task_picker_enter_selects_entry_chat() {
     open_tasks_picker(&mut app);
     app.update(Msg::Key(key(KeyCode::Char('b'))));
 
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 2);
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 2);
     app.press_enter();
 
     assert!(!app.task_picker.is_open());
@@ -867,7 +870,7 @@ fn filtered_task_picker_refresh_preserves_selected_chat_identity() {
     ));
     open_tasks_picker(&mut app);
     app.update(Msg::Key(key(KeyCode::Char('b'))));
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 2);
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 2);
 
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "z".into() },
@@ -876,7 +879,7 @@ fn filtered_task_picker_refresh_preserves_selected_chat_identity() {
     ));
 
     assert!(app.task_picker.is_open());
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 2);
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 2);
 }
 
 #[test]

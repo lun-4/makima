@@ -6,6 +6,7 @@ use crate::chat::{CANCELLED_TEXT, COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CA
 use crate::click::{ClickTarget, PickerId, ScrollOwner, Surface};
 use crate::components::file_picker::EMPTY_DIR_MSG;
 use crate::components::keybindings::{KeybindContext, key as kb};
+use crate::components::list_picker::ClockSample;
 use crate::components::messages::RowName;
 use crate::components::{Action, ExitRequest, TEST_MODEL_PROVIDER, buffer_text, key, test_model};
 use crate::model_facts::ModelFacts;

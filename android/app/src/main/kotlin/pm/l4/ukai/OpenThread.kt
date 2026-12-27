@@ -94,7 +94,7 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
                 writing.take(part.v1.field)
             }
             is ThreadPart.Dialog -> dialog = part.v1
-            is ThreadPart.Setup, is ThreadPart.Surface -> Unit
+            is ThreadPart.Setup, is ThreadPart.Surface, is ThreadPart.Tasks -> Unit
         }
     }
 
