@@ -257,7 +257,7 @@ local function refresh()
     return
   end
   -- The own thread is always among them.
-  board.has_threads = Helpers.is_thread(live[1])
+  board.has_threads = Helpers.has_place(live[1])
   local all = Helpers.merge(live, board.stored or {})
   board.counts = { needs_input = 0, working = 0 }
   for _, s in ipairs(all) do

@@ -20,7 +20,6 @@ local HEADER_STYLE = "path"
 local AGE_HEADER = "age"
 local COUNT_HEADER = "messages"
 local PLACE_HEADER = "where"
-local PLACE_SEPARATOR = " · "
 -- Of the width, so that the titles keep the most of it.
 local PLACE_SHARE = 3
 local AGE_ELLIPSIS_MIN_WIDTH = 6
@@ -60,23 +59,18 @@ function M.format_count(count)
   return tostring(count or 0)
 end
 
--- Only threads of ukai have a machine.
-function M.is_thread(s)
-  return s ~= nil and s.machine ~= nil
-end
-
-local function place(s)
-  local machine = s.machine_name or s.machine
-  return s.project_name and s.project_name .. PLACE_SEPARATOR .. machine or machine
+-- Whoever runs sessions in many places says where each one is.
+function M.has_place(s)
+  return s ~= nil and s.place ~= nil
 end
 
 -- What stands between the title and the age: the messages of a session, or
--- where a thread is, as those are of all projects and machines.
+-- where it is.
 function M.middle(rows)
-  local is_place = M.is_thread(rows[1])
+  local is_place = M.has_place(rows[1])
   local cells = {}
   for i, s in ipairs(rows) do
-    cells[i] = is_place and place(s) or M.format_count(s.message_count)
+    cells[i] = is_place and s.place or M.format_count(s.message_count)
   end
   return cells, is_place
 end

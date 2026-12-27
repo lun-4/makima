@@ -25,8 +25,8 @@ pub const FAILED_CODE: i64 = -32000;
 pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
 /// The copy that a thread needs has to be confirmed. The error's data is its [`CopyPlan`].
 pub const CONFIRM_CODE: i64 = -32004;
-/// The daemon does not have the session, and never will from this request. After
-/// any other failure of an adoption it may.
+/// The daemon does not have the session, and never will from this request. After any other failure of
+/// [`Request::TakeThread`] it may.
 pub const NOT_TAKEN_CODE: i64 = -32003;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

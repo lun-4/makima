@@ -398,12 +398,8 @@ pub(crate) struct ThreadRow<'a> {
     /// In seconds.
     pub(crate) updated_at: u64,
     pub(crate) cwd: &'a str,
-    pub(crate) machine: &'a str,
-    /// How people call it, as the next one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) machine_name: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) project_name: Option<&'a str>,
+    /// The machine, and before it the project if there is one, as people call them.
+    pub(crate) place: String,
     /// Whether it is the one that the plugin runs in.
     pub(crate) focused: bool,
     pub(crate) open_elsewhere: bool,

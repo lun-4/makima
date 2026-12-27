@@ -213,18 +213,20 @@ fn status<'a>(thread: &Thread) -> &'a str {
 }
 
 fn row<'a>(known: &'a Known, here: &Thread, thread: &'a Thread) -> ThreadRow<'a> {
+    let machine = known.machine_name(&thread.machine);
+    let machine = machine.unwrap_or(&thread.machine);
+    let project = thread.project.as_deref();
+    let project = project.and_then(|id| known.project_name(id));
     ThreadRow {
         id: &thread.id,
         title: &thread.title,
         status: status(thread),
         updated_at: thread.updated_at.0 / SECOND_MS,
         cwd: &thread.cwd,
-        machine: &thread.machine,
-        machine_name: known.machine_name(&thread.machine),
-        project_name: thread
-            .project
-            .as_deref()
-            .and_then(|id| known.project_name(id)),
+        place: match project {
+            Some(project) => format!("{project} · {machine}"),
+            None => machine.to_owned(),
+        },
         focused: thread.id == here.id,
         // Whoever has it on screen shares it.
         open_elsewhere: false,
