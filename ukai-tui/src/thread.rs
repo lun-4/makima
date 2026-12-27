@@ -1,6 +1,7 @@
 //! A thread on screen. The core follows it and decides everything in it; this draws its views, and
 //! says what keys and clicks mean. What there is to do outside of here comes out as a [`Want`].
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ use makima_ui::components::picker::Picker;
 use makima_ui::components::question_form::{QuestionAction, QuestionForm};
 use makima_ui::components::queue_panel::{self, QueueEntry};
 use makima_ui::components::search_modal::{SearchAction, SearchModal};
-use makima_ui::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, SplitReq, carve};
+use makima_ui::components::session_layout::{Bottom, SessionLayout, Wanted};
 use makima_ui::components::theme_picker::ThemePicker;
 use makima_ui::components::{hint_line, toasts};
 use makima_ui::image::listed_images;
@@ -1697,106 +1698,126 @@ impl Open {
     ) {
         self.hits.clear();
         self.surfaces.floats.begin_frame();
-        let bars = bar::rows(&self.surfaces.bars.items, area.height.saturating_sub(1));
-        let [banner, top, content, bottom] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(u16::from(bars.top)),
-            Constraint::Min(1),
-            Constraint::Length(u16::from(bars.bottom)),
-        ])
-        .areas(area);
+        let [banner, session] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
         frame.render_widget(self.banner(place), banner);
-        let splits = self.split(content);
-        let inner = splits.inner;
-        self.draw_main(frame, inner, why);
+        let is_hidden = self.asks_now().is_some() || self.answers == Answers::Writing;
+        let plan = self.dialog.take_if(|dialog| dialog.is_plan() && !is_hidden);
+        // Some of it has to be drawn once to know how tall it is.
+        let plan = plan.map(RefCell::new);
+        let notes = Paragraph::new(self.notes()).wrap(Wrap { trim: false });
+        let layout = self.layout(session, &notes, plan.as_ref(), why.as_ref());
+        self.draw_main(frame, &layout, plan.map(RefCell::into_inner), why);
+        frame.render_widget(notes, layout.notes);
         for dir in makima_lua::Split::ALL {
-            if let Some(rect) = splits.rect(dir) {
+            if let Some(rect) = layout.splits.rect(dir)
+                && !(dir == makima_lua::Split::Below && self.is_question_shown())
+            {
                 self.surfaces.floats.view_split(frame, dir, rect);
             }
         }
-        self.draw_bars(frame, top, bottom);
+        self.draw_bars(frame, layout.bar_top, layout.bar_bottom);
         self.draw_above(frame, area);
-        self.draw_toasts(frame, content);
+        self.draw_toasts(frame, layout.content);
         self.draw_selection(frame);
     }
 
-    fn split(&mut self, content: Rect) -> SplitLayout {
-        let asks = self.asks_now().is_some();
-        let splits = self.surfaces.floats.split_reqs(content).into_iter();
-        let splits = splits.filter(|req| !(asks && req.split == makima_lua::Split::Below));
-        carve(content, &splits.collect::<Vec<SplitReq>>())
+    fn is_question_shown(&mut self) -> bool {
+        matches!(self.asks_now(), Some(Asking::Question(_)))
     }
 
-    fn draw_main(&mut self, frame: &mut Frame, area: Rect, why: Option<Paragraph<'static>>) {
-        let is_covered = self.is_covered();
-        let notes = Paragraph::new(self.notes()).wrap(Wrap { trim: false });
-        let note_rows = (notes.line_count(area.width) as u16).min(FAILED_ROWS);
-        let most = area.height.saturating_sub(MIN_CHAT_ROWS + note_rows);
-        let panels = self.surfaces.floats.panel_reqs();
-        let panel_rows: u16 = panels.iter().map(|(_, rows)| *rows).sum();
-        let queue_rows = queue_panel::height(self.waiting.queued.len());
-        let choice_rows = self.field.choices().len() as u16;
-        let input_rows = self.field.input.height(area.width);
+    fn layout(
+        &mut self,
+        area: Rect,
+        notes: &Paragraph<'static>,
+        plan: Option<&RefCell<Shown>>,
+        why: Option<&Paragraph<'static>>,
+    ) -> SessionLayout {
+        let bars = bar::rows(&self.surfaces.bars.items, area.height);
         let is_asked = self.asks_now().is_some();
+        let asking = self.asking.as_ref().filter(|_| is_asked);
         let theme = self.themes.generation();
-        let is_hidden = is_asked || self.answers == Answers::Writing;
-        let mut plan = self.dialog.take_if(|dialog| dialog.is_plan() && !is_hidden);
-        let bottom_rows = match (&self.asking, &why) {
-            (Some(Asking::Permission { prompt, asker }), _) if is_asked => {
-                prompt.height(area.width, asker.as_ref())
-            }
-            (Some(Asking::Question(form)), _) if is_asked => form.height(area.width, area.height),
-            (Some(Asking::Other(text)), _) if is_asked => {
-                Paragraph::new(text.as_str())
-                    .wrap(Wrap { trim: false })
-                    .line_count(area.width) as u16
-                    + 1
-            }
-            (_, Some(why)) => why.line_count(area.width) as u16,
-            _ if plan.is_some() => plan
-                .as_mut()
-                .map_or(0, |plan| plan.height(area.width, theme)),
-            _ => queue_rows + panel_rows + choice_rows + input_rows,
+        let lines = |paragraph: &Paragraph<'static>, width| {
+            u16::try_from(paragraph.line_count(width)).unwrap_or(u16::MAX)
         };
-        let [talk, note_area, bottom] = Layout::vertical([
-            Constraint::Min(1),
-            Constraint::Length(note_rows),
-            Constraint::Length(bottom_rows.min(most)),
-        ])
-        .areas(area);
+        let asked_rows = |width| match asking {
+            Some(Asking::Permission { prompt, asker }) => prompt.height(width, asker.as_ref()),
+            Some(Asking::Question(form)) => form.height(width, area.height),
+            Some(Asking::Other(text)) => {
+                let text = Paragraph::new(text.clone()).wrap(Wrap { trim: false });
+                lines(&text, width) + 1
+            }
+            None => 0,
+        };
+        let plan_rows = |width| plan.map_or(0, |plan| plan.borrow_mut().height(width, theme));
+        let why_rows = |width| why.map_or(0, |why| lines(why, width));
+        let choice_rows = u16::try_from(self.field.choices().len()).unwrap_or(u16::MAX);
+        let input_rows = |width| choice_rows.saturating_add(self.field.input.height(width));
+        let bottom = match asking {
+            Some(Asking::Question(_)) => Bottom::Question(&asked_rows),
+            Some(_) => Bottom::Permission(&asked_rows),
+            None if plan.is_some() => Bottom::Form(&plan_rows),
+            None if why.is_some() => Bottom::Form(&why_rows),
+            None => Bottom::Field {
+                queued: self.waiting.queued.len(),
+                rows: &input_rows,
+            },
+        };
+        let wanted = Wanted {
+            bars,
+            hint_rows: 0,
+            note_rows: &|width| lines(notes, width).min(FAILED_ROWS),
+            bottom,
+            hides_below: false,
+        };
+        SessionLayout::of(area, &wanted, &self.surfaces.floats)
+    }
+
+    fn draw_main(
+        &mut self,
+        frame: &mut Frame,
+        layout: &SessionLayout,
+        plan: Option<Shown>,
+        why: Option<Paragraph<'static>>,
+    ) {
+        let is_covered = self.is_covered();
+        let theme = self.themes.generation();
         self.talk_area = Rect {
-            width: talk.width.saturating_sub(1),
-            ..talk
+            width: layout.messages.width.saturating_sub(1),
+            ..layout.messages
         };
         let is_selecting = self.selection.is_some();
-        self.talk.draw(frame, talk, is_selecting, is_covered);
-        frame.render_widget(notes, note_area);
-        if is_asked {
-            return self.draw_ask(frame, bottom);
+        self.talk
+            .draw(frame, layout.messages, is_selecting, is_covered);
+        if self.is_question_shown() {
+            let below = layout.splits.rect(makima_lua::Split::Below);
+            return self.draw_ask(frame, below.unwrap_or_default());
         }
-        if let Some(plan) = &mut plan {
-            let hits = plan.draw_plan(frame, bottom, theme);
+        if self.asks_now().is_some() {
+            return self.draw_ask(frame, layout.bottom);
+        }
+        if let Some(mut plan) = plan {
+            let hits = plan.draw_plan(frame, layout.bottom, theme);
             self.absorb(hits);
-            self.draw_soon(frame, bottom);
-        }
-        if plan.is_some() {
-            self.dialog = plan;
+            self.draw_soon(frame, layout.bottom);
+            self.dialog = Some(plan);
             return;
         }
         if let Some(why) = why {
-            return frame.render_widget(why, bottom);
+            return frame.render_widget(why, layout.bottom);
         }
-        let mut rows = vec![Constraint::Length(queue_rows)];
-        rows.extend(panels.iter().map(|(_, rows)| Constraint::Length(*rows)));
-        rows.extend([Constraint::Length(choice_rows), Constraint::Min(1)]);
-        let areas = Layout::vertical(rows).split(bottom);
-        self.draw_queue(frame, areas[0]);
-        for (index, (panel, _)) in panels.iter().enumerate() {
-            self.surfaces
-                .floats
-                .view_panel(frame, *panel, areas[1 + index]);
+        if layout.is_taken {
+            return;
         }
-        self.field.draw_choices(frame, areas[1 + panels.len()]);
+        self.draw_queue(frame, layout.queue);
+        for (panel, area) in &layout.panels {
+            self.surfaces.floats.view_panel(frame, *panel, *area);
+        }
+        let choice_rows = self.field.choices().len() as u16;
+        let [choices, input] =
+            Layout::vertical([Constraint::Length(choice_rows), Constraint::Min(1)])
+                .areas(layout.input);
+        self.field.draw_choices(frame, choices);
         let placeholder = match (self.status.is_working, self.talk.is_empty()) {
             (true, _) => Placeholder::Queue,
             (_, true) => Placeholder::Suggestion,
@@ -1809,7 +1830,6 @@ impl Open {
         };
         let is_in_queue = self.queue_focus.is_some() && !self.waiting.queued.is_empty();
         let has_focus = !is_covered && !is_in_queue;
-        let input = areas[2 + panels.len()];
         self.field
             .input
             .view(frame, input, placeholder, border, has_focus, hint, "", None);

@@ -8,20 +8,18 @@ impl App {
     /// Layout geometry for tests: `(msg_area, bottom_area, bar_bottom_area,
     /// input_area, splits)`.
     pub(crate) fn layout_geometry(&self, area: Rect) -> (Rect, Rect, Rect, Rect, SplitLayout) {
-        let form_visible = self.permission_active() || self.plan_form_active();
-        let layout = self.compute_layout(area, form_visible);
+        let layout = self.layout(area);
         (
-            layout.msg_area,
-            layout.bottom_area,
-            layout.bar_bottom_area,
-            layout.input_area,
+            layout.messages,
+            layout.bottom,
+            layout.bar_bottom,
+            layout.input,
             layout.splits,
         )
     }
 
     pub(crate) fn top_bar_rect(&self, area: Rect) -> Rect {
-        let form_visible = self.permission_active() || self.plan_form_active();
-        self.compute_layout(area, form_visible).bar_top_area
+        self.layout(area).bar_top
     }
 
     /// As if the user typed here long ago.
