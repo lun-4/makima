@@ -17,6 +17,7 @@ use crate::components::input::{InputBox, ParkedInput, Submission};
 use crate::repaint::Dirty;
 
 use super::late::Sent;
+use super::phase::Phase;
 use super::session::{DRAFT_SAVE_LIMIT, DRAFT_SAVE_PAUSE, UnsavedTyping};
 use super::{App, Notice};
 
@@ -24,8 +25,8 @@ pub(super) const MAYBE_SENT: &str = "This may not have arrived. Look before you 
 const KEPT_AS_DRAFT: &str = "This was not sent yet, and is the draft of its session now";
 const IMAGE_NOT_KEPT: &str =
     "An image that you pasted was not read in time, and is not in the draft";
-const NOT_KEPT: &str = "This was not sent and could not be kept";
-const REPLACED: &str = "This was not sent, and another client wrote its own draft since";
+pub(crate) const NOT_KEPT: &str = "This was not sent and could not be kept";
+pub(crate) const REPLACED: &str = "This was not sent, and another client wrote its own draft since";
 const MADE_WAY: &str = "This made way for the prompt that you went back to";
 pub(crate) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new session";
 
@@ -439,7 +440,10 @@ impl App {
             told.push(IMAGE_NOT_KEPT.to_owned());
         }
         if !self.phase.has_draft() {
-            told.extend(self.typed_after(NOT_KEPT));
+            // The draft that a session was given away with is kept.
+            if self.phase != Phase::Giving || self.has_unsaved_input() {
+                told.extend(self.typed_after(NOT_KEPT));
+            }
             // What a rewind puts there takes the place of a draft that was kept.
             let goes = |_, kept: Option<&KeptDraft>, typed: &Submission| {
                 self.phase.is_rewinding() || is_unsaved(kept, typed)
@@ -595,7 +599,7 @@ mod tests {
     use makima_providers::ImageMediaType;
     use test_case::test_case;
 
-    use super::super::phase::{Phase, Rewind};
+    use super::super::phase::Rewind;
     use super::super::tests::test_app;
     use super::*;
 

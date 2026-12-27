@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+use std::{mem, slice};
 
 use crate::call_rows::CallRows;
 use crate::chat::{Chat, ToolHeadings, history_to_display_with_notes};
@@ -224,12 +225,16 @@ impl App {
     }
 
     pub(crate) fn restore_display(&mut self) {
-        self.draw_chats(&HashMap::new());
+        self.draw_chats(&HashMap::new(), None);
     }
 
     /// Draws every chat from the projection. {shown} is what the chats of the
-    /// agents showed until now.
-    fn draw_chats(&mut self, shown: &HashMap<AgentId, Vec<DisplayMessage>>) {
+    /// agents showed until now, and {unsaved} what the root agent said last.
+    fn draw_chats(
+        &mut self,
+        shown: &HashMap<AgentId, Vec<DisplayMessage>>,
+        unsaved: Option<&Message>,
+    ) {
         self.refresh_session_projection();
         self.restoring = Arc::new(AtomicBool::new(true));
         let batch = RestoreBatch::new(Arc::clone(&self.restoring));
@@ -318,10 +323,14 @@ impl App {
         let posts = &projection.posts;
         let notes = self.root_fork_notes();
         let projection = self.session_projection();
-        let (messages, ids) = history_display_parts(projection.root_history());
-        let headers = self.headings(messages);
+        let (saved, ids) = history_display_parts(projection.root_history());
+        let messages: Cow<'_, [Message]> = match unsaved {
+            Some(message) => [saved, slice::from_ref(message)].concat().into(),
+            None => saved.into(),
+        };
+        let headers = self.headings(&messages);
         let (display, bodies) = history_to_display_with_notes(
-            messages,
+            &messages,
             self.call_rows(&headers),
             &posts_for(posts, None),
             (ids, &notes),
@@ -431,6 +440,11 @@ impl App {
     /// Draws every chat again from the projection, after events were missed.
     /// What the user types and looks at stays.
     pub(crate) fn redraw_session(&mut self) {
+        self.redraw_session_with(None);
+    }
+
+    /// {unsaved} is what the root agent said last, if the projection does not have it.
+    pub(super) fn redraw_session_with(&mut self, unsaved: Option<&Message>) {
         let in_front = self.chats[self.active_chat].agent_id;
         let shown = self
             .chats
@@ -449,7 +463,7 @@ impl App {
         self.chat_index.clear();
         self.agent_chat_index.clear();
         self.active_chat = 0;
-        self.draw_chats(&shown);
+        self.draw_chats(&shown, unsaved);
         self.active_chat = in_front
             .and_then(|agent| self.agent_chat_index.get(&agent).copied())
             .unwrap_or_default();

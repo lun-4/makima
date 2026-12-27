@@ -8,9 +8,11 @@ use makima_lua::{SessionElsewhere, SessionsElsewhere, Taken, TakesSessions};
 use makima_storage::session_lock;
 
 use super::*;
-use crate::app::Phase;
+use crate::app::{NOT_KEPT, Phase, REPLACED};
 use crate::event_loop::handoff::{CALLED_OFF, NO_DAEMON, NOT_HANDED_OVER};
 
+/// Longer than any draft waits to be saved.
+const LONG_PAUSE: Duration = Duration::from_secs(60);
 const DRAFT: &str = "typed before";
 const TYPED: &str = "typed before, and while it was closed";
 
@@ -115,7 +117,18 @@ fn a_closed_session_that_nobody_takes_opens_here_again_with_what_was_typed() {
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].app.phase.refusal().is_some()
         });
-        event_loop.sessions[0].app.input_box.set_input(TYPED.into());
+        let app = &mut event_loop.sessions[0].app;
+        app.input_box.set_input(TYPED.into());
+        // Whoever stops typing for long enough has the draft saved, but not into a closed session.
+        let now = Instant::now();
+        app.persist_typing(now);
+        app.persist_typing(now + LONG_PAUSE);
+        assert!(app.draft_not_kept().is_empty());
+        let told_when_leaving = app.leave_input();
+        assert!(
+            matches!(&told_when_leaving[..], [told] if told.contains(TYPED)),
+            "{told_when_leaving:?}"
+        );
 
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].generation != before
@@ -125,6 +138,7 @@ fn a_closed_session_that_nobody_takes_opens_here_again_with_what_was_typed() {
         assert_eq!(runtime.id(), id);
         assert_eq!(runtime.app.phase, Phase::Live);
         assert_eq!(runtime.app.input_box.buffer.value(), TYPED);
+        assert!(!told(event_loop, 0, REPLACED) && !told(event_loop, 0, NOT_KEPT));
         assert!(told(event_loop, 0, NOT_HANDED_OVER));
         assert!(session_lock::held(&event_loop.ctx.storage, &id).is_some());
         assert_eq!(event_loop.sessions[other].app.phase, Phase::Live);

@@ -759,7 +759,6 @@ impl<'t> EventLoop<'t> {
         let rt = &mut self.sessions[idx];
         rt.app.adopt_actor_presentation(&envelope);
         let current = is_current_top_level(rt.app.run_id, &envelope);
-        let completes = current && matches!(envelope.event, AgentEvent::TurnComplete(_));
         match &envelope.event {
             AgentEvent::QueueSettled => {
                 if current {
@@ -783,9 +782,16 @@ impl<'t> EventLoop<'t> {
             event if current => rt.notifications.on_done(event),
             _ => {}
         }
-        let actions = self.sessions[idx].app.update(Msg::Agent(envelope));
-        if completes {
-            self.sessions[idx].app.complete_partly_seen();
+        let app = &mut self.sessions[idx].app;
+        let completed = match &envelope.event {
+            AgentEvent::TurnComplete(turn) if current && app.is_partly_seen() => {
+                Some(turn.message.clone())
+            }
+            _ => None,
+        };
+        let actions = app.update(Msg::Agent(envelope));
+        if let Some(message) = completed {
+            app.complete_partly_seen(&message);
         }
         self.dispatch(idx, actions);
         if self.sessions[idx].app.take_pending_bell() {

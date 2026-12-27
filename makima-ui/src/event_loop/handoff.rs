@@ -17,6 +17,7 @@ use makima_lua::{
     CloseReason, GiveParams, Given, LuaPort, OpenParams, OpenReason, OpenSession,
     SessionsElsewhere, Taken, TakesSessions,
 };
+use smol::Task;
 use tracing::warn;
 
 use crate::app::Notice;
@@ -50,6 +51,8 @@ pub(super) struct Handoff {
     stops_jobs: bool,
     /// The user knows what it waits for, and that jobs can be stopped.
     told: Told,
+    /// What it does now. It ends with its tab, as it holds on to the session host.
+    work: Option<Task<()>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,22 +154,21 @@ impl EventLoop<'_> {
     }
 
     /// Has the handoff of the tab at {idx} go on with what comes of {work}.
-    fn follow_with(&self, idx: usize, work: impl Future<Output = Step> + Send + 'static) {
-        let runtime = &self.sessions[idx];
-        let Some(handoff) = &runtime.handoff else {
+    fn follow_with(&mut self, idx: usize, work: impl Future<Output = Step> + Send + 'static) {
+        let runtime = &mut self.sessions[idx];
+        let Some(handoff) = &mut runtime.handoff else {
             return;
         };
-        let (runtime, handoff) = (runtime.generation, handoff.id);
+        let (runtime, id) = (runtime.generation, handoff.id);
         let internal_tx = self.internal_tx.clone();
-        smol::spawn(async move {
+        handoff.work = Some(smol::spawn(async move {
             let step = work.await;
             let _ = internal_tx.send(InternalEvent::Handoff(HandoffNews {
                 runtime,
-                handoff,
+                handoff: id,
                 step,
             }));
-        })
-        .detach();
+        }));
     }
 
     /// Looks what runs in the session at {idx}, after {pause}.
@@ -257,7 +259,7 @@ impl EventLoop<'_> {
         for told in runtime.app.leave_input() {
             runtime.app.notify(Notice::warn(told));
         }
-        runtime.app.phase.replace();
+        runtime.app.phase.give();
         let params = GiveParams {
             session_id: runtime.id(),
             stops_jobs: false,
@@ -402,6 +404,7 @@ impl SessionRuntime {
             stage: Stage::Waiting,
             stops_jobs,
             told: Told::Nothing,
+            work: None,
         });
         self.app.goes_to_daemon = Some(Vec::new());
         self.view_dirty = true;
