@@ -40,6 +40,9 @@ const ACTIVATION_ENDED: &str = "the activation has ended";
 const HANDLER_GONE: &str = "the handler is gone";
 const NEEDS_OWNER: &str = "the first argument is the owner of a context";
 const OWNERS: &str = "ukai_owners";
+/// What starts each definition.
+const STARTS: &str = "ukai_starts";
+pub const NOT_A_DEFINITION: &str = "not a plugin definition, which is what `plugin.define`, `plugin.provider` and `plugin.consumer` return";
 /// Tells the handlers of a registry apart.
 const NAME_FIELD: &str = "name";
 pub const NOT_GRANTED: &str = "not granted";
@@ -569,7 +572,7 @@ impl Host {
             None => {
                 let _slice = Slice::begin(&self.lua, self.options.lua_slice);
                 let definition = load(&self.lua, &self.modules, module)
-                    .and_then(|value| read_definition(&value))
+                    .and_then(|value| read_definition(&self.lua, &value))
                     .map_err(|error| error.to_string())?;
                 evaluated.insert(key, definition.clone());
                 definition
@@ -1316,10 +1319,12 @@ fn stamp(entries: &mut [Entry<Package, Json>], revisions: &BTreeMap<String, u64>
     }
 }
 
-fn read_definition(value: &Value) -> mlua::Result<Definition> {
-    let table = value
-        .as_table()
-        .ok_or_else(|| mlua::Error::runtime("the module does not return a plugin definition"))?;
+fn read_definition(lua: &Lua, value: &Value) -> mlua::Result<Definition> {
+    let starts: Table = lua.named_registry_value(STARTS)?;
+    let start = starts.raw_get::<Option<Function>>(value)?;
+    let (Some(table), Some(start)) = (value.as_table(), start) else {
+        return Err(mlua::Error::runtime(NOT_A_DEFINITION));
+    };
     let contracts = |field: &str| -> mlua::Result<Vec<ContractKey>> {
         table
             .get::<Vec<Table>>(field)?
@@ -1340,22 +1345,35 @@ fn read_definition(value: &Value) -> mlua::Result<Definition> {
             ..Declaration::default()
         },
         parse: table.get("parse")?,
-        start: table.get("start")?,
+        start,
     })
+}
+
+/// Forgets a key that nothing else holds.
+fn weak_table(lua: &Lua) -> mlua::Result<Table> {
+    let (table, weak) = (lua.create_table()?, lua.create_table()?);
+    weak.raw_set("__mode", "k")?;
+    table.set_metatable(Some(weak))?;
+    Ok(table)
 }
 
 fn native_table(lua: &Lua, state: &Weak<Mutex<State>>, guard: Guard) -> mlua::Result<Table> {
     let table = lua.create_table()?;
-    let owners = lua.create_table()?;
-    let weak = lua.create_table()?;
-    weak.raw_set("__mode", "k")?;
-    owners.set_metatable(Some(weak))?;
-    lua.set_named_registry_value(OWNERS, owners)?;
+    for name in [OWNERS, STARTS] {
+        lua.set_named_registry_value(name, weak_table(lua)?)?;
+    }
     table.set(
         "own",
         lua.create_function(|lua, (raw, owner): (u64, Table)| {
             lua.named_registry_value::<Table>(OWNERS)?
                 .raw_set(owner, raw)
+        })?,
+    )?;
+    table.set(
+        "define",
+        lua.create_function(|lua, (definition, start): (Table, Function)| {
+            lua.named_registry_value::<Table>(STARTS)?
+                .raw_set(definition, start)
         })?,
     )?;
     let shared = Weak::clone(state);
@@ -1464,9 +1482,9 @@ fn native_table(lua: &Lua, state: &Weak<Mutex<State>>, guard: Guard) -> mlua::Re
     let shared = Weak::clone(state);
     table.set(
         "child",
-        lua.create_function(move |_, (raw, definition): (u64, Table)| {
-            let name: String = definition.get("name")?;
-            let definition = read_definition(&Value::Table(definition))?;
+        lua.create_function(move |lua, (raw, table): (u64, Table)| {
+            let name: String = table.get("name")?;
+            let definition = read_definition(lua, &Value::Table(table))?;
             let state = upgrade(&shared)?;
             let mut state = lock(&state);
             let (id, live) = state.activation(raw)?;

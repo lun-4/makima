@@ -12,8 +12,9 @@ use luau_check::{Definitions, Diagnostic, ModuleResolver, check};
 use serde_json::{Value, json};
 use test_case::test_case;
 use ukai_lua::{
-    CallError, ComposeError, FACADE, Guard, Host, NARROWING_UNKNOWN, NOT_DECLARED, NOT_GRANTED,
-    NativeEntry, NativeMethod, Options, Package, Plan, SCHEMA, SourceTree, host_modules, resolve,
+    CallError, ComposeError, FACADE, Guard, Host, NARROWING_UNKNOWN, NOT_A_DEFINITION,
+    NOT_DECLARED, NOT_GRANTED, NativeEntry, NativeMethod, Options, Package, Plan, SCHEMA,
+    SourceTree, host_modules, resolve,
 };
 
 type Plugin = Entry<Package, Value>;
@@ -465,6 +466,7 @@ fn a_plugin_may_do_harmless_things() {
 #[test_case("setfenv((require '@ukai-plugin').define, {})", "nil value" ; "the_environment_of_another_module")]
 #[test_case("debug.info(1, 'f')", "nil value" ; "functions_on_the_stack")]
 #[test_case("require '../../etc/passwd'", "cannot require" ; "a_path_above_the_root")]
+#[test_case("do return { name = 'x', requires = {}, provides = {}, exclusive = false, parse = print, start = print } end", NOT_A_DEFINITION ; "a_definition_of_its_own_making")]
 #[test_case("os.execute('true')", "nil value" ; "processes")]
 #[test_case("string.format = nil", "readonly" ; "shared_globals")]
 #[test_case("leaked = 1", "readonly" ; "globals_of_its_own")]
@@ -491,6 +493,27 @@ fn a_plugin_cannot_take_a_host_function_from_the_stack() {
         end";
     let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
     fixture.compose(&[journal(), plugin("subject")]);
+    assert!(fixture.lines().is_empty());
+}
+
+/// Activations have small numbers, so one that started for whoever asks would give away the context
+/// of a running entry.
+#[test]
+fn a_plugin_cannot_start_a_definition_itself() {
+    let body = "
+        local taken: any = plugin.consumer {
+          name = 'taken', requires = { journal },
+          init = function(inner) inner:require(journal):note('reached') end,
+        }
+        for _, value in taken do
+          if type(value) == 'function' then
+            for raw = 0, 9 do pcall(value, raw, {}) end
+          end
+        end
+        assert(taken.start == nil)";
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    assert_eq!(diagnostic(&fixture, "subject"), None);
     assert!(fixture.lines().is_empty());
 }
 
