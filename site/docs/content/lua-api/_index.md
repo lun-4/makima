@@ -5845,7 +5845,7 @@ at once; these functions let plugins list, create, focus, rename, and
 delete them. Session management returns `nil, "no interactive UI
 attached"` without a UI. `notify` instead targets a live agent mailbox
 directly, so it also works under ACP and SDK frontends. A tool handler
-cannot create, focus or delete sessions, and `set_title` and `messages`
+cannot create, focus, delete or hand over sessions, and `set_title` and `messages`
 accept only the session its own turn belongs to. Every function that reads or
 changes one session takes it explicitly; `ctx:session_id()` names the
 invocation's session.

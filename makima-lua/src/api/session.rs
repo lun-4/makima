@@ -455,6 +455,9 @@ async fn confirm_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<V
 /// local ok, err = makima.session.hand_over()
 #[lua_fn]
 async fn hand_over(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaResult<Pair<bool>> {
+    if crate::runtime::in_delegated_tool(&lua) {
+        return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
+    }
     try_pair!(crate::runtime::validate_plugin_effect(&lua));
     let toggled = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::ToggleHandover {
         reply_tx,
@@ -502,7 +505,7 @@ lua_table! {
     /// delete them. Session management returns `nil, "no interactive UI
     /// attached"` without a UI. `notify` instead targets a live agent mailbox
     /// directly, so it also works under ACP and SDK frontends. A tool handler
-    /// cannot create, focus or delete sessions, and `set_title` and `messages`
+    /// cannot create, focus, delete or hand over sessions, and `set_title` and `messages`
     /// accept only the session its own turn belongs to. Every function that reads or
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
