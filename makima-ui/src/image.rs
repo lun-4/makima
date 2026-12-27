@@ -6,7 +6,8 @@ use base64::Engine;
 use image::{ImageBuffer, RgbaImage};
 use makima_agent::{ImageMediaType, ImageSource};
 pub(crate) use makima_providers::image_file::{
-    MAX_IMAGE_BYTES, load_file_image, media_type_for, size_limit_error,
+    ATTACHED_LIMIT_ERROR, MAX_IMAGE_BYTES, has_room_for, load_file_image, media_type_for,
+    size_limit_error,
 };
 
 const MAX_CLIPBOARD_PIXELS: usize = 8_000_000;

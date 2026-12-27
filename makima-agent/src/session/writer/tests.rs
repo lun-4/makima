@@ -386,6 +386,7 @@ fn failed_receipt_retains_records_and_retries() {
         let WriterStatus {
             unsaved_records,
             error,
+            ..
         } = writer.status();
         assert_eq!(unsaved_records, 1);
         assert!(error.is_some());
@@ -2012,10 +2013,45 @@ fn records_that_can_wait_are_written_together(wake: Wake, writes: usize) {
     });
 }
 
-/// A script that makes many calls, one after the other, does not write to the
-/// disk for each of them. The end of the script takes all of them along.
+/// The records before the mark are saved, so later ones that wait do not hold
+/// back its answer, nor does it hurry them.
 #[test]
-fn the_calls_of_a_script_are_saved_in_few_writes() {
+fn a_mark_waits_only_for_the_records_before_it() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let (appended, appends) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        let (writer, _store) = gated_writer(tmp.path(), &session, move |call| {
+            if let GateCall::Append(_) = call {
+                let _ = appended.send(());
+                let _ = released.recv_timeout(HANG_GUARD);
+            }
+            Ok(())
+        });
+        writer.append(Vec::new()).await.unwrap();
+        let first = writer.append(vec![output("first")]);
+        appends.recv_timeout(HANG_GUARD).expect(NEVER_DURABLE);
+        let mark = writer.mark_in_passing();
+        drop(writer.append_by(vec![output("second")], Instant::now() + 2 * HANG_GUARD));
+        release.send(()).unwrap();
+        let saved = first.await.unwrap();
+        let marked = or(mark, async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{NEVER_DURABLE}");
+        })
+        .await;
+        assert_eq!(marked.unwrap(), saved);
+        assert!(appends.is_empty());
+    });
+}
+
+/// A script that makes many calls, one after the other, does not write to the
+/// disk for each of them, also while a client watches and wants to know what is
+/// saved. The end of the script takes all of them along.
+#[test_case(false ; "alone")]
+#[test_case(true ; "watched")]
+fn the_calls_of_a_script_are_saved_in_few_writes(is_watched: bool) {
     const CALLS: usize = 500;
     const SCRIPT: &str = "script";
     smol::block_on(async {
@@ -2030,6 +2066,10 @@ fn the_calls_of_a_script_are_saved_in_few_writes() {
         });
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         journal.bind_writer(writer).unwrap();
+        let mut watcher = match is_watched {
+            true => Some(journal.subscribe(None, &(), drop).await.unwrap()),
+            false => None,
+        };
         let run = CancelToken::none();
         let script = Arc::new(CallScope::new(
             ModelCall {
@@ -2048,6 +2088,9 @@ fn the_calls_of_a_script_are_saved_in_few_writes() {
             let spec = ModelCall::stub(SCRIPT, SCRIPT).spec;
             let call = CallScope::nested(Some(&script), spec, &EventSender::unheard(), &run);
             call.settle(ToolDoneEvent::error(call.feed().call().clone(), "done"));
+            if let Some(watcher) = &mut watcher {
+                while watcher.try_next().is_some() {}
+            }
             // The next call takes a moment, in which the writer can write.
             writes += usize::from(appends.recv_timeout(INITIAL_BACKOFF).is_ok());
         }

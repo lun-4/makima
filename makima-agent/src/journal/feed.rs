@@ -112,7 +112,7 @@ impl JournalFeed {
             return None;
         }
         let waiting = self.records.len() as u64;
-        Some((state.writer.as_ref()?.mark(), waiting))
+        Some((state.writer.as_ref()?.mark_in_passing(), waiting))
     }
 
     /// Pends for good once the journal is gone.

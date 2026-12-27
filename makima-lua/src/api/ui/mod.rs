@@ -504,7 +504,8 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
 /// floating windows or wrapping text to fit the screen. When several clients
 /// show the session, it is the one whose command, key or click runs this, or
 /// else the one that was used last. Without any, or for one that does not count
-/// in characters, it is 80 by 24.
+/// in characters, it is 80 by 24. While makima starts and loads its plugins, there
+/// is no client yet, so ask when you draw.
 ///
 /// @return (table) `{cols, rows}`, terminal width and height in characters.
 /// @example

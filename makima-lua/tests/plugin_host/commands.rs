@@ -1685,6 +1685,7 @@ makima.api.register_tool({
             new = function() return makima.session.new() end,
             focus = function() return makima.session.focus(input.session) end,
             delete = function() return makima.session.delete(input.session) end,
+            hand_over = function() return makima.session.hand_over() end,
             read = function() return makima.session.read({}) end,
             messages = function() return makima.session.messages({ session = input.session }) end,
         }
@@ -1699,6 +1700,7 @@ makima.api.register_tool({
 #[test_case::test_case("new", AgentApiError::DelegatedSessionLifecycle.message() ; "new")]
 #[test_case::test_case("focus", AgentApiError::DelegatedSessionLifecycle.message() ; "focus")]
 #[test_case::test_case("delete", AgentApiError::DelegatedSessionLifecycle.message() ; "delete")]
+#[test_case::test_case("hand_over", AgentApiError::DelegatedSessionLifecycle.message() ; "hand_over")]
 #[test_case::test_case("read", AgentApiError::SessionRequired.message() ; "read")]
 fn tool_handlers_cannot_reach_other_sessions_or_focus(call: &str, expected: &str) {
     let (reg, host) = builtins_host();

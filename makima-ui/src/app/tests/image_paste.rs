@@ -1,4 +1,5 @@
 use super::*;
+use crate::image::{ATTACHED_LIMIT_ERROR, MAX_IMAGE_BYTES};
 use makima_lua::orchestration::ListedModel;
 use makima_lua::{LoginNews, LoginPrompt};
 use test_case::test_case;
@@ -222,6 +223,21 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
     setup(&mut app);
     app.update(Msg::Paste("pasted".into()));
     assert_eq!(app.input_box.buffer.value(), expected_input);
+}
+
+#[test]
+fn an_image_too_many_is_refused_when_it_is_attached() {
+    let mut app = test_app();
+    let large = Arc::from("x".repeat(2 * MAX_IMAGE_BYTES));
+    let large = ImageSource::new(ImageMediaType::Png, large);
+    for taken in [1, 2, 2] {
+        let (tx, rx) = flume::bounded(1);
+        app.image_paste_rx.push(rx);
+        tx.send(Ok(large.clone())).unwrap();
+        assert_eq!(app.poll_image_paste(), Dirty::YES);
+        assert_eq!(app.input_box.pending_images().len(), taken);
+    }
+    assert!(app.last_notice().unwrap().contains(ATTACHED_LIMIT_ERROR));
 }
 
 /// It would turn up in the message after that.

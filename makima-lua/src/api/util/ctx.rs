@@ -32,6 +32,7 @@ use crate::runtime::{active_task, lock_cell};
 const DEADLINE_ALREADY_SET_MSG: &str = "ctx:set_deadline() already called";
 const NOT_A_MODEL_CALL_MSG: &str =
     "background: only the handler of a model's tool call can move to the background";
+const NO_QUESTIONS_MSG: &str = "ask: needs a list with at least one question";
 const NO_SESSION_MSG: &str = "background: this call has no live session";
 const NO_AGENT_TURN_MSG: &str =
     "stop_background: only a call in an agent's turn can stop background calls";
@@ -912,8 +913,13 @@ impl UserData for LuaCtx {
             if agent.question_mode != QuestionMode::Elicitation {
                 return Ok((None, Some("no elicitation-capable host".to_string())));
             }
-            let Ok(LuaJson(questions_value)) = LuaJson::from_lua(questions, &lua) else {
-                return Ok((None, Some("invalid questions".to_string())));
+            // No client can show a form without questions, so nobody would answer.
+            let questions = LuaJson::from_lua(questions, &lua).map(|LuaJson(value)| value);
+            let Some(questions) = questions
+                .ok()
+                .filter(|value| value.as_array().is_some_and(|list| !list.is_empty()))
+            else {
+                return Ok(err_pair(NO_QUESTIONS_MSG));
             };
             let Some((answers, agent_id)) = agent.answer_scope() else {
                 return Ok((None, Some("no user response channel".to_string())));
@@ -922,7 +928,7 @@ impl UserData for LuaCtx {
             if let Err(e) = agent.event_tx.send(AgentEvent::Question {
                 call: agent.call_ref(),
                 ask: pending.key(),
-                questions: questions_value,
+                questions,
             }) {
                 return Ok((None, Some(e.to_string())));
             }
@@ -1225,6 +1231,22 @@ mod tests {
         drop(scope);
         let (_, err): Pair<bool> = lua.load("return ctx:finish('done')").eval().unwrap();
         assert_eq!(err.as_deref(), Some(EXPIRED_CONTEXT_MSG));
+    }
+
+    #[test_case::test_case("{}"; "no_question")]
+    #[test_case::test_case("{ question = 'Continue?' }"; "no_list")]
+    fn an_ask_that_no_client_can_show_is_refused(questions: &str) {
+        let lua = mlua::Lua::new();
+        let scope = crate::runtime::TaskScope::detached(&lua);
+        let mut template = populated_ctx();
+        template.question_mode = QuestionMode::Elicitation;
+        let mut ctx = LuaCtx::handler(&template);
+        ctx.bind_origin(scope.handle());
+        lua.globals().set("ctx", ctx).unwrap();
+        let ask = lua.load(format!("return ctx:ask({questions})"));
+        let (answer, err): Pair<LuaValue> = smol::block_on(ask.eval_async()).unwrap();
+        assert_eq!(answer, None);
+        assert_eq!(err.as_deref(), Some(NO_QUESTIONS_MSG));
     }
 
     #[test]

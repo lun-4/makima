@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::thread;
 
-use crate::image;
+use crate::image::{self, ATTACHED_LIMIT_ERROR};
 use flume::TryRecvError;
 use makima_agent::{ImageMediaType, ImageSource};
 
@@ -49,8 +49,12 @@ impl App {
                 result.is_err_and(|error| error == TryRecvError::Empty)
             });
         }
-        for (chat, image) in read {
-            self.change_parked(chat, |input| input.attach_image(image));
+        for (chat, source) in read {
+            self.change_parked(chat, |input| {
+                if image::has_room_for(input.pending_images(), &source) {
+                    input.attach_image(source);
+                }
+            });
         }
     }
 
@@ -68,14 +72,20 @@ impl App {
                 Ok(source) => {
                     if !self.focused_supports_vision() {
                         self.notify(Notice::warn(IMAGE_NOT_SUPPORTED_MSG));
+                    } else if !image::has_room_for(self.input_box.pending_images(), &source) {
+                        self.paste_failed(ATTACHED_LIMIT_ERROR);
                     } else {
                         self.input_box.attach_image(source);
                         self.notify(Notice::info("Image attached"));
                     }
                 }
-                Err(e) => self.notify(Notice::error(format!("Image paste failed: {e}"))),
+                Err(error) => self.paste_failed(&error),
             }
         }
         dirty
+    }
+
+    fn paste_failed(&mut self, error: &str) {
+        self.notify(Notice::error(format!("Image paste failed: {error}")));
     }
 }

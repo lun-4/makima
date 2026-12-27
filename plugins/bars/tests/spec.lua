@@ -452,6 +452,21 @@ case("seeds_from_view_lists", function()
   eq(text(batch[SESSION .. "/current"].content), "Main")
 end)
 
+case("a_session_with_the_id_of_its_agent_keeps_both_items", function()
+  local session = { active_agent = SESSION, displayed_agent = SESSION }
+  local agent = { agent = SESSION }
+  setup({ session_view(session) }, { { view = agent_view(agent), agent = MAIN_REF } })
+  autocmds.AgentViewChanged({ data = agent_view(agent), agent = handle(MAIN_REF) })
+  autocmds.SessionViewChanged({ data = session_view(session) })
+  eq(batches[1][SESSION .. "/model"].scope.agent, MAIN_REF)
+  eq(batches[1][SESSION .. "/permission"].scope.session, SESSION)
+  for _, batch in ipairs(batches) do
+    for id, item in pairs(batch) do
+      eq(item ~= false, true, id)
+    end
+  end
+end)
+
 case("each_view_event_publishes_one_batch", function()
   setup(nil, nil)
   eq(#batches, 0, "nothing to seed without a UI")

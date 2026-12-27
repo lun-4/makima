@@ -38,6 +38,7 @@ use serde_json::{Value, json, to_value};
 use tempfile::TempDir;
 use test_case::test_case;
 
+use super::client::TOO_LARGE;
 use super::*;
 use crate::bundle::BUNDLE;
 use crate::session_host::tests::{Fixture, hold_next_claim};
@@ -1244,6 +1245,37 @@ fn a_long_line_on_a_slow_passage_arrives(up: bool) {
         assert_eq!(posts(&client), [text]);
     }
     assert_eq!(tunnel.dials(), 1, "it was cut");
+}
+
+/// The worker would hang up over such a line, and the client would come back
+/// with it again and again.
+#[test]
+fn what_is_too_large_to_send_fails_alone() {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let tunnel = Tunnel::through(&cable, &address);
+    let limits = WireLimits {
+        frame_bytes: BIG_NOTICE,
+        ..WireLimits::default()
+    };
+    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, None, limits).unwrap();
+    let id = sessions.open(&phone);
+    let client = follow(&phone, &id.to_string());
+    let root = client.projection().unwrap().root_agent_id().unwrap();
+    let text = "x".repeat(BIG_NOTICE);
+
+    client.set_draft(MakimaId::generate(), None, Some(text.clone()), None);
+    let large = Prompt {
+        text,
+        ..prompt(root)
+    };
+    let Err(Unanswered::Refused(error)) = client.prompt(large) else {
+        panic!("expected a refusal");
+    };
+    assert!(error.contains(TOO_LARGE), "{error}");
+    client.set_title(AFTER.into()).unwrap();
+    assert_eq!(tunnel.dials(), 1, "the line went out");
 }
 
 /// The call that lets the agents run may be lost with the connection.

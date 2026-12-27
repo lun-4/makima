@@ -1747,14 +1747,19 @@ impl<'h> Agent<'h> {
     }
 
     /// Waits until the store has what the next request sends, so that a crash
-    /// during the request loses none of it. A store that fails does not stop
-    /// the turn: the writer keeps the records and tells the user.
+    /// during the request loses none of it. A store that fails or does not
+    /// answer does not stop the turn: the writer keeps the records and tells
+    /// the user.
     async fn save_history(&self) -> Result<(), AgentError> {
         let journal = self.history.journal();
         let Some(journal) = journal.filter(|journal| journal.has_writer()) else {
             return Ok(());
         };
-        let saved = self.cancel.race(journal.flush()).await;
+        let stalled = async {
+            journal.stalled().await;
+            Err(journal.persistence_error().unwrap_or_default())
+        };
+        let saved = self.cancel.race(future::or(journal.flush(), stalled)).await;
         if let Err(error) = saved.map_err(|_| AgentError::Cancelled)? {
             warn!(%error, agent_id = %self.agent_id, "sending a request that is not saved yet");
         }

@@ -88,6 +88,8 @@ pub struct AppendAck {
 pub struct WriterStatus {
     pub unsaved_records: usize,
     pub error: Option<WriterError>,
+    /// A store call is under way that takes too long, and may never return.
+    pub is_stalled: bool,
 }
 
 type ReceiptFuture = Pin<Box<dyn Future<Output = Result<AppendAck, WriterError>> + Send>>;
@@ -116,6 +118,8 @@ enum Payload {
     Close,
     /// Answered once every request before it is saved, or the writer stops.
     Settle,
+    /// Like `Settle`, but records before it that can wait still do.
+    Mark,
     /// Like `Settle`, but a write before it that failed answers it too, although it is retried.
     Drain,
     Records(Vec<Record>),
@@ -127,7 +131,7 @@ enum Payload {
 impl Payload {
     fn count(&self) -> usize {
         match self {
-            Self::Close | Self::Settle | Self::Drain => 0,
+            Self::Close | Self::Settle | Self::Mark | Self::Drain => 0,
             Self::Records(records) | Self::Recovery(records) => records.len(),
             Self::Fork(_) | Self::AgentRevision(_) => 1,
         }
@@ -231,6 +235,24 @@ impl SessionWriter {
         )
     }
 
+    /// Like [`Self::with_store`], and gives up on a store call sooner.
+    #[cfg(test)]
+    pub(crate) fn with_stall_after(
+        store: Arc<dyn Store>,
+        session: &StoredSession,
+        stall_after: Duration,
+    ) -> Self {
+        Self::spawn(
+            stall_after,
+            INITIAL_BACKOFF,
+            Target {
+                store,
+                state: None,
+                session: session.clone(),
+            },
+        )
+    }
+
     fn spawn(stall_after: Duration, initial_backoff: Duration, target: Target) -> Self {
         let (writer, actor) = Self::unstarted(stall_after, initial_backoff, &target);
         thread::spawn(move || smol::block_on(actor.run(target.session)));
@@ -323,6 +345,11 @@ impl SessionWriter {
     /// first record queued after it.
     pub(crate) fn mark(&self) -> Receipt {
         self.enqueue(Payload::Settle, None)
+    }
+
+    /// Like [`Self::mark`], for who asks after every record: it hurries none.
+    pub(crate) fn mark_in_passing(&self) -> Receipt {
+        self.enqueue(Payload::Mark, None)
     }
 
     /// Answers whether a handle to this writer is left, without being one.
@@ -644,10 +671,15 @@ impl Actor {
     }
 
     /// When the first of the queued requests is due. `None` when one of them
-    /// cannot wait, as that is less than any time.
+    /// cannot wait, as that is less than any time. A mark can wait only for the
+    /// records before it.
     fn can_wait_until(&self) -> Option<Instant> {
-        let due = self.pending.iter().map(|request| request.due);
-        due.min().flatten()
+        let is_mark = |request: &&Request| matches!(request.payload, Payload::Mark);
+        if self.pending.front().is_some_and(|first| is_mark(&first)) {
+            return None;
+        }
+        let others = self.pending.iter().filter(|request| !is_mark(request));
+        others.map(|request| request.due).min().flatten()
     }
 
     /// The next request, if one comes before {due}.
@@ -770,7 +802,7 @@ impl Actor {
             reply,
             ..
         } = self.pending.pop_front()?;
-        if let Payload::Settle = payload {
+        if let Payload::Settle | Payload::Mark = payload {
             let _ = reply.send(Ok(AppendAck {
                 next_ord: self.next_ord,
                 next_seq: self.next_seq,
@@ -782,7 +814,9 @@ impl Actor {
         let atomic = payload.is_atomic();
         let mut seq = self.next_seq;
         let encoded = match &payload {
-            Payload::Close | Payload::Settle => unreachable!("taken before batching"),
+            Payload::Close | Payload::Settle | Payload::Mark => {
+                unreachable!("taken before batching")
+            }
             Payload::Drain => Ok(Vec::new()),
             Payload::Records(records) | Payload::Recovery(records) => {
                 encode_payload(records, false, &mut seq)
@@ -1028,7 +1062,9 @@ impl Actor {
         loop {
             let status_changed = self.store.subscribe_status();
             let (store, id) = (Arc::clone(&self.store), self.session_id.to_string());
-            let error = match smol::unblock(move || store.journal_head(&id)).await {
+            let head = smol::unblock(move || store.journal_head(&id));
+            let head = self.stalled(head).await;
+            let error = match head {
                 Ok(Some(head)) => {
                     self.next_ord = head.next_ord;
                     self.next_seq = head.next_seq;
@@ -1084,7 +1120,9 @@ impl Actor {
             return false;
         }
         for request in &mut self.pending {
-            if request.payload.is_atomic() || matches!(request.payload, Payload::Settle) {
+            if request.payload.is_atomic()
+                || matches!(request.payload, Payload::Settle | Payload::Mark)
+            {
                 continue;
             }
             let _ = request.reply.try_send(Err(error.clone()));
@@ -1121,15 +1159,17 @@ impl Actor {
             .iter()
             .map(|record| record.payload.clone())
             .collect();
-        let found = smol::unblock(move || {
-            let Some(head) = store.journal_head(&id)? else {
-                return Ok((None, false));
-            };
-            let end = base_ord + expected.len() as u64;
-            let stored = head.next_ord >= end && stored_from(&*store, &id, base_ord, &expected)?;
-            Ok::<_, StoreError>((Some(head), stored))
-        })
-        .await;
+        let found = self
+            .stalled(smol::unblock(move || {
+                let Some(head) = store.journal_head(&id)? else {
+                    return Ok((None, false));
+                };
+                let end = base_ord + expected.len() as u64;
+                let stored =
+                    head.next_ord >= end && stored_from(&*store, &id, base_ord, &expected)?;
+                Ok::<_, StoreError>((Some(head), stored))
+            }))
+            .await;
         match found {
             Ok((Some(head), true)) => Landed::Committed(StoreAck {
                 next_ord: head.next_ord,
@@ -1262,8 +1302,11 @@ impl Actor {
             format!("{STALLED} after {stall_after:?}; until it does, changes are only in memory"),
         );
         warn!(session_id = %self.session_id, after = ?stall_after, "session write stalled");
+        self.status.lock_unpoisoned().is_stalled = true;
         self.report(Some(error));
-        work.await
+        let output = work.await;
+        self.status.lock_unpoisoned().is_stalled = false;
+        output
     }
 }
 

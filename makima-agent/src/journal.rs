@@ -1375,6 +1375,19 @@ impl SessionJournal {
         self.write_out(SessionWriter::mark).await
     }
 
+    /// Resolves once a write takes too long, as one that never returns does.
+    /// Cancel-safe.
+    pub(crate) async fn stalled(&self) {
+        loop {
+            let progress = self.listen_for_progress();
+            let writer = self.lock().writer.clone();
+            if writer.is_some_and(|writer| writer.status().is_stalled) {
+                return;
+            }
+            progress.await;
+        }
+    }
+
     async fn write_out(&self, saved: fn(&SessionWriter) -> Receipt) -> Result<(), String> {
         if !self.persistent {
             return Ok(());

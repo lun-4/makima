@@ -1068,8 +1068,8 @@ reads, or for a call that another call made, of the text that frontends show. A 
 `duration_ms` (the execution alone, without the wait for a permission or a
 file lock). A call that never started, like a denied one, has neither.
 `background` is true for a call that ended in the background, after its turn
-went on without it. A call that a cancel interrupts in the TUI fires no
-`"ToolDone"`.
+went on without it. The calls that it made have only their `parent_tool_id`.
+A call that a cancel interrupts in the TUI fires no `"ToolDone"`.
 `"CompactionStarted"` fires when any compaction begins (manual, automatic
 or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 `context_size` and `context_window`.
@@ -5845,7 +5845,7 @@ at once; these functions let plugins list, create, focus, rename, and
 delete them. Session management returns `nil, "no interactive UI
 attached"` without a UI. `notify` instead targets a live agent mailbox
 directly, so it also works under ACP and SDK frontends. A tool handler
-cannot create, focus or delete sessions, and `set_title` and `messages`
+cannot create, focus, delete or hand over sessions, and `set_title` and `messages`
 accept only the session its own turn belongs to. Every function that reads or
 changes one session takes it explicitly; `ctx:session_id()` names the
 invocation's session.
@@ -8389,7 +8389,8 @@ Returns the size of the terminal of whoever uses makima. Handy for sizing
 floating windows or wrapping text to fit the screen. When several clients
 show the session, it is the one whose command, key or click runs this, or
 else the one that was used last. Without any, or for one that does not count
-in characters, it is 80 by 24.
+in characters, it is 80 by 24. While makima starts and loads its plugins, there
+is no client yet, so ask when you draw.
 
 **Returns:** (`table`) `{cols, rows}`, terminal width and height in characters.
 
