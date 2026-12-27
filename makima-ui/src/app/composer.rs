@@ -107,7 +107,7 @@ impl App {
     /// Brings the input of {chat} to the front, and keeps the one that was
     /// there, with the images it waits for.
     pub(super) fn swap_input(&mut self, chat: Chat) {
-        self.keep_draft();
+        self.keep_draft_with(self.loaded_chat, true);
         let mut input = match self.parked_inputs.remove(&chat) {
             Some(input) => input,
             None => self.stored_input(chat),
@@ -150,18 +150,25 @@ impl App {
     }
 
     /// Puts what is typed in {chat} into the session, with what was sent and only this client knows
-    /// of, unless the session was given that already.
+    /// of, unless the session was given that already. Pictures that were pasted into the chat in front
+    /// wait until it is left.
     pub(super) fn keep_draft_of(&mut self, chat: Chat) {
+        self.keep_draft_with(chat, chat != self.loaded_chat);
+    }
+
+    fn keep_draft_with(&mut self, chat: Chat, gives_added: bool) {
         if !self.phase.has_draft() {
             return;
         }
         let (drafts, fresh_id) = (&mut self.drafts, MakimaId::generate);
         let new = if chat == self.loaded_chat {
             let (lines, images) = (self.input_box.draft_lines(), self.input_box.draft_images());
-            drafts.keep(chat, lines.iter().map(String::as_str), images, fresh_id)
+            let lines = lines.iter().map(String::as_str);
+            drafts.keep(chat, lines, images, gives_added, fresh_id)
         } else if let Some(parked) = self.parked_inputs.get(&chat) {
             let (lines, images) = (parked.draft_lines(), parked.draft_images());
-            drafts.keep(chat, lines.iter().map(String::as_str), images, fresh_id)
+            let lines = lines.iter().map(String::as_str);
+            drafts.keep(chat, lines, images, gives_added, fresh_id)
         } else {
             None
         };
@@ -306,7 +313,7 @@ impl App {
             told.extend(self.parked_after(NOT_KEPT, goes));
             return told;
         }
-        self.keep_draft();
+        self.keep_draft_with(self.loaded_chat, true);
         for chat in self.parked_inputs.keys().copied().collect::<Vec<_>>() {
             self.keep_draft_of(chat);
         }
@@ -591,7 +598,7 @@ mod tests {
     fn an_image_that_was_sent_leaves_the_draft_also_when_another_is_pasted() {
         let mut app = test_app();
         app.input_box.attach_image(screenshot("c2VudA=="));
-        app.keep_draft();
+        app.keep_draft_with(None, true);
         app.input_box.take_pending_images();
         app.input_box.attach_image(screenshot("bmV4dA=="));
         app.input_box.set_input("next".into());
@@ -1261,6 +1268,13 @@ mod tests {
                 self.images.retain(|image| *image != unread);
             }
             let drafts = self.drafts();
+            // Pictures in the field wait until the chat is left.
+            let kept = drafts.iter().flat_map(|draft| names(&draft.images));
+            let kept: Vec<String> = kept.collect();
+            let held = self.held().images;
+            let lost = names(&held).filter(|image| !kept.contains(image));
+            let lost: Vec<String> = lost.collect();
+            self.images.retain(|image| !lost.contains(image));
             // Another client may have written over the draft, which nobody hears any more.
             let is_mine = |text: String| self.texts.contains(&text);
             if !words(&drafts[0].text).all(is_mine) {
