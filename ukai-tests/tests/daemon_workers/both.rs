@@ -548,3 +548,20 @@ fn calls_keep_their_headers_on_both_when_the_thread_is_opened_again() {
     both.same("headers", PROMPT, "a.txt:1-20");
     both.end();
 }
+
+#[test]
+fn a_picture_that_the_agent_looks_at_is_no_message_on_both() {
+    let (both, turn) = Both::new(YOLO, |home| {
+        home.let_it_see();
+        fs::write(home.place.project().join("pixel.png"), super::web::PICTURE).unwrap();
+    });
+    turn.call("view_image", &json!({ "path": "pixel.png" }));
+    both.next_turn().finish(ANSWER);
+    both.ukai.wait_for_text(ANSWER);
+    both.ukai
+        .wait_until("only the prompt from the user", |frame| {
+            let rows = rows(frame);
+            rows.iter().filter(|row| row.starts_with("you")).count() == 1
+        });
+    both.end();
+}

@@ -2,7 +2,8 @@
 //! core, and a screen that is told of them in steps has all of them in the end.
 //!
 //! That one differs on purpose in what the generator leaves out: messages without an agent before
-//! the main one is known, a second agent without a parent, and records that cannot be read.
+//! the main one is known, a second agent without a parent, pictures that a call showed the model, and
+//! records that cannot be read.
 
 use std::{
     collections::BTreeSet,
@@ -191,7 +192,11 @@ impl Writer {
             Block::Unknown => json!({ "type": UNKNOWN }),
         };
         let role = if said.is_answer { "assistant" } else { "user" };
-        let content: Vec<Value> = said.content.iter().map(block).collect();
+        let is_outcome = |it: &Block| matches!(it, Block::Outcome(..));
+        let has_outcome = said.content.iter().any(is_outcome);
+        let is_of_a_call = |it: &&Block| has_outcome && matches!(it, Block::Picture);
+        let content = said.content.iter().filter(|it| !is_of_a_call(it));
+        let content: Vec<Value> = content.map(block).collect();
         let mut message = json!({ "role": role, "content": content });
         put(
             &mut message,

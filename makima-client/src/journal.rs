@@ -1052,12 +1052,15 @@ fn asked(message: Message) -> Option<Piece> {
     if message.kind.as_deref() == Some(OBSERVATION) || shown.as_deref() == Some("") {
         return None;
     }
+    // What a call showed the model comes with its outcome.
+    let is_outcome = |block: &Block| matches!(block, Block::Outcome { .. });
+    let has_outcome = message.content.iter().any(is_outcome);
     let mut said = None;
     let mut pictures = Vec::new();
     for block in message.content {
         match block {
             Block::Text { text } if said.is_none() && !text.trim().is_empty() => said = Some(text),
-            Block::Picture { source } => pictures.push(source),
+            Block::Picture { source } if !has_outcome => pictures.push(source),
             _ => {}
         }
     }
@@ -1187,6 +1190,15 @@ mod tests {
             spoke: vec![ROOT.to_owned()],
             ..Change::default()
         }
+    }
+
+    #[test]
+    fn a_picture_beside_an_outcome_is_no_message() {
+        let picture = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } });
+        let outcome = json!({ "type": "tool_result", "tool_use_id": "c1", "content": "a pixel" });
+        let of_a_call = message("1", "user", json!([outcome, picture]));
+        let of_the_user = message("2", "user", json!([picture]));
+        assert_eq!(words(&journal([of_a_call, of_the_user]), ROOT), ["user:+1"]);
     }
 
     #[test]
