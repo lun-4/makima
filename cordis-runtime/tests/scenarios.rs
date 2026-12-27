@@ -890,6 +890,32 @@ fn another_lineage_never_serves_for_a_replacement_that_waits() {
     assert!(refusal(&host).contains("clock"), "{}", refusal(&host));
 }
 
+/// A thread that starts meanwhile would get the spawner that the user just replaced.
+#[test]
+fn a_replaced_provider_answers_nobody_while_its_consumers_stop() {
+    let mut host = guarded();
+    host.package("audit", &["spawner"], &[]);
+    host.drains.insert("audit");
+    let with_audit = |entries: Vec<Plugin>| [entries, vec![plugin("audit")]].concat();
+    let native = Entry::plugin("spawner", "native", 0);
+    host.compose(&with_audit(vec![plugin("clock"), native]));
+    assert_eq!(host.serving("spawner", None), Some("native"));
+
+    assert_eq!(
+        host.compose(&with_audit(displacing("docker"))),
+        ["drain audit"]
+    );
+    assert_eq!(host.serving("spawner", None), None);
+    assert!(host.runtime.is_moving(), "whoever asks waits");
+
+    let (activation, effect) = host.draining.pop().unwrap();
+    host.runtime
+        .finish_effect(activation, effect, Ok(()))
+        .unwrap();
+    host.settle();
+    assert_eq!(host.serving("spawner", None), Some("docker"));
+}
+
 #[test]
 fn a_released_replacement_brings_no_other_lineage_back() {
     let mut host = guarded();

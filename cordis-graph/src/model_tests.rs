@@ -437,6 +437,24 @@ impl Model {
                     );
                 }
             }
+            let is_leaving = !intent.enabled || intent.retired;
+            let serves = view.is_some_and(|(stage, allocation)| {
+                matches!(stage, Stage::Active(_))
+                    && self.graph.node(id).unwrap().superseded_by.is_none()
+                    && self
+                        .graph
+                        .activation_is_valid(id, allocation.activation)
+                        .unwrap()
+            });
+            for slot in &declared.provided {
+                let provider = self.graph.active_provider(slot);
+                let is_found = provider.is_some_and(|(provider, _)| provider == id);
+                prop_assert!(
+                    !(is_found && is_leaving),
+                    "{id} is leaving and serves {slot}"
+                );
+                prop_assert!(is_found || !serves, "{id} is not found for {slot}");
+            }
             if let Some(parent) = declared.parent {
                 prop_assert!(
                     self.graph.state(parent).is_ok(),

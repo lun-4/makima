@@ -365,6 +365,28 @@ fn a_replacement_without_overlap_stops_the_old_provider_first() {
 }
 
 #[test]
+fn a_provider_that_waits_for_its_consumers_to_stop_serves_nobody_new() {
+    let mut graph = Graph::new();
+    let (old, consumer, _) = active_pair(&mut graph);
+    let new = root(&mut graph, &[], &[key("service", 1)]);
+    let serving = |graph: &Graph| graph.active_provider(&key("service", 1)).map(|(id, _)| id);
+    assert_eq!(serving(&graph), Some(old));
+    graph
+        .request(Intent::Replace {
+            old,
+            new,
+            overlap: false,
+        })
+        .unwrap();
+    assert_eq!(graph.state(old).unwrap(), LifecycleState::Active);
+    assert_eq!(serving(&graph), None);
+    unload(&mut graph, consumer, true);
+    unload(&mut graph, old, true);
+    load(&mut graph, new);
+    assert_eq!(serving(&graph), Some(new));
+}
+
+#[test]
 fn disabling_a_loading_instance_cancels_it_once_and_frees_its_provider() {
     let mut graph = Graph::new();
     let provider = root(&mut graph, &[], &[key("service", 1)]);
