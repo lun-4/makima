@@ -240,6 +240,7 @@ impl Fixture {
             SessionNews::Approval(_) => panic!("nobody approved anything"),
             SessionNews::Command(_) => panic!("nobody ran a command"),
             SessionNews::Dropped(_) => panic!("nothing was dropped"),
+            SessionNews::Root(_) => panic!("no child reported"),
             SessionNews::Resumed(_) => panic!("the connection was never lost"),
         }
     }

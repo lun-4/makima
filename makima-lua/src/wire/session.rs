@@ -7,6 +7,7 @@ mod direct;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -216,6 +217,10 @@ pub(super) struct SessionStream {
     /// Taken from `events` while merging deltas, and not of their kind.
     held: Option<Envelope>,
     actor: Option<flume::Receiver<ActorEvent>>,
+    /// Taken from `actor`, and not sent yet.
+    undelivered: VecDeque<ActorEvent>,
+    /// The root agent finished an answer and did not begin the next one.
+    is_between_answers: bool,
     asks: AskOutlet,
     bufs: ToolBufs,
     ready: VecDeque<String>,
@@ -269,6 +274,8 @@ impl SessionStream {
             events: Some(events.join()),
             held: None,
             actor,
+            undelivered: VecDeque::new(),
+            is_between_answers: false,
             asks,
             bufs: ToolBufs::default(),
             ready: VecDeque::new(),
@@ -290,8 +297,7 @@ impl SessionStream {
                 self.push_envelope(envelope)?;
             } else if let Some(effect) = self.asks.try_next() {
                 self.push_ask(effect)?;
-            } else if let Some(event) = self.actor.as_ref().and_then(|actor| actor.try_recv().ok())
-            {
+            } else if let Some(event) = self.next_undelivered() {
                 self.push_root(event)?;
             } else if let Some(Some((key, generation))) = self.bufs.changed.next().now_or_never() {
                 self.push_buffer(&key, generation)?;
@@ -321,7 +327,8 @@ impl SessionStream {
                 }
                 Woken::Event(Some(PumpEvent::Agent(envelope))) => self.push_envelope(envelope)?,
                 Woken::Event(None) => self.events = None,
-                Woken::Actor(Some(event)) => self.push_root(event)?,
+                // What the agent did before it comes first.
+                Woken::Actor(Some(event)) => self.undelivered.push_back(event),
                 Woken::Actor(None) => self.actor = None,
                 Woken::Buffer(key, generation) => self.push_buffer(&key, generation)?,
                 Woken::Ask(effect) => self.push_ask(effect)?,
@@ -543,6 +550,25 @@ impl SessionStream {
         })
     }
 
+    fn next_undelivered(&mut self) -> Option<ActorEvent> {
+        let known = self.undelivered.pop_front();
+        known.or_else(|| self.actor.as_ref()?.try_recv().ok())
+    }
+
+    /// Sends the results of children that the root agent read before it began to write. They come on
+    /// a channel of their own, and would be in the middle of its answer or behind it.
+    fn push_deliveries(&mut self) -> Result<(), CodecError> {
+        let news = self.actor.iter().flat_map(flume::Receiver::try_iter);
+        self.undelivered.extend(news);
+        for event in mem::take(&mut self.undelivered) {
+            match event {
+                ActorEvent::Delivery(_) => self.push_root(event)?,
+                event => self.undelivered.push_back(event),
+            }
+        }
+        Ok(())
+    }
+
     /// Sends the records and states first that came before {envelope}.
     fn push_envelope(&mut self, mut envelope: Envelope) -> Result<(), CodecError> {
         if envelope.ask().is_some() {
@@ -554,6 +580,13 @@ impl SessionStream {
             && let Some(next) = self.next_envelope()
         {
             self.held = merge_delta(&mut envelope, next);
+        }
+        if envelope.subagent.is_none() {
+            if matches!(envelope.event, AgentEvent::TurnComplete(_)) {
+                self.is_between_answers = true;
+            } else if is_delta(&envelope.event) && mem::take(&mut self.is_between_answers) {
+                self.push_deliveries()?;
+            }
         }
         self.push_changes()?;
         let Envelope {
@@ -1006,6 +1039,8 @@ pub enum SessionNews {
     Approval(ApprovalNews),
     Command(CommandEvent),
     Dropped(DroppedPrompt),
+    /// What the root agent did besides.
+    Root(Box<ActorEvent>),
     /// The connection was lost and is back. The projection is complete, but
     /// events in between were missed, so what was drawn from them is void.
     Resumed(Box<RunningCalls>),
@@ -1019,7 +1054,6 @@ pub(super) struct SessionReceiver {
     /// The requests that this client did not answer yet.
     asks: HashMap<AnswerKey, RequestId>,
     events: flume::Sender<SessionNews>,
-    actor: flume::Sender<ActorEvent>,
     shell: flume::Sender<ShellNewsParams>,
     changed: flume::Sender<()>,
     subagents: HashMap<AgentId, SubagentInfo>,
@@ -1370,7 +1404,8 @@ impl SessionReceiver {
     }
 
     pub(super) fn root(&self, params: RootNewsParams) -> Result<(), CodecError> {
-        let _ = self.actor.send(actor_event(params.news)?);
+        let event = Box::new(actor_event(params.news)?);
+        let _ = self.events.send(SessionNews::Root(event));
         Ok(())
     }
 
@@ -1539,7 +1574,6 @@ struct Inbound {
     events: flume::Receiver<SessionNews>,
     /// Weak, so that the events still end with the worker.
     bodies: flume::WeakSender<SessionNews>,
-    actor: flume::Receiver<ActorEvent>,
     shell: flume::Receiver<ShellNewsParams>,
     changed: flume::Receiver<()>,
 }
@@ -1630,7 +1664,6 @@ pub(super) struct Subscribing {
 
 fn ends(session_id: String) -> (SessionReceiver, Inbound) {
     let (event_tx, events) = flume::unbounded();
-    let (actor_tx, actor) = flume::unbounded();
     let (shell_tx, shell) = flume::unbounded();
     let (changed_tx, changed) = flume::bounded(1);
     let receiver = SessionReceiver {
@@ -1639,7 +1672,6 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
         calls: OpenCalls::default(),
         asks: HashMap::new(),
         events: event_tx,
-        actor: actor_tx,
         shell: shell_tx,
         changed: changed_tx,
         subagents: HashMap::new(),
@@ -1652,7 +1684,6 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
     let inbound = Inbound {
         events,
         bodies: receiver.events.downgrade(),
-        actor,
         shell,
         changed,
     };
@@ -1746,11 +1777,6 @@ impl SessionClient {
         .await
     }
 
-    pub fn try_next_actor(&self) -> Option<ActorEvent> {
-        self.drive();
-        self.0.inbound.actor.try_recv().ok()
-    }
-
     pub fn try_next_shell(&self) -> Option<ShellNewsParams> {
         self.drive();
         self.0.inbound.shell.try_recv().ok()
@@ -1785,17 +1811,6 @@ impl SessionClient {
             self.drive_on(),
         )
         .await;
-    }
-
-    pub async fn next_actor(&self) -> Option<ActorEvent> {
-        or(
-            async { self.0.inbound.actor.recv_async().await.ok() },
-            async {
-                self.drive_on().await;
-                None
-            },
-        )
-        .await
     }
 
     /// Puts finished tool bodies among this session's events, as work of the

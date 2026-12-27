@@ -158,13 +158,10 @@ fn settle_goal_turn(event_loop: &mut EventLoop<'_>, actor: &AgentActorHandle, tu
                     None => pending().await,
                 }
             },
-            or(
-                async { Wake::Actor(0, handles.events.next_actor().await.unwrap()) },
-                async {
-                    smol::Timer::at(deadline).await;
-                    panic!("root did not settle");
-                },
-            ),
+            async {
+                smol::Timer::at(deadline).await;
+                panic!("root did not settle");
+            },
         ));
         event_loop.handle_wake(wake).unwrap();
         if actor.snapshot().active_turn.is_none()

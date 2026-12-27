@@ -526,6 +526,8 @@ impl App {
             &delivery.result.output,
             Some(delivery.result.outcome.agent_id()),
         );
+        // The agent read the result after its last answer, which is complete.
+        self.chats[0].flush();
         self.chats[0].push(notice);
     }
 
