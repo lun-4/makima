@@ -801,7 +801,13 @@ fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
             })
         } else {
             actor_tx.send(settled).unwrap();
-            event_loop.next_wake(Duration::ZERO).unwrap()
+            // The line that says the same may come first.
+            loop {
+                match event_loop.next_wake(Duration::ZERO).unwrap() {
+                    line @ Wake::Line(..) => event_loop.handle_wake(line).unwrap(),
+                    wake => break wake,
+                }
+            }
         };
         assert!(
             matches!(&wake, Wake::Agent(0, event) if event.identity == Some(identity)

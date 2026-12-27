@@ -236,12 +236,15 @@ impl SessionClient {
         );
         let (stream, head) = SessionStream::open(session_id.clone(), sources, None, &(), |line| {
             let message = Message::decode(&line).expect("a stored record is a message");
+            let is_passed = matches!(&message, Message::Notification(it) if is_passed(&it.method));
             deliver(&mut receiver, message, line.len()).expect("a stored record decodes");
+            if is_passed {
+                receiver.pass(&line);
+            }
         })
         .await
         .map_err(|error| error.to_string())?;
         receiver
-            .mirror
             .caught_up(head)
             .map_err(|error| error.to_string())?;
         let (calls, inbox) = flume::unbounded();

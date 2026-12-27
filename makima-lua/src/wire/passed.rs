@@ -1,19 +1,28 @@
-//! What a session's client gets of the lines as they are. It follows its messages, the queue and what
-//! the agents ask by them, with requests of its own over the connection that all sessions of the worker share.
+//! What a session's client gets of the lines as they are. It follows its messages, the queue, what
+//! the agents ask and the conversations by them, with requests of its own over the connection that all sessions
+//! of the worker share.
 
 use makima_protocol::acp::SESSION_REQUEST_PERMISSION;
 use makima_protocol::command::CompletionUpdate;
 use makima_protocol::login::LoginNewsParams;
 use makima_protocol::method::{
-    ANSWERED, ASK_WITHDRAWN, AUTH_REQUIRED, QUESTION, SESSION_ADMITTED, SESSION_CANCELLED,
-    SESSION_INPUT, SHELL_NEWS,
+    ANSWERED, ASK_WITHDRAWN, AUTH_REQUIRED, JOURNAL, JOURNAL_SAVED, JOURNAL_START, QUESTION,
+    SESSION_ADMITTED, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT,
+    SESSION_STATE, SHELL_NEWS, TOOL_BUF,
 };
 use makima_protocol::rpc::RequestId;
 
 /// Each subscription has the ids up to the next multiple. Those below the first one are of the
 /// connection itself.
 const IDS_EACH: u64 = 1 << 32;
-const PASSED: [&str; 9] = [
+const PASSED: [&str; 16] = [
+    JOURNAL_START,
+    JOURNAL,
+    JOURNAL_SAVED,
+    SESSION_EVENT,
+    SESSION_CONFIG,
+    SESSION_STATE,
+    TOOL_BUF,
     SESSION_REQUEST_PERMISSION,
     QUESTION,
     AUTH_REQUIRED,
@@ -32,6 +41,8 @@ pub enum Passed {
     Login(LoginNewsParams),
     /// For something that this client [completes](super::SessionCalls::complete).
     Completed(CompletionUpdate),
+    /// The replay is complete that the last `JOURNAL_START` began.
+    CaughtUp,
     /// Whatever the worker was asked is void.
     Lost,
     /// It is there again, over the connection with this number.

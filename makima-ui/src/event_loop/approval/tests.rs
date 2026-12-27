@@ -17,13 +17,14 @@ use makima_agent::journal::{Draft, JournalChange, JournalCommit};
 use makima_agent::session::options::SessionOptionError;
 use makima_agent::test_util::poll_until;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentEvent, AgentInput, AgentMode, ModeId};
+use makima_agent::{AgentInput, AgentMode, ModeId};
 use makima_domain::id::{AgentId, SessionRef};
 use makima_domain::{
     Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch,
     ThinkingConfig as DomainThinkingConfig,
 };
 use makima_lua::{Loopback, PluginHost, SessionNews, UiAction};
+use makima_protocol::method::SESSION_EVENT;
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
@@ -70,6 +71,8 @@ use makima_storage::checkpoint::{
 mod options;
 mod pending_fast;
 
+/// What a turn tells of itself, as lines call it.
+const OF_A_TURN: [&str; 3] = ["text_delta", "turn_complete", "tool_start"];
 const SOURCE_MODEL: &str = "anthropic/claude-opus-4-6";
 const TARGET_MODEL: &str = "openai/gpt-5";
 const HISTORY: &str = "existing planning conversation";
@@ -1060,12 +1063,7 @@ fn managed_child_approval(
         }
         let mut turn_events = 0;
         let news = next_news_with(event_loop, index, |event| {
-            turn_events += usize::from(matches!(
-                event,
-                AgentEvent::TextDelta { .. }
-                    | AgentEvent::TurnComplete(_)
-                    | AgentEvent::ToolStart(_)
-            ));
+            turn_events += usize::from(OF_A_TURN.contains(&event));
         });
         assert_eq!(turn_events, 0, "the turn was told of before the approval");
         let fail_checkpoint = fail_checkpoint && !delay_checkpoint;
@@ -1314,43 +1312,53 @@ fn expected_prompt(path: &Path, parallel: bool) -> String {
 /// What came of an approval, by its number.
 type Approval = (u64, Result<Approved, String>);
 
-/// What the worker says of the approval, not yet shown. Everything before it
-/// is.
+/// What the worker says of the approval, not yet shown. The events that it told of before that, since
+/// this waits, are shown.
 fn next_news(event_loop: &mut EventLoop<'_>, index: usize) -> Approval {
     next_news_with(event_loop, index, |_| {})
 }
 
+/// {before} gets the kind of each of those events.
 fn next_news_with(
     event_loop: &mut EventLoop<'_>,
     index: usize,
-    mut before: impl FnMut(&AgentEvent),
+    mut before: impl FnMut(&str),
 ) -> Approval {
     let deadline = Instant::now() + WAIT;
-    loop {
+    let mut events_before = 0;
+    let approval = loop {
         while let Ok(event) = event_loop.internal_rx.try_recv() {
             event_loop.handle_internal(event);
         }
-        let runtime = &mut event_loop.sessions[index];
-        // An event that is there by now is behind every line that was heard after this.
-        let is_quiet = runtime.handles.events.is_empty();
-        runtime.app.hear_lines();
-        if let Some(approved) = runtime.app.approved.take() {
-            return approved;
+        let app = &mut event_loop.sessions[index].app;
+        // One by one, as events of the turn may be right behind the answer.
+        let line = app.hear_next();
+        if let Some(approved) = app.approved.take() {
+            break approved;
         }
-        if is_quiet {
-            std::thread::yield_now();
-        } else if let Some(news) = runtime.handles.events.try_next() {
-            match news {
-                // A wake would go on with an approval that came by now.
-                SessionNews::Agent(envelope) => {
-                    before(&envelope.event);
-                    event_loop.handle_agent(index, envelope);
-                }
-                news => event_loop.handle_wake(Wake::session(index, news)).unwrap(),
+        match line {
+            Some(line) if line["method"] == SESSION_EVENT => {
+                before(line["params"]["event"]["type"].as_str().unwrap());
+                events_before += 1;
             }
+            Some(_) => {}
+            None => std::thread::yield_now(),
         }
         assert!(Instant::now() < deadline, "the approval got no answer");
+    };
+    while events_before > 0
+        && let Some(news) = event_loop.sessions[index].handles.events.try_next()
+    {
+        match news {
+            // A wake would go on with an approval that came by now.
+            SessionNews::Agent(envelope) => {
+                events_before -= 1;
+                event_loop.handle_agent(index, envelope);
+            }
+            news => event_loop.handle_wake(Wake::session(index, news)).unwrap(),
+        }
     }
+    approval
 }
 
 /// Shows what came of the approval.

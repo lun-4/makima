@@ -953,6 +953,9 @@ pub(super) struct Mirror {
     models: Mutex<Option<Arc<ModelListing>>>,
     /// A replay that mends the replica is on its way.
     mending: AtomicBool,
+    /// A line is told, and not handed on yet.
+    #[cfg(debug_assertions)]
+    in_hand: AtomicBool,
     /// The size of the records that were replayed since the memory which that
     /// took was given back.
     loaded_bytes: AtomicUsize,
@@ -1073,11 +1076,24 @@ impl SessionReceiver {
         self.mirror.replica.lock_unpoisoned().cursor()
     }
 
+    /// Before a line, and once it was handed on.
+    #[cfg(debug_assertions)]
+    pub(super) fn holds(&self, is_in_hand: bool) {
+        self.mirror.in_hand.store(is_in_hand, Ordering::Release);
+    }
+
     /// Hands {line} on as it is, once all that it tells is in the mirror.
     pub(super) fn pass(&self, line: &str) {
         if self.started {
             let _ = self.lines.send(Passed::Line(line.to_owned()));
         }
+    }
+
+    /// The replay that the last lines were of is complete.
+    pub(super) fn caught_up(&self, result: SubscribeResult) -> Result<(), ReplicaError> {
+        let caught_up = self.mirror.caught_up(result);
+        let _ = self.lines.send(Passed::CaughtUp);
+        caught_up
     }
 
     /// Before anything comes over the connection with the number {link}.
@@ -1162,10 +1178,9 @@ impl SessionReceiver {
 
     pub(super) fn on_response(&mut self, response: Response) {
         let mended = match self.calls.answered(response) {
-            Some(Settled::Replay(Ok(result))) => self
-                .mirror
-                .caught_up(result)
-                .map_err(|error| error.to_string()),
+            Some(Settled::Replay(Ok(result))) => {
+                self.caught_up(result).map_err(|error| error.to_string())
+            }
             Some(Settled::Replay(Err(error))) => {
                 self.mirror.mending.store(false, Ordering::Release);
                 Err(error.message)
@@ -1718,6 +1733,16 @@ impl SessionClient {
     pub fn projection(&self) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
         self.drive();
         self.0.mirror.replica.lock_unpoisoned().projection()
+    }
+
+    /// Whether both the events and the lines tell the same by now, as nothing of either is left.
+    #[cfg(debug_assertions)]
+    pub fn is_even(&self) -> bool {
+        self.drive();
+        let inbound = &self.0.inbound;
+        !self.0.mirror.in_hand.load(Ordering::Acquire)
+            && inbound.lines.is_empty()
+            && inbound.events.is_empty()
     }
 
     /// Whether every event so far was handed out.

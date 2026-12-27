@@ -186,6 +186,7 @@ impl Outbox {
             }),
             Passed::Login(news) => self.talks.login(news),
             Passed::Completed(update) => self.talks.completed(update),
+            Passed::CaughtUp => self.session.catches_up(),
             Passed::Lost => self.let_go(),
             Passed::Back(link) => {
                 self.link = link;

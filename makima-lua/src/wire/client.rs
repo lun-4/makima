@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use makima_agent::journal::Cursor;
+use makima_agent::journal::{Cursor, ReplicaError};
 use makima_domain::id::MakimaId;
 use makima_protocol::method::{
     self, BAR, COMMANDS_LIST, EDITOR_SAVE, HINTS, JOURNAL_START, KEYMAPS, MCP_LIST, MODES_LIST,
@@ -513,7 +513,7 @@ impl Client {
         match resuming {
             Resuming::Subscribed(session) => {
                 if let Some((_, receiver)) = self.sessions.get(&session)
-                    && let Err(error) = caught_up(&receiver.mirror(), response)
+                    && let Err(error) = caught_up(|head| receiver.caught_up(head), response)
                 {
                     tracing::warn!(%error, session, "a session does not go on");
                     self.end_session(&session);
@@ -850,7 +850,13 @@ impl Client {
         } else if let Some(edit) = self.saving.remove(id) {
             self.on_saved(edit, response);
         } else if let Some((mirror, reply)) = self.subscribing.remove(id) {
-            let _ = reply.send(caught_up(&mirror, response));
+            // Somebody may have subscribed to the same session after that.
+            let mut receivers = self.sessions.values().map(|(_, receiver)| receiver);
+            let receiver = receivers.find(|it| Arc::ptr_eq(&it.mirror(), &mirror));
+            let _ = reply.send(match receiver {
+                Some(receiver) => caught_up(|head| receiver.caught_up(head), response),
+                None => caught_up(|head| mirror.caught_up(head), response),
+            });
         } else if let Some(answer) = self.pending.remove(id) {
             answer(response.into_result());
         } else {
@@ -872,10 +878,16 @@ impl Client {
                 let method = notification.method.clone();
                 let session = named_session(&notification.params);
                 let session = session.filter(|_| is_passed(&method)).map(str::to_owned);
+                #[cfg(debug_assertions)]
+                if let Some((_, receiver)) = session.as_ref().and_then(|it| self.sessions.get(it)) {
+                    receiver.holds(true);
+                }
                 let handled = self.on_notification(notification, line.len());
                 let session = session.and_then(|session| self.sessions.get(&session));
                 if let Some((_, receiver)) = session {
                     receiver.pass(line);
+                    #[cfg(debug_assertions)]
+                    receiver.holds(false);
                 }
                 match handled {
                     // Without its beginning nothing of a session can be read.
@@ -1315,11 +1327,14 @@ impl Client {
     }
 }
 
-fn caught_up(mirror: &Mirror, response: Response) -> Result<(), String> {
+fn caught_up(
+    catch_up: impl FnOnce(SubscribeResult) -> Result<(), ReplicaError>,
+    response: Response,
+) -> Result<(), String> {
     let result = response
         .into_result::<SubscribeResult>()
         .map_err(|error| error.to_string())?;
-    mirror.caught_up(result).map_err(|error| error.to_string())
+    catch_up(result).map_err(|error| error.to_string())
 }
 
 fn encode_subscribe(
