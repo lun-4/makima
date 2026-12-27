@@ -2,8 +2,9 @@
 //! [`UiAction`] and each changed surface into protocol messages, and the
 //! [`Client`] rebuilds equivalent actions and readers from them, so a
 //! frontend cannot tell the two apart.
-//! Over a socket, a [`ServedWorker`] takes any number of [`Frontend`]s. For
-//! tests, [`Loopback`] runs both in one process, over the real JSON line codec.
+//! Over a socket, a [`ServedWorker`] takes any number of [`Frontend`]s.
+//! [`Frontend::inside`] has both in one process and passes the lines through
+//! memory. For tests, [`Loopback`] does so with a port that knows the host.
 
 #[cfg(test)]
 mod ask_tests;
@@ -62,10 +63,7 @@ use std::time::Duration;
 use std::{io, thread};
 
 use futures::future::LocalBoxFuture;
-#[cfg(debug_assertions)]
-use futures::join;
 use futures::stream::{FuturesUnordered, StreamExt};
-#[cfg(debug_assertions)]
 use makima_protocol::hello::ClientId;
 use makima_protocol::rpc::{
     CodecError, METHOD_NOT_FOUND, Message, RequestId, Response, RpcError, encode_notification,
@@ -83,9 +81,7 @@ pub use convert::input::activation;
 pub(crate) use convert::input::wire_incarnation;
 pub(crate) use convert::wire_prompts;
 pub use editor_copy::{EditorCopy, remove_unchanged_copies, unsaved_edits};
-#[cfg(debug_assertions)]
-use link::in_process;
-use link::{Connection, Peer};
+use link::{Connection, Peer, in_process};
 pub use patience::{Late, Unanswered};
 pub use port::LuaPort;
 pub use session::{
@@ -100,8 +96,6 @@ use surface::{ModePush, Pushed, pushed, pushed_by_host};
 pub use views::FrontendSession;
 use worker::Worker;
 
-#[cfg(debug_assertions)]
-const THREAD_NAME: &str = "ui-wire";
 const CLIENT_THREAD: &str = "worker-client";
 const WORKER_THREAD: &str = "worker";
 /// Set, it has every [`Loopback`] of a test cross a real socket.
@@ -109,10 +103,8 @@ const WORKER_THREAD: &str = "worker";
 const SOCKET_TESTS: &str = "MAKIMA_TEST_WIRE_SOCKET";
 /// Why a subscription is refused.
 const UNKNOWN_SESSION: &str = "the worker does not have this session open";
-#[cfg(debug_assertions)]
 const LOOPBACK_CLIENT: ClientId = ClientId(0);
 /// What other clients call the one in this process.
-#[cfg(debug_assertions)]
 const LOOPBACK_NAME: &str = "tui";
 /// Bounds the wait for a worker that is still writing an edited file, or that
 /// ends its sessions because its client did not ask for it.
@@ -204,6 +196,14 @@ pub struct Frontend {
     attached: Option<flume::Sender<Infallible>>,
     /// Closes once the last calls are out.
     left: flume::Receiver<Infallible>,
+    inside: Option<Inside>,
+}
+
+/// The worker of [`Frontend::inside`].
+struct Inside {
+    /// Closes once it is done with its client.
+    finished: flume::Receiver<Infallible>,
+    _keeps: Box<dyn Send>,
 }
 
 impl Drop for Frontend {
@@ -211,6 +211,9 @@ impl Drop for Frontend {
         self.attached.take();
         if let Err(flume::RecvTimeoutError::Timeout) = self.left.recv_timeout(DETACH_TIMEOUT) {
             tracing::warn!("the worker did not take the last calls in time");
+        }
+        if let Some(inside) = &self.inside {
+            wait_for_end(&inside.finished);
         }
     }
 }
@@ -266,6 +269,33 @@ impl Frontend {
             .name(CLIENT_THREAD.into())
             .spawn(move || smol::block_on(entered.serve(worker, Some(dialer))))?;
         ready.frontend()
+    }
+
+    /// Serves {host} in this process, to this frontend alone and through memory:
+    /// no connection can break, and nobody else gets in. Each side has a thread
+    /// of its own. Dropping the frontend ends the sessions of {host}, and then
+    /// drops {keeps}, which is what {host} lives on.
+    pub fn inside(host: impl Into<HostEnd>, keeps: impl Send + 'static) -> io::Result<Self> {
+        let host = host.into();
+        let (connection, peer) = in_process(LOOPBACK_CLIENT, LOOPBACK_NAME);
+        let (connecting, connections) = flume::bounded(1);
+        let _ = connecting.send(connection);
+        // No other client can come.
+        drop(connecting);
+        let (serving, finished) = flume::bounded(0);
+        let (entered, ready) = Entrance::new();
+        thread::Builder::new()
+            .name(WORKER_THREAD.into())
+            .spawn(move || smol::block_on(serve(host, connections, None, serving)))?;
+        thread::Builder::new()
+            .name(CLIENT_THREAD.into())
+            .spawn(move || smol::block_on(entered.serve(peer, None)))?;
+        let mut frontend = ready.frontend()?;
+        frontend.inside = Some(Inside {
+            finished,
+            _keeps: Box::new(keeps),
+        });
+        Ok(frontend)
     }
 
     pub fn actions(&self) -> flume::Receiver<UiAction> {
@@ -351,6 +381,7 @@ impl Ready {
             port,
             attached: Some(attached),
             left,
+            inside: None,
         })
     }
 }
@@ -433,36 +464,15 @@ fn wait_for_end(finished: &flume::Receiver<Infallible>) {
     }
 }
 
-/// Runs a host's UI through the worker protocol inside this process, for tests.
-/// Dropping it disconnects the client: the host still gets every call made so
-/// far, then every open request fails with `NO_UI_ERR`, and every later one at
-/// once.
+/// A [`Frontend::inside`] whose port knows the host, for tests. Dropping it
+/// disconnects the client: the host still gets every call made so far, then
+/// every open request fails with `NO_UI_ERR`, and every later one at once.
 #[cfg(debug_assertions)]
 pub struct Loopback {
     /// Goes first, so that the worker loses its last client.
-    frontend: Option<Frontend>,
-    worker: Inside,
-}
-
-/// The worker of a [`Loopback`].
-#[cfg(debug_assertions)]
-enum Inside {
-    /// Closes once the worker is done with the client.
-    Thread(flume::Receiver<Infallible>),
-    Socket {
-        _worker: ServedWorker,
-    },
-}
-
-#[cfg(debug_assertions)]
-impl Drop for Loopback {
-    fn drop(&mut self) {
-        self.frontend.take();
-        match &self.worker {
-            Inside::Thread(finished) => wait_for_end(finished),
-            Inside::Socket { .. } => {}
-        }
-    }
+    frontend: Frontend,
+    /// Behind a socket.
+    _served: Option<ServedWorker>,
 }
 
 #[cfg(debug_assertions)]
@@ -472,56 +482,31 @@ impl Loopback {
     pub fn spawn(host: impl Into<HostEnd>) -> io::Result<Self> {
         let host = host.into();
         let (shared, sessions) = (host.events.clone(), host.sessions.clone());
-        if env::var_os(SOCKET_TESTS).is_some() {
+        let (mut frontend, served) = if env::var_os(SOCKET_TESTS).is_some() {
             let worker = ServedWorker::start(host)?;
-            let mut frontend = Frontend::connect(worker.address().clone(), LOOPBACK_NAME, None)?;
-            frontend.port = frontend.port.clone().knowing(shared, sessions);
-            return Ok(Self {
-                frontend: Some(frontend),
-                worker: Inside::Socket { _worker: worker },
-            });
-        }
-        let (connection, peer) = in_process(LOOPBACK_CLIENT, LOOPBACK_NAME);
-        let (connecting, connections) = flume::bounded(1);
-        let _ = connecting.send(connection);
-        // No other client can come.
-        drop(connecting);
-        let (serving, finished) = flume::bounded(0);
-        let (entered, ready) = Entrance::new();
-        thread::Builder::new()
-            .name(THREAD_NAME.into())
-            .spawn(move || {
-                smol::block_on(async {
-                    join!(
-                        serve(host, connections, None, serving),
-                        entered.serve(peer, None)
-                    );
-                });
-            })?;
-        let mut frontend = ready.frontend()?;
+            let address = worker.address().clone();
+            let frontend = Frontend::connect(address, LOOPBACK_NAME, None)?;
+            (frontend, Some(worker))
+        } else {
+            (Frontend::inside(host, ())?, None)
+        };
         frontend.port = frontend.port.clone().knowing(shared, sessions);
         Ok(Self {
-            frontend: Some(frontend),
-            worker: Inside::Thread(finished),
+            frontend,
+            _served: served,
         })
     }
 
-    fn frontend(&self) -> &Frontend {
-        self.frontend
-            .as_ref()
-            .expect("the frontend lives until this is dropped")
-    }
-
     pub fn actions(&self) -> flume::Receiver<UiAction> {
-        self.frontend().actions()
+        self.frontend.actions()
     }
 
     pub fn surfaces(&self) -> Surfaces {
-        self.frontend().surfaces()
+        self.frontend.surfaces()
     }
 
     pub fn port(&self) -> LuaPort {
-        self.frontend().port()
+        self.frontend.port()
     }
 }
 
