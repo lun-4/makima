@@ -386,6 +386,7 @@ fn failed_receipt_retains_records_and_retries() {
         let WriterStatus {
             unsaved_records,
             error,
+            ..
         } = writer.status();
         assert_eq!(unsaved_records, 1);
         assert!(error.is_some());

@@ -35,12 +35,12 @@ use crate::permissions::PermissionManager;
 use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use crate::session::AnswerRouter;
 use crate::session::writer::{Record, SessionWriter, StoredSession};
-use crate::test_util::{GateCall, HANG_GUARD, gated_writer, stored_records};
+use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, stored_records};
 use crate::{ActorWorkIdentity, ActorWorkKind, Envelope};
 use makima_providers::ThinkingConfig;
 use makima_storage::StateDir;
 use makima_storage::sessions::load_jsonl;
-use makima_storage::store::StoreError;
+use makima_storage::store::{SqliteStore, StoreError};
 
 const TEST_CWD: &str = "/tmp";
 const TEST_PLAN_PATH: &str = "/tmp/plan.md";
@@ -1761,6 +1761,44 @@ fn a_prompt_is_saved_before_its_request(fails: bool) {
 
         drop(release);
         assert!(matches!(run.await, TurnOutcome::Completed { .. }));
+        assert_eq!(provider.requests.len(), 1);
+    });
+}
+
+/// A disk that does not answer returns no error either.
+#[test]
+fn a_write_that_never_returns_does_not_stop_the_turn() {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = StoredSession::new(default_model().id, TEST_CWD);
+        let root = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let (release, gate) = flume::bounded::<()>(1);
+        let store = GateStore::new(
+            Arc::new(SqliteStore::open(dir.path()).unwrap()),
+            move |call| {
+                if let GateCall::Append(_) = call {
+                    let _ = gate.recv();
+                }
+                Ok(())
+            },
+        );
+        let writer = SessionWriter::with_stall_after(Arc::new(store), &session, Duration::ZERO);
+        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+        journal.bind_writer(writer.clone()).unwrap();
+        writer.attach_journal(&journal);
+        let mut history = History::new(Vec::new()).with_journal(root, journal);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let (mut agent, _events) = make_agent(dyn_provider(&provider), &mut history);
+
+        let run = run_admitted(&mut agent, TurnId::generate(), default_input());
+        let outcome = or(async { Some(run.await) }, async {
+            smol::Timer::after(HANG_GUARD).await;
+            None
+        })
+        .await;
+        drop(release);
+        assert!(matches!(outcome, Some(TurnOutcome::Completed { .. })));
         assert_eq!(provider.requests.len(), 1);
     });
 }

@@ -88,6 +88,8 @@ pub struct AppendAck {
 pub struct WriterStatus {
     pub unsaved_records: usize,
     pub error: Option<WriterError>,
+    /// A store call is under way that takes too long, and may never return.
+    pub is_stalled: bool,
 }
 
 type ReceiptFuture = Pin<Box<dyn Future<Output = Result<AppendAck, WriterError>> + Send>>;
@@ -224,6 +226,24 @@ impl SessionWriter {
     pub fn with_store(store: Arc<dyn Store>, session: &StoredSession) -> Self {
         Self::spawn(
             STALL_WARNING_AFTER,
+            INITIAL_BACKOFF,
+            Target {
+                store,
+                state: None,
+                session: session.clone(),
+            },
+        )
+    }
+
+    /// Like [`Self::with_store`], and gives up on a store call sooner.
+    #[cfg(test)]
+    pub(crate) fn with_stall_after(
+        store: Arc<dyn Store>,
+        session: &StoredSession,
+        stall_after: Duration,
+    ) -> Self {
+        Self::spawn(
+            stall_after,
             INITIAL_BACKOFF,
             Target {
                 store,
@@ -1042,7 +1062,9 @@ impl Actor {
         loop {
             let status_changed = self.store.subscribe_status();
             let (store, id) = (Arc::clone(&self.store), self.session_id.to_string());
-            let error = match smol::unblock(move || store.journal_head(&id)).await {
+            let head = smol::unblock(move || store.journal_head(&id));
+            let head = self.stalled(head).await;
+            let error = match head {
                 Ok(Some(head)) => {
                     self.next_ord = head.next_ord;
                     self.next_seq = head.next_seq;
@@ -1137,15 +1159,17 @@ impl Actor {
             .iter()
             .map(|record| record.payload.clone())
             .collect();
-        let found = smol::unblock(move || {
-            let Some(head) = store.journal_head(&id)? else {
-                return Ok((None, false));
-            };
-            let end = base_ord + expected.len() as u64;
-            let stored = head.next_ord >= end && stored_from(&*store, &id, base_ord, &expected)?;
-            Ok::<_, StoreError>((Some(head), stored))
-        })
-        .await;
+        let found = self
+            .stalled(smol::unblock(move || {
+                let Some(head) = store.journal_head(&id)? else {
+                    return Ok((None, false));
+                };
+                let end = base_ord + expected.len() as u64;
+                let stored =
+                    head.next_ord >= end && stored_from(&*store, &id, base_ord, &expected)?;
+                Ok::<_, StoreError>((Some(head), stored))
+            }))
+            .await;
         match found {
             Ok((Some(head), true)) => Landed::Committed(StoreAck {
                 next_ord: head.next_ord,
@@ -1278,8 +1302,11 @@ impl Actor {
             format!("{STALLED} after {stall_after:?}; until it does, changes are only in memory"),
         );
         warn!(session_id = %self.session_id, after = ?stall_after, "session write stalled");
+        self.status.lock_unpoisoned().is_stalled = true;
         self.report(Some(error));
-        work.await
+        let output = work.await;
+        self.status.lock_unpoisoned().is_stalled = false;
+        output
     }
 }
 
