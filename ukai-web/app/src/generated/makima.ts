@@ -439,6 +439,10 @@ export type KeymapTarget = { session_id: string; agent: AgentId };
 
 export type KeymapPress = { id: number; target?: KeymapTarget };
 
+export const WORKER_COMMAND = "worker";
+
+export const STARTED_BY_FLAG = "--started-by";
+
 export type Launched =
   | ({ type: "ready" } & Started)
   | { type: "failed"; chain: Array<string> }
