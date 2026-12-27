@@ -8,21 +8,22 @@ use makima_protocol::login::LoginNewsParams;
 use makima_protocol::method::{
     ANSWERED, ASK_WITHDRAWN, AUTH_REQUIRED, JOURNAL, JOURNAL_SAVED, JOURNAL_START, QUESTION,
     SESSION_ADMITTED, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT,
-    SESSION_STATE, SHELL_NEWS, TOOL_BUF,
+    SESSION_STATE, SHELL_NEWS,
 };
 use makima_protocol::rpc::RequestId;
 
 /// Each subscription has the ids up to the next multiple. Those below the first one are of the
 /// connection itself.
 const IDS_EACH: u64 = 1 << 32;
-const PASSED: [&str; 16] = [
+// TODO: `TOOL_BUF` is missing. Each line wakes the event loop, which paints then, and a call that prints a
+// lot would have it paint for each update.
+const PASSED: [&str; 15] = [
     JOURNAL_START,
     JOURNAL,
     JOURNAL_SAVED,
     SESSION_EVENT,
     SESSION_CONFIG,
     SESSION_STATE,
-    TOOL_BUF,
     SESSION_REQUEST_PERMISSION,
     QUESTION,
     AUTH_REQUIRED,

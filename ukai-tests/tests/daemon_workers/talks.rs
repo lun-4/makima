@@ -21,6 +21,9 @@ const ESCAPE_TWICE: &[u8] = b"\x1b[27u\x1b[27u";
 const SHIFT_TAB: &[u8] = b"\x1b[Z";
 const DOWN: &[u8] = b"\x1b[B";
 const CLEAR_FIELD: &[u8] = b"\x15";
+/// Says so before that, which is in the command in another way.
+const SLEEPS: &str = "echo 1$((1+1))3; sleep 100";
+const SLEEPS_SAYS: &str = "123";
 const DONE: &str = "that is all of it";
 
 struct Talk {
@@ -166,7 +169,10 @@ impl Talk {
         let mut named = parts.next().unwrap_or_default().to_owned();
         for part in parts {
             let end = part.find(".md").unwrap_or(0);
-            named += &format!("{PLANS}a-plan{}", &part[end..]);
+            // A longer name leaves less room before what is at the right.
+            let words = part[end..].split("  ").map(|words| words.trim_matches(' '));
+            let words = words.filter(|words| !words.is_empty());
+            named += &format!("{PLANS}a-plan{}", words.collect::<Vec<_>>().join("  "));
         }
         named
     }
@@ -241,7 +247,7 @@ fn tools() {
         ("bash", &json!({ "command": "true" })),
         (
             "write",
-            &json!({ "path": at("b.txt"), "content": "one\ntwo\n" }),
+            &json!({ "content": "one\ntwo\n", "path": at("b.txt") }),
         ),
         (
             "read",
@@ -251,7 +257,8 @@ fn tools() {
     ]);
     let turn = talk.next_turn();
     turn.say("\n\n");
-    let edit = |from: &str| json!({ "path": at("a.rs"), "old_string": from, "new_string": "two" });
+    // In the order of the alphabet, as the names of a value have another order in some builds.
+    let edit = |from: &str| json!({ "new_string": "two", "old_string": from, "path": at("a.rs") });
     let todos = json!([
         { "content": "one", "status": "pending" },
         { "content": "two", "status": "completed" },
@@ -354,9 +361,9 @@ fn a_stop_in_an_answer() {
 #[test]
 fn a_stop_in_a_call() {
     let mut talk = Talk::new("stopped-call", YOLO);
-    let call = json!({ "command": "echo begun; sleep 100" });
+    let call = json!({ "command": SLEEPS });
     talk.ask(PROMPT).call("bash", &call);
-    talk.tui.wait_for_text("begun");
+    talk.tui.wait_for_text(SLEEPS_SAYS);
     talk.tui.type_keys(ESCAPE_TWICE);
     talk.tui.wait_for_text("Cancelled");
     talk.ask("and then").finish(DONE);
@@ -366,9 +373,9 @@ fn a_stop_in_a_call() {
 #[test]
 fn a_makima_that_died_in_a_call() {
     let mut talk = Talk::new("died", YOLO);
-    let call = json!({ "command": "echo begun; sleep 100" });
+    let call = json!({ "command": SLEEPS });
     talk.ask(PROMPT).call("bash", &call);
-    talk.tui.wait_for_text("begun");
+    talk.tui.wait_for_text(SLEEPS_SAYS);
     let id = i32::try_from(talk.tui.child.id()).unwrap();
     // SAFETY: no memory is involved.
     unsafe { libc::kill(id, libc::SIGKILL) };
@@ -395,7 +402,7 @@ fn plan(scenario: &'static str) -> Talk {
     talk.tui.type_keys(SHIFT_TAB);
     talk.tui.wait_for_text("[PLAN]");
     let turn = talk.ask("think first");
-    let plan = json!({ "path": plan_path(&turn.request), "content": "# First the tests" });
+    let plan = json!({ "content": "# First the tests", "path": plan_path(&turn.request) });
     turn.call("write", &plan);
     talk.next_turn().finish("it is written");
     talk.tui.wait_for_text("Plan complete");
