@@ -2452,6 +2452,10 @@ fn keep_drawn(known: DisplayMessage, now: &mut DisplayMessage) {
     now.cut_short |= known.cut_short;
     if now.tool_output.is_some() {
         truncate_to_header(&mut now.text);
+    } else if known.live_output.is_some() {
+        now.text = known.text;
+        now.live_output = known.live_output;
+        now.truncated_lines = known.truncated_lines;
     }
     now.snapshot_theme_gen = known.snapshot_theme_gen;
     now.timestamp = now.timestamp.take().or(known.timestamp);

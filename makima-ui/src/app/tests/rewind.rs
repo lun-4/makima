@@ -353,7 +353,8 @@ fn a_resend_keeps_the_rows_of_a_running_shell_command() {
     // Nobody but the chat had the prompt.
     assert_eq!(app.chats[0].message_count(), shown - 1);
     assert_eq!(app.chats[0].message_at(0).unwrap().text, "! make");
-    assert!(app.chats[0].last_message_text().contains(OUTPUT));
+    let said = app.chats[0].messages().last().unwrap().tool_output.as_ref();
+    assert_eq!(said.unwrap().as_text(), OUTPUT);
     assert_eq!(app.chats[0].in_progress_count(), 0);
 }
 

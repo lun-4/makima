@@ -15,7 +15,7 @@ use makima_agent::calls::RunningCalls;
 use makima_agent::journal::SessionJournal;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::{AgentId, HistorySnapshot};
-use makima_client::view::SessionPart;
+use makima_client::view::{Item, SessionPart};
 use makima_lua::RestoreBatch;
 use makima_lua::{SessionCalls, TurnStatus};
 use makima_providers::{Message, ModelId, ModelTier, estimate_message_tokens};
@@ -23,6 +23,7 @@ use makima_storage::session_state::{StoredAgentLifecycle, StoredScopeState};
 
 use makima_providers::ModelSettings;
 
+use super::shell::SHELL_ID_PREFIX;
 use super::{App, Mode, Notice};
 
 #[cfg(test)]
@@ -341,7 +342,14 @@ impl App {
         let parts = outbox.items_for(agent);
         let dirty = Dirty::from(!parts.is_empty());
         for (part, was_saved) in parts {
+            let commands = commands_in(&part);
             self.show_part(index, part, was_saved);
+            for command in commands {
+                let outbox = self.queue.outbox.as_ref();
+                if let Some((said, is_over)) = outbox.and_then(|it| it.shell_said(&command)) {
+                    self.chats[index].show_said(&command, said, is_over);
+                }
+            }
             for place in self.chats[index].take_wanted_pictures() {
                 let outbox = self.queue.outbox.as_ref();
                 let agent = agent.or(self.queue.root());
@@ -452,6 +460,18 @@ impl App {
         self.stand_in_rewrites(change.agent_id, &change.messages);
         self.chats[index].clear_own_rows();
     }
+}
+
+/// Those that the user ran, not the model.
+fn commands_in(part: &SessionPart) -> Vec<String> {
+    let SessionPart::Items { items, .. } = part else {
+        return Vec::new();
+    };
+    let calls = items.iter().filter_map(|item| match item {
+        Item::Tool { call, .. } if call.starts_with(SHELL_ID_PREFIX) => Some(call.clone()),
+        _ => None,
+    });
+    calls.collect()
 }
 
 fn messages_of(history: Option<&HistorySnapshot>) -> &[Message] {

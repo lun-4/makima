@@ -1,3 +1,6 @@
+use serde_json::json;
+use test_case::test_case;
+
 use super::*;
 
 #[test]
@@ -85,4 +88,41 @@ fn parent_done_preserves_shell_and_same_id_child_tool() {
     assert_eq!(app.chats[0].in_progress_count(), 1);
     assert_eq!(app.chats[1].in_progress_count(), 1);
     assert!(!app.chats[1].is_finished());
+}
+
+/// Its item has a few lines of it only.
+#[test_case(false ; "that_went_well")]
+#[test_case(true ; "that_failed")]
+fn all_that_a_command_said_is_there(fails: bool) {
+    const LINES: usize = 60;
+    const MIDDLE: &str = "line 33";
+    const FOLDED: &str = "click to expand";
+    let output: Vec<String> = (1..=LINES).map(|line| format!("line {line}")).collect();
+    let output = output.join("\n");
+    let mut app = streaming_app_with_history();
+    let agent = app.chats[0].agent_id.unwrap();
+    let (far, id) = start_shell(&mut app, agent, "seq");
+    let row = |app: &App| app.chats[0].messages().last().unwrap().clone();
+
+    far.tells_of_shell(&id, &json!({ "type": "output", "content": output }));
+    app.hear_lines();
+    assert_eq!(row(&app).live_output.as_deref(), Some(&*output));
+
+    end_shell_with(&mut app, &far, &id, &output, fails);
+    assert_eq!(row(&app).tool_output.unwrap().as_text(), output);
+    let texts = app.chats[0].search_texts();
+    assert!(texts.last().unwrap().1.contains(MIDDLE));
+
+    render_app(&mut app, 80, 200);
+    let area = app.msg_area();
+    assert!(!rendered_rows(&mut app, 80, 200).concat().contains(MIDDLE));
+    let rows = rendered_rows(&mut app, 80, 200);
+    let y = rows.iter().rposition(|row| row.contains(FOLDED)).unwrap();
+    let y = u16::try_from(y).unwrap();
+    app.chats[0].handle_click(y, area);
+    assert!(rendered_rows(&mut app, 80, 200).concat().contains(MIDDLE));
+
+    // Another row comes in front of it.
+    app.chats[0].show_implementation("plan".into(), "path".into(), "hello".into());
+    assert_eq!(row(&app).tool_output.unwrap().as_text(), output);
 }

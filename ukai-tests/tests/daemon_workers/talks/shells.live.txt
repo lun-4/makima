@@ -10,6 +10,26 @@ done    bash  echo 4$((2+3))6 (1 lines)
         1 echo 4$((2+3))6
         ────────────
         456
+        you  ! seq 60
+done    bash  seq 60 (60 lines)
+        1 seq 60
+        ────────────
+        1
+        2
+        3
+        4
+        5
+        ... (55 lines) click to expand
+        you  ! seq 70; exit 3
+failed  bash  seq 70; exit 3 (70 lines)
+        1 seq 70; exit 3
+        ────────────
+        1
+        2
+        3
+        4
+        5
+        ... (65 lines) click to expand
         you  go on
 done    bash  sleep 1; echo from behind (1 lines)                                                  1↑ 1↓
         sleep 1; echo from behind

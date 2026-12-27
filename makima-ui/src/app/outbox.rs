@@ -260,6 +260,10 @@ impl Outbox {
         Some(ImageSource::new(media_type, data.into()))
     }
 
+    pub(super) fn shell_said(&self, call: &str) -> Option<(&str, bool)> {
+        self.session.shell_said(call)
+    }
+
     /// Sends a request of the app itself. The answer comes with a [`flush`](Self::flush).
     fn ask(&mut self, method: &str, params: &Value) -> QuestionId {
         self.last_question += 1;

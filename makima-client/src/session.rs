@@ -2396,6 +2396,13 @@ impl Session {
         Some((&picture.media_type, &picture.data))
     }
 
+    /// All that a command of the user said so far, and whether it is over. Its [`Item`](crate::view::Item)
+    /// has a few lines of it.
+    #[must_use]
+    pub fn shell_said(&self, call: &str) -> Option<(&str, bool)> {
+        self.calls.shell_said(&self.journal, call)
+    }
+
     /// The main agent, once a record or an event names it.
     #[must_use]
     pub fn root(&self) -> Option<&str> {

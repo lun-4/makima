@@ -1692,9 +1692,13 @@ fn start_shell(app: &mut App, agent: AgentId, command: &str) -> (FarEnd, String)
 }
 
 fn end_shell(app: &mut App, far: &FarEnd, id: &str, output: &str) {
+    end_shell_with(app, far, id, output, false);
+}
+
+fn end_shell_with(app: &mut App, far: &FarEnd, id: &str, output: &str, is_error: bool) {
     far.tells_of_shell(
         id,
-        &serde_json::json!({ "type": "done", "output": output, "is_error": false }),
+        &serde_json::json!({ "type": "done", "output": output, "is_error": is_error }),
     );
     app.hear_lines();
     app.shell.ends(id);

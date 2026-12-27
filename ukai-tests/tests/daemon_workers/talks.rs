@@ -343,6 +343,9 @@ fn commands_of_the_user_and_a_job() {
     talk.answered(PROMPT, ANSWER);
     talk.run_shell("! echo 1$((1+1))3", "123");
     talk.run_shell("!! echo 4$((2+3))6", "456");
+    // More than what is shown of it.
+    talk.run_shell("! seq 60", "(60 lines)");
+    talk.run_shell("! seq 70; exit 3", "(70 lines)");
     let job = json!({ "command": "sleep 1; echo from behind", "background": true });
     talk.ask("go on").call("bash", &job);
     talk.next_turn().finish("it runs");

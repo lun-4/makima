@@ -173,6 +173,20 @@ impl Calls {
         self.seen(id).output = Some(content);
     }
 
+    /// All that a command of the user said so far, and whether it is over.
+    pub(crate) fn shell_said<'a>(
+        &'a self,
+        journal: &'a Journal,
+        call: &str,
+    ) -> Option<(&'a str, bool)> {
+        self.shells.get(call)?;
+        if let Some(outcome) = journal.outcome(call) {
+            return Some((&outcome.content, true));
+        }
+        let output = self.seen.get(call)?.output.as_deref()?;
+        Some((output, false))
+    }
+
     /// Its outcome is in the journal.
     pub(crate) fn shell_ended(&mut self, id: &str) {
         self.mark(id);

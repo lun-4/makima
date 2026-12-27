@@ -165,6 +165,14 @@ impl Chat {
         }
     }
 
+    /// All that a command of the user said so far.
+    pub(crate) fn show_said(&mut self, call: &str, said: &str, is_over: bool) {
+        match is_over {
+            true => self.talk.panel.set_output(call, Some(said.to_owned())),
+            false => self.talk.panel.tool_output(call, said),
+        }
+    }
+
     /// Everything that is known of the calls on screen, after events were missed.
     pub(crate) fn know_all_calls(&mut self, known: &KnownCalls<'_>, batch: &Arc<RestoreBatch>) {
         self.know_calls(self.talk.calls(), known, true, Some(batch));
