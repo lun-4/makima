@@ -704,9 +704,8 @@ pub(crate) fn bind_root(app: &mut App, root: AgentRef) {
         app.lua_event_handle.clone(),
     ))
     .unwrap();
-    app.command_palette.connect(client.clone());
-    app.login_picker.connect(client.clone());
-    app.queue.set_session(client, root.id());
+    app.connect_session(client, root.id());
+    app.hear_lines();
     app.fixture.root = Some(root.clone());
     app.fixture.asks = Some(AskFixture { router, stream });
     app.chats[0].agent_id = Some(root.id());
@@ -2511,6 +2510,7 @@ fn converge_completion(app: &mut App) {
     let reference = app.input_box.buffer.value().starts_with('@');
     wait_for(
         || {
+            app.hear_lines();
             let _ = app.file_completion.tick();
             let _ = app.command_palette.poll_arguments();
             if reference {
@@ -2813,7 +2813,6 @@ impl App {
             SessionNews::Root(event) => self.handle_actor_event(*event),
             SessionNews::Resumed(running) => self.resume_session(*running),
             SessionNews::Ask(_) => {}
-            SessionNews::Approval(news) => panic!("only the event loop approves plans: {news:?}"),
         }
     }
 }

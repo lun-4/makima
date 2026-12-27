@@ -234,8 +234,9 @@ fn submit_to_worker(app: &mut App, submission: Vec<Action>) {
     let [Action::SubmitPlan(agent)] = submission[..] else {
         panic!("the plan was not submitted");
     };
-    let read = app.queue.session().unwrap().read_plan(agent, true);
-    app.show_submitted_plan(agent, smol::block_on(read));
+    let session = app.queue.session().unwrap();
+    let read = smol::block_on(session.carry(session.calls().read_plan(agent, true)));
+    app.show_submitted_plan(agent, read);
 }
 
 /// Submits the root's plan, which the worker reads as {read}.

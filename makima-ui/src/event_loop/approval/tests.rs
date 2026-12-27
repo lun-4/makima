@@ -60,7 +60,7 @@ use makima_lua::plan_approval::{
     implementation_prompt,
 };
 use makima_lua::session_control::reserve_config_change;
-use makima_lua::{ApprovalNews, Approved, PlanContent};
+use makima_lua::{Approved, PlanContent};
 use makima_providers::PreparedProvider;
 use makima_storage::checkpoint::{
     CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication, CheckpointRequest,
@@ -439,8 +439,8 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
             } else {
                 event_loop.dispatch(index, vec![Action::CancelPlanApproval]);
                 let news = next_news(event_loop, index);
-                assert_eq!(news.result, Ok(Approved::Cancelled));
-                event_loop.complete_plan_approval(index, news);
+                assert_eq!(news.1, Ok(Approved::Cancelled));
+                show(event_loop, index, news);
             }
             pump_until(event_loop, |event_loop| {
                 provider.root_requests.load(Ordering::SeqCst) > calls
@@ -821,13 +821,13 @@ fn managed_child_approval(
                 event_loop.sessions[index].end_plan_approval();
             }
             let news = next_news(event_loop, index);
-            match &news.result {
+            match &news.1 {
                 Ok(outcome) => assert!(cancels && *outcome == Approved::Cancelled),
                 Err(error) => {
                     assert!(error.contains(&SessionOptionError::ThinkingUnsupported.to_string()));
                 }
             }
-            event_loop.complete_plan_approval(index, news);
+            show(event_loop, index, news);
             assert!(event_loop.sessions[index].pending_approval.is_none());
             assert!(!event_loop.sessions[index].app.plan_approval_pending);
             event_loop.sessions[index].app.active_chat = 0;
@@ -957,11 +957,11 @@ fn managed_child_approval(
             };
             let news = next_news(event_loop, index);
             match &expected {
-                Some(expected) => assert!(news.result.as_ref().unwrap_err().contains(expected)),
-                None => assert_eq!(news.result, Ok(Approved::Cancelled)),
+                Some(expected) => assert!(news.1.as_ref().unwrap_err().contains(expected)),
+                None => assert_eq!(news.1, Ok(Approved::Cancelled)),
             }
-            let notice = news.result.clone().err();
-            event_loop.complete_plan_approval(index, news);
+            let notice = news.1.clone().err();
+            show(event_loop, index, news);
             assert!(event_loop.sessions[index].pending_approval.is_none());
             assert_eq!(
                 event_loop.sessions[index].app.last_notice(),
@@ -1001,8 +1001,8 @@ fn managed_child_approval(
         if lose_lock && !clear_context {
             lose_lease(event_loop, index);
             let news = next_news(event_loop, index);
-            assert_eq!(news.result, Ok(Approved::Cancelled));
-            event_loop.complete_plan_approval(index, news);
+            assert_eq!(news.1, Ok(Approved::Cancelled));
+            show(event_loop, index, news);
             assert!(event_loop.sessions[index].pending_approval.is_none());
             drop(child.prepare_idle().expect(LOCK_LOST_MSG));
             assert!(Arc::ptr_eq(&config, &child.effective_config().unwrap()));
@@ -1022,9 +1022,9 @@ fn managed_child_approval(
             }
             checkpoint_release.send(()).unwrap();
             let news = next_news(event_loop, index);
-            let error = news.result.as_ref().unwrap_err();
+            let error = news.1.as_ref().unwrap_err();
             assert!(escape || lose_lock || error == APPROVAL_CHECKPOINT_TIMEOUT);
-            event_loop.complete_plan_approval(index, news);
+            show(event_loop, index, news);
             assert!(event_loop.sessions[index].pending_approval.is_none());
             assert!(!event_loop.sessions[index].app.plan_approval_pending);
             drop(
@@ -1070,7 +1070,7 @@ fn managed_child_approval(
         assert_eq!(turn_events, 0, "the turn was told of before the approval");
         let fail_checkpoint = fail_checkpoint && !delay_checkpoint;
         if !fail_checkpoint {
-            if let Err(error) = &news.result {
+            if let Err(error) = &news.1 {
                 panic!("child commit failed: {error}");
             }
             // The user gives up too late.
@@ -1079,7 +1079,7 @@ fn managed_child_approval(
         }
         let input = &mut event_loop.sessions[index].app.input_box;
         input.set_input(DRAFT.into());
-        event_loop.complete_plan_approval(index, news);
+        show(event_loop, index, news);
         let input = &event_loop.sessions[index].app.input_box;
         assert_eq!(input.buffer.value(), DRAFT, "typed while it was approved");
         assert!(event_loop.sessions[index].pending_approval.is_none());
@@ -1109,7 +1109,7 @@ fn managed_child_approval(
             );
             approve_selection(event_loop, index, clear_context, &path);
             let retry = next_news(event_loop, index);
-            event_loop.complete_plan_approval(index, retry);
+            show(event_loop, index, retry);
         }
         {
             assert_eq!(
@@ -1311,9 +1311,12 @@ fn expected_prompt(path: &Path, parallel: bool) -> String {
     implementation_prompt(&plan, parallel)
 }
 
+/// What came of an approval, by its number.
+type Approval = (u64, Result<Approved, String>);
+
 /// What the worker says of the approval, not yet shown. Everything before it
 /// is.
-fn next_news(event_loop: &mut EventLoop<'_>, index: usize) -> ApprovalNews {
+fn next_news(event_loop: &mut EventLoop<'_>, index: usize) -> Approval {
     next_news_with(event_loop, index, |_| {})
 }
 
@@ -1321,24 +1324,39 @@ fn next_news_with(
     event_loop: &mut EventLoop<'_>,
     index: usize,
     mut before: impl FnMut(&AgentEvent),
-) -> ApprovalNews {
+) -> Approval {
     let deadline = Instant::now() + WAIT;
     loop {
         while let Ok(event) = event_loop.internal_rx.try_recv() {
             event_loop.handle_internal(event);
         }
-        match event_loop.sessions[index].handles.events.try_next() {
-            Some(SessionNews::Approval(news)) => return news,
-            Some(news) => {
-                if let SessionNews::Agent(envelope) = &news {
+        let runtime = &mut event_loop.sessions[index];
+        // An event that is there by now is behind every line that was heard after this.
+        let is_quiet = runtime.handles.events.is_empty();
+        runtime.app.hear_lines();
+        if let Some(approved) = runtime.app.approved.take() {
+            return approved;
+        }
+        if is_quiet {
+            std::thread::yield_now();
+        } else if let Some(news) = runtime.handles.events.try_next() {
+            match news {
+                // A wake would go on with an approval that came by now.
+                SessionNews::Agent(envelope) => {
                     before(&envelope.event);
+                    event_loop.handle_agent(index, envelope);
                 }
-                event_loop.handle_wake(Wake::session(index, news)).unwrap();
+                news => event_loop.handle_wake(Wake::session(index, news)).unwrap(),
             }
-            None => std::thread::yield_now(),
         }
         assert!(Instant::now() < deadline, "the approval got no answer");
     }
+}
+
+/// Shows what came of the approval.
+fn show(event_loop: &mut EventLoop<'_>, index: usize, news: Approval) {
+    event_loop.sessions[index].app.approved = Some(news);
+    event_loop.settle_approval(index);
 }
 
 /// Lets the client show what came of the approval.
@@ -1883,7 +1901,7 @@ fn clear_context_links_new_runtime_and_preserves_planning_session() {
         let news = next_news(event_loop, index);
         assert_eq!(event_loop.sessions[index].id(), source);
         assert!(requests.is_empty());
-        event_loop.complete_plan_approval(index, news);
+        show(event_loop, index, news);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].id() != source
                 && event_loop.sessions[index].app.status == Status::Idle
@@ -2205,12 +2223,12 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         .unwrap();
         approve(event_loop, index, true);
         let news = next_news(event_loop, index);
-        let Ok(Approved::Linked { draft, .. }) = &news.result else {
+        let Ok(Approved::Linked { draft, .. }) = &news.1 else {
             panic!("the plan was not found: {news:?}");
         };
         assert_eq!(*draft, expected_prompt(&absolute, true));
         let last_message = manager.journal().projection().root_history().unwrap().ids[0];
-        event_loop.complete_plan_approval(index, news);
+        show(event_loop, index, news);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].app.root_mode() == Mode::Build
                 && event_loop.sessions[index].app.status == Status::Idle

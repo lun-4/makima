@@ -886,6 +886,40 @@ pub(super) fn command_outcome(
     }
 }
 
+/// What comes next of work off the loop. An answer of a worker gets there once its tab heard it.
+pub(super) fn next_internal(event_loop: &mut EventLoop<'_>) -> InternalEvent {
+    let deadline = Instant::now() + PUMP_TIMEOUT;
+    loop {
+        if let Ok(event) = event_loop.internal_rx.try_recv() {
+            return event;
+        }
+        for runtime in &mut event_loop.sessions {
+            runtime.app.hear_lines();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no work off the loop came to its end"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// As [`next_internal`], for a session that no loop has.
+pub(super) fn next_of(
+    runtime: &mut SessionRuntime,
+    internal_rx: &flume::Receiver<InternalEvent>,
+) -> InternalEvent {
+    let deadline = Instant::now() + PUMP_TIMEOUT;
+    loop {
+        if let Ok(event) = internal_rx.try_recv() {
+            return event;
+        }
+        runtime.app.hear_lines();
+        assert!(Instant::now() < deadline, "nothing came of the request");
+        std::thread::yield_now();
+    }
+}
+
 /// What came while [`command_outcome`] waited.
 fn parked_news(event_loop: &mut EventLoop<'_>, idx: usize) -> Option<CommandEvent> {
     event_loop.sessions[idx].app.told_later().pop_front()

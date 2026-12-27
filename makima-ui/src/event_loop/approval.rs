@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use makima_agent::AgentId;
 use makima_agent::actor::HistoryChange;
 use makima_lua::plan_approval::APPROVAL_CHANGED;
-use makima_lua::{ApprovalNews, Approved, Implementation, PlanContent};
+use makima_lua::{Approved, Implementation, PlanContent, WORKER_GONE};
 use makima_providers::{Message, ModelSelectionPatch};
 
 use super::{EventLoop, InternalEvent, SessionRuntime};
+use crate::app::outbox::LOST_MEANWHILE;
 use crate::app::{Notice, Phase};
 use crate::components::{DisplayMessage, SessionReplacementKind};
 
@@ -29,7 +30,8 @@ impl SessionRuntime {
         match &mut self.pending_approval {
             Some(pending) if !pending.cancelled => {
                 pending.cancelled = true;
-                self.handles.events.cancel_approval(pending.approval);
+                let approval = pending.approval;
+                self.app.tell(|calls| calls.cancel_approval(approval));
             }
             Some(_) => {}
             None => self.app.plan_approval_pending = false,
@@ -87,12 +89,14 @@ impl SessionRuntime {
             return self.refuse_plan_approval(Some(target), DAEMON_IMPLEMENTS_HERE.into());
         }
         self.app.plan_approval_pending = true;
-        let approval = self.handles.events.approve_plan(
-            target,
-            clear_context,
-            selection,
-            model_picked,
-            parallel,
+        let Some(calls) = self.app.desk().map(|desk| desk.calls().clone()) else {
+            return self.refuse_plan_approval(Some(target), WORKER_GONE.into());
+        };
+        let (approval, approving) =
+            calls.approve_plan(target, clear_context, selection, model_picked, parallel);
+        self.app.ask_later(
+            |_| approving,
+            move |app, result| app.approved = Some((approval, result)),
         );
         self.pending_approval = Some(PendingPlanApproval {
             approval,
@@ -144,8 +148,22 @@ impl SessionRuntime {
 }
 
 impl EventLoop<'_> {
-    pub(super) fn complete_plan_approval(&mut self, idx: usize, news: ApprovalNews) {
-        let ApprovalNews { approval, result } = news;
+    /// Goes on with what came of an approval, if it is there.
+    pub(super) fn settle_approval(&mut self, idx: usize) {
+        let runtime = &mut self.sessions[idx];
+        if let Some((approval, result)) = runtime.app.approved.take() {
+            // An end of the session that cancelled it was told before.
+            runtime.view_dirty |= runtime.follow_end();
+            self.complete_plan_approval(idx, approval, result);
+        }
+    }
+
+    fn complete_plan_approval(
+        &mut self,
+        idx: usize,
+        approval: u64,
+        result: Result<Approved, String>,
+    ) {
         let runtime = &mut self.sessions[idx];
         let Some(pending) = runtime
             .pending_approval
@@ -163,28 +181,30 @@ impl EventLoop<'_> {
             Ok(Approved::Cancelled) => {
                 runtime.app.clear_plan_approval_pending(pending.target);
             }
-            Err(error) => runtime.refuse_plan_approval(Some(pending.target), error),
+            Err(error) => {
+                let error = match error.as_str() {
+                    WORKER_GONE => LOST_MEANWHILE.to_owned(),
+                    _ => error,
+                };
+                runtime.refuse_plan_approval(Some(pending.target), error);
+            }
         }
     }
 
     /// Submits {agent}'s plan and reads it off the loop, for the user to approve.
-    pub(super) fn submit_plan(&self, idx: usize, agent: AgentId) {
-        let SessionRuntime {
-            generation: runtime,
-            handles,
-            ..
-        } = &self.sessions[idx];
-        let (runtime, reading) = (*runtime, handles.events.read_plan(agent, true));
+    pub(super) fn submit_plan(&mut self, idx: usize, agent: AgentId) {
+        let runtime = self.sessions[idx].generation;
         let tx = self.internal_tx.clone();
-        smol::spawn(async move {
-            let result = reading.await;
-            let _ = tx.send(InternalEvent::PlanRead {
-                runtime,
-                agent,
-                result,
-            });
-        })
-        .detach();
+        self.sessions[idx].app.ask_later(
+            |calls| calls.read_plan(agent, true),
+            move |_, result| {
+                let _ = tx.send(InternalEvent::PlanRead {
+                    runtime,
+                    agent,
+                    result,
+                });
+            },
+        );
     }
 
     pub(super) fn complete_plan_read(

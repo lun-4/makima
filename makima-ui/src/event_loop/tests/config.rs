@@ -374,18 +374,18 @@ fn context_reload_from_pinned_child(closed: bool) {
 #[test]
 fn reserved_mode_change_waits_for_predecessor_before_committing() {
     smol::block_on(async {
-        let runtime = test_runtime(model_named("test-model"));
+        let mut runtime = test_runtime(model_named("test-model"));
         let (manager, root) = runtime.handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let initial_mode = runtime.app.root_config().mode.clone();
         let predecessor = actor.reserve_prepared_operation(None).unwrap();
         let (internal_tx, internal_rx) = flume::unbounded();
-        dispatch_plan_mode(&runtime, &internal_tx);
+        dispatch_plan_mode(&mut runtime, &internal_tx);
 
         assert_eq!(runtime.app.root_config().mode, initial_mode);
         assert!(internal_rx.is_empty());
         drop(predecessor);
-        let InternalEvent::SessionOp { kind, result, .. } = internal_rx.recv_async().await.unwrap()
+        let InternalEvent::SessionOp { kind, result, .. } = next_of(&mut runtime, &internal_rx)
         else {
             panic!("expected mode change completion");
         };
@@ -409,7 +409,7 @@ fn reserved_mode_change_waits_for_predecessor_before_committing() {
 #[test]
 fn yolo_toggle_commits_while_actor_operation_is_pending() {
     smol::block_on(async {
-        let runtime = test_runtime(model_named("test-model"));
+        let mut runtime = test_runtime(model_named("test-model"));
         let (manager, root) = runtime.handles.manager_and_root();
         let pending = manager
             .actor(root)
@@ -418,19 +418,10 @@ fn yolo_toggle_commits_while_actor_operation_is_pending() {
             .unwrap();
         let (internal_tx, internal_rx) = flume::unbounded();
 
-        dispatch_yolo(&runtime, None, &internal_tx);
+        dispatch_yolo(&mut runtime, None, &internal_tx);
 
-        let event = bounded_session_op(
-            async {
-                internal_rx
-                    .recv_async()
-                    .await
-                    .map_err(|error| error.to_string())
-            },
-            RUNTIME_SHUTDOWN_TIMEOUT,
-        )
-        .await
-        .expect("YOLO toggle must not wait for the pending actor operation");
+        // It must not wait for the pending actor operation.
+        let event = next_of(&mut runtime, &internal_rx);
         let InternalEvent::SessionOp {
             kind: SessionOpKind::YoloSet,
             result,
@@ -462,17 +453,17 @@ fn yolo_toggle_commits_while_actor_operation_is_pending() {
 #[test_case(false ; "set_normal")]
 fn permission_selection_sets_session_option_without_toggling(enabled: bool) {
     smol::block_on(async {
-        let runtime = test_runtime(model_named("test-model"));
+        let mut runtime = test_runtime(model_named("test-model"));
         let untouched = test_runtime(model_named("test-model"));
         let untouched_snapshot = untouched.coordinator.read().options();
         let (internal_tx, internal_rx) = flume::unbounded();
         for _ in 0..2 {
-            dispatch_yolo(&runtime, Some(enabled), &internal_tx);
+            dispatch_yolo(&mut runtime, Some(enabled), &internal_tx);
             let InternalEvent::SessionOp {
                 kind: SessionOpKind::YoloSet,
                 result,
                 ..
-            } = internal_rx.recv_async().await.unwrap()
+            } = next_of(&mut runtime, &internal_rx)
             else {
                 panic!("expected option selection completion");
             };
@@ -774,7 +765,7 @@ fn a_completion_projects_the_latest_config_even_when_it_failed(failed: bool) {
                 .await
                 .unwrap();
             commit_root_plan_mode(event_loop);
-            let mut completion = event_loop.internal_rx.recv_async().await.unwrap();
+            let mut completion = next_internal(event_loop);
             if failed {
                 let InternalEvent::SessionOp { result, .. } = &mut completion else {
                     panic!("session operation");
@@ -806,11 +797,11 @@ fn a_completion_projects_the_latest_config_even_when_it_failed(failed: bool) {
     });
 }
 
-fn commit_root_plan_mode(event_loop: &EventLoop<'_>) {
-    dispatch_plan_mode(&event_loop.sessions[0], &event_loop.internal_tx);
+fn commit_root_plan_mode(event_loop: &mut EventLoop<'_>) {
+    dispatch_plan_mode(&mut event_loop.sessions[0], &event_loop.internal_tx);
 }
 
-fn dispatch_plan_mode(runtime: &SessionRuntime, internal_tx: &flume::Sender<InternalEvent>) {
+fn dispatch_plan_mode(runtime: &mut SessionRuntime, internal_tx: &flume::Sender<InternalEvent>) {
     dispatch_configure(
         runtime,
         runtime.handles.session.root().id(),
@@ -841,7 +832,7 @@ fn retired_runtime_completion_and_projection_are_ignored() {
                 .unwrap();
             let session = old.id();
             commit_root_plan_mode(event_loop);
-            let completion = event_loop.internal_rx.recv_async().await.unwrap();
+            let completion = next_internal(event_loop);
             event_loop.sessions[0].coordinator.retire();
             let replacement = test_runtime_with_id(model_named("replacement-model"), session);
             let replacement_thinking = replacement.app.root_config().settings.thinking;
@@ -962,26 +953,26 @@ fn reserved_option_change_precedes_root_admission() {
 #[test]
 fn toggle_behind_a_held_lease_waits_and_keeps_both_intents() {
     smol::block_on(async {
-        let runtime = test_runtime(model_named("test-model"));
+        let mut runtime = test_runtime(model_named("test-model"));
         let coordinator = runtime.coordinator.clone();
         let (internal_tx, internal_rx) = flume::unbounded();
 
         let reservation = coordinator
             .reserve_transaction(CheckpointPublication::default())
             .unwrap();
-        dispatch_yolo(&runtime, None, &internal_tx);
+        dispatch_yolo(&mut runtime, None, &internal_tx);
         drop(reservation);
 
         let mut committed = Vec::new();
         for index in 0..2 {
             if index > 0 {
-                dispatch_yolo(&runtime, None, &internal_tx);
+                dispatch_yolo(&mut runtime, None, &internal_tx);
             }
             let InternalEvent::SessionOp {
                 runtime: told,
                 kind: SessionOpKind::YoloSet,
                 result,
-            } = internal_rx.recv_async().await.unwrap()
+            } = next_of(&mut runtime, &internal_rx)
             else {
                 panic!("expected option toggle completion");
             };
@@ -1531,10 +1522,7 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
 
     fn finish_selection(event_loop: &mut EventLoop<'_>) {
         loop {
-            let event = event_loop
-                .internal_rx
-                .recv_timeout(SESSION_OP_TIMEOUT)
-                .unwrap();
+            let event = next_internal(event_loop);
             let done = match &event {
                 InternalEvent::SessionOp {
                     result: Err(error), ..

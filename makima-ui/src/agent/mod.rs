@@ -29,10 +29,7 @@ impl RuntimeChannels {
         app.chats[0].agent_id = Some(root);
         app.agent_chat_index.insert(root, 0);
         app.session_client = Some(self.events.clone());
-        app.command_palette.connect(self.events.clone());
-        app.models.connect(self.events.clone());
-        app.login_picker.connect(self.events.clone());
-        app.queue.set_session(self.events.clone(), root);
+        app.connect_session(self.events.clone(), root);
         let bodies = self.events.body_sink(root, RESTORE_PRESENTATION);
         app.body_sink = Some(bodies.clone());
         for chat in &mut app.chats {

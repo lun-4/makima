@@ -5,9 +5,7 @@ use futures::future::join_all;
 use futures_lite::future::or;
 
 use makima_agent::AgentId;
-use makima_lua::{
-    AgentLifecycle, ConfigureChange, KeymapTarget, RewindResult, SaveDefaults, Unanswered,
-};
+use makima_lua::{AgentLifecycle, ConfigureChange, KeymapTarget, RewindResult, SaveDefaults};
 use tracing::warn;
 
 use crate::app::{App, CLOSED_AGENT_ERR, Notice};
@@ -173,13 +171,15 @@ impl EventLoop<'_> {
             }
             Action::MoveToBackground { agent } => {
                 let runtime = &mut self.sessions[idx];
-                let moved = runtime.handles.events.move_to_background(agent);
-                runtime.app.once_answered(moved, |app, moved| {
+                let told = |app: &mut App, moved| {
                     app.notify(match moved {
                         Ok(id) => Notice::info(format!("{MOVED_BACKGROUND_PREFIX}{id}")),
                         Err(error) => Notice::error(error),
                     });
-                });
+                };
+                runtime
+                    .app
+                    .ask(|calls| calls.move_to_background(agent), told);
             }
             Action::WakeForInput { agent, submission } => {
                 self.wake_agent(idx, agent, WakeOperation::Input(submission));
@@ -192,43 +192,37 @@ impl EventLoop<'_> {
                     self.wake_agent(idx, input.agent, WakeOperation::Rewind);
                     return;
                 }
-                let rt = &mut self.sessions[idx];
-                let result = selected
-                    .filter(|input| input.lifecycle == AgentLifecycle::Live)
-                    .ok_or_else(|| Unanswered::Refused(CLOSED_TARGET_ERR.to_owned()))
-                    .and_then(|input| rt.handles.events.begin_rewind(input.agent));
-                rt.app.once_answered(result, |app, result| {
-                    app.phase.end_rewind();
-                    match result {
-                        Ok(offer) => app.show_rewind(offer),
-                        Err(error) => app.notify(Notice::error(error)),
-                    }
-                });
+                let app = &mut self.sessions[idx].app;
+                let live = selected.filter(|input| input.lifecycle == AgentLifecycle::Live);
+                match live.map(|input| input.agent) {
+                    Some(agent) => app.ask(|calls| calls.begin_rewind(agent), App::offer_rewind),
+                    None => app.offer_rewind(Err(CLOSED_TARGET_ERR.to_owned())),
+                }
             }
             Action::CommitRewind(index) => {
                 let rt = &mut self.sessions[idx];
                 let offer = rt.app.rewind_offer.take();
-                let Some(offer) = offer.filter(|offer| index < offer.targets().len()) else {
+                let Some(offer) = offer.filter(|offer| offer.has(index)) else {
                     rt.app.phase.end_rewind();
                     return;
                 };
                 let runtime = rt.generation;
-                let agent = offer.agent_id();
-                let committed = offer.commit(index);
+                let agent = offer.agent();
                 let tx = self.internal_tx.clone();
-                smol::spawn(async move {
-                    let result = committed.await;
-                    let _ = tx.send(InternalEvent::RewindCommitted {
-                        runtime,
-                        agent,
-                        result,
-                    });
-                })
-                .detach();
+                rt.app.ask_later(
+                    |_| offer.commit(index),
+                    move |_, result| {
+                        let _ = tx.send(InternalEvent::RewindCommitted {
+                            runtime,
+                            agent,
+                            result,
+                        });
+                    },
+                );
             }
             Action::ReplaceSession(kind) => self.request_replacement(idx, kind),
             Action::SetYolo(enabled) => {
-                dispatch_yolo(&self.sessions[idx], enabled, &self.internal_tx);
+                dispatch_yolo(&mut self.sessions[idx], enabled, &self.internal_tx);
             }
             Action::ChangeModel(model) => self.dispatch_model_selection(
                 idx,
@@ -266,7 +260,7 @@ impl EventLoop<'_> {
                     return;
                 };
                 dispatch_configure(
-                    &self.sessions[idx],
+                    &mut self.sessions[idx],
                     target,
                     None,
                     ConfigureChange::Mode { id },
@@ -292,14 +286,10 @@ impl EventLoop<'_> {
             Action::CancelPlanApproval => self.sessions[idx].end_plan_approval(),
             Action::RefreshProvider { slug } => self.refresh_provider(idx, slug),
             Action::AssignTier(model, tier) => {
-                let rt = &mut self.sessions[idx];
-                let answer = rt.handles.events.assign_tier(model, tier, true);
-                rt.app.once_answered(answer, App::on_told);
+                self.sessions[idx].app.assign_tier(model, tier, true);
             }
             Action::UnassignTier(model, tier) => {
-                let rt = &mut self.sessions[idx];
-                let answer = rt.handles.events.assign_tier(model, tier, false);
-                rt.app.once_answered(answer, App::on_told);
+                self.sessions[idx].app.assign_tier(model, tier, false);
             }
             Action::ToggleMcp(server_name, enabled) => {
                 let port = &self.sessions[idx].app.lua_event_handle;
@@ -399,19 +389,19 @@ impl EventLoop<'_> {
         }
     }
 
-    pub(super) fn wake_agent(&self, idx: usize, agent: AgentId, operation: WakeOperation) {
+    pub(super) fn wake_agent(&mut self, idx: usize, agent: AgentId, operation: WakeOperation) {
         let runtime = self.sessions[idx].generation;
-        let woken = self.sessions[idx].handles.events.wake(agent);
         let tx = self.internal_tx.clone();
-        smol::spawn(async move {
-            let result = woken.await;
-            let _ = tx.send(InternalEvent::AgentWoken {
-                runtime,
-                agent,
-                operation,
-                result,
-            });
-        })
-        .detach();
+        self.sessions[idx].app.ask_later(
+            |calls| calls.wake(agent),
+            move |_, result| {
+                let _ = tx.send(InternalEvent::AgentWoken {
+                    runtime,
+                    agent,
+                    operation,
+                    result,
+                });
+            },
+        );
     }
 }

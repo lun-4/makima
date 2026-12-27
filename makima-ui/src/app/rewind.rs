@@ -1,10 +1,12 @@
+use super::outbox::desk::Desk;
 use super::phase::Rewind;
 use super::{App, Notice};
 use crate::components::Action;
 use crate::components::list_picker::{PickerAction, PickerItem};
 use crate::repaint::Dirty;
 use crossterm::event::KeyEvent;
-use makima_lua::{RewindOffer, RewindTarget};
+use makima_agent::AgentId;
+use makima_lua::{Asking, RewindOffer, RewindResult, RewindTarget};
 use makima_providers::IMAGE_PLACEHOLDER;
 
 pub const REWIND_WARNING: &str =
@@ -72,10 +74,56 @@ pub(super) fn rewind_entries(targets: &[RewindTarget]) -> Vec<RewindEntry> {
         .collect()
 }
 
+/// An offer that the user looks at. Dropping it lets the agent go on.
+pub(crate) struct OpenRewind {
+    offer: RewindOffer,
+    desk: Desk,
+    is_committed: bool,
+}
+
+impl OpenRewind {
+    pub(crate) fn agent(&self) -> AgentId {
+        self.offer.agent
+    }
+
+    pub(crate) fn has(&self, target: usize) -> bool {
+        target < self.offer.targets.len()
+    }
+
+    pub(crate) fn commit(mut self, target: usize) -> Asking<RewindResult> {
+        self.is_committed = true;
+        self.desk.calls().commit_rewind(&self.offer, target)
+    }
+}
+
+impl Drop for OpenRewind {
+    fn drop(&mut self) {
+        if !self.is_committed {
+            self.desk.tell(self.desk.calls().cancel_rewind(&self.offer));
+        }
+    }
+}
+
 impl App {
-    pub(crate) fn show_rewind(&mut self, offer: RewindOffer) {
-        let entries = rewind_entries(offer.targets());
-        self.rewind_offer = Some(offer);
+    /// The worker offers where to go back to, or says why not.
+    pub(crate) fn offer_rewind(&mut self, offer: Result<RewindOffer, String>) {
+        self.phase.end_rewind();
+        match offer {
+            Ok(offer) => self.show_rewind(offer),
+            Err(error) => self.notify(Notice::error(error)),
+        }
+    }
+
+    fn show_rewind(&mut self, offer: RewindOffer) {
+        let Some(desk) = self.desk().cloned() else {
+            return;
+        };
+        let entries = rewind_entries(&offer.targets);
+        self.rewind_offer = Some(OpenRewind {
+            offer,
+            desk,
+            is_committed: false,
+        });
         self.rewind_picker.open(entries, REWIND_WARNING);
         self.pending_dirty |= Dirty::YES;
     }

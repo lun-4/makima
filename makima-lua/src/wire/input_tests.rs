@@ -10,7 +10,9 @@ use std::time::Instant;
 use futures_lite::future::or;
 use makima_agent::actor::{ActorCheckpoint, ActorHistory, ConfigChange, ToolLifecycleTrigger};
 use makima_agent::journal::Draft;
-use makima_agent::manager::{ResidentAgent, SpawnPublication, SpawnRestoration, SubmitOptions};
+use makima_agent::manager::{
+    AgentIncarnation, ResidentAgent, SpawnPublication, SpawnRestoration, SubmitOptions,
+};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::plan_state;
 use makima_agent::session::{AnswerRouter, SessionEventPump};
@@ -30,9 +32,10 @@ use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
+use makima_protocol::input::CompactParams;
 use makima_protocol::method::{
-    HELLO, METHODS, QUEUE_REMOVE, Route, SESSION_ADMITTED, SESSION_CANCELLED, SESSION_EVENT,
-    SESSION_INPUT, SUBSCRIBE, TOOL_BUF_RESYNC,
+    HELLO, METHODS, QUEUE_REMOVE, Route, SESSION_ADMITTED, SESSION_CANCELLED, SESSION_COMPACT,
+    SESSION_EVENT, SESSION_INPUT, SUBSCRIBE, TOOL_BUF_RESYNC,
 };
 use makima_protocol::queue::{QueueEntryId, QueueRemoveParams};
 use makima_protocol::rpc::{METHOD_NOT_FOUND, Notification, Outcome, RequestId};
@@ -237,7 +240,6 @@ impl Fixture {
         match in_time(self.client.next()).unwrap() {
             SessionNews::Agent(envelope) => *envelope,
             SessionNews::Ask(_) => panic!("nobody asked anything"),
-            SessionNews::Approval(_) => panic!("nobody approved anything"),
             SessionNews::Command(_) => panic!("nobody ran a command"),
             SessionNews::Dropped(_) => panic!("nothing was dropped"),
             SessionNews::Root(_) => panic!("no child reported"),
@@ -429,11 +431,22 @@ fn a_prompt_to_a_turn_that_is_about_to_start_starts_nothing(when: PromptWhen) {
     fixture.running(FIRST);
 }
 
+fn compact(fixture: &Fixture, incarnation: AgentIncarnation) -> Result<(), String> {
+    let params = CompactParams {
+        session_id: fixture.client.session_id().to_owned(),
+        agent: incarnation.agent_id,
+        incarnation: Some(wire_incarnation(incarnation)),
+        instructions: None,
+    };
+    let compacting = Asking::of::<SESSION_COMPACT>(&params, |()| ());
+    fixture.client.ask(compacting)
+}
+
 #[test]
 fn a_prompt_behind_a_compaction_starts_nothing() {
     let fixture = Fixture::new(true);
     let incarnation = fixture.root.incarnation().unwrap();
-    fixture.client.compact(incarnation, None).unwrap();
+    compact(&fixture, incarnation).unwrap();
     assert!(fixture.input().compaction_pending);
     let admission = fixture.prompt(FIRST, Some(0)).unwrap();
     assert!(!admission.starting);
@@ -513,7 +526,7 @@ fn a_refused_prompt_says_why(wire: bool) {
         ..typed(fixture.root.id(), FIRST)
     });
     assert!(refused.is_err(), "another activation took over");
-    assert!(fixture.client.compact(stale, None).is_err());
+    assert!(compact(&fixture, stale).is_err());
     assert!(fixture.actor.latest_ticket().is_none());
 }
 
@@ -660,7 +673,7 @@ fn a_dormant_child_takes_input_once_it_woke() {
         woken
     };
     manager.set_reactivator(Some(Arc::new(reactivate)));
-    in_time(fixture.client.wake(id)).unwrap();
+    in_time(fixture.client.carry(fixture.client.calls().wake(id))).unwrap();
     let state = fixture.client.input(id).unwrap();
     assert_eq!(state.lifecycle, AgentLifecycle::Live);
     fixture.client.prompt(typed(id, FIRST)).unwrap();
@@ -736,29 +749,30 @@ fn a_config_follows_every_commit_until_its_agent_closes(wire: bool) {
 #[test_case(true; "loopback")]
 fn a_session_without_control_refuses_a_change(wire: bool) {
     let fixture = Fixture::new(wire);
-    let changing =
-        fixture
-            .client
-            .configure(fixture.root.id(), None, ConfigureChange::ToggleWorkflow);
+    let changing = fixture.client.carry(fixture.client.calls().configure(
+        fixture.root.id(),
+        None,
+        ConfigureChange::ToggleWorkflow,
+    ));
     assert_eq!(in_time(changing).unwrap_err(), NOT_CONFIGURABLE);
 }
 
 #[test_case(false; "direct")]
 #[test_case(true; "loopback")]
-fn an_open_rewind_keeps_its_agent_idle_until_it_is_dropped(wire: bool) {
+fn an_open_rewind_keeps_its_agent_idle_until_it_is_cancelled(wire: bool) {
     let fixture = Fixture::new(wire);
     let (client, root) = (&fixture.client, fixture.root.id());
     let held = || {
         let _ = client.sync().recv();
         fixture.actor.prepare_idle().is_err()
     };
-    let first = client.begin_rewind(root).unwrap();
-    assert_eq!(first.agent_id(), root);
+    let first = client.ask(client.calls().begin_rewind(root)).unwrap();
+    assert_eq!(first.agent, root);
     assert!(held());
-    let second = client.begin_rewind(root).unwrap();
-    drop(first);
+    let second = client.ask(client.calls().begin_rewind(root)).unwrap();
+    client.tell(client.calls().cancel_rewind(&first));
     assert!(held(), "a replaced offer does not end the one after it");
-    drop(second);
+    client.tell(client.calls().cancel_rewind(&second));
     assert!(!held());
 }
 
@@ -767,16 +781,21 @@ fn an_open_rewind_keeps_its_agent_idle_until_it_is_dropped(wire: bool) {
 fn a_replaced_rewind_cannot_be_committed(wire: bool) {
     let fixture = Fixture::new(wire);
     let (client, root) = (&fixture.client, fixture.root.id());
-    let replaced = client.begin_rewind(root).unwrap();
-    let _open = client.begin_rewind(root).unwrap();
-    let refused = in_time(replaced.commit(0)).unwrap_err();
+    let replaced = client.ask(client.calls().begin_rewind(root)).unwrap();
+    let _open = client.ask(client.calls().begin_rewind(root)).unwrap();
+    let refused = client
+        .ask(client.calls().commit_rewind(&replaced, 0))
+        .unwrap_err();
     assert_eq!(refused, REWIND_OVER);
 }
 
 #[test]
 fn a_client_that_leaves_lets_go_of_its_rewind() {
     let mut fixture = Fixture::new(true);
-    let _open = fixture.client.begin_rewind(fixture.root.id()).unwrap();
+    let _open = fixture
+        .client
+        .ask(fixture.client.calls().begin_rewind(fixture.root.id()))
+        .unwrap();
     assert!(fixture.actor.prepare_idle().is_err());
     drop(fixture._loopback.take());
     assert!(fixture.actor.prepare_idle().is_ok());
@@ -786,12 +805,22 @@ fn a_client_that_leaves_lets_go_of_its_rewind() {
 #[test_case(true; "loopback")]
 fn drafts_and_titles_reach_the_journal(wire: bool) {
     let Fixture { client, .. } = &Fixture::new(wire);
-    client.set_draft(MakimaId::generate(), None, Some(FIRST.into()), None);
-    client.set_title(SECOND.into()).unwrap();
+    client.tell(
+        client
+            .calls()
+            .set_draft(MakimaId::generate(), None, Some(FIRST.into()), None),
+    );
+    client
+        .told(client.calls().set_title(SECOND.into()))
+        .unwrap();
     let projection = client.projection().unwrap();
     assert_eq!(projection.draft(None).map(Draft::text), Some(FIRST));
     assert_eq!(projection.title(), SECOND);
-    client.set_draft(MakimaId::generate(), None, None, None);
+    client.tell(
+        client
+            .calls()
+            .set_draft(MakimaId::generate(), None, None, None),
+    );
     let _ = client.sync().recv();
     assert_eq!(client.projection().unwrap().draft(None), None);
 }
@@ -925,7 +954,9 @@ fn a_plan_change_is_in_the_projection_with_its_answer(wire: bool) {
         selection: ModelId::new("test", "other").into(),
         model_picked: true,
     };
-    client.change_plan(root, plan, staged.clone()).unwrap();
+    client
+        .ask(client.calls().change_plan(root, plan, staged.clone()))
+        .unwrap();
     assert!(saved().written);
     assert!(saved().model_picked);
     assert_eq!(
@@ -933,16 +964,24 @@ fn a_plan_change_is_in_the_projection_with_its_answer(wire: bool) {
         Some(ModelId::new("test", "other"))
     );
     client
-        .change_plan(root, plan, PlanChange::Reopened)
+        .ask(client.calls().change_plan(root, plan, PlanChange::Reopened))
         .unwrap();
     assert!(!saved().written);
     assert!(saved().staged_model.is_some());
 
     let elsewhere = Path::new("/plans/other.md");
-    assert!(client.change_plan(root, elsewhere, staged.clone()).is_err());
     assert!(
         client
-            .change_plan(AgentId::generate(), plan, staged)
+            .ask(client.calls().change_plan(root, elsewhere, staged.clone()))
+            .is_err()
+    );
+    assert!(
+        client
+            .ask(
+                client
+                    .calls()
+                    .change_plan(AgentId::generate(), plan, staged)
+            )
             .is_err()
     );
 }
@@ -952,20 +991,20 @@ fn a_plan_change_is_in_the_projection_with_its_answer(wire: bool) {
 fn a_plan_is_read_from_where_its_agent_works(wire: bool) {
     let fixture = Fixture::new(wire);
     let (client, root) = (&fixture.client, fixture.root.id());
-    assert!(in_time(client.read_plan(root, false)).is_err());
+    assert!(in_time(client.carry(client.calls().read_plan(root, false))).is_err());
 
     let dir = TempDir::new().unwrap();
     let plan = dir.path().join(PLAN_FILE);
     plan_in(&fixture, &plan);
     assert!(
-        in_time(client.read_plan(root, false)).is_err(),
+        in_time(client.carry(client.calls().read_plan(root, false))).is_err(),
         "no such file yet"
     );
     fs::write(&plan, FIRST).unwrap();
-    let read = in_time(client.read_plan(root, false)).unwrap();
+    let read = in_time(client.carry(client.calls().read_plan(root, false))).unwrap();
     assert_eq!(read.content, FIRST);
     assert_eq!(Path::new(&read.path), plan);
-    assert!(in_time(client.read_plan(AgentId::generate(), false)).is_err());
+    assert!(in_time(client.carry(client.calls().read_plan(AgentId::generate(), false))).is_err());
 }
 
 /// No file tool wrote it, so nothing else says that it is ready.
@@ -987,14 +1026,14 @@ fn a_plan_that_the_user_submits_is_ready_with_the_answer(wire: bool) {
         (FIRST, true, true),
     ] {
         fs::write(&plan, content).unwrap();
-        let read = in_time(client.read_plan(root, submits)).unwrap();
+        let read = in_time(client.carry(client.calls().read_plan(root, submits))).unwrap();
         assert_eq!((read.content.as_str(), is_ready()), (content, ready));
     }
 
     let elsewhere = dir.path().join("other.md");
     fs::write(&elsewhere, FIRST).unwrap();
     plan_in(&fixture, &elsewhere);
-    let refused = in_time(client.read_plan(root, true)).unwrap_err();
+    let refused = in_time(client.carry(client.calls().read_plan(root, true))).unwrap_err();
     assert!(refused.starts_with(NOT_SUBMITTED), "{refused}");
 }
 
@@ -1019,25 +1058,30 @@ fn a_refused_approval_is_told_after_what_came_before_it(wire: bool) {
         .send(event(AgentEvent::TextDelta { text: FIRST.into() }))
         .unwrap();
     let root = fixture.root.id();
-    let approval = client.approve_plan(root, false, Default::default(), false, false);
-    client.cancel_approval(approval);
-    let told = in_time(client.next()).unwrap();
-    assert!(matches!(told, SessionNews::Agent(_)));
-    let Some(SessionNews::Approval(news)) = in_time(client.next()) else {
-        panic!("the approval got no answer");
-    };
-    assert_eq!(news.approval, approval);
-    assert_eq!(news.result.unwrap_err(), NOT_CONFIGURABLE);
+    let (approval, approving) =
+        client
+            .calls()
+            .approve_plan(root, false, Default::default(), false, false);
+    let approved = client.carry(approving);
+    client.tell(client.calls().cancel_approval(approval));
+    assert_eq!(in_time(approved).unwrap_err(), NOT_CONFIGURABLE);
+    assert!(matches!(client.try_next(), Some(SessionNews::Agent(_))));
 }
 
 #[test_case(false; "direct")]
 #[test_case(true; "loopback")]
 fn unfinished_turns_are_counted(wire: bool) {
     let fixture = Fixture::new(wire);
-    assert_eq!(fixture.client.interrupted(), Ok(Interrupted::default()));
+    assert_eq!(
+        fixture.client.ask(fixture.client.calls().interrupted()),
+        Ok(Interrupted::default())
+    );
     fixture.prompt(FIRST, Some(0)).unwrap();
     fixture.running(FIRST);
-    let counted = fixture.client.interrupted().unwrap();
+    let counted = fixture
+        .client
+        .ask(fixture.client.calls().interrupted())
+        .unwrap();
     assert_eq!(counted, Interrupted { turns: 1, calls: 0 });
 }
 

@@ -607,6 +607,7 @@ impl<'t> EventLoop<'t> {
             app.view(f);
             color_compat::downgrade_if_needed(f.buffer_mut());
         })?;
+        self.sessions[self.focused].app.run_errands();
         self.note_drawn_question();
         Ok(())
     }
@@ -648,7 +649,6 @@ impl<'t> EventLoop<'t> {
     fn handle_wake(&mut self, wake: Wake) -> Result<()> {
         match &wake {
             Wake::Agent(index, _)
-            | Wake::Approval(index, _)
             | Wake::Command(index, _)
             | Wake::Line(index, _)
             | Wake::Resumed(index, _)
@@ -663,17 +663,17 @@ impl<'t> EventLoop<'t> {
             Wake::Input(_) => self.sessions[self.focused].view_dirty = true,
             _ => self.mark_views_dirty(),
         }
+        if let Some(i) = wake.news_of() {
+            // The lines before it come first.
+            self.sessions[i].app.hear_lines();
+            self.sessions[i].app.take_late_answers();
+            self.settle_approval(i);
+        }
         match wake {
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(i, action) => self.render_in(i, action),
-            Wake::Agent(i, envelope) => {
-                let app = &mut self.sessions[i].app;
-                app.hear_lines();
-                app.take_late_answers();
-                self.handle_agent(i, envelope);
-            }
-            Wake::Approval(i, news) => self.complete_plan_approval(i, news),
+            Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
             Wake::Actor(i, event) => self.sessions[i].app.handle_actor_event(*event),
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             // The loop reads the projection and the views before it draws.
@@ -749,6 +749,9 @@ impl<'t> EventLoop<'t> {
         }
         for (i, actions) in login_actions {
             self.dispatch(i, actions);
+        }
+        for i in 0..self.sessions.len() {
+            self.settle_approval(i);
         }
         // Each tab says why. The one in front does not show that.
         lost.retain(|(i, _)| *i != self.focused);

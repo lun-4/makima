@@ -2,6 +2,8 @@
 //! the agents ask by them, with requests of its own over the connection that all sessions of the worker share.
 
 use makima_protocol::acp::SESSION_REQUEST_PERMISSION;
+use makima_protocol::command::CompletionUpdate;
+use makima_protocol::login::LoginNewsParams;
 use makima_protocol::method::{
     ANSWERED, ASK_WITHDRAWN, AUTH_REQUIRED, QUESTION, SESSION_ADMITTED, SESSION_CANCELLED,
     SESSION_INPUT, SHELL_NEWS,
@@ -26,6 +28,10 @@ const PASSED: [&str; 9] = [
 pub enum Passed {
     /// Without its end.
     Line(String),
+    /// Of a login that this client [started](super::SessionCalls::start_login).
+    Login(LoginNewsParams),
+    /// For something that this client [completes](super::SessionCalls::complete).
+    Completed(CompletionUpdate),
     /// Whatever the worker was asked is void.
     Lost,
     /// It is there again, over the connection with this number.

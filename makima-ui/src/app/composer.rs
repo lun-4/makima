@@ -177,9 +177,9 @@ impl App {
         };
         let text = (!text.is_empty()).then_some(text);
         let images = pictures.map(|images| images.iter().map(|image| json!(image)).collect());
-        match &self.session_client {
-            Some(client) => client.set_draft(id, chat, text, images),
-            None => self.save_fixture_draft(id, chat, text, images),
+        match self.session_client.is_some() {
+            true => self.tell(|calls| calls.set_draft(id, chat, text, images)),
+            false => self.save_fixture_draft(id, chat, text, images),
         }
     }
 

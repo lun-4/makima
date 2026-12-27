@@ -11,12 +11,10 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Wrap;
 
-use makima_lua::{
-    LoginNews, LoginNotice, LoginOption, LoginPrompt, LoginTalk, SessionClient, WindowKind,
-    WindowSize,
-};
+use makima_lua::{LoginNews, LoginNotice, LoginOption, LoginPrompt, WindowKind, WindowSize};
 use makima_providers::ModelId;
 
+use crate::app::outbox::desk::{Desk, LoginTalk};
 use crate::click::{ClickTarget, HitTarget, PickerId};
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
@@ -165,8 +163,8 @@ impl LoginPicker {
         }
     }
 
-    pub(crate) fn connect(&mut self, worker: SessionClient) {
-        self.begin = Some(Box::new(move || Box::new(worker.start_login())));
+    pub(crate) fn connect(&mut self, desk: Desk) {
+        self.begin = Some(Box::new(move || Box::new(desk.start_login())));
     }
 
     /// Has the worker start a login; its questions arrive through `poll`.

@@ -18,8 +18,8 @@ use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::{AgentId, HistorySnapshot};
 use makima_domain::id::MakimaId;
 use makima_lua::RestoreBatch;
-use makima_lua::{ToolHeader, TurnStatus};
-use makima_providers::{Message, estimate_message_tokens};
+use makima_lua::{SessionCalls, ToolHeader, TurnStatus};
+use makima_providers::{Message, ModelId, ModelTier, estimate_message_tokens};
 use makima_storage::session_state::{StoredAgentLifecycle, StoredScopeState};
 use makima_storage::sessions::{ContextEntry, StoredPost};
 
@@ -138,15 +138,22 @@ impl App {
     }
 
     pub(crate) fn set_title(&mut self, title: String) {
-        if let Some(client) = &self.session_client {
-            let answer = client.set_title(title);
+        if self.session_client.is_some() {
+            self.tell(|calls| calls.set_title(title));
+            // Nobody answers it, but everything after it.
+            self.ask(SessionCalls::sync, Self::on_told);
             self.refresh_session_projection();
-            self.once_answered(answer, Self::on_told);
         }
     }
 
+    /// Makes {model} the one of {tier}, or takes that back.
+    pub(crate) fn assign_tier(&mut self, model: ModelId, tier: ModelTier, is_assigned: bool) {
+        self.tell(|calls| calls.assign_tier(model, tier, is_assigned));
+        self.ask(SessionCalls::sync, Self::on_told);
+    }
+
     /// Tells the user of a change that did not reach the worker.
-    pub(crate) fn on_told(&mut self, told: Result<(), String>) {
+    fn on_told(&mut self, told: Result<(), String>) {
         if let Err(error) = told {
             self.notify(Notice::error(error));
         }
@@ -389,19 +396,20 @@ impl App {
     fn headings(&mut self, messages: &[Message]) -> ToolHeadings {
         let mut known = self.tool_headers.clone();
         let unknown = known.missing(messages, &self.state.projection.calls);
-        if !unknown.is_empty()
-            && let Some(client) = &self.session_client
-        {
-            match client.headers_of(unknown) {
-                Ok(headers) => known.extend(headers),
-                late => self.once_answered(late, |app, headers| match headers {
-                    Ok(headers) => {
-                        app.know_tool_headers(headers);
-                        app.redraw_session();
-                    }
-                    Err(error) => tracing::warn!(%error, "tool calls are headed by their names"),
-                }),
+        if unknown.is_empty() || self.session_client.is_none() {
+            return known;
+        }
+        let headed = |app: &mut Self, headers: Result<Vec<ToolHeader>, String>| match headers {
+            Ok(headers) => {
+                app.know_tool_headers(headers);
+                app.redraw_session();
             }
+            Err(error) => tracing::warn!(%error, "tool calls are headed by their names"),
+        };
+        match self.ask_soon(|calls| calls.tool_headers(Some(unknown)), headed) {
+            Some((Ok(headers), _)) => known.extend(headers),
+            Some((refused, headed)) => headed(self, refused),
+            None => {}
         }
         known
     }

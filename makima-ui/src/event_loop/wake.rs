@@ -9,8 +9,7 @@ use makima_agent::calls::RunningCalls;
 use makima_agent::{AgentId, Envelope};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
-    ApprovalNews, CommandEvent, Configured, Passed, PlanContent, RewindResult, SessionNews,
-    UiAction,
+    CommandEvent, Configured, Passed, PlanContent, RewindResult, SessionNews, UiAction,
 };
 use makima_providers::provider::BoxFuture;
 
@@ -61,7 +60,6 @@ pub(super) enum Wake {
     /// From the worker behind the tab.
     Ui(usize, UiAction),
     Agent(usize, Box<Envelope>),
-    Approval(usize, ApprovalNews),
     Command(usize, CommandEvent),
     /// Of the worker, about messages and the queue.
     Line(usize, Passed),
@@ -75,10 +73,20 @@ pub(super) enum Wake {
 }
 
 impl Wake {
+    /// The session that something happened in, if it did in one.
+    pub(super) fn news_of(&self) -> Option<usize> {
+        match self {
+            Self::Agent(index, _)
+            | Self::Command(index, _)
+            | Self::Resumed(index, _)
+            | Self::Actor(index, _) => Some(*index),
+            _ => None,
+        }
+    }
+
     pub(super) fn session(index: usize, news: SessionNews) -> Self {
         match news {
             SessionNews::Agent(envelope) => Self::Agent(index, envelope),
-            SessionNews::Approval(news) => Self::Approval(index, news),
             SessionNews::Command(event) => Self::Command(index, event),
             // TODO: these go with the typed calls, which only tests of the worker make now.
             SessionNews::Dropped(_) | SessionNews::Ask(_) => Self::Changed(index),

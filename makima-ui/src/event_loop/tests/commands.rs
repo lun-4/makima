@@ -337,6 +337,7 @@ fn a_login_runs_in_the_worker_and_asks_its_client(wire: bool) {
             let shows = |app: &mut App, text: &str| {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
+                    app.hear_lines();
                     let _ = app.poll_login_picker();
                     let backend = ratatui::backend::TestBackend::new(80, 24);
                     let mut terminal = ratatui::Terminal::new(backend).unwrap();

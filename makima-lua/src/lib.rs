@@ -83,7 +83,9 @@ pub use makima_protocol::input::{
     Admission, AgentLifecycle, InputState, ShellNews, ShellNewsParams, TurnStatus,
 };
 pub use makima_protocol::key::KeymapTarget;
-pub use makima_protocol::login::{LoginNews, LoginNotice, LoginOption, LoginPrompt};
+pub use makima_protocol::login::{
+    LoginNews, LoginNewsParams, LoginNotice, LoginOption, LoginPrompt,
+};
 pub use makima_protocol::mcp::{McpList, McpServer, McpStatus};
 pub use makima_protocol::mode::{ModeInfo, ModeList};
 pub use makima_protocol::plan::{ApproveParams, Approved, Implementation, PlanChange, PlanContent};
@@ -111,12 +113,11 @@ pub use wire::Loopback;
 pub use wire::as_json;
 pub use wire::files::{FileFeed, WalkStatus};
 pub use wire::{
-    ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
-    DroppedPrompt, EditorCopy, Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk,
-    LuaPort, McpReader, Passage, Passed, Prompt, Removed, RestoreBatch, RewindOffer, ServedWorker,
-    SessionClient, SessionNews, ShownConfig, ShownModel, SplashFeed, Surfaces, ToolClickRequest,
-    Unanswered, WORKER_GONE, WorkerAddress, activation, asked, remove_unchanged_copies,
-    unsaved_edits,
+    AskAnswer, AskNews, Asked, AskedFor, Asking, BodySink, CommandEvent, DroppedPrompt, EditorCopy,
+    Frontend, FrontendSession, HostEnd, Late, Leaving, LuaPort, McpReader, Passage, Passed, Prompt,
+    Removed, RestoreBatch, RewindOffer, ServedWorker, SessionCalls, SessionClient, SessionNews,
+    ShownConfig, ShownModel, SplashFeed, Surfaces, Telling, ToolClickRequest, Unanswered,
+    WORKER_GONE, WorkerAddress, activation, asked, remove_unchanged_copies, unsaved_edits,
 };
 
 pub use api::completion::{

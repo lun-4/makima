@@ -3,7 +3,7 @@ use makima_agent::manager::AgentIncarnation;
 use makima_domain::{ModelId, ModelSelectionPatch};
 use makima_lua::{ConfigureChange, Configured, SaveDefaults};
 
-use crate::app::Notice;
+use crate::app::{App, Notice};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 
 use super::{EventLoop, InternalEvent, SessionRuntime};
@@ -26,7 +26,7 @@ pub(super) enum SessionOpKind {
 
 /// Asks for {change} on {agent}, and tells the loop as {kind}.
 pub(super) fn dispatch_configure(
-    runtime: &SessionRuntime,
+    runtime: &mut SessionRuntime,
     agent: AgentId,
     incarnation: Option<AgentIncarnation>,
     change: ConfigureChange,
@@ -34,27 +34,28 @@ pub(super) fn dispatch_configure(
     internal_tx: &flume::Sender<InternalEvent>,
 ) {
     let runtime_generation = runtime.generation;
-    let configured = runtime.handles.events.configure(agent, incarnation, change);
     let internal_tx = internal_tx.clone();
-    smol::spawn(async move {
-        let result = configured.await;
-        let _ = internal_tx.send(InternalEvent::SessionOp {
-            runtime: runtime_generation,
-            kind,
-            result,
-        });
-    })
-    .detach();
+    runtime.app.ask_later(
+        |calls| calls.configure(agent, incarnation, change),
+        move |_, result| {
+            let _ = internal_tx.send(InternalEvent::SessionOp {
+                runtime: runtime_generation,
+                kind,
+                result,
+            });
+        },
+    );
 }
 
 pub(super) fn dispatch_yolo(
-    runtime: &SessionRuntime,
+    runtime: &mut SessionRuntime,
     enabled: Option<bool>,
     internal_tx: &flume::Sender<InternalEvent>,
 ) {
+    let root = runtime.handles.root;
     dispatch_configure(
         runtime,
-        runtime.handles.root,
+        root,
         None,
         ConfigureChange::Yolo { enabled },
         SessionOpKind::YoloSet,
@@ -65,14 +66,13 @@ pub(super) fn dispatch_yolo(
 impl EventLoop<'_> {
     /// The user logged in with {provider}, so the selected agent goes on with
     /// it.
-    pub(super) fn refresh_provider(&self, idx: usize, provider: String) {
-        let runtime = &self.sessions[idx];
+    pub(super) fn refresh_provider(&mut self, idx: usize, provider: String) {
+        let runtime = &mut self.sessions[idx];
         let target = runtime.app.selected_activation();
+        let root = runtime.handles.root;
         dispatch_configure(
             runtime,
-            target
-                .as_ref()
-                .map_or(runtime.handles.root, |target| target.agent_id),
+            target.as_ref().map_or(root, |target| target.agent_id),
             target,
             ConfigureChange::UseProvider { provider },
             SessionOpKind::ProviderRefreshed,
@@ -121,7 +121,7 @@ impl EventLoop<'_> {
         selection: ModelSelectionPatch,
         save: SaveDefaults,
     ) {
-        let runtime = &self.sessions[idx];
+        let runtime = &mut self.sessions[idx];
         let generation = runtime.generation;
         let root = runtime.handles.root;
         let root_model = selection.model_id().filter(|_| {
@@ -129,19 +129,8 @@ impl EventLoop<'_> {
                 .as_ref()
                 .is_some_and(|target| target.agent_id == root)
         });
-        let configured = target.map(|target| {
-            runtime.handles.events.configure(
-                target.agent_id,
-                Some(target),
-                ConfigureChange::Model { selection, save },
-            )
-        });
         let internal_tx = self.internal_tx.clone();
-        smol::spawn(async move {
-            let result = match configured {
-                Some(configured) => configured.await,
-                None => Err(CLOSED_TARGET_ERR.to_owned()),
-            };
+        let tell = move |_: &mut App, result: Result<Configured, String>| {
             let tell = |kind, result| {
                 let _ = internal_tx.send(InternalEvent::SessionOp {
                     runtime: generation,
@@ -150,13 +139,18 @@ impl EventLoop<'_> {
                 });
             };
             if let (Ok(configured), Some(model)) = (&result, root_model) {
-                tell(
-                    SessionOpKind::ModelChanged { model },
-                    Ok(configured.clone()),
-                );
+                let kind = SessionOpKind::ModelChanged { model };
+                tell(kind, Ok(configured.clone()));
             }
             tell(SessionOpKind::ProviderRefreshed, result);
-        })
-        .detach();
+        };
+        let Some(target) = target else {
+            return tell(&mut runtime.app, Err(CLOSED_TARGET_ERR.to_owned()));
+        };
+        let change = ConfigureChange::Model { selection, save };
+        runtime.app.ask_later(
+            |calls| calls.configure(target.agent_id, Some(target), change),
+            tell,
+        );
     }
 }

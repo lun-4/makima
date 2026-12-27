@@ -866,7 +866,7 @@ fn select_rewind(event_loop: &mut EventLoop<'_>) -> InternalEvent {
     assert!(!app.has_modal_overlay());
     event_loop.dispatch(0, actions);
     loop {
-        let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
+        let completion = next_internal(event_loop);
         if matches!(completion, InternalEvent::RewindCommitted { .. }) {
             return completion;
         }
@@ -910,7 +910,7 @@ fn message_an_agent_did_not_get_stays_in_its_chat(woken: bool) {
         event_loop.sessions[0].app.active_chat = 0;
         event_loop.handle_input(Event::Paste(ROOT_TEXT.into()));
         let mut completion = loop {
-            let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
+            let completion = next_internal(event_loop);
             if matches!(completion, InternalEvent::AgentWoken { .. }) {
                 break completion;
             }
@@ -985,7 +985,7 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
                 panic!("expected only the child prompt");
             };
             assert_eq!(entry.label, CHILD_PROMPT);
-            assert_eq!(app.rewind_offer.as_ref().unwrap().agent_id(), child.id());
+            assert_eq!(app.rewind_offer.as_ref().unwrap().agent(), child.id());
             let child_actor = child.actor().unwrap();
             let child_ticket = child_actor
                 .submit(

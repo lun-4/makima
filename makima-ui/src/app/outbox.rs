@@ -3,31 +3,37 @@
 //! something was sent. This file brings it the lines of the worker, and does what it says to the
 //! fields. The way back into a field is in [`super::late`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::iter;
 use std::mem;
 use std::time::Instant;
 
 use makima_client::{
-    Around, Composer, Departed, Effect, FieldNews, Message, Notice as Told, Out, Picture, Raw,
-    Screen, Session, Time, Turn, Unsettled, Whereabouts, Why, Word, ask_named,
+    Around, Call, Composer, Departed, Effect, FieldNews, Message, Notice as Told, Out, Picture,
+    QuestionId, Raw, Screen, Session, Time, Turn, Unsettled, Whereabouts, Why, Word, ask_named,
+    notification,
 };
 use makima_domain::id::AgentId;
-use makima_lua::{AnswerKey, AskAnswer, AskNews, Passed, SessionClient, WORKER_GONE, asked};
+use makima_lua::{
+    AnswerKey, AskAnswer, AskNews, Asking, Passed, SessionCalls, SessionClient, Telling,
+    WORKER_GONE, asked,
+};
 use makima_providers::{ImageMediaType, ImageSource};
 use serde_json::Value;
 
+use self::desk::{Desk, Errand, Talks};
 use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
 use super::shell::ShellEvent;
 use super::{App, Msg, Notice};
 use crate::components::Status;
 use crate::components::input::Submission;
 
+pub(crate) mod desk;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-/// What the user is told of a command of theirs that nobody hears of any more.
-const SHELL_LOST: &str =
+/// What the user is told of something that nobody hears of any more.
+pub(crate) const LOST_MEANWHILE: &str =
     "the connection to the session worker was lost, so this may have happened or not";
 const TAKEN_BACK: &str = "You wrote something else meanwhile";
 
@@ -59,6 +65,10 @@ impl Lines for SessionClient {
     }
 }
 
+type Answer = Result<Value, String>;
+/// What the app does with the answer to something that it asked.
+type GoesOn = Box<dyn FnOnce(&mut App, Answer) + Send>;
+
 pub(super) struct Outbox {
     lines: Box<dyn Lines>,
     session: Session,
@@ -74,6 +84,18 @@ pub(super) struct Outbox {
     images: HashMap<u64, Vec<ImageSource>>,
     /// What the agents ask, and what became of that. It is shown when no key is being handled.
     asks: Vec<AskNews>,
+    desk: Desk,
+    errands: flume::Receiver<Errand>,
+    talks: Talks,
+    last_question: u32,
+    /// What goes on with an answer, by the question.
+    waiting: BTreeMap<QuestionId, GoesOn>,
+    /// Those that nobody went on with yet.
+    answers: Vec<(QuestionId, Answer)>,
+    /// The connection is gone, so nothing is answered.
+    is_away: bool,
+    /// Something was heard that the app did not follow yet.
+    is_ahead: bool,
 }
 
 impl Outbox {
@@ -86,6 +108,7 @@ impl Outbox {
             themes: Vec::new(),
             own_menus: Vec::new(),
         };
+        let (desk, errands) = Desk::new(session_id.clone());
         let session = Session::new(session_id, &screen).without_fields();
         let mut outbox = Self {
             lines,
@@ -98,6 +121,14 @@ impl Outbox {
             shown: None,
             images: HashMap::new(),
             asks: Vec::new(),
+            desk,
+            errands,
+            talks: Talks::default(),
+            last_question: 0,
+            waiting: BTreeMap::new(),
+            answers: Vec::new(),
+            is_away: false,
+            is_ahead: false,
         };
         outbox.joins();
         outbox.flush();
@@ -130,7 +161,17 @@ impl Outbox {
             match effect {
                 Effect::Write(line) => self.lines.write(line, self.link),
                 Effect::Log(text) => tracing::warn!(text, "a line of the worker"),
-                Effect::HangUp | Effect::Answer { .. } | Effect::Sessions { .. } => {}
+                Effect::Answer { question, answer } => {
+                    let answer = match answer {
+                        _ if self.is_away => Err(WORKER_GONE.to_owned()),
+                        Ok(answer) => {
+                            serde_json::from_str(answer.text()).map_err(|it| it.to_string())
+                        }
+                        Err(error) => Err(error),
+                    };
+                    self.answers.push((question, answer));
+                }
+                Effect::HangUp | Effect::Sessions { .. } => {}
             }
         }
     }
@@ -140,9 +181,12 @@ impl Outbox {
             Passed::Line(line) => self.act(|session, turn, composer| {
                 session.hear(turn, composer, line.as_bytes());
             }),
+            Passed::Login(news) => self.talks.login(news),
+            Passed::Completed(update) => self.talks.completed(update),
             Passed::Lost => self.let_go(),
             Passed::Back(link) => {
                 self.link = link;
+                self.is_away = false;
                 self.joins();
             }
         }
@@ -151,7 +195,75 @@ impl Outbox {
 
     /// Nobody answers what was asked any more.
     fn let_go(&mut self) {
+        self.is_away = true;
+        self.talks = Talks::default();
         self.act(|session, turn, composer| session.lost(turn, composer, WORKER_GONE.to_owned()));
+    }
+
+    /// Sends a request of the app itself. The answer comes with a [`flush`](Self::flush).
+    fn ask(&mut self, method: &str, params: &Value) -> QuestionId {
+        self.last_question += 1;
+        let question = QuestionId(self.last_question);
+        let call = Call::new(method, params);
+        self.act(|session, turn, _| session.request(turn, &call, question));
+        self.flush();
+        question
+    }
+
+    /// Goes out before what the session has to say, as a draft must be there before the worker lets go
+    /// of what it is made of.
+    fn tell(&self, Telling { method, params }: &Telling) {
+        self.lines
+            .write(notification(&Call::new(method, params)), self.link);
+    }
+
+    fn run_errands(&mut self) {
+        while let Ok(errand) = self.errands.try_recv() {
+            match errand {
+                Errand::Tell(telling) => self.tell(&telling),
+                Errand::Ask {
+                    method,
+                    params,
+                    then,
+                } => {
+                    let question = self.ask(method, &params);
+                    self.waiting
+                        .insert(question, Box::new(|_, answer| then(answer)));
+                }
+                // Nobody answers these, so they close at once without a connection.
+                Errand::Login { .. } | Errand::Complete { .. } if self.is_away => {}
+                Errand::Login { login, news, start } => {
+                    self.talks.begin_login(login, news);
+                    self.tell(&start);
+                }
+                Errand::Complete {
+                    completion,
+                    question,
+                    updates,
+                    start,
+                } => {
+                    self.talks.begin_completion(completion, question, updates);
+                    self.tell(&start);
+                }
+            }
+        }
+    }
+
+    fn waits<T: 'static>(
+        &mut self,
+        question: QuestionId,
+        asking: Asking<T>,
+        then: impl FnOnce(&mut App, Result<T, String>) + Send + 'static,
+    ) {
+        let goes_on = move |app: &mut App, answer: Answer| {
+            then(app, answer.and_then(|answer| asking.read(answer)));
+        };
+        self.waiting.insert(question, Box::new(goes_on));
+    }
+
+    fn take_answer(&mut self, question: QuestionId) -> Option<Answer> {
+        let place = self.answers.iter().position(|(it, _)| *it == question)?;
+        Some(self.answers.remove(place).1)
     }
 
     /// Whether there was anything.
@@ -164,10 +276,13 @@ impl Outbox {
                 Err(flume::TryRecvError::Disconnected) => {
                     self.is_over = true;
                     self.let_go();
+                    self.flush();
                 }
             }
             is_news = true;
         }
+        self.run_errands();
+        self.is_ahead |= is_news || !self.answers.is_empty();
         is_news
     }
 
@@ -299,11 +414,9 @@ impl App {
                 _ => WORKER_GONE.to_owned(),
             });
         }
-        if whereabouts == Some(Whereabouts::Here)
-            && let Some(client) = &self.session_client
-        {
+        if whereabouts == Some(Whereabouts::Here) {
             // The user sent it, so the session is no blank one to forget.
-            client.save();
+            self.tell(SessionCalls::save);
         }
         if whereabouts.is_some() {
             self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
@@ -409,11 +522,14 @@ impl App {
     }
 
     pub(super) fn follow_lines(&mut self) -> bool {
-        let is_news = self.outbox().is_some_and(Outbox::hear_all);
-        if is_news {
+        let is_ahead = self.outbox().is_some_and(|outbox| {
+            outbox.hear_all();
+            mem::take(&mut outbox.is_ahead)
+        });
+        if is_ahead {
             self.follow_outbox();
         }
-        is_news
+        is_ahead
     }
 
     /// Does what there is to do after lines came.
@@ -421,10 +537,104 @@ impl App {
         let Some(outbox) = self.outbox() else {
             return;
         };
+        outbox.is_ahead = false;
         let news = outbox.out.take_field_news();
         self.follow_news(news);
         self.follow_notices();
+        self.follow_answers();
         self.keep_departed();
+    }
+
+    fn follow_answers(&mut self) {
+        while let Some(outbox) = self.outbox()
+            && !outbox.answers.is_empty()
+        {
+            let (question, answer) = outbox.answers.remove(0);
+            if let Some(goes_on) = outbox.waiting.remove(&question) {
+                goes_on(self, answer);
+            }
+        }
+    }
+
+    /// Everything that is asked of the worker goes this way from now on.
+    pub(crate) fn connect_session(&mut self, client: SessionClient, root: AgentId) {
+        self.queue.set_session(client.clone(), root);
+        if let Some(desk) = self.desk().cloned() {
+            self.command_palette.connect(desk.clone());
+            self.models.connect(client, desk.clone());
+            self.login_picker.connect(desk);
+        }
+    }
+
+    /// Where parts of the screen leave what they ask.
+    pub(crate) fn desk(&self) -> Option<&Desk> {
+        self.queue.outbox.as_ref().map(|outbox| &outbox.desk)
+    }
+
+    /// Takes what those parts left since, which may be while they were drawn.
+    pub(crate) fn run_errands(&mut self) {
+        if let Some(outbox) = self.outbox() {
+            outbox.run_errands();
+        }
+    }
+
+    pub(crate) fn tell(&mut self, telling: impl FnOnce(&SessionCalls) -> Telling) {
+        if let Some(outbox) = self.outbox() {
+            let telling = telling(outbox.desk.calls());
+            outbox.tell(&telling);
+        }
+    }
+
+    /// Asks the worker, and has {then} go on with the answer, now or when it comes. It is dropped when
+    /// the tab goes, so this is for no text of the user.
+    pub(crate) fn ask<T: 'static>(
+        &mut self,
+        asking: impl FnOnce(&SessionCalls) -> Asking<T>,
+        then: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
+    ) {
+        if let Some((answer, then)) = self.ask_soon(asking, then) {
+            then(self, answer);
+        }
+    }
+
+    /// As [`Self::ask`], but does not wait at all.
+    pub(crate) fn ask_later<T: 'static>(
+        &mut self,
+        asking: impl FnOnce(&SessionCalls) -> Asking<T>,
+        then: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
+    ) {
+        let Some(outbox) = self.outbox() else {
+            return then(self, Err(WORKER_GONE.to_owned()));
+        };
+        let asking = asking(outbox.desk.calls());
+        let question = outbox.ask(asking.method, &asking.params);
+        outbox.waits(question, asking, then);
+    }
+
+    /// Waits a moment for the answer, and gives {then} back with it. Otherwise that goes on later, and
+    /// the user hears that the worker is busy. Whatever else is heard meanwhile waits for the next turn
+    /// of the event loop, so nothing in the app changes here.
+    pub(super) fn ask_soon<T: 'static, F>(
+        &mut self,
+        asking: impl FnOnce(&SessionCalls) -> Asking<T>,
+        then: F,
+    ) -> Option<(Result<T, String>, F)>
+    where
+        F: FnOnce(&mut Self, Result<T, String>) + Send + 'static,
+    {
+        let Some(outbox) = self.outbox() else {
+            return Some((Err(WORKER_GONE.to_owned()), then));
+        };
+        let asking = asking(outbox.desk.calls());
+        let question = outbox.ask(asking.method, &asking.params);
+        outbox.wait_until(|outbox| outbox.answers.iter().any(|(it, _)| *it == question));
+        outbox.is_ahead = true;
+        if let Some(answer) = outbox.take_answer(question) {
+            return Some((answer.and_then(|answer| asking.read(answer)), then));
+        }
+        outbox.waits(question, asking, then);
+        self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
+        None
     }
 
     fn follow_notices(&mut self) {
@@ -501,7 +711,7 @@ impl App {
                 }
                 FieldNews::ShellLost { id } => self.handle_shell_event(ShellEvent::Done {
                     id,
-                    output: SHELL_LOST.to_owned(),
+                    output: LOST_MEANWHILE.to_owned(),
                     is_error: true,
                 }),
             }

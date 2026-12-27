@@ -168,7 +168,7 @@ You write half a message on the train, and then comes a tunnel. The TUI, the web
 
 `/login` in the app waits up to 10 minutes while you are in the browser. If the connection breaks meanwhile, the login ends, and a notice says so.
 
-Text that begins with `/` is a [command](/docs/commands/). If the thread does not know it, it is back in the field with the reason, and the model never sees it. To send such a text as a message, begin it with `//`.
+Text that begins with `/` is a [command](/docs/commands/). If the thread does not know it, it is back in the field with the reason, and the model never sees it. To send such a text as a message, begin it with `//`. The agent gets it with one `/`, as in makima: `//usr/bin is full` arrives as `/usr/bin is full`.
 
 ## In a browser
 

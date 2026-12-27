@@ -102,10 +102,10 @@ use makima_domain::add_cost;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
-    AgentLifecycle, AnswerKey, AskAnswer, AskNews, Asked, AskedFor, BarReader, BarSnapshot,
-    BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig, FrontendAnswer,
-    FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
-    NoticeLevel, PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split,
+    AgentLifecycle, AnswerKey, Approved, AskAnswer, AskNews, Asked, AskedFor, BarReader,
+    BarSnapshot, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig,
+    FrontendAnswer, FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader,
+    LuaPort, NoticeLevel, PlanChange, PlanContent, SessionClient, ShownConfig, Split,
     StateSetParams, ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, TurnStatus,
     Unanswered, WinCommand, WinEvent, WinView, activation, normalize_key,
 };
@@ -363,7 +363,7 @@ pub struct App {
     pub(crate) input_box: InputBox,
     pub(crate) command_palette: CommandPalette,
     pub(super) rewind_picker: ListPicker<rewind::RewindEntry>,
-    pub(crate) rewind_offer: Option<RewindOffer>,
+    pub(crate) rewind_offer: Option<rewind::OpenRewind>,
     /// Dormant agents a typed message or command is waking. Their chats take
     /// no input until it is sent. A key that wakes an agent has no text to
     /// keep, so it is not in here.
@@ -377,6 +377,9 @@ pub struct App {
     model_picker_purpose: ModelPickerPurpose,
     pub(crate) model_picker_target: Option<AgentIncarnation>,
     pub(crate) plan_approval_pending: bool,
+    /// What came of an approval, by its number. The event loop goes on with it before any event that
+    /// comes after it.
+    pub(crate) approved: Option<(u64, Result<Approved, String>)>,
     /// Closes once the plan the user edits is saved.
     pub(crate) plan_edit: Option<flume::Receiver<Infallible>>,
     pub(crate) login_picker: LoginPicker,
@@ -603,6 +606,7 @@ impl App {
             model_picker_purpose: ModelPickerPurpose::Session,
             model_picker_target: None,
             plan_approval_pending: false,
+            approved: None,
             plan_edit: None,
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader),
@@ -841,20 +845,16 @@ impl App {
         path: &Path,
         change: PlanChange,
     ) -> Result<(), String> {
-        let (Some(session), Some(agent)) = (self.queue.session(), agent) else {
+        let Some(agent) = agent.filter(|_| self.queue.session().is_some()) else {
             return Ok(());
         };
-        match session.change_plan(agent, path, change) {
-            Err(Unanswered::Refused(error)) => Err(error),
-            answer => {
-                self.once_answered(answer, |app, changed| {
-                    if let Err(error) = changed {
-                        app.notify(Notice::error(error));
-                    }
-                });
-                Ok(())
+        let later = |app: &mut Self, changed| {
+            if let Err(error) = changed {
+                app.notify(Notice::error(error));
             }
-        }
+        };
+        let changed = self.ask_soon(|calls| calls.change_plan(agent, path, change), later);
+        changed.map_or(Ok(()), |(changed, _)| changed)
     }
 
     /// The journal the plans of this session are in. A fixture's root keeps
@@ -4298,8 +4298,10 @@ impl App {
 
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
         self.poll_stored_state();
+        let is_news = self.hear_lines();
         // `|` never short-circuits: every poller must run on every tick.
-        let mut dirty = mem::take(&mut self.pending_dirty)
+        let mut dirty = Dirty::from(is_news)
+            | mem::take(&mut self.pending_dirty)
             | self.float_mgr.tick()
             | self.lua_picker.tick()
             | self.tick_edge_scroll()

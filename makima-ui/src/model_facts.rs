@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use makima_domain::LockExt;
 use makima_domain::id::AgentId;
+use makima_lua::SessionClient;
 use makima_lua::orchestration::{ListedModel, ModelListing};
-use makima_lua::{CapabilitiesAnswer, SessionClient};
 use makima_providers::{ModelCapabilities, ModelId, ModelTier};
 
+use crate::app::outbox::desk::Desk;
 use crate::repaint::Dirty;
 
 /// Clones share what they know.
@@ -17,7 +18,7 @@ pub(crate) struct ModelFacts(Arc<Mutex<Facts>>);
 
 #[derive(Default)]
 struct Facts {
-    worker: Option<SessionClient>,
+    worker: Option<(SessionClient, Desk)>,
     list: Option<Arc<ModelListing>>,
     /// Until the next list.
     capabilities: HashMap<ModelId, Capabilities>,
@@ -25,14 +26,14 @@ struct Facts {
 
 enum Capabilities {
     Known(ModelCapabilities),
-    Asked(CapabilitiesAnswer),
+    Asked(flume::Receiver<Result<ModelCapabilities, String>>),
     #[cfg(test)]
     Unanswered,
 }
 
 impl ModelFacts {
-    pub(crate) fn connect(&self, worker: SessionClient) {
-        self.0.lock_unpoisoned().worker = Some(worker);
+    pub(crate) fn connect(&self, worker: SessionClient, desk: Desk) {
+        self.0.lock_unpoisoned().worker = Some((worker, desk));
     }
 
     pub(crate) fn list(&self) -> Option<Arc<ModelListing>> {
@@ -78,7 +79,8 @@ impl ModelFacts {
     /// Whether the worker sent another list since the last look.
     pub(crate) fn take_list(&self) -> bool {
         let mut facts = self.0.lock_unpoisoned();
-        let Some(list) = facts.worker.as_ref().and_then(SessionClient::models) else {
+        let worker = facts.worker.as_ref();
+        let Some(list) = worker.and_then(|(worker, _)| worker.models()) else {
             return false;
         };
         if facts
@@ -96,22 +98,19 @@ impl ModelFacts {
     /// Takes in what the worker answered meanwhile.
     pub(crate) fn poll_answers(&self) -> Dirty {
         let mut facts = self.0.lock_unpoisoned();
-        let Facts {
-            worker: Some(worker),
-            capabilities,
-            ..
-        } = &mut *facts
-        else {
-            return Dirty::NO;
-        };
         let mut dirty = Dirty::NO;
-        for known in capabilities.values_mut() {
-            if let Capabilities::Asked(answer) = known
-                && let Some(answered) = worker.poll_capabilities(answer)
-            {
-                *known = Capabilities::Known(answered);
-                dirty = Dirty::YES;
-            }
+        for known in facts.capabilities.values_mut() {
+            let Capabilities::Asked(answer) = known else {
+                continue;
+            };
+            // An error leaves nothing to know.
+            let capabilities = match answer.try_recv() {
+                Ok(answer) => answer.unwrap_or(ModelCapabilities::NONE),
+                Err(flume::TryRecvError::Empty) => continue,
+                Err(flume::TryRecvError::Disconnected) => ModelCapabilities::NONE,
+            };
+            *known = Capabilities::Known(capabilities);
+            dirty = Dirty::YES;
         }
         dirty
     }
@@ -133,7 +132,8 @@ impl ModelFacts {
             Some(_) => return None,
             None => {}
         }
-        let answer = facts.worker.as_ref()?.ask_capabilities(model.clone());
+        let (_, desk) = facts.worker.as_ref()?;
+        let answer = desk.request(desk.calls().capabilities(model.clone()));
         facts
             .capabilities
             .insert(model.clone(), Capabilities::Asked(answer));

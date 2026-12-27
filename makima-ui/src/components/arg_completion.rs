@@ -1,9 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use makima_domain::LockExt;
-use makima_lua::{
-    CompleteParams, CompletionEvent, CompletionItem, CompletionUpdate, SessionClient,
-};
+use makima_lua::{CompleteParams, CompletionEvent, CompletionItem, CompletionUpdate};
 
 use crate::theme::{ThemesProvider, apply_theme};
 
@@ -15,26 +13,11 @@ pub(crate) trait Completer: Send + Sync {
     fn poll(
         &self,
         updates: &flume::Receiver<CompletionUpdate>,
-    ) -> Result<CompletionUpdate, flume::TryRecvError>;
+    ) -> Result<CompletionUpdate, flume::TryRecvError> {
+        updates.try_recv()
+    }
 
     fn tell(&self, completion: u64, event: CompletionEvent);
-}
-
-impl Completer for SessionClient {
-    fn ask(&self, question: CompleteParams) -> flume::Receiver<CompletionUpdate> {
-        self.complete(question)
-    }
-
-    fn poll(
-        &self,
-        updates: &flume::Receiver<CompletionUpdate>,
-    ) -> Result<CompletionUpdate, flume::TryRecvError> {
-        self.poll_completion(updates)
-    }
-
-    fn tell(&self, completion: u64, event: CompletionEvent) {
-        self.tell_completion(completion, event);
-    }
 }
 
 /// Completes theme names, and previews the one that is highlighted.

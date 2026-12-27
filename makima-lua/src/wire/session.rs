@@ -8,8 +8,7 @@ mod direct;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -33,59 +32,42 @@ use makima_agent::{
 use makima_commands::CommandError;
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
-use makima_domain::{ModelId, ModelSelectionPatch};
 use makima_protocol::ask::{AnswerKey, Withdrawn};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
 use makima_protocol::command::{
-    CommandNewsParams, CommandRunParams, CompleteParams, CompletionEvent, CompletionEventParams,
-    CompletionUpdate, FrontendAnswer, FrontendParams, STALE_TARGET_CODE,
+    CommandNewsParams, CommandRunParams, FrontendAnswer, FrontendParams, STALE_TARGET_CODE,
 };
-use makima_protocol::config::{ConfigState, ConfigureChange, ConfigureParams, Configured};
+use makima_protocol::config::ConfigState;
 use makima_protocol::event::{
     RootNewsParams, SessionEvent, SessionEventParams, Subagent, SubagentEntry,
 };
 use makima_protocol::hello::ClientId;
 use makima_protocol::input::{
-    Admission, AgentLifecycle, BackgroundParams, BackgroundResult, CompactParams, DraftParams,
-    InputState, ShellCancel, ShellNews, ShellNewsParams, ShellParams, TitleParams, WakeParams,
+    Admission, AgentLifecycle, InputState, ShellCancel, ShellNews, ShellNewsParams, ShellParams,
 };
-use makima_protocol::login::{LoginAnswer, LoginNews, LoginParams};
 use makima_protocol::method::{
-    ANSWERED, ASK_WITHDRAWN, COMMANDS_COMPLETE_EVENT, COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND,
-    COMMANDS_NEWS, JOURNAL, JOURNAL_REPLAY, JOURNAL_SAVED, JOURNAL_START, LOGIN_ANSWER,
-    LOGIN_CANCEL, LOGIN_NEWS, MODELS_ASSIGN, MODELS_CAPABILITIES, MODELS_LIST, Method,
-    PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT,
-    RequestMethod, SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT,
-    SESSION_CONFIG, SESSION_CONFIGURE, SESSION_DRAFT, SESSION_EVENT, SESSION_HOLD, SESSION_INPUT,
-    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_ROOT, SESSION_SAVE, SESSION_STATE, SESSION_SYNC,
-    SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_BUF, TOOL_BUF_RESYNC,
-    TOOL_HEADERS, notice, read,
-};
-use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
-use makima_protocol::plan::{
-    ApproveCancel, ApproveParams, PlanChange, PlanContent, PlanParams, PlanReadParams,
+    ANSWERED, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND, COMMANDS_NEWS, JOURNAL,
+    JOURNAL_REPLAY, JOURNAL_SAVED, JOURNAL_START, LOGIN_NEWS, MODELS_LIST, Method, QUEUE_REMOVE,
+    SESSION_ADMITTED, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_HOLD,
+    SESSION_INPUT, SESSION_ROOT, SESSION_STATE, SESSION_SYNC, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN,
+    TOOL_BUF, TOOL_BUF_RESYNC, notice, read,
 };
 use makima_protocol::queue::{QueueEntryId, QueueRemoveParams, QueueRemoveResult};
-use makima_protocol::rewind::{
-    self, RewindCancel, RewindCommit, RewindParams, RewindResult, RewindTarget,
-};
 use makima_protocol::rpc::{
     CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, Request, RequestId, Response, RpcError,
     encode_notification,
 };
-use makima_protocol::session::{HoldParams, Interrupted, SessionState};
+use makima_protocol::session::{HoldParams, SessionState};
 use makima_protocol::subscribe::{
     JournalEvent, JournalSaved, JournalStart, SessionParams, SubscribeResult,
 };
-use makima_protocol::tool::{
-    ToolBufResync, ToolBufUpdate, ToolHeader, ToolHeaders, ToolHeadersParams, ToolPart,
-};
-use makima_providers::{ModelCapabilities, ModelTier};
+use makima_protocol::tool::{ToolBufResync, ToolBufUpdate, ToolPart};
 use makima_storage::sessions::next_epoch;
 use serde_json::value::RawValue;
-use serde_json::{Value, from_value};
+use serde_json::{Value, from_value, json};
 use smol::Timer;
 
+use super::asking::{Asking, SessionCalls, Telling};
 use super::asks::{AskAnswer, AskNews, AskOutlet, AskSource, Asks, Effect, SessionAsks, asked};
 use super::call::{BodySink, HostRequest};
 use super::config::ShownConfig;
@@ -94,15 +76,15 @@ use super::convert::event::{
     wire_work, work_identity,
 };
 use super::convert::input::{agent_input, wire_content, wire_incarnation};
-use super::convert::model::{model_capabilities, model_listing, wire_tier};
+use super::convert::model::model_listing;
 use super::convert::wire_lines;
 use super::input::{Answer, InputWoken, SessionInput, Shared};
 use super::passed::{Passed, ids_after};
 use super::patience::{PATIENCE, Unanswered, wait};
 use super::port::{CallQueue, PortMessage};
 use super::session_call::{
-    ApprovalNews, CommandEvent, DroppedPrompt, LostCalls, OpenCalls, Outgoing, Prompt, Reply,
-    SessionCall, Settled,
+    CommandEvent, DroppedPrompt, LostCalls, OpenCalls, Outgoing, Prompt, Reply, SessionCall,
+    Settled,
 };
 use super::shown::{ShownBuffer, advance};
 use super::{encode_error, encode_result};
@@ -140,9 +122,6 @@ const CONNECTION_LOST: &str =
     "the connection to the session worker was lost, so this may have happened or not";
 /// The `t` of the record that keeps what the user typed so far.
 const DRAFT_RECORD: &str = "draft";
-
-static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
-static NEXT_LOGIN: AtomicU64 = AtomicU64::new(1);
 
 /// The call a buffer belongs to. A fork shares its call ids with the original.
 type BufKey = (Option<AgentId>, String);
@@ -1037,7 +1016,6 @@ impl Mirror {
 pub enum SessionNews {
     Agent(Box<Envelope>),
     Ask(AskNews),
-    Approval(ApprovalNews),
     Command(CommandEvent),
     Dropped(DroppedPrompt),
     /// What the root agent did besides.
@@ -1111,19 +1089,9 @@ impl SessionReceiver {
     /// asks again.
     pub(super) fn disconnected(&mut self) {
         let _ = self.lines.send(Passed::Lost);
-        let LostCalls {
-            commands,
-            approvals,
-            shells,
-        } = self.calls.lose();
+        let LostCalls { commands, shells } = self.calls.lose();
         for _ in 0..commands {
             self.command(CommandEvent::Ran(Err(CONNECTION_LOST.into())));
-        }
-        for approval in approvals {
-            let _ = self.events.send(SessionNews::Approval(ApprovalNews {
-                approval,
-                result: Err(CONNECTION_LOST.into()),
-            }));
         }
         for id in shells {
             let _ = self.shell.send(ShellNewsParams {
@@ -1204,10 +1172,6 @@ impl SessionReceiver {
             }
             Some(Settled::Command(ran)) => {
                 self.command(CommandEvent::Ran(ran));
-                return;
-            }
-            Some(Settled::Approval(news)) => {
-                let _ = self.events.send(SessionNews::Approval(news));
                 return;
             }
             Some(Settled::Dropped(prompt)) => {
@@ -1502,10 +1466,14 @@ impl SessionReceiver {
                 } = read::<COMMANDS_NEWS>(params)?;
                 self.command(CommandEvent::News(news));
             }
-            LOGIN_NEWS => self.calls.login(read::<LOGIN_NEWS>(params)?),
-            COMMANDS_COMPLETE_UPDATE => self
-                .calls
-                .completed(read::<COMMANDS_COMPLETE_UPDATE>(params)?),
+            LOGIN_NEWS => {
+                let news = read::<LOGIN_NEWS>(params)?;
+                let _ = self.lines.send(Passed::Login(news));
+            }
+            COMMANDS_COMPLETE_UPDATE => {
+                let update = read::<COMMANDS_COMPLETE_UPDATE>(params)?;
+                let _ = self.lines.send(Passed::Completed(update));
+            }
             ANSWERED => {
                 // Told to those whose answer did not count, also when they gave one.
                 let answered = read::<ANSWERED>(params)?;
@@ -1533,44 +1501,6 @@ pub(super) fn named_session(params: &Value) -> Option<&str> {
         .or_else(|| params.get("sessionId"))?
         .as_str()
 }
-
-/// The client's end of a login. Dropping it cancels the login.
-pub struct LoginTalk {
-    client: SessionClient,
-    login: u64,
-    news: flume::Receiver<LoginNews>,
-}
-
-impl LoginTalk {
-    /// What the login says next. Closes when the worker is gone.
-    pub fn try_next(&self) -> Result<LoginNews, flume::TryRecvError> {
-        self.client.drive();
-        self.news.try_recv()
-    }
-
-    pub fn answer(&self, question: u64, answer: String) {
-        let params = LoginAnswer {
-            session_id: self.client.0.session_id.clone(),
-            login: self.login,
-            question,
-            answer,
-        };
-        self.client.tell::<LOGIN_ANSWER>(&params);
-    }
-}
-
-impl Drop for LoginTalk {
-    fn drop(&mut self) {
-        let params = LoginParams {
-            session_id: self.client.0.session_id.clone(),
-            login: self.login,
-        };
-        self.client.tell::<LOGIN_CANCEL>(&params);
-    }
-}
-
-/// Read with [`SessionClient::poll_capabilities`].
-pub struct CapabilitiesAnswer(flume::Receiver<Result<Value, String>>);
 
 /// A frontend's end of one session. Clones share it, and the last one to go
 /// ends the subscription.
@@ -1906,35 +1836,6 @@ impl SessionClient {
         })
     }
 
-    /// Resolves with how the saved calls {ids} are headed, or all of them. One
-    /// that the session does not have is left out.
-    pub fn tool_headers(
-        &self,
-        ids: Option<Vec<String>>,
-    ) -> impl Future<Output = Result<Vec<ToolHeader>, String>> + Send + 'static + use<> {
-        let params = ToolHeadersParams {
-            session_id: self.0.session_id.clone(),
-            ids,
-        };
-        let answer = self.request::<TOOL_HEADERS>(&params);
-        async move {
-            let ToolHeaders { headers } = answer.await?;
-            Ok(headers)
-        }
-    }
-
-    /// As [`Self::tool_headers`], for a caller that draws.
-    pub fn headers_of(
-        &self,
-        ids: Vec<String>,
-    ) -> Result<Vec<ToolHeader>, Unanswered<Vec<ToolHeader>>> {
-        let params = ToolHeadersParams {
-            session_id: self.0.session_id.clone(),
-            ids: Some(ids),
-        };
-        self.ask_for::<TOOL_HEADERS, _>(&params, |ToolHeaders { headers }| headers)
-    }
-
     pub fn session_id(&self) -> &str {
         &self.0.session_id
     }
@@ -1958,32 +1859,10 @@ impl SessionClient {
         Arc::clone(&self.0.mirror.state.lock_unpoisoned())
     }
 
-    /// What an earlier process left unfinished, as the worker counts it.
-    pub fn interrupted(&self) -> Result<Interrupted, Unanswered<Interrupted>> {
-        let session_id = self.0.session_id.clone();
-        self.ask::<SESSION_INTERRUPTED>(&SessionParams { session_id })
-    }
-
     /// Whether this client keeps tools from going on once the root is idle.
     pub fn hold(&self, held: bool) {
         let session_id = self.0.session_id.clone();
-        self.tell::<SESSION_HOLD>(&HoldParams { session_id, held });
-    }
-
-    /// Makes {change} to {agent}'s plan at {path}. Once answered, the projection
-    /// has it.
-    pub fn change_plan(
-        &self,
-        agent: AgentId,
-        path: &Path,
-        change: PlanChange,
-    ) -> Result<(), Unanswered<()>> {
-        self.ask::<SESSION_PLAN>(&PlanParams {
-            session_id: self.0.session_id.clone(),
-            agent,
-            path: path.to_string_lossy().into_owned(),
-            change,
-        })
+        self.notify::<SESSION_HOLD>(&HoldParams { session_id, held });
     }
 
     /// Runs what the user typed on {target}, or on no agent. What comes of it
@@ -2027,53 +1906,6 @@ impl SessionClient {
         self.0.link.respond(line);
     }
 
-    /// Resolves with the plan that {agent} works on, as its file is now. One
-    /// that the user {submits} is ready for review in the projection then.
-    pub fn read_plan(
-        &self,
-        agent: AgentId,
-        submits: bool,
-    ) -> impl Future<Output = Result<PlanContent, String>> + Send + 'static + use<> {
-        let params = PlanReadParams {
-            session_id: self.0.session_id.clone(),
-            agent,
-            submits,
-        };
-        self.request::<PLAN_READ>(&params)
-    }
-
-    /// Has {agent} implement its plan. What comes of it is
-    /// [`SessionNews::Approval`] with the number this returns.
-    pub fn approve_plan(
-        &self,
-        agent: AgentId,
-        clear_context: bool,
-        selection: ModelSelectionPatch,
-        model_picked: bool,
-        parallel: bool,
-    ) -> u64 {
-        let approval = NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed);
-        self.call(SessionCall::approve(&ApproveParams {
-            session_id: self.0.session_id.clone(),
-            approval,
-            agent,
-            clear_context,
-            selection,
-            model_picked,
-            parallel,
-        }));
-        approval
-    }
-
-    /// The approval still reports what came of it.
-    pub fn cancel_approval(&self, approval: u64) {
-        let session_id = self.0.session_id.clone();
-        self.tell::<PLAN_APPROVE_CANCEL>(&ApproveCancel {
-            session_id,
-            approval,
-        });
-    }
-
     /// Hands {prompt} to the worker, which takes it or says why not.
     pub fn prompt(&self, prompt: Prompt) -> Result<Admission, Unanswered<Admission>> {
         let session_id = self.0.session_id.clone();
@@ -2113,122 +1945,13 @@ impl SessionClient {
             agent,
             id: entry,
         };
-        self.ask_for::<QUEUE_REMOVE, _>(&params, Removed::from_wire)
-    }
-
-    /// Queues a compaction for {agent}, as long as {incarnation} runs.
-    pub fn compact(
-        &self,
-        incarnation: AgentIncarnation,
-        instructions: Option<String>,
-    ) -> Result<(), Unanswered<()>> {
-        self.ask::<SESSION_COMPACT>(&CompactParams {
-            session_id: self.0.session_id.clone(),
-            agent: incarnation.agent_id,
-            incarnation: Some(wire_incarnation(incarnation)),
-            instructions,
-        })
-    }
-
-    /// Moves the call that started last to the background, and answers its id.
-    pub fn move_to_background(&self, agent: Option<AgentId>) -> Result<String, Unanswered<String>> {
-        let params = BackgroundParams {
-            session_id: self.0.session_id.clone(),
-            agent,
-        };
-        self.ask_for::<SESSION_BACKGROUND, _>(&params, |BackgroundResult { id }| id)
-    }
-
-    /// Resolves once {agent} takes input again.
-    pub fn wake(
-        &self,
-        agent: AgentId,
-    ) -> impl Future<Output = Result<(), String>> + Send + 'static + use<> {
-        let params = WakeParams {
-            session_id: self.0.session_id.clone(),
-            agent,
-        };
-        self.request::<SESSION_WAKE>(&params)
-    }
-
-    /// Changes what {agent} runs with, as long as {incarnation} runs. Its place
-    /// among the changes is taken at once. Resolves once the change is saved
-    /// and the projection and [`Self::config`] have it.
-    pub fn configure(
-        &self,
-        agent: AgentId,
-        incarnation: Option<AgentIncarnation>,
-        change: ConfigureChange,
-    ) -> impl Future<Output = Result<Configured, String>> + Send + 'static {
-        let params = ConfigureParams {
-            session_id: self.0.session_id.clone(),
-            agent,
-            incarnation: incarnation.map(wire_incarnation),
-            change,
-        };
-        self.request::<SESSION_CONFIGURE>(&params)
-    }
-
-    /// Keeps {agent} idle and offers where its conversation can go back to.
-    pub fn begin_rewind(&self, agent: AgentId) -> Result<RewindOffer, Unanswered<RewindOffer>> {
-        let params = RewindParams {
-            session_id: self.0.session_id.clone(),
-            agent,
-        };
-        let client = self.clone();
-        let offer = move |rewind::RewindOffer { rewind, targets }| RewindOffer {
-            client: client.clone(),
-            agent,
-            rewind,
-            targets,
-            open: true,
-        };
-        self.ask_for::<REWIND, _>(&params, offer)
-    }
-
-    /// Asks for the candidates of an argument. Each update replaces the one
-    /// before; the last one is finished. Closes without one when a later
-    /// question took its place, or the worker is gone.
-    pub fn complete(&self, params: CompleteParams) -> flume::Receiver<CompletionUpdate> {
-        let (sender, updates) = flume::unbounded();
-        let params = CompleteParams {
-            session_id: self.0.session_id.clone(),
-            ..params
-        };
-        self.call(SessionCall::complete(&params, sender));
-        updates
-    }
-
-    pub fn poll_completion(
-        &self,
-        updates: &flume::Receiver<CompletionUpdate>,
-    ) -> Result<CompletionUpdate, flume::TryRecvError> {
-        self.drive();
-        updates.try_recv()
-    }
-
-    pub fn tell_completion(&self, completion: u64, event: CompletionEvent) {
-        let params = CompletionEventParams {
-            session_id: self.0.session_id.clone(),
-            completion,
-            event,
-        };
-        self.tell::<COMMANDS_COMPLETE_EVENT>(&params);
-    }
-
-    /// Has the user log in with a provider of their choice.
-    pub fn start_login(&self) -> LoginTalk {
-        let params = LoginParams {
-            session_id: self.0.session_id.clone(),
-            login: NEXT_LOGIN.fetch_add(1, Ordering::Relaxed),
-        };
-        let (sender, news) = flume::unbounded();
-        self.call(SessionCall::login(&params, sender));
-        LoginTalk {
-            client: self.clone(),
-            login: params.login,
-            news,
-        }
+        self.outcome(
+            |reply| Ok(SessionCall::request(QUEUE_REMOVE, json!(params), reply)),
+            |answer: Value| {
+                let result = from_value(answer).map_err(|error| error.to_string())?;
+                Ok(Removed::from_wire(result))
+            },
+        )
     }
 
     /// What the worker knows of the models. `None` until it said so.
@@ -2237,78 +1960,10 @@ impl SessionClient {
         self.0.mirror.models.lock_unpoisoned().clone()
     }
 
-    /// Asks what {model} can do, which may take as long as a login.
-    pub fn ask_capabilities(&self, model: ModelId) -> CapabilitiesAnswer {
-        let params = CapabilitiesParams {
-            session_id: self.0.session_id.clone(),
-            model,
-        };
-        CapabilitiesAnswer(self.send_request::<MODELS_CAPABILITIES>(&params))
-    }
-
-    /// `None` while there is no answer. An error leaves nothing to know.
-    pub fn poll_capabilities(&self, answer: &CapabilitiesAnswer) -> Option<ModelCapabilities> {
-        self.drive();
-        match answer.0.try_recv() {
-            Err(flume::TryRecvError::Empty) => None,
-            Ok(Ok(value)) => {
-                Some(from_value(value).map_or(ModelCapabilities::NONE, model_capabilities))
-            }
-            Ok(Err(_)) | Err(flume::TryRecvError::Disconnected) => Some(ModelCapabilities::NONE),
-        }
-    }
-
-    /// Makes {model} the one of {tier}, or takes that back.
-    pub fn assign_tier(
-        &self,
-        model: ModelId,
-        tier: ModelTier,
-        assigned: bool,
-    ) -> Result<(), Unanswered<()>> {
-        let params = AssignTierParams {
-            session_id: self.0.session_id.clone(),
-            assignment: TierAssignment {
-                tier: wire_tier(tier),
-                model,
-            },
-            assigned,
-        };
-        self.tell::<MODELS_ASSIGN>(&params);
-        self.told()
-    }
-
-    fn send_request<M: RequestMethod>(
-        &self,
-        params: &M::Params,
-    ) -> flume::Receiver<Result<Value, String>> {
-        let (reply, answer) = flume::bounded(1);
-        self.call(SessionCall::request::<M>(params, reply));
-        answer
-    }
-
-    /// Sends the request at once, and resolves with its answer after everything
-    /// that led to it.
-    fn request<M: RequestMethod>(
-        &self,
-        params: &M::Params,
-    ) -> impl Future<Output = Result<M::Result, String>> + Send + 'static + use<M> {
-        let answer = self.send_request::<M>(params);
-        let client = self.clone();
-        async move {
-            let value = or(async { answer.recv_async().await.ok() }, async {
-                client.drive_on().await;
-                None
-            })
-            .await
-            .unwrap_or_else(|| Err(WORKER_GONE.into()))?;
-            from_value(value).map_err(|error| error.to_string())
-        }
-    }
-
     /// Runs {command} for the user where {agent} works. What it prints comes
     /// as news under {id}.
     pub fn run_shell(&self, agent: AgentId, id: String, command: String, visible: bool) {
-        self.tell::<SHELL_RUN>(&ShellParams {
+        self.notify::<SHELL_RUN>(&ShellParams {
             session_id: self.0.session_id.clone(),
             agent,
             id,
@@ -2319,45 +1974,7 @@ impl SessionClient {
 
     pub fn cancel_shell(&self, id: String) {
         let session_id = self.0.session_id.clone();
-        self.tell::<SHELL_CANCEL>(&ShellCancel { session_id, id });
-    }
-
-    /// {agent} is `None` for the main chat, and {images} for those that were
-    /// given to the draft {id} last.
-    pub fn set_draft(
-        &self,
-        id: MakimaId,
-        agent: Option<AgentId>,
-        draft: Option<String>,
-        images: Option<Vec<Value>>,
-    ) {
-        let params = DraftParams {
-            session_id: self.0.session_id.clone(),
-            id,
-            agent,
-            draft,
-            images,
-        };
-        self.tell::<SESSION_DRAFT>(&params);
-    }
-
-    /// Has the worker save the session although it has no message yet.
-    pub fn save(&self) {
-        let session_id = self.0.session_id.clone();
-        self.tell::<SESSION_SAVE>(&SessionParams { session_id });
-    }
-
-    /// The projection has {title} after this, unless the worker is busy.
-    pub fn set_title(&self, title: String) -> Result<(), Unanswered<()>> {
-        let session_id = self.0.session_id.clone();
-        self.tell::<SESSION_TITLE>(&TitleParams { session_id, title });
-        self.told()
-    }
-
-    /// Whether the worker heard what it was told last, as a notification has no
-    /// response that could fail.
-    fn told(&self) -> Result<(), Unanswered<()>> {
-        wait(self.sync(), PATIENCE, Ok, || Err(WORKER_GONE.into()))
+        self.notify::<SHELL_CANCEL>(&ShellCancel { session_id, id });
     }
 
     /// Answers {ask} without waiting for anything. Nothing happens when it is
@@ -2366,30 +1983,39 @@ impl SessionClient {
         self.0.link.answer(ask, answer);
     }
 
-    fn tell<M: Method>(&self, params: &M::Params) {
+    /// What the worker can be asked about this session.
+    pub fn calls(&self) -> SessionCalls {
+        SessionCalls::new(self.0.session_id.clone())
+    }
+
+    /// For what goes out beside the lines of the client itself.
+    pub fn tell(&self, telling: Telling) {
+        self.0.link.call(SessionCall::tell(telling));
+    }
+
+    fn notify<M: Method>(&self, params: &M::Params) {
         self.call(SessionCall::notify::<M>(params));
     }
 
-    fn ask<M: RequestMethod>(
+    /// Sends it at once, and resolves with its answer after everything that led to it.
+    pub fn carry<T: 'static>(
         &self,
-        params: &M::Params,
-    ) -> Result<M::Result, Unanswered<M::Result>> {
-        self.ask_for::<M, _>(params, |answer| answer)
-    }
-
-    /// As [`Self::ask`], for what {read} makes of the answer.
-    fn ask_for<M: RequestMethod, T>(
-        &self,
-        params: &M::Params,
-        read: impl Fn(M::Result) -> T + Send + 'static,
-    ) -> Result<T, Unanswered<T>> {
-        self.outcome(
-            |reply| SessionCall::request::<M>(params, reply),
-            move |value: Value| {
-                let answer = from_value(value).map_err(|error| error.to_string())?;
-                Ok(read(answer))
-            },
-        )
+        asking: Asking<T>,
+    ) -> impl Future<Output = Result<T, String>> + Send + 'static + use<T> {
+        let (reply, answer) = flume::bounded(1);
+        let (method, params) = (asking.method, asking.params.clone());
+        self.0
+            .link
+            .call(SessionCall::request(method, params, reply));
+        let client = self.clone();
+        async move {
+            let answer = or(async { answer.recv_async().await.ok() }, async {
+                client.drive_on().await;
+                None
+            })
+            .await;
+            asking.read(answer.unwrap_or_else(|| Err(WORKER_GONE.into()))?)
+        }
     }
 
     fn outcome<R: Send + 'static, T>(
@@ -2426,6 +2052,19 @@ impl SessionClient {
         answer
     }
 
+    /// Waits for the answer.
+    #[cfg(test)]
+    pub(super) fn ask<T: 'static>(&self, asking: Asking<T>) -> Result<T, String> {
+        smol::block_on(self.carry(asking))
+    }
+
+    /// Waits until the worker heard it.
+    #[cfg(test)]
+    pub(super) fn told(&self, telling: Telling) -> Result<(), String> {
+        self.tell(telling);
+        self.ask(self.calls().sync())
+    }
+
     /// Puts a record in its way that it decodes and cannot apply.
     #[cfg(test)]
     pub(super) fn spoil_for_test(&self) {
@@ -2439,50 +2078,5 @@ impl SessionClient {
     #[cfg(debug_assertions)]
     pub fn replace_actor_events_for_test(&self, actor: flume::Receiver<ActorEvent>) {
         self.0.link.replace_actor_events(actor);
-    }
-}
-
-/// Where an agent's conversation can go back to. The agent stays idle until
-/// this is committed or dropped.
-pub struct RewindOffer {
-    client: SessionClient,
-    agent: AgentId,
-    rewind: u64,
-    targets: Vec<RewindTarget>,
-    open: bool,
-}
-
-impl RewindOffer {
-    pub fn agent_id(&self) -> AgentId {
-        self.agent
-    }
-
-    pub fn targets(&self) -> &[RewindTarget] {
-        &self.targets
-    }
-
-    /// Resolves once the projection has the outcome.
-    pub fn commit(
-        mut self,
-        target: usize,
-    ) -> impl Future<Output = Result<RewindResult, String>> + Send + 'static {
-        self.open = false;
-        let commit = RewindCommit {
-            session_id: self.client.0.session_id.clone(),
-            rewind: self.rewind,
-            target,
-        };
-        self.client.request::<REWIND_COMMIT>(&commit)
-    }
-}
-
-impl Drop for RewindOffer {
-    fn drop(&mut self) {
-        if self.open {
-            let session_id = self.client.0.session_id.clone();
-            let rewind = self.rewind;
-            self.client
-                .tell::<REWIND_CANCEL>(&RewindCancel { session_id, rewind });
-        }
     }
 }

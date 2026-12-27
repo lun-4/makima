@@ -8,24 +8,19 @@ use makima_agent::{AgentId, ImageSource, McpPromptRef};
 use makima_protocol::acp::{
     CancelMeta, CancelParams, PromptResult, PromptWhen, SESSION_CANCEL, SESSION_PROMPT,
 };
-use makima_protocol::command::{
-    CommandNews, CommandOutcome, CommandRunParams, CompleteParams, CompletionUpdate,
-    FrontendRequest,
-};
+use makima_protocol::command::{CommandNews, CommandOutcome, CommandRunParams, FrontendRequest};
 use makima_protocol::input::{
     Admission, AdmissionOutcome, Admitted, CancelOutcome, Cancelled, ShellNews, ShellNewsParams,
 };
-use makima_protocol::login::{LoginNews, LoginNewsParams, LoginParams};
 use makima_protocol::method::{
-    COMMANDS_COMPLETE, COMMANDS_RUN, JOURNAL_REPLAY, LOGIN, Method, PLAN_APPROVE, RequestMethod,
-    SESSION_HOLD, SHELL_RUN, TOOL_BUF_RESYNC,
+    COMMANDS_RUN, JOURNAL_REPLAY, Method, SESSION_HOLD, SHELL_RUN, TOOL_BUF_RESYNC,
 };
-use makima_protocol::plan::{ApproveParams, Approved};
 use makima_protocol::rpc::{CodecError, Message, Request, RequestId, Response, RpcError};
 use makima_protocol::subscribe::{SessionParams, SubscribeResult};
 use makima_protocol::tool::ToolBufResync;
 use serde_json::{Value, to_value};
 
+use super::asking::Telling;
 use super::convert::input::wire_prompt;
 use super::encode_notification;
 use super::session::Removed;
@@ -43,14 +38,6 @@ pub struct Prompt {
     pub shown: Option<u64>,
     /// The frontend draws the text itself when the prompt starts a run.
     pub draws: bool,
-}
-
-/// What came of an approval. It takes its place among the session's events:
-/// the implementation's own come after it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalNews {
-    pub approval: u64,
-    pub result: Result<Approved, String>,
 }
 
 /// What a client hears of commands. It takes its place among the session's
@@ -80,7 +67,6 @@ pub(super) enum Settled {
     Dropped(DroppedPrompt),
     Command(Result<CommandOutcome, String>),
     Replay(Result<SubscribeResult, RpcError>),
-    Approval(ApprovalNews),
 }
 
 pub(super) type Reply<T> = flume::Sender<Result<T, String>>;
@@ -96,16 +82,6 @@ enum Expects {
     Answer(Reply<Value>),
     Admission(DroppedPrompt, Reply<Admission>),
     Cancelled(AgentId, Reply<u64>),
-    Completion {
-        completion: u64,
-        question: u64,
-        updates: flume::Sender<CompletionUpdate>,
-    },
-    Login {
-        login: u64,
-        news: flume::Sender<LoginNews>,
-    },
-    Approval(u64),
     Command,
     Replay,
 }
@@ -115,11 +91,20 @@ impl SessionCall {
         Self::new::<M>(params, Expects::Nothing)
     }
 
-    pub(super) fn request<M: RequestMethod>(
-        params: &M::Params,
-        reply: Reply<Value>,
-    ) -> Result<Self, CodecError> {
-        Self::new::<M>(params, Expects::Answer(reply))
+    pub(super) fn request(method: &'static str, params: Value, reply: Reply<Value>) -> Self {
+        Self {
+            method,
+            params,
+            expects: Expects::Answer(reply),
+        }
+    }
+
+    pub(super) fn tell(Telling { method, params }: Telling) -> Self {
+        Self {
+            method,
+            params,
+            expects: Expects::Nothing,
+        }
     }
 
     pub(super) fn prompt(
@@ -152,32 +137,8 @@ impl SessionCall {
         Self::new::<SESSION_CANCEL>(&params, Expects::Cancelled(agent, reply))
     }
 
-    pub(super) fn login(
-        params: &LoginParams,
-        news: flume::Sender<LoginNews>,
-    ) -> Result<Self, CodecError> {
-        let login = params.login;
-        Self::new::<LOGIN>(params, Expects::Login { login, news })
-    }
-
-    pub(super) fn complete(
-        params: &CompleteParams,
-        updates: flume::Sender<CompletionUpdate>,
-    ) -> Result<Self, CodecError> {
-        let expects = Expects::Completion {
-            completion: params.completion,
-            question: params.question,
-            updates,
-        };
-        Self::new::<COMMANDS_COMPLETE>(params, expects)
-    }
-
     pub(super) fn run_command(params: &CommandRunParams) -> Result<Self, CodecError> {
         Self::new::<COMMANDS_RUN>(params, Expects::Command)
-    }
-
-    pub(super) fn approve(params: &ApproveParams) -> Result<Self, CodecError> {
-        Self::new::<PLAN_APPROVE>(params, Expects::Approval(params.approval))
     }
 
     pub(super) fn resync(params: &ToolBufResync) -> Result<Self, CodecError> {
@@ -207,10 +168,6 @@ pub(super) struct OpenCalls {
     /// Until their turns are over.
     prompts: HashMap<RequestId, DroppedPrompt>,
     cancels: Vec<(AgentId, Reply<u64>)>,
-    logins: HashMap<u64, flume::Sender<LoginNews>>,
-    /// With the last question of each.
-    completions: HashMap<u64, (u64, flume::Sender<CompletionUpdate>)>,
-    approvals: HashMap<RequestId, u64>,
     commands: HashSet<RequestId>,
     replays: HashSet<RequestId>,
     /// The commands of the user that run, by their own ids.
@@ -223,7 +180,6 @@ pub(super) struct OpenCalls {
 /// one learns of its end from its channel.
 pub(super) struct LostCalls {
     pub(super) commands: usize,
-    pub(super) approvals: Vec<u64>,
     pub(super) shells: HashSet<String>,
 }
 
@@ -257,29 +213,12 @@ impl OpenCalls {
                 self.cancels.push((agent, reply));
                 return Self::notification(method, &params);
             }
-            Expects::Completion {
-                completion,
-                question,
-                updates,
-            } => {
-                self.completions
-                    .retain(|_, (_, updates)| !updates.is_disconnected());
-                self.completions.insert(completion, (question, updates));
-                return Self::notification(method, &params);
-            }
-            Expects::Login { login, news } => {
-                self.logins.insert(login, news);
-                return Self::notification(method, &params);
-            }
             Expects::Answer(reply) => {
                 self.answers.insert(id.clone(), reply);
             }
             Expects::Admission(prompt, reply) => {
                 self.prompts.insert(id.clone(), prompt);
                 self.admissions.insert(id.clone(), reply);
-            }
-            Expects::Approval(approval) => {
-                self.approvals.insert(id.clone(), approval);
             }
             Expects::Command => {
                 self.commands.insert(id.clone());
@@ -304,7 +243,6 @@ impl OpenCalls {
         );
         LostCalls {
             commands: lost.commands.len(),
-            approvals: lost.approvals.into_values().collect(),
             shells: lost.shells,
         }
     }
@@ -328,36 +266,6 @@ impl OpenCalls {
                 AdmissionOutcome::Admitted(admission) => Ok(admission),
                 AdmissionOutcome::Refused(error) => Err(error),
             });
-        }
-    }
-
-    pub(super) fn login(&mut self, params: LoginNewsParams) {
-        let LoginNewsParams {
-            session_id: _,
-            login,
-            news,
-        } = params;
-        let over = news.is_over();
-        let Some(reader) = self.logins.get(&login) else {
-            return;
-        };
-        if reader.send(news).is_err() || over {
-            self.logins.remove(&login);
-        }
-    }
-
-    /// Drops the answer to a question that is not the last one.
-    pub(super) fn completed(&mut self, update: CompletionUpdate) {
-        let (completion, finished) = (update.completion, update.finished);
-        let Some((_, updates)) = self
-            .completions
-            .get(&completion)
-            .filter(|(question, _)| *question == update.question)
-        else {
-            return;
-        };
-        if updates.send(update).is_err() || finished {
-            self.completions.remove(&completion);
         }
     }
 
@@ -396,10 +304,6 @@ impl OpenCalls {
         if self.commands.remove(&id) {
             let ran = response.into_result().map_err(|error| error.message);
             return Some(Settled::Command(ran));
-        }
-        if let Some(approval) = self.approvals.remove(&id) {
-            let result = response.into_result().map_err(|error| error.message);
-            return Some(Settled::Approval(ApprovalNews { approval, result }));
         }
         if let Some(prompt) = self.prompts.remove(&id) {
             let result = response.into_result::<PromptResult>();

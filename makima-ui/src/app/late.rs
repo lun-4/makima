@@ -41,7 +41,7 @@ fn before(text: String, mut images: Vec<ImageSource>, typed: Submission) -> Subm
 
 impl App {
     /// Has {then} go on with an answer, now or when it comes. It is dropped when the tab goes, so this is
-    /// for no text of the user: those go through [`super::outbox`].
+    /// for no text of the user: those go through [`super::outbox`], as does all that a session is asked.
     pub(crate) fn once_answered<T: 'static>(
         &mut self,
         answer: Result<T, Unanswered<T>>,

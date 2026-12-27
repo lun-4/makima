@@ -4,7 +4,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use futures_lite::future::or;
 use makima_agent::command::StandardCommands;
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
@@ -33,10 +32,7 @@ use super::*;
 use crate::orchestration::{AgentOrchestration, ModelCatalog, ModelListing, TrustedTarget};
 use crate::session_commands::PreparedCommands;
 use crate::test_support::{HANG_GUARD, hostless_handle};
-use crate::{
-    CompleteParams, CompletionEvent, CompletionItem, CompletionUpdate, SessionServices,
-    SessionSource,
-};
+use crate::{CompleteParams, CompletionEvent, CompletionItem, SessionServices, SessionSource};
 
 const SESSION: &str = "session";
 const PICK: &str = "/pick";
@@ -220,8 +216,8 @@ impl Fixture {
         in_time(self.models.check_auth(HANG_GUARD));
     }
 
-    fn ask(&self, name: &str, question: u64, argument: &str) -> flume::Receiver<CompletionUpdate> {
-        self.client.complete(CompleteParams {
+    fn ask(&self, name: &str, question: u64, argument: &str) {
+        self.complete(CompleteParams {
             session_id: String::new(),
             completion: COMPLETION,
             question,
@@ -232,26 +228,28 @@ impl Fixture {
             index: 0,
             range: 0..argument.len(),
             mode: MODE.into(),
-        })
+        });
     }
 
-    /// The last candidates, or `None` when another question took its place.
-    fn answer(&self, updates: &flume::Receiver<CompletionUpdate>) -> Option<Vec<CompletionItem>> {
-        in_time(or(
-            async {
-                while let Ok(update) = updates.recv_async().await {
-                    if update.finished {
-                        return Some(update.items);
+    fn complete(&self, params: CompleteParams) {
+        self.client.tell(self.client.calls().complete(params));
+    }
+
+    /// The last candidates for this question.
+    fn answer(&self, question: u64) -> Vec<CompletionItem> {
+        in_time(async {
+            loop {
+                match self.client.next_line().await {
+                    Some(Passed::Completed(update))
+                        if update.question == question && update.finished =>
+                    {
+                        return update.items;
                     }
+                    Some(_) => {}
+                    None => panic!("the worker let go of the session"),
                 }
-                None
-            },
-            async {
-                loop {
-                    self.client.changed().await;
-                }
-            },
-        ))
+            }
+        })
     }
 
     /// The models that the client knows once {done} is true for them.
@@ -278,7 +276,8 @@ fn a_path_completes_where_its_agent_works(wire: bool) {
     let fixture = Fixture::new(wire);
     fs::create_dir(fixture.cwd.path().join(FIRST)).unwrap();
     fs::write(fixture.cwd.path().join(SECOND), "").unwrap();
-    let items = fixture.answer(&fixture.ask("/cd", 1, "")).unwrap();
+    fixture.ask("/cd", 1, "");
+    let items = fixture.answer(1);
     let path = format!("{FIRST}/");
     let expected = CompletionItem {
         label: path.clone(),
@@ -291,27 +290,31 @@ fn a_path_completes_where_its_agent_works(wire: bool) {
 
 #[test_case(false; "direct")]
 #[test_case(true; "loopback")]
-fn only_the_last_question_is_answered(wire: bool) {
+fn a_question_is_answered_although_another_one_came_before(wire: bool) {
     let fixture = Fixture::new(wire);
-    let outdated = fixture.ask(PICK, 1, "f");
+    fixture.ask(PICK, 1, "f");
     assert_eq!(fixture.asked.recv_timeout(HANG_GUARD).unwrap(), "f");
-    let latest = fixture.ask(PICK, 2, "fi");
+    fixture.ask(PICK, 2, "fi");
     assert_eq!(fixture.asked.recv_timeout(HANG_GUARD).unwrap(), "fi");
     for _ in 0..2 {
         fixture.release.send(()).unwrap();
     }
-    assert_eq!(fixture.answer(&latest).unwrap().len(), 2);
-    assert_eq!(fixture.answer(&outdated), None);
+    assert_eq!(fixture.answer(2).len(), 2);
 }
 
 #[test_case(false; "direct")]
 #[test_case(true; "loopback")]
 fn a_command_hears_what_its_client_does_with_a_candidate(wire: bool) {
     let fixture = Fixture::new(wire);
-    let updates = fixture.ask(PICK, 1, "");
+    fixture.ask(PICK, 1, "");
     fixture.release.send(()).unwrap();
-    let [first, second] = fixture.answer(&updates).unwrap().try_into().unwrap();
-    let tell = |event| fixture.client.tell_completion(COMPLETION, event);
+    let [first, second] = fixture.answer(1).try_into().unwrap();
+    let calls = fixture.client.calls();
+    let tell = |event| {
+        fixture
+            .client
+            .tell(calls.tell_completion(COMPLETION, event))
+    };
     tell(CompletionEvent::Highlight { item: second });
     tell(CompletionEvent::Accept { item: first });
     let name = |event| match event {
@@ -322,7 +325,7 @@ fn a_command_hears_what_its_client_does_with_a_candidate(wire: bool) {
     assert_eq!(name(fixture.heard()), (false, SECOND.into()));
     assert_eq!(name(fixture.heard()), (true, FIRST.into()));
 
-    let _ = fixture.ask(PICK, 2, "");
+    fixture.ask(PICK, 2, "");
     tell(CompletionEvent::Cancel);
     assert_eq!(fixture.heard(), CompletionLifecycleEvent::Cancel);
 }
@@ -331,15 +334,15 @@ fn a_command_hears_what_its_client_does_with_a_candidate(wire: bool) {
 #[test_case(true; "loopback")]
 fn a_completion_ends_with_its_client_and_with_its_command(wire: bool) {
     let fixture = Fixture::new(wire);
-    let updates = fixture.ask(PICK, 1, "");
+    fixture.ask(PICK, 1, "");
     fixture.asked.recv_timeout(HANG_GUARD).unwrap();
     fixture.pick.replace(Vec::new()).unwrap();
     assert_eq!(fixture.heard(), CompletionLifecycleEvent::Cancel);
     fixture.release.send(()).unwrap();
-    assert_eq!(fixture.answer(&updates), Some(Vec::new()));
+    assert_eq!(fixture.answer(1), Vec::new());
 
     let fixture = Fixture::new(wire);
-    let _ = fixture.ask(PICK, 1, "");
+    fixture.ask(PICK, 1, "");
     fixture.asked.recv_timeout(HANG_GUARD).unwrap();
     let heard = fixture.heard.clone();
     drop(fixture);
@@ -354,7 +357,7 @@ fn a_completion_ends_with_its_client_and_with_its_command(wire: bool) {
 #[test_case(PICK, 0..9; "past_the_end")]
 fn what_cannot_be_completed_has_no_candidates(name: &str, range: std::ops::Range<usize>) {
     let fixture = Fixture::new(true);
-    let updates = fixture.client.complete(CompleteParams {
+    fixture.complete(CompleteParams {
         session_id: String::new(),
         completion: COMPLETION,
         question: 1,
@@ -366,7 +369,7 @@ fn what_cannot_be_completed_has_no_candidates(name: &str, range: std::ops::Range
         range,
         mode: MODE.into(),
     });
-    assert_eq!(fixture.answer(&updates), Some(Vec::new()));
+    assert_eq!(fixture.answer(1), Vec::new());
 }
 
 #[test_case(false; "direct")]
@@ -384,7 +387,12 @@ fn the_model_list_follows_the_catalog_and_the_tiers(wire: bool) {
     let assign = |assigned| {
         fixture
             .client
-            .assign_tier(unlisted.clone(), ModelTier::Strong, assigned)
+            .told(
+                fixture
+                    .client
+                    .calls()
+                    .assign_tier(unlisted.clone(), ModelTier::Strong, assigned),
+            )
             .unwrap();
     };
     assign(true);
@@ -412,7 +420,10 @@ fn an_agent_that_may_not_use_every_model_is_told_apart(wire: bool) {
     };
     fixture.orchestration.register_root(target, None);
     // The worker looks again with whatever happens next.
-    fixture.client.set_title(FIRST.into()).unwrap();
+    fixture
+        .client
+        .told(fixture.client.calls().set_title(FIRST.into()))
+        .unwrap();
     let listing = fixture.listing(|listing| !listing.limits.is_empty());
     assert_eq!(listing.limits, [(fixture.root.id(), vec![first])]);
     assert_eq!(listing.models.len(), 2);
@@ -424,18 +435,9 @@ fn an_agent_that_may_not_use_every_model_is_told_apart(wire: bool) {
 fn a_login_brings_a_new_list(wire: bool) {
     let fixture = Fixture::new(wire);
     let before = fixture.listing(|_| true);
-    let answer = fixture
-        .client
-        .ask_capabilities(ModelId::new("unknown", FIRST));
-    let capabilities = in_time(async {
-        loop {
-            if let Some(capabilities) = fixture.client.poll_capabilities(&answer) {
-                return capabilities;
-            }
-            smol::future::yield_now().await;
-        }
-    });
-    assert_eq!(capabilities, ModelCapabilities::NONE);
+    let calls = fixture.client.calls();
+    let asked = calls.capabilities(ModelId::new("unknown", FIRST));
+    assert_eq!(fixture.client.ask(asked), Ok(ModelCapabilities::NONE));
     fixture.models.forget_capabilities();
     let after = in_time(async {
         loop {

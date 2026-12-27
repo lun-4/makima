@@ -7,7 +7,9 @@ use makima_agent::AgentId;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::recovery::continuation_notice;
 use makima_domain::id::MakimaId;
-use makima_lua::{AgentLifecycle, InputState, Interrupted, ShownConfig, UiReply, activation};
+use makima_lua::{
+    AgentLifecycle, InputState, Interrupted, SessionCalls, ShownConfig, UiReply, activation,
+};
 use tracing::warn;
 
 use crate::agent::RuntimeChannels;
@@ -216,9 +218,8 @@ impl SessionRuntime {
             // The worker counts before it lets them run, also when it is busy.
             // A daemon let them run before this client came.
             let runs_already = self.ctx.worker.state().is_daemons;
-            let interrupted = self.handles.events.interrupted();
             self.app
-                .once_answered(interrupted, move |app, interrupted| {
+                .ask(SessionCalls::interrupted, move |app, interrupted| {
                     let Interrupted { turns, calls } = interrupted
                         .inspect_err(|error| warn!(%error, "interrupted work could not be counted"))
                         .unwrap_or_default();

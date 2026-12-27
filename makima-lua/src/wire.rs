@@ -9,6 +9,7 @@
 pub mod as_json;
 #[cfg(test)]
 mod ask_tests;
+mod asking;
 mod asks;
 #[cfg(test)]
 mod body_tests;
@@ -75,6 +76,7 @@ use serde::Serialize;
 
 use crate::session_host::{SHUTDOWN_LIMIT, SessionHost};
 use crate::{CommandMenuReader, EventHandle, PluginHost, ToastReader, UiAction};
+pub use asking::{Asking, RewindOffer, SessionCalls, Telling};
 pub use asks::{AskAnswer, AskNews, Asked, AskedFor, asked};
 pub use call::{BodySink, RestoreBatch, ToolClickRequest};
 use client::Client;
@@ -88,10 +90,8 @@ use link::{Connection, Peer, in_process};
 pub use passed::Passed;
 pub use patience::{Late, Unanswered};
 pub use port::LuaPort;
-pub use session::{
-    CapabilitiesAnswer, LoginTalk, Removed, RewindOffer, SessionClient, SessionNews, WORKER_GONE,
-};
-pub use session_call::{ApprovalNews, CommandEvent, DroppedPrompt, Prompt};
+pub use session::{Removed, SessionClient, SessionNews, WORKER_GONE};
+pub use session_call::{CommandEvent, DroppedPrompt, Prompt};
 use socket::{Dialer, Way, WireLimits, WorkerServer};
 pub use socket::{Passage, WorkerAddress};
 pub use splash::SplashFeed;

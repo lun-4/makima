@@ -307,8 +307,8 @@ pub struct Session {
     /// Agents that the user stopped, and that the worker said nothing about yet.
     stopping: BTreeSet<String>,
     last_shell: u32,
-    /// Changes of a setup whose outcome somebody waits for.
-    configuring: Vec<QuestionId>,
+    /// Requests that somebody outside waits for.
+    asked: Vec<QuestionId>,
     told: Told,
 }
 
@@ -349,7 +349,7 @@ impl Session {
             shells: BTreeMap::new(),
             stopping: BTreeSet::new(),
             last_shell: 0,
-            configuring: Vec::new(),
+            asked: Vec::new(),
             told: Told::default(),
         }
     }
@@ -1748,7 +1748,7 @@ impl Session {
                 None => turn.out.notice(reason, true),
             };
         }
-        self.configuring.extend(question);
+        self.asked.extend(question);
         if self.queue.is_dormant(&agent) {
             let about = About::WokenFor {
                 agent: agent.clone(),
@@ -1759,6 +1759,15 @@ impl Session {
         } else {
             self.configure_awake(turn, &agent, &change, question);
         }
+    }
+
+    /// Something that the holder asks for itself. It hears the answer as [`Effect::Answer`].
+    pub fn request(&mut self, turn: &mut Turn<'_>, call: &Call, question: QuestionId) {
+        if self.ask(turn, call, About::Configured(question)).is_some() {
+            return self.asked.push(question);
+        }
+        let answer = Err(NOT_CONNECTED.to_owned());
+        turn.out.push(Effect::Answer { question, answer });
     }
 
     fn configure_awake(
@@ -1778,7 +1787,7 @@ impl Session {
         question: QuestionId,
         answer: Result<Raw, Failure>,
     ) {
-        self.configuring.retain(|waiting| *waiting != question);
+        self.asked.retain(|waiting| *waiting != question);
         let answer = answer.map_err(|failure| failure.message);
         turn.out.push(Effect::Answer { question, answer });
     }
@@ -2239,9 +2248,9 @@ impl Session {
         self.surfaces.left(out);
     }
 
-    /// Nobody hears any more what came of a change of the setup.
+    /// Nobody hears any more what came of them.
     fn answer_none(&mut self, out: &mut Out) {
-        for question in mem::take(&mut self.configuring) {
+        for question in mem::take(&mut self.asked) {
             let answer = Err(NOT_CONNECTED.to_owned());
             out.push(Effect::Answer { question, answer });
         }

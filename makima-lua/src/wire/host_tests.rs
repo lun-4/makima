@@ -125,7 +125,11 @@ fn session_opens_runs_closes_and_opens_again_by_id(wire: bool) {
     client.port.activate_session(id.to_string());
     poll_until("the agents run", || client.runs(id).then_some(()));
 
-    session.set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None);
+    session.tell(
+        session
+            .calls()
+            .set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None),
+    );
     client.close(id, CloseReason::Parked).unwrap();
 
     assert!(is_free(&client.worker.storage, id));
@@ -252,7 +256,9 @@ fn session_opened_in_its_own_place_goes_on_as_it_is() {
     let after = client.open(in_its_place).unwrap();
 
     assert_eq!(after.root, before.root);
-    session.set_title(TITLE.into()).unwrap();
+    session
+        .told(session.calls().set_title(TITLE.into()))
+        .unwrap();
     session.sync().recv_timeout(HANG_GUARD).unwrap();
     assert_eq!(session.projection().unwrap().title(), TITLE);
 }
@@ -284,7 +290,11 @@ fn sessions_of_a_vanished_client_are_saved_and_released() {
     client.open(stored(id)).unwrap();
     client.port.activate_session(id.to_string());
     let session = client.subscribe(id).unwrap();
-    session.set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None);
+    session.tell(
+        session
+            .calls()
+            .set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None),
+    );
 
     drop(client.loopback.take());
 
@@ -300,7 +310,11 @@ fn shutdown_answers_once_everything_is_saved(wire: bool) {
     let id = client.saved();
     client.open(stored(id)).unwrap();
     let session = client.subscribe(id).unwrap();
-    session.set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None);
+    session.tell(
+        session
+            .calls()
+            .set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None),
+    );
 
     let report = block_on_bounded(client.port.shutdown()).unwrap();
 

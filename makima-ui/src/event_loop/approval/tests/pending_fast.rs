@@ -13,7 +13,7 @@ use super::options::{apply_source_patch, assert_linked_parent, implementation_in
 use super::{
     ActorStatus, AppSession, EventLoop, Held, RootCheckpoint, Status, TARGET_MODEL, WAIT, approve,
     assert_pending_fast, capable_model, hook_root_checkpoint, next_news, preparer, pump_until,
-    seed_pending_fast, set_preparer, setup, with_event_loop,
+    seed_pending_fast, set_preparer, setup, show, with_event_loop,
 };
 
 fn set_fast_support(
@@ -112,10 +112,10 @@ fn explicit_root_approval_supersedes_saved_fast(fast_only: bool, pending: bool, 
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
         checkpoint.release();
         let committed = next_news(event_loop, index);
-        committed.result.as_ref().unwrap();
+        committed.1.as_ref().unwrap();
         assert!(!actor.effective_config().unwrap().fast);
         assert_pending_fast(event_loop, index, linked.then_some(&pending_fast_model));
-        event_loop.complete_plan_approval(index, committed);
+        show(event_loop, index, committed);
         pump_until(event_loop, |event_loop| {
             implementation_index(event_loop, source, linked).is_some_and(|implementation| {
                 let runtime = &event_loop.sessions[implementation];

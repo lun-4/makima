@@ -845,7 +845,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                     event_loop.handle_input(Event::Paste(ROOT_DRAFT.into()));
                 }
                 loop {
-                    let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
+                    let completion = next_internal(event_loop);
                     let woke = if let InternalEvent::AgentWoken { agent, result, .. } = &completion
                     {
                         assert_eq!(*agent, child);

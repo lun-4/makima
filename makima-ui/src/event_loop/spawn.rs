@@ -191,7 +191,7 @@ impl TabCtx {
         let port = &self.lua_event_handle;
         let client = port.subscribe(opened.session_id.to_string()).await?;
         let headers = if opened.resumed {
-            let headers = client.tool_headers(None).await;
+            let headers = client.carry(client.calls().tool_headers(None)).await;
             headers
                 .inspect_err(|error| warn!(%error, "tool calls are headed by their names"))
                 .unwrap_or_default()

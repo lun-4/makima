@@ -1,6 +1,7 @@
 use super::*;
 use crate::BUNDLE;
 use crate::command_runtime::CLOSED_TARGET_ERR;
+use crate::components::arg_completion::Completer;
 use crate::model_id;
 use makima_lua::{CompleteParams, Loopback};
 use makima_providers::test_util::offline_models;
@@ -101,10 +102,7 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
             ));
             event_loop.dispatch(0, actions);
             loop {
-                let event = event_loop
-                    .internal_rx
-                    .recv_timeout(SESSION_OP_TIMEOUT)
-                    .unwrap();
+                let event = next_internal(event_loop);
                 if let InternalEvent::SessionOp { result, .. } = &event {
                     assert!(result.is_err());
                     event_loop.handle_internal(event);
@@ -449,16 +447,11 @@ fn focused_operations_reject_foreign_and_closed_targets() {
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let client = event_loop.sessions[0].handles.events.clone();
         let refuses = |agent| {
-            let change = client.configure(agent, None, ConfigureChange::ToggleWorkflow);
-            assert!(smol::block_on(change).is_err());
-            let approval = client.approve_plan(agent, false, Default::default(), false, false);
-            loop {
-                if let Some(SessionNews::Approval(news)) = smol::block_on(client.next()) {
-                    assert_eq!(news.approval, approval);
-                    assert!(news.result.is_err());
-                    return;
-                }
-            }
+            let calls = client.calls();
+            let change = calls.configure(agent, None, ConfigureChange::ToggleWorkflow);
+            assert!(smol::block_on(client.carry(change)).is_err());
+            let (_, approving) = calls.approve_plan(agent, false, Default::default(), false, false);
+            assert!(smol::block_on(client.carry(approving)).is_err());
         };
         refuses(foreign_root);
         manager.actor(root).unwrap().close();
@@ -503,13 +496,14 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
             panic!("models request failed");
         };
         assert_eq!(&*listed, [model_id(ALLOWED)]);
-        let complete = |event_loop: &EventLoop<'_>, idx: usize| {
-            let events = &event_loop.sessions[idx].handles.events;
-            let updates = events.complete(CompleteParams {
+        let complete = |event_loop: &mut EventLoop<'_>, idx: usize| {
+            let root = event_loop.sessions[idx].handles.manager_and_root().1;
+            let app = &mut event_loop.sessions[idx].app;
+            let updates = app.desk().unwrap().ask(CompleteParams {
                 session_id: String::new(),
                 completion: 1,
                 question: 1,
-                agent: Some(event_loop.sessions[idx].handles.manager_and_root().1),
+                agent: Some(root),
                 name: "/model".into(),
                 arguments: String::new(),
                 argument: String::new(),
@@ -518,7 +512,8 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
                 mode: String::new(),
             });
             loop {
-                match events.poll_completion(&updates) {
+                app.hear_lines();
+                match updates.try_recv() {
                     Ok(update) if update.finished => {
                         break update
                             .items
@@ -1042,10 +1037,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                     && !selection.has_option_overrides())
         );
         event_loop.dispatch(0, actions);
-        let completion = event_loop
-            .internal_rx
-            .recv_timeout(SESSION_OP_TIMEOUT)
-            .unwrap();
+        let completion = next_internal(event_loop);
         assert!(
             matches!(&completion, InternalEvent::SessionOp { result, .. } if result.is_err() == close_child),
             "{:?}",

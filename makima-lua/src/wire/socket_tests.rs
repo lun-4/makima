@@ -1175,15 +1175,20 @@ fn a_change_made_while_the_passage_is_lost_fails() {
         Frontend::through_within(Arc::clone(&tunnel) as _, None, WireLimits::default()).unwrap();
     let id = sessions.open(&phone);
     let client = follow(&phone, &id.to_string());
-    client.set_title(BEFORE.into()).unwrap();
+    client
+        .told(client.calls().set_title(BEFORE.into()))
+        .unwrap();
 
     let dials = tunnel.dials();
     cable.cut();
     tunnel.wait_dialed(dials);
-    let gone = || Err(Unanswered::Refused(WORKER_GONE.into()));
-    assert_eq!(client.set_title(AFTER.into()), gone());
+    let gone = || Err(WORKER_GONE.into());
+    assert_eq!(client.told(client.calls().set_title(AFTER.into())), gone());
     let model = ModelId::new("test", "model");
-    assert_eq!(client.assign_tier(model, ModelTier::Strong, true), gone());
+    assert_eq!(
+        client.told(client.calls().assign_tier(model, ModelTier::Strong, true)),
+        gone()
+    );
 
     cable.plug_in();
     wait_back(&client);
@@ -1267,7 +1272,11 @@ fn what_is_too_large_to_send_fails_alone() {
     let root = client.projection().unwrap().root_agent_id().unwrap();
     let text = "x".repeat(BIG_NOTICE);
 
-    client.set_draft(MakimaId::generate(), None, Some(text.clone()), None);
+    client.tell(
+        client
+            .calls()
+            .set_draft(MakimaId::generate(), None, Some(text.clone()), None),
+    );
     let large = Prompt {
         text,
         ..prompt(root)
@@ -1276,7 +1285,7 @@ fn what_is_too_large_to_send_fails_alone() {
         panic!("expected a refusal");
     };
     assert!(error.contains(TOO_LARGE), "{error}");
-    client.set_title(AFTER.into()).unwrap();
+    client.told(client.calls().set_title(AFTER.into())).unwrap();
     assert_eq!(tunnel.dials(), 1, "the line went out");
 }
 
