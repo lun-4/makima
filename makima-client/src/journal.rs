@@ -182,8 +182,11 @@ pub(crate) struct Config {
 /// What records did, besides new items at the end.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct Change {
-    /// Agents whose live text is over: it is in a record now, or was taken back.
+    /// Agents whose answer is in a record now, so its live text is over.
     pub(crate) spoke: Vec<String>,
+    /// Agents whose conversation is another one now, after a compaction or going back. Their live text
+    /// is over too.
+    pub(crate) turned: Vec<String>,
     /// Agents that got a message. What they write from now on begins after it.
     pub(crate) heard: Vec<String>,
     /// Calls that are not as they were.
@@ -681,7 +684,8 @@ impl Journal {
                     for (id, message) in anew {
                         self.say(&agent, Some(id), message, change);
                     }
-                    change.spoke.push(agent);
+                    change.spoke.retain(|spoke| *spoke != agent);
+                    change.turned.push(agent);
                     return;
                 }
                 let row = match self.has_milestones {
@@ -703,7 +707,7 @@ impl Journal {
                 for (id, is_asked) in ids.into_iter().zip(roles) {
                     conversation.add(Some(id), Vec::new()).is_asked = is_asked;
                 }
-                change.spoke.push(agent);
+                change.turned.push(agent);
             }
             Record::Fork {
                 agent,
@@ -727,7 +731,7 @@ impl Journal {
                 });
                 conversation.add(Some(note_id), told.unwrap_or_default());
                 change.kept.push((agent.clone(), kept));
-                change.spoke.push(agent);
+                change.turned.push(agent);
             }
             Record::Post { posted } => {
                 let agent = self.speaker(posted.agent);
