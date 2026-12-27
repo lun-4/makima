@@ -769,7 +769,8 @@ fn asks(event_loop: &mut EventLoop<'_>, question: AskedFor) {
         subagent: None,
         question,
     };
-    event_loop.handle_ask(0, AskNews::Asked(Box::new(asked)));
+    let app = &mut event_loop.sessions[0].app;
+    app.update(Msg::Ask(AskNews::Asked(Box::new(asked))));
 }
 
 /// The form of the `question` tool is not a window.

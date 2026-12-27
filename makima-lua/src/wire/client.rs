@@ -882,6 +882,12 @@ impl Client {
             }
             Message::Request(request) => {
                 let id = request.id.clone();
+                let session = named_session(&request.params);
+                let session = session.filter(|_| is_passed(&request.method));
+                if let Some((_, receiver)) = session.and_then(|session| self.sessions.get(session))
+                {
+                    receiver.pass(line);
+                }
                 match self.on_request(request).await {
                     Err(error) => {
                         tracing::warn!(%error, "refused what the worker asked");

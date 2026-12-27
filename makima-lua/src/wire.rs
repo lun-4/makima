@@ -75,7 +75,7 @@ use serde::Serialize;
 
 use crate::session_host::{SHUTDOWN_LIMIT, SessionHost};
 use crate::{CommandMenuReader, EventHandle, PluginHost, ToastReader, UiAction};
-pub use asks::{AskAnswer, AskNews, Asked, AskedFor};
+pub use asks::{AskAnswer, AskNews, Asked, AskedFor, asked};
 pub use call::{BodySink, RestoreBatch, ToolClickRequest};
 use client::Client;
 pub use config::{ShownConfig, ShownModel};

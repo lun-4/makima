@@ -2077,10 +2077,12 @@ fn ask(app: &mut App, event: AgentEvent, subagent: Option<SubagentInfo>) -> Vec<
 fn deliver_news(app: &mut App) -> Vec<Action> {
     let session = app.queue.session().cloned().unwrap();
     let mut actions = Vec::new();
-    while let Some(news) = session.try_next() {
-        app.hear(&session, news, &mut actions);
+    loop {
+        app.hear_all(&session, &mut actions);
+        if !app.hear_lines() {
+            return actions;
+        }
     }
-    actions
 }
 
 fn streaming_app_with_history() -> App {
@@ -2810,7 +2812,7 @@ impl App {
             SessionNews::Dropped(prompt) => panic!("nobody sends typed prompts: {prompt:?}"),
             SessionNews::Root(event) => self.handle_actor_event(*event),
             SessionNews::Resumed(running) => self.resume_session(*running),
-            SessionNews::Ask(news) => actions.extend(self.update(Msg::Ask(news))),
+            SessionNews::Ask(_) => {}
             SessionNews::Approval(news) => panic!("only the event loop approves plans: {news:?}"),
         }
     }

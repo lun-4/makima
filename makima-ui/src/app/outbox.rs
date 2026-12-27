@@ -10,15 +10,16 @@ use std::time::Instant;
 
 use makima_client::{
     Around, Composer, Departed, Effect, FieldNews, Message, Notice as Told, Out, Picture, Raw,
-    Screen, Session, Time, Turn, Unsettled, Whereabouts, Why, Word,
+    Screen, Session, Time, Turn, Unsettled, Whereabouts, Why, Word, ask_named,
 };
 use makima_domain::id::AgentId;
-use makima_lua::{Passed, SessionClient, WORKER_GONE};
+use makima_lua::{AnswerKey, AskAnswer, AskNews, Passed, SessionClient, WORKER_GONE, asked};
 use makima_providers::{ImageMediaType, ImageSource};
+use serde_json::Value;
 
 use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
 use super::shell::ShellEvent;
-use super::{App, Notice};
+use super::{App, Msg, Notice};
 use crate::components::Status;
 use crate::components::input::Submission;
 
@@ -71,6 +72,8 @@ pub(super) struct Outbox {
     shown: Option<u64>,
     /// The images of messages that are on their way, by the numbers of those.
     images: HashMap<u64, Vec<ImageSource>>,
+    /// What the agents ask, and what became of that. It is shown when no key is being handled.
+    asks: Vec<AskNews>,
 }
 
 impl Outbox {
@@ -83,9 +86,8 @@ impl Outbox {
             themes: Vec::new(),
             own_menus: Vec::new(),
         };
-        let mut session = Session::new(session_id, &screen).without_fields();
-        session.joins(lines.last_id());
-        Self {
+        let session = Session::new(session_id, &screen).without_fields();
+        let mut outbox = Self {
             lines,
             session,
             out: Out::default(),
@@ -95,7 +97,16 @@ impl Outbox {
             last_number: 0,
             shown: None,
             images: HashMap::new(),
-        }
+            asks: Vec::new(),
+        };
+        outbox.joins();
+        outbox.flush();
+        outbox
+    }
+
+    fn joins(&mut self) {
+        let last_id = self.lines.last_id();
+        self.act(|session, turn, _| session.joins(turn, last_id));
     }
 
     fn act<T>(&mut self, act: impl FnOnce(&mut Session, &mut Turn<'_>, &mut Composer) -> T) -> T {
@@ -132,7 +143,7 @@ impl Outbox {
             Passed::Lost => self.let_go(),
             Passed::Back(link) => {
                 self.link = link;
-                self.session.joins(self.lines.last_id());
+                self.joins();
             }
         }
         self.flush();
@@ -226,6 +237,19 @@ fn typed_of(message: Message) -> Submission {
     }
 }
 
+fn json(raw: &Raw) -> Value {
+    serde_json::from_str(raw.text()).unwrap_or_default()
+}
+
+/// The two ids that [`ask_named`] puts together.
+fn key_of(ask: &str) -> Option<AnswerKey> {
+    let (agent, ask) = ask.split_once(' ')?;
+    Some(AnswerKey {
+        agent_id: agent.parse().ok()?,
+        ask_id: ask.parse().ok()?,
+    })
+}
+
 /// The name of an agent in lines.
 fn agent_of(agent: &str) -> Option<AgentId> {
     agent.parse().ok()
@@ -241,7 +265,7 @@ impl App {
         Submission { text, images }: Submission,
         is_plain: bool,
     ) -> Result<(), String> {
-        self.hear_lines();
+        self.follow_lines();
         let Some(outbox) = self.outbox() else {
             return Err(super::CLOSED_AGENT_ERR.to_owned());
         };
@@ -299,7 +323,7 @@ impl App {
     /// Takes the entry {id} out of the queue of {agent}. One that is to be edited is kept as the draft
     /// before that, as it is nowhere else once the worker let go of it.
     pub(super) fn take_out(&mut self, agent: AgentId, id: &str, is_edited: bool) {
-        self.hear_lines();
+        self.follow_lines();
         let Some(outbox) = self.outbox() else {
             return;
         };
@@ -318,7 +342,7 @@ impl App {
 
     /// Stops {agent}, and tells whether the worker did or still may.
     pub(super) fn stop_agent(&mut self, agent: AgentId) -> bool {
-        self.hear_lines();
+        self.follow_lines();
         let Some(outbox) = self.outbox() else {
             return false;
         };
@@ -351,10 +375,40 @@ impl App {
             outbox.hear(passed);
         }
         self.follow_outbox();
+        self.show_asks();
     }
 
-    /// Goes on with all that the worker said, and tells whether it said anything.
+    /// Goes on with all that the worker said, and tells whether there was anything.
     pub(crate) fn hear_lines(&mut self) -> bool {
+        let is_news = self.follow_lines();
+        self.show_asks() || is_news
+    }
+
+    fn show_asks(&mut self) -> bool {
+        let outbox = self.queue.outbox.as_mut();
+        let asks = outbox.map_or_else(Vec::new, |outbox| mem::take(&mut outbox.asks));
+        let has_asks = !asks.is_empty();
+        for news in asks {
+            let actions = self.update(Msg::Ask(news));
+            debug_assert!(actions.is_empty(), "an ask leaves the loop nothing to do");
+        }
+        has_asks
+    }
+
+    /// Answers without waiting for anything. Nothing happens when it is over.
+    pub(super) fn answer(&mut self, ask: AnswerKey, answer: AskAnswer) {
+        let ask = ask_named(&ask.agent_id.to_string(), &ask.ask_id.to_string());
+        self.answer_named(&ask, answer);
+    }
+
+    fn answer_named(&mut self, ask: &str, answer: AskAnswer) {
+        if let Some(outbox) = self.outbox() {
+            outbox.act(|session, turn, _| session.answer(turn, ask, answer.into_result()));
+            outbox.flush();
+        }
+    }
+
+    pub(super) fn follow_lines(&mut self) -> bool {
         let is_news = self.outbox().is_some_and(Outbox::hear_all);
         if is_news {
             self.follow_outbox();
@@ -406,6 +460,25 @@ impl App {
                         .show_user_message(text, images.unwrap_or_default());
                 }
                 FieldNews::Admitted { .. } => {}
+                FieldNews::Asked { id, method, params } => {
+                    match asked(&method, json(&params)) {
+                        Ok(asked) => self.ask_news(AskNews::Asked(Box::new(asked))),
+                        // Another client may know what to do with it.
+                        Err(error) => {
+                            tracing::warn!(%error, id, "an ask is not shown");
+                            self.answer_named(&id, AskAnswer::Unshowable(error.to_string()));
+                        }
+                    }
+                }
+                FieldNews::Answered { params } => match serde_json::from_str(params.text()) {
+                    Ok(answered) => self.ask_news(AskNews::Answered(answered)),
+                    Err(error) => tracing::warn!(%error, "it is unknown who answered"),
+                },
+                FieldNews::Withdrawn { id } => {
+                    if let Some(key) = key_of(&id) {
+                        self.ask_news(AskNews::Withdrawn(key));
+                    }
+                }
                 FieldNews::Ran { outcome } => match serde_json::from_str(outcome.text()) {
                     Ok(outcome) => self.show_command_outcome(Ok(outcome)),
                     Err(error) => tracing::warn!(%error, "the end of a command is unknown"),
@@ -432,6 +505,12 @@ impl App {
                     is_error: true,
                 }),
             }
+        }
+    }
+
+    fn ask_news(&mut self, news: AskNews) {
+        if let Some(outbox) = &mut self.queue.outbox {
+            outbox.asks.push(news);
         }
     }
 
@@ -491,7 +570,7 @@ impl App {
     /// Nobody waits for an answer any more. Puts what never reached the worker back in front of what is
     /// typed, and hands out what may have.
     pub(super) fn take_back_sent(&mut self) -> Vec<Sent> {
-        self.hear_lines();
+        self.follow_lines();
         let sent = self.drafts.departed().to_vec();
         if let Some(outbox) = self.outbox() {
             outbox.act(|session, turn, composer| session.forgets(turn, composer));

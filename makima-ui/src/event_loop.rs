@@ -13,7 +13,7 @@ use makima_agent::journal::SessionJournalSnapshot;
 use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, reopen};
-use makima_lua::{AskNews, OpenSession, SessionsElsewhere, ToastEvent};
+use makima_lua::{OpenSession, SessionsElsewhere, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
@@ -648,7 +648,6 @@ impl<'t> EventLoop<'t> {
     fn handle_wake(&mut self, wake: Wake) -> Result<()> {
         match &wake {
             Wake::Agent(index, _)
-            | Wake::Ask(index, _)
             | Wake::Approval(index, _)
             | Wake::Command(index, _)
             | Wake::Line(index, _)
@@ -674,7 +673,6 @@ impl<'t> EventLoop<'t> {
                 app.take_late_answers();
                 self.handle_agent(i, envelope);
             }
-            Wake::Ask(i, news) => self.handle_ask(i, news),
             Wake::Approval(i, news) => self.complete_plan_approval(i, news),
             Wake::Actor(i, event) => self.sessions[i].app.handle_actor_event(*event),
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
@@ -732,6 +730,9 @@ impl<'t> EventLoop<'t> {
             let mut runtime_dirty = Dirty::from(rt.follow_end());
             runtime_dirty |= Dirty::from(rt.app.hear_lines());
             runtime_dirty |= Dirty::from(rt.app.take_late_answers());
+            if rt.app.take_pending_bell() {
+                terminal::ring_bell();
+            }
             if rt.follow_worker() {
                 runtime_dirty = Dirty::YES;
                 lost.push((i, rt.app.title()));
@@ -796,14 +797,6 @@ impl<'t> EventLoop<'t> {
         if let Some(message) = completed {
             app.complete_partly_seen(&message);
         }
-        self.dispatch(idx, actions);
-        if self.sessions[idx].app.take_pending_bell() {
-            terminal::ring_bell();
-        }
-    }
-
-    fn handle_ask(&mut self, idx: usize, news: AskNews) {
-        let actions = self.sessions[idx].app.update(Msg::Ask(news));
         self.dispatch(idx, actions);
         if self.sessions[idx].app.take_pending_bell() {
             terminal::ring_bell();

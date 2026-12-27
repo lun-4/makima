@@ -1,13 +1,22 @@
-//! What a session's client gets of the lines as they are. It follows its messages and the queue by
-//! them, with requests of its own over the connection that all sessions of the worker share.
+//! What a session's client gets of the lines as they are. It follows its messages, the queue and what
+//! the agents ask by them, with requests of its own over the connection that all sessions of the worker share.
 
-use makima_protocol::method::{SESSION_ADMITTED, SESSION_CANCELLED, SESSION_INPUT, SHELL_NEWS};
+use makima_protocol::acp::SESSION_REQUEST_PERMISSION;
+use makima_protocol::method::{
+    ANSWERED, ASK_WITHDRAWN, AUTH_REQUIRED, QUESTION, SESSION_ADMITTED, SESSION_CANCELLED,
+    SESSION_INPUT, SHELL_NEWS,
+};
 use makima_protocol::rpc::RequestId;
 
 /// Each subscription has the ids up to the next multiple. Those below the first one are of the
 /// connection itself.
 const IDS_EACH: u64 = 1 << 32;
-const PASSED: [&str; 4] = [
+const PASSED: [&str; 9] = [
+    SESSION_REQUEST_PERMISSION,
+    QUESTION,
+    AUTH_REQUIRED,
+    ANSWERED,
+    ASK_WITHDRAWN,
     SESSION_ADMITTED,
     SESSION_CANCELLED,
     SESSION_INPUT,

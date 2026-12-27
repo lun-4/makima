@@ -92,6 +92,7 @@ const READ_AT_ONCE: usize = 100;
 /// A message joins the turn that runs.
 const JOIN: &str = "join";
 const USER: &str = "user";
+const ANSWERED_ON: &str = "answered on";
 const CLOSED_THERE: &str = "Another client closed this {it}";
 const OPENING: &str = "The {it} is still being opened";
 const READ_ONLY: &str = "The folder of this {it} is gone, so nothing can run there";
@@ -681,10 +682,12 @@ impl Session {
 
     /// The holder follows the session already, over a connection that has other things on it too. It
     /// brings what is about the session from here on, and answers with a number above `last_id`.
-    pub fn joins(&mut self, last_id: i64) {
+    pub fn joins(&mut self, turn: &mut Turn<'_>, last_id: i64) {
         self.connection = Some(Connection::after(last_id));
         self.step = Step::Ready;
         self.lost = None;
+        let sync = Call::new(SESSION_SYNC, &self.session());
+        self.ask(turn, &sync, About::Asked);
     }
 
     /// Whether agents wait for the user from here on, also over the next link. It can be said before
@@ -983,13 +986,23 @@ impl Session {
                 }
             }
             ANSWERED => {
-                if let Some(over) = read::<AskOver>(out, method, params) {
-                    self.asks.answered(out, &over);
+                if let Some(over) = read::<AskOver>(out, method, params)
+                    && self.asks.is_over(&over).is_some()
+                {
+                    if self.has_fields {
+                        let params = params.clone();
+                        return out.field_news(FieldNews::Answered { params });
+                    }
+                    let client = over.client.as_deref().unwrap_or_default();
+                    out.notice(format!("{ANSWERED_ON} {client}"), false);
                 }
             }
             ASK_WITHDRAWN => {
-                if let Some(over) = read(out, method, params) {
-                    self.asks.withdrawn(&over);
+                if let Some(over) = read(out, method, params)
+                    && let Some(id) = self.asks.is_over(&over)
+                    && self.has_fields
+                {
+                    out.field_news(FieldNews::Withdrawn { id });
                 }
             }
             TOOL_BUF => {
@@ -1066,7 +1079,7 @@ impl Session {
                 Todo::SaveLate { call, id, text } => {
                     self.ask(turn, &call, About::SavedLate(id, text));
                 }
-                Todo::Reply(reply) => self.answer(turn, &reply),
+                Todo::Reply(reply) => self.replies(turn, &reply),
                 Todo::Refuse {
                     request,
                     code,
@@ -1254,8 +1267,15 @@ impl Session {
         let Some(ask) = asks::ask(turn.out, method, params, machine) else {
             return self.refuse(turn, id);
         };
+        if self.has_fields && !self.asks.knows(&ask) {
+            turn.out.field_news(FieldNews::Asked {
+                id: asks::id(&ask).to_owned(),
+                method: method.clone(),
+                params: params.clone(),
+            });
+        }
         if let Some(reply) = self.asks.asked(id.clone(), ask) {
-            self.answer(turn, &reply);
+            self.replies(turn, &reply);
         }
     }
 
@@ -1271,7 +1291,26 @@ impl Session {
         });
     }
 
-    fn answer(&self, turn: &mut Turn<'_>, asks::Reply { request, result }: &asks::Reply) {
+    /// To something that was [asked](FieldNews::Asked): the result, in JSON, or why it cannot be shown,
+    /// with a code. The first answer of the user counts.
+    pub fn answer(
+        &mut self,
+        turn: &mut Turn<'_>,
+        ask: &str,
+        answer: Result<String, (i64, String)>,
+    ) {
+        match self.asks.answer_as(ask, answer) {
+            Some(asks::Answer::Given(reply)) => self.replies(turn, &reply),
+            Some(asks::Answer::Refused {
+                request,
+                code,
+                reason,
+            }) => self.reply(turn, &request, &Reply::Refusal(code, reason)),
+            None => {}
+        }
+    }
+
+    fn replies(&self, turn: &mut Turn<'_>, asks::Reply { request, result }: &asks::Reply) {
         self.write(turn, || answer(request, result));
     }
 
@@ -1296,7 +1335,12 @@ impl Session {
             (About::Subscribe, Err(failure)) => {
                 self.give_up(turn, composer, failure.message);
             }
-            (About::Asked, Ok(_)) => self.asks.synced(),
+            (About::Asked, Ok(_)) => {
+                let settled = self.asks.synced().into_iter();
+                for id in settled.filter(|_| self.has_fields) {
+                    turn.out.field_news(FieldNews::Withdrawn { id });
+                }
+            }
             (About::Expand { agent }, answer) => {
                 let Some(message) = self.queue.answered(request) else {
                     return;
@@ -1741,7 +1785,7 @@ impl Session {
 
     fn answer_all(&self, turn: &mut Turn<'_>, reply: Option<asks::Reply>) {
         if let Some(reply) = reply {
-            self.answer(turn, &reply);
+            self.replies(turn, &reply);
         }
     }
 

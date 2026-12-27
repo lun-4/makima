@@ -1260,12 +1260,6 @@ impl App {
         actions
     }
 
-    fn answer(&self, ask: AnswerKey, answer: AskAnswer) {
-        if let Some(session) = self.queue.session() {
-            session.answer(ask, answer);
-        }
-    }
-
     /// Whether the agent in front has to be woken before it takes anything.
     fn waits_to_wake(&self) -> bool {
         self.focused_input()

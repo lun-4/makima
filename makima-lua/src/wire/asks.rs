@@ -30,7 +30,7 @@ use makima_protocol::rpc::{
     CodecError, INVALID_PARAMS, Message, Request, RequestId, Response, RpcError,
 };
 use serde::de::Error as _;
-use serde_json::{Error, Value};
+use serde_json::{Error, Value, json};
 
 use super::convert::ask::{OPTIONS, agent_key, permission_answer, permission_result, wire_key};
 use super::convert::event::{subagent_info, wire_subagent};
@@ -579,6 +579,17 @@ impl AskAnswer {
             Self::Unshowable(error) => encode_error(id, RpcError::new(UNSHOWABLE_CODE, error)),
         }
     }
+
+    /// The result in JSON, or the code and the text of an error.
+    pub fn into_result(self) -> Result<String, (i64, String)> {
+        let result = match self {
+            Self::Permission(answer) => json!(permission_result(answer)),
+            Self::Answers(answer) => json!(QuestionResult { answer }),
+            Self::LoggedIn => Value::Null,
+            Self::Unshowable(error) => return Err((UNSHOWABLE_CODE, error)),
+        };
+        Ok(result.to_string())
+    }
 }
 
 pub(super) fn is_ask(method: &str) -> bool {
@@ -595,7 +606,7 @@ fn frontend_error(error: RpcError) -> CommandError {
 }
 
 /// What a request that [`is_ask`] asks the user.
-pub(super) fn asked(method: &str, params: Value) -> Result<Asked, CodecError> {
+pub fn asked(method: &str, params: Value) -> Result<Asked, CodecError> {
     let (key, subagent, question) = match method {
         SESSION_REQUEST_PERMISSION => {
             let PermissionMeta {

@@ -290,7 +290,7 @@ impl App {
             return Vec::new();
         }
         self.take_late_answers();
-        self.hear_lines();
+        self.follow_lines();
         let _ = self.poll_image_paste();
         self.attach_parked_images();
         let departed = self.drafts.departed();

@@ -56,6 +56,16 @@ pub(crate) struct Reply {
     pub(crate) result: String,
 }
 
+/// What a holder says to the worker that reads asks itself.
+pub(crate) enum Answer {
+    Given(Reply),
+    Refused {
+        request: Raw,
+        code: i64,
+        reason: String,
+    },
+}
+
 struct Waiting {
     ask: Ask,
     /// On this link. Absent while the worker did not ask on it.
@@ -85,10 +95,16 @@ enum Chosen {
 }
 
 fn key(AnswerKey { agent_id, ask_id }: &AnswerKey) -> String {
-    format!("{agent_id}{BETWEEN_IDS}{ask_id}")
+    ask_named(agent_id, ask_id)
 }
 
-fn id(ask: &Ask) -> &str {
+/// The id of what this agent asks, by the two that the worker gives it.
+#[must_use]
+pub fn ask_named(agent: &str, ask: &str) -> String {
+    format!("{agent}{BETWEEN_IDS}{ask}")
+}
+
+pub(crate) fn id(ask: &Ask) -> &str {
     match ask {
         Ask::Permission { id, .. } | Ask::Question { id, .. } | Ask::Other { id, .. } => id,
     }
@@ -256,6 +272,32 @@ impl Asks {
         self.answer_with(ask, is_it, json(&QuestionAnswer { answer }))
     }
 
+    /// As a holder answers that reads what the worker asks itself. It forgets what it cannot show, as
+    /// another client may.
+    pub(crate) fn answer_as(
+        &mut self,
+        ask: &str,
+        answer: Result<String, (i64, String)>,
+    ) -> Option<Answer> {
+        match answer {
+            Ok(result) => self.answer_with(ask, |_| true, result).map(Answer::Given),
+            Err((code, reason)) => {
+                let place = self.waiting.iter().position(|it| id(&it.ask) == ask)?;
+                let request = self.waiting.remove(place).request?;
+                Some(Answer::Refused {
+                    request,
+                    code,
+                    reason,
+                })
+            }
+        }
+    }
+
+    /// Whether the user can still answer it, or did.
+    pub(crate) fn knows(&self, ask: &Ask) -> bool {
+        self.waiting.iter().any(|it| id(&it.ask) == id(ask))
+    }
+
     /// The agent that asks it.
     pub(crate) fn asker(&self, ask: &str) -> Option<&str> {
         let mut open = self.waiting.iter().filter(|it| it.answer.is_none());
@@ -292,22 +334,10 @@ impl Asks {
         Some(Reply { request, result })
     }
 
-    /// `ANSWERED` by another client.
-    pub(crate) fn answered(&mut self, out: &mut Out, AskOver { ask, client }: &AskOver) {
-        if self.drop(ask) {
-            let client = client.as_deref().unwrap_or_default();
-            out.notice(format!("answered on {client}"), false);
-        }
-    }
-
-    /// `ASK_WITHDRAWN`.
-    pub(crate) fn withdrawn(&mut self, AskOver { ask, .. }: &AskOver) {
-        self.drop(ask);
-    }
-
-    fn drop(&mut self, ask: &AnswerKey) -> bool {
+    /// `ANSWERED` by another client, or `ASK_WITHDRAWN`. Gives it if it was known here.
+    pub(crate) fn is_over(&mut self, AskOver { ask, .. }: &AskOver) -> Option<String> {
         let ask = key(ask);
-        self.keep(|waiting| id(&waiting.ask) != ask)
+        self.keep(|waiting| id(&waiting.ask) != ask).then_some(ask)
     }
 
     /// Whether any went.
@@ -327,9 +357,13 @@ impl Asks {
     }
 
     /// The worker answered the `SESSION_SYNC` behind the subscription, so it asked all there is. The
-    /// others were settled meanwhile.
-    pub(crate) fn synced(&mut self) {
+    /// others were settled meanwhile. Gives those of them that are still on screen.
+    pub(crate) fn synced(&mut self) -> Vec<String> {
+        let settled = self.waiting.iter().filter(|it| it.request.is_none());
+        let open = settled.filter(|it| it.answer.is_none());
+        let open = open.map(|it| id(&it.ask).to_owned()).collect();
         self.keep(|waiting| waiting.request.is_some());
+        open
     }
 
     /// There is no worker any more.
@@ -362,7 +396,6 @@ mod tests {
 
     const DESK: &str = "desk";
     const LAPTOP: &str = "laptop";
-    const NOTICE: &str = "answered on laptop";
 
     fn raw(value: &Value) -> Raw {
         from_str(&value.to_string()).unwrap()
@@ -557,21 +590,33 @@ mod tests {
         assert_eq!(shown(&mut asks), Some(vec![id_of(2)]));
     }
 
-    #[test_case(true ; "answered_elsewhere")]
-    #[test_case(false ; "withdrawn")]
-    fn an_ask_goes(is_answered: bool) {
+    #[test_case(Some(LAPTOP) ; "answered_elsewhere")]
+    #[test_case(None ; "withdrawn")]
+    fn an_ask_goes_once(client: Option<&str>) {
         let mut asks = asks([1]);
-        let mut out = Out::default();
-        for _ in 0..2 {
-            if is_answered {
-                asks.answered(&mut out, &over(1, Some(LAPTOP)));
-            } else {
-                asks.withdrawn(&over(1, None));
-            }
-        }
+        assert_eq!(asks.is_over(&over(1, client)), Some(id_of(1)));
+        assert_eq!(asks.is_over(&over(1, client)), None);
         assert_eq!(shown(&mut asks), Some(Vec::new()));
-        let notices = out.take_notices().into_iter().map(|notice| notice.text);
-        let expected = is_answered.then(|| NOTICE.to_owned());
-        assert_eq!(notices.collect::<Vec<_>>(), Vec::from_iter(expected));
+    }
+
+    #[test]
+    fn an_ask_that_cannot_be_shown_is_refused_and_asked_anew() {
+        const REASON: &str = "no such question";
+        let mut asks = asks([1]);
+        let refusal = Err((1, REASON.to_owned()));
+        let refused = asks.answer_as(&id_of(1), refusal.clone());
+        assert!(matches!(refused, Some(Answer::Refused { reason, .. }) if reason == REASON));
+        assert!(asks.answer_as(&id_of(1), refusal).is_none());
+        assert!(!asks.knows(&permission(1, &[])));
+    }
+
+    /// Of a holder that shows asks itself.
+    #[test]
+    fn only_what_is_still_open_is_told_to_be_settled() {
+        let mut asks = asks([1, 2, 3]);
+        asks.answer_as(&id_of(1), Ok(json!(null).to_string()));
+        asks.lost();
+        asks.asked(raw(&json!(9)), permission(3, &[]));
+        assert_eq!(asks.synced(), [id_of(2)]);
     }
 }

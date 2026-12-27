@@ -57,6 +57,18 @@ pub enum FieldNews {
         presentation: u64,
         is_starting: bool,
     },
+    /// An agent asks this, in the shape of the request of the worker. The holder
+    /// [answers](crate::Session::answer) it by its id.
+    Asked {
+        id: String,
+        method: String,
+        params: Raw,
+    },
+    /// Another client answered it, also if this one did too late. As a
+    /// `makima_protocol::ask::Answered`.
+    Answered { params: Raw },
+    /// Nobody waits for an answer any more.
+    Withdrawn { id: String },
     /// What came of a command, as a `makima_protocol::command::CommandOutcome`.
     Ran { outcome: Raw },
     /// The user stopped the agent. What it did up to this presentation is over.

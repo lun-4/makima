@@ -66,6 +66,9 @@ impl DirectSession {
                 self.receiver.pass(line);
             }
             Message::Request(request) => {
+                if is_passed(&request.method) {
+                    self.receiver.pass(line);
+                }
                 let id = request.id.clone();
                 if let Err(error) = self.receiver.asked(request) {
                     self.respond(&encode_error(id, error)?)?;
@@ -98,6 +101,10 @@ impl DirectSession {
         match outward {
             Outward::Call(call) => self.call(call),
             Outward::Line(line) => match Message::decode(line.trim_end())? {
+                Message::Response(response) => {
+                    self.hub.respond(self.client, response);
+                    Ok(())
+                }
                 Message::Request(request) if request.method == REFERENCES_EXPAND => {
                     self.expand(request)
                 }
