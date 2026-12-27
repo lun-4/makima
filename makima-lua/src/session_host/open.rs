@@ -331,6 +331,11 @@ impl SessionHost {
                 self.open_reset(ctx, in_place_of.ok_or(NOT_LIVE_ERR)?)
             }
             OpenSession::New { model, id } => {
+                // Whoever began it before may have died with its lease, saved or not.
+                if let Some(id) = &id {
+                    session_lock::await_stale(&ctx.storage, id, None)
+                        .map_err(|error| error.to_string())?;
+                }
                 let opened = match id {
                     Some(id) if was_begun(&ctx.storage, id) => {
                         let source = SessionSource::Existing(id);

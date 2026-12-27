@@ -719,6 +719,20 @@ fn a_named_session_begins_once_more_while_it_is_empty(has_content: bool) {
     assert_eq!(opened.map_err(|refusal| refusal.message), expected);
 }
 
+/// The worker of the daemon that died had claimed it, and saved nothing yet.
+#[test]
+fn a_named_session_waits_for_the_lease_of_a_worker_that_died() {
+    let fixture = Fixture::new();
+    let id = MakimaId::generate();
+    claim_as_another_process(&fixture.storage, id);
+    let new = OpenSession::New {
+        model: None,
+        id: Some(id),
+    };
+    let opened = open_as(&fixture, new, OpenReason::Startup);
+    assert_eq!(opened.map_err(|refusal| refusal.message), Ok(id));
+}
+
 /// Records a change that only a later makima knows, so the log of {id} cannot
 /// be loaded.
 fn append_unreadable_record(storage: &StateDir, id: MakimaId) {
