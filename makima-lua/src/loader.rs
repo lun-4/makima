@@ -10,7 +10,9 @@ use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::{ToolRegistry, ToolSource};
 use makima_agent::{AgentId, AgentManagerHandle, AgentRef, CancelToken};
 use makima_commands::CommandRegistry;
-use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
+use makima_config::{
+    Config, DEFAULT_BUILTINS, GatedFile, OPT_IN_BUILTINS, PluginsConfig, ProjectConfig, RawConfig,
+};
 use makima_domain::Timeouts;
 use makima_protocol::hello::ClientId;
 use makima_providers::{ModelTiers, ProviderRegistry};
@@ -340,9 +342,18 @@ impl PluginHost {
         result
     }
 
+    /// Whether {plugin} is one of makima that this build does without.
+    fn is_left_out(&self, plugin: &str) -> bool {
+        let is_known = DEFAULT_BUILTINS.contains(&plugin) || OPT_IN_BUILTINS.contains(&plugin);
+        is_known && !self.bundle.is_empty() && !self.bundle.contains(plugin)
+    }
+
     fn send_builtin_loads(&self, config: &PluginsConfig) -> Result<(), PluginError> {
         for (plugin, opts) in &config.opts {
             let keys: Vec<&str> = opts.keys().map(String::as_str).collect();
+            if self.is_left_out(plugin) {
+                continue;
+            }
             if !self.bundle.contains(plugin) {
                 return Err(PluginError::UnknownPluginOptions {
                     plugin: plugin.clone(),
@@ -359,6 +370,10 @@ impl PluginHost {
             }
         }
         for builtin in &config.names {
+            if self.is_left_out(builtin) {
+                tracing::debug!(plugin = builtin.as_str(), "not a part of this makima");
+                continue;
+            }
             if !self.bundle.contains(builtin) {
                 return Err(PluginError::UnknownPlugin {
                     plugin: builtin.clone(),

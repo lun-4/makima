@@ -97,6 +97,10 @@ tree-sitter-hcl = { workspace = true }
 tree-sitter-json = { workspace = true }
 tree-sitter-make = { workspace = true }
 
+[features]
+# `makima.session.hand_over`, for a makima that knows somebody who takes sessions.
+ukai = []
+
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 

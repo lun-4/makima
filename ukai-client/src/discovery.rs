@@ -21,7 +21,8 @@ pub const DAEMON_FILE: &str = "daemon.json";
 /// live file from a stale one better than a pid, which another process may have by now.
 pub const LOCK_FILE: &str = "daemon.lock";
 
-pub const NO_DAEMON: &str = "no ukai daemon runs on this machine; start one with `makima ukai daemon`";
+pub const NO_DAEMON: &str =
+    "no ukai daemon runs on this machine; start one with `makima ukai daemon`";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaemonFile {

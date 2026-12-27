@@ -4144,8 +4144,6 @@ name = "makima"
 version = "0.7.0"
 dependencies = [
  "async-signal",
- "async-tungstenite",
- "base64 0.22.1",
  "clap",
  "color-eyre",
  "crossterm",
@@ -4170,7 +4168,6 @@ dependencies = [
  "makima-store-remote",
  "makima-ui",
  "open",
- "qrcode",
  "serde",
  "serde_json",
  "smol",
@@ -4182,14 +4179,6 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-rust",
  "ukai-cli",
- "ukai-client",
- "ukai-daemon",
- "ukai-net",
- "ukai-phone",
- "ukai-plugins",
- "ukai-protocol",
- "ukai-store",
- "ukai-web",
  "uuid",
 ]
 
@@ -9420,6 +9409,38 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "ukai-tests"
+version = "0.7.0"
+dependencies = [
+ "async-tungstenite",
+ "base64 0.22.1",
+ "event-listener",
+ "flume 0.11.1",
+ "futures-lite",
+ "libc",
+ "makima-agent",
+ "makima-domain",
+ "makima-protocol",
+ "makima-storage",
+ "makima-store-remote",
+ "makima-ui",
+ "qrcode",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+ "test-case",
+ "ukai-client",
+ "ukai-daemon",
+ "ukai-net",
+ "ukai-phone",
+ "ukai-plugins",
+ "ukai-protocol",
+ "ukai-store",
+ "ukai-web",
 ]
 
 [[package]]

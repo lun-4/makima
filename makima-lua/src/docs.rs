@@ -152,6 +152,8 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::process::DOCS,
         &api::process::PROCESS_DOCS,
         &api::session::DOCS,
+        #[cfg(feature = "ukai")]
+        &api::handover::DOCS,
         &api::session_option::DOCS,
         &api::provider::DOCS,
         &crate::credentials::DOCS,

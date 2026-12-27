@@ -55,24 +55,13 @@ async-signal = { workspace = true }
 [features]
 default = ["ukai"]
 # ukai: threads on all your machines, and `/rc`. Without it nothing of ukai is in the program.
-ukai = ["dep:ukai-cli"]
+ukai = ["dep:ukai-cli", "makima-lua/ukai", "makima-plugins/ukai"]
 
 [dev-dependencies]
 makima-storage = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
-async-tungstenite = { workspace = true }
-base64 = { workspace = true }
-qrcode = { workspace = true }
-ukai-client = { workspace = true }
-ukai-daemon = { workspace = true }
-ukai-net = { workspace = true, features = ["test-support"] }
-ukai-phone = { workspace = true }
-ukai-plugins = { workspace = true }
-ukai-protocol = { workspace = true }
-ukai-store = { workspace = true, features = ["test-support"] }
-ukai-web = { workspace = true }
 
 [workspace]
 members = [
@@ -113,6 +102,7 @@ members = [
   "ukai-plugins",
   "ukai-protocol",
   "ukai-store",
+  "ukai-tests",
   "ukai-transfer",
   "ukai-tui",
   "ukai-web",

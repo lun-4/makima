@@ -48,7 +48,7 @@ const BLANK_NOTIFY_ERR: &str = "text must not be blank";
 const NO_PREFERENCES_ERR: &str = "print saves no preferences";
 const MISSING_THINKING: &str = "settings must name a thinking setting";
 
-async fn roundtrip(
+pub(super) async fn roundtrip(
     lua: Lua,
     tx: Option<flume::Sender<UiAction>>,
     req: SessionRequest,
@@ -92,13 +92,7 @@ struct SetTitleOpts {
     title: String,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct HandOverOpts {
-    stops_jobs: bool,
-}
-
-from_lua_serde!(HandOverOpts, ReadOpts, MessagesOpts, SetTitleOpts);
+from_lua_serde!(ReadOpts, MessagesOpts, SetTitleOpts);
 
 /// The session id an options table must name: missing or malformed is an error.
 fn required_session(raw: Option<String>) -> Result<MakimaId, String> {
@@ -450,31 +444,6 @@ async fn confirm_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<V
     Ok((Some(settings_value(&lua, thinking)?), None))
 }
 
-/// Closes the session here and has the ukai daemon of this machine open it, so
-/// that it goes on when makima exits. The tab shows it there. That happens once
-/// nothing runs in it: no turn, tool call, background job, open question or
-/// subagent. Until then the session's `daemon` view is "pending". Called again
-/// meanwhile, it calls the handover off. A notice tells how it went.
-///
-/// @param opts table? `stops_jobs` (boolean?) ends the background jobs instead of waiting for them, and calls nothing off.
-/// @return (boolean|nil, string|nil) `true` once it is under way or called off, or nil and an error, for example when the daemon has the session already.
-/// @example
-/// local ok, err = makima.session.hand_over()
-/// local ok, err = makima.session.hand_over({ stops_jobs = true })
-#[lua_fn]
-async fn hand_over(
-    lua: Lua,
-    #[ctx] tx: Option<flume::Sender<UiAction>>,
-    opts: Option<HandOverOpts>,
-) -> LuaResult<Pair<Value>> {
-    if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
-    }
-    try_pair!(crate::runtime::validate_plugin_effect(&lua));
-    let HandOverOpts { stops_jobs } = opts.unwrap_or_default();
-    roundtrip(lua, tx, SessionRequest::HandOver { stops_jobs }).await
-}
-
 fn thinking_setting(settings: Value) -> Result<ThinkingConfig, String> {
     from_lua::<ModelSettingsPatch>(settings)
         .map_err(|error| error_text(&error))?
@@ -519,7 +488,7 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(tx), set_title(tx), hand_over(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(tx), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]

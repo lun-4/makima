@@ -68,7 +68,7 @@ return plugin.provider<<Settings, spawner.Service>> {
   end,
 }
 ";
-const GUIDE: &str = include_str!("../../site/docs/content/ukai-plugins/_index.md");
+const GUIDE: &str = include_str!("../../../site/docs/content/ukai-plugins/_index.md");
 const LUAU_BLOCK: &str = "```luau\n";
 const OPEN: &str = "is-open";
 const RULES_CONTRACT: &str = "--!strict

@@ -15,11 +15,11 @@ mod fleet;
 mod follower;
 #[path = "daemon_workers/plugins.rs"]
 mod plugins;
-#[path = "support/programs.rs"]
+#[path = "../../tests/support/programs.rs"]
 mod programs;
 #[path = "daemon_workers/rc.rs"]
 mod rc;
-#[path = "support/terminal.rs"]
+#[path = "../../tests/support/terminal.rs"]
 mod terminal;
 
 use std::collections::BTreeMap;
@@ -33,7 +33,7 @@ use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -61,7 +61,7 @@ use ukai_daemon::{
 };
 use ukai_store::UkaiStore;
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_makima");
+static PROGRAM: LazyLock<String> = LazyLock::new(ukai_tests::program);
 const APP_DIR: &str = makima_storage::paths::APP_NAME;
 const API_KEY_ENV: &str = "MOCK_API_KEY";
 const DEAD_PROXY: &str = "http://127.0.0.1:1";
@@ -366,7 +366,7 @@ impl Place {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(PROGRAM);
+        let mut command = Command::new(&*PROGRAM);
         command
             .current_dir(self.project())
             .env_clear()
@@ -601,8 +601,8 @@ impl Host {
                 redial: REDIAL,
             },
             workers: WorkerOptions {
-                program: PROGRAM.into(),
-                program_file: PROGRAM.into(),
+                program: (&*PROGRAM).into(),
+                program_file: (&*PROGRAM).into(),
                 store: Endpoint {
                     url: format!("ws://{address}{STORE_PATH}"),
                     token: token.clone(),
@@ -888,7 +888,7 @@ fn has_database_open(pid: u32) -> bool {
 #[test]
 fn a_daemon_whose_terminal_closes_ends_in_order() {
     let home = Home::new();
-    let mut daemon = Command::new(PROGRAM)
+    let mut daemon = Command::new(&*PROGRAM)
         .args(["ukai", "daemon", "--listen", "127.0.0.1:0", "--web", "off"])
         .args(["--relay", "off", "--no-discovery", "--no-local-discovery"])
         .env_clear()
@@ -911,8 +911,9 @@ fn a_daemon_outlives_the_shell_of_a_closed_terminal_until_it_has_saved() {
     let home = Home::new();
     let (said, pid) = (home.place.0.join("said"), home.place.0.join("pid"));
     let script = format!(
-        "sh -c 'echo $$ >{pid}; exec {PROGRAM} daemon --listen 127.0.0.1:0 --web off \
+        "sh -c 'echo $$ >{pid}; exec {program} ukai daemon --listen 127.0.0.1:0 --web off \
          --relay off --no-discovery --no-local-discovery 2>{said}'\n",
+        program = *PROGRAM,
         pid = pid.display(),
         said = said.display(),
     );
