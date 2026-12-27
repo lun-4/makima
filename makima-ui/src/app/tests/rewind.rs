@@ -1,5 +1,4 @@
 use super::*;
-use crate::app::shell::ShellEvent;
 use crate::components::ToolStatus;
 use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use test_case::test_case;
@@ -342,59 +341,20 @@ fn a_resend_redraws_the_calls_inside_a_call() {
 #[test]
 fn a_resend_keeps_the_rows_of_a_running_shell_command() {
     const PROMPT: &str = "prompt whose request goes out again";
-    const COMMAND: &str = "! make";
     const OUTPUT: &str = "built";
     let mut app = streaming_app();
-    let agent = AgentId::generate();
-    app.chats[0].agent_id = Some(agent);
+    let agent = app.chats[0].agent_id.unwrap();
     app.main_chat().push_user_message(PROMPT);
-    app.main_chat().push_user_message(COMMAND);
-    let id = SHELL_ID.to_owned();
-    app.shell.begins(id.clone(), agent);
-    app.handle_shell_event(ShellEvent::Start {
-        id: id.clone(),
-        command: "make".into(),
-    });
-    app.update(agent_msg(AgentEvent::HistoryRewound {
-        history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
-        context_size: 0,
-    }));
+    let (far, id) = start_shell(&mut app, agent, "make");
+    let shown = app.chats[0].message_count();
+    app.redraw_session();
     assert_eq!(app.chats[0].in_progress_count(), 1);
-    app.handle_shell_event(ShellEvent::Done {
-        id,
-        output: OUTPUT.into(),
-        is_error: false,
-    });
-    assert_eq!(app.chats[0].message_count(), 3);
-    assert_eq!(app.chats[0].message_at(1).unwrap().text, COMMAND);
+    end_shell(&mut app, &far, &id, OUTPUT);
+    // Nobody but the chat had the prompt.
+    assert_eq!(app.chats[0].message_count(), shown - 1);
+    assert_eq!(app.chats[0].message_at(0).unwrap().text, "! make");
     assert!(app.chats[0].last_message_text().contains(OUTPUT));
     assert_eq!(app.chats[0].in_progress_count(), 0);
-}
-
-/// The history does not have them, and nobody went back.
-#[test]
-fn a_redraw_keeps_the_rows_of_a_running_shell_command() {
-    const COMMAND: &str = "! make";
-    const OUTPUT: &str = "built";
-    let mut app = test_app();
-    app.redraw_session();
-    let agent = app.chats[0].agent_id.unwrap();
-    app.main_chat().push_user_message(COMMAND);
-    let id = SHELL_ID.to_owned();
-    app.shell.begins(id.clone(), agent);
-    app.handle_shell_event(ShellEvent::Start {
-        id: id.clone(),
-        command: "make".into(),
-    });
-    app.redraw_session();
-    assert_eq!(app.chats[0].in_progress_count(), 1);
-    app.handle_shell_event(ShellEvent::Done {
-        id,
-        output: OUTPUT.into(),
-        is_error: false,
-    });
-    assert_eq!(app.chats[0].message_at(0).unwrap().text, COMMAND);
-    assert!(app.chats[0].last_message_text().contains(OUTPUT));
 }
 
 /// Its next event may be minutes away, in a long call.

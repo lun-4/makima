@@ -522,13 +522,20 @@ impl Calls {
                 pictures: u32::try_from(pictures.len()).unwrap_or(u32::MAX),
             },
             Piece::Answer {
-                text, is_thinking, ..
+                text,
+                is_thinking,
+                picture,
+                ..
             } => {
                 let (text, writer) = (text.clone(), None);
                 if *is_thinking {
                     Item::Thinking { text, writer }
                 } else {
-                    Item::Agent { text, writer }
+                    Item::Agent {
+                        text,
+                        writer,
+                        pictures: picture.is_some().into(),
+                    }
                 }
             }
             Piece::Note { text, is_error } => Item::Note {
@@ -603,7 +610,12 @@ impl Calls {
             name: call.name.clone(),
             header: annotated(header, annotation.as_deref()),
             annotation,
-            output_lines: output_lines(journal, &call.id),
+            output_lines: match self.shells.contains(&call.id) {
+                true => journal.outcome(&call.id).map_or(0, |outcome| {
+                    u32::try_from(outcome.content.lines().count()).unwrap_or(u32::MAX)
+                }),
+                false => output_lines(journal, &call.id),
+            },
             // Hundreds of rows, for whoever draws them.
             made: match self.has_milestones {
                 true => self.made(journal, &call.id),

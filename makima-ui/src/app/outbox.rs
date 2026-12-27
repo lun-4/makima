@@ -105,8 +105,8 @@ pub(super) struct Outbox {
     is_ahead: bool,
     /// What came back while another message was sent, which may still be in the field.
     held_back: Vec<FieldNews>,
-    /// What is new in the conversation of each agent, and whether it comes from what was saved.
-    items: HashMap<AgentId, Vec<(SessionPart, bool)>>,
+    /// What is new in the conversation of each agent, or of the main one, and whether it comes from what was saved.
+    items: HashMap<Option<AgentId>, Vec<(SessionPart, bool)>>,
     was_replayed: bool,
     #[cfg(debug_assertions)]
     beside: Beside,
@@ -225,10 +225,16 @@ impl Outbox {
         self.act(|session, turn, composer| session.lost(turn, composer, WORKER_GONE.to_owned()));
     }
 
-    pub(super) fn follow_conversations(&mut self) {
+    pub(super) fn follow_conversations(&mut self, root: Option<AgentId>) {
         let was_replayed = mem::take(&mut self.was_replayed);
         for (agent, part) in self.act(|session, turn, _| session.show_all(turn)) {
-            if let Some(agent) = agent_of(&agent) {
+            let id = agent_of(&agent);
+            let is_main = match root {
+                Some(_) => id == root,
+                None => self.session.root() == Some(agent.as_str()),
+            };
+            let agent = id.filter(|_| !is_main);
+            if is_main || agent.is_some() {
                 let parts = self.items.entry(agent).or_default();
                 parts.push((part, was_replayed));
             }
@@ -237,17 +243,22 @@ impl Outbox {
     }
 
     /// Those that nobody took yet.
-    pub(super) fn items_for(&mut self, agent: AgentId) -> Vec<(SessionPart, bool)> {
+    pub(super) fn items_for(&mut self, agent: Option<AgentId>) -> Vec<(SessionPart, bool)> {
         self.items.remove(&agent).unwrap_or_default()
     }
 
-    // TODO: the main chat draws what events tell it.
-    pub(super) fn leave_items_of(&mut self, root: AgentId) {
-        let parts = self.items_for(root);
-        #[cfg(debug_assertions)]
-        self.beside.wait_for(parts);
-        #[cfg(not(debug_assertions))]
-        drop(parts);
+    pub(super) fn picture(
+        &self,
+        agent: Option<AgentId>,
+        (item, picture): (u32, u32),
+    ) -> Option<ImageSource> {
+        let agent = match agent {
+            Some(agent) => agent.to_string(),
+            None => self.session.root()?.to_owned(),
+        };
+        let (media_type, data) = self.session.picture(&agent, item, picture)?;
+        let media_type = ImageMediaType::from_mime(media_type)?;
+        Some(ImageSource::new(media_type, data.into()))
     }
 
     /// Sends a request of the app itself. The answer comes with a [`flush`](Self::flush).
@@ -630,6 +641,10 @@ impl App {
     /// Everything that is asked of the worker goes this way from now on.
     pub(crate) fn connect_session(&mut self, client: SessionClient, root: AgentId) {
         self.queue.set_session(client.clone(), root);
+        self.chats[0].follow_items();
+        self.follow_lines();
+        let dirty = self.follow_conversations();
+        self.pending_dirty |= dirty;
         if let Some(desk) = self.desk().cloned() {
             self.command_palette.connect(desk.clone());
             self.models.connect(client, desk.clone());
@@ -738,7 +753,9 @@ impl App {
                     let images = outbox.and_then(|outbox| outbox.images.get(&number).cloned());
                     self.record_run_start(presentation);
                     self.main_chat()
-                        .show_user_message(text, images.unwrap_or_default());
+                        .show_sent(text.clone(), images.clone().unwrap_or_default());
+                    #[cfg(test)]
+                    self.stand_in_starts(&text, &images.unwrap_or_default());
                 }
                 FieldNews::Admitted { .. } => {}
                 FieldNews::Asked { id, method, params } => {

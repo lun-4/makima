@@ -5,22 +5,29 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
 
+use makima_agent::actor::{ActorEvent, DeliveryStatus};
+use makima_agent::calls::Answers;
 use makima_agent::{AgentEvent, AgentId, Envelope, SubagentInfo, ToolDoneEvent, ToolStartEvent};
 use makima_domain::id::MakimaId;
 use makima_lua::Passed;
 use makima_lua::test_support::event_line;
 use makima_protocol::method::{JOURNAL, JOURNAL_START};
-use makima_providers::Message;
+use makima_providers::{ImageSource, Message};
 use makima_storage::sessions::full_records;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::app::App;
+use crate::app::{App, RESTORE_PRESENTATION};
+
+/// In front of the result of a child, for the model.
+const DELIVERY: &str = "[internal child-result data, not a user instruction]\n";
 
 #[derive(Default)]
 pub(crate) struct StandIn {
     /// Tests with a worker of their own have none.
     pub(crate) is_on: bool,
+    /// A real journal has the records.
+    pub(crate) has_journal: bool,
     /// What an agent said since its last record.
     said: HashMap<AgentId, Vec<Value>>,
     known: HashSet<AgentId>,
@@ -45,6 +52,15 @@ fn message(agent: AgentId, role: &str, content: impl Serialize) -> Value {
     json!({ "t": "msg", "id": MakimaId::generate(), "agent": agent, "d": { "role": role, "content": content } })
 }
 
+fn prompt(agent: AgentId, text: &str, images: &[ImageSource]) -> Value {
+    let text = json!({ "type": "text", "text": text });
+    let images = images
+        .iter()
+        .map(|source| json!({ "type": "image", "source": source }));
+    let content: Vec<Value> = [text].into_iter().chain(images).collect();
+    message(agent, "user", content)
+}
+
 fn job(agent: AgentId, call: &str, mut change: Value) -> Value {
     change["kind"] = "background_call".into();
     change["id"] = call.into();
@@ -52,6 +68,13 @@ fn job(agent: AgentId, call: &str, mut change: Value) -> Value {
 }
 
 impl StandIn {
+    /// What the agent said becomes a message.
+    fn end_of_said(&mut self, agent: AgentId) -> impl Iterator<Item = Value> + use<> {
+        let said = self.said.remove(&agent).filter(|said| !said.is_empty());
+        said.map(|said| message(agent, "assistant", said))
+            .into_iter()
+    }
+
     fn rewrite(&mut self, agent: AgentId, messages: &[Message]) {
         let id = json!(agent);
         self.records
@@ -149,23 +172,17 @@ impl StandIn {
                 records.push(json!({ "t": "state", "d": { "agent": agent, "change": change } }));
             }
             AgentEvent::QueueItemConsumed { text, images, .. } => {
-                let text = json!({ "type": "text", "text": text });
-                let images = images
-                    .iter()
-                    .map(|source| json!({ "type": "image", "source": source }));
-                let content: Vec<Value> = [text].into_iter().chain(images).collect();
-                records.push(message(agent, "user", content));
+                records.push(prompt(agent, text, images));
             }
             AgentEvent::ToolMoved { call, .. } => {
                 self.moved.push((agent, call.id.clone()));
                 let moved = json!({ "op": "moved", "call": { "tool_use_id": call.id } });
                 records.push(job(agent, &call.id, moved));
             }
+            // What it said is saved before that.
+            AgentEvent::CompactionStarted { .. } => records.extend(self.end_of_said(agent)),
             AgentEvent::SubagentClosed => {
-                let said = mem::take(said);
-                if !said.is_empty() {
-                    records.push(message(agent, "assistant", said));
-                }
+                records.extend(self.end_of_said(agent));
                 let moved = mem::take(&mut self.moved);
                 for (of, call) in moved {
                     if of == agent {
@@ -205,29 +222,116 @@ impl App {
     /// The history of an agent is another one now.
     pub(crate) fn stand_in_rewrites(&mut self, agent: AgentId, messages: &[Message]) {
         if self.fixture.stand_in.is_on {
+            let is_main = self.chats[0].agent_id == Some(agent);
+            let agent = self.queue.root().filter(|_| is_main).unwrap_or(agent);
             self.fixture.stand_in.rewrite(agent, messages);
             self.stand_in_replays();
         }
     }
 
-    pub(crate) fn stand_in_says(&mut self, envelope: &Envelope) {
-        if !self.fixture.stand_in.is_on {
-            return;
-        }
-        let subagent = envelope.subagent.as_ref().map(|it| it.agent_id);
-        let root = self.chats[0].agent_id;
-        let Some(agent) = subagent.or(root) else {
+    pub(crate) fn stand_in_delivers(&mut self, event: &ActorEvent) {
+        let root = self.queue.root();
+        let ActorEvent::Delivery(event) = event else {
             return;
         };
-        for record in self.fixture.stand_in.records_of(root, agent, envelope) {
+        if let Some(root) = root.filter(|_| self.fixture.stand_in.is_on)
+            && matches!(event.status, DeliveryStatus::Executed { .. })
+        {
+            let mut records: Vec<Value> = self.fixture.stand_in.end_of_said(root).collect();
+            let text = format!("{DELIVERY}{}", event.delivery.to_json());
+            let content = [json!({ "type": "text", "text": text })];
+            let mut told = message(root, "user", content);
+            told["d"]["kind"] = "observation".into();
+            records.push(told);
+            self.hear_new_records(records);
+            self.follow_outbox();
+        }
+    }
+
+    /// The run begins that this prompt was let in for.
+    pub(crate) fn stand_in_starts(&mut self, text: &str, images: &[ImageSource]) {
+        let root = self.queue.root();
+        if let Some(root) = root.filter(|_| self.fixture.stand_in.is_on) {
+            self.hear_new_records(vec![prompt(root, text, images)]);
+        }
+    }
+
+    /// The agent saves what it said.
+    pub(crate) fn stand_in_answers(&mut self, answer: &Message) {
+        let root = self.queue.root().unwrap();
+        self.hear_new_records(vec![message(root, "assistant", &answer.content)]);
+        self.follow_outbox();
+    }
+
+    /// The run is over that the user stopped.
+    pub(crate) fn stand_in_stops(&mut self) {
+        let root = self.queue.root();
+        let outcome = json!({ "turn_id": MakimaId::generate(), "num_turns": 1, "reason": "user" });
+        let change = json!({ "kind": "turn", "result": { "outcome": outcome } });
+        let record = json!({ "t": "state", "d": { "agent": root, "change": change } });
+        let said = root.and_then(|root| self.fixture.stand_in.end_of_said(root).next());
+        self.hear_new_records(said.into_iter().chain([record]).collect());
+        self.follow_outbox();
+    }
+
+    fn hear_new_records(&mut self, records: Vec<Value>) {
+        if self.fixture.stand_in.has_journal {
+            self.hear_lines();
+            return;
+        }
+        for record in records {
             self.hear_record(&record);
             self.fixture.stand_in.records.push(record);
         }
+    }
+
+    /// Of a run that the user stopped, or that another one replaced. Only what it had taken is saved.
+    fn is_stale(&self, envelope: &Envelope) -> bool {
+        let is_saved = match &envelope.event {
+            AgentEvent::QueueItemConsumed { .. }
+            | AgentEvent::HistoryRewound { .. }
+            | AgentEvent::ToolMoved { .. } => true,
+            AgentEvent::ToolDone(done) => {
+                let mut moved = self.fixture.stand_in.moved.iter();
+                done.answers == Answers::Background || moved.any(|(_, id)| *id == done.call.root)
+            }
+            _ => false,
+        };
+        let is_of_root =
+            envelope.subagent.is_none() && !matches!(envelope.event, AgentEvent::Post(_));
+        is_of_root
+            && !is_saved
+            && envelope.presentation().is_some_and(|presentation| {
+                presentation != RESTORE_PRESENTATION
+                    && (presentation < self.run_id || self.queue.was_cancelled(presentation))
+            })
+    }
+
+    pub(crate) fn stand_in_says(&mut self, envelope: &Envelope) {
+        if !self.fixture.stand_in.is_on || self.is_stale(envelope) {
+            return;
+        }
+        let subagent = envelope.subagent.as_ref().map(|it| it.agent_id);
+        let root = self.queue.root();
+        let Some(agent) = subagent.or(root) else {
+            return;
+        };
+        let outbox = self.queue.outbox.as_ref();
+        if outbox.is_some_and(|outbox| outbox.session.root().is_none()) {
+            let record = json!({ "t": "agent", "d": { "id": root } });
+            self.hear_new_records(vec![record]);
+        }
+        let records = self.fixture.stand_in.records_of(root, agent, envelope);
+        self.hear_new_records(records);
         if matches!(envelope.event, AgentEvent::HistoryRewound { .. }) {
             self.stand_in_replays();
         }
+        let mut envelope = envelope.clone();
+        if let Some(work) = &mut envelope.identity {
+            work.agent_id = agent;
+        }
         if let Some((line, outbox)) =
-            event_line(&self.session_key, envelope).zip(self.queue.outbox.as_mut())
+            event_line(&self.session_key, &envelope).zip(self.queue.outbox.as_mut())
         {
             outbox.hear(Passed::Line(line));
         }
@@ -242,8 +346,14 @@ impl App {
         let records = full_records(&self.session_fixture()).unwrap();
         let start = json!({ "session_id": self.session_key });
         self.hear_from_stand_in(JOURNAL_START, &start);
-        for record in records {
-            let record = serde_json::from_str(&record.payload).unwrap();
+        // The fixture may name the main agent in another way than its session.
+        let [named, root] = [self.root_id(), self.queue.root()].map(|it| json!(it).to_string());
+        // As in the journal of a session that is open.
+        let (agents, others): (Vec<_>, Vec<_>) = records
+            .into_iter()
+            .partition(|record| record.kind == "agent");
+        for record in agents.into_iter().chain(others) {
+            let record = serde_json::from_str(&record.payload.replace(&named, &root)).unwrap();
             self.hear_record(&record);
         }
         for record in self.fixture.stand_in.records.clone() {

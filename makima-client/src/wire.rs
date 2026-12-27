@@ -265,6 +265,8 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Posted {
         pub(crate) agent: Option<String>,
+        /// The last message when it came.
+        pub(crate) after_message: Option<String>,
         pub(crate) post: Post,
     }
 }

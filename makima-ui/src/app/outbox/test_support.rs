@@ -6,7 +6,9 @@ use makima_domain::LockExt;
 use makima_domain::id::AgentId;
 use makima_lua::Passed;
 use makima_protocol::ask::AnswerKey;
-use makima_protocol::method::{QUESTION, QUEUE_REMOVE, SESSION_ADMITTED, SESSION_INPUT};
+use makima_protocol::method::{
+    QUESTION, QUEUE_REMOVE, SESSION_ADMITTED, SESSION_INPUT, SHELL_NEWS,
+};
 use makima_providers::ImageSource;
 use serde_json::{Value, json};
 
@@ -156,6 +158,14 @@ impl FarEnd {
         let outcome = json!({ "admitted": admission });
         let admitted = json!({ "request": request, "agent": agent, "outcome": outcome });
         self.tells(SESSION_ADMITTED, &admitted);
+    }
+
+    /// How the command {id} of the user ended, or what it says until then.
+    pub(crate) fn tells_of_shell(&self, id: &str, news: &Value) {
+        self.tells(
+            SHELL_NEWS,
+            &json!({ "session_id": "", "id": id, "news": news }),
+        );
     }
 
     /// The agent was stopped before it took a message.

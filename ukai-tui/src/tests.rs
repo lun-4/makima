@@ -333,6 +333,7 @@ fn a_thread_shows_what_was_said_and_where_it_is() {
         Item::Agent {
             text: "an answer".to_owned(),
             writer: None,
+            pictures: 0,
         },
     ];
     let (total, at) = (2, 0);

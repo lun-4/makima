@@ -7,7 +7,8 @@ use makima_lua::{ShellNews, ShellNewsParams};
 use super::App;
 use crate::components::{DisplayMessage, DisplayRole};
 
-const SHELL_ID_PREFIX: &str = "shell-";
+/// How the client's session names the commands of the user.
+pub(crate) const SHELL_ID_PREFIX: &str = "shell-";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShellPrefix {
@@ -211,6 +212,7 @@ impl App {
     ) {
         let sigil = if is_visible { "!" } else { "!!" };
         if let Some(chat) = self.chat_of(agent) {
+            self.chats[chat].settle_sent();
             self.chats[chat].show_user_message(format!("{sigil} {command}"), Vec::new());
         }
         self.shell.begins(id.clone(), agent);

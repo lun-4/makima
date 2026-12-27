@@ -249,7 +249,9 @@ fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
         app.reset_ui_chrome();
         app.restore_display();
         render_app(&mut app, 100, 40);
-        assert_eq!(app.chats[0].message_at(0).unwrap().agent_link, target);
+        let mut post = app.chats[0].messages().iter();
+        let post = post.rfind(|row| row.text == POST_TEXT).unwrap();
+        assert_eq!(post.agent_link, target);
         if let Some(target) = target {
             let area = app.msg_area();
             let row = (area.y..area.bottom())
@@ -273,9 +275,7 @@ fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
 #[test_case(false; "target_available")]
 #[test_case(true; "target_missing")]
 fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
-    use makima_agent::actor::{
-        ActorEvent, ChildDelivery, DeliveryEvent, DeliveryStatus, TurnResult,
-    };
+    use makima_agent::actor::{ChildDelivery, TurnResult};
     use makima_providers::ObservationSource;
     const TRANSCRIPT: &str = "durable-child-transcript";
     const LABEL: &str = "reviewer";
@@ -308,12 +308,6 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
             background_calls: Vec::new(),
         },
     });
-    app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
-        delivery: Arc::clone(&delivery),
-        status: DeliveryStatus::Executed {
-            parent_turn_id: TurnId::generate(),
-        },
-    }));
     app.edit_session_fixture(|session| {
         session.push_message(Message {
             observation_source: Some(ObservationSource::ChildResult {
@@ -328,10 +322,14 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
         level: PostLevel::Info,
         agent: Some(target.to_string()),
     };
-    app.display_post(None, &post);
-    let journal = app.journal().unwrap();
-    journal.record_post(root, post);
-    app.refresh_session_projection();
+    app.edit_session_fixture(|session| {
+        let after_message = session.chat_message_ids(None).last().copied();
+        session.push_post(StoredPost {
+            agent: None,
+            after_message,
+            post,
+        });
+    });
     let before: Vec<_> = (0..app.chats[0].message_count())
         .map(|index| app.chats[0].message_at(index).unwrap().clone())
         .collect();
@@ -615,7 +613,8 @@ fn restore_snapshots_update_only_the_chat_with_the_tool_row() {
     assert_eq!(child.snapshot_theme_gen, THEME_GEN);
     assert_eq!(app.chats[0].message_count(), 1);
     let root = app.chats[0].message_at(0).unwrap();
-    assert_eq!(root.text, SUBAGENT_NAME);
+    // Its plugin heads it.
+    assert_eq!(root.text, TASK_ID);
     assert!(root.render_header.is_none());
     assert!(root.render_snapshot.is_none());
     assert_eq!(root.snapshot_theme_gen, 0);
@@ -931,7 +930,7 @@ fn restore_reads_only_the_events_of_an_agent_for_its_chat() {
 
 #[test_case(false; "main")]
 #[test_case(true; "child")]
-fn history_replacement_retains_posts_but_hides_inactive_anchors(child: bool) {
+fn history_replacement_retains_posts_and_shows_inactive_anchors(child: bool) {
     const REMOVED_POST: &str = "removed review";
     const OTHER_POST: &str = "other chat review";
     const UNANCHORED_POST: &str = "session notice";
@@ -1012,9 +1011,9 @@ fn history_replacement_retains_posts_but_hides_inactive_anchors(child: bool) {
     let displayed: Vec<_> = (0..app.chats[index].message_count())
         .map(|offset| app.chats[index].message_at(offset).unwrap().text.clone())
         .collect();
-    // The chat of an agent goes on to show what its model does not know any more.
+    // What the model does not know any more is still shown.
     let is_inactive = |text: &String| text == REMOVED_POST || text == POST_TEXT;
-    assert_eq!(displayed.iter().any(is_inactive), child);
+    assert!(displayed.iter().any(is_inactive));
     assert!(displayed.iter().any(|text| text == UNANCHORED_POST));
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
@@ -1031,7 +1030,7 @@ fn history_replacement_retains_posts_but_hides_inactive_anchors(child: bool) {
             .any(|offset| { app.chats[index].message_at(offset).unwrap().text == UNANCHORED_POST })
     );
     let mut shown = app.chats[index].messages().iter();
-    assert_eq!(shown.any(|row| is_inactive(&row.text)), child);
+    assert!(shown.any(|row| is_inactive(&row.text)));
 }
 
 /// Who opens a session in the middle of an answer sees only its end, until all of it is known. The
@@ -1064,6 +1063,9 @@ fn an_answer_that_was_seen_in_part_is_drawn_whole(is_saved: bool) {
     }
 
     app.complete_partly_seen(&answer);
+    if !is_saved {
+        app.stand_in_answers(&answer);
+    }
 
     assert_eq!(app.chats[0].message_count(), 2);
     assert_eq!(app.chats[0].last_message_text(), ANSWER);

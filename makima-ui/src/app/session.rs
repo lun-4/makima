@@ -185,7 +185,7 @@ impl App {
         self.fork_notes(self.root_id())
     }
 
-    fn root_id(&self) -> Option<AgentId> {
+    pub(super) fn root_id(&self) -> Option<AgentId> {
         let projection = &self.state.projection;
         let by_session = || projection.id.to_string().parse().ok();
         projection.root_agent_id().or_else(by_session)
@@ -339,24 +339,28 @@ impl App {
 
         let projection = self.session_projection();
         let posts = &projection.posts;
-        let notes = self.root_fork_notes();
-        let projection = self.session_projection();
-        let (saved, ids) = history_display_parts(projection.root_history());
-        let messages: Cow<'_, [Message]> = match unsaved {
-            Some(message) => [saved, slice::from_ref(message)].concat().into(),
-            None => saved.into(),
-        };
-        let headers = self.headings(&messages);
-        let (display, bodies) = history_to_display_with_notes(
-            &messages,
-            self.call_rows(&headers),
-            &posts_for(posts, None),
-            (ids, &notes),
-        );
         let rows_of = |chat: &Chat| chat.agent_id.and_then(|agent| shown.get(&agent));
-        let rows = rows_of(&self.chats[0]).map_or(&[][..], Vec::as_slice);
-        self.chats[0].load_messages(keep_shell_rows(rows, display));
-        self.request_bodies(0, bodies, Some(&batch));
+        let (saved, ids) = history_display_parts(projection.root_history());
+        if self.chats[0].has_items() {
+            self.chats[0].clear_own_rows();
+            self.know_all_calls(0, saved, &batch);
+        } else {
+            let notes = self.root_fork_notes();
+            let messages: Cow<'_, [Message]> = match unsaved {
+                Some(message) => [saved, slice::from_ref(message)].concat().into(),
+                None => saved.into(),
+            };
+            let headers = self.headings(&messages);
+            let (display, bodies) = history_to_display_with_notes(
+                &messages,
+                self.call_rows(&headers),
+                &posts_for(posts, None),
+                (ids, &notes),
+            );
+            let rows = rows_of(&self.chats[0]).map_or(&[][..], Vec::as_slice);
+            self.chats[0].load_messages(keep_shell_rows(rows, display));
+            self.request_bodies(0, bodies, Some(&batch));
+        }
 
         for index in 1..self.chats.len() {
             let history = self.chats[index]
@@ -364,16 +368,7 @@ impl App {
                 .and_then(|id| projection.histories.get(&id));
             let (messages, ids) = history_display_parts(history);
             if self.chats[index].has_items() {
-                let headings = ToolHeadings::default();
-                let known = KnownCalls::of(
-                    CallRows {
-                        saved: &projection.calls,
-                        running: &self.running,
-                        headings: &headings,
-                    },
-                    messages,
-                );
-                self.chats[index].know_all_calls(&known);
+                self.know_all_calls(index, messages, &batch);
             } else {
                 let notes = self.fork_notes(self.chats[index].agent_id);
                 let headers = self.headings(messages);
@@ -410,19 +405,63 @@ impl App {
         }
     }
 
+    fn know_all_calls(&mut self, index: usize, messages: &[Message], batch: &Arc<RestoreBatch>) {
+        let projection = self.session_projection();
+        let headings = ToolHeadings::default();
+        let rows = CallRows {
+            saved: &projection.calls,
+            running: &self.running,
+            headings: &headings,
+        };
+        self.chats[index].know_all_calls(&KnownCalls::of(rows, messages), batch);
+    }
+
     /// The conversation of a new chat, as far as it is here already.
     pub(super) fn give_items_to(&mut self, index: usize) {
-        let agent = self.chats[index].agent_id;
-        let Some((outbox, agent)) = self.queue.outbox.as_mut().zip(agent) else {
-            return;
-        };
-        self.chats[index].follow_items();
-        for (part, was_saved) in outbox.items_for(agent) {
-            self.show_items(index, part, was_saved);
+        if self.queue.outbox.is_some() {
+            self.chats[index].follow_items();
+            let dirty = self.go_on_in(index);
+            self.pending_dirty |= dirty;
         }
     }
 
-    fn show_items(&mut self, index: usize, part: SessionPart, was_saved: bool) {
+    /// Goes on with the conversations of the agents, as far as they have a chat.
+    pub(super) fn follow_conversations(&mut self) -> Dirty {
+        let root = self.queue.root();
+        if let Some(outbox) = self.queue.outbox.as_mut() {
+            outbox.follow_conversations(root);
+        }
+        let chats = 0..self.chats.len();
+        Dirty::any(chats.map(|index| self.go_on_in(index)))
+    }
+
+    fn go_on_in(&mut self, index: usize) -> Dirty {
+        let chat = &self.chats[index];
+        let agent = chat.agent_id.filter(|_| index > 0);
+        let is_nameless = index > 0 && agent.is_none();
+        let Some(outbox) = self.queue.outbox.as_mut() else {
+            return Dirty::NO;
+        };
+        if !chat.has_items() || is_nameless {
+            return Dirty::NO;
+        }
+        let parts = outbox.items_for(agent);
+        let dirty = Dirty::from(!parts.is_empty());
+        for (part, was_saved) in parts {
+            self.show_part(index, part, was_saved);
+            for place in self.chats[index].take_wanted_pictures() {
+                let outbox = self.queue.outbox.as_ref();
+                let agent = agent.or(self.queue.root());
+                let picture = outbox.and_then(|outbox| outbox.picture(agent, place));
+                if let Some(picture) = picture {
+                    self.chats[index].have_picture(place, picture);
+                }
+            }
+        }
+        dirty
+    }
+
+    fn show_part(&mut self, index: usize, part: SessionPart, was_saved: bool) {
         let agent = self.chats[index].agent_id;
         if let SessionPart::Live(live) = &part
             && !live.is_anew
@@ -435,7 +474,10 @@ impl App {
         }
         self.refresh_session_projection();
         let projection = self.session_projection();
-        let history = agent.and_then(|agent| projection.histories.get(&agent));
+        let history = match agent.filter(|_| index > 0) {
+            Some(agent) => projection.histories.get(&agent),
+            None => projection.root_history(),
+        };
         let headings = ToolHeadings::default();
         let rows = CallRows {
             saved: &projection.calls,
@@ -444,32 +486,6 @@ impl App {
         };
         let known = KnownCalls::of(rows, history_display_parts(history).0);
         self.chats[index].show_items(part, Some(&known), was_saved);
-    }
-
-    /// Goes on with the conversations of the agents, as far as they have a chat.
-    pub(super) fn follow_conversations(&mut self) -> Dirty {
-        let Some(outbox) = self.queue.outbox.as_mut() else {
-            return Dirty::NO;
-        };
-        outbox.follow_conversations();
-        let mut dirty = Dirty::NO;
-        for index in 1..self.chats.len() {
-            let agent = self.chats[index].agent_id;
-            let Some((outbox, agent)) = self.queue.outbox.as_mut().zip(agent) else {
-                continue;
-            };
-            if !self.chats[index].has_items() {
-                continue;
-            }
-            for (part, was_saved) in outbox.items_for(agent) {
-                self.show_items(index, part, was_saved);
-                dirty = Dirty::YES;
-            }
-        }
-        if let Some((outbox, root)) = self.queue.outbox.as_mut().zip(self.chats[0].agent_id) {
-            outbox.leave_items_of(root);
-        }
-        dirty
     }
 
     pub(crate) fn know_tool_headers(&mut self, headers: Vec<ToolHeader>) {

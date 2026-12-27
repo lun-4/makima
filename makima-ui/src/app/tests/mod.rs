@@ -1,4 +1,5 @@
 use super::outbox::stand_in::StandIn;
+use super::outbox::test_support::FarEnd;
 use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
@@ -742,11 +743,13 @@ impl ActorBackend for ParkedBackend {
 
 pub(crate) fn actor_presentation_app(target: AgentRef, run_id: u64) -> App {
     let mut app = app_with_root(target);
+    app.fixture.stand_in.has_journal = true;
     app.run_id = run_id;
     app
 }
 
 pub(crate) fn assert_actor_response(app: &mut App, response: &str) {
+    while app.hear_lines() {}
     assert_eq!(app.main_chat().last_message_text(), response);
 }
 
@@ -1675,6 +1678,32 @@ const COMPACT_WITH_GUIDANCE: &str = "/compact keep the failing test names";
 /// also the only one allowed to claim a frame: `tick` runs on every turn of the
 /// loop, so a poller that keeps saying yes never lets it sleep again.
 #[track_caller]
+/// A command of the user beside {agent}. The test says how it goes.
+fn start_shell(app: &mut App, agent: AgentId, command: &str) -> (FarEnd, String) {
+    let far = app.far_end();
+    let known: HashSet<String> = app.shell.active_ids().iter().cloned().collect();
+    let images = Vec::new();
+    let text = format!("! {command}");
+    app.send(agent, Submission { text, images }, false).unwrap();
+    app.follow_outbox();
+    let mut ids = app.shell.active_ids().iter();
+    let id = ids.find(|id| !known.contains(*id)).unwrap().clone();
+    (far, id)
+}
+
+fn end_shell(app: &mut App, far: &FarEnd, id: &str, output: &str) {
+    far.tells_of_shell(
+        id,
+        &serde_json::json!({ "type": "done", "output": output, "is_error": false }),
+    );
+    app.hear_lines();
+    app.handle_shell_event(crate::app::shell::ShellEvent::Done {
+        id: id.to_owned(),
+        output: output.to_owned(),
+        is_error: false,
+    });
+}
+
 fn assert_owes_one_frame(app: &mut App, arrival: impl FnOnce()) {
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
     arrival();
@@ -2956,7 +2985,6 @@ fn permission_request_event(ask: makima_agent::session::AnswerKey) -> AgentEvent
     }
 }
 
-const SHELL_ID: &str = "shell-1";
 const PERM_TOOL: &str = "bash";
 const PERM_SCOPE: &str = "execute";
 const QUESTION_TEXT: &str = "QUESTIONLINE";

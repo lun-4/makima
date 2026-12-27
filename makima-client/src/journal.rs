@@ -64,6 +64,8 @@ pub(crate) enum Piece {
         is_thinking: bool,
         /// Of the setup that the agent had.
         generation: Option<u64>,
+        /// Then there is no text.
+        picture: Option<Picture>,
     },
     Note {
         text: String,
@@ -205,6 +207,8 @@ struct Moment {
     is_asked: bool,
     /// The model knows nothing from before.
     is_begin: bool,
+    /// Only this client has it: a command that the user ran.
+    is_own: bool,
 }
 
 #[derive(Default)]
@@ -236,6 +240,7 @@ impl Conversation {
             pieces,
             is_asked: false,
             is_begin: false,
+            is_own: false,
         });
         let at = self.moments.len() - 1;
         &mut self.moments[at]
@@ -253,9 +258,58 @@ impl Conversation {
         known.filter(|moment| moment.is_asked).count()
     }
 
+    /// As [`Self::add`], but behind the message `id`. A copy of a journal has everything that nobody
+    /// said at its end. Gives how many items stay as they were, if not all.
+    fn add_behind(&mut self, id: Option<&str>, piece: Piece) -> Option<usize> {
+        let target = id.and_then(|id| self.known.get(id).copied());
+        let messages: BTreeSet<usize> = self.known.values().copied().collect();
+        let mut next = None;
+        let mut at = self.last;
+        while let Some(place) = at.filter(|_| target.is_some() && at != target) {
+            if messages.contains(&place) {
+                next = Some(place);
+            }
+            at = self.moments[place].before;
+        }
+        let Some(next) = next.filter(|_| at == target) else {
+            self.add(None, vec![piece]);
+            return None;
+        };
+        let last = self.last;
+        self.last = self.moments[next].before;
+        self.add(None, vec![piece]);
+        self.moments[next].before = self.last;
+        self.last = last;
+        Some(self.show_anew())
+    }
+
     /// Gives how many items stay as they were.
     fn go_back(&mut self, target: Option<&str>) -> usize {
-        self.last = target.and_then(|target| self.known.get(target).copied());
+        let target = target.and_then(|target| self.known.get(target).copied());
+        // A command that the user ran stays, unless the prompt behind it goes too.
+        let places = iter::successors(self.last, |at| self.moments[*at].before);
+        let behind = places
+            .take_while(|at| Some(*at) > target)
+            .map(|at| &self.moments[at])
+            .take_while(|moment| !moment.is_asked)
+            .filter(|moment| moment.is_own);
+        let mut own: Vec<_> = behind.map(|moment| moment.pieces.clone()).collect();
+        self.last = target;
+        while let Some(pieces) = own.pop() {
+            self.moments.push(Moment {
+                before: self.last,
+                pieces,
+                is_asked: false,
+                is_begin: false,
+                is_own: true,
+            });
+            self.last = Some(self.moments.len() - 1);
+        }
+        self.show_anew()
+    }
+
+    /// Gives how many items stay as they were.
+    fn show_anew(&mut self) -> usize {
         let ranges: Vec<_> = self.past().map(|moment| moment.pieces.clone()).collect();
         let shown: Vec<usize> = ranges.into_iter().rev().flatten().collect();
         let pairs = shown.iter().zip(&self.shown);
@@ -412,11 +466,10 @@ impl Journal {
     pub(crate) fn picture(&self, agent: &str, item: usize, picture: usize) -> Option<&Picture> {
         match self.pieces(agent, item).next()? {
             Piece::User { pictures, .. } => pictures.get(picture),
-            Piece::Answer { .. }
-            | Piece::Note { .. }
-            | Piece::Call(_)
-            | Piece::Milestone(_)
-            | Piece::Compaction(_) => None,
+            Piece::Answer { picture, .. } => picture.as_ref(),
+            Piece::Note { .. } | Piece::Call(_) | Piece::Milestone(_) | Piece::Compaction(_) => {
+                None
+            }
         }
     }
 
@@ -583,7 +636,7 @@ impl Journal {
             name: SHELL.to_owned(),
             input,
         });
-        self.of(agent).add(None, vec![said, call]);
+        self.of(agent).add(None, vec![said, call]).is_own = true;
     }
 
     pub(crate) fn shell_ended(&mut self, id: &str, content: String, is_error: bool) {
@@ -784,7 +837,9 @@ impl Journal {
                     }),
                     false => note(text, level == ERROR_LEVEL),
                 };
-                self.of(&agent).add(None, vec![piece]);
+                let after = posted.after_message;
+                let kept = self.of(&agent).add_behind(after.as_deref(), piece);
+                change.kept.extend(kept.map(|kept| (agent, kept)));
             }
             Record::State { state } => match (state.agent, state.change) {
                 (_, StateChange::Plugin { key, value }) if key == PLANS => {
@@ -1004,6 +1059,7 @@ impl Journal {
         let is_asked = is_asked(&message);
         let result = self.has_milestones.then(|| result_of(&message)).flatten();
         let generation = self.generation(agent);
+        let has_pictures = self.has_milestones;
         let untold = self.untold.iter().position(|(of, start)| {
             of == agent
                 && is_asked
@@ -1013,7 +1069,7 @@ impl Journal {
         let conversation = self.of(agent);
         if is_answer {
             conversation.failure = None;
-            conversation.add(id, answered(message.content, generation));
+            conversation.add(id, answered(message.content, generation, has_pictures));
             change.spoke.push(agent.to_owned());
         } else {
             let piece = result.map(Piece::Milestone).or_else(|| asked(message));
@@ -1061,16 +1117,23 @@ fn note(text: String, is_error: bool) -> Piece {
     Piece::Note { text, is_error }
 }
 
-fn answered(content: Vec<Block>, generation: Option<u64>) -> Vec<Piece> {
+fn answered(content: Vec<Block>, generation: Option<u64>, has_pictures: bool) -> Vec<Piece> {
     let answer = |text, is_thinking| Piece::Answer {
         text,
         is_thinking,
         generation,
+        picture: None,
     };
     let pieces = content.into_iter().filter_map(|block| match block {
         Block::Text { text } if !text.trim().is_empty() => Some(answer(text, false)),
         Block::Thinking { text } if !text.trim().is_empty() => Some(answer(text, true)),
         Block::Call { id, name, input } => Some(Piece::Call(ToolCall { id, name, input })),
+        Block::Picture { source } if has_pictures => Some(Piece::Answer {
+            text: String::new(),
+            is_thinking: false,
+            generation,
+            picture: Some(source),
+        }),
         _ => None,
     });
     pieces.collect()
@@ -1206,6 +1269,9 @@ mod tests {
             Piece::User { text, pictures } if pictures.is_empty() => format!("user:{text}"),
             Piece::User { text, pictures } => format!("user:{text}+{}", pictures.len()),
             Piece::Answer {
+                picture: Some(_), ..
+            } => "agent:+1".to_owned(),
+            Piece::Answer {
                 text, is_thinking, ..
             } => format!("{}:{text}", if *is_thinking { "thinking" } else { "agent" }),
             Piece::Note { is_error, .. } => format!("note:{is_error}"),
@@ -1221,6 +1287,51 @@ mod tests {
             spoke: vec![ROOT.to_owned()],
             ..Change::default()
         }
+    }
+
+    #[test_case("1", &["user:a", "post", "agent:b", "user:c"] ; "between_messages")]
+    #[test_case("3", &["user:a", "agent:b", "user:c", "post"] ; "at_the_end")]
+    #[test_case("unknown", &["user:a", "agent:b", "user:c", "post"] ; "nobody_knows")]
+    fn a_post_stands_behind_its_message(after: &str, expected: &[&str]) {
+        let mut journal = with_milestones([
+            text("1", "user", "a"),
+            text("2", ASSISTANT, "b"),
+            text("3", "user", "c"),
+        ]);
+        let post =
+            json!({ "t": "post", "d": { "after_message": after, "post": { "text": "post" } } });
+        // A second one for the same message is behind the first.
+        for (count, copies) in [(1, 1), (2, 2)] {
+            let change = apply(&mut journal, &post);
+            let words = words(&journal, ROOT);
+            let words = words.iter().map(|word| match word.starts_with("Post") {
+                true => "post",
+                false => word.as_str(),
+            });
+            let expected = expected.iter().flat_map(|word| match *word {
+                "post" => vec!["post"; copies],
+                word => vec![word],
+            });
+            assert_eq!(words.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+            let kept = (after == "1").then(|| (ROOT.to_owned(), count));
+            assert_eq!(change.kept, Vec::from_iter(kept));
+        }
+    }
+
+    /// Nobody else has it, so it stays unless the prompt behind it goes.
+    #[test_case(json!({ "t": "compaction", "agent": ROOT, "ids": ["1", "2"], "messages": [] }), false, &["user:a", "agent:b", "user:! ls", "call:shell-1"] ; "a_resend")]
+    #[test_case(json!({ "t": "compaction", "agent": ROOT, "ids": ["1"], "messages": [] }), false, &["user:a", "user:! ls", "call:shell-1"] ; "a_resend_that_cuts_the_answer")]
+    #[test_case(json!({ "t": "compaction", "agent": ROOT, "ids": ["1"], "messages": [] }), true, &["user:a"] ; "a_cut_before_the_next_prompt")]
+    fn a_command_stays_when_the_end_is_cut(cut: Value, goes_on: bool, expected: &[&str]) {
+        let mut journal = journal([text("1", "user", "a"), text("2", ASSISTANT, "b")]);
+        let id = "shell-1".to_owned();
+        journal.run_shell(ROOT, id, "! ls".to_owned(), Raw::default(), None);
+        if goes_on {
+            apply(&mut journal, &text("3", "user", "c"));
+        }
+        let change = apply(&mut journal, &cut);
+        assert_eq!(words(&journal, ROOT), expected);
+        assert!(change.kept.iter().all(|(_, kept)| *kept <= expected.len()));
     }
 
     /// Such a command is in no record, but the message about it is.
@@ -1242,6 +1353,17 @@ mod tests {
         }
         apply(&mut journal, &text("last", "user", "go on"));
         assert_eq!(words(&journal, ROOT), expected);
+    }
+
+    #[test]
+    fn a_picture_of_an_answer_is_shown_by_whoever_shows_milestones() {
+        let picture = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } });
+        let answer = json!([{ "type": "text", "text": "here" }, picture]);
+        let records = [message("1", ASSISTANT, answer)];
+        let journal = with_milestones(records.clone());
+        assert_eq!(words(&journal, ROOT), ["agent:here", "agent:+1"]);
+        assert!(journal.picture(ROOT, 1, 0).is_some());
+        assert_eq!(words(&self::journal(records), ROOT), ["agent:here"]);
     }
 
     #[test]

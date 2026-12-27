@@ -402,7 +402,7 @@ fn shown_from(app: &mut App, start: usize) -> Vec<String> {
 /// The cancelled run reports a message that had joined it only after the
 /// cancel, when the next prompt may be on screen already.
 #[test_case(false, &[FIRST, JOINED, CANCELLED_TEXT, NEXT]; "above_the_notice")]
-#[test_case(true, &[]; "not_twice_after_a_reload")]
+#[test_case(true, &[FIRST, JOINED]; "not_twice_after_a_reload")]
 fn a_message_that_joined_a_cancelled_run_is_shown(reloaded: bool, expected: &[&str]) {
     const RUN_ID: u64 = 7;
     let mut app = test_app();
@@ -420,14 +420,14 @@ fn a_message_that_joined_a_cancelled_run_is_shown(reloaded: bool, expected: &[&s
     };
     app.run_id = RUN_ID;
     let before = app.main_chat().message_count();
-    app.main_chat().show_user_message(FIRST, Vec::new());
+    app.main_chat().show_sent(FIRST.into(), Vec::new());
+    app.update(consumed(FIRST, true));
     app.handle_cancel();
-    app.main_chat().show_user_message(NEXT, Vec::new());
+    app.main_chat().show_sent(NEXT.into(), Vec::new());
     if reloaded {
-        app.main_chat().load_messages(Vec::new());
+        app.redraw_session();
     }
 
-    app.update(consumed(FIRST, true));
     app.update(consumed(JOINED, false));
 
     assert_eq!(
@@ -469,6 +469,7 @@ fn explicit_root_presentation_after_prior_ui_turn(cancel: bool) {
                 .iter()
                 .any(|action| matches!(action, Action::CancelAgent))
         );
+        app.stand_in_stops();
         assert_eq!(app.queue.current_run_id(), Some(RUN_ID + 1));
         root_actor(&app).observe_presentation(RUN_ID + 2);
         app.update(agent_msg_with_run_id(
@@ -935,8 +936,10 @@ fn text_that_streamed_in_before_a_redraw_does_not_come_again() {
         text: BEGINNING.into(),
     }));
     app.redraw_session();
+    app.stand_in_answers(&assistant_text(BEGINNING));
     let chat = app.main_chat();
     chat.settle();
-    let mut shown = (0..chat.message_count()).filter_map(|index| chat.message_at(index));
-    assert!(!shown.any(|message| message.text.contains(BEGINNING)));
+    let shown = chat.messages().iter();
+    let shown = shown.filter(|message| message.text.contains(BEGINNING));
+    assert_eq!(shown.count(), 1);
 }

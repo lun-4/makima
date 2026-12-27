@@ -1625,12 +1625,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
                 app.update(crate::app::Msg::Agent(Box::new(envelope)));
                 if terminal { break; }
             }
-            let expected = if active {
-                EXPLICIT_RESPONSE.repeat(2)
-            } else {
-                EXPLICIT_RESPONSE.into()
-            };
-            crate::app::tests::assert_actor_response(&mut app, &expected);
+            crate::app::tests::assert_actor_response(&mut app, EXPLICIT_RESPONSE);
             if let Some(parent) = parent {
                 assert!(matches!(parent.wait().await, TurnOutcome::Completed { .. }));
             }
@@ -1998,14 +1993,22 @@ fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
             )
         };
         assert_eq!(status, expected);
-        let row = app.main_chat().last_message_text();
+        let row = app.main_chat().last_message_text().to_owned();
         let header = if cancel {
             crate::chat::COMPACTION_CANCELLED
         } else {
             crate::chat::COMPACTED_TEXT
         };
         assert!(row.starts_with(header), "{row}");
-        assert_eq!(row.contains(COMPACTION_SUMMARY), !cancel, "{row}");
+        let summary = app
+            .main_chat()
+            .messages()
+            .last()
+            .unwrap()
+            .tool_output
+            .clone();
+        let summary = summary.map(|output| output.as_text()).unwrap_or_default();
+        assert_eq!(summary.contains(COMPACTION_SUMMARY), !cancel, "{summary}");
         assert_eq!(handle.wait().await.status(), expected);
         assert_eq!(
             actor

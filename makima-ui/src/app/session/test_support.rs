@@ -183,6 +183,9 @@ impl App {
         main.set_body_sink(self.body_sink.clone());
         main.set_splash_frame(splash_frame);
         main.agent_id = root;
+        if self.queue.outbox.is_some() {
+            main.follow_items();
+        }
         self.chats.push(main);
         self.active_chat = 0;
         self.chat_index.clear();

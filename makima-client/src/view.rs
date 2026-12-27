@@ -118,6 +118,9 @@ pub enum Item {
         text: String,
         /// What a plugin calls who wrote it.
         writer: Option<String>,
+        /// Only for a screen that [has milestones](crate::Screen::has_milestones).
+        #[serde(default)]
+        pictures: u32,
     },
     Thinking {
         text: String,

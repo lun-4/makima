@@ -213,7 +213,7 @@ impl Chat {
                 self.talk.show(total, at, items);
                 if let Some(known) = known {
                     calls.retain(|id| !self.talk.panel.knows_call(id));
-                    self.know_calls(calls, known, was_saved);
+                    self.know_calls(calls, known, was_saved, None);
                 }
             }
             SessionPart::Live(live) => {
@@ -228,11 +228,17 @@ impl Chat {
     }
 
     /// Everything that is known of the calls on screen, after events were missed.
-    pub(crate) fn know_all_calls(&mut self, known: &KnownCalls<'_>) {
-        self.know_calls(self.talk.calls(), known, true);
+    pub(crate) fn know_all_calls(&mut self, known: &KnownCalls<'_>, batch: &Arc<RestoreBatch>) {
+        self.know_calls(self.talk.calls(), known, true, Some(batch));
     }
 
-    fn know_calls(&mut self, calls: Vec<String>, known: &KnownCalls<'_>, was_saved: bool) {
+    fn know_calls(
+        &mut self,
+        calls: Vec<String>,
+        known: &KnownCalls<'_>,
+        was_saved: bool,
+        batch: Option<&Arc<RestoreBatch>>,
+    ) {
         let panel = &mut self.talk.panel;
         for id in &calls {
             if let Some(row) = known.row_of(id) {
@@ -242,7 +248,7 @@ impl Chat {
         if was_saved {
             let mut bodies = drawn_by_tools(panel.messages());
             bodies.retain(|id| calls.contains(id));
-            panel.request_bodies(bodies, None);
+            panel.request_bodies(bodies, batch);
         }
     }
 
@@ -252,6 +258,15 @@ impl Chat {
         };
         let mut calls = calls_in(items).into_iter();
         calls.any(|id| !self.talk.panel.knows_call(&id))
+    }
+
+    /// Of items that came since the last time: the place of the item, and which of its pictures.
+    pub(crate) fn take_wanted_pictures(&mut self) -> Vec<(u32, u32)> {
+        self.talk.take_wanted()
+    }
+
+    pub(crate) fn have_picture(&mut self, place: (u32, u32), picture: ImageSource) {
+        self.talk.have_picture(place, picture);
     }
 
     /// What only this chat said, as that nobody runs its agent any more.
@@ -267,18 +282,33 @@ impl Chat {
 
     /// For a chat with [items](Self::has_items). Gives an event back that is no part of the
     /// conversation, or that has what a tool drew.
-    fn without_rows(&mut self, event: AgentEvent) -> Result<ChatEventResult, Box<AgentEvent>> {
+    fn without_rows(
+        &mut self,
+        event: AgentEvent,
+        plan_path: Option<&Path>,
+    ) -> Result<ChatEventResult, Box<AgentEvent>> {
         let result = match event {
             AgentEvent::ToolStart(start) => {
                 self.talk.panel.started(*start);
                 ChatEventResult::Continue
             }
             AgentEvent::ToolDone(done) => {
+                let plan = plan_path.filter(|path| done.wrote_to(path));
+                let plan = plan.map(|path| (written_content(&done), path));
                 self.talk.panel.ended(*done);
+                if let Some((content, path)) = plan {
+                    let (content, path) = (content.unwrap_or_default(), path.display());
+                    self.push(DisplayMessage::plan(content, path.to_string()));
+                }
                 ChatEventResult::Continue
             }
             AgentEvent::CompactionDone { status, error, .. } => {
                 ChatEventResult::CompactionDone { status, error }
+            }
+            // The call may have a record of its end by now.
+            AgentEvent::LiveToolBuf { call, body } => {
+                self.talk.panel.draws_into(call.id, body);
+                ChatEventResult::Continue
             }
             AgentEvent::Nudge => {
                 if self.talk.panel.last_message_text() != NUDGE_TEXT {
@@ -302,7 +332,7 @@ impl Chat {
 
     pub fn handle_event(&mut self, event: AgentEvent, plan_path: Option<&Path>) -> ChatEventResult {
         let event = match self.has_items {
-            true => match self.without_rows(event) {
+            true => match self.without_rows(event, plan_path) {
                 Ok(result) => return result,
                 Err(event) => *event,
             },
@@ -702,9 +732,6 @@ impl Chat {
     }
 
     pub fn cancel_in_progress(&mut self) {
-        if self.has_items {
-            return;
-        }
         if self.compaction.is_some() {
             self.settle_compaction_row(
                 COMPACTION_CANCELLED.into(),
@@ -717,10 +744,8 @@ impl Chat {
 
     /// Ends what the closed agent of this chat had running.
     pub fn stop_all(&mut self) {
-        if !self.has_items {
-            self.cancel_in_progress();
-            self.talk.panel.stop_all_calls();
-        }
+        self.cancel_in_progress();
+        self.talk.panel.stop_all_calls();
     }
 
     fn start_compaction_row(&mut self, strategy: String, context_size: u32) {
@@ -904,9 +929,32 @@ impl Chat {
         self.enable_auto_scroll();
     }
 
+    /// No prompt is on its way any more.
+    pub(crate) fn forget_sent(&mut self) {
+        self.talk.forget_early_prompts();
+    }
+
+    /// What was shown early is no part of the conversation, and something else follows.
+    pub(crate) fn settle_sent(&mut self) {
+        self.talk.settle_early();
+    }
+
+    /// What the user just sent, until the conversation has it.
+    pub(crate) fn show_sent(&mut self, text: String, images: Vec<ImageSource>) {
+        if self.has_items {
+            let role = DisplayRole::User;
+            let message = DisplayMessage::with_images(role, text, images);
+            self.talk.push_early(message);
+            self.enable_auto_scroll();
+        } else {
+            self.show_user_message(text, images);
+        }
+    }
+
     pub fn show_cancel_notice(&mut self, text: &str) {
         if self.has_items {
-            return;
+            let message = DisplayMessage::new(DisplayRole::Error, text.into());
+            return self.talk.push_early(message);
         }
         self.talk.panel.push_cancel_notice(text.into());
     }

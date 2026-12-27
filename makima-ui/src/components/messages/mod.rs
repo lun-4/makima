@@ -653,6 +653,7 @@ impl MessagesPanel {
         // One that is about to start is saved as if it had been interrupted.
         let is_over = msg.role.tool_status() != Some(ToolStatus::InProgress);
         if is_over || known.role.tool_status() == Some(ToolStatus::InProgress) {
+            msg.annotation = msg.annotation.take().or(known.annotation);
             msg.tool_output = known.tool_output;
             msg.cut_short = known.cut_short;
         }
@@ -694,6 +695,7 @@ impl MessagesPanel {
             if nothing_found {
                 msg.text = format!("{}\n{NO_FILES_FOUND}", msg.text);
             }
+            msg.annotation = msg.annotation.take().or(event.output.annotation());
             msg.tool_output = Some(Arc::new(event.output));
             msg.awaits_output = false;
             msg.cut_short = event.cut_short;
@@ -2053,6 +2055,13 @@ impl MessagesPanel {
         }
     }
 
+    /// As [`Self::register_live_buf`], for a row that knows how far its call got.
+    pub fn draws_into(&mut self, id: String, body: Arc<SharedBuf>) {
+        if self.find_call(&id).is_some() {
+            self.live_bufs.insert(id, body);
+        }
+    }
+
     pub fn register_live_buf(&mut self, id: String, body: Arc<SharedBuf>) {
         // A chat that was loaded while the call ran shows it as done.
         self.update_tool(&id, |msg| {
@@ -2500,6 +2509,7 @@ fn keep_drawn(known: DisplayMessage, now: &mut DisplayMessage) {
     now.tool_input = now.tool_input.take().or(known.tool_input);
     now.tool_raw_input = now.tool_raw_input.take().or(known.tool_raw_input);
     now.agent_link = now.agent_link.or(known.agent_link);
+    now.annotation = now.annotation.take().or(known.annotation);
     now.cut_short |= known.cut_short;
     now.awaits_output |= known.awaits_output;
     if now.tool_output.is_some() {

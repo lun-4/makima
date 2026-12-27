@@ -337,6 +337,7 @@ fn shown(piece: &Piece) -> Value {
             text,
             is_thinking,
             generation,
+            picture: _,
         } => {
             let kind = if *is_thinking { "thinking" } else { "agent" };
             json!([kind, text, generation])

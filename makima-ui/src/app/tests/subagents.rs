@@ -57,7 +57,11 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
         app.reset_ui_chrome();
         app.restore_display();
     } else {
-        app.display_post(None, &post);
+        app.update(Msg::Agent(Box::new(Envelope {
+            event: AgentEvent::Post(post.clone()),
+            subagent: None,
+            identity: None,
+        })));
     }
     render_app(&mut app, 100, 40);
     let area = app.msg_area();

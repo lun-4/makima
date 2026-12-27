@@ -513,6 +513,8 @@ pub fn pasted_lines(text: &str) -> String {
 
 impl App {
     pub(crate) fn handle_actor_event(&mut self, event: makima_agent::actor::ActorEvent) {
+        #[cfg(test)]
+        self.stand_in_delivers(&event);
         let makima_agent::actor::ActorEvent::Delivery(event) = event else {
             return;
         };
@@ -534,8 +536,10 @@ impl App {
             Some(delivery.result.outcome.agent_id()),
         );
         // The agent read the result after its last answer, which is complete.
-        self.chats[0].flush();
-        self.chats[0].push(notice);
+        if !self.chats[0].has_items() {
+            self.chats[0].flush();
+            self.chats[0].push(notice);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3116,6 +3120,10 @@ impl App {
         let Some(before) = self.partly_seen.take() else {
             return;
         };
+        // The session knows what it missed.
+        if self.chats[0].has_items() {
+            return;
+        }
         self.refresh_session_projection();
         let saved = self.state.projection.root_history();
         let mut saved = saved.iter().flat_map(|history| &*history.messages);
@@ -4451,6 +4459,7 @@ impl App {
 
     /// Finishes only the main turn's tools; descendants own their terminal events.
     fn terminalize_turn(&mut self, message: &str) {
+        self.chats[0].forget_sent();
         self.chats[0].fail_in_progress_except(message.into(), self.shell.active_ids());
         self.sync_task_picker();
     }
@@ -4602,8 +4611,7 @@ impl App {
         prompt: String,
     ) {
         self.state.plan = PlanState::None;
-        self.main_chat().push(DisplayMessage::plan(content, path));
-        self.main_chat().show_user_message(prompt, vec![]);
+        self.main_chat().show_implementation(content, path, prompt);
         self.record_run_start(run_id);
     }
 }

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
 
-use makima_agent::CompactionStatus;
+use makima_agent::{CompactionStatus, ToolInput};
 use makima_client::view::{Item, Live, MadeCall, Milestone, Spent, ToolState, Used};
 use makima_config::{ClockFormat, UiConfig};
 use makima_domain::calls::ChildCalls;
@@ -23,6 +23,7 @@ use super::tool_display::{
     thinking_prefix,
 };
 use super::{DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus, event_rows};
+use crate::app::shell::SHELL_ID_PREFIX;
 use crate::selection::Selection;
 use crate::theme::ThemesProvider;
 
@@ -58,14 +59,19 @@ struct OwnRow {
     message: DisplayMessage,
 }
 
-/// The panel has the items with the rows of the holder among them, and then `written`.
+/// The panel has the items with the rows of the holder among them, then those that are `early`, and
+/// then what is `written`.
 pub struct Talk {
     pub panel: MessagesPanel,
     /// Where `items` begin in the conversation. Each has one message in the panel.
     first: usize,
     items: Vec<Item>,
+    /// Items from this one on are new.
+    known: usize,
     /// In the order of their places.
     own: Vec<OwnRow>,
+    /// Prompts and stops that the conversation has in a moment, the oldest first.
+    early: Vec<DisplayMessage>,
     /// Of the answer that the model still writes, once it has a call in it. Only for a holder that
     /// shows calls as rows from [their names](Self::coming) on.
     written: Vec<DisplayMessage>,
@@ -101,7 +107,9 @@ impl Talk {
             panel,
             first: 0,
             items: Vec::new(),
+            known: 0,
             own: Vec::new(),
+            early: Vec::new(),
             written: Vec::new(),
             has_coming_rows: false,
             looked: BTreeSet::new(),
@@ -122,6 +130,9 @@ impl Talk {
 
     /// Behind everything there is.
     pub fn push_own(&mut self, message: DisplayMessage) {
+        if !self.early.is_empty() {
+            return self.push_early(message);
+        }
         let end = self.end();
         self.own.push(OwnRow {
             before: (end > 0).then_some(end),
@@ -133,8 +144,44 @@ impl Talk {
         }
     }
 
-    pub fn calls(&self) -> Vec<String> {
-        calls_in(&self.items)
+    /// As [`Self::push_own`], for a prompt or a stop that the conversation has in a moment. Its item takes
+    /// the place of this row.
+    pub fn push_early(&mut self, message: DisplayMessage) {
+        self.early.push(message);
+        self.lay(self.items.len(), Vec::new());
+    }
+
+    /// The conversation does not get them any more. They stay where they are.
+    pub fn settle_early(&mut self) {
+        for message in mem::take(&mut self.early) {
+            self.push_own(message);
+        }
+    }
+
+    /// No prompt is on its way.
+    pub fn forget_early_prompts(&mut self) {
+        let known = self.early.len();
+        self.early.retain(|row| row.role != DisplayRole::User);
+        if self.early.len() < known {
+            self.lay(self.items.len(), Vec::new());
+        }
+    }
+
+    /// Older rows than the one that an item stands for now are
+    /// in front of it for good.
+    fn replace_early(&mut self, from: usize, items: &[Item]) {
+        let known = mem::replace(&mut self.known, self.first + from + items.len());
+        let all = (self.first + from..).zip(items);
+        for (index, item) in all.skip_while(|(index, _)| *index < known) {
+            let Some(place) = self.early.iter().position(|row| stands_for(item, row)) else {
+                continue;
+            };
+            let older = self.early.drain(..=place).take(place);
+            self.own.extend(older.map(|message| OwnRow {
+                before: Some(index),
+                message,
+            }));
+        }
     }
 
     /// In front of the last prompt with this text, or behind everything if that is still to come.
@@ -155,8 +202,9 @@ impl Talk {
     }
 
     pub fn clear_own(&mut self) {
-        if !self.own.is_empty() {
+        if !(self.own.is_empty() && self.early.is_empty()) {
             self.own.clear();
+            self.early.clear();
             let items = mem::take(&mut self.items);
             self.write(0, items);
         }
@@ -199,8 +247,12 @@ impl Talk {
             }
         }
         all.extend(self.own[own..].iter().map(own_message));
-        all.extend(self.written.iter().cloned());
+        all.extend(self.early.iter().chain(&self.written).cloned());
         self.panel.rewrite(start, all);
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        calls_in(&self.items)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -211,7 +263,9 @@ impl Talk {
     pub fn clear(&mut self) {
         self.first = 0;
         self.items.clear();
+        self.known = 0;
         self.own.clear();
+        self.early.clear();
         self.written.clear();
         self.panel.rewrite(0, Vec::new());
         self.looked.clear();
@@ -269,6 +323,7 @@ impl Talk {
         let kept = total.saturating_sub(self.first);
         if kept < self.items.len() {
             self.items.truncate(kept);
+            self.known = total;
             if total == 0 {
                 self.own.iter_mut().for_each(|row| row.before = None);
             }
@@ -289,10 +344,11 @@ impl Talk {
             message
         });
         let messages = messages.collect();
+        self.replace_early(from, &items);
         self.lay(from, messages);
         for (index, item) in items.iter().enumerate() {
             let at = (self.first + from + index) as u32;
-            if let Item::User { pictures, .. } = item {
+            if let Item::User { pictures, .. } | Item::Agent { pictures, .. } = item {
                 let pictures = (0..*pictures).map(|picture| (at, picture));
                 self.wanted.extend(pictures);
             }
@@ -473,6 +529,14 @@ pub fn calls_in(items: &[Item]) -> Vec<String> {
     calls
 }
 
+fn stands_for(item: &Item, early: &DisplayMessage) -> bool {
+    match item {
+        Item::User { .. } => early.role == DisplayRole::User && early.text == text_of(item),
+        Item::Milestone(Milestone::Stopped) => early.text == event_rows::cancelled().text,
+        _ => false,
+    }
+}
+
 fn own_message(row: &OwnRow) -> DisplayMessage {
     row.message.clone()
 }
@@ -487,7 +551,9 @@ fn status_of(state: ToolState) -> ToolStatus {
 
 fn text_of(item: &Item) -> String {
     match item {
-        Item::User { text, pictures } if text.is_empty() && *pictures > 0 => {
+        Item::User { text, pictures } | Item::Agent { text, pictures, .. }
+            if text.is_empty() && *pictures > 0 =>
+        {
             IMAGE_PLACEHOLDER.to_owned()
         }
         Item::User { text, .. }
@@ -586,6 +652,9 @@ fn message_of(item: &Item) -> DisplayMessage {
         Item::Agent { writer, .. } => message.label = writer.as_deref().map(chip_prefix),
         Item::Thinking { writer, .. } => message.label = writer.as_deref().map(label_prefix),
         Item::Tool {
+            call,
+            name,
+            header,
             annotation,
             output_lines,
             made,
@@ -597,6 +666,13 @@ fn message_of(item: &Item) -> DisplayMessage {
             show_spent(&mut message, spent.as_ref());
             message.children = shows_made.then_some(ChildCalls::Result);
             message.calls = calls_of(made, 0).0;
+            if call.starts_with(SHELL_ID_PREFIX) {
+                let input = ToolInput::Code {
+                    language: name.as_str().into(),
+                    code: header.clone(),
+                };
+                message.tool_input = Some(Arc::new(input));
+            }
         }
         Item::User { .. } | Item::Note { .. } | Item::Milestone(_) => {}
     }

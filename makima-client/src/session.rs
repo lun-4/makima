@@ -2387,6 +2387,21 @@ impl Session {
         parts
     }
 
+    /// A picture of an [`Item`](crate::view::Item), by its place in the conversation: what kind it is, and
+    /// the data in base64.
+    #[must_use]
+    pub fn picture(&self, agent: &str, item: u32, picture: u32) -> Option<(&str, &str)> {
+        let (item, picture) = (item as usize, picture as usize);
+        let picture = self.journal.picture(agent, item, picture)?;
+        Some((&picture.media_type, &picture.data))
+    }
+
+    /// The main agent, once a record or an event names it.
+    #[must_use]
+    pub fn root(&self) -> Option<&str> {
+        self.journal.root()
+    }
+
     /// Whether an answer of the worker is on its way.
     #[must_use]
     pub fn is_asking(&self) -> bool {

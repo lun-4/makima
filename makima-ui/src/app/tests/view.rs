@@ -35,6 +35,7 @@ fn next_splash_text(app: &mut App) -> String {
 #[test]
 fn settled_app_owes_no_frame_and_does_not_animate() {
     let mut app = app_without_splash();
+    let _ = app.tick();
 
     assert_eq!(app.cadence(), Cadence::IDLE);
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");

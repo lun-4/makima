@@ -843,6 +843,11 @@ fn focused_queue_ctrl_b_respects_override_and_picker_precedence() {
 fn a_running_tool_hints_the_background_key_until_it_moves() {
     const HINT: &str = "Ctrl+B to background";
     let mut app = streaming_app();
+    app.update(agent_msg(AgentEvent::Post(Post {
+        text: "I run it".into(),
+        level: PostLevel::Info,
+        agent: None,
+    })));
     app.update(agent_msg(tool_start("call_hint", "bash")));
     assert!(
         rendered(&mut app).contains(HINT),

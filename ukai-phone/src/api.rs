@@ -671,6 +671,7 @@ pub enum Item {
     Agent {
         text: String,
         writer: Option<String>,
+        pictures: u32,
     },
     Thinking {
         text: String,
