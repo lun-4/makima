@@ -29,20 +29,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import net.ln4.ukai.core.Answers
 import net.ln4.ukai.core.Ask
 import net.ln4.ukai.core.PermissionChoice
@@ -83,10 +82,21 @@ fun AskPanel(ask: Ask, more: Int, thread: OpenThread, tallest: Dp, modifier: Mod
     }
 }
 
-/** The rest of a long line is indented, so that it does not pass for the next one. */
-private fun linesOf(scope: String) = buildAnnotatedString {
-    scope.split('\n').forEach { line ->
-        withStyle(ParagraphStyle(textIndent = TextIndent(restLine = 14.sp))) { append(line) }
+/** One bar for each line, so that the rest of a long one does not pass for the next. */
+@Composable
+private fun Lines(scope: String) {
+    val color = Look.colors.dim
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        scope.split('\n').forEach { line ->
+            Text(
+                line,
+                Modifier
+                    .fillMaxWidth()
+                    .drawBehind { drawLine(color, Offset.Zero, Offset(0f, size.height), 2.dp.toPx()) }
+                    .padding(start = 10.dp),
+                style = Look.mono,
+            )
+        }
     }
 }
 
@@ -95,6 +105,9 @@ private fun Permission(ask: Ask.Permission, tallest: Dp, listens: Boolean, answe
     val colors = Look.colors
     var isUnfolded by remember { mutableStateOf(false) }
     var guidance by remember { mutableStateOf("") }
+    val scroll = rememberScrollState()
+    // Its largest value until it was measured.
+    val hasMore = scroll.canScrollForward && scroll.maxValue < Int.MAX_VALUE
     val deny = { answer(PermissionChoice.Deny) }
     val guide = { if (listens && guidance.isNotBlank()) answer(PermissionChoice.DenyWithGuidance(guidance.trim())) }
     Text(
@@ -111,12 +124,13 @@ private fun Permission(ask: Ask.Permission, tallest: Dp, listens: Boolean, answe
             .background(colors.background, BLOCK)
             .border(1.dp, colors.line, BLOCK)
             .heightIn(max = tallest)
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scroll)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ask.scopes.forEach { Text(linesOf(it), style = Look.mono) }
+        ask.scopes.forEach { Lines(it) }
     }
+    if (hasMore) Text("More below", style = Look.label, color = colors.dim)
     AnimatedVisibility(isUnfolded) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(WIDER, style = Look.small, color = colors.dim)

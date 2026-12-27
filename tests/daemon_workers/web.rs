@@ -16,6 +16,8 @@ use super::*;
 const NOT_CONNECTED: &str = "Not connected for";
 const WORKING: &str = "Working";
 const SWITCHED: &[u8] = b"HTTP/1.1 101";
+const ALLOW: &str =
+    "[...document.querySelectorAll('.ask button')].find((it) => it.innerText === 'Allow')";
 /// A red pixel.
 pub(super) const PICTURE: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -548,8 +550,6 @@ fn a_plugin_answers_in_its_window_during_a_turn() {
 /// A click that was meant for what was there a moment before allows nothing.
 #[test]
 fn what_comes_up_under_the_mouse_is_not_answered() {
-    const ALLOW: &str =
-        "[...document.querySelectorAll('.ask button')].find((it) => it.innerText === 'Allow')";
     let mut desk = Machine::new();
     desk.home.set_init(PLUGIN);
     start_threads(&mut desk, &[PROMPT]);
@@ -584,6 +584,39 @@ fn what_comes_up_under_the_mouse_is_not_answered() {
     turn.call("bash", &json!({ "command": "echo it ran" }));
     page.wait_until("window.wasEarly !== undefined");
     assert_eq!(page.eval("window.wasEarly"), true);
+    page.click("Allow");
+    desk.home.provider.next_turn().finish("done");
+    page.wait_for_text("done");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// Nobody should allow what they did not see.
+#[test]
+fn a_long_command_is_read_on_the_way_to_allow() {
+    const ROWS: usize = 40;
+    const ASK: &str = "document.querySelector('.ask')";
+    const SCOPES: &str = "document.querySelector('.scopes')";
+    let mut desk = Machine::new();
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Phone);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    send(&page, "go on");
+    let rows: Vec<String> = (0..ROWS).map(|row| format!("echo row {row}")).collect();
+    let turn = desk.home.provider.next_turn();
+    turn.call("bash", &json!({ "command": rows.join("\n") }));
+    page.wait_until(&format!("{ALLOW} !== undefined"));
+
+    let is_whole = format!("{SCOPES}.scrollHeight <= {SCOPES}.clientHeight");
+    assert_eq!(page.eval(&is_whole), true, "it scrolls by itself");
+    let bottom = |it: &str| format!("{it}.getBoundingClientRect().bottom");
+    let is_in_view = format!("{} <= {}", bottom(ALLOW), bottom(ASK));
+    assert_eq!(page.eval(&is_in_view), false, "before the command was read");
+    page.eval(&format!("{ASK}.scrollTo(0, {ASK}.scrollHeight)"));
+    page.wait_until(&is_in_view);
     page.click("Allow");
     desk.home.provider.next_turn().finish("done");
     page.wait_for_text("done");
