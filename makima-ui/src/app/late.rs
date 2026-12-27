@@ -10,7 +10,7 @@ use super::composer::{MAYBE_SENT, with_images};
 use super::{App, Notice};
 use crate::components::input::Submission;
 
-const WORKER_BUSY: &str = "The session worker is busy. This goes on once it has answered.";
+const WORKER_BUSY: &str = "The session is busy. This goes on once it has answered.";
 const WORKER_BUSY_KEY: &str = "worker_busy";
 const NOT_SENT: &str = "This was not sent";
 const DROPPED: &str =

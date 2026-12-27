@@ -73,7 +73,7 @@ const FORCED_LOG: &str = "exiting without a shutdown";
 const LATE_LOG: &str = "shutdown did not end in time";
 /// Plugins get a time of their own to end, which this is below.
 const LESS_THAN_A_WORKER_GETS: Duration = Duration::from_secs(20);
-const STUCK_LOG: &str = "a session worker was stuck";
+const STUCK_LOG: &str = "plugins did not end in time";
 const LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
 const SHORT_LIMIT: &str = "1";
 /// How often a signal is sent until the process ends. Only one that comes a

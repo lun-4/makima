@@ -74,8 +74,8 @@ const WORKER_SHUTDOWN_TIMEOUT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration
 /// How long leaving waits for what the user just sent.
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const SEND_POLL: Duration = Duration::from_millis(10);
-const STILL_SENDING: &str = "Waiting until the session worker has what you sent";
-const WORKER_STUCK: &str = "the session worker did not finish in time";
+const STILL_SENDING: &str = "Waiting until the session has what you sent";
+const WORKER_STUCK: &str = "a session did not finish in time";
 const NOT_LIVE_ERR: &str = "session not live";
 const TAB_STOPPED: &str = "A session in another tab stopped";
 const TAB_LOST: &str = "A tab did not come back with the reload";

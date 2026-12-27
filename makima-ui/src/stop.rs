@@ -116,7 +116,7 @@ mod unix {
     /// one request can arrive twice. Only a later signal is a second request.
     const REPEAT_AFTER: Duration = Duration::from_secs(1);
     /// The sum of the limits of a normal shutdown, so it only ends one that hangs
-    /// where no limit holds: 3 s for what was sent, 25 s until the workers have
+    /// where no limit holds: 3 s for what was sent, 25 s until the sessions have
     /// saved, 3 s for settings, and 29 s until they are over.
     const SHUTDOWN_LIMIT: Duration = Duration::from_secs(60);
     /// Another limit in seconds, for tests.

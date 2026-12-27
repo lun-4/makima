@@ -365,7 +365,7 @@ fn a_reload_of_a_broken_configuration_changes_nothing() {
     let mut tui = open_tui(&home, &["--prompt", PROMPT]);
     let turn = home.provider.next_turn();
     drop(turn);
-    tui.wait_for_word("working");
+    tui.wait_for_text("working on it");
     tui.type_keys(b"\x1b[27u\x1b[27u");
     home.break_config();
     tui.type_keys(b"/reload\r");
@@ -448,13 +448,15 @@ fn what_was_sent_before_quitting_is_the_draft() {
 /// How long a thread of `process` ran, and how many times it got to.
 #[cfg(target_os = "linux")]
 fn runs_of(process: u32, thread: &str) -> (u64, u64) {
-    let tasks = fs::read_dir(format!("/proc/{process}/task")).unwrap();
-    let mut tasks = tasks.flatten().map(|task| task.path());
     let is_it = |task: &PathBuf| {
         let name = fs::read_to_string(task.join("comm")).unwrap_or_default();
         name.trim_end() == thread
     };
-    let said = fs::read_to_string(tasks.find(is_it).unwrap().join("schedstat")).unwrap();
+    let task = wait_for(thread, || {
+        let tasks = fs::read_dir(format!("/proc/{process}/task")).unwrap();
+        tasks.flatten().map(|task| task.path()).find(is_it)
+    });
+    let said = fs::read_to_string(task.join("schedstat")).unwrap();
     let mut said = said.split_whitespace().map(|it| it.parse().unwrap());
     let (nanos, _waited, times) = (said.next().unwrap(), said.next(), said.next().unwrap());
     (nanos, times)
