@@ -16,7 +16,6 @@ mod parts;
 mod qr;
 mod shell;
 mod surfaces;
-mod talk;
 mod tasks;
 #[cfg(test)]
 mod tests;

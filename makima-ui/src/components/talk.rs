@@ -1,10 +1,12 @@
-//! The conversation of a thread, in the panel that every session of makima has. The core says which
-//! items there are; what is unfolded and where the user looks is the panel's.
+//! The conversation of an agent as makima-client gives it, in the panel that shows it. The client says
+//! which items there are; what is unfolded and where the user looks is the panel's. What it lacks it
+//! asks its holder for.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use makima_agent::CompactionStatus;
+use makima_client::view::{Item, Live, MadeCall, Milestone, Spent, ToolState, Used};
 use makima_config::{ClockFormat, UiConfig};
 use makima_domain::calls::ChildCalls;
 use makima_domain::{Post, PostLevel};
@@ -12,31 +14,45 @@ use makima_lua::{WinView, as_json};
 use makima_providers::{ImageSource, TokenUsage};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use serde_json::{Value, json};
-use ukai_core_host::SessionAction;
-use ukai_core_host::view::{Item, Live, MadeCall, Milestone, Spent, ToolState, Used};
+use serde_json::Value;
 
-use makima_ui::components::event_rows;
-use makima_ui::components::messages::MessagesPanel;
-use makima_ui::components::tool_display::{
+use super::messages::MessagesPanel;
+use super::tool_display::{
     append_annotation, assistant_prefix, chip_prefix, format_timestamp_now, label_prefix,
     thinking_prefix,
 };
-use makima_ui::components::{DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus};
-use makima_ui::selection::Selection;
-use makima_ui::theme::ThemesProvider;
+use super::{DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus, event_rows};
+use crate::selection::Selection;
+use crate::theme::ThemesProvider;
 
-use super::surfaces::{ONLY, SPLASH, touch};
-
-/// Between a header and its annotation, as the core writes them in one line.
+/// Between a header and its annotation, as the client writes them in one line.
 const ANNOTATION: &str = " · ";
 
-pub(super) struct Talk {
-    pub(super) panel: MessagesPanel,
+/// The width and the height that a splash is wanted in, and for how many seconds it has been shown.
+pub type SplashSize = (u16, u16, f32);
+
+#[derive(Debug, PartialEq)]
+pub enum Need {
+    /// All that this call shows, from now on.
+    Body(String),
+    /// The items before the first one.
+    Earlier,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Clicked {
+    /// Something that leads to this agent.
+    Agent(String),
+    /// What a plugin drew for this call.
+    Body { call: String, line: Option<u32> },
+}
+
+pub struct Talk {
+    pub panel: MessagesPanel,
     /// Where `items` begin in the conversation. Each has one message in the panel.
     first: usize,
     items: Vec<Item>,
-    /// Calls whose bodies the core follows.
+    /// Calls whose bodies the holder follows.
     looked: BTreeSet<String>,
     /// More was asked for, and is not here yet.
     wants_earlier: bool,
@@ -46,15 +62,15 @@ pub(super) struct Talk {
     wanted: Vec<(u32, u32)>,
     pictures: BTreeMap<u32, BTreeMap<u32, ImageSource>>,
     /// The names of calls that the model still writes.
-    pub(super) coming: Vec<String>,
-    pub(super) retry: Option<String>,
+    pub coming: Vec<String>,
+    pub retry: Option<String>,
     /// The size that the worker draws the splash of an empty conversation in.
     splash: Option<(u16, u16)>,
     clock: ClockFormat,
 }
 
 impl Talk {
-    pub(super) fn new(config: UiConfig, themes: Arc<dyn ThemesProvider>) -> Self {
+    pub fn new(config: UiConfig, themes: Arc<dyn ThemesProvider>) -> Self {
         Self {
             clock: config.clock_format,
             panel: MessagesPanel::new(config, None, themes),
@@ -71,12 +87,12 @@ impl Talk {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
     /// The conversation of another agent comes.
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.first = 0;
         self.items.clear();
         self.panel.rewrite(0, Vec::new());
@@ -87,7 +103,7 @@ impl Talk {
     }
 
     /// `items` touch what is there on either side, or are within.
-    pub(super) fn show(&mut self, total: u32, at: u32, items: Vec<Item>) {
+    pub fn show(&mut self, total: u32, at: u32, items: Vec<Item>) {
         let (total, at) = (total as usize, at as usize);
         if self.items.is_empty() {
             self.first = at;
@@ -161,11 +177,11 @@ impl Talk {
         self.items.extend(items);
     }
 
-    pub(super) fn take_wanted(&mut self) -> Vec<(u32, u32)> {
+    pub fn take_wanted(&mut self) -> Vec<(u32, u32)> {
         std::mem::take(&mut self.wanted)
     }
 
-    pub(super) fn have_picture(&mut self, (item, picture): (u32, u32), source: ImageSource) {
+    pub fn have_picture(&mut self, (item, picture): (u32, u32), source: ImageSource) {
         let pictures = self.pictures.entry(item).or_default();
         pictures.insert(picture, source);
         let pictures = pictures.values().cloned().collect();
@@ -174,7 +190,7 @@ impl Talk {
         }
     }
 
-    pub(super) fn live(&mut self, live: &Live) {
+    pub fn live(&mut self, live: &Live) {
         self.coming.clone_from(&live.coming);
         self.retry.clone_from(&live.retry);
         let panel = &mut self.panel;
@@ -196,7 +212,7 @@ impl Talk {
     }
 
     /// All that a call shows, once it is known. What no plugin draws is folded here.
-    pub(super) fn body(&mut self, call: &str, text: String, styled: Option<&str>) {
+    pub fn body(&mut self, call: &str, text: String, styled: Option<&str>) {
         match styled.map(as_json::body) {
             Some(Ok(body)) => {
                 self.panel.set_output(call, None);
@@ -210,47 +226,35 @@ impl Talk {
         }
     }
 
-    /// Has the worker draw the splash for as long as it is on screen.
-    pub(super) fn follow_splash(&mut self) -> Option<SessionAction> {
+    /// What the worker has to hear of the splash since the last time: it draws one for as long as that
+    /// is on screen, and is told when it is not any more.
+    pub fn follow_splash(&mut self) -> Option<Option<SplashSize>> {
         let wanted = self.panel.wanted_splash();
         let size = wanted.map(|(width, height, _)| (width, height));
         if size == self.splash {
             return None;
         }
         self.splash = size;
-        let event = match wanted {
-            Some((width, height, elapsed_secs)) => json!({
-                "type": "show",
-                "width": width,
-                "height": height,
-                "elapsed_secs": elapsed_secs,
-            }),
-            None => json!({ "type": "hide" }),
-        };
-        Some(touch(SPLASH, ONLY, &event))
+        Some(wanted)
     }
 
     /// The next worker knows nothing of it.
-    pub(super) fn forget_splash(&mut self) {
+    pub fn forget_splash(&mut self) {
         self.splash = None;
     }
 
-    /// What the core has to hear of the last frame.
-    pub(super) fn drawn(&mut self) -> Vec<SessionAction> {
+    /// What the last frame lacked.
+    pub fn drawn(&mut self) -> Vec<Need> {
         let drawn = self.panel.drawn_calls();
         let new = drawn.filter(|call| !self.looked.contains(*call) && !self.is_compaction(call));
         let new: Vec<String> = new.map(str::to_owned).collect();
         self.looked.extend(new.iter().cloned());
-        let looks = new.into_iter().map(|call| SessionAction::Look {
-            call,
-            is_seen: true,
-        });
-        let mut acts: Vec<SessionAction> = looks.collect();
+        let mut wanted: Vec<Need> = new.into_iter().map(Need::Body).collect();
         if self.first > 0 && self.panel.scroll_top() == 0 && !self.wants_earlier {
             self.wants_earlier = true;
-            acts.push(SessionAction::Earlier);
+            wanted.push(Need::Earlier);
         }
-        acts
+        wanted
     }
 
     /// The worker knows no call of this name.
@@ -259,13 +263,7 @@ impl Talk {
         items.any(|item| matches!(item, Item::Milestone(_)) && row_of(item) == Some(call))
     }
 
-    pub(super) fn draw(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        is_selecting: bool,
-        is_covered: bool,
-    ) {
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, is_selecting: bool, is_covered: bool) {
         self.panel.view(frame, area, is_selecting, !is_covered);
         // The user goes on looking at the same row.
         if let Some(below) = self.below.take() {
@@ -275,28 +273,27 @@ impl Talk {
         }
     }
 
-    pub(super) fn click(&mut self, (column, row): (u16, u16), area: Rect) -> Option<SessionAction> {
+    pub fn click(&mut self, (column, row): (u16, u16), area: Rect) -> Option<Clicked> {
         if let Some(agent) = self.panel.result_navigation_at(row, area) {
             let is_text = self.panel.is_text_at(row, column, area);
-            let agent = Some(agent.to_string());
-            return is_text.then_some(SessionAction::Agent { agent });
+            return is_text.then(|| Clicked::Agent(agent.to_string()));
         }
         if let Some((call, line)) = self.panel.call_at(row, area)
             && self.panel.has_snapshot(call)
         {
             let line = line.and_then(|line| u32::try_from(line).ok());
             let call = call.to_owned();
-            return Some(SessionAction::Click { call, line });
+            return Some(Clicked::Body { call, line });
         }
         self.panel.handle_click(row, area);
         None
     }
 
-    pub(super) fn selected(&self, selection: &Selection, area: Rect) -> String {
+    pub fn selected(&self, selection: &Selection, area: Rect) -> String {
         self.panel.extract_selection_text(selection, area)
     }
 
-    pub(super) fn win_view(&self) -> WinView {
+    pub fn win_view(&self) -> WinView {
         self.panel.win_view()
     }
 }
@@ -500,7 +497,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use makima_ui::theme::InMemoryThemesProvider;
+    use crate::theme::InMemoryThemesProvider;
 
     fn user(text: &str) -> Item {
         Item::User {
@@ -607,8 +604,8 @@ mod tests {
         })
     }
 
-    /// The rows as the user sees them, and what the core hears of them.
-    fn drawn(talk: &mut Talk) -> (String, Vec<SessionAction>) {
+    /// The rows as the user sees them, and what they lack.
+    fn drawn(talk: &mut Talk) -> (String, Vec<Need>) {
         let area = Rect::new(0, 0, 80, 40);
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal
@@ -624,10 +621,9 @@ mod tests {
     fn a_compaction_is_one_row_that_no_worker_is_asked_about() {
         let mut talk = talk();
         talk.show(13, 12, vec![compaction(ToolState::Running, "")]);
-        let (shown, acts) = drawn(&mut talk);
+        let (shown, wanted) = drawn(&mut talk);
         assert!(shown.contains("Compacting context (summary)"), "{shown}");
-        let looks = |act: &SessionAction| matches!(act, SessionAction::Look { call, .. } if call.starts_with("compaction"));
-        assert!(!acts.iter().any(looks), "{acts:?}");
+        assert_eq!(wanted, [Need::Body("call".to_owned()), Need::Earlier]);
         talk.show(13, 12, vec![compaction(ToolState::Done, "all of it")]);
         let (shown, _) = drawn(&mut talk);
         let header = "Context compacted (summary, 1.5k \u{2192} 20 tokens)";
@@ -667,10 +663,9 @@ mod tests {
         assert!(shown.contains("[Result from a scout]"), "{shown}");
         let row = shown.lines().position(|row| row.contains("[View child"));
         let area = Rect::new(0, 0, 80, 40);
-        let agent = Some(AGENT.to_owned());
         assert_eq!(
             talk.click((3, row.unwrap() as u16), area),
-            Some(SessionAction::Agent { agent })
+            Some(Clicked::Agent(AGENT.to_owned()))
         );
     }
 

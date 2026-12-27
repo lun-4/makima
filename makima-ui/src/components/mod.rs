@@ -31,6 +31,7 @@ pub mod search_modal;
 pub mod session_layout;
 pub mod split_layout;
 pub mod streaming_content;
+pub mod talk;
 pub mod task_list;
 pub mod theme_picker;
 pub(crate) mod thinking;

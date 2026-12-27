@@ -40,6 +40,7 @@ use makima_ui::components::question_form::{QuestionAction, QuestionForm};
 use makima_ui::components::queue_panel::{self, QueueEntry};
 use makima_ui::components::search_modal::{SearchAction, SearchModal};
 use makima_ui::components::session_layout::{Bottom, SessionLayout, Wanted};
+use makima_ui::components::talk::{Clicked, Need, SplashSize, Talk};
 use makima_ui::components::theme_picker::ThemePicker;
 use makima_ui::components::{hint_line, toasts};
 use makima_ui::image::listed_images;
@@ -54,10 +55,9 @@ use super::shell::{
     SHOW_THINKING, TRUST,
 };
 use super::surfaces::{
-    self, BARS, EDITOR, EditorState, MENU, MenuState, News, ONLY, Surfaces, TOASTS, Wish, close,
-    discard, run_keymap, touch,
+    self, BARS, EDITOR, EditorState, MENU, MenuState, News, ONLY, SPLASH, Surfaces, TOASTS, Wish,
+    close, discard, run_keymap, touch,
 };
-use super::talk::Talk;
 use super::tasks::{Done, TaskList};
 
 const WHEEL_ROWS: i32 = 3;
@@ -1557,7 +1557,7 @@ impl Open {
                 true => self.talk.click((at.x, at.y), self.talk_area),
                 false => None,
             };
-            return self.wants.extend(act.map(Want::Act));
+            return self.wants.extend(act.map(|act| Want::Act(clicked(act))));
         };
         let ask = self.asks.first().map(|ask| id_of(ask).to_owned());
         match target {
@@ -1637,13 +1637,19 @@ impl Open {
             self.drawn_theme = theme;
             self.wants.push(Want::Appear);
         }
-        for act in self.talk.drawn() {
-            self.act(act);
+        for need in self.talk.drawn() {
+            self.act(match need {
+                Need::Body(call) => SessionAction::Look {
+                    call,
+                    is_seen: true,
+                },
+                Need::Earlier => SessionAction::Earlier,
+            });
         }
         if self.link == SessionLink::Ready
-            && let Some(act) = self.talk.follow_splash()
+            && let Some(size) = self.talk.follow_splash()
         {
-            self.act(act);
+            self.act(splash(size));
         }
         self.tell_windows();
         for (id, wish) in self.surfaces.take_wishes() {
@@ -2025,4 +2031,25 @@ fn answered(ask: String, action: QuestionAction) -> Option<SessionAction> {
         QuestionAction::Consumed | QuestionAction::Ignored => return None,
     };
     Some(SessionAction::Answer { ask, answers })
+}
+
+fn clicked(clicked: Clicked) -> SessionAction {
+    match clicked {
+        Clicked::Agent(agent) => SessionAction::Agent { agent: Some(agent) },
+        Clicked::Body { call, line } => SessionAction::Click { call, line },
+    }
+}
+
+/// Has the worker draw the splash in this size, or stop.
+fn splash(size: Option<SplashSize>) -> SessionAction {
+    let event = match size {
+        Some((width, height, elapsed_secs)) => json!({
+            "type": "show",
+            "width": width,
+            "height": height,
+            "elapsed_secs": elapsed_secs,
+        }),
+        None => json!({ "type": "hide" }),
+    };
+    touch(SPLASH, ONLY, &event)
 }
