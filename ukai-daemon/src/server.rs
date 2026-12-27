@@ -502,6 +502,12 @@ impl Daemon {
         self.threads.clone()
     }
 
+    /// Whether the directory began anew without the machines and phones that were in it.
+    #[must_use]
+    pub fn has_lost_others(&self) -> bool {
+        self.shared.state.has_lost_others
+    }
+
     /// This machine's node id.
     #[must_use]
     pub fn node(&self) -> String {
@@ -972,7 +978,7 @@ async fn perform(
             keep_nodes,
             decline_revocations,
         } => {
-            if client.is_some_and(|client| mesh.is_client_only(client)) {
+            if client.is_some_and(|client| !mesh.has_a_say(client)) {
                 return Err(RequestError::NotFromAPhone);
             }
             let choices = mesh.choices(&keep_nodes, &decline_revocations)?;

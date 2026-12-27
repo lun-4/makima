@@ -2,6 +2,7 @@
 
 mod copies;
 mod plugins;
+mod renewal;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,9 +31,9 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
-    NOT_ENROLLED, NOT_FROM_A_PHONE, NativeSpawner, Network, NoDaemon, OWNER_ONLY, Options,
-    PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME,
-    Web, WorkerOptions, find,
+    NO_MACHINE, NOT_ENROLLED, NOT_FROM_A_PHONE, NativeSpawner, Network, NoDaemon, OWNER_ONLY,
+    Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError,
+    TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
@@ -45,7 +46,7 @@ use ukai_store::{OwnedSession, UkaiStore};
 const ELSEWHERE: &str = "elsewhere";
 const CLIENT: &str = "test";
 /// How nodes talk to each other.
-const PEER_VERSION: u32 = 2;
+const PEER_VERSION: u32 = 3;
 const VERSION: &str = "1.2.3";
 const SESSION: &str = "CiH9VbhdECTNHWhseYhXf";
 const ACTOR_SECRET: &str = "5ec2e75ec2e75ec2e75ec2e75ec2e75e";
@@ -67,6 +68,7 @@ struct Machine {
 
 struct Running {
     address: Address,
+    has_lost_others: bool,
     learn: flume::Sender<Address>,
     stop: flume::Sender<()>,
     thread: JoinHandle<()>,
@@ -114,7 +116,7 @@ impl Machine {
         migration_poll: Duration,
     ) -> Result<Running, StartError> {
         let daemon = Daemon::start(Options {
-            ukai: self.root.path().join("ukai"),
+            ukai: self.ukai(),
             projects: self.projects(),
             scratch: self.root.path().join("scratch"),
             makima_version: VERSION.to_owned(),
@@ -144,6 +146,7 @@ impl Machine {
             },
         })?;
         let address = daemon.address();
+        let has_lost_others = daemon.has_lost_others();
         let (learn, learned) = flume::unbounded();
         let (stop, stopped) = flume::bounded::<()>(0);
         let thread = thread::spawn(move || {
@@ -158,10 +161,15 @@ impl Machine {
         });
         Ok(Running {
             address,
+            has_lost_others,
             learn,
             stop,
             thread,
         })
+    }
+
+    fn ukai(&self) -> PathBuf {
+        self.root.path().join("ukai")
     }
 
     fn config(&self) -> PathBuf {
@@ -280,7 +288,7 @@ fn a_file_left_by_a_dead_daemon_or_another_machine_is_no_daemon() {
     };
     assert!(matches!(refused(&machine), NoDaemon::None));
     let running = machine.start().unwrap();
-    let path = machine.state().path().join("daemon.json");
+    let path = machine.ukai().join("daemon.json");
     let left_behind = fs::read(&path).unwrap();
     let own = HostId::current().unwrap().boot_id;
     let renamed = |boot_id: &str| {
@@ -632,7 +640,7 @@ fn hello(secret: Option<&str>) -> Value {
     json!({ "type": "hello", "version": PEER_VERSION, "name": "actor", "secret": secret })
 }
 
-#[test_case(PEER_VERSION - 1, "actor has an older version of ukai; update makima there" ; "the other one")]
+#[test_case(PEER_VERSION - 1, "actor has an older version of ukai; update makima there, then enroll it again" ; "the other one")]
 #[test_case(PEER_VERSION + 1, "this machine has an older version of ukai than actor; update makima here" ; "this one")]
 fn an_enrollment_names_the_machine_to_update(version: u32, says: &str) {
     let laptop = Machine::new();
@@ -654,9 +662,9 @@ fn an_enrollment_names_the_machine_to_update(version: u32, says: &str) {
 }
 
 /// Or one that was not updated would go on trusting whoever was revoked. It is good for nothing else.
-#[test_case(PEER_VERSION - 1, "actor has an older version of ukai; update makima there" ; "an older one")]
-#[test_case(PEER_VERSION + 1, "this machine has an older version of ukai than actor; update makima here" ; "a newer one")]
-fn revocations_pass_between_versions(version: u32, says: &str) {
+#[test]
+fn revocations_pass_between_versions() {
+    let says = "this machine has an older version of ukai than actor; update makima here";
     let (desk, laptop, tablet) = (Machine::new(), Machine::new(), Machine::new());
     let (desk_up, mut at_desk) = desk.up();
     let (laptop_up, mut at_laptop) = laptop.up();
@@ -686,7 +694,7 @@ fn revocations_pass_between_versions(version: u32, says: &str) {
     wait_until(&mut at_desk, |client| sees_online(client, &id, false));
 
     let mut other = hello(None);
-    other["version"] = json!(version);
+    other["version"] = json!(PEER_VERSION + 1);
     let link = meet(&other);
     let unknown = json!([{ "kind": "from_the_future" }, id, { "wall_ms": 1, "counter": 0 }]);
     say(&link, &json!({ "type": "from_the_future" }));
@@ -708,7 +716,6 @@ fn revocations_pass_between_versions(version: u32, says: &str) {
     while !hear(&link).to_string().contains("revocation") {}
     let node = NodeId::try_from(tablet_id.clone()).unwrap();
     let body = Body::Revocation {
-        kept: Vec::new(),
         declined: BTreeSet::new(),
     };
     let revocation = actor.write(Key::Revocation { node }, body);
@@ -723,6 +730,52 @@ fn revocations_pass_between_versions(version: u32, says: &str) {
     for running in [desk_up, laptop_up, tablet_up] {
         running.stop();
     }
+}
+
+/// It could check no entry, and would keep whoever is revoked.
+#[test]
+fn a_machine_that_is_too_old_is_told_so_and_hears_nothing() {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let actor = Actor::new(9);
+    let ticket = ticket(&mut at_desk);
+    for secret in [None, Some(copies::secret_of(&ticket))] {
+        let link = actor.dial(&desk_up);
+        let mut old = hello(secret);
+        old["version"] = json!(PEER_VERSION - 1);
+        say(&link, &old);
+        assert_eq!(hear(&link)["type"], "hello");
+        let refused = hear(&link);
+        assert_eq!(refused["type"], "refused");
+        assert_eq!(refused["reason"], TOO_OLD);
+        assert!(link.incoming.recv().is_err());
+    }
+    assert_eq!(nodes(&mut at_desk).len(), 1);
+    drop((actor, at_desk));
+    desk_up.stop();
+}
+
+/// It would have a say from then on.
+#[test]
+fn nobody_enrolls_with_a_phone() {
+    let laptop = Machine::new();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let phone = Actor::new(9);
+    let ticket = phone.ticket();
+    let refused = thread::scope(|scope| {
+        let enrolling = scope.spawn(|| enroll(&mut at_laptop, &ticket));
+        let link = phone.net.links().recv().unwrap();
+        hear(&link);
+        let mut hello = hello(None);
+        hello["client_only"] = json!(true);
+        say(&link, &hello);
+        assert_eq!(hear(&link)["reason"], NO_MACHINE);
+        enrolling.join().unwrap().unwrap_err()
+    });
+    assert!(refused.to_string().contains(NO_MACHINE), "{refused}");
+    assert_eq!(nodes(&mut at_laptop).len(), 1);
+    drop((at_laptop, phone));
+    laptop_up.stop();
 }
 
 /// A phone may have been updated, and the machine where the thread is not.
@@ -783,7 +836,7 @@ fn resting(session: &str, cwd: &str) -> OwnedSession {
 fn leave_a_message(machine: &Machine) {
     let cwd = machine.folder("app");
     let waits = json!({ "project": null, "cwd": cwd, "model": null, "from": null, "since": 0, "prompts": ["hi"] });
-    let ukai = UkaiStore::open(&machine.root.path().join("ukai")).unwrap();
+    let ukai = UkaiStore::open(&machine.ukai()).unwrap();
     ukai.own_session(&resting(SESSION, &cwd)).unwrap();
     ukai.set_waiting_thread(SESSION, Some(&waits.to_string()))
         .unwrap();
@@ -799,7 +852,7 @@ fn a_session_is_not_taken_while_a_worker_of_it_starts() {
     desk.limits.slice = NEVER;
     desk.limits.call = NEVER;
     let cwd = desk.folder("app");
-    let ukai = UkaiStore::open(&desk.root.path().join("ukai")).unwrap();
+    let ukai = UkaiStore::open(&desk.ukai()).unwrap();
     ukai.own_session(&resting(SESSION, &cwd)).unwrap();
     drop(ukai);
     let (desk_up, mut at_desk) = desk.up();
@@ -892,7 +945,7 @@ fn a_message_that_is_stuck_does_not_hold_up_the_news_of_other_machines() {
     desk.limits.slice = NEVER;
     desk.limits.call = NEVER;
     leave_a_message(&desk);
-    let ukai = UkaiStore::open(&laptop.root.path().join("ukai")).unwrap();
+    let ukai = UkaiStore::open(&laptop.ukai()).unwrap();
     ukai.own_session(&resting(ELSEWHERE, &laptop.folder("app")))
         .unwrap();
     drop(ukai);

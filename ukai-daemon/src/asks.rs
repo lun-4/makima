@@ -283,6 +283,9 @@ impl LineReader {
 mod tests {
     use test_case::test_case;
 
+    use ukai_plugins::contracts::Happening;
+    use ukai_protocol::{self as protocol, ThreadState};
+
     use super::Ask;
 
     #[test_case(r#"{"type":"plan","project":"p","from":null}"#)]
@@ -305,5 +308,48 @@ mod tests {
     fn an_ask_is_written_as_it_always_was(line: &str) {
         let ask: Ask = serde_json::from_str(line).unwrap();
         assert_eq!(serde_json::to_string(&ask).unwrap(), line);
+    }
+
+    /// Machines tell each other the state of their threads, and one that does not know a state hears
+    /// nothing more of that machine. So a new one needs another `PEER_PROTOCOL_VERSION`, and a line
+    /// here.
+    #[test_case(r#"{"state":"copying","bytes":1,"total":2}"#)]
+    #[test_case(r#"{"state":"resting"}"#)]
+    #[test_case(r#"{"state":"idle"}"#)]
+    #[test_case(r#"{"state":"working"}"#)]
+    #[test_case(r#"{"state":"waiting","on":"permission"}"#)]
+    #[test_case(r#"{"state":"waiting","on":"question"}"#)]
+    #[test_case(r#"{"state":"failed","reason":"why"}"#)]
+    fn a_state_is_written_as_it_always_was(line: &str) {
+        let state: ThreadState = serde_json::from_str(line).unwrap();
+        assert_eq!(serde_json::to_string(&state).unwrap(), line);
+        match state {
+            ThreadState::Copying { .. }
+            | ThreadState::Resting
+            | ThreadState::Idle
+            | ThreadState::Working
+            | ThreadState::Waiting {
+                on: protocol::Ask::Permission | protocol::Ask::Question,
+            }
+            | ThreadState::Failed { .. } => {}
+        }
+    }
+
+    /// The same goes for what happens to them.
+    #[test_case(r#""permission""#)]
+    #[test_case(r#""question""#)]
+    #[test_case(r#""finished""#)]
+    #[test_case(r#""failed""#)]
+    #[test_case(r#""state""#)]
+    fn what_happens_is_written_as_it_always_was(line: &str) {
+        let kind: Happening = serde_json::from_str(line).unwrap();
+        assert_eq!(serde_json::to_string(&kind).unwrap(), line);
+        match kind {
+            Happening::Permission
+            | Happening::Question
+            | Happening::Finished
+            | Happening::Failed
+            | Happening::State => {}
+        }
     }
 }

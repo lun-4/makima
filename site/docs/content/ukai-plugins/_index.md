@@ -7,13 +7,13 @@ group = "Guides"
 
 # Writing ukai plugins
 
-The [ukai daemon](/docs/cli/#makima-daemon-and-makima-ukai) makes a few decisions that you may see differently: how a worker is started, what may be copied between your machines, when you hear about a finished turn. Each decision is a small plugin, and you can replace it.
+The [ukai daemon](/docs/cli/#makima-ukai) makes a few decisions that you may see differently: how a worker is started, what may be copied between your machines, when you hear about a finished turn. Each decision is a small plugin, and you can replace it.
 
 These are not [makima plugins](/docs/plugins/). They run in the daemon, in a Luau VM of their own, and have another API. Your makima plugins keep running in the workers.
 
 ## Put workers in a sandbox
 
-Say you want every worker of the daemon in [bubblewrap](https://github.com/containers/bubblewrap). Write a plugin that provides the contract `ukai/spawner`, and save it as `~/.config/makima/ukai/bwrap-spawner.luau`:
+Say you want every worker of the daemon in [bubblewrap](https://github.com/containers/bubblewrap). Write a plugin that provides the contract `ukai/spawner`, and save it as `~/.config/ukai/plugins/bwrap-spawner.luau`:
 
 ```luau
 --!strict
@@ -58,7 +58,7 @@ return plugin.provider<<unknown, spawner.Service>> {
 }
 ```
 
-Then tell the daemon to use it, in `~/.config/makima/ukai.luau`:
+Then tell the daemon to use it, in `~/.config/ukai/ukai.luau`:
 
 ```luau
 --!strict
@@ -112,7 +112,7 @@ ukai starts with a default composition, a list of entries. `ukai.luau` returns c
 | `narrow` | Limits what an entry may do with a contract |
 | `grants` | Lets an entry of yours use `ukai/` contracts |
 
-A package is a file in `~/.config/makima/ukai/` without its ending. What ukai brings has a name that begins with `@ukai/`, such as `@ukai/routing` or `@ukai/spawner`. So if a file of yours is missing, you get an error, and never the plugin of ukai with the same name. Entries in a group are named by path, as in `work/audit`. The [reference](/docs/ukai-contracts/) lists the bundled entries, their settings, and every contract.
+A package is a file in `~/.config/ukai/plugins/` without its ending. What ukai brings has a name that begins with `@ukai/`, such as `@ukai/routing` or `@ukai/spawner`. So if a file of yours is missing, you get an error, and never the plugin of ukai with the same name. Entries in a group are named by path, as in `work/audit`. The [reference](/docs/ukai-contracts/) lists the bundled entries, their settings, and every contract.
 
 The daemon looks at `ukai.luau` and its includes every second and applies what changed. It only touches entries that differ. A file that does not parse, or a composition that cannot run, changes nothing: `makima ukai plugins` shows the problem, and the entries go on as before.
 
@@ -133,7 +133,7 @@ return plugin.compose {
 }
 ```
 
-Only `~/.config/makima/ukai.luau` can grant. An included file cannot, and the daemon never reads a composition from a project. `narrow` goes one step further: here `audit` can watch threads, but not start or prompt one. It comes on top of the limits that the entry was added with. A misspelled contract or dimension in `narrow` is an error, because it would limit nothing.
+Only `~/.config/ukai/ukai.luau` can grant. An included file cannot, and the daemon never reads a composition from a project. `narrow` goes one step further: here `audit` can watch threads, but not start or prompt one. It comes on top of the limits that the entry was added with. A misspelled contract or dimension in `narrow` is an error, because it would limit nothing.
 
 A grant that you take away is gone at once. An entry that had it stops and starts again without it, and if it cannot, it stays off.
 

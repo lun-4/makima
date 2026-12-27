@@ -295,7 +295,9 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 trust_mode,
             )?;
         }
-        Some(Command::Worker) => worker::run(&cli, &startup_cwd()?)?,
+        Some(Command::Worker { started_by }) => {
+            worker::run(&cli, started_by.as_deref(), &startup_cwd()?)?;
+        }
         None => {
             tui::run(cli, startup_cwd()?)?;
         }

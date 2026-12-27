@@ -4,7 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::hello::WorkerToken;
+use crate::hello::{PROTOCOL_VERSION, WorkerToken};
+
+/// Of the program that this is a part of. A worker is told that of whoever starts it, and is to be the
+/// same: after an update the file may be another one, which would open the store in its own way.
+pub fn program_version() -> String {
+    format!("{}/{PROTOCOL_VERSION}", env!("CARGO_PKG_VERSION"))
+}
 
 /// The end of a launch, as far as every launcher reads it.
 #[derive(Debug, Clone, Serialize, Deserialize)]

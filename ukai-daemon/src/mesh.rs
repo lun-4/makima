@@ -33,12 +33,18 @@ use crate::{
 /// one that was revoked. So [`Peer`] stays as it is, and may only get more.
 ///
 /// 2: a node says whose ticket it came in with.
-const PEER_PROTOCOL_VERSION: u32 = 2;
+/// 3: what is signed has a prefix, and what a phone writes counts for nobody.
+const PEER_PROTOCOL_VERSION: u32 = 3;
+/// Those before cannot check a single entry of the others.
+const OLDEST_PEER_PROTOCOL_VERSION: u32 = 3;
 pub const TICKET_LIFETIME: Duration = Duration::from_secs(600);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const REVOKED: &str = "this node was revoked";
 pub const NOT_ENROLLED: &str = "this node is not enrolled here";
+pub const TOO_OLD: &str =
+    "this version of ukai is too old for the other machine; update it, then enroll again";
+pub const NO_MACHINE: &str = "a phone cannot let anybody in";
 pub const BAD_SECRET: &str = "the enrollment ticket was used or has expired";
 
 #[derive(Debug, Error)]
@@ -53,6 +59,8 @@ pub enum MeshError {
     Unreadable,
     #[error("{0} has an older version of ukai; update makima there")]
     TheyAreOlder(String),
+    #[error("{0} has an older version of ukai; update makima there, then enroll it again")]
+    TheyAreTooOld(String),
     #[error("this machine has an older version of ukai than {0}; update makima here")]
     WeAreOlder(String),
     #[error(
@@ -146,6 +154,9 @@ async fn receive(link: &flume::Receiver<String>) -> Result<Peer, MeshError> {
 /// `None` if it is ours.
 fn other_version(theirs: u32, name: &str) -> Option<MeshError> {
     match theirs.cmp(&PEER_PROTOCOL_VERSION) {
+        _ if theirs < OLDEST_PEER_PROTOCOL_VERSION => {
+            Some(MeshError::TheyAreTooOld(name.to_owned()))
+        }
         Ordering::Less => Some(MeshError::TheyAreOlder(name.to_owned())),
         Ordering::Equal => None,
         Ordering::Greater => Some(MeshError::WeAreOlder(name.to_owned())),
@@ -316,13 +327,11 @@ impl Mesh {
     }
 
     pub(crate) fn is_client_only(&self, node: NodeId) -> bool {
-        matches!(
-            self.state.directory().get(&Key::Node { node }),
-            Some(Body::Node(Node {
-                client_only: true,
-                ..
-            }))
-        )
+        self.state.directory().is_phone(node)
+    }
+
+    pub(crate) fn has_a_say(&self, node: NodeId) -> bool {
+        self.state.directory().has_a_say(node)
     }
 
     /// Opens a stream to a node. Blocks until it is open.
@@ -383,7 +392,7 @@ impl Mesh {
                     name,
                     online: is_online,
                     this: node == self.state.node,
-                    client_only: entry.is_some_and(|entry| entry.client_only),
+                    client_only: directory.is_phone(node),
                     problem: problem.map(|problem| problem.to_string()),
                 }
             })
@@ -597,6 +606,14 @@ impl Mesh {
             return Err(MeshError::Unreadable);
         };
         let newcomer = secret.is_some();
+        if version < OLDEST_PEER_PROTOCOL_VERSION {
+            refuse(link, TOO_OLD);
+            return Err(MeshError::TheyAreTooOld(name));
+        }
+        // It would be a machine for this one from then on.
+        if enrolling && client_only {
+            return Err(refuse(link, NO_MACHINE));
+        }
         if (newcomer || enrolling)
             && let Some(error) = other_version(version, &name)
         {

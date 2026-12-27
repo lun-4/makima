@@ -7,10 +7,12 @@
 mod clock;
 mod directory;
 mod entry;
+mod renewal;
 mod revocation;
 
 pub use self::{
     clock::Stamp,
     directory::{Choices, Digest, Directory, Impact},
     entry::{Body, Copy, Entry, EntryError, Key, Location, Node, NodeId, Project, SignedEntry},
+    renewal::{Renewal, renew},
 };

@@ -6,6 +6,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use makima_protocol::launch::program_version;
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_tests::program;
@@ -14,7 +15,7 @@ const NO_DAEMON: &str = "no ukai daemon runs on this machine";
 const MOVED: &str = "makima ukai daemon";
 const COMPOSITION: &str = "return {}";
 
-/// Runs {program} with everything it keeps below {home}.
+/// Runs {program} with everything it keeps below {home}. Its stdin stays open: a worker ends with it.
 fn run(program: &Path, home: &Path, arguments: &[&str]) -> Output {
     let mut command = Command::new(program);
     command
@@ -22,8 +23,12 @@ fn run(program: &Path, home: &Path, arguments: &[&str]) -> Output {
         .current_dir(home)
         .env_clear()
         .env("HOME", home)
-        .stdin(Stdio::null());
-    command.output().unwrap()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let _open = child.stdin.take();
+    child.wait_with_output().unwrap()
 }
 
 fn said(output: &Output) -> String {
@@ -57,7 +62,11 @@ fn a_worker_is_makimas_under_every_name() {
     let home = TempDir::new().unwrap();
     let copy = home.path().join("ukai");
     fs::copy(program(), &copy).unwrap();
-    let told = said(&run(&copy, home.path(), &["worker"]));
+    let told = said(&run(
+        &copy,
+        home.path(),
+        &["worker", &format!("--started-by={}", program_version())],
+    ));
     assert!(told.contains("--storage-server"), "{told}");
     assert!(!told.contains("Usage"), "{told}");
 }

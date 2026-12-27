@@ -11,7 +11,7 @@
 //! signatures, so this does not.
 //!
 //! With a machine of another version nothing but the directory is exchanged, once, and then the link
-//! fails with the reason. This device may be the only way on which that machine hears of a revocation.
+//! fails with the reason, unless it is too old to check the entries. This device may be the only way on which that machine hears of a revocation.
 //!
 //! ```text
 //! hear welcome --> hear digest --> say entries and digest --> hear entries --> fail
@@ -32,7 +32,9 @@ use crate::{
 };
 
 /// Of `ukai-daemon/src/mesh.rs`, which says what stays the same between versions, as the next one.
-const PEER_PROTOCOL_VERSION: u32 = 2;
+const PEER_PROTOCOL_VERSION: u32 = 3;
+/// Machines before cannot check what the others sign now.
+const OLDEST_PEER_PROTOCOL_VERSION: u32 = 3;
 const REVOKED: &str = "this node was revoked";
 const UNREADABLE: &str = "The machine speaks another version of ukai: update makima or this app";
 
@@ -104,7 +106,8 @@ impl Peer {
             Step::Hello => match heard {
                 Ok(PeerHeard::Hello { version, name }) => {
                     self.mismatch = mismatch(version, &name);
-                    if self.is_new && self.mismatch.is_some() {
+                    let is_too_old = version < OLDEST_PEER_PROTOCOL_VERSION;
+                    if (self.is_new || is_too_old) && self.mismatch.is_some() {
                         return self.mismatch.clone().map(Met::Failed);
                     }
                     self.step = Step::Welcome;
@@ -171,6 +174,9 @@ impl Peer {
 
 fn mismatch(version: u32, name: &str) -> Option<String> {
     match version.cmp(&PEER_PROTOCOL_VERSION) {
+        _ if version < OLDEST_PEER_PROTOCOL_VERSION => Some(format!(
+            "{name} has an older version of ukai: update makima there, then enroll this device again"
+        )),
         Ordering::Less => Some(format!(
             "{name} has an older version of ukai: update makima there"
         )),

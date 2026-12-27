@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use async_signal::{Signal, Signals};
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, bail};
 use futures_lite::StreamExt;
 use makima_domain::LockExt;
 use makima_lua::Leaving;
 use makima_lua::session_host::SHUTDOWN_LIMIT;
-use makima_protocol::launch::{Launched, Listening, Started};
+use makima_protocol::launch::{Launched, Listening, Started, program_version};
 use makima_storage::StateDir;
 use makima_storage::store::{Store, StoreStatus};
 use tracing::{error, info, warn};
@@ -29,6 +29,8 @@ use crate::storage_setup::open_owned_store;
 const ALONE_FOR: Duration = Duration::from_secs(10);
 /// A worker that is still there so long after it was to leave is stuck.
 const EXIT_LIMIT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration::from_secs(3));
+const OTHER_VERSION: &str = "makima was updated since the daemon started";
+const UNKNOWN_VERSION: &str = "of an older version";
 const LAUNCHER_THREAD: &str = "launcher-watch";
 const SIGNAL_THREAD: &str = "signal-watch";
 const STORE_THREAD: &str = "store-watch";
@@ -95,14 +97,25 @@ fn tell(message: &Launched) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run(cli: &Cli, cwd: &Path) -> Result<()> {
+pub(super) fn run(cli: &Cli, started_by: Option<&str>, cwd: &Path) -> Result<()> {
     let leaving = LeaveNow(Arc::new(Mutex::new(Phase::Starting)));
     leave_with_launcher(leaving.clone()).context("watch the daemon")?;
-    if let Err(error) = serve(cli, cwd, &leaving) {
+    let served = check_version(started_by).and_then(|()| serve(cli, cwd, &leaving));
+    if let Err(error) = served {
         // Said once: the daemon tells the user.
         let chain = error.chain().map(ToString::to_string).collect();
         tell(&Launched::Failed { chain })?;
         process::exit(1);
+    }
+    Ok(())
+}
+
+/// Before a store is opened, which a newer one would change.
+fn check_version(started_by: Option<&str>) -> Result<()> {
+    let own = program_version();
+    if started_by != Some(&own) {
+        let theirs = started_by.unwrap_or(UNKNOWN_VERSION);
+        bail!("{OTHER_VERSION} (it is {theirs}, and the program is {own} now). Restart the daemon");
     }
     Ok(())
 }

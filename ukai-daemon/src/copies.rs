@@ -503,7 +503,9 @@ impl Copies {
             created_by_ukai: true,
         };
         let key = projects::copy_key(project, self.state.node);
-        if let Err(error) = self.state.write(vec![(key, Body::Copy(copy))]) {
+        let recorded = self.state.add_made_folder(&path);
+        let recorded = recorded.and_then(|()| self.state.write(vec![(key, Body::Copy(copy))]));
+        if let Err(error) = recorded {
             if let Err(error) = self.delete_folder(&folder, id) {
                 tracing::error!(%error, path, "copy without a record not deleted");
             }
@@ -546,13 +548,15 @@ impl Copies {
             return Err(CopyError::Moved(copy.path));
         }
         let folder = Path::new(&copy.path);
-        if copy.created_by_ukai && fs::symlink_metadata(folder).is_ok() {
+        let is_ours = self.state.is_made_folder(&copy.path)?;
+        if is_ours && fs::symlink_metadata(folder).is_ok() {
             if let Some(other) = projects::inside(&self.state, project, folder) {
                 return Err(CopyError::InUse(other.name));
             }
             let id = &generate_token()[..TRANSFER_ID_CHARS];
             self.delete_folder(folder, id)?;
         }
+        self.state.forget_made_folder(&copy.path)?;
         let key = projects::copy_key(project, here);
         Ok(self.state.write(vec![(key, Body::Tombstone)])?)
     }

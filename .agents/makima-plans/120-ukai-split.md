@@ -66,9 +66,9 @@ Each leaves everything green, and each is a commit or more.
 1. The bugs of the review (section 3), the keys of the ukai TUI, and the small fixes of ukai (section 4).
 2. The core natively in the TUI, then on the phone. wasmtime goes.
 3. makima's sessions in its own process, and `/rc` as above. The workers of the TUI, custody, the change of store and adopting a live process go. Done. `/rc stop` ends the jobs in the background that it waits for. The request of `/rc` (`GivenThread` in `ukai-protocol`) names no giver.
-4. The interfaces between makima and ukai (`SessionsElsewhere`, the request of `/rc`), the feature `ukai` and its checks in CI.
-5. `ukai-store`, `ukai-tui`, `ukai-cli` with the name `ukai`, and ukai's own directories.
-6. Everything that makes machines enrol again, in one update: the directories of step 5, a prefix in front of signed entries, and no `kept` in a revocation.
+4. The interfaces between makima and ukai (`SessionsElsewhere`, the request of `/rc`), the feature `ukai` and its checks in CI. Done: `makima-lua/src/elsewhere.rs`, `src/ukai.rs`, `just plain`.
+5. `ukai-store`, `ukai-tui`, `ukai-cli` with the name `ukai`, and ukai's own directories. Done. `makima daemon` is `makima ukai daemon` now. The daemon does not start while `ukai.luau`, its plugins or the slots of the TUI are still in makima's directories, and says what to move.
+6. Everything that makes machines enrol again, in one update: the directories of step 5, a prefix in front of signed entries, and no `kept` in a revocation. Done, as version 3 of the peer protocol. A daemon with a directory from before writes its projects and own copies anew, with the stamps that they had, and forgets the other nodes.
 7. `makima-client`.
 8. Tests that play one session through both TUIs, then one screen, then makima's tabs on `makima-client`.
 
@@ -76,5 +76,6 @@ A crate for starting workers (`makima-worker` in the review) is not needed once 
 
 Also decided:
 
-- A phone cannot revoke. The daemon refuses it.
+- A phone cannot revoke. The daemon refuses it, and what a phone signs counts for nobody, whoever passes it on. Who let a node in says whether it is a phone, never the node. If two say different things it is a machine, or a stolen laptop could silence the others. A phone can still have a machine let another one in, and that one has a say until the phone is revoked.
+- ukai deletes a folder only if this machine remembers in `ukai.db` that ukai made it.
 - Opening a thread that was given up after two crashes only shows it. It goes on with a message (link-11).

@@ -16,8 +16,11 @@ use color_eyre::Result;
 use color_eyre::eyre::Context;
 use futures_lite::StreamExt;
 use makima_cli::{SHUTDOWN_SIGNALS, Serving, prepare_serve};
+use makima_storage::paths::canonicalize_clean;
 use makima_storage::auth::AUTH_DIR;
+use makima_storage::paths::canonicalize_clean;
 use makima_storage::plans::PLANS_DIR;
+use makima_storage::paths::canonicalize_clean;
 use makima_storage::{StateDir, now_millis, paths};
 use smol::channel;
 use tracing::error;
@@ -41,6 +44,12 @@ pub(crate) const PROJECTS_DIR: &str = "projects";
 const PROJECT_STATE_DIR: &str = "projects";
 const SCRATCH_DIR: &str = "scratch";
 pub(crate) const RELAY_OFF: &str = "off";
+const ENROLL_AGAIN_MSG: &str = "\
+This makima signs what machines tell each other in another way. Your projects and threads are still
+here, but your other machines and phones have to enroll again:
+  - a machine: update makima there and start its daemon. Run `makima ukai invite` here, and there the
+    command that it prints.
+  - a phone: run `makima ukai invite` here, and scan the code.";
 const REDIAL: Duration = Duration::from_secs(10);
 const MIGRATION_POLL: Duration = Duration::from_secs(30);
 const IDLE_POLL: Duration = Duration::from_secs(30);
@@ -164,7 +173,8 @@ pub(crate) struct Folders {
 /// Workers run this very program, also after an update replaced its file, and also behind a
 /// launcher.
 fn worker_options(state: &StateDir, serving: &Serving, config: &Path) -> Result<WorkerOptions> {
-    let binary = env::current_exe().context("find the makima program")?;
+    // As `ukai` it may be a link, and a sandbox needs what that leads to.
+    let binary = canonicalize_clean(&env::current_exe().context("find the makima program")?);
     let running = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
     let runs_on = match binary.starts_with(NIX_STORE) {
         true => PathBuf::from(NIX_STORE),
@@ -228,6 +238,9 @@ pub(crate) fn run_daemon(
         now: Arc::new(now_millis),
     })?;
     eprintln!("{DAEMON_READY_MSG} {}", daemon.node());
+    if daemon.has_lost_others() {
+        eprintln!("{ENROLL_AGAIN_MSG}");
+    }
     if let Some(why) = without_page {
         eprintln!("{why}");
     }

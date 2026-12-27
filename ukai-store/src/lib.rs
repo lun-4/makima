@@ -22,12 +22,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(flags_of_threads),
     Migration::new(stopped_threads),
     Migration::new(cut_off_threads),
+    Migration::new(folders_of_ukai),
 ];
 const NODE_KEY: &str = "node_key";
 /// The user's composition has a say in what is allowed, or may have.
 const GUARDED: &str = "guarded";
-/// The directory says whom this node came in through.
-const ANCHORED: &str = "anchored";
 /// The last daemon stopped its workers itself.
 const ENDED_IN_ORDER: &str = "ended in order";
 const NODE_KEY_BYTES: usize = 32;
@@ -112,6 +111,19 @@ fn cut_off_threads(tx: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// And a fact goes that was only about directories from before there were anchors.
+fn folders_of_ukai(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE made_folders (
+           path TEXT PRIMARY KEY
+         ) STRICT, WITHOUT ROWID;
+         DELETE FROM facts WHERE name = 'anchored';",
+    )
+}
+
+/// A signed entry of the directory with its key and its author.
+pub type EntryRow = (String, String, String);
+
 /// A session whose worker belongs to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedSession {
@@ -132,6 +144,19 @@ pub struct OwnedSession {
     pub cut_off_ms: Option<u64>,
     /// That was the second time so soon. It waits for the user.
     pub is_given_up: bool,
+}
+
+fn put_entries(tx: &Transaction, entries: &[EntryRow]) -> rusqlite::Result<()> {
+    let mut put = tx.prepare("INSERT OR REPLACE INTO directory_entries VALUES (?1, ?2, ?3)")?;
+    for (key, author, entry) in entries {
+        put.execute([key, author, entry])?;
+    }
+    Ok(())
+}
+
+fn add_made_folder(tx: &Transaction, path: &str) -> rusqlite::Result<()> {
+    tx.execute("INSERT OR IGNORE INTO made_folders VALUES (?1)", [path])
+        .map(drop)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -196,16 +221,51 @@ impl UkaiStore {
         })
     }
 
-    /// Stores signed directory entries as `(key, author, entry)`, all or none.
-    pub fn put_entries(&self, entries: &[(String, String, String)]) -> Result<(), StoreError> {
+    /// Stores signed directory entries, all or none.
+    pub fn put_entries(&self, entries: &[EntryRow]) -> Result<(), StoreError> {
+        self.write(|tx| put_entries(tx, entries))
+    }
+
+    /// Begins the directory anew with these entries, and forgets what belonged to other nodes than
+    /// `node`, all or nothing.
+    pub fn renew(
+        &self,
+        node: &str,
+        entries: &[EntryRow],
+        made_folders: &[String],
+    ) -> Result<(), StoreError> {
         self.write(|tx| {
-            let mut put =
-                tx.prepare("INSERT OR REPLACE INTO directory_entries VALUES (?1, ?2, ?3)")?;
-            for (key, author, entry) in entries {
-                put.execute([key, author, entry])?;
+            tx.execute("DELETE FROM directory_entries", [])?;
+            put_entries(tx, entries)?;
+            for path in made_folders {
+                add_made_folder(tx, path)?;
             }
-            Ok(())
+            tx.execute("DELETE FROM heard_threads WHERE node <> ?1", [node])?;
+            tx.execute("DELETE FROM device_tokens WHERE node <> ?1", [node])
+                .map(drop)
         })
+    }
+
+    /// Records a folder that ukai is about to make and to keep. It may delete it again, and no
+    /// other one.
+    pub fn add_made_folder(&self, path: &str) -> Result<(), StoreError> {
+        self.write(|tx| add_made_folder(tx, path))
+    }
+
+    pub fn forget_made_folder(&self, path: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM made_folders WHERE path = ?1", [path])
+                .map(drop)
+        })
+    }
+
+    pub fn is_made_folder(&self, path: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock_unpoisoned();
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM made_folders WHERE path = ?1)",
+            [path],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn entries(&self) -> Result<Vec<String>, StoreError> {
@@ -415,20 +475,6 @@ impl UkaiStore {
 
     pub fn guarded(&self) -> Result<bool, StoreError> {
         self.is_fact(GUARDED)
-    }
-
-    pub fn anchored(&self) -> Result<bool, StoreError> {
-        self.is_fact(ANCHORED)
-    }
-
-    pub fn set_anchored(&self) -> Result<(), StoreError> {
-        self.set_fact(ANCHORED, true)
-    }
-
-    /// As a directory from before there were anchors.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn forget_anchored(&self) -> Result<(), StoreError> {
-        self.set_fact(ANCHORED, false)
     }
 
     pub fn ended_in_order(&self) -> Result<bool, StoreError> {

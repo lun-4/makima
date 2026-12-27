@@ -16,51 +16,79 @@ pub(crate) type Edge = (NodeId, NodeId);
 /// Some did so because another node asked them to. Such a way is open only while there is also a way
 /// to whoever asked, so a stolen phone takes along whom it had others let in.
 ///
+/// A way to a phone says that it is one, and there it ends. A phone is lost more easily than a
+/// machine, so nobody is trusted or out because of what it writes. Who is a machine for one is a
+/// machine for all: otherwise a stolen laptop could silence the others by calling them phones.
+///
 /// This alone tells whom the owner trusts, who has a say in who is out, and who goes along with a
 /// revoked node, so that these cannot disagree.
 #[derive(Debug, Default)]
 pub(crate) struct Ways(BTreeMap<NodeId, BTreeSet<Way>>);
 
-/// Where it leads, and who asked for it.
-type Way = (NodeId, Option<NodeId>);
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Way {
+    pub(crate) to: NodeId,
+    pub(crate) asked_by: Option<NodeId>,
+    pub(crate) to_a_phone: bool,
+}
+
+/// Whom one gets to.
+#[derive(Debug, Default)]
+pub(crate) struct Reached {
+    pub(crate) all: BTreeSet<NodeId>,
+    /// Those that are no phones.
+    pub(crate) machines: BTreeSet<NodeId>,
+}
 
 impl Ways {
-    pub(crate) fn add(&mut self, from: NodeId, to: NodeId, asked_by: Option<NodeId>) {
-        self.0.entry(from).or_default().insert((to, asked_by));
+    pub(crate) fn add(&mut self, from: NodeId, way: Way) {
+        self.0.entry(from).or_default().insert(way);
     }
 
-    /// Everybody that somebody leads to.
-    pub(crate) fn ends(&self) -> BTreeSet<NodeId> {
-        self.0.values().flatten().map(|(to, _)| *to).collect()
-    }
-
-    /// Everybody that there is a way to from `starts` which leads past nobody who is `out`.
-    pub(crate) fn reach(
-        &self,
-        starts: impl IntoIterator<Item = NodeId>,
-        out: &BTreeSet<NodeId>,
-    ) -> BTreeSet<NodeId> {
-        let mut pending: Vec<NodeId> = starts.into_iter().collect();
-        let mut found: BTreeSet<NodeId> = pending.iter().copied().collect();
+    /// Everybody that there is a way to from the machine `start` which leads past nobody who is
+    /// `out`.
+    pub(crate) fn reach(&self, start: NodeId, out: &BTreeSet<NodeId>) -> Reached {
+        let mut found = Reached {
+            all: [start].into(),
+            machines: [start].into(),
+        };
+        let mut pending = vec![start];
         // Where it goes on once whoever asked for it is found.
-        let mut waiting: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let mut waiting: BTreeMap<NodeId, Vec<Way>> = BTreeMap::new();
         while let Some(node) = pending.pop() {
-            let mut open = waiting.remove(&node).unwrap_or_default();
-            for (next, asked_by) in self.0.get(&node).into_iter().flatten() {
-                match asked_by {
-                    Some(asker) if !found.contains(asker) => {
-                        waiting.entry(*asker).or_default().push(*next);
+            let mut open = Vec::new();
+            for way in self.0.get(&node).into_iter().flatten() {
+                match way.asked_by {
+                    Some(asker) if !found.all.contains(&asker) => {
+                        waiting.entry(asker).or_default().push(*way);
                     }
-                    _ => open.push(*next),
+                    _ => open.push(*way),
                 }
             }
-            for next in open {
-                if !out.contains(&next) && found.insert(next) {
-                    pending.push(next);
+            while let Some(way) = open.pop() {
+                if out.contains(&way.to) {
+                    continue;
+                }
+                if found.all.insert(way.to) {
+                    open.extend(waiting.remove(&way.to).unwrap_or_default());
+                }
+                if !way.to_a_phone && found.machines.insert(way.to) {
+                    pending.push(way.to);
                 }
             }
         }
         found
+    }
+
+    /// What the machines among the `reached` say `node` is.
+    pub(crate) fn says(&self, reached: &Reached, node: NodeId, to_a_phone: bool) -> bool {
+        let said = reached.machines.iter().flat_map(|by| self.0.get(by));
+        said.flatten().any(|way| {
+            let is_open = way
+                .asked_by
+                .is_none_or(|asker| reached.all.contains(&asker));
+            way.to == node && way.to_a_phone == to_a_phone && is_open
+        })
     }
 
     /// Those of the `authors` that have a say if `counting` counts: nobody revoked them, and there
@@ -75,7 +103,7 @@ impl Ways {
         let has_a_say = |author: &NodeId| {
             let by_others = counting.iter().filter(|(by, _)| by != author);
             let out: BTreeSet<NodeId> = by_others.map(|(_, target)| *target).collect();
-            !out.contains(author) && self.reach([owner], &out).contains(author)
+            !out.contains(author) && self.reach(owner, &out).machines.contains(author)
         };
         authors.iter().copied().filter(has_a_say).collect()
     }
@@ -119,8 +147,8 @@ pub(crate) fn counting(
     ways: &Ways,
     revocations: &Revocations<'_>,
 ) -> BTreeSet<Edge> {
-    // Anybody can make up authors, and nobody has to look at what they say.
-    let known = ways.reach([owner], &BTreeSet::new());
+    // Anybody can make up authors, and nobody has to look at what they or phones say.
+    let known = ways.reach(owner, &BTreeSet::new()).machines;
     let revocations: Revocations<'_> = revocations
         .iter()
         .filter(|((author, _), _)| known.contains(author))

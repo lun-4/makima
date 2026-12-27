@@ -100,6 +100,7 @@ pub(crate) fn add(
             .file_name()
             .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned())
     });
+    state.forget_made_folder(&path)?;
     let id = format!("{PROJECT_PREFIX}{}", &generate_token()[..PROJECT_ID_CHARS]);
     let entry = Project {
         name,
@@ -388,6 +389,7 @@ pub(crate) fn relocate(state: &State, id: &str, path: &Path) -> Result<ProjectIn
         return Err(ProjectError::PrimaryElsewhere(project.name));
     }
     let path = folder(state, path)?;
+    state.forget_made_folder(&path)?;
     let moved = Project {
         primary: Location {
             machine: state.node,

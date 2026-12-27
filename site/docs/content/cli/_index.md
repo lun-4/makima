@@ -226,15 +226,15 @@ makima storage serve [--listen ADDR] [--advertise URL]
 
 `export` prints the session's records one JSON line each, header first, in the format older session files used. `prune-archive` shows the size of `sessions/archive/` and asks before it deletes it; `--yes` skips the question. `serve` shares the state dir's `makima.db` with makimas in VMs: it listens on `--listen` (default `127.0.0.1:7744`), writes `storage-server.json` for them to find, and runs until Ctrl-C. Listening on every interface needs `--advertise` with the `ws://` URL clients dial. See [Storage](/docs/storage/).
 
-### `makima daemon` and `makima ukai`
+### `makima ukai`
 
 ```bash
-makima daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discovery] [--no-local-discovery]
-              [--web ADDR|off] [--phone-page URL] [--projects-dir DIR]
-makima daemon enroll --print-ticket
-makima daemon enroll <TICKET>
-makima daemon revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
 makima ukai
+makima ukai daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discovery] [--no-local-discovery]
+                   [--web ADDR|off] [--phone-page URL] [--projects-dir DIR]
+makima ukai enroll --print-ticket
+makima ukai enroll <TICKET>
+makima ukai revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
 makima ukai web [--log-out | --export DIR]
 makima ukai invite
 makima ukai nodes
@@ -260,6 +260,10 @@ makima ukai force-release <ENTRY>
 ```
 
 `daemon` runs ukai's daemon in the foreground until Ctrl-C or until its terminal closes, so keep it alive with your own supervisor. It also serves `makima.db` as `makima storage serve` does, with the same flags, and the two cannot run together. A plain makima never needs it.
+
+`ukai` alone does the same as `makima ukai`: it is a link to makima, or a copy of it on Windows, that the install script and the nix package put beside it. After `cargo install`, make the link yourself if you want it.
+
+A makima that was built without the feature `ukai` has none of these commands, and no `/rc`.
 
 #### Hand a session to the daemon with `/rc`
 
@@ -290,15 +294,15 @@ If the daemon refuses, or goes away before it has the session, your makima opens
 
 #### Machines and projects
 
-To add a machine or a phone, run `ukai invite` on a machine you have. It prints a QR code for the phone, and the `enroll <TICKET>` command for the machine, which needs a daemon running too. `enroll --print-ticket` prints the ticket alone, for scripts. A ticket lets in one device, within 10 minutes. If the connection breaks before both know each other, `enroll` says so, and the same ticket works again on that device. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup. On the local network, daemons find each other by mDNS, without the internet; `--no-local-discovery` turns that off.
+To add a machine or a phone, run `makima ukai invite` on a machine you have. It prints a QR code for the phone, and the `enroll <TICKET>` command for the machine, which needs a daemon running too. `enroll --print-ticket` prints the ticket alone, for scripts. A ticket lets in one device, within 10 minutes. If the connection breaks before both know each other, `enroll` says so, and the same ticket works again on that device. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup. On the local network, daemons find each other by mDNS, without the internet; `--no-local-discovery` turns that off.
 
 Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. Threads that it started on your other machines go on. A phone cannot revoke. The command lists the machines the revoked one had let in, which go with it unless you `--keep` them. That includes whoever came in because a phone asked one of your machines for a code, and codes it asked for that nobody has used yet stop working. It also lists the machines that any of those who go had revoked. These stay out unless you `--decline` that. Whom you keep changes both lists, so they are shown for your choice. A machine that another one of yours let in, before the machine you revoke from heard of it, is shut out too until you enroll it again.
 
-`ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
+`makima ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
 
 `copy` brings a project to another machine, straight from its primary, the folder you added. It takes what git would keep: tracked files, plus untracked ones that no ignore rule matches, so a `.env` travels unless you ignore it. `.git/` and `.jj/` go along whole, apart from their `*.lock` files, which belong to whatever runs on the machine that has them. You see the size first, and Makima asks before it sends more than 1 GiB; `--yes` skips the question, and the entry `transfer-policy` sets the limit. If you commit in the middle of a copy, it starts over, and after three restarts it gives up. The copy shows up in its place only once all of it has arrived.
 
-Copies land in `projects/` in the [data directory](/docs/configuration/#directory-layout) of the machine that gets them, or in the `--projects-dir` its daemon was started with. That may be a folder you already use: ukai only deletes what it made itself. A copy is not kept in sync: run `git pull` in it. If the primary is offline, `copy` lists the other copies, and `--from` picks one of them. It may be older than the primary.
+Copies land in `projects/` in [ukai's data directory](/docs/configuration/#directory-layout) of the machine that gets them, or in the `--projects-dir` its daemon was started with. That may be a folder you already use: ukai only deletes what it made itself on that machine, whatever the others say. A copy is not kept in sync: run `git pull` in it. If the primary is offline, `copy` lists the other copies, and `--from` picks one of them. It may be older than the primary.
 
 Give `copy` the root of a repository. A folder inside one, a git worktree, or a second jj workspace has its history somewhere else, so it is refused. A git worktree of another repository further down in the project is copied with a warning, because git does not work there in the copy. The same goes for a clone made with `git clone --shared` or `--reference`, which borrows objects from another repository: the project itself is refused, and one further down gets the warning. `git repack -a -d` brings the objects in, and then you can delete `.git/objects/info/alternates`. Submodules come along whole.
 
@@ -354,7 +358,7 @@ makima update --no-color
 makima rollback          # previous version
 ```
 
-Uses the same install locations as the install scripts. A `makima daemon` that runs stays on the version it began with, so [restart it](/docs/ukai/#after-an-update) after both.
+Uses the same install locations as the install scripts. `rollback` also brings the copy named `ukai` back on Windows. A `makima ukai daemon` that runs stays on the version it began with, so [restart it](/docs/ukai/#after-an-update) after both.
 
 ### `makima acp`
 

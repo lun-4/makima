@@ -29,6 +29,7 @@ use makima_lua::{Frontend, OpenParams, OpenReason, OpenSession, WorkerAddress};
 use makima_protocol::hello::{
     HelloParams, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION, WRONG_TOKEN, WorkerToken,
 };
+use makima_protocol::launch::program_version;
 use makima_protocol::method::{HELLO, SESSION_OPEN};
 use makima_protocol::rpc::{Message, Request, RequestId};
 use makima_protocol::session::OpenedSession;
@@ -66,6 +67,7 @@ const TRUST_CHOICE: &str = "Never";
 const WHERE_IS_THE_CURSOR: &str = "\x1b[6n";
 const CURSOR_IS_AT_THE_TOP: &[u8] = b"\x1b[1;1R";
 const BROKEN_INIT: &str = "error('init is broken')";
+const UPDATED: &str = "makima was updated since the daemon started";
 const BROKEN_INIT_REASON: &str = "init is broken";
 const SSE_START: &str = concat!(
     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
@@ -597,16 +599,21 @@ impl Launched {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}{STORE_PATH}", listener.local_addr().unwrap());
         thread::spawn(move || serve_blocking(store, listener, TOKEN.to_owned(), pending()));
+        let started_by = format!("--started-by={}", program_version());
+        Self::on(home, &url, TOKEN, &["worker", &started_by])
+    }
+
+    fn on(home: &Home, store: &str, token: &str, arguments: &[&str]) -> Self {
         let mut child = home
             .command()
-            .arg(format!("--storage-server={url}"))
-            .arg("worker")
+            .arg(format!("--storage-server={store}"))
+            .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "{TOKEN}").unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), "{token}").unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap());
         Self { child, lines }
     }
@@ -643,6 +650,23 @@ fn worker_that_cannot_start_says_why_and_exits() {
         "{failed}"
     );
     assert!(!worker.wait().success());
+}
+
+/// The file of a daemon that runs may be of a newer version, which would migrate its store.
+#[test_case(&["worker", "--started-by=0.1.0/1"]; "of another one")]
+#[test_case(&["worker"]; "of one that did not say it yet")]
+fn a_worker_of_another_version_opens_no_store(arguments: &[&str]) {
+    let home = Home::new();
+    let store = TcpListener::bind((LOCALHOST, 0)).unwrap();
+    let url = format!("ws://{}{STORE_PATH}", store.local_addr().unwrap());
+    let mut worker = Launched::on(&home, &url, "a token", arguments);
+    let failed = worker.told();
+    assert_eq!(failed["type"], "failed");
+    assert!(failed["chain"].to_string().contains(UPDATED), "{failed}");
+    assert!(!worker.wait().success());
+    store.set_nonblocking(true).unwrap();
+    assert!(store.accept().is_err(), "it asked for the store");
+    assert!(!home.state().path().join("makima.db").exists());
 }
 
 /// What a worker says to whoever does not have its token, or speaks another

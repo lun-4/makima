@@ -365,6 +365,16 @@ Makima follows platform directory conventions. On Linux and macOS that is XDG. O
 
 Config holds `init.lua`, `permissions.toml`, `mcp.toml`, `providers.toml`, and `commands/`. State holds `makima.db` (sessions, model-tier overrides, trusted folders, and other small settings; see [Storage](/docs/storage/)), provider credentials (`auth/<provider>.json`, readable only by you), memories, and plans. Cache holds the provider catalog (`models-dev/`). The install script puts the binary under `%LOCALAPPDATA%\makima` on Windows; that is separate from these runtime dirs.
 
+[ukai](/docs/ukai/) has directories of its own beside these, with `ukai` in place of `makima`:
+
+| Purpose | Linux / macOS | What is in it |
+|---------|---------------|---------------|
+| Config | `~/.config/ukai/` | `ukai.luau`, and your [plugins](/docs/ukai-plugins/) in `plugins/` |
+| State | `~/.local/state/ukai/` | `ukai.db` (machines, projects, which sessions are threads), how to find the daemon, and what you typed in the TUI and did not send (`tui/`) |
+| Data | `~/.local/share/ukai/` | Copies of projects (`projects/`), and the folders of threads without a project (`scratch/`) |
+
+On Windows all of it is in `%APPDATA%\ukai\`. The sessions of threads are in `makima.db` like all others.
+
 ## Personal Instructions
 
 On top of the project instruction files Makima loads from the git root down to the cwd (`AGENTS.md`, `CLAUDE.md`, and friends; see [Context](/docs/context/#instruction-files)), you can add:

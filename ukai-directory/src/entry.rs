@@ -10,6 +10,9 @@ use crate::clock::{LATEST_WALL_MS, Stamp};
 
 const HEX_RADIX: u32 = 16;
 const SHORT_ID_BYTES: usize = 5;
+/// In front of what is signed. The key of a node also signs for its connections, and nothing that it
+/// signed there may ever pass for an entry.
+const SIGNED_PREFIX: &[u8] = b"ukai-entry-1\0";
 
 /// A node's public key.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -100,7 +103,8 @@ pub enum Key {
 pub struct Node {
     pub name: String,
     pub introduced_by: NodeId,
-    /// A phone or a browser: nobody can dial it, and it runs no threads.
+    /// A phone or a browser: nobody can dial it, it runs no threads, and nothing counts that it
+    /// writes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_only: bool,
     /// Who had the author let it in, if that was another node: it goes when that one goes. Nodes of
@@ -138,8 +142,6 @@ pub enum Body {
     Project(Project),
     Copy(Copy),
     Revocation {
-        /// What the revoking node took over from the revoked one.
-        kept: Vec<Key>,
         /// Nodes the revoked one had revoked and that stay after all.
         #[serde(default)]
         declined: BTreeSet<NodeId>,
@@ -189,10 +191,14 @@ pub struct SignedEntry {
     signature: String,
 }
 
+fn signed_bytes(payload: &str) -> Vec<u8> {
+    [SIGNED_PREFIX, payload.as_bytes()].concat()
+}
+
 impl SignedEntry {
     pub fn sign(entry: &Entry, key: &SigningKey) -> Result<Self, EntryError> {
         let payload = serde_json::to_string(entry)?;
-        let signature = to_hex(&key.sign(payload.as_bytes()).to_bytes());
+        let signature = to_hex(&key.sign(&signed_bytes(&payload)).to_bytes());
         Ok(Self { payload, signature })
     }
 
@@ -202,12 +208,21 @@ impl SignedEntry {
 
     /// The entry, once its signature and its shape hold.
     pub fn verify(&self) -> Result<Entry, EntryError> {
+        self.verify_as(&signed_bytes(&self.payload))
+    }
+
+    /// As [`Self::verify`], for one from before there was a prefix.
+    pub(crate) fn verify_old(&self) -> Result<Entry, EntryError> {
+        self.verify_as(self.payload.as_bytes())
+    }
+
+    fn verify_as(&self, signed: &[u8]) -> Result<Entry, EntryError> {
         let entry: Entry = serde_json::from_str(&self.payload)?;
         let signature = from_hex(&self.signature)
             .map(|bytes| Signature::from_bytes(&bytes))
             .ok_or(EntryError::BadSignature)?;
         VerifyingKey::from_bytes(entry.author.as_bytes())
-            .and_then(|key| key.verify_strict(self.payload.as_bytes(), &signature))
+            .and_then(|key| key.verify_strict(signed, &signature))
             .map_err(|_| EntryError::BadSignature)?;
         entry.check()?;
         Ok(entry)

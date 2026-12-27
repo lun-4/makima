@@ -19,6 +19,7 @@ use event_listener::{Event, EventListener};
 use futures_lite::FutureExt;
 use makima_domain::{LockExt, ModelId, id::MakimaId};
 use makima_protocol::{
+    launch::program_version,
     method::MODELS_CATALOG,
     model::ModelEntry,
     session::{
@@ -1252,10 +1253,11 @@ fn launch_request(
     flags: &[String],
 ) -> Result<LaunchRequest, ThreadError> {
     let store = format!("--storage-server={}", workers.store.url);
+    let started_by = format!("--started-by={}", program_version());
     let argv = [workers.program.as_os_str(), store.as_ref()]
         .into_iter()
         .chain(flags.iter().map(OsStr::new))
-        .chain([OsStr::new("worker")])
+        .chain([OsStr::new("worker"), started_by.as_ref()])
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
     let mut mounts = workers.mounts.clone();

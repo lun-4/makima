@@ -409,6 +409,7 @@ impl ThreadInfo {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+/// Also goes between machines: a new one needs another `PEER_PROTOCOL_VERSION` in `ukai-daemon`.
 pub enum ThreadState {
     /// Its project is on the way. Messages wait for that.
     Copying {

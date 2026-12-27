@@ -10,9 +10,9 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **enrol-2** A text without a code says so, and one of an older makima says to update that. *W only keeps the button off.*
 - **enrol-3** The key for a code is made once, and stored before the first dial. The same code goes with the same key again, also after a restart: the machine may have let it in without us hearing of it. Nothing counts as enrolled before both sides welcomed each other.
 - **enrol-4** Hello, hello, welcome, welcome. This device says that it only asks (`client_only`). A refusal is shown in the words of the machine.
-- **enrol-5** With another version of the peer protocol, the text names the machine and says which side to update.
+- **enrol-5** With another version of the peer protocol, the text names the machine and says which side to update. A machine from before version 3 gets nothing but that: it cannot check what the others sign.
 - **enrol-6** Once let in, it connects by itself.
-- **enrol-7** The directory is carried between machines: the newest entry of each author about each thing. Stored. Also with a machine of another version, which is good for nothing else.
+- **enrol-7** The directory is carried between machines: the newest entry of each author about each thing. Stored. Also with a machine of another version from 3 on, which is good for nothing else.
 - **enrol-8** To forget deletes the key and everything known, and dials nobody.
 - **enrol-9** Tabs of a browser are one device. What one tab forgets, the others forget, and none writes the key back. When it becomes another device, they go on as that one. *New.*
 

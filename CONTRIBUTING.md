@@ -10,6 +10,8 @@ Regarding AI use in PRs, describe how you used AI, even include the prompts if u
 
 Useful commands are in the `justfile` file, most useful probably is `just ci` that runs locally basically everything we run in the CI automatically to block PRs.
 
+ukai lives beside makima in this repository and can be left out. If your change has nothing to do with it, `just plain` is enough: it lints and tests makima without ukai, and needs neither node nor wasm tools nor a browser. `cargo build --no-default-features` builds such a makima.
+
 `cargo build` needs nothing but Rust and a C compiler. `just test` and `just ci` also build ukai's web client, once and then only when they changed. `just web-all` does only that. For it you need node, and for what is wasm:
 
 ```sh

@@ -473,8 +473,7 @@ impl Fleet {
                 written(smol::unblock(move || copies.plan(&project, from)).await?)
             }
             Errand::Remove { project, path } => {
-                let copy = projects::copy_on(&self.state, &project, self.state.node);
-                if copy.is_some_and(|copy| copy.created_by_ukai) {
+                if self.state.is_made_folder(&path).map_err(failed)? {
                     self.check_unused(&path)?;
                 }
                 written(smol::unblock(move || copies.remove(&project, &path)).await?)

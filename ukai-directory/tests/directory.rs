@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use proptest::prelude::*;
 use test_case::test_case;
 use ukai_directory::{
     Body, Choices, Copy, Digest, Directory, Entry, EntryError, Key, Location, Node, NodeId,
-    Project, SignedEntry, Stamp,
+    Project, SignedEntry, Stamp, renew,
 };
 
 const NOW: u64 = 1_000_000;
@@ -70,6 +70,16 @@ impl Device {
 
     fn introduce(&mut self, seed: u8) {
         self.introduce_for(seed, None);
+    }
+
+    fn introduce_phone(&mut self, seed: u8) {
+        let entry = Body::Node(Node {
+            name: format!("phone {seed}"),
+            introduced_by: id(self.seed),
+            client_only: true,
+            asked_by: None,
+        });
+        self.write(node(seed), entry, NOW);
     }
 
     fn introduce_for(&mut self, seed: u8, asker: Option<u8>) {
@@ -402,20 +412,6 @@ fn two_groups_become_one_when_one_member_enrolls() {
         }
         assert_eq!(device.view(), desk.view());
     }
-}
-
-#[test]
-fn a_directory_from_before_there_were_anchors_trusts_whom_it_trusted() {
-    let mut desk = Device::founder(1);
-    desk.introduce(2);
-    desk.introduce(3);
-    let mut laptop = Device::new(2);
-    pull(&mut laptop, &desk);
-    assert!(!laptop.directory.trusts(id(1)));
-    assert_eq!(laptop.directory.missing_anchors(), [id(1)]);
-    laptop.anchor(1);
-    assert!(laptop.directory.trusts(id(1)) && laptop.directory.trusts(id(3)));
-    assert!(desk.directory.missing_anchors().is_empty());
 }
 
 #[test]
@@ -834,7 +830,6 @@ fn declining_in_a_circle_leaves_everybody_out() {
     }
     for (one, two, three) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
         let revocation = Body::Revocation {
-            kept: Vec::new(),
             declined: [id(three + 1)].into(),
         };
         let node = id(two + 1);
@@ -1055,6 +1050,157 @@ fn revoking_twice_takes_over_nothing_written_in_between() {
     assert_eq!(desk.directory.get(&project("p")), None);
 }
 
+/// Whoever has the phone has its key too, and can sign what no phone writes.
+#[test]
+fn what_a_phone_writes_counts_for_nobody_whoever_passes_it_on() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    desk.introduce_phone(3);
+    sync(&mut desk, &mut laptop);
+    let mut phone = Device::new(3);
+    pull(&mut phone, &desk);
+    phone.anchor(1);
+    phone.describe_itself();
+    phone.introduce(4);
+    phone.write(project("p"), at(3, "/phone"), NOW);
+    phone.revoke(2, &Choices::default());
+
+    pull(&mut laptop, &phone);
+    let mut tablet = Device::new(5);
+    pull(&mut tablet, &laptop);
+    tablet.anchor(2);
+    pull(&mut desk, &tablet);
+
+    for device in [&desk, &laptop, &tablet] {
+        let directory = &device.directory;
+        assert_eq!(directory.revoked().count(), 0, "{}", device.seed);
+        assert!(directory.trusts(id(3)) && directory.is_phone(id(3)));
+        assert!(!directory.trusts(id(4)));
+        assert_eq!(directory.get(&project("p")), None);
+    }
+}
+
+/// Or a stolen laptop could silence whoever would revoke it.
+#[test]
+fn nobody_loses_its_say_because_another_one_calls_it_a_phone() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    let mut thief = desk.enroll(3);
+    for device in [&mut desk, &mut laptop] {
+        pull(device, &thief);
+    }
+    thief.introduce_phone(2);
+    thief.introduce_phone(1);
+    pull(&mut desk, &thief);
+    assert!(!desk.directory.is_phone(id(2)));
+    laptop.revoke(3, &Choices::default());
+    pull(&mut desk, &laptop);
+    assert!(desk.directory.is_revoked(id(3)));
+}
+
+/// The machine says itself who stays, and must not repeat what the thief had said.
+#[test]
+fn a_phone_that_a_thief_called_a_machine_is_a_phone_once_the_thief_is_out() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    let mut thief = desk.enroll(3);
+    laptop.introduce_phone(4);
+    pull(&mut desk, &laptop);
+    pull(&mut thief, &desk);
+    thief.introduce(4);
+    pull(&mut desk, &thief);
+    assert!(!desk.directory.is_phone(id(4)));
+    desk.revoke(3, &Choices::default());
+    assert!(desk.directory.is_phone(id(4)));
+    desk.revoke(2, &keeping(&[4]));
+    assert!(desk.directory.is_phone(id(4)));
+}
+
+/// The key of a node also signs for its connections.
+#[test]
+fn a_signature_without_the_prefix_is_none() {
+    let mut desk = Device::founder(1);
+    desk.write(project("p"), at(1, "/p"), NOW);
+    let entries = desk.directory.newer_than(&Digest::new());
+    for entry in without_prefix(&entries) {
+        let refused = Directory::new(id(2)).accept(entry).unwrap_err();
+        assert!(matches!(refused, EntryError::BadSignature));
+    }
+}
+
+/// As they were signed before there was a prefix. Every key here is one of a device.
+fn without_prefix(entries: &[SignedEntry]) -> Vec<SignedEntry> {
+    let again = entries.iter().map(|entry| {
+        let author = entry.verify().unwrap().author;
+        let author = (0..u8::MAX).find(|seed| id(*seed) == author).unwrap();
+        let mut signed = serde_json::to_value(entry).unwrap();
+        let payload = signed["payload"].as_str().unwrap().as_bytes();
+        let signature = key(author).sign(payload).to_bytes();
+        let signature: String = signature.iter().map(|byte| format!("{byte:02x}")).collect();
+        signed["signature"] = signature.into();
+        serde_json::from_value(signed).unwrap()
+    });
+    again.collect()
+}
+
+fn copy_of(project: &str, machine: u8) -> Key {
+    Key::Copy {
+        project: project.to_owned(),
+        machine: id(machine),
+    }
+}
+
+fn copied(path: &str) -> Body {
+    Body::Copy(Copy {
+        path: path.to_owned(),
+        copied_at_ms: NOW,
+        from: id(1),
+        created_by_ukai: true,
+    })
+}
+
+#[test]
+fn an_old_directory_is_written_anew_with_what_belongs_to_its_machine() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    desk.write(project("p"), at(1, "/p"), NOW);
+    desk.write(project("gone"), at(1, "/gone"), NOW);
+    pull(&mut laptop, &desk);
+    laptop.write(copy_of("p", 2), copied("/made here"), NOW);
+    laptop.write(project("gone"), Body::Tombstone, NOW + 1);
+    pull(&mut desk, &laptop);
+    desk.write(copy_of("p", 1), copied("/of the desk"), NOW);
+    desk.write(copy_of("q", 2), copied("/by the word of the desk"), NOW);
+    pull(&mut laptop, &desk);
+    let stamp_of = |device: &Device, wanted: &Key| -> Vec<Stamp> {
+        let digest = device.directory.digest().into_iter();
+        let stamps = digest.filter(|(key, ..)| key == wanted);
+        stamps.map(|(.., stamp)| stamp).collect()
+    };
+    let known = laptop.directory.newer_than(&Digest::new());
+    assert!(renew(&known, &key(2)).unwrap().is_none());
+
+    let renewal = renew(&without_prefix(&known), &key(2)).unwrap().unwrap();
+
+    assert_eq!(renewal.others, [id(1)]);
+    assert_eq!(renewal.made_folders, ["/made here"]);
+    let mut anew = Device::new(2);
+    for entry in renewal.entries {
+        assert_eq!(entry.verify().unwrap().author, id(2));
+        anew.directory.accept(entry).unwrap();
+    }
+    assert!(!anew.directory.trusts(id(1)));
+    assert_eq!(anew.directory.get(&project("p")), Some(&at(1, "/p")));
+    assert_eq!(anew.directory.get(&copy_of("p", 1)), None);
+    assert_eq!(anew.directory.live().count(), 3, "{:?}", anew.view());
+    // The desk may know an older word of it, and enrolls again.
+    let is_newest = |wanted: &Key| {
+        let known = stamp_of(&laptop, wanted).into_iter().max();
+        stamp_of(&anew, wanted).into_iter().max() == known
+    };
+    assert!(is_newest(&project("gone")) && is_newest(&project("p")));
+}
+
 #[test]
 fn forged_entries_are_refused() {
     let forged = |entry: &Entry, signer: u8| {
@@ -1222,7 +1368,6 @@ fn a_revocation_with_many_declined_nodes_costs_no_more_than_reading_it() {
         NodeId::from_bytes(bytes)
     });
     let entry = Body::Revocation {
-        kept: Vec::new(),
         declined: declined.collect(),
     };
     let mut stolen = Device::new(2);

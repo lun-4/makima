@@ -220,7 +220,7 @@ impl Cli {
     }
 
     pub fn is_worker(&self) -> bool {
-        matches!(self.command, Some(Command::Worker))
+        matches!(self.command, Some(Command::Worker { .. }))
     }
 
     /// The flags that say how a session runs, as a worker takes them. Names
@@ -468,7 +468,11 @@ pub enum Command {
     /// Run one thread for the daemon that started this process, which learns on
     /// stdout where to connect
     #[command(hide = true)]
-    Worker,
+    Worker {
+        /// The version of whoever starts it
+        #[arg(long)]
+        started_by: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -654,6 +658,31 @@ mod tests {
     #[test_case(&["makima", "-l", "-m", "openai/gpt-5", "--yolo", "--disallowed-tools=bash,write"], &["--model", "--yolo", "--disallowed-tools"] ; "those_of_the_session")]
     fn flags_that_a_running_session_does_not_hear_of(args: &[&str], expected: &[&str]) {
         assert_eq!(Cli::parse_from(args).session_flags(), expected);
+    }
+
+    /// The daemon keeps them for a thread as they were on the command line, for every worker that the
+    /// thread will ever have. Where one does not parse any more, the thread does not start, which is
+    /// better than one that may do more than the user allowed. So a flag that gets another name keeps
+    /// this one too.
+    #[test_case("--trust" ; "of a folder that is trusted")]
+    #[test_case("--no-project" ; "of one whose settings do not count")]
+    fn flags_that_were_kept_for_a_thread_still_parse(of_the_folder: &str) {
+        let kept = [
+            "--no-commands",
+            "--no-plugins",
+            "--no-jit",
+            "--yolo",
+            "--automode",
+            of_the_folder,
+            "--allowed-tools=read,grep",
+            "--disallowed-tools=bash",
+            "--background-timeout=7",
+            "--system-prompt=-be brief",
+            "--append-system-prompt=-be brief",
+        ];
+        let args = ["makima"].iter().chain(&kept).chain(&["worker"]);
+        let worker = Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(worker.worker_args(), kept, "and they are still written so");
     }
 
     /// What a worker reads from its arguments is what the user told the TUI.

@@ -637,7 +637,7 @@ mod tests {
         replay.give(Input::LinkUp { link });
         replay.says(
             GREETING,
-            &json!({ "type": "hello", "version": 2, "name": LAPTOP }),
+            &json!({ "type": "hello", "version": 3, "name": LAPTOP }),
         );
         replay.says(GREETING, &json!({ "type": "welcome" }))
     }

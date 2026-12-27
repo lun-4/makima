@@ -1,6 +1,7 @@
 //! This node's identity and its directory, kept in `ukai.db`.
 
 use std::{
+    fmt::Display,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -10,8 +11,10 @@ use makima_domain::LockExt;
 use makima_storage::store::StoreError;
 use serde_json::Value as Json;
 use thiserror::Error;
-use ukai_directory::{Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry};
-use ukai_store::{OwnedSession, UkaiStore};
+use ukai_directory::{
+    Body, Choices, Digest, Directory, EntryError, Key, Node, NodeId, SignedEntry, renew,
+};
+use ukai_store::{EntryRow, OwnedSession, UkaiStore};
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -25,6 +28,22 @@ pub enum StateError {
 
 /// Milliseconds since the epoch.
 pub type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn ignored(error: &impl Display) {
+    tracing::error!(%error, "stored directory entry ignored");
+}
+
+fn rows(entries: &[SignedEntry]) -> Result<Vec<EntryRow>, StateError> {
+    let rows = entries.iter().map(|signed| {
+        let entry = signed.verify()?;
+        Ok((
+            serde_json::to_string(&entry.key)?,
+            entry.author.to_string(),
+            serde_json::to_string(signed)?,
+        ))
+    });
+    rows.collect()
+}
 
 /// Every method that writes blocks on the disk.
 pub(crate) struct State {
@@ -40,20 +59,38 @@ pub(crate) struct State {
     /// What this node wrote, for the mesh to spread.
     pub(crate) written: flume::Receiver<Vec<SignedEntry>>,
     write_out: flume::Sender<Vec<SignedEntry>>,
+    /// The directory had to begin anew, and others were in the old one.
+    pub(crate) has_lost_others: bool,
 }
 
 impl State {
     pub(crate) fn load(store: UkaiStore, name: &str, now: Now) -> Result<Self, StateError> {
         let key = SigningKey::from_bytes(&store.node_key()?);
         let node = NodeId::of(&key);
+        let stored = store.entries()?.into_iter();
+        let stored = stored.map(|text| serde_json::from_str(&text));
+        let stored: Vec<SignedEntry> = stored
+            .filter_map(|entry| entry.inspect_err(ignored).ok())
+            .collect();
+        let renewal = renew(&stored, &key)?;
         let mut directory = Directory::new(node);
-        for text in store.entries()? {
-            let stored = serde_json::from_str::<SignedEntry>(&text)
-                .map_err(EntryError::from)
-                .and_then(|entry| directory.accept(entry));
-            if let Err(error) = stored {
-                tracing::error!(%error, "stored directory entry ignored");
+        let is_old = renewal.is_some();
+        let renewal = renewal.unwrap_or_default();
+        for entry in stored.into_iter().chain(renewal.entries) {
+            match directory.accept(entry) {
+                Ok(_) => {}
+                // What counts of it is in the renewal.
+                Err(EntryError::BadSignature) if is_old => {}
+                Err(error) => ignored(&error),
             }
+        }
+        if is_old {
+            let entries = rows(&directory.newer_than(&Digest::new()))?;
+            store.renew(&node.to_string(), &entries, &renewal.made_folders)?;
+            tracing::warn!(
+                others = renewal.others.len(),
+                "the directory of an earlier build was written anew without the other nodes"
+            );
         }
         let (write_out, written) = flume::unbounded();
         let state = Self {
@@ -66,6 +103,7 @@ impl State {
             writing: Mutex::default(),
             written,
             write_out,
+            has_lost_others: !renewal.others.is_empty(),
         };
         if state.directory().get(&Key::Node { node }).is_none() {
             let entry = Node {
@@ -76,22 +114,7 @@ impl State {
             };
             state.write(vec![(Key::Node { node }, Body::Node(entry))])?;
         }
-        state.anchor_an_old_directory()?;
         Ok(state)
-    }
-
-    /// A directory from before there were anchors trusts nobody that it came in through. This is
-    /// done once, or whoever turns up later would be trusted at the next start.
-    fn anchor_an_old_directory(&self) -> Result<(), StateError> {
-        if self.store.anchored()? {
-            return Ok(());
-        }
-        let missing = self.directory().missing_anchors();
-        let entries = missing
-            .into_iter()
-            .map(|node| (Key::Anchor { node }, Body::Anchor { asked_by: None }));
-        self.write(entries.collect())?;
-        Ok(self.store.set_anchored()?)
     }
 
     pub(crate) fn directory(&self) -> MutexGuard<'_, Directory> {
@@ -247,6 +270,20 @@ impl State {
         Ok(folders.map(PathBuf::from).collect())
     }
 
+    /// Has the daemon make a folder that ukai may delete again. This machine alone knows which ones
+    /// those are: what the directory says of them comes from any node, and is only for people.
+    pub(crate) fn add_made_folder(&self, path: &str) -> Result<(), StateError> {
+        Ok(self.store.add_made_folder(path)?)
+    }
+
+    pub(crate) fn forget_made_folder(&self, path: &str) -> Result<(), StateError> {
+        Ok(self.store.forget_made_folder(path)?)
+    }
+
+    pub(crate) fn is_made_folder(&self, path: &str) -> Result<bool, StateError> {
+        Ok(self.store.is_made_folder(path)?)
+    }
+
     /// Whether the user's composition decides what is allowed, as far as anybody knew last.
     pub(crate) fn guarded(&self) -> Result<bool, StateError> {
         Ok(self.store.guarded()?)
@@ -302,18 +339,7 @@ impl State {
         if entries.is_empty() {
             return Ok(());
         }
-        let rows = entries
-            .iter()
-            .map(|signed| {
-                let entry = signed.verify()?;
-                Ok((
-                    serde_json::to_string(&entry.key)?,
-                    entry.author.to_string(),
-                    serde_json::to_string(signed)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, StateError>>()?;
-        Ok(self.store.put_entries(&rows)?)
+        Ok(self.store.put_entries(&rows(entries)?)?)
     }
 
     /// Takes the tokens of devices away that were revoked. One that stays lets nobody in, as its
@@ -461,38 +487,5 @@ mod tests {
         state.revoke(phone, &Choices::default()).unwrap();
         drop(state);
         assert!(load().directory().is_revoked(phone));
-    }
-
-    #[test]
-    fn an_old_directory_is_anchored_once() {
-        let root = tempfile::tempdir().unwrap();
-        let now: Now = Arc::new(|| 1);
-        let load = || {
-            State::load(
-                UkaiStore::open(root.path()).unwrap(),
-                "laptop",
-                Arc::clone(&now),
-            )
-        };
-        let issuer = SigningKey::from_bytes(&[7; 32]);
-        let state = load().unwrap();
-        let mut other = Directory::new(NodeId::of(&issuer));
-        let entry = Node {
-            name: "laptop".to_owned(),
-            introduced_by: NodeId::of(&issuer),
-            client_only: false,
-            asked_by: None,
-        };
-        let node = Key::Node { node: state.node };
-        let entry = other.write(node, Body::Node(entry), &issuer, 1).unwrap();
-        state.accept(vec![entry]).unwrap();
-        drop(state);
-        // Whoever claims now to have let this machine in is too late.
-        assert!(!load().unwrap().directory().trusts(NodeId::of(&issuer)));
-
-        let state = load().unwrap();
-        state.store.forget_anchored().unwrap();
-        drop(state);
-        assert!(load().unwrap().directory().trusts(NodeId::of(&issuer)));
     }
 }
