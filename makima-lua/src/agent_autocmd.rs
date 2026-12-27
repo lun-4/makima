@@ -166,6 +166,7 @@ impl Feed {
 struct ToolEvent {
     agent: AgentRef,
     turn: Option<TurnId>,
+    is_background: bool,
     event: Box<AgentEvent>,
 }
 
@@ -178,22 +179,44 @@ struct Merge {
     tools: Vec<ToolEvent>,
     started: HashSet<TurnId>,
     latest: HashMap<AgentId, TurnId>,
+    /// The calls that left their turn and have not ended.
+    moved: HashSet<String>,
 }
 
 impl Merge {
     fn push_tool(&mut self, tools: &ToolEvents, envelope: Envelope) {
         let journal = tools.root.manager().journal();
         tools.log.record(&envelope.event, &journal.projection());
+        let is_background = self.note_background(&envelope.event);
         if !fires(&envelope.event) {
             return;
         }
         self.tools.push(ToolEvent {
+            is_background,
             agent: envelope_agent(&tools.root, &envelope),
             turn: envelope
                 .identity
                 .and_then(|identity| identity.kind.turn_id()),
             event: Box::new(envelope.event),
         });
+    }
+
+    /// Whether {event} is about a call that left its turn, or one under it.
+    /// Asked as events arrive, since the end of a call forgets it.
+    fn note_background(&mut self, event: &AgentEvent) -> bool {
+        match event {
+            AgentEvent::ToolMoved { call, .. } => {
+                self.moved.insert(call.id.clone());
+                true
+            }
+            AgentEvent::ToolDone(done) if done.answers == Answers::Background => {
+                self.moved.remove(&done.call.id);
+                true
+            }
+            event => event
+                .call()
+                .is_some_and(|call| self.moved.contains(&call.root)),
+        }
     }
 
     fn settle<'a>(
@@ -252,7 +275,8 @@ impl Merge {
     }
 
     /// Moves out what belongs to turns already started, except for leftovers
-    /// of a turn the agent has moved on from.
+    /// of a turn the agent has moved on from. A call in the background goes on
+    /// after its turn, so it is no leftover.
     fn take_started(&mut self, ordered: &mut Vec<(AgentRef, Observed)>) {
         let (started, waiting): (Vec<_>, Vec<_>) = mem::take(&mut self.tools)
             .into_iter()
@@ -262,8 +286,10 @@ impl Merge {
             started
                 .into_iter()
                 .filter(|tool| {
-                    tool.turn
-                        .is_none_or(|turn| self.latest.get(&tool.agent.id()) == Some(&turn))
+                    tool.is_background
+                        || tool
+                            .turn
+                            .is_none_or(|turn| self.latest.get(&tool.agent.id()) == Some(&turn))
                 })
                 .map(|tool| (tool.agent, Observed::Tool(tool.event))),
         );
@@ -695,6 +721,14 @@ mod tests {
         }
 
         fn called(&self, turn_id: TurnId, id: &str) -> [Envelope; 2] {
+            let call = CallRef::outermost(id);
+            [
+                self.envelope(turn_id, start(call.clone())),
+                self.envelope(turn_id, done(call, Answers::Turn)),
+            ]
+        }
+
+        fn envelope(&self, turn_id: TurnId, event: AgentEvent) -> Envelope {
             let identity = Some(ActorWorkIdentity::new(
                 self.tools.root.id(),
                 ActorWorkKind::Turn {
@@ -703,26 +737,11 @@ mod tests {
                 },
                 0,
             ));
-            let start = AgentEvent::ToolStart(Box::new(ToolStartEvent {
-                call: id.into(),
-                tool: TOOL_NAME.into(),
-                summary: String::new(),
-                render_header: None,
-                annotation: None,
-                input: None,
-                raw_input: None,
-                output: None,
-                children: None,
-            }));
-            let done = AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-                is_error: false,
-                ..ToolDoneEvent::failed(id, TOOL_NAME, TOOL_OUTPUT)
-            }));
-            [start, done].map(|event| Envelope {
+            Envelope {
                 event,
                 subagent: None,
                 identity,
-            })
+            }
         }
 
         /// The autocmds of all that is queued, with the call of a tool's.
@@ -738,6 +757,28 @@ mod tests {
                 || Some((&*tools, streamed.pop_front()?)),
             ))
         }
+    }
+
+    fn start(call: CallRef) -> AgentEvent {
+        AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            call,
+            tool: TOOL_NAME.into(),
+            summary: String::new(),
+            render_header: None,
+            annotation: None,
+            input: None,
+            raw_input: None,
+            output: None,
+            children: None,
+        }))
+    }
+
+    fn done(call: CallRef, answers: Answers) -> AgentEvent {
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            is_error: false,
+            answers,
+            ..ToolDoneEvent::failed(call, TOOL_NAME, TOOL_OUTPUT)
+        }))
     }
 
     fn names(events: Vec<(AgentRef, Observed)>) -> Vec<String> {
@@ -815,6 +856,48 @@ mod tests {
         let stale = streams.called(earlier, "stale");
         streams.streamed.extend(stale);
         assert_eq!(streams.settle(), Vec::<String>::new());
+    }
+
+    /// All in one batch, so the end of the moved call is known before the calls
+    /// under it are looked at.
+    #[test]
+    fn a_call_in_the_background_fires_during_a_later_turn() {
+        let mut streams = Streams::new();
+        let (earlier, current) = (TurnId::generate(), TurnId::generate());
+        let moved = CallRef::outermost("moved");
+        let nested = moved.child("nested".into());
+
+        let turn = streams.started(earlier);
+        streams.graph.push_back(turn);
+        let went = [
+            start(moved.clone()),
+            AgentEvent::ToolMoved {
+                call: moved.clone(),
+                tool: TOOL_NAME.into(),
+                summary: String::new(),
+            },
+        ]
+        .map(|event| streams.envelope(earlier, event));
+        streams.streamed.extend(went);
+        assert_eq!(streams.settle(), ["TurnStart", "ToolStart moved"]);
+
+        let turn = streams.started(current);
+        streams.graph.push_back(turn);
+        assert_eq!(streams.settle(), ["TurnStart"]);
+        let late = [
+            start(nested.clone()),
+            done(nested, Answers::Parent),
+            done(moved, Answers::Background),
+        ]
+        .map(|event| streams.envelope(earlier, event));
+        streams.streamed.extend(late);
+        let stale = streams.called(earlier, "stale");
+        streams.streamed.extend(stale);
+        assert_eq!(
+            streams.settle(),
+            ["ToolStart nested", "ToolDone nested", "ToolDone moved"]
+        );
+        assert!(streams.merge.moved.is_empty());
     }
 
     /// Temporary agents stay out of the graph's events.

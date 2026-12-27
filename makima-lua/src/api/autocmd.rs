@@ -557,8 +557,8 @@ impl FromLua for ExecOpts {
 /// `duration_ms` (the execution alone, without the wait for a permission or a
 /// file lock). A call that never started, like a denied one, has neither.
 /// `background` is true for a call that ended in the background, after its turn
-/// went on without it. A call that a cancel interrupts in the TUI fires no
-/// `"ToolDone"`.
+/// went on without it. The calls that it made have only their `parent_tool_id`.
+/// A call that a cancel interrupts in the TUI fires no `"ToolDone"`.
 /// `"CompactionStarted"` fires when any compaction begins (manual, automatic
 /// or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 /// `context_size` and `context_window`.
