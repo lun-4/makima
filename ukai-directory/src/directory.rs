@@ -1,6 +1,9 @@
 //! Merging, reading and revoking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+};
 
 use ed25519_dalek::SigningKey;
 
@@ -128,6 +131,8 @@ pub struct Directory {
     members: BTreeSet<NodeId>,
     /// Those of the `members` that are no phones, and so have something to say.
     machines: BTreeSet<NodeId>,
+    /// Whether these three are what `held` makes them.
+    is_settled: bool,
 }
 
 impl Directory {
@@ -139,35 +144,62 @@ impl Directory {
             revoked: BTreeSet::new(),
             members: [owner].into(),
             machines: [owner].into(),
+            is_settled: true,
         }
     }
 
     /// Takes an entry from storage or a peer. Returns whether it was news.
     pub fn accept(&mut self, signed: SignedEntry) -> Result<bool, EntryError> {
         let entry = signed.verify()?;
-        Ok(self.hold(entry, signed))
+        let is_news = self.hold(entry, signed);
+        self.settle();
+        Ok(is_news)
     }
 
-    /// Takes an entry that is what {signed} says.
+    /// Takes entries as one by one, but works out only once whom the owner trusts then, as that
+    /// looks at everything there is. Hands each one that it refuses to `refused`, and returns those
+    /// that were news.
+    pub fn accept_all(
+        &mut self,
+        entries: impl IntoIterator<Item = SignedEntry>,
+        mut refused: impl FnMut(EntryError),
+    ) -> Vec<SignedEntry> {
+        let mut news = Vec::new();
+        for signed in entries {
+            match signed.verify() {
+                Ok(entry) => {
+                    if self.hold(entry, signed.clone()) {
+                        news.push(signed);
+                    }
+                }
+                Err(error) => refused(error),
+            }
+        }
+        self.settle();
+        news
+    }
+
+    /// Takes an entry that is what `signed` says. Whoever is done with that has to [`Self::settle`].
     pub(crate) fn hold(&mut self, entry: Entry, signed: SignedEntry) -> bool {
         let slot = (entry.key.clone(), entry.author);
         let newer = self.held.get(&slot).is_none_or(|held| {
             (held.entry.stamp, held.signed.payload()) < (entry.stamp, signed.payload())
         });
         if newer {
-            let moves_trust = matches!(
+            self.is_settled &= !matches!(
                 entry.key,
                 Key::Revocation { .. } | Key::Node { .. } | Key::Anchor { .. }
             );
             self.held.insert(slot, Held { entry, signed });
-            if moves_trust {
-                self.settle();
-            }
         }
         newer
     }
 
-    fn settle(&mut self) {
+    /// Works out whom the owner trusts, if anything moved that since the last time.
+    pub(crate) fn settle(&mut self) {
+        if mem::replace(&mut self.is_settled, true) {
+            return;
+        }
         let ways = self.ways();
         self.revoked = revoked(
             self.owner,
@@ -316,7 +348,9 @@ impl Directory {
         {
             return Err(EntryError::OutOfReach(by));
         }
-        self.put(key, body, author, now_ms)
+        let signed = self.put(key, body, author, now_ms)?;
+        self.settle();
+        Ok(signed)
     }
 
     /// Who wrote about `key` with a stamp that the owner cannot go past.
@@ -332,7 +366,7 @@ impl Directory {
     }
 
     /// Writes an entry that is newer than what the owner wrote about `key`, and than anything seen
-    /// that is in reach.
+    /// that is in reach. Whoever is done with that has to [`Self::settle`].
     fn put(
         &mut self,
         key: Key,
@@ -355,7 +389,7 @@ impl Directory {
             author: author_id,
         };
         let signed = SignedEntry::sign(&entry, author)?;
-        self.accept(signed.clone())?;
+        self.hold(signed.verify()?, signed.clone());
         Ok(signed)
     }
 
@@ -787,6 +821,7 @@ impl Directory {
             .into_iter()
             .map(|(key, body)| next.put(key, body, author, now_ms))
             .collect::<Result<_, _>>()?;
+        next.settle();
         if next.is_revoked(self.owner) && !self.is_revoked(self.owner) {
             return Err(EntryError::OwnerOut);
         }

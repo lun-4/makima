@@ -34,6 +34,7 @@ pub fn renew(stored: &[SignedEntry], author: &SigningKey) -> Result<Option<Renew
     if !is_old {
         return Ok(None);
     }
+    directory.settle();
     let mut renewal = Renewal {
         others: directory.trusted().filter(|node| *node != owner).collect(),
         ..Renewal::default()
