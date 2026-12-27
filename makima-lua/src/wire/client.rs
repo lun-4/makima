@@ -682,6 +682,8 @@ impl Client {
                 let is_current = current.is_some_and(|(current, _)| *current == subscription);
                 if is_current && link == self.link {
                     self.pass_on(line)?;
+                } else {
+                    tracing::debug!(session_id, link, "a line for a connection that is gone");
                 }
             }
             PortMessage::Respond(line) => self.send(line),
@@ -769,6 +771,10 @@ impl Client {
         let id = self.next_request();
         let line = encode_subscribe(id.clone(), session_id.clone(), None, false)?;
         self.subscribing.insert(id, (receiver.mirror(), reply));
+        if self.link != 0 {
+            // Whoever writes lines has to name it, and only hears of those that come from now on.
+            receiver.reconnected(self.link);
+        }
         self.sessions.insert(session_id, (subscription, receiver));
         self.send(line);
         Ok(())
