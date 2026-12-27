@@ -141,7 +141,9 @@ enum About {
     WokenFor {
         agent: String,
         change: Raw,
+        question: Option<QuestionId>,
     },
+    Configured(QuestionId),
     Prompt {
         agent: String,
     },
@@ -299,6 +301,8 @@ pub struct Session {
     /// Agents that the user stopped, and that the worker said nothing about yet.
     stopping: BTreeSet<String>,
     last_shell: u32,
+    /// Changes of a setup whose outcome somebody waits for.
+    configuring: Vec<QuestionId>,
     told: Told,
 }
 
@@ -337,6 +341,7 @@ impl Session {
             shells: BTreeMap::new(),
             stopping: BTreeSet::new(),
             last_shell: 0,
+            configuring: Vec::new(),
             told: Told::default(),
         }
     }
@@ -573,6 +578,7 @@ impl Session {
         self.items.lost();
         self.asks.lost();
         self.commands.lost();
+        self.answer_none(turn.out);
         if !mem::take(&mut self.stopping).is_empty() {
             self.tell(turn, self.word.within(MAY_GO_ON), true);
         }
@@ -1239,11 +1245,23 @@ impl Session {
                     Err(failure) => self.give_back(turn, composer, &agent, message, &failure),
                 }
             }
-            (About::WokenFor { agent, change }, Ok(_)) => {
-                let call = Setups::configure(&self.id, &agent, &change);
-                self.ask(turn, &call, About::Told);
-            }
+            (
+                About::WokenFor {
+                    agent,
+                    change,
+                    question,
+                },
+                Ok(_),
+            ) => self.configure_awake(turn, &agent, &change, question),
+            (
+                About::WokenFor {
+                    question: Some(question),
+                    ..
+                },
+                Err(failure),
+            ) => self.configured(turn, question, Err(failure)),
             (About::WokenFor { .. }, Err(failure)) => self.tell(turn, failure.message, true),
+            (About::Configured(question), answer) => self.configured(turn, question, answer),
             (About::Prompt { agent }, Ok(result)) => {
                 let result = read::<Prompted>(turn.out, SESSION_PROMPT, &result);
                 if !result.is_some_and(|result| result.meta.is_dropped) {
@@ -1511,20 +1529,8 @@ impl Session {
                 self.answer_all(turn, reply);
             }
             SessionAction::Configure(change) => {
-                if let Some(reason) = self.barred() {
-                    return turn.out.notice(reason, true);
-                }
                 let agent = self.agent().unwrap_or_default();
-                if self.queue.is_dormant(&agent) {
-                    let about = About::WokenFor {
-                        agent: agent.clone(),
-                        change,
-                    };
-                    self.wake(turn, &agent, about);
-                } else {
-                    let call = Setups::configure(&self.id, &agent, &change);
-                    self.ask(turn, &call, About::Told);
-                }
+                self.configure(turn, agent, change, None);
             }
             SessionAction::Rewind | SessionAction::Plan | SessionAction::EditPlan => {
                 if let Some(reason) = self.barred() {
@@ -1563,6 +1569,60 @@ impl Session {
                 self.do_todos(turn, composer);
             }
         }
+    }
+
+    /// Changes the setup of an agent, in the shape of `makima_protocol::config::ConfigureChange`.
+    /// With a question, [`Effect::Answer`] has what came of it, exactly once. Without one the user
+    /// hears of a failure.
+    pub fn configure(
+        &mut self,
+        turn: &mut Turn<'_>,
+        agent: String,
+        change: Raw,
+        question: Option<QuestionId>,
+    ) {
+        if let Some(reason) = self.barred() {
+            return match question {
+                Some(question) => {
+                    let answer = Err(reason);
+                    turn.out.push(Effect::Answer { question, answer });
+                }
+                None => turn.out.notice(reason, true),
+            };
+        }
+        self.configuring.extend(question);
+        if self.queue.is_dormant(&agent) {
+            let about = About::WokenFor {
+                agent: agent.clone(),
+                change,
+                question,
+            };
+            self.wake(turn, &agent, about);
+        } else {
+            self.configure_awake(turn, &agent, &change, question);
+        }
+    }
+
+    fn configure_awake(
+        &mut self,
+        turn: &mut Turn<'_>,
+        agent: &str,
+        change: &Raw,
+        question: Option<QuestionId>,
+    ) {
+        let call = Setups::configure(&self.id, agent, change);
+        self.ask(turn, &call, question.map_or(About::Told, About::Configured));
+    }
+
+    fn configured(
+        &mut self,
+        turn: &mut Turn<'_>,
+        question: QuestionId,
+        answer: Result<Raw, Failure>,
+    ) {
+        self.configuring.retain(|waiting| *waiting != question);
+        let answer = answer.map_err(|failure| failure.message);
+        turn.out.push(Effect::Answer { question, answer });
     }
 
     fn answer_all(&self, turn: &mut Turn<'_>, reply: Option<asks::Reply>) {
@@ -1946,7 +2006,16 @@ impl Session {
 
     /// Nobody holds the session any more. Gives back what is nowhere else.
     pub fn ends(&mut self, out: &mut Out) {
+        self.answer_none(out);
         self.surfaces.left(out);
+    }
+
+    /// Nobody hears any more what came of a change of the setup.
+    fn answer_none(&mut self, out: &mut Out) {
+        for question in mem::take(&mut self.configuring) {
+            let answer = Err(NOT_CONNECTED.to_owned());
+            out.push(Effect::Answer { question, answer });
+        }
     }
 
     fn link(&self) -> SessionLink {
@@ -2090,6 +2159,7 @@ fn pictures(images: Vec<Attachment>) -> Vec<Picture> {
 mod tests {
     use std::iter;
 
+    use makima_protocol::method::SESSION_CONFIGURE;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -2112,6 +2182,7 @@ mod tests {
         assert_eq!(has_references(text), expected);
     }
 
+    const REFUSED: &str = "refused";
     const ID: &str = "session";
     const TITLE: &str = "another title";
 
@@ -2156,8 +2227,7 @@ mod tests {
             assert!(self.session.is_ready());
         }
 
-        /// The params of what went out as `method`.
-        fn told(&mut self, method: &str) -> Vec<Value> {
+        fn lines(&mut self) -> Vec<Value> {
             let lines = self
                 .out
                 .take()
@@ -2166,7 +2236,12 @@ mod tests {
                     Effect::Write(line) => Some(serde_json::from_str::<Value>(&line).unwrap()),
                     _ => None,
                 });
-            let mut lines = lines.collect::<Vec<_>>();
+            lines.collect()
+        }
+
+        /// The params of what went out as `method`.
+        fn told(&mut self, method: &str) -> Vec<Value> {
+            let mut lines = self.lines();
             lines.retain(|line| line["method"] == method);
             lines.iter_mut().map(|line| line["params"].take()).collect()
         }
@@ -2187,6 +2262,50 @@ mod tests {
         }
         let expected = json!({ "session_id": ID, "held": false });
         assert_eq!(holder.told(SESSION_HOLD), [expected]);
+    }
+
+    #[test_case(Some(json!({ "result": { "changed": true } })), Ok(json!({ "changed": true })) ; "it_is_done")]
+    #[test_case(Some(json!({ "error": { "code": 1, "message": REFUSED } })), Err(REFUSED) ; "it_is_refused")]
+    #[test_case(None, Err(NOT_CONNECTED) ; "the_link_breaks")]
+    fn whoever_changes_a_setup_hears_once_what_came_of_it(
+        said: Option<Value>,
+        expected: Result<Value, &str>,
+    ) {
+        const QUESTION: QuestionId = QuestionId(7);
+        let mut holder = Holder::new(Word::Session);
+        holder.connect();
+        holder.is_ready();
+        let change = from_str(r#"{ "yolo": true }"#).unwrap();
+        holder.does(|session, turn| {
+            session.configure(turn, "agent".to_owned(), change, Some(QUESTION));
+        });
+        let lines = holder.lines();
+        let asked = lines
+            .iter()
+            .find(|line| line["method"] == SESSION_CONFIGURE);
+        let mut composer = Composer::new(iter::empty());
+        if let Some(mut said) = said {
+            said["jsonrpc"] = json!("2.0");
+            said["id"] = asked.unwrap()["id"].clone();
+            let said = said.to_string();
+            holder.does(|session, turn| session.hear(turn, &mut composer, said.as_bytes()));
+        }
+        holder.does(|session, turn| session.lost(turn, &mut composer, String::new()));
+        let answers = holder
+            .out
+            .take()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Answer { question, answer } => Some((question, answer)),
+                _ => None,
+            });
+        let answers: Vec<_> = answers
+            .map(|(question, answer)| {
+                let answer = answer.map(|it| serde_json::from_str::<Value>(it.text()).unwrap());
+                (question, answer)
+            })
+            .collect();
+        assert_eq!(answers, [(QUESTION, expected.map_err(str::to_owned))]);
     }
 
     #[test_case(Word::Session, "The session is still being opened" ; "a_session")]
