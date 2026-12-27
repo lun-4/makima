@@ -116,6 +116,8 @@ enum Payload {
     Close,
     /// Answered once every request before it is saved, or the writer stops.
     Settle,
+    /// Like `Settle`, but records before it that can wait still do.
+    Mark,
     /// Like `Settle`, but a write before it that failed answers it too, although it is retried.
     Drain,
     Records(Vec<Record>),
@@ -127,7 +129,7 @@ enum Payload {
 impl Payload {
     fn count(&self) -> usize {
         match self {
-            Self::Close | Self::Settle | Self::Drain => 0,
+            Self::Close | Self::Settle | Self::Mark | Self::Drain => 0,
             Self::Records(records) | Self::Recovery(records) => records.len(),
             Self::Fork(_) | Self::AgentRevision(_) => 1,
         }
@@ -323,6 +325,11 @@ impl SessionWriter {
     /// first record queued after it.
     pub(crate) fn mark(&self) -> Receipt {
         self.enqueue(Payload::Settle, None)
+    }
+
+    /// Like [`Self::mark`], for who asks after every record: it hurries none.
+    pub(crate) fn mark_in_passing(&self) -> Receipt {
+        self.enqueue(Payload::Mark, None)
     }
 
     /// Answers whether a handle to this writer is left, without being one.
@@ -644,10 +651,15 @@ impl Actor {
     }
 
     /// When the first of the queued requests is due. `None` when one of them
-    /// cannot wait, as that is less than any time.
+    /// cannot wait, as that is less than any time. A mark can wait only for the
+    /// records before it.
     fn can_wait_until(&self) -> Option<Instant> {
-        let due = self.pending.iter().map(|request| request.due);
-        due.min().flatten()
+        let is_mark = |request: &&Request| matches!(request.payload, Payload::Mark);
+        if self.pending.front().is_some_and(|first| is_mark(&first)) {
+            return None;
+        }
+        let others = self.pending.iter().filter(|request| !is_mark(request));
+        others.map(|request| request.due).min().flatten()
     }
 
     /// The next request, if one comes before {due}.
@@ -770,7 +782,7 @@ impl Actor {
             reply,
             ..
         } = self.pending.pop_front()?;
-        if let Payload::Settle = payload {
+        if let Payload::Settle | Payload::Mark = payload {
             let _ = reply.send(Ok(AppendAck {
                 next_ord: self.next_ord,
                 next_seq: self.next_seq,
@@ -782,7 +794,9 @@ impl Actor {
         let atomic = payload.is_atomic();
         let mut seq = self.next_seq;
         let encoded = match &payload {
-            Payload::Close | Payload::Settle => unreachable!("taken before batching"),
+            Payload::Close | Payload::Settle | Payload::Mark => {
+                unreachable!("taken before batching")
+            }
             Payload::Drain => Ok(Vec::new()),
             Payload::Records(records) | Payload::Recovery(records) => {
                 encode_payload(records, false, &mut seq)
@@ -1084,7 +1098,9 @@ impl Actor {
             return false;
         }
         for request in &mut self.pending {
-            if request.payload.is_atomic() || matches!(request.payload, Payload::Settle) {
+            if request.payload.is_atomic()
+                || matches!(request.payload, Payload::Settle | Payload::Mark)
+            {
                 continue;
             }
             let _ = request.reply.try_send(Err(error.clone()));
