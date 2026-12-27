@@ -108,8 +108,13 @@ pub(super) enum Want {
     /// Open it in the browser of the user.
     Browse(String),
     Title(String),
-    /// Shown until the user has read it, since nobody else has the text.
+    /// The core saves what the user wrote in this editor.
+    Saving(u64),
+    /// It is done with the editor.
+    EditorOver(u64),
+    /// What was written in the editor is not saved. Shown until the user has read it.
     Keep {
+        editor: u64,
         title: String,
         text: String,
     },
@@ -425,6 +430,7 @@ impl Open {
             ThreadPart::Surface(surface) => match self.surfaces.show(&surface) {
                 Some(News::Menu(menu)) => self.plugins_menu(menu),
                 Some(News::Editor(id, state)) => self.edit(id, state),
+                Some(News::EditorOver(id)) => self.wants.push(Want::EditorOver(id)),
                 Some(News::Title(title)) => self.wants.push(Want::Title(title)),
                 Some(News::Splash(lines)) => self.talk.panel.set_splash_frame(lines),
                 None => {}
@@ -790,6 +796,7 @@ impl Open {
         let EditorState {
             file_name,
             field,
+            is_saving,
             is_refused,
             problem,
         } = state;
@@ -802,10 +809,17 @@ impl Open {
                 text,
             });
         }
+        if is_saving {
+            self.wants.push(Want::Saving(id));
+        }
         // What waits for a link is saved by itself, and the core may not have the text yet.
         if let Some(problem) = problem.filter(|_| is_refused) {
             let title = format!(" {file_name}: {problem} ");
-            self.wants.push(Want::Keep { title, text });
+            self.wants.push(Want::Keep {
+                editor: id,
+                title,
+                text,
+            });
             self.act(discard(id));
         }
     }

@@ -1,8 +1,9 @@
 //! What the screens show and what their keys do, without a daemon.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -11,6 +12,7 @@ use makima_storage::now_millis;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 use test_case::test_case;
 use ukai_core_host::view::{
     self, Answers, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft,
@@ -28,7 +30,8 @@ use crate::components::keybindings::key;
 use crate::theme::InMemoryThemesProvider;
 
 use super::compose::NO_PROJECT;
-use super::home::{ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
+use super::home::{ALSO_IN, ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
+use super::late::ReturnedCopy;
 use super::parts::percent;
 use super::qr::qr_lines;
 use super::shell::Shell;
@@ -45,6 +48,8 @@ const QUESTION: &str = "more than 1 GiB";
 const OPENS: &str = "Starting the thread";
 const REASON: &str = "the disk is full";
 const MESSAGE: &str = "hello there";
+/// Into a file, in `$EDITOR`.
+const WRITTEN: &str = "after";
 const PROMPT_THREAD: &str = "_ukai/threads/prompt";
 const PLAN_COPY: &str = "_ukai/transfer/plan";
 const DIALOG: u32 = 4;
@@ -393,13 +398,22 @@ fn the_arrows_go_through_the_rows_of_a_long_message_first() {
 }
 
 fn file(is_refused: bool, text: &str, problem: Option<&str>) -> ThreadPart {
-    let state = json!({ "path": "/note.txt", "file_name": "note.txt",
+    editor(Some(json!({ "path": "/note.txt", "file_name": "note.txt",
         "field": { "revision": 1, "text": text, "caret": 0 }, "is_saving": false,
-        "is_unsaved": is_refused, "is_refused": is_refused, "problem": problem, "earlier": [] });
+        "is_unsaved": is_refused, "is_refused": is_refused, "problem": problem, "earlier": [] })))
+}
+
+fn file_on_its_way() -> ThreadPart {
+    editor(Some(json!({ "path": "/note.txt", "file_name": "note.txt",
+        "field": { "revision": 1, "text": WRITTEN, "caret": 0 }, "is_saving": true,
+        "is_unsaved": true, "is_refused": false, "problem": null, "earlier": [] })))
+}
+
+fn editor(state: Option<Value>) -> ThreadPart {
     ThreadPart::Surface(view::Surface {
         name: EDITOR.to_owned(),
         id: 1,
-        state: Some(serde_json::from_str(&state.to_string()).unwrap()),
+        state: state.map(|state| serde_json::from_str(&state.to_string()).unwrap()),
     })
 }
 
@@ -415,6 +429,77 @@ impl Screen {
         self.home.go_away();
         self.home.come_back(what, Ok(text.to_owned()));
     }
+
+    /// The user writes into a file in `$EDITOR`. Gives the copy that they have there.
+    fn write_file(&mut self) -> PathBuf {
+        let thread = "one".to_owned();
+        let part = file(false, "before", None);
+        self.home.shell().show(View::Thread { thread, part });
+        let Some(Go::Edit { what, name, .. }) = self.home.catch_up() else {
+            panic!("nothing is edited");
+        };
+        let path = NamedTempFile::new().unwrap().into_temp_path();
+        fs::write(&path, WRITTEN).unwrap();
+        let place = path.to_path_buf();
+        self.home.go_away();
+        let copy = ReturnedCopy {
+            name,
+            path,
+            known: WRITTEN.to_owned(),
+            is_changed: true,
+            at_once: false,
+        };
+        self.home.watch_copy(&what, copy);
+        self.home.come_back(what, Ok(WRITTEN.to_owned()));
+        place
+    }
+}
+
+/// {notices} are what is told at the end.
+fn assert_kept(notices: &[String], place: &Path) {
+    let [notice] = notices else {
+        panic!("{notices:?}");
+    };
+    assert!(notice.contains(place.to_str().unwrap()), "{notice}");
+    assert_eq!(fs::read_to_string(place).unwrap(), WRITTEN);
+    fs::remove_file(place).unwrap();
+}
+
+#[test]
+fn a_file_that_was_refused_stays_where_the_box_says() {
+    let mut screen = opened();
+    let place = screen.write_file();
+    screen.part(file_on_its_way());
+    screen.part(file(true, WRITTEN, Some(REASON)));
+    screen.part(editor(None));
+    let shown = screen.draw(BIG).join("\n");
+    let name = place.file_name().unwrap().to_str().unwrap();
+    assert!(shown.contains(ALSO_IN) && shown.contains(name), "{shown}");
+    screen.home.pass_a_moment();
+    screen.key(KeyCode::Enter);
+    assert!(!screen.draw(BIG).join("\n").contains(ALSO_IN));
+    assert_kept(&screen.home.close(), &place);
+}
+
+#[test_case(false ; "before_the_core_began_to_save_it")]
+#[test_case(true ; "while_it_was_saved")]
+fn a_file_that_nobody_confirmed_is_named_at_the_end(is_saving: bool) {
+    let mut screen = opened();
+    let place = screen.write_file();
+    if is_saving {
+        screen.part(file_on_its_way());
+    }
+    assert_kept(&screen.home.close(), &place);
+}
+
+#[test]
+fn a_file_that_was_saved_leaves_no_copy() {
+    let mut screen = opened();
+    let place = screen.write_file();
+    screen.part(file_on_its_way());
+    screen.part(editor(None));
+    assert!(!place.exists());
+    assert!(screen.home.close().is_empty());
 }
 
 #[test]
@@ -1392,7 +1477,7 @@ fn a_picture_gets_a_number_that_no_other_one_has() {
     screen.acted();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("one.png");
-    std::fs::write(&path, "").unwrap();
+    fs::write(&path, "").unwrap();
     let path = path.display().to_string();
     screen.home.handle(Event::Paste(format!("look at\n{path}")));
     let attached = |screen: &mut Screen| {

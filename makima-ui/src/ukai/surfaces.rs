@@ -101,6 +101,7 @@ pub(super) struct MenuState {
 pub(super) struct EditorState {
     pub(super) file_name: String,
     pub(super) field: Field,
+    pub(super) is_saving: bool,
     pub(super) is_refused: bool,
     pub(super) problem: Option<String>,
 }
@@ -117,6 +118,8 @@ pub(super) enum Wish {
 pub(super) enum News {
     Menu(Option<MenuState>),
     Editor(u64, EditorState),
+    /// The core is done with this one.
+    EditorOver(u64),
     Title(String),
     Splash(Option<SplashLines>),
 }
@@ -182,6 +185,7 @@ impl Surfaces {
             (EDITOR, Some(state)) => {
                 return Ok(Some(News::Editor(*id, serde_json::from_str(state)?)));
             }
+            (EDITOR, None) => return Ok(Some(News::EditorOver(*id))),
             (VIEW, Some(state)) => {
                 self.wishes.insert(*id, serde_json::from_str(state)?);
             }

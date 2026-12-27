@@ -1,7 +1,9 @@
-//! Copies of files that the user has in an editor which returned at once, as
-//! `code` does. What is written there later still goes into the file.
+//! Copies of files that the user had in an editor. A text that nobody confirmed
+//! to be in its file stays in its copy. If the editor returned at once, as `code`
+//! does, what is written there later still goes into the file.
 
 use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use tempfile::TempPath;
@@ -13,12 +15,13 @@ const SETTLES_IN: Duration = Duration::from_millis(200);
 /// As many as the core knows.
 const MOST: usize = 32;
 
-/// Its text is as it was.
 pub(super) struct ReturnedCopy {
     pub(super) name: String,
     pub(super) path: TempPath,
     /// What the core or the user has of it already.
     pub(super) known: String,
+    /// The user wrote something.
+    pub(super) is_changed: bool,
     /// Nobody can have looked at it.
     pub(super) at_once: bool,
 }
@@ -32,6 +35,20 @@ impl ReturnedCopy {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Standing {
+    /// It has nothing that the file has not.
+    Same,
+    /// The core has its text, which nobody confirmed to be in the file.
+    Written,
+    /// The same, and the core said that it saves it.
+    Saving,
+    /// The machine did not take it.
+    Refused,
+    /// It changed when its thread was not there to take that.
+    Late,
+}
+
 struct Watched {
     thread: String,
     /// Of the core.
@@ -40,8 +57,7 @@ struct Watched {
     seen: Option<SystemTime>,
     /// The core does not know the editor any more.
     is_orphan: bool,
-    /// Only the copy has the text.
-    is_unsaved: bool,
+    standing: Standing,
 }
 
 impl Watched {
@@ -63,9 +79,19 @@ impl Watched {
         })
     }
 
+    /// While its text is on its way, the core would not take another one.
+    fn is_on_its_way(&self) -> bool {
+        matches!(self.standing, Standing::Written | Standing::Saving)
+    }
+
     fn not_saved(&self) -> String {
+        let why = match self.standing {
+            Standing::Written | Standing::Saving => "may not be saved, since nobody confirmed it",
+            Standing::Refused => "was not saved",
+            Standing::Same | Standing::Late => "was not saved: its thread is not open any more",
+        };
         format!(
-            "{} was not saved: its thread is not open any more. Your text is in {}",
+            "{} {why}. Your text is in {}",
             self.copy.name,
             self.copy.path.display()
         )
@@ -90,18 +116,56 @@ pub(super) struct LateCopies {
 impl LateCopies {
     pub(super) fn watch(&mut self, thread: String, editor: u64, copy: ReturnedCopy) {
         if self.copies.len() == MOST
-            && let Some(at) = self.copies.iter().position(|copy| !copy.is_unsaved)
+            && let Some(at) = self
+                .copies
+                .iter()
+                .position(|it| it.standing == Standing::Same)
         {
             self.copies.remove(at);
         }
+        let standing = match copy.is_changed {
+            true => Standing::Written,
+            false => Standing::Same,
+        };
         self.copies.push(Watched {
             thread,
             editor,
             copy,
             seen: None,
             is_orphan: false,
-            is_unsaved: false,
+            standing,
         });
+    }
+
+    fn of(&mut self, thread: &str, editor: u64) -> Option<&mut Watched> {
+        let mut copies = self.copies.iter_mut();
+        copies.find(|it| !it.is_orphan && it.thread == thread && it.editor == editor)
+    }
+
+    pub(super) fn saving(&mut self, thread: &str, editor: u64) {
+        if let Some(copy) = self.of(thread, editor) {
+            copy.standing = Standing::Saving;
+        }
+    }
+
+    /// The core is done with the editor, and has the text in the file if it was saving it.
+    pub(super) fn over(&mut self, thread: &str, editor: u64) {
+        let copy = self.of(thread, editor);
+        let Some(copy) = copy.filter(|it| it.standing == Standing::Saving) else {
+            return;
+        };
+        copy.standing = Standing::Same;
+        if !copy.copy.at_once {
+            self.copies
+                .retain(|it| it.is_orphan || it.thread != thread || it.editor != editor);
+        }
+    }
+
+    /// Where its text stays.
+    pub(super) fn refused(&mut self, thread: &str, editor: u64) -> Option<&Path> {
+        let copy = self.of(thread, editor)?;
+        copy.standing = Standing::Refused;
+        Some(&copy.copy.path)
     }
 
     /// A thread that is opened anew has editors of its own.
@@ -122,15 +186,19 @@ impl LateCopies {
     }
 
     fn look_now(&mut self, on_screen: Option<&str>) -> Vec<LateNews> {
-        let news = self.copies.iter_mut().filter_map(|copy| {
+        let copies = self.copies.iter_mut().filter(|copy| !copy.is_on_its_way());
+        let news = copies.filter_map(|copy| {
             let text = copy.news()?;
-            copy.is_unsaved = copy.is_orphan || on_screen != Some(&copy.thread);
-            Some(match copy.is_unsaved {
-                true => LateNews::Unsaved(copy.not_saved()),
-                false => LateNews::Save {
+            let is_gone = copy.is_orphan || on_screen != Some(&copy.thread);
+            if copy.standing == Standing::Same && is_gone {
+                copy.standing = Standing::Late;
+            }
+            Some(match copy.standing {
+                Standing::Same => LateNews::Save {
                     editor: copy.editor,
                     text,
                 },
+                _ => LateNews::Unsaved(copy.not_saved()),
             })
         });
         news.collect()
@@ -140,9 +208,12 @@ impl LateCopies {
     pub(super) fn end(self) -> Vec<String> {
         let mut unsaved = Vec::new();
         for mut copy in self.copies {
-            copy.is_unsaved |= copy.changed().is_some();
-            if copy.is_unsaved {
-                unsaved.push(copy.not_saved());
+            let has_news = copy.changed().is_some();
+            if has_news || copy.standing != Standing::Same {
+                let notice = copy.not_saved();
+                // A terminal that was closed shows nothing.
+                tracing::warn!("{notice}");
+                unsaved.push(notice);
                 if let Err(error) = copy.copy.path.keep() {
                     tracing::error!(%error, "an edit was not kept");
                 }
@@ -181,6 +252,7 @@ mod tests {
             name: "plan.md".to_owned(),
             path,
             known: "before".to_owned(),
+            is_changed: false,
             at_once: false,
         };
         copies.watch(THREAD.to_owned(), EDITOR, copy);

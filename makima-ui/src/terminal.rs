@@ -599,9 +599,10 @@ pub(crate) fn edit_copy(
     terminal: &mut ratatui::DefaultTerminal,
     stop: &StopRequest,
 ) -> Result<(String, TempPath), String> {
+    let suffix = copy_suffix(name)?;
     let tmp = Builder::new()
         .prefix("makima-")
-        .suffix(&format!("-{name}"))
+        .suffix(&suffix)
         .tempfile()
         .map_err(|e| format!("Failed to create temp file: {e}"))?
         .into_temp_path();
@@ -613,6 +614,13 @@ pub(crate) fn edit_copy(
     let edited = std::fs::read_to_string(&tmp);
     let edited = edited.map_err(|e| format!("Failed to read edited content: {e}"))?;
     Ok((edited, tmp))
+}
+
+/// The name may come from a worker: it must not lead out of the folder for temporary files.
+fn copy_suffix(name: &str) -> Result<String, String> {
+    let last = Path::new(name).file_name();
+    let last = last.ok_or_else(|| format!("{name:?} is no name for a file"))?;
+    Ok(format!("-{}", last.to_string_lossy()))
 }
 
 pub(crate) fn open_in_editor(
@@ -715,6 +723,21 @@ mod tests {
             term_program,
             ..TerminalEnvironment::default()
         }
+    }
+
+    #[test_case("notes.md" => Some("-notes.md".to_owned()) ; "a_name")]
+    #[test_case("../../notes.md" => Some("-notes.md".to_owned()) ; "a_way_out")]
+    #[test_case("notes/.." => None ; "a_folder")]
+    #[test_case("" => None ; "nothing")]
+    fn a_copy_stays_in_the_folder_for_temporary_files(name: &str) -> Option<String> {
+        copy_suffix(name).ok()
+    }
+
+    #[cfg(windows)]
+    #[test_case(r"..\..\notes.md" ; "a_way_out")]
+    #[test_case(r"C:\notes.md" ; "another_place")]
+    fn a_copy_stays_in_the_folder_for_temporary_files_on_windows(name: &str) {
+        assert_eq!(copy_suffix(name).unwrap(), "-notes.md");
     }
 
     // Simulates DCS-passthrough parsing: `ESC ESC` becomes one ESC,
