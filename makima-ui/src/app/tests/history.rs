@@ -148,11 +148,14 @@ fn history_skips_empty_text() {
     assert!(shown(&msgs, empty_outputs()).is_empty());
 }
 
-#[test_case(0, 0 ; "before_first_message")]
-#[test_case(1, 1 ; "between_messages")]
-#[test_case(2, 2 ; "after_last_message")]
-#[test_case(5, 2 ; "anchor_that_nobody_knows")]
-fn restored_post_lands_at_its_message_boundary(after_message: usize, expected_index: usize) {
+#[test_case(0, Some(0) ; "before_first_message")]
+#[test_case(1, Some(1) ; "between_messages")]
+#[test_case(2, Some(2) ; "after_last_message")]
+#[test_case(5, None ; "anchor_that_no_record_has")]
+fn restored_post_lands_at_its_message_boundary(
+    after_message: usize,
+    expected_index: Option<usize>,
+) {
     const POST_TEXT: &str = "reviewer started";
     let agent_id = AgentId::generate();
     let msgs = [Message::user(USER_TEXT.into()), assistant_text(REPLY_TEXT)];
@@ -172,8 +175,11 @@ fn restored_post_lands_at_its_message_boundary(after_message: usize, expected_in
             },
         });
     });
-    assert_eq!(display.len(), 3);
-    let post = &display[expected_index];
+    assert_eq!(display.len(), 2 + usize::from(expected_index.is_some()));
+    let Some(index) = expected_index else {
+        return;
+    };
+    let post = &display[index];
     assert_eq!(post.role, DisplayRole::Post(PostLevel::Warn));
     assert_eq!(post.text, POST_TEXT);
     assert_eq!(post.agent_link, Some(agent_id));

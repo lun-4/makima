@@ -261,13 +261,15 @@ impl Conversation {
         known.filter(|moment| moment.is_asked).count()
     }
 
-    /// As [`Self::add`], but behind the message that was the last one then. A copy of a journal has everything that nobody
-    /// said at its end. Gives how many items stay as they were, if not all.
+    /// As [`Self::add`], but behind the message that was the last one then. In a journal that was
+    /// written as things happened that is the end, but a copy has everything that nobody said behind all
+    /// messages. What belongs to a message that was taken back, or that is in no record, is left out.
+    /// Gives how many items stay as they were, if not all.
     fn add_behind(&mut self, before: &Before, piece: Piece) -> Option<usize> {
         let target = match before {
             Before::Unknown => self.last,
             Before::Nothing => None,
-            Before::Message(id) => self.known.get(id).copied().or(self.last),
+            Before::Message(id) => Some(*self.known.get(id)?),
         };
         let mut next = None;
         let mut at = self.last;
@@ -277,7 +279,10 @@ impl Conversation {
             }
             at = self.moments[place].before;
         }
-        let Some(next) = next.filter(|_| at == target) else {
+        if at != target {
+            return None;
+        }
+        let Some(next) = next else {
             self.add(None, vec![piece]);
             return None;
         };
@@ -824,7 +829,8 @@ impl Journal {
                     let told = [Milestone::WentBack { turn }, post];
                     told.map(Piece::Milestone).into()
                 });
-                conversation.add(Some(note_id), told.unwrap_or_default());
+                let told = conversation.add(Some(note_id), told.unwrap_or_default());
+                told.is_message = false;
                 change.kept.push((agent.clone(), kept));
                 change.turned.push(agent);
             }
@@ -1301,7 +1307,7 @@ mod tests {
 
     #[test_case(json!("1"), &["user:a", "post", "agent:b", "user:c"], Some(1) ; "between_messages")]
     #[test_case(json!("3"), &["user:a", "agent:b", "user:c", "post"], None ; "at_the_end")]
-    #[test_case(json!("unknown"), &["user:a", "agent:b", "user:c", "post"], None ; "nobody_knows")]
+    #[test_case(json!("unknown"), &["user:a", "agent:b", "user:c"], None ; "that_no_record_has")]
     #[test_case(Value::Null, &["post", "user:a", "agent:b", "user:c"], Some(0) ; "before_all")]
     fn a_post_stands_behind_its_message(after: Value, expected: &[&str], kept: Option<usize>) {
         let mut journal = with_milestones([
@@ -1327,6 +1333,41 @@ mod tests {
             let kept = kept.map(|kept| (ROOT.to_owned(), kept + copies - 1));
             assert_eq!(change.kept, Vec::from_iter(kept));
         }
+    }
+
+    #[test_case("1", &["user:a", "went back", "post", "user:c"] ; "that_stayed")]
+    #[test_case("2", &["user:a", "went back", "user:c"] ; "that_was_taken_back")]
+    fn a_post_of_a_copy_goes_with_its_message(after: &str, expected: &[&str]) {
+        let mut journal = with_milestones([text("1", "user", "a"), text("2", ASSISTANT, "b")]);
+        let fork =
+            json!({ "t": "fork", "agent": ROOT, "target": "1", "note_id": "3", "note": "note" });
+        apply(&mut journal, &fork);
+        apply(&mut journal, &text("4", "user", "c"));
+        let post = json!({ "t": "post", "d": { "after_message": after, "post": { "text": "x" } } });
+        apply(&mut journal, &post);
+        let pieces = journal.pieces(ROOT, 0).filter_map(|piece| match piece {
+            Piece::User { text, .. } if text == "a" => Some("user:a"),
+            Piece::User { .. } => Some("user:c"),
+            Piece::Milestone(Milestone::WentBack { .. }) => Some("went back"),
+            Piece::Milestone(Milestone::Post { text, .. }) if text == "x" => Some("post"),
+            _ => None,
+        });
+        assert_eq!(pieces.collect::<Vec<_>>(), expected);
+    }
+
+    /// Nobody asked anything since, so the last message is still the one before the note.
+    #[test]
+    fn a_post_after_going_back_stands_behind_that() {
+        let mut journal = with_milestones([text("1", "user", "a"), text("2", ASSISTANT, "b")]);
+        let fork =
+            json!({ "t": "fork", "agent": ROOT, "target": "1", "note_id": "3", "note": "note" });
+        apply(&mut journal, &fork);
+        let post = json!({ "t": "post", "d": { "after_message": "1", "post": { "text": "x" } } });
+        assert!(apply(&mut journal, &post).kept.is_empty());
+        let last = journal.pieces(ROOT, 0).last();
+        assert!(
+            matches!(last, Some(Piece::Milestone(Milestone::Post { text, .. })) if text == "x")
+        );
     }
 
     /// Nobody else has it, so it stays unless the prompt behind it goes.
