@@ -885,6 +885,8 @@ impl Threads {
         if let Some(worker) = thread.running() {
             return Ok(worker);
         }
+        // It may have been deleted while the caller waited for the gate.
+        self.check_known(&thread.session_id())?;
         let (done, started) = flume::bounded(1);
         let (threads, thread, gate) = (self.clone(), Arc::clone(thread), Arc::clone(gate));
         smol::spawn(async move {

@@ -1577,6 +1577,48 @@ fn a_thread_that_another_makima_has_stays_until_it_can_be_deleted() {
 
 /// The copy goes on without the thread, which does not come back with it.
 #[test]
+fn a_thread_that_is_opened_while_it_is_deleted_gets_no_worker() {
+    let home = Home::new();
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let impatient = Pace {
+        patience: Duration::from_secs(2),
+        ..Pace::default()
+    };
+    let host = Host::start_paced(
+        store,
+        &home.place,
+        NetworkAccess::Host,
+        Relay::Off,
+        None,
+        impatient,
+    );
+    let thread = host.thread(&home);
+    let pid = host.pid(&thread);
+    // It holds up the deletion until it is killed.
+    signal(pid, libc::SIGSTOP);
+    poll_until("every thread of it to stop", || is_paused(pid));
+    let mut client = connect(&home.place, "test");
+    let delete = Request::DeleteThread {
+        machine: host.daemon.node(),
+        thread: thread.clone(),
+    };
+    let deleting = client.send_request(&delete).unwrap();
+    let ukai = UkaiStore::open(&home.place.ukai()).unwrap();
+    poll_until("the deletion to begin", || {
+        let owned = ukai.owned_sessions().unwrap();
+        owned.iter().any(|owned| owned.is_stopped)
+    });
+
+    let opened = smol::block_on(host.threads.attach(&thread, PHONE));
+
+    let refused = opened.err().unwrap().to_string();
+    assert_eq!(refused, ThreadError::Unknown(thread).to_string());
+    client.answer::<Value>(&deleting).unwrap();
+    drop(client);
+    host.stop();
+}
+
+#[test]
 fn a_thread_deleted_during_its_copy_never_starts() {
     let (mut desk, mut laptop) = pair();
     let project = desk.add_project("app");
