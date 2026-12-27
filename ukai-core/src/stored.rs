@@ -10,8 +10,8 @@ use std::{
     time::Duration,
 };
 
+use makima_json::record;
 use serde::{Deserialize, Serialize};
-use ukai_json::record;
 use ukai_protocol::NewThread;
 
 use crate::{

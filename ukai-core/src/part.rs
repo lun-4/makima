@@ -1,4 +1,4 @@
-use ukai_json::FromJson;
+use makima_json::FromJson;
 
 use crate::{
     known::Known,
@@ -66,7 +66,7 @@ pub(crate) fn read<T: for<'json> FromJson<'json>>(
     what: &str,
     raw: &Raw,
 ) -> Option<T> {
-    match ukai_json::from_str(raw.text()) {
+    match makima_json::from_str(raw.text()) {
         Ok(value) => Some(value),
         Err(error) => {
             out.log(format!("{what} is unknown: {error}"));

@@ -1,9 +1,9 @@
 [package]
-name = "ukai-json"
+name = "makima-json"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "A small JSON reader for what ukai's clients get over the wire"
+description = "A small JSON reader for what clients get over the wire"
 license.workspace = true
 
 [dependencies]

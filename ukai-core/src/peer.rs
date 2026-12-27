@@ -19,8 +19,8 @@
 
 use std::{cmp::Ordering, collections::BTreeMap, mem};
 
+use makima_json::{Read, from_slice, from_str};
 use makima_protocol::rpc::LINE_END;
-use ukai_json::{Read, from_slice, from_str};
 
 use crate::{
     effect::Via,

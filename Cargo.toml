@@ -77,6 +77,7 @@ members = [
   "makima-docgen",
   "makima-highlight",
   "makima-interpreter",
+  "makima-json",
   "makima-lua",
   "makima-markdown",
   "makima-match",
@@ -95,7 +96,6 @@ members = [
   "ukai-daemon",
   "ukai-directory",
   "ukai-docgen",
-  "ukai-json",
   "ukai-lua",
   "ukai-net",
   "ukai-phone",
@@ -134,6 +134,7 @@ makima-docgen = { path = "makima-docgen" }
 makima-config = { path = "makima-config" }
 makima-commands = { path = "makima-commands" }
 makima-interpreter = { path = "makima-interpreter" }
+makima-json = { path = "makima-json" }
 makima-protocol = { path = "makima-protocol" }
 makima-providers = { path = "makima-providers" }
 makima-storage = { path = "makima-storage" }
@@ -152,7 +153,6 @@ ukai-core = { path = "ukai-core" }
 ukai-core-host = { path = "ukai-core-host" }
 ukai-daemon = { path = "ukai-daemon" }
 ukai-directory = { path = "ukai-directory" }
-ukai-json = { path = "ukai-json" }
 ukai-lua = { path = "ukai-lua" }
 ukai-net = { path = "ukai-net" }
 ukai-phone = { path = "ukai-phone" }

@@ -138,6 +138,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "makima-json"
+version = "0.7.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "makima-protocol"
 version = "0.7.0"
 dependencies = [
@@ -344,10 +351,10 @@ name = "ukai-core"
 version = "0.7.0"
 dependencies = [
  "makima-domain",
+ "makima-json",
  "makima-protocol",
  "serde",
  "serde_json",
- "ukai-json",
  "ukai-protocol",
 ]
 
@@ -357,13 +364,6 @@ version = "0.0.0"
 dependencies = [
  "serde_json",
  "ukai-core",
-]
-
-[[package]]
-name = "ukai-json"
-version = "0.7.0"
-dependencies = [
- "thiserror",
 ]
 
 [[package]]

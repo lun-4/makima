@@ -11,7 +11,7 @@ use std::{
     ops::Range,
 };
 
-use ukai_json::from_str;
+use makima_json::from_str;
 
 use crate::{
     out::Out,

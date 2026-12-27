@@ -32,7 +32,7 @@ pub const CORE: Part = Part {
         "../makima-protocol/src",
         "../ukai-core-wasm/src",
         "../ukai-core/src",
-        "../ukai-json/src",
+        "../makima-json/src",
         "../ukai-protocol/src",
     ],
 };

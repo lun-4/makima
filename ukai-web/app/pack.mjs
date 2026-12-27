@@ -15,7 +15,7 @@ const PARTS = {
     sources: [
       "../Cargo.toml",
       ...["Cargo.toml", "Cargo.lock", "build.sh", "src"].map((file) => `../ukai-core-wasm/${file}`),
-      ...["makima-domain", "makima-protocol", "ukai-core", "ukai-json", "ukai-protocol"].flatMap(
+      ...["makima-domain", "makima-protocol", "ukai-core", "makima-json", "ukai-protocol"].flatMap(
         (name) => [`../${name}/Cargo.toml`, `../${name}/src`],
       ),
     ],

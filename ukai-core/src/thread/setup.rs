@@ -8,9 +8,9 @@
 use std::{collections::BTreeMap, mem};
 
 use makima_domain::{ThinkingConfig, ThinkingLevels, ThinkingRow};
+use makima_json::from_str;
 use makima_protocol::method::{AUTOCMD, MODELS_ASSIGN, SESSION_CONFIGURE, VIEWS};
 use serde::Serialize;
-use ukai_json::from_str;
 
 use crate::{
     connection::Call,
@@ -487,7 +487,7 @@ mod tests {
     const OTHER: &str = "CiM72kr4c6mc7jweUKkGA";
     const TITLE: &str = "a title";
 
-    fn known<T: for<'json> ukai_json::FromJson<'json>>(value: &Value) -> T {
+    fn known<T: for<'json> makima_json::FromJson<'json>>(value: &Value) -> T {
         from_str(&value.to_string()).unwrap()
     }
 

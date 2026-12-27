@@ -1,8 +1,8 @@
 //! Styled text that a worker draws and changes: a snapshot first, and line diffs after it. A diff
 //! that does not fit asks for a snapshot, once.
 
+use makima_json::from_str;
 use serde::Serialize;
-use ukai_json::from_str;
 
 use crate::{
     part::json,

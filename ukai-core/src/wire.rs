@@ -1,14 +1,14 @@
 //! What the core reads and writes of the protocols, in small types of its own. The enums of
 //! `makima-protocol` and `ukai-protocol` have a reader for everything that any client may meet, and
 //! those readers would be most of the wasm. So only names, texts and plain structs to write come from
-//! there, and what is read is declared here, for the own reader, [`ukai_json`]. Whatever is
+//! there, and what is read is declared here, for the own reader, [`makima_json`]. Whatever is
 //! here has a test that the protocol's type is read or written the same.
 
 use makima_domain::{ThinkingConfig, ThinkingLevels};
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
+use makima_json::{FromJson, RawRef, Read, Reader, from_str, record, tagged};
 use serde::Serialize;
-use ukai_json::{FromJson, RawRef, Read, Reader, from_str, record, tagged};
 use ukai_protocol::{Message as RouteMessage, NewThread};
 
 use crate::{

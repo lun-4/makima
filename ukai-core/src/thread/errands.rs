@@ -1,9 +1,9 @@
 //! What a worker asks its client about threads, for plugins and commands: list, start, open, rename
 //! read or delete them. Some of it only the daemon can do.
 
+use makima_json::from_str;
 use makima_protocol::session::SESSION_REFUSED_CODE;
 use serde::Serialize;
-use ukai_json::from_str;
 use ukai_protocol::NewThread;
 
 use crate::{

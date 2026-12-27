@@ -20,7 +20,7 @@ opt-level = "z"
 panic = "abort"
 
 # Nearly all bytes that a client reads go through it.
-[profile.release.package.ukai-json]
+[profile.release.package.makima-json]
 opt-level = 3
 
 # A profile holds for a whole workspace, and makima's is another one.

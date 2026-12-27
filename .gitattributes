@@ -10,5 +10,5 @@ makima-domain/** text eol=lf
 makima-protocol/** text eol=lf
 ukai-core/** text eol=lf
 ukai-core-wasm/** text eol=lf
-ukai-json/** text eol=lf
+makima-json/** text eol=lf
 ukai-protocol/** text eol=lf

@@ -472,9 +472,9 @@ fn back(removing: Vec<Removing>) -> impl Iterator<Item = Message> {
 
 #[cfg(test)]
 mod tests {
+    use makima_json::from_str;
     use serde_json::json;
     use test_case::test_case;
-    use ukai_json::from_str;
 
     use super::*;
 

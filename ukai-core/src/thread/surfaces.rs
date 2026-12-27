@@ -46,6 +46,7 @@ use std::{
     time::Duration,
 };
 
+use makima_json::{from_str, record, tagged};
 use makima_protocol::{
     method::{
         BAR, BAR_CLICK, COMMANDS_FRONTEND, EDITOR_SAVE, HINTS, KEYMAP_PRESS, KEYMAPS,
@@ -55,7 +56,6 @@ use makima_protocol::{
     rpc::{METHOD_NOT_FOUND, NO_CLIENT_ATTACHED_CODE},
 };
 use serde::Serialize;
-use ukai_json::{from_str, record, tagged};
 
 use crate::{
     action::Written,

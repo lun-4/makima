@@ -14,13 +14,13 @@
 
 use std::mem;
 
+use makima_json::from_str;
 use makima_protocol::method::{
     LOGIN, LOGIN_ANSWER, LOGIN_CANCEL, MCP_TOGGLE, MODELS_REFRESH, PLAN_APPROVE,
     PLAN_APPROVE_CANCEL, PLAN_EDIT, PLAN_READ, REWIND, REWIND_CANCEL, REWIND_COMMIT,
     SESSION_CONFIGURE, SESSION_PLAN, SESSION_WAKE,
 };
 use serde::Serialize;
-use ukai_json::from_str;
 
 use crate::{
     action::DialogAction,

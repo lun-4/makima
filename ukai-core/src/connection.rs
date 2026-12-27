@@ -1,8 +1,8 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
+use makima_json::{RawRef, from_slice, record};
 use makima_protocol::rpc::{LINE_END, METHOD_NOT_FOUND};
 use serde::Serialize;
-use ukai_json::{RawRef, from_slice, record};
 use ukai_protocol::{HELLO, Hello, PROTOCOL_VERSION};
 
 use crate::{
@@ -209,10 +209,10 @@ impl<P> Connection<P> {
 
 #[cfg(test)]
 mod tests {
+    use makima_json::from_str;
     use makima_protocol::rpc::{Notification, Request, RequestId, Response, RpcError};
     use serde_json::{Value, json, to_string};
     use test_case::test_case;
-    use ukai_json::from_str;
     use ukai_protocol::{EVENT, REFUSED_CODE};
 
     use super::*;

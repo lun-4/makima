@@ -46,6 +46,7 @@ use std::{
     time::Duration,
 };
 
+use makima_json::from_str;
 use makima_protocol::{
     acp::{SESSION_CANCEL, SESSION_PROMPT},
     hello::PROTOCOL_VERSION,
@@ -64,7 +65,6 @@ use makima_protocol::{
     subscribe::{SessionParams, SubscribeParams},
 };
 use serde::Serialize;
-use ukai_json::from_str;
 use ukai_protocol::REFUSED_CODE;
 
 use self::{

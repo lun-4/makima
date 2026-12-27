@@ -314,9 +314,9 @@ fn add(text: &mut String, more: &str, has_missed: bool) {
 
 #[cfg(test)]
 mod tests {
+    use makima_json::from_str;
     use serde_json::{Value, json};
     use test_case::test_case;
-    use ukai_json::from_str;
 
     use super::*;
 

@@ -1,8 +1,8 @@
 use std::fmt;
 
+use makima_json::{FromJson, RawRef, Read, Reader};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error as _};
 use serde_json::value::RawValue;
-use ukai_json::{FromJson, RawRef, Read, Reader};
 
 pub(crate) const KEY_BYTES: usize = 32;
 
@@ -90,7 +90,7 @@ impl Serialize for Raw {
 
 #[cfg(test)]
 mod tests {
-    use ukai_json::from_str;
+    use makima_json::from_str;
 
     use super::*;
 

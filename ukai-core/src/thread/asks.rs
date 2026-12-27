@@ -354,10 +354,10 @@ impl Asks {
 
 #[cfg(test)]
 mod tests {
+    use makima_json::from_str;
     use makima_protocol::ask::QuestionResult;
     use serde_json::{Value, json, to_value};
     use test_case::test_case;
-    use ukai_json::from_str;
 
     use super::*;
 

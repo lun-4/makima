@@ -4377,6 +4377,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "makima-json"
+version = "0.7.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "test-case",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "makima-lua"
 version = "0.7.0"
 dependencies = [
@@ -9236,6 +9246,7 @@ name = "ukai-core"
 version = "0.7.0"
 dependencies = [
  "makima-domain",
+ "makima-json",
  "makima-protocol",
  "makima-storage",
  "proptest",
@@ -9243,7 +9254,6 @@ dependencies = [
  "serde_json",
  "test-case",
  "ukai-core",
- "ukai-json",
  "ukai-protocol",
 ]
 
@@ -9319,16 +9329,6 @@ dependencies = [
  "ukai-core",
  "ukai-plugins",
  "ukai-tui",
-]
-
-[[package]]
-name = "ukai-json"
-version = "0.7.0"
-dependencies = [
- "proptest",
- "serde_json",
- "test-case",
- "thiserror 2.0.20",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+use makima_json::from_str;
 use makima_storage::sessions::SessionRecord;
 use proptest::{
     collection::vec,
@@ -20,7 +21,6 @@ use proptest::{
     test_runner::TestRunner,
 };
 use serde_json::{Map, Value, json};
-use ukai_json::from_str;
 
 use super::{
     calls::Calls,

@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
+use makima_json::from_str;
 use serde::Serialize;
-use ukai_json::from_str;
 
 use crate::{
     out::Out,
