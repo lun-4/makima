@@ -76,12 +76,18 @@ pub(crate) struct Waits {
 /// What a link that is gone gives back.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct Returned {
-    /// The oldest first.
-    pub(crate) messages: Vec<Message>,
+    /// The oldest first, each with the agent that it was for.
+    pub(crate) messages: Vec<(String, Message)>,
     /// One of them was on its way to the worker, or is still in its queue as far as anybody knows.
     pub(crate) may_have_arrived: bool,
     /// One of them had pictures that only the worker has.
     pub(crate) lacks_pictures: bool,
+}
+
+/// What one edit or stop takes back from an agent, in the order it waited.
+struct Taking {
+    agent: String,
+    all: Vec<Removing>,
 }
 
 /// Something on its way out of the worker's queue.
@@ -101,8 +107,7 @@ pub(crate) struct Queue {
     sent: BTreeMap<i64, Sent>,
     /// How each agent stands, as last heard.
     standings: BTreeMap<String, Standing>,
-    /// What one edit or stop takes back, in the order it waited.
-    removing: Vec<Vec<Removing>>,
+    removing: Vec<Taking>,
     told: Waiting,
     /// As they were after the last input.
     rows: Waiting,
@@ -304,7 +309,10 @@ impl Queue {
         }
         let asked = asked.into_iter();
         let removing = asked.map(|(request, waiting)| Removing::Asked { request, waiting });
-        self.removing.push(removing.collect());
+        self.removing.push(Taking {
+            agent: agent.to_owned(),
+            all: removing.collect(),
+        });
     }
 
     /// As [`Self::takes_back`] for all that a stop takes back. What was not sent yet waited behind
@@ -315,18 +323,22 @@ impl Queue {
         let is_it = |_: &i64, sent: &mut Sent| sent.way == Way::Expanding && sent.agent == agent;
         let unsent = self.sent.extract_if(.., is_it);
         let unsent = unsent.map(|(_, sent)| Removing::Removed(sent.message));
-        self.removing[place].extend(unsent);
-        self.settled(place)
+        self.removing[place].all.extend(unsent);
+        self.settled(place).1
     }
 
     /// The answer to one of them, with its pictures if it was still there. Gives what comes back once
-    /// nothing before or behind it is on its way.
-    pub(crate) fn removed(&mut self, request: i64, pictures: Option<Vec<Picture>>) -> Vec<Message> {
+    /// nothing before or behind it is on its way, and the agent that it was for.
+    pub(crate) fn removed(
+        &mut self,
+        request: i64,
+        pictures: Option<Vec<Picture>>,
+    ) -> (String, Vec<Message>) {
         let is_it =
             |it: &Removing| matches!(it, Removing::Asked { request: of, .. } if *of == request);
-        let place = self.removing.iter().position(|all| all.iter().any(is_it));
-        let Some(place) = place else {
-            return Vec::new();
+        let mut taking = self.removing.iter();
+        let Some(place) = taking.position(|taking| taking.all.iter().any(is_it)) else {
+            return (String::new(), Vec::new());
         };
         let mut sent = self.sent.iter_mut();
         let sent = sent.find(|(_, sent)| sent.taken_by == Some(request));
@@ -335,7 +347,7 @@ impl Queue {
             (pictures.is_some() || sent.is_dropped).then_some(*sent_as)
         });
         let mut dropped = over.and_then(|sent_as| self.sent.remove(&sent_as));
-        let all = &mut self.removing[place];
+        let all = &mut self.removing[place].all;
         for removing in all.iter_mut().filter(|it| is_it(it)) {
             *removing = match (mem::replace(removing, Removing::Gone), &pictures) {
                 (Removing::Asked { waiting, .. }, Some(pictures)) => Removing::Removed(Message {
@@ -350,12 +362,13 @@ impl Queue {
         self.settled(place)
     }
 
-    fn settled(&mut self, place: usize) -> Vec<Message> {
+    fn settled(&mut self, place: usize) -> (String, Vec<Message>) {
         let is_asked = |it: &Removing| matches!(it, Removing::Asked { .. });
-        if self.removing[place].iter().any(is_asked) {
-            return Vec::new();
+        if self.removing[place].all.iter().any(is_asked) {
+            return (String::new(), Vec::new());
         }
-        back(self.removing.remove(place)).collect()
+        let Taking { agent, all } = self.removing.remove(place);
+        (agent, back(all).collect())
     }
 
     /// The link is gone. What was on its way out of the queue comes back in any case: twice is
@@ -363,16 +376,20 @@ impl Queue {
     pub(crate) fn lost(&mut self) -> Returned {
         let has_more =
             |it: &Removing| matches!(it, Removing::Asked { waiting, .. } if waiting.pictures > 0);
-        let lacks_pictures = self.removing.iter().flatten().any(has_more);
+        let removing = || self.removing.iter().flat_map(|taking| &taking.all);
+        let lacks_pictures = removing().any(has_more);
         let is_asked = |it: &Removing| matches!(it, Removing::Asked { .. });
-        let may_still_wait = self.removing.iter().flatten().any(is_asked);
-        let removing = mem::take(&mut self.removing).into_iter().flat_map(back);
-        let mut messages: Vec<Message> = removing.collect();
+        let may_still_wait = removing().any(is_asked);
+        let mut messages = Vec::new();
+        for Taking { agent, all } in mem::take(&mut self.removing) {
+            messages.extend(back(all).map(|message| (agent.clone(), message)));
+        }
         let sent = mem::take(&mut self.sent).into_values();
         let unconfirmed: Vec<Sent> = sent.filter(|sent| !sent.is_confirmed).collect();
         let was_sent = |sent: &Sent| sent.way != Way::Expanding;
         let may_have_arrived = may_still_wait || unconfirmed.iter().any(was_sent);
-        messages.extend(unconfirmed.into_iter().map(|sent| sent.message));
+        let unconfirmed = unconfirmed.into_iter();
+        messages.extend(unconfirmed.map(|sent| (sent.agent, sent.message)));
         Returned {
             messages,
             may_have_arrived,
@@ -380,16 +397,18 @@ impl Queue {
         }
     }
 
-    /// The texts that [`Self::lost`] would give back now.
-    pub(crate) fn unsettled(&self) -> impl Iterator<Item = &str> {
-        let removing = self.removing.iter().flatten();
-        let removing = removing.filter_map(|removing| match removing {
-            Removing::Asked { waiting, .. } => Some(waiting.text.as_str()),
-            Removing::Removed(message) => Some(message.text.as_str()),
-            Removing::Gone => None,
+    /// The texts that [`Self::lost`] would give back now, each with its agent.
+    pub(crate) fn unsettled(&self) -> impl Iterator<Item = (&str, &str)> {
+        let removing = self.removing.iter().flat_map(|taking| {
+            let all = taking.all.iter().filter_map(|removing| match removing {
+                Removing::Asked { waiting, .. } => Some(waiting.text.as_str()),
+                Removing::Removed(message) => Some(message.text.as_str()),
+                Removing::Gone => None,
+            });
+            all.map(|text| (taking.agent.as_str(), text))
         });
         let sent = self.sent.values().filter(|sent| !sent.is_confirmed);
-        removing.chain(sent.map(|sent| sent.message.text.as_str()))
+        removing.chain(sent.map(|sent| (sent.agent.as_str(), sent.message.text.as_str())))
     }
 
     /// Whether nothing would be missed if the link ended now.
@@ -504,9 +523,10 @@ mod tests {
     #[test_case(&[2, 1] ; "the_other_way_around")]
     fn what_comes_back_keeps_its_order(answers: &[i64]) {
         let mut queue = removing();
-        assert_eq!(queue.removed(answers[0], Some(Vec::new())), []);
-        let expected = [message(FIRST), message(SECOND)];
-        assert_eq!(queue.removed(answers[1], Some(Vec::new())), expected);
+        assert_eq!(queue.removed(answers[0], Some(Vec::new())).1, []);
+        let expected = vec![message(FIRST), message(SECOND)];
+        let back = queue.removed(answers[1], Some(Vec::new()));
+        assert_eq!(back, (ROOT.to_owned(), expected));
         assert!(queue.is_settled());
     }
 
@@ -528,7 +548,7 @@ mod tests {
         assert_eq!(queue.stops(ROOT, vec![(4, waits)]), []);
         assert_eq!(queue.answered(1), None);
         let expected = [message(FIRST), message(SECOND)];
-        assert_eq!(queue.removed(4, Some(Vec::new())), expected);
+        assert_eq!(queue.removed(4, Some(Vec::new())).1, expected);
         assert!(queue.answered(2).is_some() && queue.answered(3).is_some());
         assert!(queue.stops(ROOT, Vec::new()).is_empty() && queue.is_settled());
     }
@@ -549,11 +569,11 @@ mod tests {
         assert_eq!(queue.stops(ROOT, vec![(3, waits)]), []);
         let mut back = Vec::new();
         if is_late {
-            back.extend(queue.removed(3, None));
+            back.extend(queue.removed(3, None).1);
             back.extend(queue.dropped(2));
         } else {
             back.extend(queue.dropped(2));
-            back.extend(queue.removed(3, None));
+            back.extend(queue.removed(3, None).1);
         }
         assert_eq!(back, [message(FIRST)]);
         assert_eq!(queue.dropped(1), Some(message(FIRST)), "of another agent");
@@ -564,9 +584,9 @@ mod tests {
     fn a_lost_link_gives_back_all_but_what_went_in(gone: i64, text: &str, lacks_pictures: bool) {
         let mut queue = removing();
         queue.removed(gone, None);
-        assert_eq!(queue.unsettled().collect::<Vec<_>>(), [text]);
+        assert_eq!(queue.unsettled().collect::<Vec<_>>(), [(ROOT, text)]);
         let expected = Returned {
-            messages: vec![message(text)],
+            messages: vec![(ROOT.to_owned(), message(text))],
             // The worker did not say whether the other one is out of the queue.
             may_have_arrived: true,
             lacks_pictures,
@@ -590,9 +610,13 @@ mod tests {
             queue.confirmed(1);
         }
         assert_eq!(queue.is_settled(), is_confirmed);
-        assert_eq!(queue.unsettled().collect::<Vec<_>>(), expected);
+        let unsettled = queue.unsettled().map(|(_, text)| text);
+        assert_eq!(unsettled.collect::<Vec<_>>(), expected);
         let expected = Returned {
-            messages: expected.iter().map(|text| message(text)).collect(),
+            messages: expected
+                .iter()
+                .map(|text| (ROOT.to_owned(), message(text)))
+                .collect(),
             may_have_arrived,
             lacks_pictures: false,
         };
@@ -633,7 +657,10 @@ mod tests {
         queue.confirmed(1);
         assert_eq!(stands(&mut queue, &[entry(1), entry(2)]), (1, 2));
         assert_eq!(stands(&mut queue, &[entry(2), entry(3)]), (0, 2));
-        assert_eq!(queue.lost().messages, [message("@first")]);
+        assert_eq!(
+            queue.lost().messages,
+            [(ROOT.to_owned(), message("@first"))]
+        );
     }
 
     /// The second click of a double one would delete the message that took its place.

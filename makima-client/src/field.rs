@@ -76,6 +76,11 @@ impl Writing {
         };
     }
 
+    /// It takes the place of a text with this revision on screen.
+    pub(crate) fn supersede(&mut self, revision: u32) {
+        self.field.revision = self.field.revision.max(revision) + 1;
+    }
+
     /// Until the text changes.
     pub fn offer(&mut self, from: usize, candidates: Vec<Candidate>) {
         self.from = from;

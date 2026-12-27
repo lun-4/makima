@@ -6,9 +6,12 @@
 //!    +------------- Unhold, a picture fails ---+
 //! ```
 //!
-//! A message that comes back goes before what was written since, with its pictures. It works without
-//! a link too, and outlives the session that it is for. Whoever holds it keeps the
-//! [draft](Composer::take_draft).
+//! Each agent has a [`Draft`] of its own, with its pictures, and the one of the agent on screen is
+//! in front. A message that comes back goes to the agent that it was for, before what was written
+//! since. All of it works without a link too, and outlives the session that it is for. Whoever holds
+//! it keeps the [drafts](Composer::take_drafts).
+
+use std::{collections::BTreeMap, iter, mem};
 
 use crate::{
     action::Written,
@@ -32,6 +35,8 @@ const TOO_LARGE: &str = "the images are too large together";
 const NOT_SENT: &str = "The message was not sent";
 /// Between texts that become one draft.
 pub const BETWEEN: &str = "\n\n";
+/// The main agent among those that have a draft. Its own id is known only once the journal is.
+pub const MAIN: &str = "";
 /// For the user, when a message comes back that was sent.
 pub const MAY_HAVE_ARRIVED: &str =
     "The link broke, and this may have arrived. Look before you send it again.";
@@ -65,61 +70,59 @@ struct Recalled {
     written: String,
 }
 
+/// What the user writes to one agent.
+#[derive(Default)]
+struct Input {
+    writing: Writing,
+    /// Whoever keeps the draft does not know it yet.
+    is_unkept: bool,
+    attachments: Vec<Attachment>,
+    /// The message waits for its pictures.
+    is_held: bool,
+    recalled: Option<Recalled>,
+}
+
 /// Where the user writes to a session.
 pub struct Composer {
-    writing: Writing,
-    /// The draft that whoever keeps it does not know yet.
-    unkept: Option<String>,
-    attachments: Vec<Attachment>,
-    /// The agent that the message is for, while it waits for its pictures.
-    held_for: Option<String>,
+    /// The agent on screen, as in [`MAIN`].
+    agent: String,
+    front: Input,
+    /// Those of the other agents that somebody wrote to.
+    others: BTreeMap<String, Input>,
     returned: u32,
     /// The oldest first.
     history: Vec<String>,
-    recalled: Option<Recalled>,
     /// What the screen has.
     told: Option<Draft>,
 }
 
-impl Composer {
-    /// `draft` is what was kept.
-    #[must_use]
-    pub fn new(draft: &str) -> Self {
-        let mut writing = Writing::default();
-        writing.change(draft.to_owned(), draft.len());
-        Self {
-            writing,
-            unkept: None,
-            attachments: Vec::new(),
-            held_for: None,
-            returned: 0,
-            history: Vec::new(),
-            recalled: None,
-            told: None,
+impl Input {
+    fn with(text: &str) -> Self {
+        let mut input = Self::default();
+        input.writing.change(text.to_owned(), text.len());
+        input
+    }
+
+    /// An earlier message is only looked at, so the draft is still what was written before.
+    fn draft(&self) -> &str {
+        let recalled = self.recalled.as_ref();
+        recalled.map_or(&self.writing.field().text, |it| &it.written)
+    }
+
+    /// The draft, for whoever puts something else into the field.
+    fn written(&mut self) -> String {
+        match self.recalled.take() {
+            Some(recalled) => recalled.written,
+            None => self.writing.field().text.clone(),
         }
     }
 
-    /// The draft if it is another one than before, to be kept.
-    #[must_use]
-    pub fn take_draft(&mut self) -> Option<String> {
-        self.unkept.take()
+    fn keep(&mut self) {
+        self.is_unkept = true;
     }
 
-    pub(crate) fn writing(&mut self) -> &mut Writing {
-        &mut self.writing
-    }
-
-    /// On a new screen, which has nothing in its field yet.
-    pub fn opens(&mut self) {
-        self.told = None;
-        let text = self.writing.field().text.clone();
-        let caret = self.writing.caret();
-        self.writing.change(text, caret);
-    }
-
-    /// Somebody else may have written the draft. What waits for its pictures stays as it is.
-    pub fn follow(&mut self, text: &str) {
-        if self.is_held() {
+    fn follow(&mut self, text: &str) {
+        if self.is_held {
             return;
         }
         if let Some(recalled) = &mut self.recalled {
@@ -129,44 +132,167 @@ impl Composer {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.attachments.is_empty() && self.writing.field().text.is_empty()
+    fn is_read(&self) -> bool {
+        self.attachments.iter().all(|it| it.is_read)
     }
 
-    /// Whether it has more than the text, which is stored.
+    /// It will not be read, so the message cannot go out either.
+    fn drops(&mut self, out: &mut Out, id: u32, problem: &str) {
+        if let Some(place) = self.attachments.iter().position(|it| it.id == id) {
+            let Attachment { picture, .. } = self.attachments.remove(place);
+            self.stays(out, &format!("{} {problem}", picture.name));
+        }
+    }
+
+    /// What was to go out stays in the field.
+    fn stays(&mut self, out: &mut Out, reason: &str) {
+        let text = if mem::take(&mut self.is_held) {
+            format!("{reason}. {NOT_SENT}")
+        } else {
+            reason.to_owned()
+        };
+        out.notice(text, true);
+    }
+
+    fn take(&mut self) -> Message {
+        let text = self.writing.field().text.trim().to_owned();
+        let pictures = self.attachments.drain(..).map(|it| it.picture).collect();
+        self.is_held = false;
+        // An earlier message that goes out as it was gives the field back to what was there.
+        let written = self.recalled.take().map(|recalled| recalled.written);
+        let written = written.unwrap_or_default();
+        let caret = written.len();
+        self.writing.change(written, caret);
+        self.keep();
+        Message { text, pictures }
+    }
+}
+
+impl Composer {
+    /// `kept` are the drafts that were kept, by agent.
+    #[must_use]
+    pub fn new<'a>(kept: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
+        let written = kept.map(|(agent, text)| (agent.to_owned(), Input::with(text)));
+        let mut others: BTreeMap<String, Input> = written.collect();
+        let front = others.remove(MAIN).unwrap_or_else(|| Input::with(""));
+        Self {
+            agent: MAIN.to_owned(),
+            front,
+            others,
+            returned: 0,
+            history: Vec::new(),
+            told: None,
+        }
+    }
+
+    /// The drafts that are others than before, by agent, to be kept.
+    pub fn take_drafts(&mut self) -> impl Iterator<Item = (&str, &str)> {
+        let front = iter::once((&self.agent, &mut self.front));
+        let all = front.chain(&mut self.others);
+        all.filter_map(|(agent, input)| {
+            let is_unkept = mem::take(&mut input.is_unkept);
+            is_unkept.then(|| (agent.as_str(), input.draft()))
+        })
+    }
+
+    pub(crate) fn writing(&mut self) -> &mut Writing {
+        &mut self.front.writing
+    }
+
+    /// Brings the draft of this agent to the front. What was typed for the one before does not get
+    /// into it: no draft had its revision.
+    pub(crate) fn turn_to(&mut self, agent: &str) {
+        if self.agent == agent {
+            return;
+        }
+        let next = self.others.remove(agent).unwrap_or_default();
+        let revision = self.front.writing.field().revision;
+        let before = mem::replace(&mut self.agent, agent.to_owned());
+        self.others
+            .insert(before, mem::replace(&mut self.front, next));
+        self.front.writing.supersede(revision);
+    }
+
+    /// On a new screen, which has nothing in its field yet.
+    pub fn opens(&mut self) {
+        self.told = None;
+        let text = self.front.writing.field().text.clone();
+        let caret = self.front.writing.caret();
+        self.front.writing.change(text, caret);
+    }
+
+    /// Somebody else may have written the drafts, which `kept` finds by agent. What waits for its
+    /// pictures stays as it is.
+    pub fn follow<'a>(&mut self, kept: impl Iterator<Item = (&'a str, &'a str)>) {
+        let kept: BTreeMap<&str, &str> = kept.collect();
+        for agent in kept.keys().filter(|agent| **agent != self.agent) {
+            self.others.entry((*agent).to_owned()).or_default();
+        }
+        let front = iter::once((&self.agent, &mut self.front));
+        for (agent, input) in front.chain(&mut self.others) {
+            input.follow(kept.get(agent.as_str()).copied().unwrap_or_default());
+        }
+    }
+
+    fn inputs(&self) -> impl Iterator<Item = &Input> {
+        iter::once(&self.front).chain(self.others.values())
+    }
+
+    fn inputs_mut(&mut self) -> impl Iterator<Item = &mut Input> {
+        iter::once(&mut self.front).chain(self.others.values_mut())
+    }
+
+    fn of(&mut self, agent: &str) -> &mut Input {
+        if self.agent == agent {
+            return &mut self.front;
+        }
+        self.others.entry(agent.to_owned()).or_default()
+    }
+
+    /// The one that has this picture while it is read.
+    fn that_reads(&mut self, id: u32) -> Option<&mut Input> {
+        let mut inputs = self.inputs_mut();
+        inputs.find(|input| {
+            input
+                .attachments
+                .iter()
+                .any(|it| it.id == id && !it.is_read)
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.front.attachments.is_empty() && self.front.writing.field().text.is_empty()
+    }
+
+    /// Whether it has more than the texts, which are stored.
     pub fn has_pictures(&self) -> bool {
-        !self.attachments.is_empty()
+        self.inputs().any(|input| !input.attachments.is_empty())
     }
 
     pub fn is_held(&self) -> bool {
-        self.held_for.is_some()
-    }
-
-    /// An earlier message is only looked at, so the draft is still what was written before.
-    fn keep(&mut self) {
-        if self.recalled.is_none() {
-            self.unkept = Some(self.writing.field().text.clone());
-        }
+        self.inputs().any(|input| input.is_held)
     }
 
     /// Whether it counts.
     pub(crate) fn write(&mut self, written: Written) -> bool {
-        let is_same = self.writing.field().text == written.text;
-        let counts = self.writing.write(written);
+        let front = &mut self.front;
+        let is_same = front.writing.field().text == written.text;
+        let counts = front.writing.write(written);
         // Whoever only moves the caret still looks at an earlier message.
         if counts && !is_same {
-            self.recalled = None;
-            self.keep();
+            front.recalled = None;
+            front.keep();
         }
         counts
     }
 
     /// Whether there was such a choice.
     pub(crate) fn choose(&mut self, choice: u32) -> bool {
-        let has_changed = self.writing.take(choice);
+        let front = &mut self.front;
+        let has_changed = front.writing.take(choice);
         if has_changed {
-            self.recalled = None;
-            self.keep();
+            front.recalled = None;
+            front.keep();
         }
         has_changed
     }
@@ -175,7 +301,7 @@ impl Composer {
 
     /// What the user sent, on any client. It does not change under somebody who looks through it.
     pub(crate) fn remembers(&mut self, history: Vec<String>) {
-        if self.recalled.is_none() {
+        if self.front.recalled.is_none() {
             self.history = history;
         }
     }
@@ -193,40 +319,37 @@ impl Composer {
 
     /// Behind the newest one is what was written before.
     pub(crate) fn recall(&mut self, is_older: bool) {
+        let front = &mut self.front;
         let newest = self.history.len();
-        let at = self.recalled.as_ref().map_or(newest, |it| it.at);
+        let at = front.recalled.as_ref().map_or(newest, |it| it.at);
         let next = if is_older {
             at.checked_sub(1)
         } else {
             Some(at + 1).filter(|next| *next <= newest)
         };
-        let Some(next) = next.filter(|_| !self.is_held()) else {
+        let Some(next) = next.filter(|_| !front.is_held) else {
             return;
         };
-        let written = match self.recalled.take() {
-            Some(recalled) => recalled.written,
-            None => self.writing.field().text.clone(),
-        };
+        let written = front.written();
         let text = match self.history.get(next) {
             Some(earlier) => {
                 let at = next;
-                self.recalled = Some(Recalled { at, written });
+                front.recalled = Some(Recalled { at, written });
                 earlier.clone()
             }
             None => written,
         };
         let caret = text.len();
-        self.writing.change(text, caret);
+        front.writing.change(text, caret);
     }
 
     /// The one at `at` of `listed`, as going back to it does. Whether there is one.
     pub(crate) fn recall_one(&mut self, listed: Vec<String>, at: usize) -> bool {
-        let does_take = at < listed.len() && !self.is_held();
+        let does_take = at < listed.len() && !self.front.is_held;
         if does_take {
-            let recalled = self.recalled.take().map(|recalled| recalled.written);
-            let written = recalled.unwrap_or_else(|| self.writing.field().text.clone());
+            let written = self.front.written();
             self.history = listed;
-            self.recalled = Some(Recalled {
+            self.front.recalled = Some(Recalled {
                 at: at + 1,
                 written,
             });
@@ -240,14 +363,14 @@ impl Composer {
     /// The shell reads it now. `picture` has no data yet.
     pub(crate) fn attach(&mut self, out: &mut Out, id: u32, picture: Picture, bytes: u64) {
         let name = &picture.name;
-        let problem = if self.is_held() {
+        let problem = if self.front.is_held {
             STILL_HELD.to_owned()
         } else if !MEDIA_TYPES.contains(&picture.media_type.as_str()) {
             format!("{name} is no PNG, JPEG, GIF or WebP image")
         } else if bytes > MOST_BYTES {
             format!("{name} is larger than {} MB", MOST_BYTES >> 20)
         } else {
-            self.attachments.push(Attachment {
+            self.front.attachments.push(Attachment {
                 id,
                 picture,
                 is_read: false,
@@ -257,130 +380,108 @@ impl Composer {
         out.notice(problem, true);
     }
 
+    /// The agent that it is for need not be on screen any more.
     pub fn attached(&mut self, out: &mut Out, id: u32, data: String) {
-        let read = self.attachments.iter().map(|it| it.picture.data.len());
+        let Some(input) = self.that_reads(id) else {
+            return;
+        };
+        let read = input.attachments.iter().map(|it| it.picture.data.len());
         let room = MOST_TOGETHER.saturating_sub(read.sum());
         if data.len() > room {
-            return self.drops(out, id, &format!("does not fit: {TOO_LARGE}"));
+            return input.drops(out, id, &format!("does not fit: {TOO_LARGE}"));
         }
-        let mut attachments = self.attachments.iter_mut();
-        if let Some(attachment) = attachments.find(|it| it.id == id && !it.is_read) {
+        let mut attachments = input.attachments.iter_mut();
+        if let Some(attachment) = attachments.find(|it| it.id == id) {
             attachment.picture.data = data;
             attachment.is_read = true;
         }
     }
 
     pub fn unreadable(&mut self, out: &mut Out, id: u32, reason: &str) {
-        self.drops(out, id, &format!("cannot be read: {reason}"));
-    }
-
-    fn drops(&mut self, out: &mut Out, id: u32, problem: &str) {
-        let mut attachments = self.attachments.iter();
-        if let Some(place) = attachments.position(|it| it.id == id && !it.is_read) {
-            let Attachment { picture, .. } = self.attachments.remove(place);
-            self.stays(out, &format!("{} {problem}", picture.name));
+        if let Some(input) = self.that_reads(id) {
+            input.drops(out, id, &format!("cannot be read: {reason}"));
         }
     }
 
     /// Once it is read.
     pub(crate) fn picture(&self, id: u32) -> Option<&Picture> {
-        let mut attachments = self.attachments.iter();
+        let mut attachments = self.inputs().flat_map(|input| &input.attachments);
         let attachment = attachments.find(|it| it.id == id && it.is_read);
         attachment.map(|it| &it.picture)
     }
 
     pub(crate) fn detach(&mut self, id: u32) {
-        self.attachments.retain(|it| it.id != id);
+        self.front.attachments.retain(|it| it.id != id);
     }
 
     // Sending
 
-    /// Gives the message if it can go out now. `barred` is why nothing can.
-    pub(crate) fn send(
-        &mut self,
-        out: &mut Out,
-        agent: &str,
-        barred: Option<&str>,
-    ) -> Option<Message> {
-        let has_text = !self.writing.field().text.trim().is_empty();
-        if self.is_held() || !(has_text || self.has_pictures()) {
+    /// Gives the message for the agent on screen if it can go out now. `barred` is why nothing can.
+    pub(crate) fn send(&mut self, out: &mut Out, barred: Option<&str>) -> Option<Message> {
+        let front = &mut self.front;
+        let has_text = !front.writing.field().text.trim().is_empty();
+        if front.is_held || !(has_text || !front.attachments.is_empty()) {
             return None;
         }
         if let Some(reason) = barred {
-            self.stays(out, reason);
+            front.stays(out, reason);
             return None;
         }
-        if self.attachments.iter().all(|it| it.is_read) {
-            return Some(self.take());
+        if front.is_read() {
+            return Some(front.take());
         }
-        self.held_for = Some(agent.to_owned());
+        front.is_held = true;
         None
     }
 
-    /// The agent that a held message is for, once every picture is read.
+    /// An agent with a held message whose pictures are all read.
     pub(crate) fn due(&self) -> Option<String> {
-        let is_read = self.attachments.iter().all(|it| it.is_read);
-        self.held_for.clone().filter(|_| is_read)
+        let front = iter::once((&self.agent, &self.front));
+        let mut all = front.chain(&self.others);
+        let due = all.find(|(_, input)| input.is_held && input.is_read());
+        due.map(|(agent, _)| agent.clone())
     }
 
     pub(crate) fn unhold(&mut self) {
-        self.held_for = None;
+        self.front.is_held = false;
     }
 
     /// What waits for its pictures to go out to this agent stays in the field.
     pub(crate) fn stops(&mut self, agent: &str) {
-        self.held_for.take_if(|of| of == agent);
+        self.of(agent).is_held = false;
     }
 
-    /// What was to go out stays in the field.
+    /// No message that waits for its pictures goes out.
     pub fn stays(&mut self, out: &mut Out, reason: &str) {
-        let text = if self.held_for.take().is_some() {
-            format!("{reason}. {NOT_SENT}")
-        } else {
-            reason.to_owned()
-        };
-        out.notice(text, true);
+        for input in self.inputs_mut().filter(|input| input.is_held) {
+            input.stays(out, reason);
+        }
     }
 
-    pub(crate) fn take(&mut self) -> Message {
-        let text = self.writing.field().text.trim().to_owned();
-        let pictures = self.attachments.drain(..).map(|it| it.picture).collect();
-        self.held_for = None;
-        // An earlier message that goes out as it was gives the field back to what was there.
-        let written = self.recalled.take().map(|recalled| recalled.written);
-        let written = written.unwrap_or_default();
-        let caret = written.len();
-        self.writing.change(written, caret);
-        self.keep();
-        Message { text, pictures }
+    pub(crate) fn take(&mut self, agent: &str) -> Message {
+        self.of(agent).take()
     }
 
     /// Begins a mention of a file where the user writes.
     pub(crate) fn mention(&mut self) {
-        let mut text = self.writing.before().to_owned();
-        let rest = self.writing.field().text[text.len()..].to_owned();
+        let front = &mut self.front;
+        let mut text = front.writing.before().to_owned();
+        let rest = front.writing.field().text[text.len()..].to_owned();
         if text.ends_with(|letter: char| !letter.is_whitespace()) {
             text.push(BLANK);
         }
         text.push(MARK);
         let caret = text.len();
-        self.writing.change(text + &rest, caret);
-        self.keep();
+        front.writing.change(text + &rest, caret);
+        front.keep();
     }
 
-    /// They go before what was written since, in their order. Nothing goes out again by itself, so a
-    /// message that was held waits for the user now.
-    pub(crate) fn take_back(&mut self, messages: Vec<Message>) {
+    /// They go before what was written to this agent since, in their order. Nothing goes out again by
+    /// itself, so a message that was held waits for the user now.
+    pub(crate) fn take_back(&mut self, agent: &str, messages: Vec<Message>) {
         if messages.is_empty() {
             return;
         }
-        let (since, caret) = match self.recalled.take() {
-            Some(Recalled { written, .. }) => {
-                let caret = written.len();
-                (written, caret)
-            }
-            None => (self.writing.field().text.clone(), self.writing.caret()),
-        };
         let mut texts = Vec::new();
         let mut attachments = Vec::new();
         for Message { text, pictures } in messages {
@@ -394,29 +495,38 @@ impl Composer {
                 self.returned += 1;
             }
         }
-        attachments.append(&mut self.attachments);
-        self.attachments = attachments;
-        self.held_for = None;
+        let input = self.of(agent);
+        let (since, caret) = match input.recalled.take() {
+            Some(Recalled { written, .. }) => {
+                let caret = written.len();
+                (written, caret)
+            }
+            None => (input.writing.field().text.clone(), input.writing.caret()),
+        };
+        attachments.append(&mut input.attachments);
+        input.attachments = attachments;
+        input.is_held = false;
         let mut text = texts.join(BETWEEN);
         if !text.is_empty() && !since.is_empty() {
             text.push_str(BETWEEN);
         }
         let caret = text.len() + caret;
-        self.writing.change(text + &since, caret);
-        self.keep();
+        input.writing.change(text + &since, caret);
+        input.keep();
     }
 
     pub(crate) fn show(&mut self, parts: &mut Vec<SessionPart>) {
-        let pictures = self.attachments.iter().map(|it| Attached {
+        let front = &self.front;
+        let pictures = front.attachments.iter().map(|it| Attached {
             id: it.id,
             name: it.picture.name.clone(),
             is_read: it.is_read,
         });
         let draft = Draft {
-            field: self.writing.field().clone(),
-            choices: self.writing.choices(),
+            field: front.writing.field().clone(),
+            choices: front.writing.choices(),
             pictures: pictures.collect(),
-            is_held: self.is_held(),
+            is_held: front.is_held,
         };
         // The screen is ahead with what the user typed, so that alone is nothing new.
         if let Some(told) = &mut self.told
@@ -441,7 +551,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    const AGENT: &str = "root";
+    const CHILD: &str = "child";
     const PNG: &str = "image/png";
     const DATA: &str = "aW1n";
     const TYPED: &str = "typed";
@@ -456,14 +566,14 @@ mod tests {
     }
 
     fn typing(text: &str) -> Composer {
-        let mut composer = Composer::new("");
+        let mut composer = Composer::new(iter::empty());
         write(&mut composer, text);
         composer
     }
 
     fn write(composer: &mut Composer, text: &str) {
         let written = Written {
-            revision: composer.writing.field().revision,
+            revision: composer.front.writing.field().revision,
             text: text.to_owned(),
             caret: u32::MAX,
         };
@@ -471,11 +581,18 @@ mod tests {
     }
 
     fn kept(composer: &mut Composer) -> String {
-        composer.take_draft().expect("the draft changed")
+        let mut drafts = composer.take_drafts();
+        let (agent, text) = drafts.next().expect("the draft changed");
+        assert!(agent == MAIN && drafts.next().is_none());
+        text.to_owned()
     }
 
     fn text(composer: &Composer) -> &str {
-        &composer.writing.field().text
+        &composer.front.writing.field().text
+    }
+
+    fn follow(composer: &mut Composer, text: &str) {
+        composer.follow(iter::once((MAIN, text)));
     }
 
     fn message(text: &str) -> Message {
@@ -490,7 +607,7 @@ mod tests {
     #[test_case("image/svg+xml", 1, false ; "a_drawing")]
     fn only_some_pictures_are_taken(media_type: &str, bytes: u64, is_taken: bool) {
         let mut out = Out::default();
-        let mut composer = Composer::new("");
+        let mut composer = Composer::new(iter::empty());
         composer.attach(&mut out, 1, picture(media_type), bytes);
         assert_eq!(composer.has_pictures(), is_taken);
         assert_eq!(out.take_notices().is_empty(), is_taken);
@@ -503,13 +620,13 @@ mod tests {
         for id in [1, 2] {
             composer.attach(&mut out, id, picture(PNG), 1);
         }
-        let sent = composer.send(&mut out, AGENT, None);
+        let sent = composer.send(&mut out, None);
         assert!(sent.is_none() && composer.is_held());
         composer.attached(&mut out, 1, DATA.to_owned());
         assert_eq!(composer.due(), None);
         composer.detach(2);
-        assert_eq!(composer.due().as_deref(), Some(AGENT));
-        let message = composer.take();
+        assert_eq!(composer.due().as_deref(), Some(MAIN));
+        let message = composer.take(MAIN);
         assert_eq!((message.text.as_str(), message.pictures.len()), (TYPED, 1));
         assert!(composer.is_empty() && kept(&mut composer).is_empty());
     }
@@ -519,14 +636,14 @@ mod tests {
         let mut out = Out::default();
         let mut composer = typing(TYPED);
         composer.attach(&mut out, 1, picture(PNG), 1);
-        composer.send(&mut out, AGENT, None);
-        composer.take_back(vec![message(BACK), message("")]);
+        composer.send(&mut out, None);
+        composer.take_back(MAIN, vec![message(BACK), message("")]);
         assert!(!composer.is_held());
         let expected = format!("{BACK}{BETWEEN}{TYPED}");
         assert_eq!(text(&composer), expected);
-        assert_eq!(composer.writing.caret(), expected.len());
+        assert_eq!(composer.front.writing.caret(), expected.len());
         assert_eq!(kept(&mut composer), expected);
-        let ids: Vec<u32> = composer.attachments.iter().map(|it| it.id).collect();
+        let ids: Vec<u32> = composer.front.attachments.iter().map(|it| it.id).collect();
         assert_eq!(ids, [FIRST_RETURNED, FIRST_RETURNED + 1, 1]);
     }
 
@@ -542,7 +659,7 @@ mod tests {
         assert_eq!(seen, ["b", "a", "a", "b", TYPED, TYPED]);
         composer.recall(true);
         assert_eq!(kept(&mut composer), TYPED);
-        composer.take_back(vec![message(BACK)]);
+        composer.take_back(MAIN, vec![message(BACK)]);
         assert_eq!(text(&composer), format!("{BACK}{BETWEEN}{TYPED}"));
     }
 
@@ -551,10 +668,10 @@ mod tests {
         let mut composer = typing(TYPED);
         composer.remembers(vec!["a".to_owned()]);
         composer.recall(true);
-        assert_eq!(composer.take().text, "a");
+        assert_eq!(composer.take(MAIN).text, "a");
         assert_eq!(text(&composer), TYPED);
         assert_eq!(kept(&mut composer), TYPED);
-        assert_eq!(composer.take().text, TYPED);
+        assert_eq!(composer.take(MAIN).text, TYPED);
         assert_eq!(text(&composer), "");
     }
 
@@ -576,23 +693,23 @@ mod tests {
         let mut composer = typing(TYPED);
         composer.remembers(vec![BACK.to_owned()]);
         composer.recall(true);
-        composer.follow("a");
+        follow(&mut composer, "a");
         assert_eq!(text(&composer), BACK);
         composer.recall(false);
         assert_eq!(text(&composer), "a");
-        let before = composer.writing.field().clone();
-        composer.follow("a");
-        assert_eq!(*composer.writing.field(), before);
+        let before = composer.front.writing.field().clone();
+        follow(&mut composer, "a");
+        assert_eq!(*composer.front.writing.field(), before);
         let mut out = Out::default();
         composer.attach(&mut out, 1, picture(PNG), 1);
-        composer.send(&mut out, AGENT, None);
-        composer.follow("b");
+        composer.send(&mut out, None);
+        follow(&mut composer, "b");
         assert_eq!(text(&composer), "a");
     }
 
     #[test]
     fn only_another_message_is_remembered() {
-        let mut composer = Composer::new("");
+        let mut composer = Composer::new(iter::empty());
         let remembered = ["a", "a", "", "b"].map(|text| composer.remember(text));
         assert_eq!(remembered, [true, false, false, true]);
         for number in 0..MOST_RECALLED {
@@ -604,7 +721,7 @@ mod tests {
 
     #[test]
     fn what_is_typed_is_not_told_back() {
-        let mut composer = Composer::new("");
+        let mut composer = Composer::new(iter::empty());
         let mut parts = Vec::new();
         composer.show(&mut parts);
         write(&mut composer, TYPED);
@@ -613,5 +730,64 @@ mod tests {
         composer.opens();
         composer.show(&mut parts);
         assert!(matches!(&parts[1], SessionPart::Draft(draft) if draft.field.text == TYPED));
+    }
+
+    #[test]
+    fn each_agent_has_a_draft_of_its_own() {
+        let mut composer = Composer::new([(MAIN, "kept"), (CHILD, BACK)].into_iter());
+        assert_eq!(text(&composer), "kept");
+        let before = composer.front.writing.field().revision;
+        composer.turn_to(CHILD);
+        assert_eq!(text(&composer), BACK);
+        let late = Written {
+            revision: before,
+            text: TYPED.to_owned(),
+            caret: 0,
+        };
+        assert!(!composer.write(late), "it was typed to the main agent");
+        write(&mut composer, TYPED);
+        composer.take_back(MAIN, vec![message("refused")]);
+        let kept: Vec<(String, String)> = composer
+            .take_drafts()
+            .map(|(agent, text)| (agent.to_owned(), text.to_owned()))
+            .collect();
+        let refused = format!("refused{BETWEEN}kept");
+        let expected = [(CHILD, TYPED), (MAIN, &refused)];
+        assert_eq!(
+            kept,
+            expected.map(|(agent, text)| (agent.to_owned(), text.to_owned()))
+        );
+        assert!(composer.front.attachments.is_empty());
+        composer.turn_to(MAIN);
+        assert_eq!(
+            (text(&composer), composer.front.attachments.len()),
+            (&*refused, 1)
+        );
+    }
+
+    #[test]
+    fn a_picture_is_read_for_the_agent_that_it_was_attached_for() {
+        let mut out = Out::default();
+        let mut composer = typing(TYPED);
+        composer.attach(&mut out, 1, picture(PNG), 1);
+        assert!(composer.send(&mut out, None).is_none());
+        composer.turn_to(CHILD);
+        write(&mut composer, BACK);
+        composer.attached(&mut out, 1, DATA.to_owned());
+        assert_eq!(composer.due().as_deref(), Some(MAIN));
+        let message = composer.take(MAIN);
+        assert_eq!((message.text.as_str(), message.pictures.len()), (TYPED, 1));
+        assert_eq!((text(&composer), composer.is_held()), (BACK, false));
+    }
+
+    #[test]
+    fn a_draft_from_another_tab_is_for_its_agent() {
+        let mut composer = typing(TYPED);
+        composer.follow([(MAIN, TYPED), (CHILD, BACK)].into_iter());
+        assert_eq!(text(&composer), TYPED);
+        composer.turn_to(CHILD);
+        assert_eq!(text(&composer), BACK);
+        follow(&mut composer, TYPED);
+        assert_eq!(text(&composer), "", "it was sent there");
     }
 }

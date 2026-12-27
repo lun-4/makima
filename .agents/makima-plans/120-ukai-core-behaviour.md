@@ -158,8 +158,8 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 ## Drafts, history
 
-- **draft-1** Each thread has its own, with pictures, while the client runs.
-- **draft-2** The text outlives the client, on this device, also one that was sent and not confirmed (send-12). **ASK LUNA (2).** *W keeps it until the page goes, as the docs say. T shares it with all clients through the session.*
+- **draft-1** Each agent of a thread has its own, with pictures, while the client runs. The field has that of the agent on screen. What comes back goes to the agent that it was for, and if that one is not on screen, the notice begins with its name.
+- **draft-2** The texts outlive the client, on this device, also one that was sent and not confirmed (send-12). **ASK LUNA (2).** *W keeps it until the page goes, as the docs say. T shares it with all clients through the session.*
 - **draft-3** Two tabs of a browser have the same drafts. Of each thread the text that was written last counts, in both, also when it was sent. The form for a new thread keeps what is on screen, as two tabs may start two threads.
 - **history-1** What was sent is pushed into the history of the worker's machine and can be recalled. *A does neither.*
 - **history-2** What the user chooses from the list of a plugin (`recall_prompt`) is in the field as if they had gone back to it, and `history_prev` and `history_next` go on from there. What was written before is behind the newest one.
@@ -209,7 +209,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Other agents, requests of the worker
 
 - **agents-1** Every agent has its own items, live text, state, queue and failure. *A knows only the main one.*
-- **agents-2** Messages and stops are for the agent on screen.
+- **agents-2** Messages, drafts and stops are for the agent on screen.
 - **agents-3** One that has ended refuses, and the message is back.
 - **agents-4** A list of all agents has what each does, the beginning of what it said last, the size of its context and when it began, and the calls in the background below their agents. Who works is first, and the newest of those. While the list is there nothing in it changes its place. *Only for a client that has such a list on screen (`SessionAction::Tasks`), which is the ukai TUI.*
 - **plugin-1** The worker asks its client to list, rename, start or read threads, and gets an answer. *A refuses, so `/rename` fails there. New.*

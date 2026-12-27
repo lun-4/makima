@@ -60,7 +60,11 @@ pub(crate) enum Do {
     Ask(Call, Asked),
     Tell(Call),
     /// Goes back into the field.
-    Draft(String),
+    /// The prompt that this agent went back to, for its field.
+    Draft {
+        agent: String,
+        text: String,
+    },
     /// The agent submitted this.
     Plan {
         agent: String,
@@ -76,7 +80,8 @@ pub(crate) enum Asked {
     /// The agent takes input, so it can go back.
     Woken,
     Offered,
-    Rewound,
+    /// This agent went back.
+    Rewound(String),
     Plan(String),
     Approved(String),
     /// The user is done with the plan of this agent.
@@ -121,6 +126,7 @@ struct Plan {
 
 enum Open {
     Rewind {
+        agent: String,
         offer: Option<Offer>,
         is_committed: bool,
     },
@@ -334,9 +340,12 @@ impl Dialogs {
 
     /// About the agent on screen.
     fn ask_agent(&mut self, method: &str, about: Asked) {
-        let agent = self.scene.agent.clone();
+        self.ask_of(&self.scene.agent.clone(), method, about);
+    }
+
+    fn ask_of(&mut self, agent: &str, method: &str, about: Asked) {
         let params = Params {
-            agent: Some(&agent),
+            agent: Some(agent),
             ..Params::default()
         };
         self.ask(method, params, about);
@@ -383,6 +392,7 @@ impl Dialogs {
 
     pub(crate) fn rewind(&mut self) {
         self.open(Open::Rewind {
+            agent: self.scene.agent.clone(),
             offer: None,
             is_committed: false,
         });
@@ -768,7 +778,7 @@ impl Dialogs {
             Ok(answer) => answer,
             Err(failure) => {
                 match &about {
-                    Asked::Woken | Asked::Offered | Asked::Rewound => {
+                    Asked::Woken | Asked::Offered | Asked::Rewound(_) => {
                         // The worker let go of it.
                         if matches!(self.open, Some(Open::Rewind { .. })) {
                             self.open = None;
@@ -785,8 +795,8 @@ impl Dialogs {
         };
         match about {
             Asked::Woken => {
-                if matches!(self.open, Some(Open::Rewind { .. })) {
-                    self.ask_agent(REWIND, Asked::Offered);
+                if let Some(Open::Rewind { agent, .. }) = &self.open {
+                    self.ask_of(&agent.clone(), REWIND, Asked::Offered);
                 }
             }
             Asked::Offered => {
@@ -794,13 +804,13 @@ impl Dialogs {
                     self.offered(out, offer);
                 }
             }
-            Asked::Rewound => {
+            Asked::Rewound(agent) => {
                 self.open
                     .take_if(|open| matches!(open, Open::Rewind { .. }));
                 self.id += 1;
                 match read(out, REWIND_COMMIT, &answer) {
-                    Some(Rewound::Forked { draft }) if !draft.is_empty() => {
-                        self.todos.push(Do::Draft(draft));
+                    Some(Rewound::Forked { draft: text }) if !text.is_empty() => {
+                        self.todos.push(Do::Draft { agent, text });
                     }
                     Some(Rewound::Planning { session }) => {
                         self.todos.push(Do::Go(Go::Session(session)));
@@ -934,9 +944,9 @@ impl Dialogs {
                 }
             }
             Some(Open::Rewind {
+                agent,
                 offer: Some(offer),
                 is_committed,
-                ..
             }) => {
                 let Some((target, _)) = offer.targets(self.word).into_iter().nth(choice) else {
                     return;
@@ -949,7 +959,8 @@ impl Dialogs {
                     target: Some(target),
                     ..Params::default()
                 };
-                self.ask(REWIND_COMMIT, params, Asked::Rewound);
+                let about = Asked::Rewound(agent.clone());
+                self.ask(REWIND_COMMIT, params, about);
             }
             Some(Open::Login { number, asked, .. }) => {
                 let Some((question, LoginPrompt::Choice { options, .. })) = asked else {
@@ -1178,7 +1189,7 @@ mod tests {
             let todos = self.dialogs.take_todos().into_iter();
             let calls = todos.filter_map(|todo| match todo {
                 Do::Ask(call, _) | Do::Tell(call) => Some(call),
-                Do::Draft(_) | Do::Plan { .. } | Do::Go(_) => None,
+                Do::Draft { .. } | Do::Plan { .. } | Do::Go(_) => None,
             });
             let calls = calls.map(|call| {
                 let call: Value = serde_json::from_str(&format!("{{{}}}", call.text())).unwrap();
@@ -1238,9 +1249,10 @@ mod tests {
         assert_eq!(user.told(), [(REWIND_COMMIT.to_owned(), commit)]);
         assert!(user.sees().unwrap().is_waiting);
         let forked = json!({ "type": "forked", "draft": "first" });
-        user.answer(Asked::Rewound, Ok(forked));
+        user.answer(Asked::Rewound(AGENT.to_owned()), Ok(forked));
         let todos = user.dialogs.take_todos();
-        assert_eq!(todos, [Do::Draft("first".to_owned())]);
+        let (agent, text) = (AGENT.to_owned(), "first".to_owned());
+        assert_eq!(todos, [Do::Draft { agent, text }]);
         assert_eq!(user.sees(), None);
     }
 

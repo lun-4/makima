@@ -14,7 +14,7 @@ use makima_json::record;
 use serde::{Deserialize, Serialize};
 use ukai_protocol::NewThread;
 
-use makima_client::{BETWEEN, Time};
+use makima_client::{BETWEEN, MAIN, Time};
 
 use crate::{
     out::Out,
@@ -29,7 +29,9 @@ const DRAFTS_VERSION: u32 = 2;
 const DRAFTS_PAUSE: Duration = Duration::from_secs(1);
 /// How long it is known that a draft was sent or deleted. A tab that slept for longer brings it back.
 const EMPTY_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-/// Behind the id of a thread, before that of the core which sends something there. No id has it.
+/// Between the id of a thread and that of a subagent. No id has it.
+const AGENT: char = '#';
+/// Behind the name of a draft, before that of the core which sends something there. No id has it.
 const SENT_BY: char = '/';
 /// The first phones wrote none, and count as 0.
 const VERSION: u32 = 2;
@@ -262,7 +264,8 @@ fn read_drafts(text: &str) -> Result<BTreeMap<String, Draft>, String> {
     Ok(old.chain(stored.drafts).collect())
 }
 
-/// Text that was not sent, by the id of its thread. It is saved at once, and then at most once in
+/// Text that was not sent, by the id of its thread, or by its [name](Drafts::of_agent) if it is for a
+/// subagent. It is saved at once, and then at most once in
 /// [`DRAFTS_PAUSE`].
 ///
 /// What a core sent and no worker confirmed is kept beside them, under a key that only this core
@@ -300,6 +303,24 @@ impl Drafts {
         (drafts, problem)
     }
 
+    /// What the draft for this agent of a thread goes by. That of the main agent has the id of the
+    /// thread alone, as when there was only one for each thread.
+    pub(crate) fn of_agent(thread: &str, agent: &str) -> String {
+        if agent == MAIN {
+            thread.to_owned()
+        } else {
+            format!("{thread}{AGENT}{agent}")
+        }
+    }
+
+    /// Those of a thread, by agent.
+    pub(crate) fn of(&self, thread: &str) -> impl Iterator<Item = (&str, &str)> {
+        self.drafts.iter().filter_map(move |(name, draft)| {
+            let agent = agent_in(name, thread)?;
+            (!agent.contains(SENT_BY)).then_some((agent, draft.text.as_str()))
+        })
+    }
+
     fn take_back(&mut self) {
         let sent = self.drafts.iter().filter_map(|(key, draft)| {
             let (thread, _) = key.split_once(SENT_BY)?;
@@ -317,9 +338,12 @@ impl Drafts {
         }
     }
 
-    /// Whether the draft may have arrived already, which is said once.
+    /// Whether a draft of the thread may have arrived already, which is said once.
     pub(crate) fn has_returned(&mut self, thread: &str) -> bool {
-        self.returned.remove(thread)
+        let before = self.returned.len();
+        self.returned
+            .retain(|draft| agent_in(draft, thread).is_none());
+        self.returned.len() < before
     }
 
     fn key_of(&self, thread: &str) -> String {
@@ -422,6 +446,15 @@ impl Drafts {
         });
         out.save(DRAFTS_SLOT, stored);
     }
+}
+
+/// The agent of a draft, if it is one of this thread.
+fn agent_in<'a>(draft: &'a str, thread: &str) -> Option<&'a str> {
+    let rest = draft.strip_prefix(thread)?;
+    if rest.is_empty() {
+        return Some(MAIN);
+    }
+    rest.strip_prefix(AGENT)
 }
 
 fn drop_old(drafts: &mut BTreeMap<String, Draft>, now: Time) {
@@ -539,6 +572,24 @@ mod tests {
             Effect::Save { text, .. } => text,
             _ => None,
         })
+    }
+
+    #[test]
+    fn each_agent_has_a_draft_and_what_was_sent_to_it_comes_back_there() {
+        const AGENT: &str = "an agent";
+        let child = Drafts::of_agent(THREAD, AGENT);
+        let mut drafts = begins(None, OTHER);
+        drafts.set(&child, TEXT);
+        drafts.sends(&child, LATER);
+        drafts.set(&Drafts::of_agent(THREAD, MAIN), TEXT);
+        let known: Vec<_> = drafts.of(THREAD).collect();
+        assert_eq!(known, [(MAIN, TEXT), (AGENT, TEXT)]);
+        let mut next = begins(saved(&mut drafts), "next");
+        let back = format!("{LATER}{BETWEEN}{TEXT}");
+        let known: Vec<_> = next.of(THREAD).collect();
+        assert_eq!(known, [(MAIN, TEXT), (AGENT, back.as_str())]);
+        assert!(next.has_returned(THREAD));
+        assert!(!next.has_returned(THREAD), "it is said once");
     }
 
     /// All that it knows, also if it is saved already.

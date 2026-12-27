@@ -30,6 +30,7 @@ use crate::{
     known::Known,
     part::{Part, Turn, read},
     questions::{Asker, BROKEN},
+    stored::Drafts,
     time::Pauses,
     values::{AskId, StreamId},
     view::{Notice, Place, View},
@@ -132,8 +133,9 @@ impl Thread {
             out: &mut out,
         };
         does(&mut self.session, &mut its_turn, composer);
-        if let Some(text) = composer.take_draft() {
-            turn.known.drafts.set(self.session.id(), &text);
+        for (agent, text) in composer.take_drafts() {
+            let draft = Drafts::of_agent(self.session.id(), agent);
+            turn.known.drafts.set(&draft, text);
         }
         for effect in out.take() {
             match effect {
@@ -499,7 +501,7 @@ pub(crate) struct Threads {
     leaving: Vec<Thread>,
     /// By thread, also of those that were left with more in the field than a text.
     composers: BTreeMap<String, Composer>,
-    /// The texts that no worker confirmed yet, by thread, as the drafts have them.
+    /// The texts that no worker confirmed yet, by [draft](Drafts::of_agent), as the drafts have them.
     sent: BTreeMap<String, String>,
 }
 
@@ -521,7 +523,7 @@ impl Threads {
             return;
         }
         let composer = self.composers.entry(id.clone());
-        let composer = composer.or_insert_with(|| Composer::new(turn.known.drafts.get(&id)));
+        let composer = composer.or_insert_with(|| Composer::new(turn.known.drafts.of(&id)));
         composer.opens();
         if turn.known.drafts.has_returned(&id) {
             turn.out.notice(MAY_HAVE_ARRIVED.to_owned(), true);
@@ -622,11 +624,11 @@ impl Threads {
 
     /// Another core of this device wrote some of them.
     pub(crate) fn drafts_changed(&mut self, known: &mut Known) {
-        for (thread, text) in &self.sent {
-            known.drafts.claim(thread, text);
+        for (draft, text) in &self.sent {
+            known.drafts.claim(draft, text);
         }
         for (thread, composer) in &mut self.composers {
-            composer.follow(known.drafts.get(thread));
+            composer.follow(known.drafts.of(thread));
         }
     }
 
@@ -634,8 +636,10 @@ impl Threads {
     pub(crate) fn keep_sent(&mut self, known: &mut Known) {
         let mut sent: BTreeMap<String, String> = BTreeMap::new();
         for thread in self.leaving.iter().chain(self.open.values()) {
-            for text in thread.session.unsettled().filter(|text| !text.is_empty()) {
-                let all = sent.entry(thread.id().to_owned()).or_default();
+            let unsettled = thread.session.unsettled();
+            for (agent, text) in unsettled.filter(|(_, text)| !text.is_empty()) {
+                let draft = Drafts::of_agent(thread.id(), agent);
+                let all = sent.entry(draft).or_default();
                 if !all.is_empty() {
                     all.push_str(BETWEEN);
                 }
@@ -645,11 +649,11 @@ impl Threads {
         if sent == self.sent {
             return;
         }
-        for thread in self.sent.keys().filter(|id| !sent.contains_key(*id)) {
-            known.drafts.sends(thread, "");
+        for draft in self.sent.keys().filter(|draft| !sent.contains_key(*draft)) {
+            known.drafts.sends(draft, "");
         }
-        for (thread, text) in &sent {
-            known.drafts.sends(thread, text);
+        for (draft, text) in &sent {
+            known.drafts.sends(draft, text);
         }
         self.sent = sent;
     }

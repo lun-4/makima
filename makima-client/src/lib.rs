@@ -9,7 +9,7 @@
 //!   [`Session::lost`] when the connection is gone. How to get another one is not known here.
 //! - [`Session::look_up`] after everything that happened, [`Session::late`] once
 //!   [`Session::deadline`] is there, and [`Session::show`] for what is to be drawn.
-//! - Where drafts are kept is up to the holder: [`Composer::take_draft`] says what changed.
+//! - Where drafts are kept is up to the holder: [`Composer::take_drafts`] says what changed.
 
 mod action;
 mod asks;
@@ -45,7 +45,7 @@ mod journals;
 
 pub use self::{
     action::{ComposeAction, DialogAction, PermissionChoice, SessionAction, Written},
-    composer::{BETWEEN, Composer, MAY_HAVE_ARRIVED},
+    composer::{BETWEEN, Composer, MAIN, MAY_HAVE_ARRIVED},
     connection::{Call, Connection, Heard, NOT_HERE, Question, refusal_of_unknown},
     field::{Candidate, Writing},
     lines::Lines,

@@ -49,7 +49,9 @@ use crate::{
     attention::{Attention, Raised},
     calls::Calls,
     commands::{self, BLANK, Commands, ModelOf, Search, Wish},
-    composer::{Composer, MAY_HAVE_ARRIVED, MOST_RECALLED, Message, Picture, refuse_pictures},
+    composer::{
+        Composer, MAIN, MAY_HAVE_ARRIVED, MOST_RECALLED, Message, Picture, refuse_pictures,
+    },
     connection::{
         Call, Connection, Heard, NOT_HERE, Question, answer, notification, refusal,
         refusal_of_unknown,
@@ -101,6 +103,7 @@ const MAY_GO_ON: &str = "The machine did not confirm the stop, so the agent may 
 const LACKS_PICTURES: &str =
     "The link broke while a message was taken back, and its pictures did not come back with it";
 const NO_PICTURE: &str = "this picture is not there";
+const MAIN_AGENT: &str = "The main agent";
 const NO_AGENT: &str = "The agent is not there yet";
 const LOGIN_LOST: &str =
     "The connection broke, and the login ended with it. Begin it again with /login.";
@@ -143,6 +146,7 @@ enum About {
         agent: String,
     },
     Run {
+        agent: String,
         is_known: bool,
     },
     /// The worker is past the command of this request.
@@ -399,15 +403,30 @@ impl Session {
         self.dialogs.is_logging_in()
     }
 
-    /// The texts that no worker confirmed yet.
-    pub fn unsettled(&self) -> impl Iterator<Item = &str> {
-        self.queue.unsettled()
+    /// The texts that no worker confirmed yet, by agent as in [`Composer::take_drafts`].
+    pub fn unsettled(&self) -> impl Iterator<Item = (&str, &str)> {
+        let unsettled = self.queue.unsettled();
+        unsettled.map(|(agent, text)| (self.draft_of(agent), text))
     }
 
     /// The agent on screen, once one is known.
     fn agent(&self) -> Option<String> {
         let agent = self.items.agent(&self.journal);
         (!agent.is_empty()).then(|| agent.to_owned())
+    }
+
+    /// What the draft for this agent is called.
+    fn draft_of<'a>(&self, agent: &'a str) -> &'a str {
+        if self.journal.root() == Some(agent) {
+            MAIN
+        } else {
+            agent
+        }
+    }
+
+    /// The draft of the agent on screen comes to the front.
+    fn bring_draft(&self, composer: &mut Composer) {
+        composer.turn_to(self.draft_of(self.items.agent(&self.journal)));
     }
 
     /// Why nothing can be sent.
@@ -428,6 +447,24 @@ impl Session {
             is_from_behind: self.is_left,
             is_kept: false,
         });
+    }
+
+    /// As [`Self::tell`], for what may concern an agent that is not on screen.
+    fn tell_of(&self, turn: &mut Turn<'_>, agent: &str, text: &str, is_error: bool) {
+        let (agent, shown) = (self.draft_of(agent), self.items.agent(&self.journal));
+        let text = if agent == self.draft_of(shown) {
+            text.to_owned()
+        } else {
+            format!("{}: {text}", self.name_of(agent))
+        };
+        self.tell(turn, text, is_error);
+    }
+
+    /// What the user calls an agent that is not on screen.
+    fn name_of(&self, agent: &str) -> String {
+        let mut agents = self.journal.agents().into_iter();
+        let named = agents.find(|it| it.id == agent && !it.name.is_empty());
+        named.map_or_else(|| MAIN_AGENT.to_owned(), |it| it.name)
     }
 
     fn ask(&mut self, turn: &mut Turn<'_>, call: &Call, about: About) -> Option<i64> {
@@ -457,6 +494,7 @@ impl Session {
 
     /// After everything that may have changed something, while somebody looks at it.
     pub fn look_up(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        self.bring_draft(composer);
         if self.is_ready() {
             self.ask_around(turn);
             self.follow_plan(turn, composer);
@@ -539,9 +577,15 @@ impl Session {
             self.tell(turn, self.word.within(MAY_GO_ON), true);
         }
         let returned = self.queue.lost();
-        composer.take_back(returned.messages);
-        if returned.may_have_arrived {
-            self.tell(turn, MAY_HAVE_ARRIVED.to_owned(), true);
+        let mut messages: BTreeMap<String, Vec<Message>> = BTreeMap::new();
+        for (agent, message) in returned.messages {
+            messages.entry(agent).or_default().push(message);
+        }
+        for (agent, messages) in messages {
+            if returned.may_have_arrived {
+                self.tell_of(turn, &agent, MAY_HAVE_ARRIVED, true);
+            }
+            composer.take_back(self.draft_of(&agent), messages);
         }
         if returned.lacks_pictures {
             self.tell(turn, LACKS_PICTURES.to_owned(), true);
@@ -954,10 +998,10 @@ impl Session {
                     turn.out.push(Effect::Sessions { request, asked });
                 }
                 Todo::NewSession => turn.out.go(Go::New),
-                Todo::Turn { is_next } => self.turn_on(is_next),
+                Todo::Turn { is_next } => self.turn_on(composer, is_next),
                 Todo::Focus { agent } => {
                     if self.journal.agents().iter().any(|known| known.id == agent) {
-                        self.turn_to(Some(agent));
+                        self.turn_to(composer, Some(agent));
                     } else {
                         turn.out.notice(NO_SUCH_AGENT.to_owned(), true);
                     }
@@ -1015,9 +1059,10 @@ impl Session {
                     self.ask(turn, &call, About::Dialog(about));
                 }
                 Do::Tell(call) => self.notify(turn, &call),
-                Do::Draft(text) => {
+                Do::Draft { agent, text } => {
                     let pictures = Vec::new();
-                    composer.take_back(vec![Message { text, pictures }]);
+                    let prompt = Message { text, pictures };
+                    composer.take_back(self.draft_of(&agent), vec![prompt]);
                 }
                 Do::Plan { agent, path, text } => self.journal.show_plan(&agent, path, text),
                 Do::Go(place) => turn.out.go(place),
@@ -1052,13 +1097,14 @@ impl Session {
     }
 
     /// Shows this agent, or the main one.
-    fn turn_to(&mut self, agent: Option<String>) {
+    fn turn_to(&mut self, composer: &mut Composer, agent: Option<String>) {
         let agent = agent.filter(|agent| self.journal.root() != Some(agent));
         self.items.turn_to(agent);
+        self.bring_draft(composer);
     }
 
     /// Shows the agent after or before the one on screen.
-    fn turn_on(&mut self, is_next: bool) {
+    fn turn_on(&mut self, composer: &mut Composer, is_next: bool) {
         let agents = self.journal.agents();
         let shown = self.items.agent(&self.journal);
         let place = agents.iter().position(|agent| agent.id == shown);
@@ -1070,7 +1116,7 @@ impl Session {
             }
         });
         if let Some(agent) = place.and_then(|place| agents.into_iter().nth(place)) {
-            self.turn_to(Some(agent.id));
+            self.turn_to(composer, Some(agent.id));
         }
     }
 
@@ -1181,7 +1227,7 @@ impl Session {
                 });
                 match expanded {
                     Ok(Expansion { text }) => self.prompt(turn, agent, message, &text),
-                    Err(failure) => self.give_back(turn, composer, message, failure),
+                    Err(failure) => self.give_back(turn, composer, &agent, message, &failure),
                 }
             }
             (About::Woken { agent, text }, answer) => {
@@ -1190,7 +1236,7 @@ impl Session {
                 };
                 match answer {
                     Ok(_) => self.prompt_awake(turn, agent, message, &text),
-                    Err(failure) => self.give_back(turn, composer, message, failure),
+                    Err(failure) => self.give_back(turn, composer, &agent, message, &failure),
                 }
             }
             (About::WokenFor { agent, change }, Ok(_)) => {
@@ -1198,17 +1244,17 @@ impl Session {
                 self.ask(turn, &call, About::Told);
             }
             (About::WokenFor { .. }, Err(failure)) => self.tell(turn, failure.message, true),
-            (About::Prompt { .. }, Ok(result)) => {
+            (About::Prompt { agent }, Ok(result)) => {
                 let result = read::<Prompted>(turn.out, SESSION_PROMPT, &result);
                 if !result.is_some_and(|result| result.meta.is_dropped) {
                     self.queue.answered(request);
                 } else if let Some(message) = self.queue.dropped(request) {
-                    composer.take_back(vec![message]);
-                    self.tell(turn, DROPPED.to_owned(), false);
+                    composer.take_back(self.draft_of(&agent), vec![message]);
+                    self.tell_of(turn, &agent, DROPPED, false);
                 }
             }
             (About::Prompt { agent }, Err(failure)) => match self.queue.answered(request) {
-                Some(message) => self.give_back(turn, composer, message, failure),
+                Some(message) => self.give_back(turn, composer, &agent, message, &failure),
                 // The agent had it, and its turn failed.
                 None => self.lives.failed(&agent, &failure.message),
             },
@@ -1218,17 +1264,17 @@ impl Session {
                     self.ran(turn, outcome);
                 }
             }
-            (About::Run { is_known }, Err(failure)) => {
+            (About::Run { agent, is_known }, Err(failure)) => {
                 if let Some(mut message) = self.queue.dropped(request) {
                     if is_known {
                         // The history has it, and only the pictures are nowhere else.
                         message.text.clear();
                     }
                     if !(message.text.is_empty() && message.pictures.is_empty()) {
-                        composer.take_back(vec![message]);
+                        composer.take_back(self.draft_of(&agent), vec![message]);
                     }
                 }
-                self.tell(turn, failure.message, true);
+                self.tell_of(turn, &agent, &failure.message, true);
             }
             (About::Ran(command), _) => self.queue.confirmed(command),
             (about @ (About::Delete | About::Edit | About::Stop), answer) => {
@@ -1326,19 +1372,20 @@ impl Session {
                 is_stop.then(Vec::new)
             }
         };
-        let messages = self.queue.removed(request, found);
-        composer.take_back(messages);
+        let (agent, messages) = self.queue.removed(request, found);
+        composer.take_back(self.draft_of(&agent), messages);
     }
 
     fn give_back(
         &mut self,
         turn: &mut Turn<'_>,
         composer: &mut Composer,
+        agent: &str,
         message: Message,
-        failure: Failure,
+        failure: &Failure,
     ) {
-        composer.take_back(vec![message]);
-        self.tell(turn, failure.message, true);
+        composer.take_back(self.draft_of(agent), vec![message]);
+        self.tell_of(turn, agent, &failure.message, true);
     }
 
     fn found(
@@ -1372,9 +1419,10 @@ impl Session {
     // What the user does
 
     pub fn act(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, act: SessionAction) {
+        self.bring_draft(composer);
         match act {
             SessionAction::Earlier => self.items.earlier(),
-            SessionAction::Agent { agent } => self.turn_to(agent),
+            SessionAction::Agent { agent } => self.turn_to(composer, agent),
             SessionAction::Tasks { are_shown } => self.tasks.wanted(are_shown),
             SessionAction::Look { call, is_seen } => {
                 let agent = self.agent().unwrap_or_default();
@@ -1574,9 +1622,9 @@ impl Session {
             ComposeAction::Unreadable { id, reason } => composer.unreadable(turn.out, id, &reason),
             ComposeAction::Detach { id } => composer.detach(id),
             ComposeAction::Send => {
-                let agent = self.agent().unwrap_or_default();
-                let message = composer.send(turn.out, &agent, self.barred().as_deref());
+                let message = composer.send(turn.out, self.barred().as_deref());
                 if let Some(message) = message {
+                    let agent = self.agent().unwrap_or_default();
                     self.send(turn, composer, agent, message);
                 }
             }
@@ -1629,17 +1677,18 @@ impl Session {
         }
     }
 
-    /// Sends a message that waited for its pictures.
+    /// Sends the messages that waited for their pictures.
     pub fn deliver(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
-        let Some(agent) = composer.due() else {
-            return;
-        };
-        if !self.is_ready() {
-            return composer.stays(turn.out, NOT_CONNECTED);
-        }
-        let message = composer.take();
-        if message != Message::default() {
-            self.send(turn, composer, agent, message);
+        while let Some(agent) = composer.due() {
+            if !self.is_ready() {
+                return composer.stays(turn.out, NOT_CONNECTED);
+            }
+            let message = composer.take(&agent);
+            if message != Message::default() {
+                let main = self.journal.root().filter(|_| agent == MAIN);
+                let agent = main.map_or(agent.clone(), str::to_owned);
+                self.send(turn, composer, agent, message);
+            }
         }
     }
 
@@ -1692,14 +1741,14 @@ impl Session {
         (command, is_visible): (&str, bool),
     ) {
         if agent.is_empty() {
-            composer.take_back(vec![message]);
+            composer.take_back(MAIN, vec![message]);
             return turn.out.notice(NO_AGENT.to_owned(), true);
         }
         // They are for the next message.
         if !message.pictures.is_empty() {
             let text = String::new();
             let pictures = message.pictures;
-            composer.take_back(vec![Message { text, pictures }]);
+            composer.take_back(self.draft_of(&agent), vec![Message { text, pictures }]);
         }
         if command == "cd" || command.starts_with("cd ") {
             turn.out.notice(ONLY_CD.to_owned(), false);
@@ -1740,7 +1789,11 @@ impl Session {
             text_only: !self.surfaces.shows_windows(),
         };
         let run = Call::new(COMMANDS_RUN, &run);
-        let Some(request) = self.ask(turn, &run, About::Run { is_known }) else {
+        let about = About::Run {
+            agent: agent.clone(),
+            is_known,
+        };
+        let Some(request) = self.ask(turn, &run, about) else {
             return;
         };
         // The answer comes when the command ends. The worker takes one after the other, so once it
@@ -1850,9 +1903,10 @@ impl Session {
             let request = self.remove(turn, agent, &id, About::Stop);
             asked.extend(request.map(|request| (request, waits)));
         }
-        composer.stops(agent);
+        let draft = self.draft_of(agent);
+        composer.stops(draft);
         let messages = self.queue.stops(agent, asked);
-        composer.take_back(messages);
+        composer.take_back(draft, messages);
         let cancel = CancelOf {
             session_id: &self.id,
             meta: CancelMeta {
@@ -2034,6 +2088,8 @@ fn pictures(images: Vec<Attachment>) -> Vec<Picture> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -2095,7 +2151,7 @@ mod tests {
 
         fn is_ready(&mut self) {
             let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": {} }).to_string();
-            let mut composer = Composer::new("");
+            let mut composer = Composer::new(iter::empty());
             self.does(|session, turn| session.hear(turn, &mut composer, answer.as_bytes()));
             assert!(self.session.is_ready());
         }
