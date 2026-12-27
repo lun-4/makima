@@ -1,5 +1,7 @@
 # The core as wasm, and the page around it
 
+**Since 2026-12-27** only the page runs this file. Rust clients link the core (`120-ukai-split.md`).
+
 State on 2026-12-24: stopped early for a handoff. Sizes and times are measured on a probe, not on `ukai-core` itself. What was not run is under "Not done".
 
 ## Result
