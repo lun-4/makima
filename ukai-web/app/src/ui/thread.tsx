@@ -135,6 +135,8 @@ const Entry = memo(function Entry(props: { thread: string; at: number; item: Exc
       </details>
     );
   }
+  // The page does not ask for them.
+  if ("milestone" in item) return null;
   const { text, is_error } = item.note;
   return <p className={is_error ? "problem pre" : "note pre"}>{text}</p>;
 });

@@ -1620,6 +1620,7 @@ mod tests {
         fn new(is_rich: bool) -> Self {
             let screen = Screen {
                 is_rich,
+                has_milestones: is_rich,
                 themes: vec![THEME.to_owned()],
                 own_menus: vec!["set_theme".to_owned(), "search".to_owned()],
                 appearance: Raw::default(),

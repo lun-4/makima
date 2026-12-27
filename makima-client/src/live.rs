@@ -72,6 +72,7 @@ pub(crate) struct Lives {
     /// Agents beside which a command of the user runs. It can be stopped like a turn.
     shells: BTreeSet<String>,
     writer: Option<String>,
+    has_plan: bool,
     told: Told,
 }
 
@@ -106,7 +107,7 @@ impl Lives {
                 let retry = format!("{message}. Trying again ({attempt}).");
                 self.goes_on(agent).retry = Some(retry);
             }
-            Happening::CallStarted { .. } | Happening::Compacting => self.sent(agent),
+            Happening::CallStarted { .. } | Happening::Compacting { .. } => self.sent(agent),
             Happening::AnswerDone { .. } => self.over(agent),
             Happening::TurnDone { outcome } => self.ended(agent, outcome),
             Happening::Compacted { status, error, .. } if status == FAILED => {
@@ -147,7 +148,7 @@ impl Lives {
             return;
         }
         self.outcomes.insert(agent.to_owned(), outcome.clone());
-        match outcome.reason() {
+        match outcome.failure() {
             Some(reason) => self.failures.insert(agent.to_owned(), reason.to_owned()),
             None => self.failures.remove(agent),
         };
@@ -196,7 +197,7 @@ impl Lives {
     /// A request failed. What is known of the turn itself says more.
     pub(crate) fn failed(&mut self, agent: &str, reason: &str) {
         let outcome = self.outcomes.get(agent);
-        if outcome.and_then(TurnOutcome::reason) != Some(reason) {
+        if outcome.and_then(TurnOutcome::failure) != Some(reason) {
             let failure = self.failures.entry(agent.to_owned());
             failure.or_insert_with(|| reason.to_owned());
         }
@@ -245,6 +246,11 @@ impl Lives {
 
     pub(crate) fn has_shells(&mut self, agents: BTreeSet<String>) {
         self.shells = agents;
+    }
+
+    /// The user put a plan of the agent on screen away.
+    pub(crate) fn has_plan(&mut self, has_plan: bool) {
+        self.has_plan = has_plan;
     }
 
     /// What plugins call the agent on screen, as [`Items`](super::items::Items) knows it.
@@ -296,6 +302,7 @@ impl Lives {
         let status = Status {
             is_working: self.working.contains(agent) || self.shells.contains(agent),
             failure: (!failures.is_empty()).then(|| failures.join("\n")),
+            has_plan: self.has_plan,
         };
         if status != told.status {
             told.status = status.clone();
@@ -500,7 +507,7 @@ mod tests {
     #[test_case(&[outcome(Some(REASON)), json!({ "type": "background_done", "id": "c1", "is_error": false })], Some(REASON) ; "also_after_a_job")]
     #[test_case(&[outcome(Some(REASON)), text("x")], None ; "until_it_writes")]
     #[test_case(&[outcome(Some(REASON)), call()], None ; "until_it_calls")]
-    #[test_case(&[outcome(Some(REASON)), json!({ "type": "compaction_started" })], None ; "until_it_compacts")]
+    #[test_case(&[outcome(Some(REASON)), json!({ "type": "compaction_started", "strategy": "summary", "context_size": 9 })], None ; "until_it_compacts")]
     #[test_case(&[outcome(Some(REASON)), outcome(None)], None ; "until_a_turn_works")]
     #[test_case(&[outcome(Some(REASON)), deleted()], Some(REASON) ; "also_after_a_message_was_deleted")]
     #[test_case(&[compacted(FAILED, Some("too long"))], Some("The compaction failed: too long") ; "a_compaction")]

@@ -27,7 +27,7 @@ use crate::{
     connection::Call,
     out::{Go, Notice, Out, json, read},
     values::Raw,
-    view::{Dialog, DialogField, DialogKind, DialogOption, SessionPart},
+    view::{Dialog, DialogField, DialogKind, DialogOption, PlanChoice, PlanOffer, SessionPart},
     wire::{
         Approval, Failure, GoBack, LoginNews, LoginNotice, LoginPrompt, LoginReport, ModelName,
         Offer, PlanEntry, PlanText, Rewound, Server, ServerStatus, Servers,
@@ -60,6 +60,12 @@ pub(crate) enum Do {
     Tell(Call),
     /// Goes back into the field.
     Draft(String),
+    /// The agent submitted this.
+    Plan {
+        agent: String,
+        path: String,
+        text: String,
+    },
     Go(Go),
 }
 
@@ -101,6 +107,10 @@ struct Plan {
     is_raised: bool,
     /// In the turn that goes on, so the end of that turn does not offer it again.
     is_submitted: bool,
+    /// Its text goes into the conversation once it is read.
+    is_new: bool,
+    /// The user closed it. It can be shown again.
+    is_put_away: bool,
     is_parallel: bool,
     text: Option<String>,
     is_asked: bool,
@@ -122,17 +132,6 @@ enum Open {
     },
     Servers,
     Model,
-}
-
-#[derive(Clone, Copy)]
-enum PlanChoice {
-    Refine,
-    Clear,
-    Implement,
-    Model,
-    CurrentModel,
-    Parallel,
-    Edit,
 }
 
 pub(crate) struct Dialogs {
@@ -547,6 +546,7 @@ impl Dialogs {
             if !plan.is_submitted {
                 plan.is_shown = is_ready;
                 plan.is_raised = is_ready;
+                plan.is_put_away &= !is_ready;
             }
             // What the user does in another dialog goes on in it.
             if self.open.is_none() {
@@ -555,7 +555,9 @@ impl Dialogs {
         }
         self.plan().is_submitted &= has_mode && is_working;
         if !has_mode {
-            self.plan().is_shown = false;
+            let plan = self.plan();
+            plan.is_shown = false;
+            plan.is_put_away = false;
             if self.wants_models() {
                 self.close();
             }
@@ -587,6 +589,7 @@ impl Dialogs {
         self.close();
         let plan = self.plan();
         plan.is_shown = !is_shown;
+        plan.is_put_away = is_shown;
         plan.is_raised = false;
         plan.is_asked = false;
         self.read_plan();
@@ -603,6 +606,8 @@ impl Dialogs {
         let is_working = !is_on_screen || self.scene.is_working;
         let plan = self.plan_of(agent);
         plan.is_submitted = is_working;
+        plan.is_new = true;
+        plan.is_put_away = false;
         plan.is_shown = true;
         plan.is_raised = true;
         plan.is_asked = false;
@@ -667,10 +672,7 @@ impl Dialogs {
 
     fn choose_for_plan(&mut self, out: &mut Out, choice: PlanChoice) {
         match choice {
-            PlanChoice::Refine => {
-                self.plan().is_shown = false;
-                self.id += 1;
-            }
+            PlanChoice::Refine => self.put_plan_away(),
             PlanChoice::Clear => self.approve(true),
             PlanChoice::Implement => self.approve(false),
             PlanChoice::Model => {
@@ -684,6 +686,20 @@ impl Dialogs {
             }
             PlanChoice::Edit => self.edit_plan(out),
         }
+    }
+
+    fn put_plan_away(&mut self) {
+        let plan = self.plan();
+        plan.is_shown = false;
+        plan.is_put_away = true;
+        self.id += 1;
+    }
+
+    /// Whether the agent on screen has a plan that the user put away.
+    pub(crate) fn has_plan_aside(&self) -> bool {
+        let mut plans = self.plans.iter();
+        let plan = plans.find(|(of, _)| *of == self.scene.agent);
+        self.scene.path.is_some() && plan.is_some_and(|(_, plan)| plan.is_put_away)
     }
 
     fn stage(&mut self, model: Option<&str>) {
@@ -789,14 +805,19 @@ impl Dialogs {
                 }
             }
             Asked::Plan(agent) => {
-                let text = read::<PlanText>(out, PLAN_READ, &answer);
-                let text = text.map(|plan| plan.content).unwrap_or_default();
-                let plan = self.plan_of(agent);
+                let read = read::<PlanText>(out, PLAN_READ, &answer);
+                let (path, text) = read
+                    .map(|plan| (plan.path, plan.content))
+                    .unwrap_or_default();
+                let plan = self.plan_of(agent.clone());
+                let is_new = mem::take(&mut plan.is_new);
+                plan.text = Some(text.clone());
                 if text.trim().is_empty() {
                     plan.is_shown = false;
                     out.notice(EMPTY_PLAN.to_owned(), false);
+                } else if is_new {
+                    self.todos.push(Do::Plan { agent, path, text });
                 }
-                plan.text = Some(text);
             }
             Asked::Approved(agent) => {
                 let plan = self.plan_of(agent);
@@ -872,8 +893,7 @@ impl Dialogs {
                     };
                     return self.tell(PLAN_APPROVE_CANCEL, params);
                 }
-                self.plan().is_shown = false;
-                self.id += 1;
+                self.put_plan_away();
             }
             DialogAction::Choose { option } => self.choose(out, option as usize),
             DialogAction::Write { text } => {
@@ -971,20 +991,25 @@ impl Dialogs {
             field: None,
             options: Vec::new(),
             is_waiting: false,
+            plan: None,
         };
         let Some(open) = &self.open else {
             let mut plans = self.plans.iter();
             let plan = plans.find(|(agent, _)| *agent == self.scene.agent);
             let plan = plan.map(|(_, plan)| plan);
             let plan = plan.filter(|plan| plan.is_shown && self.scene.path.is_some())?;
+            let (choices, options) = self.plan_options(plan).into_iter().unzip();
+            let offer = PlanOffer {
+                choices,
+                model: self.scene.model.clone(),
+                staged: self.scene.plan.staged.clone(),
+                is_parallel: plan.is_parallel,
+            };
             return Some(Dialog {
                 text: plan.text.clone().unwrap_or_default(),
-                options: self
-                    .plan_options(plan)
-                    .into_iter()
-                    .map(|(_, option)| option)
-                    .collect(),
+                options,
                 is_waiting: plan.approval.is_some(),
+                plan: Some(offer),
                 ..dialog(DialogKind::Plan, PLAN_TITLE)
             });
         };
@@ -1149,7 +1174,7 @@ mod tests {
             let todos = self.dialogs.take_todos().into_iter();
             let calls = todos.filter_map(|todo| match todo {
                 Do::Ask(call, _) | Do::Tell(call) => Some(call),
-                Do::Draft(_) | Do::Go(_) => None,
+                Do::Draft(_) | Do::Plan { .. } | Do::Go(_) => None,
             });
             let calls = calls.map(|call| {
                 let call: Value = serde_json::from_str(&format!("{{{}}}", call.text())).unwrap();
@@ -1448,6 +1473,26 @@ mod tests {
         assert_eq!(user.sees().unwrap().kind, DialogKind::Plan);
         assert!(user.dialogs.has_raised_plan());
         assert_eq!(user.told()[0].0, PLAN_READ);
+    }
+
+    /// Its text goes into the conversation, and not again when the form comes back.
+    #[test]
+    fn a_plan_that_was_submitted_is_told_once() {
+        let mut user = User::new();
+        user.dialogs.follow(scene(true, true));
+        user.dialogs.show_plan(&mut user.out, None);
+        let read = || json!({ "path": PATH, "content": PLAN });
+        let plans = |user: &mut User| {
+            user.answer(Asked::Plan(AGENT.to_owned()), Ok(read()));
+            let todos = user.dialogs.take_todos().into_iter();
+            todos.filter(|todo| matches!(todo, Do::Plan { .. })).count()
+        };
+        assert_eq!(plans(&mut user), 1);
+        user.does(DialogAction::Close);
+        assert!(user.dialogs.has_plan_aside());
+        user.dialogs.toggle_plan(&mut user.out);
+        assert!(!user.dialogs.has_plan_aside());
+        assert_eq!(plans(&mut user), 0);
     }
 
     #[test]

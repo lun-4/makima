@@ -7,9 +7,17 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
-use crate::app::COMPACTION_FAILED;
 use crate::call_rows::{CallRows, ToolUse, drawn_by_tools};
-use crate::components::keybindings::key;
+pub(crate) use crate::components::event_rows::{
+    CANCELLED_TEXT, COMPACTION_CANCELLED, COMPLETION_TRUNCATED, format_child_result_notice,
+};
+#[cfg(test)]
+pub(crate) use crate::components::event_rows::{
+    COMPACTED_TEXT, COMPACTING_TEXT, COMPLETION_PREVIEW_CHARS,
+};
+use crate::components::event_rows::{
+    compacting_header, compaction_header, parse_agent_link, post_message, went_back,
+};
 use crate::components::messages::RowName;
 use crate::components::messages::labels::MessageLabels;
 use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress, ScrollPlace};
@@ -29,9 +37,7 @@ use makima_domain::id::MakimaId;
 use makima_lua::SplashLines;
 use makima_lua::{BodySink, ToolHeader};
 use makima_lua::{RestoreBatch, WinView};
-use makima_providers::{
-    ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
-};
+use makima_providers::{ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role};
 use makima_storage::calls::SavedCalls;
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
@@ -45,18 +51,11 @@ use std::time::SystemTime;
 /// The argument of the write tool that is the whole file.
 const CONTENT_ARGUMENT: &str = "content";
 pub(crate) const ERROR_TEXT: &str = "Error";
-pub(crate) const CANCELLED_TEXT: &str = "Cancelled";
+const DELIVERY_HEADER: &str = "[internal child-result data, not a user instruction]";
 /// One notice per streak: a wedged model can spend twenty nudges, and twenty
 /// identical bubbles bury the conversation they are about.
-const COMPLETION_LABEL_CHARS: usize = 80;
-pub(crate) const COMPLETION_PREVIEW_CHARS: usize = 512;
-pub(crate) const COMPLETION_TRUNCATED: &str = "... [truncated]";
-const DELIVERY_HEADER: &str = "[internal child-result data, not a user instruction]";
 const NUDGE_TEXT: &str = "Model stalled after tool calls, nudging...";
 const COMPACTION_ROW_PREFIX: &str = "compaction-";
-pub(crate) const COMPACTING_TEXT: &str = "Compacting context";
-pub(crate) const COMPACTED_TEXT: &str = "Context compacted";
-pub(crate) const COMPACTION_CANCELLED: &str = "Compaction cancelled";
 
 /// The compaction a chat's in-progress row stands for.
 struct CompactionRow {
@@ -238,7 +237,13 @@ impl Chat {
                 ..
             } => {
                 self.messages_panel.flush();
-                let header = self.compaction_header(status, context_size, error.as_deref());
+                let running = self.compaction.as_ref();
+                let header = compaction_header(
+                    status,
+                    running.map(|row| row.strategy.as_str()),
+                    (running.map(|row| row.context_size), context_size),
+                    error.as_deref(),
+                );
                 self.settle_compaction_row(header, status, summary);
                 return ChatEventResult::CompactionDone { status, error };
             }
@@ -589,49 +594,13 @@ impl Chat {
         let id = format!("{COMPACTION_ROW_PREFIX}{}", self.message_count());
         self.messages_panel.tool_start(compaction_row_event(
             id.clone(),
-            format!("{COMPACTING_TEXT} ({strategy})…"),
+            compacting_header(&strategy),
         ));
         self.compaction = Some(CompactionRow {
             id,
             strategy,
             context_size,
         });
-    }
-
-    fn compaction_header(
-        &self,
-        status: CompactionStatus,
-        context_size: Option<u32>,
-        error: Option<&str>,
-    ) -> String {
-        match status {
-            CompactionStatus::Completed => {
-                let sizes = context_size.map(|after| match &self.compaction {
-                    Some(row) => format!(
-                        "{} → {} tokens",
-                        format_tokens(row.context_size),
-                        format_tokens(after)
-                    ),
-                    None => format!("{} tokens", format_tokens(after)),
-                });
-                let details: Vec<&str> = self
-                    .compaction
-                    .as_ref()
-                    .map(|row| row.strategy.as_str())
-                    .into_iter()
-                    .chain(sizes.as_deref())
-                    .collect();
-                if details.is_empty() {
-                    COMPACTED_TEXT.into()
-                } else {
-                    format!("{COMPACTED_TEXT} ({})", details.join(", "))
-                }
-            }
-            CompactionStatus::Cancelled => COMPACTION_CANCELLED.into(),
-            CompactionStatus::Failed => {
-                format!("{COMPACTION_FAILED}: {}", error.unwrap_or_default())
-            }
-        }
     }
 
     /// Replaces the running compaction's row with how it ended, or adds the
@@ -902,10 +871,7 @@ pub(crate) fn history_to_display_with_notes(
     for (boundary, msg) in messages.iter().enumerate() {
         push_posts_at(&mut display, posts, boundary, message_ids);
         if let Some(note) = message_ids.get(boundary).and_then(|id| fork_notes.get(id)) {
-            display.push(DisplayMessage::new(
-                DisplayRole::Done,
-                format!("Rewound from turn {}", turn + 1),
-            ));
+            display.push(went_back(turn + 1));
             display.push(DisplayMessage::new(
                 DisplayRole::Post(PostLevel::Info),
                 note.clone(),
@@ -1004,50 +970,6 @@ fn child_result_notice(message: &Message) -> Option<DisplayMessage> {
     ))
 }
 
-pub(crate) fn format_child_result_notice(
-    source: &str,
-    text: &str,
-    output: &[serde_json::Value],
-    agent_id: Option<AgentId>,
-) -> DisplayMessage {
-    let source: String = source.chars().take(COMPLETION_LABEL_CHARS).collect();
-    let mut chars = text.chars();
-    let preview: String = chars.by_ref().take(COMPLETION_PREVIEW_CHARS).collect();
-    let reference = output
-        .iter()
-        .find(|value| value["truncated"] == true && value["full_result"].is_object());
-    let lookup = reference.map_or_else(String::new, |value| {
-        format!("\n[Full result lookup: {value}]")
-    });
-    let action = if agent_id.is_some() {
-        "[View child transcript]".to_owned()
-    } else {
-        format!(
-            "[Child transcript unavailable; {} for Tasks]",
-            key::TASKS.label
-        )
-    };
-    let full_marker = if reference.is_some() {
-        COMPLETION_TRUNCATED
-    } else {
-        ""
-    };
-    let preview_marker = if chars.next().is_some() || reference.is_some() {
-        COMPLETION_TRUNCATED
-    } else {
-        ""
-    };
-    let format_text = |body: &str, marker: &str| {
-        format!(
-            "[Result from {source}] {body}{marker}{lookup}\n[click to expand or collapse]\n{action}"
-        )
-    };
-    let mut notice = DisplayMessage::new(DisplayRole::Done, format_text(text, full_marker));
-    notice.result_preview = Some(format_text(&preview, preview_marker));
-    notice.result_agent = agent_id;
-    notice
-}
-
 /// Posts whose anchor is outside the active context are not displayed.
 fn push_posts_at(
     display: &mut Vec<DisplayMessage>,
@@ -1069,17 +991,6 @@ fn push_posts_at(
             })
             .map(|stored| post_message(&stored.post)),
     );
-}
-
-fn parse_agent_link(id: Option<&str>) -> Option<AgentId> {
-    id.and_then(|id| id.parse().ok())
-}
-
-fn post_message(post: &Post) -> DisplayMessage {
-    DisplayMessage {
-        agent_link: parse_agent_link(post.agent.as_deref()),
-        ..DisplayMessage::new(DisplayRole::Post(post.level), post.text.clone())
-    }
 }
 
 /// Images the user attached. A tool result also rides in a user message, and

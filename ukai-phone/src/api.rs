@@ -15,10 +15,11 @@ pub use ukai_core_host::{
     RevokeAction, SessionAction as ThreadAction, SourceAnswer, Time, View, Written,
     view::{
         Agent, Answers, Ask, Attached, Choice, Contact, Copying, Dialog, DialogField, DialogKind,
-        DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, MadeCall, Model,
-        NewThread, Notice, Place, Placement, Project, ProjectCopy, Question, QuestionOption,
-        Queued, Revocation, SessionLink as ThreadLink, SessionPart as ThreadPart, Setup,
-        StartQuestion, Status, Surface, ThinkingChoice, Thread, ThreadState, ToolState, Waiting,
+        DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, MadeCall, Milestone,
+        Model, NewThread, Notice, Place, Placement, PlanChoice, PlanOffer, Project, ProjectCopy,
+        Question, QuestionOption, Queued, Revocation, SessionLink as ThreadLink,
+        SessionPart as ThreadPart, Setup, Spent, StartQuestion, Status, Surface, ThinkingChoice,
+        Thread, ThreadState, ToolState, Used, Waiting,
     },
 };
 use ukai_core_host::{Input, Screen, Start, fresh_seed};
@@ -107,6 +108,7 @@ impl Core {
                 name,
                 needs_relay: false,
                 is_rich: false,
+                has_milestones: false,
                 themes: Vec::new(),
                 own_menus: Vec::new(),
                 appearance: appearance(),
@@ -670,7 +672,57 @@ pub enum Item {
         output_lines: u32,
         made: Vec<MadeCall>,
         shows_made: bool,
+        #[uniffi(default = None)]
+        spent: Option<Spent>,
     },
+    Milestone(Milestone),
+}
+
+#[uniffi::remote(Enum)]
+pub enum Milestone {
+    Stopped,
+    WentBack {
+        turn: u32,
+    },
+    Compaction {
+        call: String,
+        state: ToolState,
+        strategy: Option<String>,
+        before: Option<u32>,
+        after: Option<u32>,
+        summary: String,
+        error: Option<String>,
+    },
+    Result {
+        agent: String,
+        from: String,
+        text: String,
+        output: Raw,
+    },
+    Post {
+        text: String,
+        level: String,
+        agent: Option<String>,
+    },
+    Plan {
+        path: String,
+        text: String,
+    },
+}
+
+#[uniffi::remote(Record)]
+pub struct Used {
+    pub input: u32,
+    pub output: u32,
+    pub cost: Option<u64>,
+    pub is_total: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct Spent {
+    pub used: Option<Used>,
+    pub noted: Option<String>,
+    pub model: Option<String>,
 }
 
 #[uniffi::remote(Record)]
@@ -683,6 +735,8 @@ pub struct MadeCall {
     pub annotation: Option<String>,
     pub output_lines: u32,
     pub shows_made: bool,
+    #[uniffi(default = None)]
+    pub spent: Option<Spent>,
 }
 
 #[uniffi::remote(Enum)]
@@ -747,6 +801,8 @@ pub struct QuestionOption {
 pub struct Status {
     pub is_working: bool,
     pub failure: Option<String>,
+    #[uniffi(default = false)]
+    pub has_plan: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -806,6 +862,27 @@ pub struct Dialog {
     pub field: Option<DialogField>,
     pub options: Vec<DialogOption>,
     pub is_waiting: bool,
+    #[uniffi(default = None)]
+    pub plan: Option<PlanOffer>,
+}
+
+#[uniffi::remote(Record)]
+pub struct PlanOffer {
+    pub choices: Vec<PlanChoice>,
+    pub model: String,
+    pub staged: Option<Raw>,
+    pub is_parallel: bool,
+}
+
+#[uniffi::remote(Enum)]
+pub enum PlanChoice {
+    Refine,
+    Clear,
+    Implement,
+    Model,
+    CurrentModel,
+    Parallel,
+    Edit,
 }
 
 #[uniffi::remote(Enum)]

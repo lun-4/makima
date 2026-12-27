@@ -5,7 +5,7 @@ export type Raw = unknown;
 
 export type Start = { stored: Record<string, string>; text: string; is_served: boolean; seed: Array<number>; screen: Screen };
 
-export type Screen = { name: string; needs_relay: boolean; is_rich: boolean; appearance: Raw; themes: Array<string>; own_menus: Array<string> };
+export type Screen = { name: string; needs_relay: boolean; is_rich: boolean; has_milestones: boolean; appearance: Raw; themes: Array<string>; own_menus: Array<string> };
 
 export type Input =
   | "awake"
@@ -244,9 +244,20 @@ export type Item =
   | { agent: { text: string; writer: string | null } }
   | { thinking: { text: string; writer: string | null } }
   | { note: { text: string; is_error: boolean } }
-  | { tool: { call: string; name: string; header: string; state: ToolState; lines: Array<string>; duration_ms: number | null; annotation: string | null; output_lines: number; made: Array<MadeCall>; shows_made: boolean } };
+  | { tool: { call: string; name: string; header: string; state: ToolState; lines: Array<string>; duration_ms: number | null; annotation: string | null; output_lines: number; made: Array<MadeCall>; shows_made: boolean; spent: Spent | null } }
+  | { milestone: Milestone };
 
-export type MadeCall = { call: string; depth: number; name: string; header: string; state: ToolState; annotation: string | null; output_lines: number; shows_made: boolean };
+export type Milestone =
+  | "stopped"
+  | { went_back: { turn: number } }
+  | { compaction: { call: string; state: ToolState; strategy: string | null; before: number | null; after: number | null; summary: string; error: string | null } }
+  | { result: { agent: string; from: string; text: string; output: Raw } }
+  | { post: { text: string; level: string; agent: string | null } }
+  | { plan: { path: string; text: string } };
+
+export type Spent = { tokens: string | null; model: string | null };
+
+export type MadeCall = { call: string; depth: number; name: string; header: string; state: ToolState; annotation: string | null; output_lines: number; shows_made: boolean; spent: Spent | null };
 
 export type ToolState =
   | "running"
@@ -264,7 +275,7 @@ export type Question = { text: string; takes_many: boolean; options: Array<Quest
 
 export type QuestionOption = { label: string; description: string | null };
 
-export type Status = { is_working: boolean; failure: string | null };
+export type Status = { is_working: boolean; failure: string | null; has_plan: boolean };
 
 export type Waiting = { sending: Array<string>; queued: Array<Queued>; is_moving: boolean };
 
@@ -278,7 +289,18 @@ export type Setup = { config: Raw | null; allows_everything: boolean; thinking: 
 
 export type ThinkingChoice = { setting: Raw; label: string; is_chosen: boolean };
 
-export type Dialog = { id: number; kind: DialogKind; title: string; text: string; url: string | null; field: DialogField | null; options: Array<DialogOption>; is_waiting: boolean };
+export type Dialog = { id: number; kind: DialogKind; title: string; text: string; url: string | null; field: DialogField | null; options: Array<DialogOption>; is_waiting: boolean; plan: PlanOffer | null };
+
+export type PlanOffer = { choices: Array<PlanChoice>; model: string; staged: Raw | null; is_parallel: boolean };
+
+export type PlanChoice =
+  | "refine"
+  | "clear"
+  | "implement"
+  | "model"
+  | "current_model"
+  | "parallel"
+  | "edit";
 
 export type DialogKind =
   | "rewind"

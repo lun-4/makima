@@ -89,6 +89,7 @@ export class Shell {
         name: isServed ? "web" : "phone",
         needs_relay: true,
         is_rich: true,
+        has_milestones: false,
         appearance: look.appearance,
         themes: [],
         own_menus: [],

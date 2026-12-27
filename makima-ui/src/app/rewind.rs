@@ -7,7 +7,7 @@ use crossterm::event::KeyEvent;
 use makima_lua::{RewindOffer, RewindTarget};
 use makima_providers::IMAGE_PLACEHOLDER;
 
-pub(super) const REWIND_WARNING: &str =
+pub const REWIND_WARNING: &str =
     "Only conversation context changes. Files and running tasks stay unchanged.";
 pub(super) const PLANNING_WARNING: &str =
     "Back to planning session. Files changed during implementation stay changed.";

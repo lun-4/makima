@@ -189,6 +189,10 @@ struct Told {
 pub struct Screen {
     /// It draws styled lines and what plugins show. Otherwise the worker is refused those.
     pub is_rich: bool,
+    /// It draws a [`Milestone`](crate::view::Milestone), and what was
+    /// [spent](crate::view::Spent) on a call.
+    #[serde(default)]
+    pub has_milestones: bool,
     /// How tool output is drawn, in the shape of `makima_protocol::tool::Appearance`.
     pub appearance: Raw,
     /// The names of its themes, if the user can choose one.
@@ -278,11 +282,11 @@ impl Session {
             lost: None,
             alive_by: None,
             stopped_by: None,
-            journal: Journal::default(),
+            journal: Journal::new(screen.has_milestones),
             coming: None,
             cursor: Cursor::default(),
             lives: Lives::default(),
-            calls: Calls::new(screen.is_rich),
+            calls: Calls::new(screen.is_rich, screen.has_milestones),
             items: Items::default(),
             asks: Asks::default(),
             attention: Attention::default(),
@@ -490,6 +494,7 @@ impl Session {
             self.end_shell(&id, SHELL_LOST.to_owned(), true);
         }
         self.lives.lost();
+        self.journal.lost();
         self.calls.lost();
         self.items.lost();
         self.asks.lost();
@@ -618,7 +623,7 @@ impl Session {
 
     /// The journal comes from its beginning, in [pages](Self::read_page).
     pub fn reads(&mut self) {
-        self.coming = Some(Journal::default());
+        self.coming = Some(self.journal.anew());
         self.step = Step::Reading;
     }
 
@@ -693,7 +698,7 @@ impl Session {
             JOURNAL_START => {
                 if let Some(ReplayStart { after_ord }) = read(out, method, params) {
                     self.cursor.started(after_ord);
-                    self.coming = after_ord.is_none().then(Journal::default);
+                    self.coming = after_ord.is_none().then(|| self.journal.anew());
                 }
             }
             JOURNAL => {
@@ -727,7 +732,12 @@ impl Session {
             }
             SESSION_INPUT => {
                 if let Some(standing) = read::<Standing>(out, method, params) {
-                    self.lives.stands(&standing.agent, standing.status == IDLE);
+                    let is_idle = standing.status == IDLE;
+                    self.lives.stands(&standing.agent, is_idle);
+                    if is_idle {
+                        let change = self.journal.rests(&standing.agent);
+                        self.calls.recorded(&change);
+                    }
                     self.queue.stands(standing);
                 }
             }
@@ -773,6 +783,8 @@ impl Session {
                     self.stopped_by.take_if(|_| self.stopping.is_empty());
                     if let Some(fence) = outcome.fence {
                         self.lives.stopped(&agent, fence);
+                        let change = self.journal.stopped(&agent);
+                        self.calls.recorded(&change);
                     }
                     if let Some(reason) = outcome.refused {
                         out.notice(reason, true);
@@ -938,9 +950,11 @@ impl Session {
                     let pictures = Vec::new();
                     composer.take_back(vec![Message { text, pictures }]);
                 }
+                Do::Plan { agent, path, text } => self.journal.show_plan(&agent, path, text),
                 Do::Go(place) => turn.out.go(place),
             }
         }
+        self.lives.has_plan(self.dialogs.has_plan_aside());
     }
 
     /// Offers the plan of the agent on screen once it is written.
@@ -1000,10 +1014,13 @@ impl Session {
         let subagent = happened.subagent.as_ref();
         if let Some(described) = subagent.and_then(|it| it.described.as_ref()) {
             journal.name(&agent, &described.name);
+            self.calls.described(described);
         }
         self.lives.happened(turn.out, &agent, &happened);
         self.setups.happened(&agent, &happened.event);
-        self.calls.happened(journal, happened.event);
+        let change = journal.happened(&agent, &happened.event);
+        self.calls.recorded(&change);
+        self.calls.happened(journal, &agent, happened.event);
     }
 
     /// What came of a command.

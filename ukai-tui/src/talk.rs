@@ -4,16 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use makima_agent::CompactionStatus;
 use makima_config::{ClockFormat, UiConfig};
 use makima_domain::calls::ChildCalls;
+use makima_domain::{Post, PostLevel};
 use makima_lua::{WinView, as_json};
-use makima_providers::ImageSource;
+use makima_providers::{ImageSource, TokenUsage};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use serde_json::json;
+use serde_json::{Value, json};
 use ukai_core_host::SessionAction;
-use ukai_core_host::view::{Item, Live, MadeCall, ToolState};
+use ukai_core_host::view::{Item, Live, MadeCall, Milestone, Spent, ToolState, Used};
 
+use makima_ui::components::event_rows;
 use makima_ui::components::messages::MessagesPanel;
 use makima_ui::components::tool_display::{
     append_annotation, assistant_prefix, chip_prefix, format_timestamp_now, label_prefix,
@@ -108,7 +111,7 @@ impl Talk {
             };
             match (&item, &*known) {
                 (new, old) if new == old => {}
-                (Item::Tool { call, .. }, Item::Tool { call: old, .. }) if call == old => {
+                (new, old) if row_of(new).is_some() && row_of(new) == row_of(old) => {
                     self.panel.replace_call(message_of(&item));
                     *known = item;
                 }
@@ -235,7 +238,7 @@ impl Talk {
     /// What the core has to hear of the last frame.
     pub(super) fn drawn(&mut self) -> Vec<SessionAction> {
         let drawn = self.panel.drawn_calls();
-        let new = drawn.filter(|call| !self.looked.contains(*call));
+        let new = drawn.filter(|call| !self.looked.contains(*call) && !self.is_compaction(call));
         let new: Vec<String> = new.map(str::to_owned).collect();
         self.looked.extend(new.iter().cloned());
         let looks = new.into_iter().map(|call| SessionAction::Look {
@@ -248,6 +251,12 @@ impl Talk {
             acts.push(SessionAction::Earlier);
         }
         acts
+    }
+
+    /// The worker knows no call of this name.
+    fn is_compaction(&self, call: &str) -> bool {
+        let mut items = self.items.iter();
+        items.any(|item| matches!(item, Item::Milestone(_)) && row_of(item) == Some(call))
     }
 
     pub(super) fn draw(
@@ -266,7 +275,12 @@ impl Talk {
         }
     }
 
-    pub(super) fn click(&mut self, row: u16, area: Rect) -> Option<SessionAction> {
+    pub(super) fn click(&mut self, (column, row): (u16, u16), area: Rect) -> Option<SessionAction> {
+        if let Some(agent) = self.panel.result_navigation_at(row, area) {
+            let is_text = self.panel.is_text_at(row, column, area);
+            let agent = Some(agent.to_string());
+            return is_text.then_some(SessionAction::Agent { agent });
+        }
         if let Some((call, line)) = self.panel.call_at(row, area)
             && self.panel.has_snapshot(call)
         {
@@ -315,16 +329,74 @@ fn text_of(item: &Item) -> String {
             let text: Vec<&str> = [header].into_iter().chain(lines).collect();
             text.join("\n")
         }
+        Item::Milestone(_) => String::new(),
+    }
+}
+
+/// The name of the row in the panel that shows how the item goes.
+fn row_of(item: &Item) -> Option<&str> {
+    match item {
+        Item::Tool { call, .. } | Item::Milestone(Milestone::Compaction { call, .. }) => Some(call),
+        _ => None,
+    }
+}
+
+fn milestone_row(milestone: &Milestone) -> DisplayMessage {
+    match milestone {
+        Milestone::Stopped => event_rows::cancelled(),
+        Milestone::WentBack { turn } => event_rows::went_back(*turn as usize),
+        Milestone::Compaction {
+            call,
+            state,
+            strategy,
+            before,
+            after,
+            summary,
+            error,
+        } => {
+            let status = match (state, error) {
+                (ToolState::Running, _) => None,
+                (ToolState::Done, _) => Some(CompactionStatus::Completed),
+                (ToolState::Failed, Some(_)) => Some(CompactionStatus::Failed),
+                (ToolState::Failed, None) => Some(CompactionStatus::Cancelled),
+            };
+            event_rows::compaction(
+                call.clone(),
+                status,
+                strategy.as_deref(),
+                (*before, *after),
+                error.as_deref(),
+                summary.clone(),
+            )
+        }
+        Milestone::Result {
+            agent,
+            from,
+            text,
+            output,
+        } => {
+            let output: Vec<Value> = serde_json::from_str(output.text()).unwrap_or_default();
+            event_rows::format_child_result_notice(from, text, &output, agent.parse().ok())
+        }
+        Milestone::Post { text, level, agent } => event_rows::post_message(&Post {
+            text: text.clone(),
+            level: PostLevel::parse(level).unwrap_or_default(),
+            agent: agent.clone(),
+        }),
+        Milestone::Plan { path, text } => DisplayMessage::plan(text.clone(), path.clone()),
     }
 }
 
 fn message_of(item: &Item) -> DisplayMessage {
+    if let Item::Milestone(milestone) = item {
+        return milestone_row(milestone);
+    }
     let role = match item {
         Item::User { .. } => DisplayRole::User,
         Item::Agent { .. } => DisplayRole::Assistant,
         Item::Thinking { .. } => DisplayRole::Thinking,
         Item::Note { is_error: true, .. } => DisplayRole::Error,
-        Item::Note { .. } => DisplayRole::Done,
+        Item::Note { .. } | Item::Milestone(_) => DisplayRole::Done,
         Item::Tool {
             call, name, state, ..
         } => DisplayRole::Tool(Box::new(ToolRole {
@@ -342,20 +414,22 @@ fn message_of(item: &Item) -> DisplayMessage {
             output_lines,
             made,
             shows_made,
+            spent,
             ..
         } => {
             message.annotation = annotated(annotation.as_deref(), *output_lines);
+            show_spent(&mut message, spent.as_ref());
             message.children = shows_made.then_some(ChildCalls::Result);
             message.calls = calls_of(made, 0).0;
         }
-        Item::User { .. } | Item::Note { .. } => {}
+        Item::User { .. } | Item::Note { .. } | Item::Milestone(_) => {}
     }
     message
 }
 
 fn is_running(item: &Item) -> bool {
     let running = ToolState::Running;
-    matches!(item, Item::Tool { state, .. } if *state == running)
+    matches!(item, Item::Tool { state, .. } | Item::Milestone(Milestone::Compaction { state, .. }) if *state == running)
 }
 
 /// The panel has a place of its own for the annotation.
@@ -373,6 +447,29 @@ fn annotated(annotation: Option<&str>, lines: u32) -> Option<String> {
     annotation
 }
 
+fn tokens_of(used: Used) -> String {
+    let tokens = TokenUsage {
+        input: used.input,
+        output: used.output,
+        ..TokenUsage::default()
+    };
+    let cost = used.cost.map(|cost| cost as f64 / 1e6);
+    match used.is_total {
+        true => tokens.format_sum_cost(cost),
+        false => tokens.format(cost),
+    }
+}
+
+fn show_spent(message: &mut DisplayMessage, spent: Option<&Spent>) {
+    let Some(Spent { used, noted, model }) = spent else {
+        return;
+    };
+    message.turn_usage = used.map(tokens_of).or_else(|| noted.clone());
+    if let Some(model) = model {
+        append_annotation(&mut message.annotation, model);
+    }
+}
+
 /// The calls of this depth at the front, and how many of `made` they and theirs are.
 fn calls_of(made: &[MadeCall], depth: u32) -> (Vec<DisplayMessage>, usize) {
     let mut calls = Vec::new();
@@ -386,6 +483,7 @@ fn calls_of(made: &[MadeCall], depth: u32) -> (Vec<DisplayMessage>, usize) {
         let header = without(&call.header, call.annotation.as_deref()).to_owned();
         let mut message = DisplayMessage::new(DisplayRole::Tool(Box::new(role)), header);
         message.annotation = annotated(call.annotation.as_deref(), call.output_lines);
+        show_spent(&mut message, call.spent.as_ref());
         message.children = call.shows_made.then_some(ChildCalls::Result);
         let (deeper, count) = calls_of(&made[at + 1..], depth + 1);
         message.calls = deeper;
@@ -423,6 +521,7 @@ mod tests {
             output_lines: 0,
             made: Vec::new(),
             shows_made: false,
+            spent: None,
         }
     }
 
@@ -496,6 +595,108 @@ mod tests {
         assert_eq!(tool.status, ToolStatus::Success);
     }
 
+    fn compaction(state: ToolState, summary: &str) -> Item {
+        Item::Milestone(Milestone::Compaction {
+            call: "compaction-0".to_owned(),
+            state,
+            strategy: Some("summary".to_owned()),
+            before: Some(1_500),
+            after: (state == ToolState::Done).then_some(20),
+            summary: summary.to_owned(),
+            error: None,
+        })
+    }
+
+    /// The rows as the user sees them, and what the core hears of them.
+    fn drawn(talk: &mut Talk) -> (String, Vec<SessionAction>) {
+        let area = Rect::new(0, 0, 80, 40);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| talk.draw(frame, area, false, false))
+            .unwrap();
+        let cells = terminal.backend().buffer().content();
+        let rows = cells.chunks(usize::from(area.width));
+        let rows = rows.map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>());
+        (rows.collect::<Vec<_>>().join("\n"), talk.drawn())
+    }
+
+    #[test]
+    fn a_compaction_is_one_row_that_no_worker_is_asked_about() {
+        let mut talk = talk();
+        talk.show(13, 12, vec![compaction(ToolState::Running, "")]);
+        let (shown, acts) = drawn(&mut talk);
+        assert!(shown.contains("Compacting context (summary)"), "{shown}");
+        let looks = |act: &SessionAction| matches!(act, SessionAction::Look { call, .. } if call.starts_with("compaction"));
+        assert!(!acts.iter().any(looks), "{acts:?}");
+        talk.show(13, 12, vec![compaction(ToolState::Done, "all of it")]);
+        let (shown, _) = drawn(&mut talk);
+        let header = "Context compacted (summary, 1.5k \u{2192} 20 tokens)";
+        for text in [header, "all of it"] {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+        assert!(!shown.contains("Compacting"), "{shown}");
+        talk.show(13, 12, vec![compaction(ToolState::Failed, "")]);
+        assert!(drawn(&mut talk).0.contains("Compaction cancelled"));
+    }
+
+    #[test_case(Milestone::Stopped, &["Cancelled"] ; "a stop")]
+    #[test_case(Milestone::WentBack { turn: 2 }, &["Rewound from turn 2"] ; "going back")]
+    #[test_case(Milestone::Post { text: "a plugin".to_owned(), level: "warn".to_owned(), agent: None }, &["a plugin"] ; "a post")]
+    #[test_case(Milestone::Plan { path: "/plans/one.md".to_owned(), text: "First the tests".to_owned() }, &["/plans/one.md", "First the tests"] ; "a plan")]
+    fn what_happened_has_a_row(milestone: Milestone, expected: &[&str]) {
+        let mut talk = talk();
+        talk.show(13, 12, vec![Item::Milestone(milestone)]);
+        let (shown, _) = drawn(&mut talk);
+        for text in expected {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_result_opens_the_agent_that_found_it() {
+        const AGENT: &str = "CiM7WjYTqWDzhkpJRaNin";
+        let mut talk = talk();
+        let result = Milestone::Result {
+            agent: AGENT.to_owned(),
+            from: "a scout".to_owned(),
+            text: "nothing there".to_owned(),
+            output: serde_json::from_str("[]").unwrap(),
+        };
+        talk.show(13, 12, vec![Item::Milestone(result)]);
+        let (shown, _) = drawn(&mut talk);
+        assert!(shown.contains("[Result from a scout]"), "{shown}");
+        let row = shown.lines().position(|row| row.contains("[View child"));
+        let area = Rect::new(0, 0, 80, 40);
+        let agent = Some(AGENT.to_owned());
+        assert_eq!(
+            talk.click((3, row.unwrap() as u16), area),
+            Some(SessionAction::Agent { agent })
+        );
+    }
+
+    #[test]
+    fn a_call_says_what_was_spent_on_it() {
+        let mut talk = talk();
+        let mut spawned = call(ToolState::Done, "");
+        if let Item::Tool { spent, .. } = &mut spawned {
+            *spent = Some(Spent {
+                used: Some(Used {
+                    input: 1_200,
+                    output: 3,
+                    cost: Some(4_500),
+                    is_total: true,
+                }),
+                noted: None,
+                model: Some("mock/slow".to_owned()),
+            });
+        }
+        talk.show(12, 11, vec![spawned]);
+        let (shown, _) = drawn(&mut talk);
+        for text in ["(mock/slow)", "1.2k\u{2191} 3\u{2193} \u{3a3}$0.004"] {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+    }
+
     /// Nobody sends a body again that did not change.
     #[test_case(12, 8, vec![user("eight"), user("nine")], 3 ; "earlier_items_came")]
     #[test_case(12, 10, vec![user("other")], 1 ; "something_above_changed")]
@@ -534,7 +735,7 @@ mod tests {
         let folded = draw(&mut talk);
         assert!(has(&folded, "true") && !has(&folded, LAST), "{folded:?}");
         let row = folded.iter().rposition(|row| !row.trim().is_empty());
-        assert_eq!(talk.click(row.unwrap() as u16, area), None);
+        assert_eq!(talk.click((0, row.unwrap() as u16), area), None);
         let opened = draw(&mut talk);
         assert!(has(&opened, LAST), "{opened:?}");
         // A plugin drew it after all.

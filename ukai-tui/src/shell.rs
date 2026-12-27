@@ -260,6 +260,7 @@ impl Shell {
                     name: NAMELESS.to_owned(),
                     needs_relay: false,
                     is_rich: true,
+                    has_milestones: true,
                     appearance: Raw::default(),
                     themes: Vec::new(),
                     own_menus: OWN_MENUS.map(str::to_owned).into(),

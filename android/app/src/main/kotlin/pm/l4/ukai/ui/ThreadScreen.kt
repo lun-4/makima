@@ -273,6 +273,8 @@ private fun ItemView(item: Item, thread: OpenThread, key: String, unfolded: Muta
             color = if (item.isError) colors.failed else colors.dim,
         )
         is Item.Tool -> Call(item, thread, isOpen, toggle)
+        // Only for a screen that draws what makima does.
+        is Item.Milestone -> Unit
     }
 }
 

@@ -40,7 +40,7 @@ That is all of it, with two pure helpers: `Ticket::find` for a camera or a field
 | `stored` | every slot that was saved, by name |
 | `text` | what the app was opened with: a ticket or a login code may be in it |
 | `is_served` | a daemon sent this page, so streams go straight to it |
-| `screen` | `name`, `needs_relay`, `is_rich` (draws styled lines and what plugins show), `appearance` |
+| `screen` | `name`, `needs_relay`, `is_rich` (draws styled lines and what plugins show), `has_milestones` (draws what happened to the conversation, as the TUIs do), `appearance` |
 
 | `Input` | |
 |---|---|

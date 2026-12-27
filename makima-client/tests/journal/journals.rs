@@ -338,6 +338,9 @@ fn shown(piece: &Piece) -> Value {
         }
         Piece::Note { text, .. } => json!(["note", text]),
         Piece::Call(call) => json!(["tool", call.id, call.name, call.input]),
+        Piece::Milestone(_) | Piece::Compaction(_) => {
+            unreachable!("only on a screen that has them")
+        }
     }
 }
 
@@ -403,7 +406,7 @@ fn random_journals_read_as_in_typescript() {
 #[test]
 fn a_screen_that_is_told_in_steps_has_everything() {
     for (number, records) in journals().iter().enumerate() {
-        let (mut journal, mut calls) = (Journal::default(), Calls::new(false));
+        let (mut journal, mut calls) = (Journal::default(), Calls::new(false, false));
         let (mut items, mut screen) = (Items::default(), Screen::default());
         let mut step = |items: &mut Items, journal: &Journal, calls: &mut Calls| {
             let mut parts = Vec::new();

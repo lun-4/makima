@@ -577,6 +577,7 @@ mod tests {
                     name: String::new(),
                     needs_relay: false,
                     is_rich: false,
+                    has_milestones: false,
                     themes: Vec::new(),
                     own_menus: Vec::new(),
                     appearance: Raw::default(),

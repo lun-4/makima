@@ -4,8 +4,9 @@
 
 pub use makima_client::view::{
     Agent, Answers, Ask, Attached, Choice, Dialog, DialogField, DialogKind, DialogOption, Draft,
-    Field, Item, Live, MOMENT, MadeCall, Question, QuestionOption, Queued, SessionLink,
-    SessionPart, Setup, Status, Surface, ThinkingChoice, ToolState, Waiting,
+    Field, Item, Live, MOMENT, MadeCall, Milestone, PlanChoice, PlanOffer, Question,
+    QuestionOption, Queued, SessionLink, SessionPart, Setup, Spent, Status, Surface,
+    ThinkingChoice, ToolState, Used, Waiting,
 };
 use serde::{Deserialize, Serialize};
 

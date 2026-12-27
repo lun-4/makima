@@ -16,9 +16,9 @@ use tempfile::NamedTempFile;
 use test_case::test_case;
 use ukai_core_host::view::{
     self, Answers, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft,
-    Fate, Item, Machine, MachineChoice, Model, NewThread, Notice, Place, Placement, Project,
-    ProjectCopy, Queued, Revocation, SessionLink, SessionPart, Setup, StartQuestion, Status,
-    ThinkingChoice, Thread, ThreadState, Waiting,
+    Fate, Item, Machine, MachineChoice, Model, NewThread, Notice, Place, Placement, PlanChoice,
+    PlanOffer, Project, ProjectCopy, Queued, Revocation, SessionLink, SessionPart, Setup,
+    StartQuestion, Status, ThinkingChoice, Thread, ThreadState, Waiting,
 };
 use ukai_core_host::{
     Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, QuestionId,
@@ -26,6 +26,7 @@ use ukai_core_host::{
 };
 use ukai_protocol::{CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo};
 
+use makima_ui::app::REWIND_WARNING;
 use makima_ui::components::keybindings::key;
 use makima_ui::theme::InMemoryThemesProvider;
 
@@ -565,6 +566,7 @@ fn ctrl_c_leaves_a_thread_that_cannot_be_stopped(link: SessionLink, leaves: bool
     screen.part(SessionPart::Status(Status {
         is_working,
         failure: None,
+        has_plan: false,
     }));
     screen.part(SessionPart::Link(link));
     screen.told();
@@ -585,6 +587,7 @@ fn ctrl_c_clears_the_message_then_stops_the_turn_and_then_leaves() {
         SessionPart::Status(Status {
             is_working,
             failure: None,
+            has_plan: false,
         })
     };
     screen.part(working(true));
@@ -787,6 +790,7 @@ fn dialog(kind: DialogKind, options: &[&str]) -> Dialog {
         field: None,
         options: options.collect(),
         is_waiting: false,
+        plan: None,
     }
 }
 
@@ -827,15 +831,16 @@ fn in_dialog(act: DialogAction) -> SessionAction {
     SessionAction::Dialog { id: DIALOG, act }
 }
 
-#[test_case(DialogKind::Rewind ; "above_everything")]
-#[test_case(DialogKind::Plan ; "below_the_conversation")]
-fn a_dialog_is_read_and_chosen_from(kind: DialogKind) {
+#[test_case(DialogKind::Login, "What now?", true ; "a_login")]
+#[test_case(DialogKind::Rewind, REWIND_WARNING, false ; "going_back_asks_as_makima_does")]
+fn a_dialog_is_read_and_chosen_from(kind: DialogKind, title: &str, has_text: bool) {
     let mut screen = opened();
     screen.part(SessionPart::Dialog(Some(dialog(kind, &["one", "other"]))));
     let shown = screen.draw(BIG).join("\n");
-    for text in ["What now?", "read this", "one", "other"] {
+    for text in [title, "one", "other"] {
         assert!(shown.contains(text), "{text}: {shown}");
     }
+    assert_eq!(shown.contains("read this"), has_text, "{shown}");
     screen.told();
     screen.key(KeyCode::Down);
     screen.key(KeyCode::Enter);
@@ -844,7 +849,91 @@ fn a_dialog_is_read_and_chosen_from(kind: DialogKind) {
     screen.key(KeyCode::Esc);
     assert_eq!(screen.told(), [in_dialog(DialogAction::Close)]);
     screen.part(SessionPart::Dialog(None));
-    assert!(!screen.text().contains("What now?"));
+    assert!(!screen.text().contains(title));
+}
+
+const PLAN_CHOICES: [PlanChoice; 6] = [
+    PlanChoice::Refine,
+    PlanChoice::Implement,
+    PlanChoice::Model,
+    PlanChoice::CurrentModel,
+    PlanChoice::Parallel,
+    PlanChoice::Edit,
+];
+
+fn plan_dialog(is_parallel: bool) -> SessionPart {
+    let staged = json!({ "provider": "mock", "id": "other" }).to_string();
+    let offer = PlanOffer {
+        choices: PLAN_CHOICES.to_vec(),
+        model: "mock/slow".to_owned(),
+        staged: serde_json::from_str(&staged).ok(),
+        is_parallel,
+    };
+    let labels = PLAN_CHOICES.map(|_| "of the core");
+    SessionPart::Dialog(Some(Dialog {
+        plan: Some(offer),
+        ..dialog(DialogKind::Plan, &labels)
+    }))
+}
+
+fn chosen(choice: PlanChoice) -> SessionAction {
+    let option = PLAN_CHOICES.iter().position(|it| *it == choice).unwrap() as u32;
+    in_dialog(DialogAction::Choose { option })
+}
+
+/// What its rows do is found by what the core offers and not by their place.
+#[test_case(0, KeyCode::Enter, in_dialog(DialogAction::Close) ; "refine")]
+#[test_case(1, KeyCode::Enter, chosen(PlanChoice::Implement) ; "implement")]
+#[test_case(2, KeyCode::Enter, chosen(PlanChoice::Model) ; "another_model")]
+#[test_case(3, KeyCode::Enter, chosen(PlanChoice::CurrentModel) ; "the_model_of_the_agent")]
+#[test_case(1, KeyCode::Char(' '), chosen(PlanChoice::Parallel) ; "in_parallel")]
+#[test_case(1, KeyCode::Esc, in_dialog(DialogAction::Close) ; "put_away")]
+fn a_plan_has_the_form_of_makima(downs: usize, pressed: KeyCode, expected: SessionAction) {
+    let mut screen = opened();
+    screen.part(plan_dialog(false));
+    let shown = screen.draw(BIG).join("\n");
+    for text in ["Plan complete", "Refine plan", "mock/other", "selected"] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    for text in ["Clear context", "of the core", "(parallel)"] {
+        assert!(!shown.contains(text), "{text}: {shown}");
+    }
+    screen.told();
+    for _ in 0..downs {
+        screen.key(KeyCode::Down);
+    }
+    screen.key(pressed);
+    assert_eq!(screen.told(), [expected]);
+}
+
+/// The core says how the plan stands, whatever the form did.
+#[test]
+fn the_form_of_a_plan_shows_what_the_core_says() {
+    let mut screen = opened();
+    screen.part(plan_dialog(false));
+    screen.key(KeyCode::Char(' '));
+    screen.part(plan_dialog(true));
+    assert!(screen.draw(BIG).join("\n").contains("(parallel)"));
+    screen.part(plan_dialog(false));
+    assert!(!screen.draw(BIG).join("\n").contains("(parallel)"));
+}
+
+#[test]
+fn a_plan_that_was_put_away_says_how_it_comes_back() {
+    let mut screen = opened();
+    let hint = format!("Plan {}", key::PLAN_TOGGLE.label);
+    for has_plan in [true, false] {
+        screen.part(SessionPart::Status(Status {
+            has_plan,
+            ..Status::default()
+        }));
+        assert_eq!(screen.text().contains(&hint), has_plan);
+        screen.told();
+        // A plugin has the same key.
+        let toggle = key::PLAN_TOGGLE.to_key_event();
+        screen.home.handle(Event::Key(toggle));
+        assert_eq!(screen.told(), [SessionAction::Plan]);
+    }
 }
 
 #[test]
@@ -1009,7 +1098,7 @@ fn an_enter_held_since_before_a_question_does_not_answer_it() {
 }
 
 fn plan_on_screen() -> SessionPart {
-    SessionPart::Dialog(Some(dialog(DialogKind::Plan, &["Refine", "Implement"])))
+    plan_dialog(false)
 }
 
 fn window(state: Option<Value>) -> SessionPart {
@@ -1259,6 +1348,7 @@ fn an_escape_that_closes_something_else_does_not_stop_the_agent() {
     screen.part(SessionPart::Status(Status {
         is_working,
         failure: None,
+        has_plan: false,
     }));
     let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
     screen.home.handle(Event::Key(search));
@@ -1281,6 +1371,7 @@ fn an_interrupt_stops_a_thread_first(is_working: bool, act: SessionAction, stops
     screen.part(SessionPart::Status(Status {
         is_working,
         failure: None,
+        has_plan: false,
     }));
     let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     screen.home.handle(Event::Key(interrupt));

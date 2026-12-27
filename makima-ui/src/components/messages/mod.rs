@@ -2424,10 +2424,10 @@ fn find_call<'a>(messages: &'a [DisplayMessage], id: &str) -> Option<&'a Display
 fn keep_drawn(known: DisplayMessage, now: &mut DisplayMessage) {
     now.render_snapshot = known.render_snapshot;
     now.render_header = known.render_header;
-    if known.tool_output.is_some() {
+    now.tool_output = now.tool_output.take().or(known.tool_output);
+    if now.tool_output.is_some() {
         truncate_to_header(&mut now.text);
     }
-    now.tool_output = known.tool_output;
     now.snapshot_theme_gen = known.snapshot_theme_gen;
     now.timestamp = now.timestamp.take().or(known.timestamp);
     let mut made = known.calls;

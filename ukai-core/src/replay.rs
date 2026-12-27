@@ -54,6 +54,7 @@ impl Replay {
                 name: "test".to_owned(),
                 needs_relay: false,
                 is_rich: true,
+                has_milestones: false,
                 appearance: Raw::default(),
                 themes: Vec::new(),
                 own_menus: Vec::new(),

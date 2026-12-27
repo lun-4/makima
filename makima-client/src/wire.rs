@@ -78,7 +78,12 @@ tagged! {
             ids: Vec<String> = default,
             messages: Vec<Message> = default,
         },
-        "fork" => Fork { agent: String, target: Option<String>, note_id: String },
+        "fork" => Fork {
+            agent: String,
+            target: Option<String>,
+            note_id: String,
+            note: String = default,
+        },
         "post" => Post { posted = "d": Posted },
         "state" => State { state = "d": StateRecord },
         // Of a makima from before calls had records of their own.
@@ -106,6 +111,7 @@ tagged! {
         "ended" => Ended {
             is_error: bool = default,
             annotation: Option<String>,
+            usage: Option<String>,
             output: Maybe<OutputLines> = default,
         },
     }
@@ -268,6 +274,8 @@ record! {
     pub(crate) struct Post {
         pub(crate) text: String,
         pub(crate) level: Option<String>,
+        /// Whom it is about.
+        pub(crate) agent: Option<String>,
     }
 }
 
@@ -431,6 +439,8 @@ record! {
         /// Requests to the model.
         pub(crate) num_turns: Option<u32>,
         pub(crate) context_size: Option<u32>,
+        /// Why it ended, unless it failed.
+        pub(crate) reason: Option<String>,
         /// Only of a turn that failed.
         pub(crate) failure: Option<TurnFailure>,
     }
@@ -444,9 +454,15 @@ record! {
 }
 
 impl TurnOutcome {
-    pub(crate) fn reason(&self) -> Option<&str> {
+    pub(crate) fn failure(&self) -> Option<&str> {
         let failure = self.failure.as_ref();
         failure.map(|failure| failure.user_message.as_str())
+    }
+
+    /// The other reasons are those of the machine.
+    pub(crate) fn was_stopped(&self) -> bool {
+        const BY_THE_USER: &str = "user";
+        self.reason.as_deref() == Some(BY_THE_USER)
     }
 
     /// Of a message that the user took out of the queue before its turn began. It says nothing of
@@ -499,7 +515,10 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Subagent {
         pub(crate) agent: String,
+        /// The call that started it.
+        pub(crate) call = "tool_call": String = default,
         pub(crate) name: String,
+        pub(crate) model: Option<ModelName>,
     }
 }
 
@@ -528,15 +547,20 @@ tagged! {
             answers: String = default,
         },
         "turn_complete" => AnswerDone {
+            usage: TokensUsed = default,
+            cost: Option<Raw>,
             context_size: Option<u32>,
             context_window: u32 = default,
         },
         "turn_outcome" => TurnDone { outcome: TurnOutcome },
-        "compaction_started" => Compacting,
+        // The calls of an answer are over.
+        "tool_results_submitted" => CallsDone,
+        "compaction_started" => Compacting { strategy: String, context_size: u32 },
         "compaction_done" => Compacted {
             status: String,
             error: Option<String>,
             context_size: Option<u32>,
+            summary: Option<String>,
         },
         "retry" => Retry { attempt: u32, message: String },
         "control_error" => Refused { message: String },
@@ -1038,9 +1062,23 @@ tagged! {
 }
 
 record! {
+    /// Of `makima_agent::actor`: what the model is told of an agent in the background.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Delivery {
+        pub(crate) kind: String,
+        pub(crate) agent = "agent_id": String,
+        pub(crate) label: Option<String>,
+        pub(crate) text: String,
+        /// A list of values.
+        pub(crate) output: Raw = default,
+    }
+}
+
+record! {
     /// Of `makima_protocol::plan::PlanContent`.
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct PlanText {
+        pub(crate) path: String,
         pub(crate) content: String,
     }
 }
@@ -1798,10 +1836,11 @@ mod tests {
     #[test_case(SessionEvent::ToolSnapshot { call: call(), snapshot: snapshot(), theme: None }, Happening::CallDrawn { id: CALL.to_owned(), snapshot: buffer() } ; "a_body")]
     #[test_case(SessionEvent::ToolDone(finished()), Happening::CallDone { id: CALL.to_owned(), is_error: true, annotation: Some(MESSAGE.to_owned()), run: Some(ToolRun { duration_us: 7 }), answers: "background".to_owned() } ; "a_call_that_ends")]
     #[test_case(SessionEvent::ToolBodyCleared { call: call() }, Happening::CallUndrawn { id: CALL.to_owned() } ; "a_body_that_goes")]
-    #[test_case(SessionEvent::CompactionStarted { strategy: NAME.to_owned(), context_size: 1, context_window: 2 }, Happening::Compacting ; "a_compaction")]
-    #[test_case(SessionEvent::CompactionDone { status: CompactionStatus::Failed, context_size: None, summary: None, error: Some(MESSAGE.to_owned()), cost: None, reported: true }, Happening::Compacted { status: "failed".to_owned(), error: Some(MESSAGE.to_owned()), context_size: None } ; "a_compaction_that_ends")]
+    #[test_case(SessionEvent::CompactionStarted { strategy: NAME.to_owned(), context_size: 1, context_window: 2 }, Happening::Compacting { strategy: NAME.to_owned(), context_size: 1 } ; "a_compaction")]
+    #[test_case(SessionEvent::CompactionDone { status: CompactionStatus::Failed, context_size: Some(3), summary: Some(NAME.to_owned()), error: Some(MESSAGE.to_owned()), cost: None, reported: true }, Happening::Compacted { status: "failed".to_owned(), error: Some(MESSAGE.to_owned()), context_size: Some(3), summary: Some(NAME.to_owned()) } ; "a_compaction_that_ends")]
     #[test_case(SessionEvent::Retry { attempt: 2, message: MESSAGE.to_owned(), delay_ms: 1 }, Happening::Retry { attempt: 2, message: MESSAGE.to_owned() } ; "a_retry")]
     #[test_case(SessionEvent::ControlError { message: MESSAGE.to_owned() }, Happening::Refused { message: MESSAGE.to_owned() } ; "a_refusal")]
+    #[test_case(SessionEvent::ToolResultsSubmitted { message: json!({}) }, Happening::CallsDone ; "calls_that_are_over")]
     #[test_case(SessionEvent::QueueSettled, Happening::Unknown ; "nothing_to_show")]
     fn events_are_read_as_written(event: SessionEvent, expected: Happening) {
         let written = SessionEventParams {
@@ -1885,7 +1924,7 @@ mod tests {
             tool_call: CALL.to_owned(),
             name: NAME.to_owned(),
             prompt: None,
-            model: None,
+            model: Some(ModelId::new(NODE, NAME)),
             settings: None,
         }
     }
@@ -1893,7 +1932,12 @@ mod tests {
     fn read_subagent() -> Subagent {
         Subagent {
             agent: AGENT.to_owned(),
+            call: CALL.to_owned(),
             name: NAME.to_owned(),
+            model: Some(ModelName {
+                provider: NODE.to_owned(),
+                id: NAME.to_owned(),
+            }),
         }
     }
 
@@ -2389,7 +2433,11 @@ mod tests {
             path: text(),
             content: text(),
         };
-        assert_read(&content, PlanText { content: text() });
+        let read = PlanText {
+            path: text(),
+            content: text(),
+        };
+        assert_read(&content, read);
         assert_read(&plan::Approved::Cancelled, Approval::Cancelled);
         let field = login::LoginPrompt::Input {
             prompt: text(),

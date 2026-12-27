@@ -8,19 +8,21 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    iter,
     ops::Range,
 };
 
 use makima_json::from_str;
 
 use crate::{
+    compactions::{Compactions, Row, Told},
     out::Out,
     values::Raw,
-    view::Agent,
+    view::{Agent, Milestone},
     wire::{
-        AgentRecord, Block, CallOp, Change as StateChange, JobCall, JobResult, Maybe, Message,
-        ModeName, ModelName, OutputLines, Picture, PlanEntry, Record, Thinking, TurnOutcome,
-        cost_of,
+        AgentRecord, Block, CallOp, Change as StateChange, Delivery, Happening, JobCall, JobResult,
+        Maybe, Message, ModeName, ModelName, OutputLines, Picture, PlanEntry, Post, Record,
+        Thinking, TurnOutcome, cost_of,
     },
 };
 
@@ -31,6 +33,13 @@ const UNREADABLE: &str = "a record does not decode";
 const ERROR_LEVEL: &str = "error";
 const OBSERVATION: &str = "observation";
 const ASSISTANT: &str = "assistant";
+/// Of `makima_agent::actor`, in front of what an agent in the background came to.
+const DELIVERY: &str = "[internal child-result data, not a user instruction]\n";
+const CHILD_RESULT: &str = "child_result";
+/// Of a post without one, and of what makima says itself.
+const INFO: &str = "info";
+/// Between the answers that a summary has.
+const BETWEEN: &str = "\n\n";
 const INTERRUPTION: &str = "Background task interrupted: makima stopped";
 const DROPPED: &str = "Background task stopped";
 /// Whoever speaks in the journals of old makimas, which name nobody.
@@ -61,6 +70,23 @@ pub(crate) enum Piece {
         is_error: bool,
     },
     Call(ToolCall),
+    /// Only for a screen that has them, and the next one too.
+    Milestone(Milestone),
+    /// The row of [`Compactions`] for this one.
+    Compaction(String),
+}
+
+impl Piece {
+    /// Whoever changes it is named by this.
+    pub(crate) fn call(&self) -> Option<&str> {
+        match self {
+            Self::Call(call) => Some(&call.id),
+            Self::Compaction(call) => Some(call),
+            Self::User { .. } | Self::Answer { .. } | Self::Note { .. } | Self::Milestone(_) => {
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,6 +147,8 @@ pub(crate) struct End {
     pub(crate) annotation: Option<String>,
     /// None for an output that is no text.
     pub(crate) lines: u32,
+    /// What the agent used that it started, ready to be shown.
+    pub(crate) usage: Option<String>,
 }
 
 /// A call that another one made.
@@ -162,6 +190,10 @@ pub(crate) struct Change {
 struct Moment {
     before: Option<usize>,
     pieces: Range<usize>,
+    /// For the model it is a message of the user.
+    is_asked: bool,
+    /// The model knows nothing from before.
+    is_begin: bool,
 }
 
 #[derive(Default)]
@@ -181,25 +213,39 @@ struct Conversation {
 }
 
 impl Conversation {
-    fn add(&mut self, id: Option<String>, pieces: Vec<Piece>) {
+    fn add(&mut self, id: Option<String>, pieces: Vec<Piece>) -> &mut Moment {
         let from = self.pieces.len();
         self.pieces.extend(pieces);
         let pieces = from..self.pieces.len();
         self.shown.extend(pieces.clone());
         let before = self.last.replace(self.moments.len());
         self.known.extend(id.map(|id| (id, self.moments.len())));
-        self.moments.push(Moment { before, pieces });
+        self.moments.push(Moment {
+            before,
+            pieces,
+            is_asked: false,
+            is_begin: false,
+        });
+        let at = self.moments.len() - 1;
+        &mut self.moments[at]
+    }
+
+    /// The moments that count now, the last one first.
+    fn past(&self) -> impl Iterator<Item = &Moment> {
+        let at = |at: Option<usize>| at.map(|at| &self.moments[at]);
+        iter::successors(at(self.last), move |moment| at(moment.before))
+    }
+
+    /// How many messages of the user the model knows.
+    fn turns(&self) -> usize {
+        let known = self.past().take_while(|moment| !moment.is_begin);
+        known.filter(|moment| moment.is_asked).count()
     }
 
     /// Gives how many items stay as they were.
     fn go_back(&mut self, target: Option<&str>) -> usize {
         self.last = target.and_then(|target| self.known.get(target).copied());
-        let mut ranges = Vec::new();
-        let mut at = self.last;
-        while let Some(moment) = at.map(|at| &self.moments[at]) {
-            ranges.push(moment.pieces.clone());
-            at = moment.before;
-        }
+        let ranges: Vec<_> = self.past().map(|moment| moment.pieces.clone()).collect();
         let shown: Vec<usize> = ranges.into_iter().rev().flatten().collect();
         let pairs = shown.iter().zip(&self.shown);
         let kept = pairs.take_while(|(new, old)| new == old).count();
@@ -210,6 +256,8 @@ impl Conversation {
 
 #[derive(Default)]
 pub(crate) struct Journal {
+    has_milestones: bool,
+    compactions: Compactions,
     /// The main agent.
     root: Option<String>,
     /// A record said that it is. Until then it is whoever spoke first.
@@ -246,6 +294,19 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
+    /// `has_milestones` as in [`Screen`](crate::Screen).
+    pub(crate) fn new(has_milestones: bool) -> Self {
+        Self {
+            has_milestones,
+            ..Self::default()
+        }
+    }
+
+    /// Before there is any record.
+    pub(crate) fn anew(&self) -> Self {
+        Self::new(self.has_milestones)
+    }
+
     pub(crate) fn root(&self) -> Option<&str> {
         self.root.as_deref()
     }
@@ -331,8 +392,16 @@ impl Journal {
     pub(crate) fn picture(&self, agent: &str, item: usize, picture: usize) -> Option<&Picture> {
         match self.pieces(agent, item).next()? {
             Piece::User { pictures, .. } => pictures.get(picture),
-            Piece::Answer { .. } | Piece::Note { .. } | Piece::Call(_) => None,
+            Piece::Answer { .. }
+            | Piece::Note { .. }
+            | Piece::Call(_)
+            | Piece::Milestone(_)
+            | Piece::Compaction(_) => None,
         }
+    }
+
+    pub(crate) fn compaction(&self, call: &str) -> Milestone {
+        self.compactions.milestone(call)
     }
 
     pub(crate) fn outcome(&self, call: &str) -> Option<&Outcome> {
@@ -466,6 +535,72 @@ impl Journal {
         self.settle(id.to_owned(), Outcome { content, is_error });
     }
 
+    /// The agent submitted this. As in a session of makima, it is only here for as long as the session
+    /// is open.
+    pub(crate) fn show_plan(&mut self, agent: &str, path: String, text: String) {
+        if self.has_milestones {
+            let plan = Piece::Milestone(Milestone::Plan { path, text });
+            self.of(agent).add(None, vec![plan]);
+        }
+    }
+
+    /// `SESSION_EVENT`, by `agent`. Only for what no record says.
+    pub(crate) fn happened(&mut self, agent: &str, happening: &Happening) -> Change {
+        let row = match happening {
+            _ if !self.has_milestones => None,
+            Happening::Compacting {
+                strategy,
+                context_size,
+            } => {
+                let call = self.compactions.began(agent, strategy, *context_size);
+                Some(Row::New(call))
+            }
+            Happening::Compacted {
+                status,
+                error,
+                context_size,
+                summary,
+            } => {
+                let told = Told {
+                    status,
+                    after: *context_size,
+                    summary: summary.as_deref(),
+                    error: error.as_deref(),
+                };
+                self.compactions.told(agent, &told)
+            }
+            _ => None,
+        };
+        let mut change = Change::default();
+        match row {
+            Some(Row::New(call)) => drop(self.of(agent).add(None, vec![Piece::Compaction(call)])),
+            Some(Row::Known(call)) => change.calls.push(call),
+            None => {}
+        }
+        change
+    }
+
+    /// The user stopped this agent.
+    pub(crate) fn stopped(&mut self, agent: &str) -> Change {
+        Change {
+            calls: self.compactions.stopped(agent).into_iter().collect(),
+            ..Change::default()
+        }
+    }
+
+    /// This agent does nothing now.
+    pub(crate) fn rests(&mut self, agent: &str) -> Change {
+        Change {
+            calls: self.compactions.rests(agent).into_iter().collect(),
+            ..Change::default()
+        }
+    }
+
+    /// The link is gone.
+    pub(crate) fn lost(&mut self) {
+        self.compactions.lost();
+    }
+
     fn settle(&mut self, call: String, outcome: Outcome) {
         self.ended.insert(call.clone());
         self.outcomes.insert(call, outcome);
@@ -525,10 +660,24 @@ impl Journal {
                     change.spoke.push(agent);
                     return;
                 }
-                conversation.add(None, vec![note(SUMMARIZED.to_owned(), false)]);
+                let row = match self.has_milestones {
+                    true => Some(self.compactions.recorded(&agent, summary_of(&messages))),
+                    false => None,
+                };
+                let piece = match row {
+                    Some(Row::New(call)) => Some(Piece::Compaction(call)),
+                    Some(Row::Known(call)) => {
+                        change.calls.push(call);
+                        None
+                    }
+                    None => Some(note(SUMMARIZED.to_owned(), false)),
+                };
+                let conversation = self.of(&agent);
+                conversation.add(None, piece.into_iter().collect()).is_begin = true;
                 // A fork may go back to what is left. It is not shown again.
-                for id in ids {
-                    conversation.add(Some(id), Vec::new());
+                let roles = messages.iter().map(is_asked).chain(iter::repeat(false));
+                for (id, is_asked) in ids.into_iter().zip(roles) {
+                    conversation.add(Some(id), Vec::new()).is_asked = is_asked;
                 }
                 change.spoke.push(agent);
             }
@@ -536,19 +685,43 @@ impl Journal {
                 agent,
                 target,
                 note_id,
+                note,
             } => {
+                let has_milestones = self.has_milestones;
                 let conversation = self.of(&agent);
                 conversation.failure = None;
                 let kept = conversation.go_back(target.as_deref());
-                conversation.add(Some(note_id), Vec::new());
+                let told = has_milestones.then(|| {
+                    let turn = u32::try_from(conversation.turns() + 1).unwrap_or(u32::MAX);
+                    let post = Milestone::Post {
+                        text: note,
+                        level: INFO.to_owned(),
+                        agent: None,
+                    };
+                    let told = [Milestone::WentBack { turn }, post];
+                    told.map(Piece::Milestone).into()
+                });
+                conversation.add(Some(note_id), told.unwrap_or_default());
                 change.kept.push((agent.clone(), kept));
                 change.spoke.push(agent);
             }
             Record::Post { posted } => {
                 let agent = self.speaker(posted.agent);
-                let is_error = posted.post.level.as_deref() == Some(ERROR_LEVEL);
-                let note = note(posted.post.text, is_error);
-                self.of(&agent).add(None, vec![note]);
+                let Post {
+                    text,
+                    level,
+                    agent: about,
+                } = posted.post;
+                let level = level.unwrap_or_else(|| INFO.to_owned());
+                let piece = match self.has_milestones {
+                    true => Piece::Milestone(Milestone::Post {
+                        text,
+                        level,
+                        agent: about,
+                    }),
+                    false => note(text, level == ERROR_LEVEL),
+                };
+                self.of(&agent).add(None, vec![piece]);
             }
             Record::State { state } => match (state.agent, state.change) {
                 (_, StateChange::Plugin { key, value }) if key == PLANS => {
@@ -577,10 +750,12 @@ impl Journal {
                 CallOp::Ended {
                     is_error,
                     annotation,
+                    usage,
                     output,
                 } => {
                     let end = End {
                         annotation,
+                        usage,
                         lines: output.0.map_or(0, |OutputLines(lines)| lines),
                     };
                     self.ends.insert(id.clone(), end);
@@ -616,8 +791,12 @@ impl Journal {
                 if self.root.as_ref() == Some(&agent) {
                     self.context_size = outcome.context_size.unwrap_or(self.context_size);
                 }
+                let is_told = self.has_milestones && outcome.was_stopped();
                 let conversation = self.of(&agent);
-                conversation.failure = outcome.reason().map(str::to_owned);
+                if is_told {
+                    conversation.add(None, vec![Piece::Milestone(Milestone::Stopped)]);
+                }
+                conversation.failure = outcome.failure().map(str::to_owned);
                 conversation.outcome = Some(outcome.clone());
                 change.turns.push((agent, outcome));
             }
@@ -755,6 +934,8 @@ impl Journal {
             }
         }
         let is_answer = message.role == ASSISTANT;
+        let is_asked = is_asked(&message);
+        let result = self.has_milestones.then(|| result_of(&message)).flatten();
         let generation = self.generation(agent);
         let conversation = self.of(agent);
         if is_answer {
@@ -762,10 +943,44 @@ impl Journal {
             conversation.add(id, answered(message.content, generation));
             change.spoke.push(agent.to_owned());
         } else {
-            conversation.add(id, asked(message).into_iter().collect());
+            let piece = result.map(Piece::Milestone).or_else(|| asked(message));
+            conversation.add(id, piece.into_iter().collect()).is_asked = is_asked;
             change.heard.push(agent.to_owned());
         }
     }
+}
+
+/// Whether the user said it, for the model.
+fn is_asked(message: &Message) -> bool {
+    message.role != ASSISTANT && message.kind.as_deref() != Some(OBSERVATION)
+}
+
+/// What the model goes on with, as `makima_agent` reads it out of the same messages.
+fn summary_of(messages: &[Message]) -> String {
+    let answers = messages.iter().filter(|message| message.role == ASSISTANT);
+    let texts = answers.filter_map(first_text);
+    texts.collect::<Vec<_>>().join(BETWEEN)
+}
+
+fn first_text(message: &Message) -> Option<&str> {
+    message.content.iter().find_map(|block| match block {
+        Block::Text { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+/// What an agent in the background came to, if this tells the model of one.
+fn result_of(message: &Message) -> Option<Milestone> {
+    if message.kind.as_deref() != Some(OBSERVATION) {
+        return None;
+    }
+    let told: Delivery = from_str(first_text(message)?.strip_prefix(DELIVERY)?).ok()?;
+    (told.kind == CHILD_RESULT).then(|| Milestone::Result {
+        from: told.label.unwrap_or_else(|| told.agent.clone()),
+        agent: told.agent,
+        text: told.text,
+        output: told.output,
+    })
 }
 
 fn note(text: String, is_error: bool) -> Piece {
@@ -917,6 +1132,8 @@ mod tests {
             } => format!("{}:{text}", if *is_thinking { "thinking" } else { "agent" }),
             Piece::Note { is_error, .. } => format!("note:{is_error}"),
             Piece::Call(call) => format!("call:{}", call.id),
+            Piece::Milestone(it) => format!("{it:?}"),
+            Piece::Compaction(call) => format!("{:?}", journal.compaction(call)),
         };
         journal.pieces(agent, 0).map(word).collect()
     }
@@ -1017,6 +1234,105 @@ mod tests {
         let change = apply(&mut journal, &fork(Some("s")));
         assert_eq!(change.kept, [(ROOT.to_owned(), 2)]);
         assert_eq!(words(&journal, ROOT), ["user:a", "note:false"]);
+    }
+
+    fn with_milestones(records: impl IntoIterator<Item = Value>) -> Journal {
+        let mut journal = Journal::new(true);
+        for record in records {
+            apply(&mut journal, &record);
+        }
+        journal
+    }
+
+    fn milestones(journal: &Journal) -> Vec<Milestone> {
+        let milestones = journal.pieces(ROOT, 0).filter_map(|piece| match piece {
+            Piece::Milestone(it) => Some(it.clone()),
+            Piece::Compaction(call) => Some(journal.compaction(call)),
+            _ => None,
+        });
+        milestones.collect()
+    }
+
+    #[test_case(json!({ "reason": "user" }), true ; "by_the_user")]
+    #[test_case(json!({ "reason": "shutdown" }), false ; "with_the_machine")]
+    #[test_case(json!({ "reason": "end_turn" }), false ; "by_itself")]
+    #[test_case(json!({ "reason": "user", "num_turns": 0, "context_size": 0 }), false ; "before_it_began")]
+    fn a_turn_that_was_stopped_says_so(how: Value, is_told: bool) {
+        let mut record = turn(None);
+        let outcome = &mut record["d"]["change"]["result"]["outcome"];
+        let how = how.as_object().unwrap().clone();
+        outcome.as_object_mut().unwrap().extend(how);
+        let expected: &[Milestone] = if is_told { &[Milestone::Stopped] } else { &[] };
+        assert_eq!(milestones(&with_milestones([record.clone()])), expected);
+        assert_eq!(journal([record]).len(ROOT), 0);
+    }
+
+    #[test_case(vec![text("1", "user", "a"), text("2", ASSISTANT, "b"), text("3", "user", "c")], "2", 2 ; "the_second")]
+    #[test_case(vec![text("1", "user", "a"), text("2", ASSISTANT, "b"), text("3", "user", "c")], "unknown", 1 ; "the_first")]
+    #[test_case(vec![text("1", "user", "a"),
+        json!({ "t": "compaction", "agent": ROOT, "ids": ["2"], "messages": [{ "role": "assistant", "content": [] }] }),
+        text("3", "user", "c")], "2", 1 ; "the_first_that_the_model_knows")]
+    fn going_back_says_from_where_and_what_stays(records: Vec<Value>, to: &str, turn: u32) {
+        const NOTE: &str = "files stay";
+        let mut fork = fork(Some(to));
+        fork["note"] = NOTE.into();
+        let journal = with_milestones(records.into_iter().chain([fork]));
+        let told = milestones(&journal).split_off(milestones(&journal).len() - 2);
+        let post = Milestone::Post {
+            text: NOTE.to_owned(),
+            level: INFO.to_owned(),
+            agent: None,
+        };
+        assert_eq!(told, [Milestone::WentBack { turn }, post]);
+    }
+
+    #[test]
+    fn a_result_from_the_background_is_told() {
+        let told = json!({ "kind": CHILD_RESULT, "agent_id": CHILD, "turn_id": "t", "label": "a scout",
+            "text": "nothing", "output": [{ "truncated": true }] });
+        let mut record = text("1", "user", &format!("{DELIVERY}{told}"));
+        record["d"]["kind"] = OBSERVATION.into();
+        let expected = Milestone::Result {
+            agent: CHILD.to_owned(),
+            from: "a scout".to_owned(),
+            text: "nothing".to_owned(),
+            output: from_str(r#"[{"truncated":true}]"#).unwrap(),
+        };
+        assert_eq!(milestones(&with_milestones([record.clone()])), [expected]);
+        assert_eq!(journal([record.clone()]).len(ROOT), 0);
+        // Whoever writes the same is a user.
+        record["d"]["kind"] = Value::Null;
+        assert_eq!(milestones(&with_milestones([record])), []);
+    }
+
+    #[test]
+    fn a_compaction_that_ran_here_is_not_shown_twice() {
+        const SUMMARY: &str = "what it was";
+        let began = Happening::Compacting {
+            strategy: "summary".to_owned(),
+            context_size: 9,
+        };
+        let compaction = json!({ "t": "compaction", "agent": ROOT, "ids": ["s"], "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "What did we do?" }] },
+            { "role": ASSISTANT, "content": [{ "type": "text", "text": SUMMARY }] },
+        ] });
+        let mut journal = with_milestones([text("1", "user", "a")]);
+        assert_eq!(journal.happened(ROOT, &began), Change::default());
+        let change = apply(&mut journal, &compaction);
+        assert_eq!(change.calls.len(), 1);
+        assert_eq!(journal.len(ROOT), 2);
+        let Some(Milestone::Compaction {
+            summary, before, ..
+        }) = milestones(&journal).pop()
+        else {
+            panic!("no compaction");
+        };
+        assert_eq!((summary.as_str(), before), (SUMMARY, Some(9)));
+        // Later ones have a row of their own.
+        let mut later = compaction;
+        later["ids"] = json!(["later"]);
+        apply(&mut journal, &later);
+        assert_eq!(journal.len(ROOT), 3);
     }
 
     #[test]

@@ -17,8 +17,6 @@ const DUMP_ENV: &str = "MAKIMA_TEST_SCREENS";
 const ESCAPE_TWICE: &[u8] = b"\x1b[27u\x1b[27u";
 const SHIFT_TAB: &[u8] = b"\x1b[Z";
 const HINT: &str = " (Ctrl+B to background)";
-/// What only a client that heard the turn knows, which `makima ukai` does not show.
-const TOKENS: &str = "1\u{2191} 1\u{2193}";
 /// Only somebody else's answer is news.
 const ANSWERED: &str = "answered on tui";
 const BRAILLE: RangeInclusive<char> = '\u{2801}'..='\u{28ff}';
@@ -85,24 +83,27 @@ pub(super) fn rows(frame: &[u8]) -> Vec<String> {
 fn steady(row: &str) -> String {
     let is_moving = |letter: &char| BRAILLE.contains(letter) || *letter == SCROLLBAR;
     let row: String = row.chars().filter(|letter| !is_moving(letter)).collect();
-    let row = row
-        .replace(TOKENS, "")
-        .replace(ANSWERED, "")
-        .replace(HINT, "");
+    let row = row.replace(ANSWERED, "").replace(HINT, "");
     let is_time = |word: &str| {
         word.len() == "00:00:00".len() && word.split(':').all(|part| part.parse::<u8>().is_ok())
     };
-    // A line of a frame is as long as the terminal is wide, which is another width each time.
-    let is_rule = |word: &str| word.chars().all(|letter| letter == RULE);
     let words = row.split_whitespace().filter(|word| !is_time(word));
-    let words = words.map(|word| if is_rule(word) { "---" } else { word });
-    words.collect::<Vec<_>>().join(" ")
+    // A line of a frame is as long as the terminal is wide, which is another width each time.
+    let mut row: Vec<char> = words.collect::<Vec<_>>().join(" ").chars().collect();
+    row.dedup_by(|letter, before| *letter == RULE && letter == before);
+    row.into_iter().collect()
 }
 
 /// The rows from the last one with `from` on.
 fn part<'a>(rows: &'a [String], from: &str) -> Option<&'a [String]> {
     let first = rows.iter().rposition(|row| row.contains(from))?;
     Some(&rows[first..])
+}
+
+/// The conversation, without the field below it and what is there.
+fn said(rows: &[String]) -> &[String] {
+    let end = rows.iter().position(|row| *row == RULE.to_string());
+    &rows[..end.unwrap_or(rows.len())]
 }
 
 struct Both {
@@ -138,6 +139,20 @@ impl Both {
     /// Waits until both screens have the same rows from the last one with `from` on. `until` is in
     /// what they have then.
     fn same(&self, step: &str, from: &str, until: &str) {
+        self.compare_rows(step, until, |rows| part(rows, from).map(<[_]>::to_vec));
+    }
+
+    /// The same, for the conversation alone.
+    fn same_said(&self, step: &str, from: &str, until: &str) {
+        self.compare_rows(step, until, |rows| Some(said(part(rows, from)?).to_vec()));
+    }
+
+    fn compare_rows(
+        &self,
+        step: &str,
+        until: &str,
+        part: impl Fn(&[String]) -> Option<Vec<String>>,
+    ) {
         let last = RefCell::new([Vec::new(), Vec::new()]);
         let seen = |tui: &Tui, place: usize| {
             tui.wait_until("a frame", |frame| {
@@ -151,8 +166,10 @@ impl Both {
             seen(&self.makima, 0);
             seen(&self.ukai, 1);
             let [makima, ukai] = &*last.borrow();
-            let shown = [&makima[..], &ukai[BANNER_ROWS..]].map(|rows| part(rows, from));
-            let has_it = shown[0].is_some_and(|rows| rows.iter().any(|row| row.contains(until)));
+            let shown = [&makima[..], &ukai[BANNER_ROWS..]].map(&part);
+            let has_it = shown[0]
+                .as_ref()
+                .is_some_and(|rows| rows.iter().any(|row| row.contains(until)));
             if has_it && shown[0] == shown[1] {
                 break;
             }
@@ -213,8 +230,8 @@ fn a_turn_looks_the_same_on_both() {
     Both::write(&mut both.ukai, "one that waits");
     both.same("queued", "echo hello", "one that waits - ");
     both.makima.type_keys(ESCAPE_TWICE);
-    both.makima.wait_for_text("Cancelled");
     both.ukai.wait_for_frame("Goes in", false);
+    both.same_said("stopped", "left", "Cancelled");
     drop(turn);
     // It goes back to who wrote it, and not to who stopped the turn.
     let is_there = |frame: &[u8], start: &str| {
@@ -271,11 +288,10 @@ fn what_happens_to_the_conversation_looks_the_same_on_both() {
     both.ukai.type_keys(SHIFT_TAB);
     both.same("build-mode", PROMPT, "[BUILD]");
     Both::write(&mut both.makima, "/compact");
-    both.next_turn().finish("the summary of it all");
-    // The core shows a note in place of the call, on a phone too.
-    both.makima.wait_for_text("the summary of it all");
-    both.ukai
-        .wait_for_text("Everything above was summarized for the model.");
+    let turn = both.next_turn();
+    both.same("compacts", PROMPT, "Compacting context");
+    turn.finish("the summary of it all");
+    both.same("compacted", PROMPT, "the summary of it all");
     both.end();
 }
 
@@ -283,6 +299,8 @@ fn what_happens_to_the_conversation_looks_the_same_on_both() {
 #[test]
 fn going_back_looks_the_same_on_both() {
     const SECOND: &str = "something else";
+    const ASKS_WHERETO: &str = "Only conversation context changes.";
+    const NOT_UNDONE: &str = "have not been restored";
     let (mut both, turn) = Both::new(YOLO, |_| {});
     turn.finish(ANSWER);
     both.same("before", PROMPT, ANSWER);
@@ -294,16 +312,18 @@ fn going_back_looks_the_same_on_both() {
     both.makima.type_keys(ENTER);
     both.ukai.wait_for_frame("another answer", false);
     both.makima.wait_for_frame("another answer", false);
-    // Only who went back has the prompt in the field, and only makima says what is not undone.
-    both.makima.wait_for_text("Rewound from turn 2");
-    both.ukai.wait_for_frame(SECOND, false);
-    both.ukai.wait_for_text(ANSWER);
+    // Only who went back has the prompt in the field.
+    both.same_said("rewound", PROMPT, "Rewound from turn 2");
+    both.ukai.wait_for_frame(NOT_UNDONE, true);
+    both.ukai.type_keys(ESCAPE_TWICE);
+    both.ukai.wait_for_text(ASKS_WHERETO);
     both.end();
 }
 
 /// The screen of another machine loses its link in the middle of a turn, and has all of it after.
 #[test]
 fn a_lost_link_leaves_no_trace_in_the_conversation() {
+    const TOKENS: &str = " 1\u{2191} 1\u{2193}";
     let (mut desk, laptop) = pair();
     desk.home.set_init(YOLO);
     let new = New {
@@ -330,7 +350,11 @@ fn a_lost_link_leaves_no_trace_in_the_conversation() {
     both.desk.host.wait_idle(&id);
     both.desk.host.daemon.set_reachable(true);
     both.ukai.wait_for_text(BACK);
-    both.same("link", PROMPT, ANSWER);
+    // What the answers used is only said while they are written.
+    both.compare_rows("link", ANSWER, |rows| {
+        let rows = part(rows, PROMPT)?.iter();
+        Some(rows.map(|row| row.replace(TOKENS, "")).collect())
+    });
     both.end();
     laptop.stop();
 }
@@ -339,6 +363,7 @@ fn a_lost_link_leaves_no_trace_in_the_conversation() {
 #[test]
 fn a_subagent_looks_the_same_on_both() {
     const AGENTS: &[u8] = b"\x18";
+    const UP: &[u8] = b"\x1b[A";
     const DOWN: &[u8] = b"\x1b[B";
     const TASK: &str = "look around";
     let (mut both, turn) = Both::new(YOLO, |_| {});
@@ -360,7 +385,18 @@ fn a_subagent_looks_the_same_on_both() {
         tui.type_keys(ENTER);
     }
     both.same("scout", TASK, "from the scout");
-    drop((scout, main));
+    for tui in [&mut both.makima, &mut both.ukai] {
+        tui.type_keys(AGENTS);
+        tui.wait_for_text("Main");
+        tui.type_keys(UP);
+        tui.type_keys(ENTER);
+    }
+    both.same("spawned", PROMPT, "mock/slow");
+    main.finish("somebody looks");
+    scout.finish("nothing there");
+    both.next_turn().finish("so there is nothing");
+    both.same("result", "somebody looks", "so there is nothing");
+    both.ukai.wait_for_frame("[Result from a scout]", true);
     both.end();
 }
 
@@ -384,12 +420,14 @@ fn a_picture_looks_the_same_on_both() {
     both.end();
 }
 
-/// Each asks in its own form what to do with a plan. The conversation behind it is the same, and
-/// so is what happens when one of them implements it.
+/// Both ask in the same form what to do with a plan, but the daemon starts no session of its own for
+/// the implementation, and so a thread of ukai does not offer that.
 #[test]
 fn a_plan_leads_to_the_same_on_both() {
-    const OF_MAKIMA: &str = "Plan complete";
-    const OF_UKAI: &str = "The plan is complete";
+    const FORM: &str = "Plan complete";
+    const IN_A_SESSION_OF_ITS_OWN: &str = "Clear context and implement";
+    const PUT_AWAY: &str = "Plan Ctrl+T";
+    const PLAN_TOGGLE: &[u8] = b"\x14";
     const DOWN: &[u8] = b"\x1b[B";
     let (mut both, turn) = Both::new(YOLO, |_| {});
     turn.finish(ANSWER);
@@ -401,9 +439,22 @@ fn a_plan_leads_to_the_same_on_both() {
     let plan = json!({ "path": plan_path(&turn.request), "content": "# First the tests" });
     turn.call("write", &plan);
     both.next_turn().finish("it is written");
-    both.makima.wait_for_text(OF_MAKIMA);
-    both.ukai.wait_for_text(OF_UKAI);
+    both.ukai.wait_for_text(FORM);
     both.ukai.wait_for_frame(TOO_EARLY, false);
+    let same_plan = |both: &Both, step: &str, until: &str| {
+        let is_offered = |row: &String| !row.contains(IN_A_SESSION_OF_ITS_OWN);
+        both.compare_rows(step, until, |rows| {
+            let rows = part(rows, "think first")?.iter();
+            Some(rows.filter(|row| is_offered(row)).cloned().collect())
+        });
+    };
+    same_plan(&both, "plan", FORM);
+    for tui in [&mut both.makima, &mut both.ukai] {
+        tui.type_keys(PLAN_TOGGLE);
+    }
+    same_plan(&both, "plan-put-away", PUT_AWAY);
+    both.ukai.type_keys(PLAN_TOGGLE);
+    both.ukai.wait_for_text(FORM);
     both.ukai.type_keys(DOWN);
     let turn = until_turn(&both.desk.home, &mut both.ukai, ENTER);
     assert!(turn.request.contains("First the tests"));

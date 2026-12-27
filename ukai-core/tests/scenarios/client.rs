@@ -56,6 +56,7 @@ impl Client {
     pub fn new(scenario: &Value, welcome: Value, is_told: bool) -> Self {
         let mut start = Replay::start("");
         start.is_served = scenario["over"] != "net";
+        start.screen.has_milestones = scenario["milestones"] == true;
         if let Some(stored) = scenario.get("stored") {
             start.stored.insert(SLOT.to_owned(), slot(stored));
         }

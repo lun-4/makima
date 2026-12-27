@@ -11,7 +11,7 @@ use crate::{
     calls::Calls,
     connection::Call,
     journal::{Change, Journal, Piece},
-    view::{Item, SessionPart},
+    view::{Item, Milestone, SessionPart},
     writers::{Writer, Writers},
 };
 
@@ -176,7 +176,7 @@ impl Items {
         let shown = pieces.take(self.told - self.first);
         let ids = shown.filter_map(|piece| match piece {
             Piece::Call(call) => Some(call.id.clone()),
-            Piece::User { .. } | Piece::Answer { .. } | Piece::Note { .. } => None,
+            _ => None,
         });
         calls.ask_headers(session, ids)
     }
@@ -257,16 +257,15 @@ impl Items {
         let pieces = journal.pieces(agent, self.first);
         for (at, piece) in (self.first..self.told).zip(pieces) {
             let writer = writer_of(agent, piece).filter(|writer| renamed.contains(writer));
-            let call = match piece {
-                Piece::Call(call) if changed.contains(&call.id) => Some(call),
-                _ if writer.is_some() => None,
-                _ => continue,
-            };
+            let call = piece.call().filter(|call| changed.contains(*call));
+            if call.is_none() && writer.is_none() {
+                continue;
+            }
             let item = self.item(journal, calls, agent, piece);
             if !room.takes(&item) {
                 self.renamed.extend(writer);
                 if let Some(call) = call {
-                    calls.put_off(&call.id);
+                    calls.put_off(call);
                 }
                 continue;
             }
@@ -311,7 +310,7 @@ fn writer_of(agent: &str, piece: &Piece) -> Option<Writer> {
             is_thinking: *is_thinking,
             generation: (*generation)?,
         }),
-        Piece::User { .. } | Piece::Note { .. } | Piece::Call(_) => None,
+        _ => None,
     }
 }
 
@@ -340,6 +339,12 @@ fn size(item: &Item) -> usize {
             let made = made.iter().map(|made| made.call.len() + made.header.len());
             header.len() + lines + made.sum::<usize>()
         }
+        Item::Milestone(milestone) => match milestone {
+            Milestone::Stopped | Milestone::WentBack { .. } => 0,
+            Milestone::Compaction { summary, .. } => summary.len(),
+            Milestone::Result { text, output, .. } => text.len() + output.text().len(),
+            Milestone::Post { text, .. } | Milestone::Plan { text, .. } => text.len(),
+        },
     }
 }
 
@@ -395,7 +400,7 @@ pub(crate) mod tests {
         fn new(records: impl IntoIterator<Item = Value>) -> Self {
             let mut session = Self {
                 journal: Journal::default(),
-                calls: Calls::new(false),
+                calls: Calls::new(false, false),
                 items: Items::default(),
                 screen: Screen::default(),
             };

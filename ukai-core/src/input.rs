@@ -39,6 +39,10 @@ pub struct Screen {
     pub needs_relay: bool,
     /// It draws styled lines and what plugins show. Otherwise the core refuses those for it.
     pub is_rich: bool,
+    /// It draws a [`Milestone`](crate::view::Milestone), and what was
+    /// [spent](crate::view::Spent) on a call.
+    #[serde(default)]
+    pub has_milestones: bool,
     /// How tool output is drawn, in the shape of `makima_protocol::tool::Appearance`.
     pub appearance: Raw,
     /// The names of its themes, if the user can choose one.
@@ -55,6 +59,7 @@ impl Screen {
     pub(crate) fn of_session(&self) -> client::Screen {
         client::Screen {
             is_rich: self.is_rich,
+            has_milestones: self.has_milestones,
             appearance: self.appearance.clone(),
             themes: self.themes.clone(),
             own_menus: self.own_menus.clone(),

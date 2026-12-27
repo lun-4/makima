@@ -227,6 +227,7 @@ impl Setups {
             Happening::AnswerDone {
                 context_size,
                 context_window,
+                ..
             } => {
                 self.windows.insert(agent.to_owned(), *context_window);
                 context_size

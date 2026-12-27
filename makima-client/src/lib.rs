@@ -17,6 +17,7 @@ mod attention;
 mod buffer;
 mod calls;
 mod commands;
+mod compactions;
 mod composer;
 mod connection;
 mod dialogs;

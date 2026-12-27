@@ -20,8 +20,11 @@ use crate::{
     connection::Call,
     journal::{Change, Journal, Made, Piece, ToolCall},
     values::Raw,
-    view::{Item, MadeCall, SessionPart, ToolState},
-    wire::{Body, Buffer, BufferNews, Happening, Headers, Maybe, ToolRun},
+    view::{Item, MadeCall, SessionPart, Spent, ToolState, Used},
+    wire::{
+        Body, Buffer, BufferNews, Happening, Headers, Maybe, ModelName, Subagent, TokensUsed,
+        ToolRun,
+    },
 };
 
 const SHOWN_LINES: usize = 5;
@@ -50,6 +53,7 @@ struct Seen {
     has_failed: Option<bool>,
     duration_ms: Option<u64>,
     is_header_asked: bool,
+    spent: Spent,
 }
 
 /// A call whose whole body is on screen.
@@ -74,8 +78,21 @@ enum Refused {
     ForGood,
 }
 
+/// An agent that a call started.
+struct Started {
+    by: String,
+    /// All that it cost since the session is open, as in [`Used`].
+    cost: Option<u64>,
+}
+
 pub(crate) struct Calls {
     is_rich: bool,
+    /// What was spent on calls is told.
+    has_milestones: bool,
+    /// By agent.
+    started: BTreeMap<String, Started>,
+    /// What the last answer of an agent used, until its calls are over.
+    used: BTreeMap<String, Used>,
     seen: BTreeMap<String, Seen>,
     looked: BTreeMap<String, Looked>,
     /// Commands of the user, of which the worker draws nothing.
@@ -128,10 +145,13 @@ struct ClickParams<'a> {
 }
 
 impl Calls {
-    /// `is_rich` as in [`Screen`](crate::Screen).
-    pub(crate) fn new(is_rich: bool) -> Self {
+    /// Both as in [`Screen`](crate::Screen).
+    pub(crate) fn new(is_rich: bool, has_milestones: bool) -> Self {
         Self {
             is_rich,
+            has_milestones,
+            started: BTreeMap::new(),
+            used: BTreeMap::new(),
             seen: BTreeMap::new(),
             looked: BTreeMap::new(),
             shells: BTreeSet::new(),
@@ -166,9 +186,69 @@ impl Calls {
         self.seen.entry(call).or_default()
     }
 
-    /// `SESSION_EVENT`.
-    pub(crate) fn happened(&mut self, journal: &mut Journal, happening: Happening) {
+    /// An agent is described, and with it the call that started it.
+    pub(crate) fn described(&mut self, subagent: &Subagent) {
+        let is_new = !self.started.contains_key(&subagent.agent);
+        if !self.has_milestones || !is_new || subagent.call.is_empty() {
+            return;
+        }
+        let started = Started {
+            by: subagent.call.clone(),
+            cost: None,
+        };
+        self.started.insert(subagent.agent.clone(), started);
+        if let Some(ModelName { provider, id }) = &subagent.model {
+            self.seen(subagent.call.clone()).spent.model = Some(format!("{provider}/{id}"));
+        }
+    }
+
+    /// An answer is there. What it used is told with the last call of its agent, and all that an agent
+    /// used with the call that started it.
+    fn answered(&mut self, agent: &str, used: TokensUsed, cost: Option<u64>) {
+        let input = used.input + used.cache_creation + used.cache_read;
+        let count = |tokens| u32::try_from(tokens).unwrap_or(u32::MAX);
+        let used = Used {
+            input: count(input),
+            output: count(used.output),
+            cost,
+            is_total: false,
+        };
+        self.used.insert(agent.to_owned(), used);
+        if let Some(started) = self.started.get_mut(agent) {
+            let costs = started.cost.into_iter().chain(cost);
+            started.cost = costs.reduce(u64::saturating_add);
+            let used = Used {
+                cost: started.cost,
+                is_total: true,
+                ..used
+            };
+            let by = started.by.clone();
+            self.seen(by).spent.used = Some(used);
+        }
+    }
+
+    /// The calls of the last answer are over.
+    fn are_over(&mut self, journal: &Journal, agent: &str) {
+        let last = journal
+            .pieces(agent, 0)
+            .rev()
+            .find_map(|piece| match piece {
+                Piece::Call(call) => Some(call.id.clone()),
+                _ => None,
+            });
+        if let Some((call, used)) = last.zip(self.used.remove(agent)) {
+            self.seen(call).spent.used.get_or_insert(used);
+        }
+    }
+
+    /// `SESSION_EVENT`, by `agent`.
+    pub(crate) fn happened(&mut self, journal: &mut Journal, agent: &str, happening: Happening) {
         match happening {
+            Happening::AnswerDone { usage, cost, .. } if self.has_milestones => {
+                let cost = cost.and_then(|cost| micros(cost.text()));
+                self.answered(agent, usage, cost);
+            }
+            Happening::CallsDone if self.has_milestones => self.are_over(journal, agent),
             Happening::CallStarted {
                 id,
                 summary,
@@ -439,7 +519,18 @@ impl Calls {
                 is_error: *is_error,
             },
             Piece::Call(call) => self.call(journal, call),
+            Piece::Milestone(milestone) => Item::Milestone(milestone.clone()),
+            Piece::Compaction(call) => Item::Milestone(journal.compaction(call)),
         }
+    }
+
+    fn spent(&self, journal: &Journal, call: &str) -> Option<Spent> {
+        let spent = self.seen.get(call).map(|seen| seen.spent.clone());
+        let mut spent = spent.unwrap_or_default();
+        if spent.used.is_none() {
+            spent.noted = journal.end(call).and_then(|end| end.usage.clone());
+        }
+        (self.has_milestones && spent != Spent::default()).then_some(spent)
     }
 
     fn call(&self, journal: &Journal, call: &ToolCall) -> Item {
@@ -470,6 +561,7 @@ impl Calls {
                 None => last_lines(&printed(journal, &call.id, Some(seen))),
             },
             duration_ms: seen.duration_ms,
+            spent: self.spent(journal, &call.id),
         }
     }
 
@@ -497,6 +589,7 @@ impl Calls {
                 annotation,
                 output_lines: output_lines(journal, &made.call),
                 shows_made: journal.shows_made(&made.call),
+                spent: self.spent(journal, &made.call),
             });
             let room = MADE_ROWS.saturating_sub(found.len() + left.len());
             let deeper = journal.made_by(&made.call).rev().take(room);
@@ -541,6 +634,17 @@ impl Seen {
         let drawn = drawn.map(Buffer::plain);
         drawn.or_else(|| self.output.clone()).unwrap_or_default()
     }
+}
+
+/// Dollars, in millionths.
+fn micros(dollars: &str) -> Option<u64> {
+    let dollars: f64 = dollars.parse().ok()?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "it ends at the largest one"
+    )]
+    Some((dollars * 1e6).round() as u64)
 }
 
 /// What a call said of itself when it started or was asked for, and when it ended.
@@ -672,7 +776,7 @@ mod tests {
     }
 
     fn hear(calls: &mut Calls, journal: &mut Journal, event: &Value) {
-        calls.happened(journal, from_str(&event.to_string()).unwrap());
+        calls.happened(journal, AGENT, from_str(&event.to_string()).unwrap());
     }
 
     fn shows(calls: &mut Calls, texts: &[&str]) {
@@ -719,7 +823,7 @@ mod tests {
 
     #[test]
     fn a_call_is_shown_as_it_goes_on() {
-        let mut calls = Calls::new(false);
+        let mut calls = Calls::new(false, false);
         let mut journal = journal(&json!({ "timeout": 3, "command": "make\ntest" }));
         let expected = (COMMAND.to_owned(), ToolState::Running, vec![], None);
         assert_eq!(only(&calls, &journal), expected);
@@ -746,7 +850,7 @@ mod tests {
     #[test_case(false ; "while_it_runs")]
     #[test_case(true ; "once_it_is_over")]
     fn a_click_goes_to_the_worker(is_over: bool) {
-        let (mut calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        let (mut calls, mut journal) = (Calls::new(true, true), journal(&json!({})));
         assert_eq!(calls.click(&journal, CALL, None), None);
         shows(&mut calls, &["a"]);
         calls.look(&journal, AGENT, CALL, true);
@@ -785,7 +889,77 @@ mod tests {
     fn a_call_is_over_with(record: &Value, expected: ToolState) {
         let mut journal = journal(&json!({}));
         apply(&mut journal, record);
-        assert_eq!(only(&Calls::new(false), &journal).1, expected);
+        assert_eq!(only(&Calls::new(false, false), &journal).1, expected);
+    }
+
+    fn answered(input: u32, cost: f64) -> Value {
+        json!({ "type": "turn_complete", "cost": cost, "context_window": 9,
+            "usage": { "input_tokens": input, "output_tokens": 3, "cache_read_input_tokens": 1 } })
+    }
+
+    fn spent(calls: &Calls, journal: &Journal) -> Option<Spent> {
+        let piece = journal.pieces(AGENT, 0).next().unwrap();
+        match calls.item(journal, piece) {
+            Item::Tool { spent, .. } => spent,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_an_answer_used_is_told_with_its_last_call() {
+        let over = json!({ "type": "tool_results_submitted", "message": {} });
+        for has_milestones in [true, false] {
+            let (mut calls, mut journal) = (Calls::new(true, has_milestones), journal(&json!({})));
+            hear(&mut calls, &mut journal, &answered(5, 0.25));
+            assert_eq!(spent(&calls, &journal), None);
+            hear(&mut calls, &mut journal, &over);
+            // Of an answer without a call nothing is told.
+            hear(&mut calls, &mut journal, &answered(9, 1.0));
+            let used = has_milestones.then_some(Used {
+                input: 6,
+                output: 3,
+                cost: Some(250_000),
+                is_total: false,
+            });
+            let told = spent(&calls, &journal).and_then(|spent| spent.used);
+            assert_eq!(told, used);
+        }
+    }
+
+    #[test]
+    fn a_call_tells_all_that_the_agent_cost_that_it_started() {
+        const CHILD: &str = "child";
+        let (mut calls, mut journal) = (Calls::new(true, true), journal(&json!({})));
+        let described = json!({ "agent": CHILD, "tool_call": CALL, "name": "a scout",
+            "model": { "provider": "mock", "id": "slow" } });
+        let described = from_str(&described.to_string()).unwrap();
+        const NOTED: &str = "1 in";
+        let ended = json!({ "op": "ended", "usage": NOTED });
+        apply(
+            &mut journal,
+            &json!({ "t": "call", "id": CALL, "d": ended }),
+        );
+        let expected = Spent {
+            noted: Some(NOTED.to_owned()),
+            ..Spent::default()
+        };
+        assert_eq!(spent(&calls, &journal), Some(expected));
+        for _ in 0..2 {
+            calls.described(&described);
+            let event = from_str(&answered(5, 0.25).to_string()).unwrap();
+            calls.happened(&mut journal, CHILD, event);
+        }
+        let expected = Spent {
+            used: Some(Used {
+                input: 6,
+                output: 3,
+                cost: Some(500_000),
+                is_total: true,
+            }),
+            noted: None,
+            model: Some("mock/slow".to_owned()),
+        };
+        assert_eq!(spent(&calls, &journal), Some(expected));
     }
 
     fn made(op: &Value) -> Value {
@@ -794,7 +968,7 @@ mod tests {
 
     #[test]
     fn a_call_has_those_that_it_made_with_how_they_ended() {
-        let (calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        let (calls, mut journal) = (Calls::new(true, true), journal(&json!({})));
         let mut record = |id: &str, op: &Value| {
             let change = apply(&mut journal, &json!({ "t": "call", "id": id, "d": op }));
             let goes_back = change.calls.iter().map(|call| journal.made_for(call));
@@ -843,7 +1017,7 @@ mod tests {
 
     #[test]
     fn a_script_has_only_its_newest_calls_as_rows() {
-        let (calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        let (calls, mut journal) = (Calls::new(true, true), journal(&json!({})));
         for number in 0..=MADE_ROWS {
             let opened = json!({ "op": "opened", "parent": CALL, "tool": "read" });
             let record = json!({ "t": "call", "id": number.to_string(), "d": opened });
@@ -857,7 +1031,7 @@ mod tests {
 
     #[test]
     fn a_body_that_was_refused_is_asked_for_again_once_the_call_is_over() {
-        let (mut calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        let (mut calls, mut journal) = (Calls::new(true, true), journal(&json!({})));
         assert!(calls.look(&journal, AGENT, CALL, true).is_some());
         calls.refused(CALL);
         assert!(calls.ask_refused(&journal).is_empty());
@@ -873,7 +1047,7 @@ mod tests {
     #[test_case("a_buffer" ; "unless_it_draws")]
     #[test_case("" ; "if_it_draws_nothing")]
     fn a_running_call_lists_those_that_it_made(drawn: &str) {
-        let (mut calls, mut journal) = (Calls::new(false), journal(&json!({})));
+        let (mut calls, mut journal) = (Calls::new(false, false), journal(&json!({})));
         shows(&mut calls, &[drawn]);
         let opened =
             json!({ "op": "opened", "parent": CALL, "tool": "read", "summary": "notes.txt" });
@@ -918,14 +1092,14 @@ mod tests {
         let receipt = result("Running in the background.", false);
         // It may end before its receipt is written.
         for records in [[&moved, &receipt, &finished], [&moved, &finished, &receipt]] {
-            let (mut live, mut journal) = (Calls::new(false), journal(&json!({})));
+            let (mut live, mut journal) = (Calls::new(false, false), journal(&json!({})));
             let mut replayed = self::journal(&json!({}));
             for record in records {
                 let change = apply(&mut journal, record);
                 live.recorded(&change);
                 apply(&mut replayed, record);
                 let shown = only(&live, &journal);
-                assert_eq!(shown, only(&Calls::new(false), &replayed));
+                assert_eq!(shown, only(&Calls::new(false, false), &replayed));
                 // Its receipt is not its end.
                 let is_over = journal.outcome(CALL).is_some();
                 assert_eq!(shown.1 == ToolState::Running, !is_over);
@@ -934,7 +1108,7 @@ mod tests {
             let event = json!({ "type": "tool_done", "id": CALL, "is_error": is_error, "answers": BACKGROUND });
             hear(&mut live, &mut journal, &event);
             let shown = only(&live, &journal);
-            assert_eq!(shown, only(&Calls::new(false), &replayed));
+            assert_eq!(shown, only(&Calls::new(false, false), &replayed));
             assert_eq!((shown.1, shown.2), (expected, vec![line.to_owned()]));
         }
     }
@@ -947,7 +1121,7 @@ mod tests {
             let mut journal = journal(&json!({}));
             apply(&mut journal, &moved);
             apply(&mut journal, &receipt);
-            let mut calls = Calls::new(false);
+            let mut calls = Calls::new(false, false);
             shows(&mut calls, &["line 1"]);
             let shown = only(&calls, &journal);
             assert_eq!(
@@ -977,7 +1151,7 @@ mod tests {
     #[test_case(json!({ "ids": [1], "deep": { "a": "b" } }), "" ; "without_a_text")]
     #[test_case(json!(null), "" ; "without_an_input")]
     fn a_call_that_the_worker_only_names_speaks_for_itself(input: Value, expected: &str) {
-        let mut calls = Calls::new(false);
+        let mut calls = Calls::new(false, false);
         let headers = json!({ "headers": [{ "id": CALL, "text": NAME }] });
         calls.headed(from_str(&headers.to_string()).unwrap());
         assert_eq!(only(&calls, &journal(&input)).0, expected);
@@ -985,7 +1159,7 @@ mod tests {
 
     #[test]
     fn headers_are_asked_for_once_on_each_link() {
-        let mut calls = Calls::new(false);
+        let mut calls = Calls::new(false, false);
         let mut ask = |is_lost: bool| {
             if is_lost {
                 calls.lost();
@@ -1012,7 +1186,7 @@ mod tests {
     #[test_case(&[(0, 1, &["x", "y"]), (2, 1, &[])], &["x", "y", "b"] ; "in_two_places")]
     #[test_case(&[(3, 0, &["d"])], &["a", "b", "c", "d"] ; "at_the_end")]
     fn a_change_fits(splices: &[(u32, u32, &[&str])], expected: &[&str]) {
-        let (mut calls, journal) = (Calls::new(false), journal(&json!({})));
+        let (mut calls, journal) = (Calls::new(false, false), journal(&json!({})));
         shows(&mut calls, &["a", "b", "c"]);
         assert_eq!(update(&mut calls, &diff(1, splices)), None);
         assert_eq!(only(&calls, &journal).2, expected);
@@ -1025,7 +1199,7 @@ mod tests {
         base: u64,
         splices: &[(u32, u32, &[&str])],
     ) {
-        let (mut calls, journal) = (Calls::new(false), journal(&json!({})));
+        let (mut calls, journal) = (Calls::new(false, false), journal(&json!({})));
         shows(&mut calls, &["a", "b", "c"]);
         let params = ToolBufResync {
             session_id: SESSION.to_owned(),
@@ -1044,7 +1218,7 @@ mod tests {
 
     #[test]
     fn a_body_follows_the_call_while_somebody_looks() {
-        let (mut calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        let (mut calls, mut journal) = (Calls::new(true, true), journal(&json!({})));
         shows(&mut calls, &["a"]);
         assert_eq!(body(&mut calls, &journal), None);
         // It draws itself, so there is nothing to ask for.

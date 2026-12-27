@@ -80,6 +80,11 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **items-11** A lost background job failed.
 - **items-14** A running call that draws and prints nothing, as `batch`, lists the calls that it made, each with how it goes. They come from their `call` records. Once it is over, its result is shown. *The makima TUI draws them as rows of their own.*
 - **items-13** A call that runs on while the link is gone shows its lines again once that is back. The worker sends its buffer to each new subscription, as it is by then.
+- **items-15** A client that [has milestones](../../makima-client/src/view.rs) (the TUIs, not the page and the phone) has a row for what happened to the conversation and nobody said: a turn that the user stopped, going back with what is not undone, a compaction, the result of an agent in the background, a post with its level, a plan that the agent submitted. For the others a compaction and a post are notes, and they hear nothing of the rest.
+- **items-16** A compaction is one row from its beginning to its end, whether its record or its event comes first. One that ran while the link went and has no record once the agent rests is shown as cancelled.
+- **items-17** Going back says from which turn. Turns count from the last compaction, as the model knows them.
+- **items-18** What an answer used is told with its last call, and all that an agent used with the call that started it. Only where there are milestones.
+- **items-19** A plan that the user put away says how it comes back, until it is shown again, or written anew.
 
 ## Live text
 

@@ -141,7 +141,75 @@ pub enum Item {
         made: Vec<MadeCall>,
         /// They are what it has to show, and its own body is not.
         shows_made: bool,
+        /// Only for a screen that [has milestones](crate::Screen::has_milestones).
+        spent: Option<Spent>,
     },
+    /// Only for a screen that [has them](crate::Screen::has_milestones). For another one a compaction
+    /// and a post are a [`Self::Note`], and it hears nothing of the rest.
+    Milestone(Milestone),
+}
+
+/// Something that happened to the conversation, and that nobody said.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Milestone {
+    /// The user stopped a turn.
+    Stopped,
+    /// The agent went back to before what was asked in this turn, which counts from 1. What it was told
+    /// of that is the [`Self::Post`] behind this.
+    WentBack { turn: u32 },
+    /// The model goes on with `summary` in place of what is above.
+    Compaction {
+        call: String,
+        state: ToolState,
+        strategy: Option<String>,
+        /// The size of the context, in tokens.
+        before: Option<u32>,
+        after: Option<u32>,
+        summary: String,
+        /// Why it failed. A failed one without a reason was stopped.
+        error: Option<String>,
+    },
+    /// What an agent in the background came to.
+    Result {
+        agent: String,
+        from: String,
+        text: String,
+        /// As in the message to the model, a list of values.
+        output: Raw,
+    },
+    /// Of a plugin, or of makima itself.
+    Post {
+        text: String,
+        /// As in `makima_domain::PostLevel`.
+        level: String,
+        /// Whom it is about.
+        agent: Option<String>,
+    },
+    /// The agent submitted its plan.
+    Plan { path: String, text: String },
+}
+
+/// What was spent on a call, and with what.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Spent {
+    pub used: Option<Used>,
+    /// The same, as makima wrote it down when the call ended. For whoever did not hear it.
+    pub noted: Option<String>,
+    /// The model of the agent that it started.
+    pub model: Option<String>,
+}
+
+/// What a request to the model used, which a call stands for.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Used {
+    /// In tokens, and the next one too.
+    pub input: u32,
+    pub output: u32,
+    /// In millionths of a dollar, if the price is known.
+    pub cost: Option<u64>,
+    /// The cost is that of all requests of an agent, and not only of this one.
+    pub is_total: bool,
 }
 
 /// A call that another one made. Its body can be [looked](crate::SessionAction::Look) at too.
@@ -157,6 +225,7 @@ pub struct MadeCall {
     pub annotation: Option<String>,
     pub output_lines: u32,
     pub shows_made: bool,
+    pub spent: Option<Spent>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -228,6 +297,9 @@ pub struct Status {
     pub is_working: bool,
     /// Why the last turn came to nothing.
     pub failure: Option<String>,
+    /// There is a plan that the user put away. [`SessionAction::Plan`](crate::SessionAction::Plan)
+    /// shows it again.
+    pub has_plan: bool,
 }
 
 /// What the agent does not have yet.
@@ -315,6 +387,35 @@ pub struct Dialog {
     pub options: Vec<DialogOption>,
     /// For the machine. It can be closed meanwhile.
     pub is_waiting: bool,
+    /// Of a [`DialogKind::Plan`], for a client that draws it in a way of its own.
+    pub plan: Option<PlanOffer>,
+}
+
+/// What there is to do with a plan.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PlanOffer {
+    /// What each of [`Dialog::options`] does.
+    pub choices: Vec<PlanChoice>,
+    /// The one that the agent has, as in `provider/model`.
+    pub model: String,
+    /// What the implementation runs with, as a `ModelSelectionPatch`, if the user chose something.
+    pub staged: Option<Raw>,
+    pub is_parallel: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanChoice {
+    Refine,
+    /// The agent forgets all but the plan, and implements it.
+    Clear,
+    Implement,
+    /// Choose the model that implements it.
+    Model,
+    CurrentModel,
+    /// Spread the work over subagents, or not.
+    Parallel,
+    Edit,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -395,8 +496,10 @@ mod tests {
                         annotation: None,
                         output_lines: 0,
                         shows_made: false,
+                        spent: None,
                     }],
                     shows_made: true,
+                    spent: Some(Spent::default()),
                 }],
             },
             SessionPart::Live(Live::default()),
@@ -438,6 +541,11 @@ mod tests {
                     is_on: Some(false),
                 }],
                 is_waiting: false,
+                plan: Some(PlanOffer {
+                    choices: vec![PlanChoice::CurrentModel],
+                    staged: styled(),
+                    ..PlanOffer::default()
+                }),
             })),
             SessionPart::Surface(Surface {
                 name: text(),

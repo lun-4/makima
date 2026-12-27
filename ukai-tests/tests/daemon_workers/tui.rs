@@ -388,7 +388,7 @@ fn a_plan_is_implemented_from_the_tui() {
         &json!({ "path": path, "content": "# First the tests" }),
     );
     desk.home.provider.next_turn().finish("it is written");
-    tui.wait_for_text("Implement the plan");
+    tui.wait_for_text("Implement plan");
     tui.wait_for_text("First the tests");
     tui.wait_for_frame(TOO_EARLY, false);
     tui.type_keys(DOWN);
@@ -397,7 +397,7 @@ fn a_plan_is_implemented_from_the_tui() {
     assert!(turn.request.contains("First the tests"));
     turn.finish("it is implemented");
     tui.wait_for_text("it is implemented");
-    tui.wait_for_frame("Implement the plan", false);
+    tui.wait_for_frame("Implement plan", false);
     tui.type_keys(LEAVE);
     quit(tui);
     desk.stop();

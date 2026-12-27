@@ -1,7 +1,6 @@
 //! A thread on screen. The core follows it and decides everything in it; this draws its views, and
 //! says what keys and clicks mean. What there is to do outside of here comes out as a [`Want`].
 
-use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +35,7 @@ use makima_ui::components::menu::{Menu, MenuAction};
 use makima_ui::components::model_picker::tier_for_shortcut;
 use makima_ui::components::permission_prompt::{Asker, PermissionPrompt};
 use makima_ui::components::picker::Picker;
+use makima_ui::components::plan_form::plan_hint;
 use makima_ui::components::question_form::{QuestionAction, QuestionForm};
 use makima_ui::components::queue_panel::{self, QueueEntry};
 use makima_ui::components::search_modal::{SearchAction, SearchModal};
@@ -1037,6 +1037,10 @@ impl Open {
             }
             return;
         }
+        // The bundled list of todos has the same key.
+        if key::PLAN_TOGGLE.matches(key) && self.status.has_plan {
+            return self.act(SessionAction::Plan);
+        }
         if let Some(act) = self.surfaces.keymap(key) {
             return self.act(act);
         }
@@ -1518,7 +1522,7 @@ impl Open {
         }
         let Some(target) = target else {
             let act = match self.talk_area.contains(at) {
-                true => self.talk.click(at.y, self.talk_area),
+                true => self.talk.click((at.x, at.y), self.talk_area),
                 false => None,
             };
             return self.wants.extend(act.map(Want::Act));
@@ -1552,6 +1556,7 @@ impl Open {
                 let act = dialog.and_then(|dialog| dialog.click(usize::from(row)));
                 self.wants.extend(act.map(Want::Act));
             }
+            ClickTarget::KeyHint(key) if self.front() == Front::Plan => self.handle_key(key),
             ClickTarget::DeferInput => self.is_deferred = !self.is_deferred,
             ClickTarget::MenuRow(row) => {
                 let action = self.menu.click_row(usize::from(row));
@@ -1703,11 +1708,9 @@ impl Open {
         frame.render_widget(self.banner(place), banner);
         let is_hidden = self.asks_now().is_some() || self.answers == Answers::Writing;
         let plan = self.dialog.take_if(|dialog| dialog.is_plan() && !is_hidden);
-        // Some of it has to be drawn once to know how tall it is.
-        let plan = plan.map(RefCell::new);
         let notes = Paragraph::new(self.notes()).wrap(Wrap { trim: false });
         let layout = self.layout(session, &notes, plan.as_ref(), why.as_ref());
-        self.draw_main(frame, &layout, plan.map(RefCell::into_inner), why);
+        self.draw_main(frame, &layout, plan, why);
         frame.render_widget(notes, layout.notes);
         for dir in makima_lua::Split::ALL {
             if let Some(rect) = layout.splits.rect(dir)
@@ -1730,13 +1733,12 @@ impl Open {
         &mut self,
         area: Rect,
         notes: &Paragraph<'static>,
-        plan: Option<&RefCell<Shown>>,
+        plan: Option<&Shown>,
         why: Option<&Paragraph<'static>>,
     ) -> SessionLayout {
         let bars = bar::rows(&self.surfaces.bars.items, area.height);
         let is_asked = self.asks_now().is_some();
         let asking = self.asking.as_ref().filter(|_| is_asked);
-        let theme = self.themes.generation();
         let lines = |paragraph: &Paragraph<'static>, width| {
             u16::try_from(paragraph.line_count(width)).unwrap_or(u16::MAX)
         };
@@ -1749,7 +1751,7 @@ impl Open {
             }
             None => 0,
         };
-        let plan_rows = |width| plan.map_or(0, |plan| plan.borrow_mut().height(width, theme));
+        let plan_rows = |width| plan.map_or(0, |plan| plan.plan_height(width));
         let why_rows = |width| why.map_or(0, |why| lines(why, width));
         let choice_rows = u16::try_from(self.field.choices().len()).unwrap_or(u16::MAX);
         let input_rows = |width| choice_rows.saturating_add(self.field.input.height(width));
@@ -1781,7 +1783,6 @@ impl Open {
         why: Option<Paragraph<'static>>,
     ) {
         let is_covered = self.is_covered();
-        let theme = self.themes.generation();
         self.talk_area = Rect {
             width: layout.messages.width.saturating_sub(1),
             ..layout.messages
@@ -1796,8 +1797,8 @@ impl Open {
         if self.asks_now().is_some() {
             return self.draw_ask(frame, layout.bottom);
         }
-        if let Some(mut plan) = plan {
-            let hits = plan.draw_plan(frame, layout.bottom, theme);
+        if let Some(plan) = plan {
+            let hits = plan.draw_plan(frame, layout.bottom);
             self.absorb(hits);
             self.draw_soon(frame, layout.bottom);
             self.dialog = Some(plan);
@@ -1823,7 +1824,8 @@ impl Open {
             (_, true) => Placeholder::Suggestion,
             _ => Placeholder::Blank,
         };
-        let hint = self.surfaces.hint_line();
+        let plan = self.status.has_plan.then(plan_hint);
+        let hint = plan.or_else(|| self.surfaces.hint_line());
         let border = match self.is_shell_command() {
             true => Style::new().fg(theme::current().mode_bash),
             false => theme::current().input_border,

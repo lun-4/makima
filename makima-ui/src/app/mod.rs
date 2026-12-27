@@ -30,6 +30,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use self::rewind::REWIND_WARNING;
 #[cfg(test)]
 use crate::AppSession;
 use crate::chat::Chat;
@@ -37,6 +38,7 @@ use crate::chat::{CANCELLED_TEXT, ChatEventResult, ERROR_TEXT, ToolHeadings};
 use crate::click::{ClickTarget, CompletionGrid, HitRegistry, PickerId, ScrollOwner, Surface};
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::command_runtime::CommandRuntime;
+pub(crate) use crate::components::event_rows::COMPACTION_FAILED;
 
 use crate::components::bar;
 use crate::components::command::{CommandAction, CommandPalette};
@@ -155,7 +157,6 @@ const WORKER_LOST_MSG: &str =
 const ANSWERED_BEFORE: &str = "before you, so your answer did not count";
 const RESTART_HINT: &str = "Press Enter to go on with the session here.";
 pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima ukai daemon` runs again. Without the daemon:";
-pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
 const FLASH_COPIED: &str = "Copied selection";
 /// Presentation reserved for re-bake replies. They belong to no agent run, so
 /// the staleness filter skips them outright.
