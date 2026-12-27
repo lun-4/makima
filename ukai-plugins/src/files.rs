@@ -87,13 +87,15 @@ impl Sources {
         Ok(())
     }
 
-    /// The module that a composition means by the name of a package.
+    /// The module that a composition means by the name of a package. A bare name is a file of the
+    /// user and nothing else, so that nothing of ukai runs in place of one that is not there.
     pub(crate) fn package(&self, name: &str) -> Option<String> {
-        let known = |module: String| self.tree.contains_key(&module).then_some(module);
-        if name.starts_with('@') {
-            return known(name.to_owned());
-        }
-        known(format!("{USER}{name}")).or_else(|| known(format!("{BUNDLED}{name}")))
+        let module = if name.starts_with('@') {
+            name.to_owned()
+        } else {
+            format!("{USER}{name}")
+        };
+        self.tree.contains_key(&module).then_some(module)
     }
 }
 

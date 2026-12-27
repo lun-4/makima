@@ -112,7 +112,7 @@ ukai starts with a default composition, a list of entries. `ukai.luau` returns c
 | `narrow` | Limits what an entry may do with a contract |
 | `grants` | Lets an entry of yours use `ukai/` contracts |
 
-A package is a file in `~/.config/makima/ukai/` without its ending, or the name of a bundled entry. Entries in a group are named by path, as in `work/audit`. The [reference](/docs/ukai-contracts/) lists the bundled entries, their settings, and every contract.
+A package is a file in `~/.config/makima/ukai/` without its ending. What ukai brings has a name that begins with `@ukai/`, such as `@ukai/routing` or `@ukai/spawner`. So if a file of yours is missing, you get an error, and never the plugin of ukai with the same name. Entries in a group are named by path, as in `work/audit`. The [reference](/docs/ukai-contracts/) lists the bundled entries, their settings, and every contract.
 
 The daemon looks at `ukai.luau` and its includes every second and applies what changed. It only touches entries that differ. A file that does not parse, or a composition that cannot run, changes nothing: `makima ukai plugins` shows the problem, and the entries go on as before.
 

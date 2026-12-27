@@ -12,8 +12,8 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_lua::{Host, NOT_GRANTED, Options, Package, host_modules};
 use ukai_plugins::{
-    COMPOSITION_FILE, GRANTS_IN_INCLUDE, GUARD, MAKIMA_LAUNCHER, PLUGIN_DIR, PROTECTED, Sources,
-    allowed_launchers, bundled, check,
+    BUNDLED, COMPOSITION_FILE, GRANTS_IN_INCLUDE, GUARD, MAKIMA_LAUNCHER, PLUGIN_DIR, PROTECTED,
+    Sources, allowed_launchers, bundled, check,
     contracts::{Version, all},
     fail_safe, outline, recompose,
 };
@@ -286,6 +286,9 @@ fn an_entry_of_the_user_needs_a_grant() {
 #[test_case("return { disable = { 'workers' } }", PROTECTED ; "a_daemon_entry_disabled")]
 #[test_case("return { replace = { threads = 'quiet' } }", PROTECTED ; "a_daemon_entry_replaced")]
 #[test_case("return { replace = { spawner = 'nothing' } }", "no plugin 'nothing'" ; "unknown_package")]
+#[test_case("return { replace = { spawner = 'spawner' } }", "no plugin 'spawner' in your plugin folder" ; "a_missing_spawner_named_like_the_one_of_ukai")]
+#[test_case("return { replace = { ['transfer-policy'] = 'transfer-policy' } }", "write '@ukai/transfer-policy'" ; "a_missing_policy_named_like_the_one_of_ukai")]
+#[test_case("return { add = { { id = 'x', isolate = { 'ukai/spawner' }, entries = { { id = 'y', package = 'spawner' } } } } }", "write '@ukai/spawner'" ; "a_missing_spawner_in_a_group")]
 #[test_case("return { replace = { routing = { package = 'quiet', confg = {} } } }", "nothing else" ; "misspelled_in_a_replacement")]
 #[test_case("return { disable = { 'nothing' } }", "no entry 'nothing'" ; "unknown_entry")]
 #[test_case("return { grants = { nothing = { 'ukai/threads' } } }", "names no entry" ; "a_grant_for_nobody")]
@@ -326,6 +329,18 @@ fn a_wrong_composition_changes_nothing(text: &str, why: &str) {
     config.host.settle(Instant::now()).unwrap();
     assert_eq!(config.host.entries(), before);
     assert!(config.host.take_events().is_empty());
+}
+
+#[test_case("spawner")]
+#[test_case("transfer-policy")]
+fn what_ukai_brings_has_a_name_of_its_own(entry: &str) {
+    let mut config = Config::new(&[]);
+    config.compose().unwrap();
+    let before = config.host.entries();
+    let text = format!("return {{ replace = {{ ['{entry}'] = '{BUNDLED}{entry}' }} }}");
+    config.write(COMPOSITION_FILE, &text);
+    config.compose().unwrap();
+    assert_eq!(config.host.entries(), before);
 }
 
 #[test_case((1, 0), (1, 7), true ; "a_newer_minor")]

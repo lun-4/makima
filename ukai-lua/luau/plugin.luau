@@ -284,7 +284,7 @@ export type Narrow = { [string]: { [string]: { string } } }
 -- An entry of the composition: a plugin, a group of entries, or a group from another file.
 export type Entry = {
   read id: string,
-  -- A file in the plugin folder without its ending, or the name of a bundled entry.
+  -- A file in the plugin folder without its ending. What ukai brings begins with `@ukai/`.
   read package: string?,
   read config: unknown,
   read entries: { Entry }?,

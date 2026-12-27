@@ -235,12 +235,20 @@ fn unprotected(entry: String) -> Result<String, String> {
 }
 
 fn package_named(name: &str, sources: &Sources) -> Result<Package, String> {
-    match sources.package(name) {
-        Some(module) => Ok(Package::luau(module)),
-        // The only native package that a realm of its own may want again.
-        None if name == SPAWNER => Ok(Package::Native(SPAWNER.to_owned())),
-        None => Err(format!("there is no plugin '{name}'")),
+    // The only native package that a realm of its own may want again.
+    if name.strip_prefix(BUNDLED) == Some(SPAWNER) {
+        return Ok(Package::Native(SPAWNER.to_owned()));
     }
+    if let Some(module) = sources.package(name) {
+        return Ok(Package::luau(module));
+    }
+    let bundled = format!("{BUNDLED}{name}");
+    if !name.starts_with('@') && package_named(&bundled, sources).is_ok() {
+        return Err(format!(
+            "there is no plugin '{name}' in your plugin folder. For the one that ukai brings, write '{bundled}'"
+        ));
+    }
+    Err(format!("there is no plugin '{name}'"))
 }
 
 fn layer(limits: BTreeMap<String, List<String>>) -> Layer {
