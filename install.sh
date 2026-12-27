@@ -3,6 +3,8 @@ set -eu
 
 REPO="lun-4/makima"
 BINARY="makima"
+# The same program, which then is `makima ukai`: a link, or a copy on Windows.
+SECOND_NAME="ukai"
 
 github_curl() {
     token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
@@ -102,6 +104,7 @@ main() {
         target="x86_64-pc-windows-msvc"
         archive_ext="zip"
         bin_name="${BINARY}.exe"
+        second_name="${SECOND_NAME}.exe"
         need_cmd unzip
     else
         case "$(uname -s)" in
@@ -119,6 +122,7 @@ main() {
         target="${arch}-${os}"
         archive_ext="tar.gz"
         bin_name="${BINARY}"
+        second_name="${SECOND_NAME}"
     fi
 
     INSTALL_DIR="${MAKIMA_INSTALL_DIR:-$(default_install_dir)}"
@@ -141,10 +145,21 @@ main() {
     [ -f "${tmp}/${bin_name}" ] || err "archive did not contain ${bin_name}"
 
     dest="${INSTALL_DIR}/${bin_name}"
+    second="${INSTALL_DIR}/${second_name}"
+    # An older release has none, and what somebody else put there stays.
+    has_second=""
+    if [ -e "${tmp}/${second_name}" ]; then
+        if is_windows || [ -L "${second}" ] || [ ! -e "${second}" ]; then
+            has_second=1
+        else
+            echo "warning: ${second} is another program and stays; use '${BINARY} ukai' instead" >&2
+        fi
+    fi
 
     if mkdir -p "${INSTALL_DIR}" 2>/dev/null && [ -w "${INSTALL_DIR}" ]; then
         mv "${tmp}/${bin_name}" "${dest}"
         chmod +x "${dest}"
+        [ -z "${has_second}" ] || mv -f "${tmp}/${second_name}" "${second}"
     elif command -v sudo > /dev/null 2>&1; then
         echo "installing to ${INSTALL_DIR} (requires sudo)..."
         sudo sh -c '
@@ -152,7 +167,9 @@ main() {
             mkdir -p "$1"
             mv "$2" "$3"
             chmod +x "$3"
-        ' makima-install "${INSTALL_DIR}" "${tmp}/${bin_name}" "${dest}"
+            [ -z "$4" ] || mv -f "$5" "$6"
+        ' makima-install "${INSTALL_DIR}" "${tmp}/${bin_name}" "${dest}" \
+            "${has_second}" "${tmp}/${second_name}" "${second}"
     else
         err "cannot write to ${INSTALL_DIR} (set MAKIMA_INSTALL_DIR to a writable directory)"
     fi

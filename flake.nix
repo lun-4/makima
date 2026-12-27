@@ -275,6 +275,7 @@
                 cargoExtraArgs = "--package ${packageName}";
                 UKAI_WEB_DIST = webClient;
                 doCheck = false;
+                postInstall = "ln -s makima $out/bin/ukai";
               }
             );
         in

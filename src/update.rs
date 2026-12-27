@@ -8,6 +8,8 @@ use makima_storage::{StateDir, StorageError};
 
 const INSTALL_SCRIPT_URL: &str = "https://makima.ln4.net/install.sh";
 const BACKUP_FILENAME: &str = "makima_backup";
+/// On Windows the program is there a second time under this name. Elsewhere that is a link to it.
+const COPY_FILENAME: &str = "ukai.exe";
 const INSTALL_DIR_ENV: &str = "MAKIMA_INSTALL_DIR";
 
 #[derive(Debug, thiserror::Error)]
@@ -215,6 +217,10 @@ pub fn rollback() -> Result<(), UpdateError> {
     }
 
     restore_backup(&backup_path, &exe_path)?;
+    let copy = exe_path.with_file_name(COPY_FILENAME);
+    if copy.exists() {
+        restore_backup(&backup_path, &copy)?;
+    }
 
     println!("Restored previous version.");
 
