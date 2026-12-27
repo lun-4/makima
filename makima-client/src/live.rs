@@ -4,7 +4,7 @@
 //! [`Live`](crate::view::Live) and [`Status`](crate::view::Status).
 //!
 //! - Whether an answer is complete and its record come in either order. It stays here until both are
-//!   there, or the next one begins.
+//!   there, the next one begins, or the agent rests.
 //! - A retry voids the text, thoughts and calls of that try.
 //! - After a lost link the text goes on behind a mark for what was missed.
 //! - After a stop, events up to the fence of `SESSION_CANCELLED` count for nothing.
@@ -124,7 +124,8 @@ impl Lives {
             }
             Happening::CallStarted { .. } | Happening::Compacting { .. } => self.sent(agent),
             Happening::AnswerDone { .. } => {
-                if self.recorded_early.remove(agent) {
+                // An agent that rests has saved all that it wrote.
+                if self.recorded_early.remove(agent) || !self.is_working(agent) {
                     self.over(agent);
                 } else if let Some(writing) = self.writing.get_mut(agent) {
                     writing.is_complete = true;
@@ -208,7 +209,6 @@ impl Lives {
     pub(crate) fn stands(&mut self, agent: &str, is_idle: bool) {
         if is_idle {
             self.working.remove(agent);
-            self.recorded_early.remove(agent);
             self.over(agent);
         } else {
             self.working.insert(agent.to_owned());
@@ -485,6 +485,7 @@ mod tests {
     #[test_case(false ; "the_next_answer_takes_its_place")]
     fn an_answer_stays_until_its_record_is_there(has_record: bool) {
         let mut lives = lives(&[text("all of it")]);
+        lives.stands(ROOT, false);
         show(&mut lives, ROOT);
         hear(&mut lives, &[json!({ "type": "turn_complete" })]);
         assert_eq!(show(&mut lives, ROOT), (None, None));
@@ -501,12 +502,22 @@ mod tests {
         assert_eq!(show(&mut lives, ROOT).0, Some(next));
     }
 
-    /// The record may overtake the last events of its answer.
-    #[test]
-    fn what_comes_behind_the_record_of_its_answer_goes_with_that() {
-        let mut lives = lives(&[text("all of it")]);
+    /// The record may overtake the last events of its answer, and so may what the worker says of the
+    /// agent.
+    #[test_case(&[] ; "while_it_works")]
+    #[test_case(&[true] ; "once_it_rests")]
+    #[test_case(&[true, false] ; "once_it_works_on_something_else")]
+    fn what_comes_behind_the_record_of_its_answer_goes_with_that(is_idle: &[bool]) {
+        let mut lives = lives(&[text("all")]);
+        lives.stands(ROOT, false);
         lives.recorded(&answer());
-        hear(&mut lives, &[call(), json!({ "type": "turn_complete" })]);
+        for is_idle in is_idle {
+            lives.stands(ROOT, *is_idle);
+        }
+        hear(
+            &mut lives,
+            &[text(" of it"), call(), json!({ "type": "turn_complete" })],
+        );
         assert_eq!(show(&mut lives, ROOT).0, None);
     }
 
