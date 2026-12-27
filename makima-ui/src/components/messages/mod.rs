@@ -578,7 +578,6 @@ impl MessagesPanel {
         }
         msg.tool_output = Some(Arc::new(event.output));
         msg.live_output = None;
-        msg.awaits_output = false;
         msg.cut_short = event.cut_short;
         self.redraw_call(&event.call.id);
     }
@@ -643,7 +642,6 @@ impl MessagesPanel {
             }
             msg.annotation = msg.annotation.take().or(event.output.annotation());
             msg.tool_output = Some(Arc::new(event.output));
-            msg.awaits_output = false;
             msg.cut_short = event.cut_short;
         });
     }
@@ -680,12 +678,7 @@ impl MessagesPanel {
         self.stop_watching(tool_id);
         self.update_tool(tool_id, |msg| {
             msg.render_snapshot = None;
-            msg.awaits_output = true;
         });
-    }
-
-    pub fn awaits_output(&self, tool_id: &str) -> bool {
-        self.find_call(tool_id).is_some_and(|msg| msg.awaits_output)
     }
 
     pub fn tool_header_snapshot(
@@ -2457,7 +2450,6 @@ fn keep_drawn(known: DisplayMessage, now: &mut DisplayMessage) {
     now.agent_link = now.agent_link.or(known.agent_link);
     now.annotation = now.annotation.take().or(known.annotation);
     now.cut_short |= known.cut_short;
-    now.awaits_output |= known.awaits_output;
     if now.tool_output.is_some() {
         truncate_to_header(&mut now.text);
     }

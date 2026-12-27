@@ -870,7 +870,7 @@ fn search_reaches_output_that_lands_while_the_modal_is_open(status: Status) {
 }
 
 /// What a hook made of the output comes after the cancel, when the run it is about
-/// is over. It takes the place of what the call drew. Without a hook that stays.
+/// is over. It takes the place of what the call drew. Without a hook that stays above it.
 #[test_case(false, true; "outermost")]
 #[test_case(true, true; "in_a_batch")]
 #[test_case(false, false; "without_a_hook")]
@@ -908,7 +908,37 @@ fn what_a_hook_left_after_the_cancel_replaces_the_body(nested: bool, hooked: boo
 
     let screen = rendered(&mut app);
     assert_eq!(screen.contains(DRAWN_SECRET), !hooked, "{screen}");
-    assert_eq!(screen.contains(LEFT), hooked, "{screen}");
+    assert!(screen.contains(LEFT), "{screen}");
+}
+
+/// How it ended is news of the run that the user stopped.
+#[test]
+fn a_call_draws_its_end_after_the_cancel() {
+    const PRINTED: &str = "printed";
+    const CUT: &str = "cut short";
+    let mut app = streaming_app();
+    let run = app.run_id;
+    let call = CallRef::outermost("call");
+    app.update(agent_msg_with_run_id(
+        tool_start_with(&call, BASH_TOOL_NAME, None),
+        run,
+    ));
+    let snapshot = |lines: &[&str]| AgentEvent::ToolSnapshot {
+        call: call.clone(),
+        snapshot: BufferSnapshot::plain_text(lines.join("\n")),
+        theme_gen: None,
+    };
+    app.update(agent_msg_with_run_id(snapshot(&[PRINTED]), run));
+    cancel_app(&mut app);
+    app.update(agent_msg_with_run_id(snapshot(&[PRINTED, CUT]), run));
+    let done = ToolDoneEvent::failed(call.clone(), BASH_TOOL_NAME, format!("{PRINTED}\n{CUT}"));
+    app.update(agent_msg_with_run_id(
+        AgentEvent::ToolDone(Box::new(done)),
+        run,
+    ));
+    let screen = rendered(&mut app);
+    assert_eq!(screen.matches(PRINTED).count(), 1, "{screen}");
+    assert_eq!(screen.matches(CUT).count(), 1, "{screen}");
 }
 
 #[test_case(done(); "stale_done")]

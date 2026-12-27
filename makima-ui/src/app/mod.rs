@@ -3170,11 +3170,8 @@ impl App {
         self.adopt_actor_presentation(&envelope);
         let presentation = envelope.presentation();
         if envelope.subagent.is_none() && presentation != Some(self.run_id) {
-            // A hook took what the call drew, also after a cancel. What it left,
-            // or why it left nothing, goes there.
-            if let AgentEvent::ToolDone(done) = &envelope.event
-                && self.chats[0].awaits_output(&done.call.id)
-            {
+            // The conversation has the call, and says how it ended. What it drew until then belongs to it.
+            if envelope.event.call().is_some() {
                 self.chats[0].handle_event(envelope.event, None);
                 return vec![];
             }
@@ -3189,19 +3186,6 @@ impl App {
             {
                 self.rewind_chat(0, *context_size);
                 self.main_chat().show_cancel_notice(CANCELLED_TEXT);
-            }
-            // A snapshot dropped here degrades the tool body to llm_output.
-            if let AgentEvent::ToolSnapshot { call, .. }
-            | AgentEvent::ToolHeaderSnapshot { call, .. }
-            | AgentEvent::LiveToolBuf { call, .. }
-            | AgentEvent::ToolAgentLink { call, .. } = &envelope.event
-            {
-                tracing::debug!(
-                    tool_id = %call.id,
-                    ?presentation,
-                    current_run_id = self.run_id,
-                    "tool render event dropped: stale presentation"
-                );
             }
             return vec![];
         }
