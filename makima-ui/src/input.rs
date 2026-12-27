@@ -157,13 +157,22 @@ impl Terminal {
             events: libc::POLLIN,
             revents: 0,
         };
-        let limit = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
+        let millis = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: the pointer is valid for the one entry that it is said to have.
-        match unsafe { libc::poll(&raw mut terminal, 1, limit) } {
-            1.. => READING,
-            // The time is over, or a signal came, which may be about the size.
-            _ => GLANCE,
-        }
+        let ready = unsafe { libc::poll(&raw mut terminal, 1, millis) };
+        looks_for(ready, terminal.revents, limit)
+    }
+}
+
+/// How long crossterm may look for an event after `poll` gave {ready} and {revents}.
+#[cfg(unix)]
+fn looks_for(ready: i32, revents: libc::c_short, limit: Duration) -> Duration {
+    match ready {
+        // macOS cannot poll `/dev/tty` and says so at once, so crossterm waits instead.
+        1.. if revents & libc::POLLNVAL != 0 => limit,
+        1.. => READING,
+        // The time is over, or a signal came, which may be about the size.
+        _ => GLANCE,
     }
 }
 
@@ -226,5 +235,25 @@ fn read_loop(tx: &flume::Sender<Event>, ctl_rx: &flume::Receiver<Ctl>) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case(1, libc::POLLIN, READING ; "input")]
+    #[test_case(1, libc::POLLHUP, READING ; "the_terminal_is_gone")]
+    #[test_case(1, libc::POLLNVAL, CTL_POLL_INTERVAL ; "it_cannot_be_polled")]
+    #[test_case(0, 0, GLANCE ; "the_time_is_over")]
+    #[test_case(-1, 0, GLANCE ; "a_signal")]
+    fn crossterm_looks_only_as_long_as_it_has_to(
+        ready: i32,
+        revents: libc::c_short,
+        expected: Duration,
+    ) {
+        assert_eq!(looks_for(ready, revents, CTL_POLL_INTERVAL), expected);
     }
 }
