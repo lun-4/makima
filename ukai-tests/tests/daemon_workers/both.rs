@@ -538,12 +538,13 @@ fn calls_keep_their_headers_on_both_when_the_thread_is_opened_again() {
     let (mut both, turn) = Both::new(YOLO, |home| {
         fs::write(home.place.project().join("a.txt"), "first\nsecond\n").unwrap();
     });
+    let file = both.desk.home.place.project().join("a.txt");
     let todos = json!([{ "content": "one", "status": "pending" }]);
     turn.call_all(&[
         ("write", &json!({ "path": "b.txt", "content": "one\n" })),
         (
             "read",
-            &json!({ "path": "a.txt", "offset": 1, "limit": 20 }),
+            &json!({ "path": file, "offset": 1, "limit": 20 }),
         ),
         ("todo_write", &json!({ "todos": todos })),
         (
@@ -565,8 +566,16 @@ fn a_picture_that_the_agent_looks_at_is_no_message_on_both() {
         home.let_it_see();
         fs::write(home.place.project().join("pixel.png"), super::web::PICTURE).unwrap();
     });
-    turn.call("view_image", &json!({ "path": "pixel.png" }));
-    both.next_turn().finish(ANSWER);
+    // A thread starts in a folder of its own.
+    let picture = both.desk.home.place.project().join("pixel.png");
+    turn.call("view_image", &json!({ "path": picture }));
+    let turn = both.next_turn();
+    assert!(
+        turn.request.contains("pixel.png 1KB 1x1"),
+        "{}",
+        turn.request
+    );
+    turn.finish(ANSWER);
     both.ukai.wait_for_text(ANSWER);
     both.ukai
         .wait_until("only the prompt from the user", |frame| {
