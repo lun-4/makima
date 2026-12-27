@@ -3,6 +3,8 @@
 //! In: session events, and from the journal that an answer has a record now. Out:
 //! [`Live`](crate::view::Live) and [`Status`](crate::view::Status).
 //!
+//! - Whether an answer is complete and its record come in either order. It stays here until both are
+//!   there, or the next one begins.
 //! - A retry voids the text, thoughts and calls of that try.
 //! - After a lost link the text goes on behind a mark for what was missed.
 //! - After a stop, events up to the fence of `SESSION_CANCELLED` count for nothing.
@@ -36,6 +38,8 @@ struct Writing {
     /// The ids and names of calls that have no record yet, in the order they came.
     coming: Vec<(String, String)>,
     retry: Option<String>,
+    /// All of the answer is here. Its record comes only after that, so it stays until then.
+    is_complete: bool,
 }
 
 /// What the screen has.
@@ -61,6 +65,8 @@ pub(crate) struct Lives {
     word: Word,
     writing: BTreeMap<String, Writing>,
     working: BTreeSet<String>,
+    /// The answer that they still write has a record already.
+    recorded_early: BTreeSet<String>,
     /// They may have written something while the link was gone.
     missed: BTreeSet<String>,
     failures: BTreeMap<String, String>,
@@ -117,7 +123,13 @@ impl Lives {
                 self.goes_on(agent).retry = Some(retry);
             }
             Happening::CallStarted { .. } | Happening::Compacting { .. } => self.sent(agent),
-            Happening::AnswerDone { .. } => self.over(agent),
+            Happening::AnswerDone { .. } => {
+                if self.recorded_early.remove(agent) {
+                    self.over(agent);
+                } else if let Some(writing) = self.writing.get_mut(agent) {
+                    writing.is_complete = true;
+                }
+            }
             Happening::TurnDone { outcome } => self.ended(agent, outcome),
             Happening::Compacted { status, error, .. } if status == FAILED => {
                 let error = error.as_deref().unwrap_or(NOBODY_KNOWS);
@@ -139,9 +151,16 @@ impl Lives {
 
     fn goes_on(&mut self, agent: &str) -> &mut Writing {
         self.failures.remove(agent);
+        if self.is_complete(agent) {
+            self.over(agent);
+        }
         let writing = self.writing.entry(agent.to_owned()).or_default();
         writing.retry = None;
         writing
+    }
+
+    fn is_complete(&self, agent: &str) -> bool {
+        self.writing.get(agent).is_some_and(|it| it.is_complete)
     }
 
     /// What it wrote is in a record, or void.
@@ -166,6 +185,9 @@ impl Lives {
     /// After every record.
     pub(crate) fn recorded(&mut self, change: &Change) {
         for agent in &change.spoke {
+            if !self.is_complete(agent) {
+                self.recorded_early.insert(agent.clone());
+            }
             self.over(agent);
             self.failures.remove(agent);
         }
@@ -186,6 +208,7 @@ impl Lives {
     pub(crate) fn stands(&mut self, agent: &str, is_idle: bool) {
         if is_idle {
             self.working.remove(agent);
+            self.recorded_early.remove(agent);
             self.over(agent);
         } else {
             self.working.insert(agent.to_owned());
@@ -195,6 +218,7 @@ impl Lives {
     /// `SESSION_CANCELLED`, unless it was refused.
     pub(crate) fn stopped(&mut self, agent: &str, fence: u64) {
         self.fences.insert(agent.to_owned(), fence);
+        self.recorded_early.remove(agent);
         self.over(agent);
     }
 
@@ -235,6 +259,7 @@ impl Lives {
 
     /// The link is gone. The next worker may count presentations from the beginning.
     pub(crate) fn lost(&mut self) {
+        self.recorded_early.clear();
         self.fences.clear();
     }
 
@@ -454,6 +479,35 @@ mod tests {
         lives.stands(ROOT, true);
         let idle = (Some(live(true, "")), Some(Status::default()));
         assert_eq!(show(&mut lives, ROOT), idle);
+    }
+
+    #[test_case(true ; "its_record_takes_its_place")]
+    #[test_case(false ; "the_next_answer_takes_its_place")]
+    fn an_answer_stays_until_its_record_is_there(has_record: bool) {
+        let mut lives = lives(&[text("all of it")]);
+        show(&mut lives, ROOT);
+        hear(&mut lives, &[json!({ "type": "turn_complete" })]);
+        assert_eq!(show(&mut lives, ROOT), (None, None));
+        let next = match has_record {
+            true => {
+                lives.recorded(&answer());
+                live(true, "")
+            }
+            false => {
+                hear(&mut lives, &[text("the next one")]);
+                live(true, "the next one")
+            }
+        };
+        assert_eq!(show(&mut lives, ROOT).0, Some(next));
+    }
+
+    /// The record may overtake the last events of its answer.
+    #[test]
+    fn what_comes_behind_the_record_of_its_answer_goes_with_that() {
+        let mut lives = lives(&[text("all of it")]);
+        lives.recorded(&answer());
+        hear(&mut lives, &[call(), json!({ "type": "turn_complete" })]);
+        assert_eq!(show(&mut lives, ROOT).0, None);
     }
 
     #[test]

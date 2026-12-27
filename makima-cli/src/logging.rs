@@ -4,6 +4,7 @@ use std::sync::{Mutex, MutexGuard, Once};
 
 use makima_config::env::ClientEnv;
 use makima_storage::log::RotatingFileWriter;
+use makima_ui::terminal::is_drawn_elsewhere;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -40,7 +41,10 @@ fn install_panic_log_hook() {
             panic.location = location.as_deref().unwrap_or("<unknown>"),
             "panic occurred"
         );
-        prev(info);
+        // It prints, and the screen of the UI is no place for that.
+        if !is_drawn_elsewhere() {
+            prev(info);
+        }
     }));
 }
 

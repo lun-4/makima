@@ -135,7 +135,7 @@ use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
 pub(crate) use queue::QueuedMessage;
 
 #[cfg(test)]
-pub(crate) use composer::DRAFT_CARRIED;
+pub(crate) use composer::{DRAFT_CARRIED, NOT_KEPT, REPLACED};
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
@@ -411,8 +411,8 @@ pub struct App {
     pub(crate) run_id: u64,
     /// The root runs already, and its next event says which run that is.
     joining: bool,
-    /// The beginning of the message that streams in was missed.
-    partly_seen: bool,
+    /// The beginning of the message that streams in was missed. It comes behind this many others.
+    partly_seen: Option<usize>,
     /// The model the in-flight turn started on. A turn captures its provider
     /// when it starts, so a model changed part-way through applies to the next
     /// turn; this is what lets the chat's view say so instead of naming a
@@ -630,7 +630,7 @@ impl App {
             late: late::LateAnswers::default(),
             run_id: 0,
             joining: false,
-            partly_seen: false,
+            partly_seen: None,
             run_model: None,
             run_context_window: None,
             zones: ZoneRegistry::new(),
@@ -3131,7 +3131,8 @@ impl App {
         };
         let runs = input.status != TurnStatus::Idle;
         self.joining = runs;
-        self.partly_seen = runs;
+        let known = self.state.projection.root_history();
+        self.partly_seen = runs.then(|| known.map_or(0, |history| history.messages.len()));
         if runs {
             self.status = Status::Streaming;
         } else if self.status == Status::Streaming {
@@ -3139,12 +3140,27 @@ impl App {
         }
     }
 
-    /// Draws the message that was seen only in part, now that the projection
-    /// has all of it.
-    pub(crate) fn complete_partly_seen(&mut self) {
-        if mem::take(&mut self.partly_seen) {
-            self.redraw_session();
-        }
+    /// Draws all of {message}, which is complete now, if only a part of it was seen. The agent
+    /// tells that it is complete before it saves it, so the projection may not have it yet.
+    pub(crate) fn complete_partly_seen(&mut self, message: &Message) {
+        let Some(before) = self.partly_seen.take() else {
+            return;
+        };
+        self.refresh_session_projection();
+        let saved = self.state.projection.root_history();
+        let mut saved = saved.iter().flat_map(|history| &*history.messages);
+        // A compaction may have left fewer.
+        let is_saved = match saved.clone().count() < before {
+            true => saved.any(|saved| saved.content == message.content),
+            false => saved
+                .skip(before)
+                .any(|saved| saved.content == message.content),
+        };
+        self.redraw_session_with((!is_saved).then_some(message));
+    }
+
+    pub(crate) fn is_partly_seen(&self) -> bool {
+        self.partly_seen.is_some()
     }
 
     fn chat_for_event(&mut self, envelope: &Envelope) -> usize {

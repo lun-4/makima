@@ -88,7 +88,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 ## Live text
 
-- **live-1** Shows as it comes, with calls that the model still writes. The record takes its place. *A does not show such calls.*
+- **live-1** Shows as it comes, with calls that the model still writes. The record takes its place. It stays until that is there: the worker tells that an answer is complete before it saves it. *A does not show such calls.*
 - **live-2** A retry voids text, thoughts and calls of that try. *T does this. W shows "Hello worHello world", with the old calls. A too, without calls.*
 - **live-3** The line about the retry goes with the next text. *W keeps it.*
 - **live-4** After a lost link the text stays, and `…` on a line of its own marks what was missed. A record that comes with the replay ends both. *W drops the beginning without a sign.*

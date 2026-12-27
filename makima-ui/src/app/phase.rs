@@ -22,6 +22,9 @@ pub(crate) enum Phase {
         /// One that began before it and is not over yet.
         rewinds: Option<Rewind>,
     },
+    /// The session closes, for the daemon to open it. What is typed waits in the input box: a draft
+    /// would go into a session that nobody saves any more.
+    Giving,
     /// The worker stopped the session, which another process took or deleted. The client leaves.
     Ended,
     /// The worker is gone for good. Enter starts another one; the typed text stays.
@@ -35,7 +38,7 @@ impl Phase {
     /// Why the session takes no prompt now, and no other session its place.
     pub(crate) fn refusal(self) -> Option<&'static str> {
         match self {
-            Self::Replacing { .. } | Self::WorkerLost { restarts: true } => {
+            Self::Replacing { .. } | Self::Giving | Self::WorkerLost { restarts: true } => {
                 Some(REPLACEMENT_IN_PROGRESS)
             }
             Self::Ended => Some(LOCK_LOST_ERR),
@@ -52,13 +55,13 @@ impl Phase {
         match self {
             Self::Rewinding(rewind) => Some(rewind),
             Self::Replacing { rewinds } => rewinds,
-            Self::Live | Self::Ended | Self::WorkerLost { .. } => None,
+            Self::Live | Self::Giving | Self::Ended | Self::WorkerLost { .. } => None,
         }
     }
 
     /// Whether what is typed is the draft of the session.
     pub(super) fn has_draft(self) -> bool {
-        !self.is_over() && self.rewinds() != Some(Rewind::Commits)
+        !self.is_over() && self != Self::Giving && self.rewinds() != Some(Rewind::Commits)
     }
 
     pub(crate) fn is_rewinding(self) -> bool {
@@ -69,7 +72,7 @@ impl Phase {
         match self {
             Self::Live | Self::Rewinding(_) => *self = Self::Rewinding(stage),
             Self::Replacing { rewinds } => *rewinds = Some(stage),
-            Self::Ended | Self::WorkerLost { .. } => {}
+            Self::Giving | Self::Ended | Self::WorkerLost { .. } => {}
         }
     }
 
@@ -77,7 +80,7 @@ impl Phase {
         match self {
             Self::Rewinding(_) => *self = Self::Live,
             Self::Replacing { rewinds } => *rewinds = None,
-            Self::Live | Self::Ended | Self::WorkerLost { .. } => {}
+            Self::Live | Self::Giving | Self::Ended | Self::WorkerLost { .. } => {}
         }
     }
 
@@ -89,7 +92,14 @@ impl Phase {
                 };
             }
             Self::WorkerLost { restarts } => *restarts = true,
-            Self::Replacing { .. } | Self::Ended => {}
+            Self::Replacing { .. } | Self::Giving | Self::Ended => {}
+        }
+    }
+
+    /// Of a session in which nothing runs.
+    pub(crate) fn give(&mut self) {
+        if *self == Self::Live {
+            *self = Self::Giving;
         }
     }
 
@@ -97,6 +107,7 @@ impl Phase {
     pub(crate) fn end_replacement(&mut self) {
         match self {
             Self::Replacing { rewinds } => *self = rewinds.map_or(Self::Live, Self::Rewinding),
+            Self::Giving => *self = Self::Live,
             Self::WorkerLost { restarts } => *restarts = false,
             Self::Live | Self::Rewinding(_) | Self::Ended => {}
         }

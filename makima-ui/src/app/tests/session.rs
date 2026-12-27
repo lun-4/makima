@@ -1042,3 +1042,40 @@ fn history_replacement_retains_posts_but_hides_inactive_anchors(child: bool) {
             .any(|offset| { app.chats[index].message_at(offset).unwrap().text == REMOVED_POST })
     );
 }
+
+/// Who opens a session in the middle of an answer sees only its end, until all of it is known. The
+/// agent tells that before it saves the answer, so that may still be missing in the journal.
+#[test_case(false ; "that_is_not_saved_yet")]
+#[test_case(true ; "that_is_saved")]
+fn an_answer_that_was_seen_in_part_is_drawn_whole(is_saved: bool) {
+    const ANSWER: &str = "the beginning and the end";
+    let mut app = test_app();
+    let mut session = app.session_fixture();
+    session.push_message(Message::user("a prompt".into()));
+    app.set_session_fixture(&session);
+    app.redraw_session();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.partly_seen = Some(1);
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: "the end".into(),
+    }));
+    let answer = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: ANSWER.into(),
+        }],
+        ..Message::default()
+    };
+    if is_saved {
+        session.push_message(answer.clone());
+        app.set_session_fixture(&session);
+    }
+
+    app.complete_partly_seen(&answer);
+
+    assert_eq!(app.chats[0].message_count(), 2);
+    assert_eq!(app.chats[0].last_message_text(), ANSWER);
+    assert!(app.chats[0].streaming_text_is_empty());
+    assert!(!app.is_partly_seen());
+}

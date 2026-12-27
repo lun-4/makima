@@ -6,9 +6,12 @@ use std::io::{Write, stdout};
 use std::os::fd::RawFd;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+use std::panic::{self, PanicHookInfo};
 use std::path::Path;
 use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -27,6 +30,7 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use futures_lite::future::or;
 use makima_config::NotificationMethod;
 use makima_config::env::ClientEnv;
+use makima_domain::LockExt;
 use smol::process::Command as AsyncCommand;
 use tempfile::{Builder, TempPath};
 
@@ -73,6 +77,32 @@ pub(crate) enum Held {
 /// Answers whether the UI had the screen until now.
 pub(crate) fn hold(held: Held) -> bool {
     HELD.swap(held as u8, Ordering::AcqRel) == Held::Screen as u8
+}
+
+/// The thread that draws, as long as there is a [`TerminalGuard`].
+static DRAWS: Mutex<Option<ThreadId>> = Mutex::new(None);
+
+type PanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
+
+/// Whether the terminal belongs to another thread, which goes on when this one panics.
+pub fn is_drawn_elsewhere() -> bool {
+    let draws = *DRAWS.lock_unpoisoned();
+    draws.is_some_and(|thread| thread != thread::current().id())
+}
+
+/// Runs {init}, whose panic hook gives the terminal back, and has that hook only for the thread that
+/// draws. The sessions run in this process too, and the UI goes on when a tool of theirs panics.
+fn with_own_panic_hook<T>(init: impl FnOnce() -> T) -> T {
+    let before: Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync> = Arc::from(panic::take_hook());
+    let others = Arc::clone(&before);
+    panic::set_hook(Box::new(move |info| before(info)));
+    let done = init();
+    let gives_back: PanicHook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| match is_drawn_elsewhere() {
+        true => others(info),
+        false => gives_back(info),
+    }));
+    done
 }
 
 pub struct TerminalGuard;
@@ -357,7 +387,8 @@ impl TerminalGuard {
     pub fn init() -> Result<(Self, ratatui::DefaultTerminal)> {
         hold(Held::Screen);
         let guard = Self;
-        let terminal = ratatui::try_init()?;
+        *DRAWS.lock_unpoisoned() = Some(thread::current().id());
+        let terminal = with_own_panic_hook(ratatui::try_init)?;
         write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
         crate::terminal_image::init_graphics_detection();
         stdout().execute(EnableBracketedPaste)?;
@@ -372,6 +403,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let started = Instant::now();
         restore();
+        *DRAWS.lock_unpoisoned() = None;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "terminal restored"
@@ -723,6 +755,37 @@ mod tests {
             term_program,
             ..TerminalEnvironment::default()
         }
+    }
+
+    /// Under nextest every test has a process of its own, and so a hook of its own.
+    #[test]
+    fn only_a_panic_of_the_thread_that_draws_gives_the_terminal_back() {
+        const MISTAKE: &str = "a mistake";
+        let [heard, given_back] = [(); 2].map(|()| Arc::new(AtomicU8::new(0)));
+        let count = |counter: &Arc<AtomicU8>| {
+            let counter = Arc::clone(counter);
+            move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let (hear, give_back) = (count(&heard), count(&given_back));
+        panic::set_hook(Box::new(move |_| hear()));
+        *DRAWS.lock_unpoisoned() = Some(thread::current().id());
+        with_own_panic_hook(|| {
+            let before = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                give_back();
+                before(info);
+            }));
+        });
+        let counts = || [&heard, &given_back].map(|counter| counter.load(Ordering::Relaxed));
+        assert!(thread::spawn(|| panic!("{MISTAKE}")).join().is_err());
+        assert_eq!(counts(), [1, 0]);
+        assert!(panic::catch_unwind(|| panic!("{MISTAKE}")).is_err());
+        assert_eq!(counts(), [2, 1]);
+        *DRAWS.lock_unpoisoned() = None;
+        assert!(thread::spawn(|| panic!("{MISTAKE}")).join().is_err());
+        assert_eq!(counts(), [3, 2]);
     }
 
     #[test_case("notes.md" => Some("-notes.md".to_owned()) ; "a_name")]
