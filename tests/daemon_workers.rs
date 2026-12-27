@@ -1637,6 +1637,7 @@ fn a_crashed_worker_is_replaced_by_the_next_client() {
         |state| matches!(state, ThreadState::Failed { reason } if reason.contains('9')),
     );
     let phone = host.attach(&session);
+    host.prompt(&session, PROMPT);
     home.provider.next_turn().finish(ANSWER);
     phone.wait_for_record(ANSWER);
     assert_ne!(host.pid(&session), crashed);

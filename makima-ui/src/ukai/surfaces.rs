@@ -504,7 +504,7 @@ mod tests {
         const FIRST_REPEAT: Duration = Duration::from_millis(500);
         const REPEAT: Duration = Duration::from_millis(30);
         let mut surfaces = Surfaces::new();
-        let state = json!({ "items": [{ "label": "alpha" }, { "label": "beta" }] });
+        let state = json!({ "picker": ID, "items": [{ "label": "alpha" }, { "label": "beta" }] });
         let key = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
         let mut now = Instant::now();
         let mut deleted = 0;

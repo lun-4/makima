@@ -2102,8 +2102,11 @@ fn the_calls_of_a_script_are_saved_in_few_writes(is_watched: bool) {
         };
         poll_until(HANG_GUARD, saved).await.expect(NEVER_DURABLE);
         writes += appends.len();
-        // One for each delay, and those of the start and the end of the script.
-        let most = start.elapsed().div_duration_f64(NESTED_CALL_DELAY) as usize + 2;
+        // One for each delay, and those of the start and the end of the script. What a watcher asks
+        // parts the records in two, as its answer counts only those before it.
+        let delays = start.elapsed().div_duration_f64(NESTED_CALL_DELAY) as usize;
+        let writes_each = if is_watched { 2 } else { 1 };
+        let most = delays * writes_each + 2;
         assert!(writes <= most, "{writes} writes, expected {most} at most");
     });
 }

@@ -647,7 +647,7 @@ fn shift_tab_switches_the_mode(code: KeyCode, text: &str, expected: Option<&str>
 fn a_picker_of_a_plugin_asks_before_it_deletes() {
     const AGAIN: &str = "Press Ctrl+D again to delete";
     let mut screen = opened();
-    let state = json!({ "items": [{ "label": "a memory" }] });
+    let state = json!({ "picker": 1, "items": [{ "label": "a memory" }] });
     screen.part(ThreadPart::Surface(view::Surface {
         name: PICKER.to_owned(),
         id: 1,

@@ -53,7 +53,8 @@ export type Policy = {
 export type Service = {
   -- Returns the id of the copy, which goes on by itself.
   read start: (Service, copy: NewCopy) -> string,
-  -- Asks `policy` about every copy until the owner's activation ends.
+  -- Asks `policy` about every copy until the owner's activation ends. Call it in `init`: until
+  -- then nobody knows that there is a policy.
   read govern: (Service, owner: plugin.Owner, policy: Policy) -> (),
 }
 
