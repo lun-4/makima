@@ -748,14 +748,14 @@ fn record_submission(agent: &AgentRef) -> Result<(), String> {
 /// The editor takes the whole terminal, whichever tab is on screen. A
 /// relative {path} starts at the working directory of the agent that asked.
 ///
-/// The user edits a copy, and the changes are written to {path} when the
-/// editor closes. A file over 8 MiB or one that is not UTF-8 text is refused
-/// with a notice. If the file changed in the meantime, it stays as it is, and
-/// a notice names the file that has the user's text.
+/// In a session that the ukai daemon runs, the user edits a copy, and the changes
+/// are written to {path} when the editor closes. A file over 8 MiB or one that is
+/// not UTF-8 text is refused with a notice. If the file changed in the meantime,
+/// it stays as it is, and a notice names the file that has the user's text.
 ///
 /// An editor that opens a window of its own may return before the user wrote
-/// anything. What is saved there later is still written to {path} while the
-/// TUI runs, but nothing tells the plugin.
+/// anything. What is saved in a copy later is still written to {path} while the
+/// client runs, but nothing tells the plugin.
 ///
 /// @param path string File to open.
 /// @return (integer) Editor exit code, or -1 if no editor opened or the changes could not be saved.

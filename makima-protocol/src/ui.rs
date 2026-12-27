@@ -93,6 +93,13 @@ pub enum UiAction {
     /// Answered with an [`EditorResult`] once the user is done, and every
     /// [`EditorSave`] before that.
     OpenEditor(OpenEditor),
+    /// Opens the editor on the file itself. Only for a client in the process of
+    /// the worker. Answered with an [`EditorResult`].
+    EditInPlace {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<MakimaId>,
+        path: String,
+    },
     /// Puts the prompt `id` of `listed` in the input, as going back in the
     /// history does. Answered once it is there.
     RecallPrompt {

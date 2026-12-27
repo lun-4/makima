@@ -63,6 +63,7 @@ impl From<flume::Receiver<UiAction>> for HostEnd {
             sessions: SessionHost::default(),
             provider_stale: Arc::default(),
             own_theme: false,
+            edits_in_place: false,
         }
     }
 }

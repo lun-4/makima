@@ -114,6 +114,8 @@ pub(super) struct Worker {
     bridge: HostBridge,
     usage: UsageService,
     disk: Tasks<DiskNews>,
+    /// See [`HostEnd`].
+    edits_in_place: bool,
     open_edits: VecDeque<OpenEdit>,
     /// The prompts that a plugin saw last. A recall needs no store then, and
     /// cannot lag behind what the user types next.
@@ -186,6 +188,7 @@ enum PendingReply {
         file: EditedFile,
         edit: MakimaId,
     },
+    EditedInPlace(EditedFile),
 }
 
 /// What a client may still save, also after its connection broke.
@@ -212,6 +215,8 @@ struct EditedFile {
 /// answer.
 enum DiskNews {
     Read(EditedFile, Result<String, NotEditable>),
+    /// The client opens it by its path.
+    InPlace(EditedFile),
     /// The prompts a plugin asked for.
     Listed(
         Result<Vec<HistoryEntry>, String>,
@@ -376,6 +381,7 @@ impl Worker {
             sessions,
             provider_stale,
             own_theme,
+            edits_in_place,
         } = host.into();
         Self {
             actions,
@@ -395,6 +401,7 @@ impl Worker {
             bridge: HostBridge::new(events, sessions, own_theme),
             disk: Tasks::new(),
             open_edits: VecDeque::new(),
+            edits_in_place,
             listed_prompts: Arc::default(),
             shared: Shared::default(),
             asks: Asks::default(),
@@ -953,6 +960,9 @@ impl Worker {
         if !found {
             return self.finish_edit(file, Err(NotEditable::NoAgent.to_string()));
         }
+        if self.edits_in_place {
+            return self.disk.push(Box::pin(async { DiskNews::InPlace(file) }));
+        }
         self.disk.push(Box::pin(async move {
             // Where a link leads now is where the text goes, whatever becomes
             // of the link meanwhile.
@@ -1028,6 +1038,15 @@ impl Worker {
                 let reply = PendingReply::Editor { file, edit };
                 self.request(asked_by, &ui::UiAction::OpenEditor(request), reply)?;
             }
+            DiskNews::InPlace(file) => {
+                let Some(path) = file.path.to_str().map(str::to_owned) else {
+                    self.finish_edit(file, Err(NotEditable::PathNotText.to_string()));
+                    return Ok(());
+                };
+                let (asked_by, session_id) = (file.client, file.session_id);
+                let edit = ui::UiAction::EditInPlace { session_id, path };
+                self.request(asked_by, &edit, PendingReply::EditedInPlace(file))?;
+            }
             DiskNews::Read(file, Err(error)) => self.finish_edit(file, Err(error.to_string())),
             DiskNews::Listed(listed, reply) => {
                 let listed = listed.map(Arc::new);
@@ -1093,6 +1112,16 @@ impl Worker {
             self.notify_error(file.session_id.map(|id| id.to_string()), text);
             EDITOR_FAILED
         }));
+    }
+
+    /// The error is that of a client that is gone, which leaves the edit open.
+    fn end_edit(&self, file: EditedFile, response: Response) -> Option<RpcError> {
+        match response.into_result::<ui::EditorResult>() {
+            Ok(ui::EditorResult { exit_code }) => self.finish_edit(file, Ok(exit_code)),
+            Err(error) if error.code == NO_CLIENT_ATTACHED_CODE => return Some(error),
+            Err(error) => self.finish_edit(file, Err(error.message)),
+        }
+        None
     }
 
     /// Has {client} edit the plan of an agent, like a plugin would. The
@@ -1658,15 +1687,9 @@ impl Worker {
                 if let Some(open) = open.find(|open| open.id == edit) {
                     open.is_over = true;
                 }
-                match response.into_result::<ui::EditorResult>() {
-                    Ok(ui::EditorResult { exit_code }) => self.finish_edit(file, Ok(exit_code)),
-                    Err(error) if error.code == NO_CLIENT_ATTACHED_CODE => {
-                        return tracing::debug!(%error, "client did not answer");
-                    }
-                    Err(error) => self.finish_edit(file, Err(error.message)),
-                }
-                None
+                self.end_edit(file, response)
             }
+            PendingReply::EditedInPlace(file) => self.end_edit(file, response),
         };
         if let Some(error) = refused {
             tracing::debug!(%error, "client did not answer");
@@ -1880,6 +1903,8 @@ enum NotEditable {
     TooLarge,
     #[error("it is not UTF-8 text")]
     NotText,
+    #[error("its path is not UTF-8 text")]
+    PathNotText,
     #[error(transparent)]
     Unreadable(io::Error),
 }

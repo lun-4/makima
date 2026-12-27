@@ -663,8 +663,8 @@ pub enum UiAction {
     Storage(StorageState),
     /// From the worker's session host to its client.
     WorkerNotice(WorkerNotice),
-    /// What a frontend gets for an [`Self::OpenEditor`]: a local copy of the
-    /// file, for the session that asked.
+    /// What a frontend gets for an [`Self::OpenEditor`], for the session that
+    /// asked: a local copy of the file, or the file itself.
     EditCopy {
         session_id: Option<MakimaId>,
         path: PathBuf,

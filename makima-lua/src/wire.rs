@@ -126,6 +126,8 @@ pub struct HostEnd {
     provider_stale: Arc<AtomicBool>,
     /// Whether the client lives in another process, and with it its theme.
     own_theme: bool,
+    /// The client gets the path of a file to edit, and not a copy.
+    edits_in_place: bool,
 }
 
 impl HostEnd {
@@ -141,6 +143,7 @@ impl HostEnd {
             sessions: SessionHost::default(),
             provider_stale,
             own_theme: false,
+            edits_in_place: false,
         }
     }
 }
@@ -276,7 +279,14 @@ impl Frontend {
     /// of its own. Dropping the frontend ends the sessions of {host}, and then
     /// drops {keeps}, which is what {host} lives on.
     pub fn inside(host: impl Into<HostEnd>, keeps: impl Send + 'static) -> io::Result<Self> {
-        let host = host.into();
+        let host = HostEnd {
+            edits_in_place: true,
+            ..host.into()
+        };
+        Self::beside(host, keeps)
+    }
+
+    fn beside(host: HostEnd, keeps: impl Send + 'static) -> io::Result<Self> {
         let (connection, peer) = in_process(LOOPBACK_CLIENT, LOOPBACK_NAME);
         let (connecting, connections) = flume::bounded(1);
         let _ = connecting.send(connection);
@@ -467,9 +477,10 @@ fn wait_for_end(finished: &flume::Receiver<Infallible>) {
     }
 }
 
-/// A [`Frontend::inside`] whose port knows the host, for tests. Dropping it
-/// disconnects the client: the host still gets every call made so far, then
-/// every open request fails with `NO_UI_ERR`, and every later one at once.
+/// A [`Frontend::inside`] whose port knows the host, and that edits a copy as over
+/// a socket, for tests. Dropping it disconnects the client: the host still gets
+/// every call made so far, then every open request fails with `NO_UI_ERR`, and
+/// every later one at once.
 #[cfg(debug_assertions)]
 pub struct Loopback {
     /// Goes first, so that the worker loses its last client.
@@ -491,7 +502,7 @@ impl Loopback {
             let frontend = Frontend::connect(address, LOOPBACK_NAME, None)?;
             (frontend, Some(worker))
         } else {
-            (Frontend::inside(host, ())?, None)
+            (Frontend::beside(host, ())?, None)
         };
         frontend.port = frontend.port.clone().knowing(shared, sessions);
         Ok(Self {

@@ -913,6 +913,7 @@ impl Client {
                 | ui::UiAction::WinSaveView
                 | ui::UiAction::OpenListPicker(_)
                 | ui::UiAction::OpenEditor(_)
+                | ui::UiAction::EditInPlace { .. }
                 | ui::UiAction::RecallPrompt { .. }
                 | ui::UiAction::Session { .. }) => {
                     tracing::warn!(?action, "action needs a request to answer");
@@ -993,6 +994,16 @@ impl Client {
                 });
             }
             ui::UiAction::OpenEditor(editor) => self.open_editor(id, editor).await?,
+            ui::UiAction::EditInPlace { session_id, path } => {
+                let (reply_tx, reply) = flume::bounded(1);
+                self.show(UiAction::EditCopy {
+                    session_id,
+                    path: path.into(),
+                    copy: None,
+                    reply_tx,
+                });
+                self.answer(id, reply, |exit_code| Ok(ui::EditorResult { exit_code }));
+            }
             action @ (ui::UiAction::Notice { .. }
             | ui::UiAction::SetWindowTitle { .. }
             | ui::UiAction::PromptRemoved { .. }
