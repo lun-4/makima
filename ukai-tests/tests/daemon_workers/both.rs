@@ -363,3 +363,52 @@ fn a_subagent_looks_the_same_on_both() {
     drop((scout, main));
     both.end();
 }
+
+/// A picture that the user sent. What a terminal without graphics shows of it is text.
+#[test]
+fn a_picture_looks_the_same_on_both() {
+    const TEXT: &str = "look at it";
+    let (mut both, turn) = Both::new(YOLO, Home::let_it_see);
+    turn.finish(ANSWER);
+    both.same("before-picture", PROMPT, ANSWER);
+    let picture = both.desk.home.place.project().join("pixel.png");
+    fs::write(&picture, super::web::PICTURE).unwrap();
+    let pasted = format!("\x1b[200~{}\x1b[201~", picture.display());
+    both.ukai.type_keys(pasted.as_bytes());
+    both.ukai.wait_for_text("1 image");
+    Both::write(&mut both.ukai, TEXT);
+    let turn = both.next_turn();
+    assert!(turn.request.contains("data:image/png;base64,iVBOR"));
+    turn.finish("a pixel");
+    both.same("picture", ANSWER, "a pixel");
+    both.end();
+}
+
+/// Each asks in its own form what to do with a plan. The conversation behind it is the same, and
+/// so is what happens when one of them implements it.
+#[test]
+fn a_plan_leads_to_the_same_on_both() {
+    const OF_MAKIMA: &str = "Plan complete";
+    const OF_UKAI: &str = "The plan is complete";
+    const DOWN: &[u8] = b"\x1b[B";
+    let (mut both, turn) = Both::new(YOLO, |_| {});
+    turn.finish(ANSWER);
+    both.same("before-plan", PROMPT, ANSWER);
+    both.ukai.type_keys(SHIFT_TAB);
+    both.same("plans", PROMPT, "[PLAN]");
+    Both::write(&mut both.ukai, "think first");
+    let turn = both.next_turn();
+    let plan = json!({ "path": plan_path(&turn.request), "content": "# First the tests" });
+    turn.call("write", &plan);
+    both.next_turn().finish("it is written");
+    both.makima.wait_for_text(OF_MAKIMA);
+    both.ukai.wait_for_text(OF_UKAI);
+    both.ukai.wait_for_frame(TOO_EARLY, false);
+    both.ukai.type_keys(DOWN);
+    let turn = until_turn(&both.desk.home, &mut both.ukai, ENTER);
+    assert!(turn.request.contains("First the tests"));
+    turn.finish("it is implemented");
+    // `makima ukai` also shows the prompt that has the plan in it, and a tab of makima does not.
+    both.same("implemented", "it is implemented", "it is implemented");
+    both.end();
+}

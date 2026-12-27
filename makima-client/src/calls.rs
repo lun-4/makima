@@ -34,6 +34,9 @@ const US_PER_MS: u64 = 1000;
 const BACKGROUND: &str = "background";
 /// Of the calls that a call made, in its body.
 const SHOWN_MADE: usize = 100;
+/// The same, as rows of their own. All of them are told again when one changes, and a script may make
+/// thousands.
+const MADE_ROWS: usize = 300;
 
 #[derive(Default)]
 struct Seen {
@@ -473,7 +476,8 @@ impl Calls {
     /// The calls that this one made, with all that those made behind each.
     fn made(&self, journal: &Journal, call: &str) -> Vec<MadeCall> {
         let mut found = Vec::new();
-        let mut left: Vec<(u32, &Made)> = journal.made_by(call).rev().map(|it| (0, it)).collect();
+        let newest = journal.made_by(call).rev().take(MADE_ROWS);
+        let mut left: Vec<(u32, &Made)> = newest.map(|it| (0, it)).collect();
         while let Some((depth, made)) = left.pop() {
             let unseen = Seen::default();
             let seen = self.seen.get(&made.call).unwrap_or(&unseen);
@@ -494,7 +498,8 @@ impl Calls {
                 output_lines: output_lines(journal, &made.call),
                 shows_made: journal.shows_made(&made.call),
             });
-            let deeper = journal.made_by(&made.call).rev();
+            let room = MADE_ROWS.saturating_sub(found.len() + left.len());
+            let deeper = journal.made_by(&made.call).rev().take(room);
             left.extend(deeper.map(|it| (depth + 1, it)));
         }
         found
@@ -834,6 +839,20 @@ mod tests {
             ("second", 0, ToolState::Failed, 0, "a \u{b7} 3 matches"),
         ];
         assert_eq!(made, expected);
+    }
+
+    #[test]
+    fn a_script_has_only_its_newest_calls_as_rows() {
+        let (calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        for number in 0..=MADE_ROWS {
+            let opened = json!({ "op": "opened", "parent": CALL, "tool": "read" });
+            let record = json!({ "t": "call", "id": number.to_string(), "d": opened });
+            apply(&mut journal, &record);
+        }
+        let made = calls.made(&journal, CALL);
+        let ends = [made.first(), made.last()].map(|made| made.unwrap().call.clone());
+        assert_eq!(made.len(), MADE_ROWS);
+        assert_eq!(ends, ["1".to_owned(), MADE_ROWS.to_string()]);
     }
 
     #[test]

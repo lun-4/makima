@@ -330,8 +330,15 @@ fn size(item: &Item) -> usize {
         | Item::Agent { text, .. }
         | Item::Thinking { text, .. }
         | Item::Note { text, .. } => text.len(),
-        Item::Tool { header, lines, .. } => {
-            header.len() + lines.iter().map(String::len).sum::<usize>()
+        Item::Tool {
+            header,
+            lines,
+            made,
+            ..
+        } => {
+            let lines = lines.iter().map(String::len).sum::<usize>();
+            let made = made.iter().map(|made| made.call.len() + made.header.len());
+            header.len() + lines + made.sum::<usize>()
         }
     }
 }

@@ -137,7 +137,7 @@ pub enum Item {
         /// something else than a text.
         output_lines: u32,
         /// The calls that it made, and that those made, in the order they were made. Each stands
-        /// before those that it made itself.
+        /// before those that it made itself. Of very many only the newest.
         made: Vec<MadeCall>,
         /// They are what it has to show, and its own body is not.
         shows_made: bool,
