@@ -215,6 +215,16 @@ A few things to know about it:
 
 There is also an app for Android. It is an experiment, and you [build it yourself](https://github.com/lun-4/makima/blob/mistress/android/README.md). It scans the same code, needs no web server, and treats your messages as the web client does. It does not show the windows and pickers of plugins. A command that knows this answers in text, as `/btw` does.
 
+## After an update
+
+A daemon that runs stays on the version it began with, and so do its threads. Restart it after you update makima on that machine:
+
+```bash
+systemctl --user restart makima-daemon    # or as you run it
+```
+
+Turns go on when the daemon is back. [Jobs in the background](#jobs-in-the-background) do not.
+
 ## What it does not do
 
 - **Copies are not kept in sync.** A copy is made once. After that it is a folder of its own, so use git between them.

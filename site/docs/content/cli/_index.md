@@ -282,7 +282,7 @@ What to know once the daemon has the session:
 - While the daemon has it, no makima can delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
 - If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.
 - What you restricted stays: `--disallowed-tools`, `--allowed-tools`, `--no-project`, `--no-plugins`, `--no-commands`, `--system-prompt`, `--append-system-prompt` and the other flags of the session are kept with it, also over a restart of the daemon. Only `--yolo` and `--trust` count for this one run. Opened again without the flags and handed over with `/rc` once more, the session loses them.
-- In the folder of a [project](#machines-and-projects), or in one below it, the session belongs to that project from then on, with the sandbox that you may have given it.
+- In the folder of a [project](#machines-and-projects), or in one below it, the session belongs to that project from then on, with the sandbox that you may have given it. The process stays the same, so the sandbox starts only with the next one: `makima ukai thread stop <ID>` and a new message get you there at once.
 - When the daemon starts a session again, it does so with its own environment. API keys that only your shell has are missing there, so save them with `makima auth login`, or start the daemon with them.
 
 If the daemon goes away before it has the session, the session stays with your makima, and a notice says so. The same happens when the daemon keeps its sessions in another database, because makima was started with `--storage-server`.
@@ -291,7 +291,7 @@ If the daemon goes away before it has the session, the session stays with your m
 
 To add a machine or a phone, run `ukai invite` on a machine you have. It prints a QR code for the phone, and the `enroll <TICKET>` command for the machine, which needs a daemon running too. `enroll --print-ticket` prints the ticket alone, for scripts. A ticket lets in one device, within 10 minutes. If the connection breaks before both know each other, `enroll` says so, and the same ticket works again on that device. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup. On the local network, daemons find each other by mDNS, without the internet; `--no-local-discovery` turns that off.
 
-Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. Threads that it started on your other machines go on. A phone cannot revoke. It lists the machines the revoked one had let in, which go with it unless you `--keep` them. That includes whoever came in because a phone asked one of your machines for a code, and codes it asked for that nobody has used yet stop working. It also lists the machines that any of those who go had revoked. These stay out unless you `--decline` that. Whom you keep changes both lists, so they are shown for your choice. A machine that another one of yours let in, before the machine you revoke from heard of it, is shut out too until you enroll it again.
+Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. Threads that it started on your other machines go on. A phone cannot revoke. The command lists the machines the revoked one had let in, which go with it unless you `--keep` them. That includes whoever came in because a phone asked one of your machines for a code, and codes it asked for that nobody has used yet stop working. It also lists the machines that any of those who go had revoked. These stay out unless you `--decline` that. Whom you keep changes both lists, so they are shown for your choice. A machine that another one of yours let in, before the machine you revoke from heard of it, is shut out too until you enroll it again.
 
 `ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
 
@@ -353,7 +353,7 @@ makima update --no-color
 makima rollback          # previous version
 ```
 
-Uses the same install locations as the install scripts.
+Uses the same install locations as the install scripts. A `makima daemon` that runs stays on the version it began with, so [restart it](/docs/ukai/#after-an-update) after both.
 
 ### `makima acp`
 

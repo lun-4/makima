@@ -1575,7 +1575,6 @@ fn a_thread_that_another_makima_has_stays_until_it_can_be_deleted() {
     machine.stop();
 }
 
-/// The copy goes on without the thread, which does not come back with it.
 #[test]
 fn a_thread_that_is_opened_while_it_is_deleted_gets_no_worker() {
     let home = Home::new();
@@ -1618,6 +1617,7 @@ fn a_thread_that_is_opened_while_it_is_deleted_gets_no_worker() {
     host.stop();
 }
 
+/// The copy goes on without the thread, which does not come back with it.
 #[test]
 fn a_thread_deleted_during_its_copy_never_starts() {
     let (mut desk, mut laptop) = pair();
