@@ -6,7 +6,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs,
     io::{self, BufRead, BufWriter},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
@@ -28,6 +27,7 @@ use ukai_transfer::{Incoming, Plan, ReceiveError, SendError, Source, is_worktree
 
 use crate::{
     asks::{Ask, Errand, PeerError, Peers, read_answer, read_line, write_answer, write_line},
+    folders::is_free,
     mesh::{Mesh, MeshError},
     plugins::Plugins,
     projects::{self, ProjectError},
@@ -61,6 +61,8 @@ pub enum CopyError {
     InUse(String),
     #[error("cannot delete {path}: {error}")]
     Delete { path: String, error: io::Error },
+    #[error("it is not known whether {path} is there: {error}")]
+    Unknown { path: String, error: io::Error },
     /// What a transfer policy says.
     #[error("{0}")]
     Refused(String),
@@ -78,6 +80,14 @@ pub enum CopyError {
     Send(#[from] SendError),
     #[error(transparent)]
     Receive(#[from] ReceiveError),
+}
+
+/// A copy that cannot be looked at is not gone: nobody makes another one or forgets this one.
+fn unknown(path: &str, error: io::Error) -> CopyError {
+    CopyError::Unknown {
+        path: path.to_owned(),
+        error,
+    }
 }
 
 impl CopyError {
@@ -365,7 +375,7 @@ impl Copies {
         }
         // A copy whose folder is gone may be made again.
         if let Some(copy) = projects::copy_on(&self.state, project, here)
-            && fs::symlink_metadata(&copy.path).is_ok()
+            && !is_free(Path::new(&copy.path)).map_err(|error| unknown(&copy.path, error))?
         {
             return Err(self.already_there(copy.path));
         }
@@ -461,7 +471,7 @@ impl Copies {
     /// Does `work`, which makes `folder` and deletes it again or moves it away. If this daemon dies
     /// meanwhile, the next one knows the folder for ukai's own.
     fn temporarily<T>(&self, folder: &Path, work: impl FnOnce() -> T) -> Result<T, CopyError> {
-        let is_there = || fs::symlink_metadata(folder).is_ok();
+        let is_there = || !is_free(folder).unwrap_or(false);
         if is_there() {
             return Err(ReceiveError::Exists(folder.to_owned()).into());
         }
@@ -549,7 +559,7 @@ impl Copies {
         }
         let folder = Path::new(&copy.path);
         let is_ours = self.state.is_made_folder(&copy.path)?;
-        if is_ours && fs::symlink_metadata(folder).is_ok() {
+        if is_ours && !is_free(folder).map_err(|error| unknown(&copy.path, error))? {
             if let Some(other) = projects::inside(&self.state, project, folder) {
                 return Err(CopyError::InUse(other.name));
             }

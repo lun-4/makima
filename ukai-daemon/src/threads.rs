@@ -45,6 +45,7 @@ use ukai_store::OwnedSession;
 use crate::{
     activity::{Activity, Attached, CutOff},
     channel::{Incoming, Outgoing, Pipe},
+    folders::{Folders, IsThere, NotKnown},
     launch::{Access, LaunchRequest, Mount, Spawner, SpecError, check, mounts_for},
     plugins::{Plugins, Served},
     projects::{self, NoAnswer},
@@ -116,6 +117,8 @@ pub enum ThreadError {
     #[error(transparent)]
     Folder(#[from] NoAnswer),
     #[error(transparent)]
+    FolderNotKnown(#[from] NotKnown),
+    #[error(transparent)]
     Worker(#[from] WorkerError),
     #[error(transparent)]
     State(#[from] StateError),
@@ -149,6 +152,8 @@ pub struct WorkerOptions {
     pub env: BTreeMap<String, String>,
     /// The entry `spawner`, unless `ukai.luau` replaces it.
     pub spawner: Arc<dyn Spawner>,
+    /// How it looks for folders.
+    pub is_there: IsThere,
     /// How often idle workers are looked for.
     pub idle_poll: Duration,
     /// How long a worker may leave a simple request without an answer before it counts as stuck.
@@ -232,6 +237,7 @@ struct Inner {
     changed: Arc<Event>,
     closing: AtomicBool,
     models: AsyncMutex<Option<Models>>,
+    folders: Folders,
 }
 
 /// Session and what happened in it.
@@ -343,6 +349,7 @@ impl Threads {
             (id, Arc::new(Thread::new(owned, Arc::new(activity))))
         });
         let threads = Mutex::new(threads.collect());
+        let folders = Folders::new(Arc::clone(&workers.is_there));
         Ok(Self(Arc::new(Inner {
             state,
             workers,
@@ -352,7 +359,12 @@ impl Threads {
             changed,
             closing: AtomicBool::new(false),
             models: AsyncMutex::default(),
+            folders,
         })))
+    }
+
+    pub(crate) fn folders(&self) -> &Folders {
+        &self.0.folders
     }
 
     /// Notified whenever [`Self::list`] may say something else.
@@ -407,6 +419,9 @@ impl Threads {
             cwd,
             model,
         } = new;
+        if !self.folders().has(&cwd).await? {
+            return Err(ThreadError::MissingFolder(cwd));
+        }
         let activity = self.activity();
         let worker = self
             .launch(
@@ -582,7 +597,8 @@ impl Threads {
             flags,
             first,
         } = given;
-        let project = projects::around(&self.0.state, Path::new(&cwd))
+        let links = self.folders().links();
+        let project = projects::around(&self.0.state, links, Path::new(&cwd))
             .await
             .map_err(ThreadError::from)?;
         let owned = OwnedSession {
@@ -820,20 +836,29 @@ impl Threads {
         if self.0.closing.load(Ordering::Acquire) {
             return Err(ThreadError::ShuttingDown);
         }
-        if !cwd.is_dir() {
-            return Err(ThreadError::MissingFolder(cwd.to_owned()));
-        }
-        let workers = &self.0.workers;
         let plugins = &self.0.plugins;
         let once = first.map_or(&[][..], |first| &first.flags);
         let flags = [flags, once].concat();
-        let request = launch_request(workers, cwd, session_id, project, &flags)?;
+        let session_id = session_id.map(str::to_owned);
+        let (threads, cwd) = (self.clone(), cwd.to_owned());
+        let project = project.map(str::to_owned);
+        let request = smol::unblock(move || {
+            launch_request(
+                &threads.0.workers,
+                cwd,
+                session_id.as_deref(),
+                project,
+                &flags,
+            )
+        });
+        let request = request.await?;
         let Served { entry, value: spec } = plugins
             .launch_spec(&request)
             .await
             .map_err(ThreadError::Spawner)?;
         check(&spec, &request, &plugins.allowed_launchers())
             .map_err(|error| ThreadError::Spec { entry, error })?;
+        let workers = &self.0.workers;
         Ok(Worker::launch(
             &spec,
             first.map(|first| &first.env),
@@ -903,8 +928,9 @@ impl Threads {
         let activity = Arc::clone(&thread.activity);
         let began_in = PathBuf::from(&owned.cwd);
         let project = owned.project.as_deref();
-        let folder = projects::folder_of_thread(&self.0.state, project, &began_in, Path::is_dir)
-            .ok_or_else(|| ThreadError::MissingFolder(began_in.clone()))?;
+        let folder =
+            projects::folder_of_thread(&self.0.state, self.folders(), project, &began_in).await?;
+        let folder = folder.ok_or_else(|| ThreadError::MissingFolder(began_in.clone()))?;
         let moved = folder != began_in;
         owned.cwd = folder.to_string_lossy().into_owned();
         let worker = self
@@ -1245,11 +1271,12 @@ fn activity(state: &State, changed: &Arc<Event>, happened: &Happened) -> Activit
     })
 }
 
+/// Blocks on the disk.
 fn launch_request(
     workers: &WorkerOptions,
-    cwd: &Path,
+    cwd: PathBuf,
     session_id: Option<&str>,
-    project: Option<&str>,
+    project: Option<String>,
     flags: &[String],
 ) -> Result<LaunchRequest, ThreadError> {
     let store = format!("--storage-server={}", workers.store.url);
@@ -1268,13 +1295,13 @@ fn launch_request(
         mounts.push(Mount::new(offload, Access::Write));
     }
     // A worker that only lists models has no session, and works nowhere.
-    let (mounts, exposed) = mounts_for(&mounts, session_id.map(|_| cwd));
+    let (mounts, exposed) = mounts_for(&mounts, session_id.map(|_| cwd.as_path()));
     Ok(LaunchRequest {
         argv,
         program: workers.program_file.clone(),
         env: workers.env.clone(),
-        cwd: cwd.to_owned(),
-        project: project.map(str::to_owned),
+        cwd,
+        project,
         mounts,
         exposed,
     })

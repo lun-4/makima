@@ -985,7 +985,7 @@ async fn perform(
             ask::RevokeNode::written(mesh.revoke(&node, &choices)?)
         }
         Request::ListProjects {} => {
-            let mut missing = fleet.missing();
+            let mut missing = fleet.missing().await;
             let mut known = projects::list(state);
             for project in &mut known {
                 project.missing = missing.remove(&project.id).unwrap_or_default();
@@ -1019,7 +1019,7 @@ async fn perform(
         Request::StartCopy { project, to, from } => {
             ask::StartCopy::written(copies.copy(&project, &to, from)?)
         }
-        Request::ListThreads {} => ask::ListThreads::written(fleet.list()),
+        Request::ListThreads {} => ask::ListThreads::written(fleet.list().await),
         Request::StartThread { thread } => ask::StartThread::written(fleet.start(*thread).await?),
         Request::PromptThread {
             machine,
