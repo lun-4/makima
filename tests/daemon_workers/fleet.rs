@@ -1354,6 +1354,28 @@ fn a_thread_whose_start_was_cut_off_starts_under_the_next_daemon() {
     desk.stop();
 }
 
+/// Nothing of it was cut off, so the next crash is the first one.
+#[test]
+fn the_end_of_a_daemon_is_no_crash_of_an_idle_thread() {
+    let home = Home::new();
+    let mut daemon = DaemonProcess::start(&home.place, None);
+    let mut client = connect(&home.place, "test");
+    let thread = Box::new(on(&client.welcome.node));
+    let StartedThread { thread, .. } = client.request(&Request::StartThread { thread }).unwrap();
+    drop(client);
+    daemon.kill();
+
+    let host = Host::start(&home.place);
+    host.wait_idle(&thread);
+    host.prompt(&thread, PROMPT);
+    let turn = home.provider.next_turn();
+    host.wait_working(&thread);
+    host.crash(&thread, &turn);
+    home.provider.next_turn().finish(ANSWER);
+    host.wait_idle(&thread);
+    host.stop();
+}
+
 /// Revoking a machine, or the token of a device, ends what it has open at once.
 #[test]
 fn revoke_ends_open_channels() {

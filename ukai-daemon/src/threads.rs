@@ -955,8 +955,16 @@ impl Threads {
             self.store(owned.clone()).await?;
             *thread.owned.lock_unpoisoned() = owned;
             thread.activity.touch();
+            worker.subscribe(&session_id).await?;
+            if thread.activity.cut_off() == Some(CutOff::Daemon) {
+                // On record before it goes on, as it may be what ended the daemon.
+                if worker.has_interrupted_turn(&session_id).await? {
+                    self.may_go_on(thread).await;
+                }
+                thread.activity.take_cut_off();
+            }
             worker.restored(&session_id)?;
-            worker.follow(&session_id).await?;
+            worker.activate(&session_id).await?;
             if moved {
                 worker.work_in(&session_id, opened.root, &folder).await?;
             }
@@ -1065,9 +1073,14 @@ impl Threads {
     /// Looks into a crash that nobody looked into yet, before another worker starts for whomever.
     /// Returns whether the thread is given up.
     async fn count_crash(&self, thread: &Thread, tells: bool) -> bool {
-        let Some(by) = thread.activity.take_cut_off() else {
+        let Some(by) = thread.activity.cut_off() else {
             return thread.owned.lock_unpoisoned().is_given_up;
         };
+        // Only its worker knows whether it was in a turn, see `resume`.
+        if by == CutOff::Daemon && !self.was_cut_off_lately(thread) {
+            return false;
+        }
+        thread.activity.take_cut_off();
         if self.may_go_on(thread).await {
             return false;
         }
@@ -1083,13 +1096,11 @@ impl Threads {
     /// Whether a turn that was cut off just now goes on by itself. On record before it does, as the
     /// turn may be what ends the daemon too.
     async fn may_go_on(&self, thread: &Thread) -> bool {
-        let now = (self.0.state.now)();
+        let is_given_up = self.was_cut_off_lately(thread);
         let owned = {
             let mut owned = thread.owned.lock_unpoisoned();
-            let last = owned.cut_off_ms.replace(now);
-            owned.is_given_up = last.is_some_and(|last| {
-                u128::from(now.saturating_sub(last)) < RECOVERY_PAUSE.as_millis()
-            });
+            owned.cut_off_ms = Some((self.0.state.now)());
+            owned.is_given_up = is_given_up;
             owned.clone()
         };
         let may = !owned.is_given_up;
@@ -1097,6 +1108,12 @@ impl Threads {
             tracing::error!(%error, "it is not recorded that a turn was cut off");
         }
         may
+    }
+
+    fn was_cut_off_lately(&self, thread: &Thread) -> bool {
+        let now = (self.0.state.now)();
+        let last = thread.owned.lock_unpoisoned().cut_off_ms;
+        last.is_some_and(|last| u128::from(now.saturating_sub(last)) < RECOVERY_PAUSE.as_millis())
     }
 
     /// Continues what a daemon before this one left, then looks after the workers: those that nobody

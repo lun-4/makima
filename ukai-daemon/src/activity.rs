@@ -63,7 +63,7 @@ impl Work {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CutOff {
     Worker,
-    /// The last daemon, and every worker with it.
+    /// The last daemon, and every worker with it, maybe not in a turn.
     Daemon,
 }
 
