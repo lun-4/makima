@@ -50,11 +50,16 @@ impl App {
             });
         }
         for (chat, source) in read {
-            self.change_parked(chat, |input| {
-                if image::has_room_for(input.pending_images(), &source) {
+            let is_attached = self.change_parked(chat, |input| {
+                let has_room = image::has_room_for(input.pending_images(), &source);
+                if has_room {
                     input.attach_image(source);
                 }
+                has_room
             });
+            if !is_attached {
+                self.paste_failed(ATTACHED_LIMIT_ERROR);
+            }
         }
     }
 
