@@ -477,3 +477,17 @@ fn a_plan_leads_to_the_same_on_both() {
     both.same("implemented", "it is implemented", "it is implemented");
     both.end();
 }
+
+/// Only what changed is in the file, as makima shows more of it around that.
+#[test]
+fn an_edit_shows_what_it_changed_on_both() {
+    let (both, turn) = Both::new(YOLO, |home| {
+        fs::write(home.place.project().join("a.txt"), "before\n").unwrap();
+    });
+    let file = both.desk.home.place.project().join("a.txt");
+    let edit = json!({ "path": file, "old_string": "before", "new_string": "after" });
+    turn.call("edit", &edit);
+    both.next_turn().finish(ANSWER);
+    both.same("edit", PROMPT, "+ after");
+    both.end();
+}

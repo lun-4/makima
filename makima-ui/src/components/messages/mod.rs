@@ -177,6 +177,13 @@ pub struct MessagesPanel {
     cancel_notice: Option<usize>,
 }
 
+/// A structured output like a diff is drawn here with full fidelity, and a plugin would replace it
+/// with less.
+fn is_drawn_here(call: &DisplayMessage) -> bool {
+    let output = call.tool_output.as_ref();
+    output.is_some_and(|output| output.structured_display_text().is_some())
+}
+
 impl MessagesPanel {
     pub fn new(
         ui_config: UiConfig,
@@ -1211,7 +1218,7 @@ impl MessagesPanel {
     fn closed_step_request(&self, step: &DisplayMessage, theme: u64) -> Option<ToolBodyRequest> {
         let id = step.role.tool_id().filter(|_| is_drawn_by_tool(step))?;
         Some(ToolBodyRequest {
-            header_only: step.render_snapshot.is_none(),
+            header_only: step.render_snapshot.is_none() || is_drawn_here(step),
             ..self.body_request(id, Vec::new(), theme)
         })
     }
@@ -1805,13 +1812,8 @@ impl MessagesPanel {
     }
 
     fn has_plugin_body(&self, tool_id: &str) -> bool {
-        self.find_call(tool_id).is_some_and(|msg| {
-            is_drawn_by_tool(msg)
-                && msg
-                    .tool_output
-                    .as_ref()
-                    .is_some_and(|output| output.structured_display_text().is_none())
-        })
+        self.find_call(tool_id)
+            .is_some_and(|msg| is_drawn_by_tool(msg) && !is_drawn_here(msg))
     }
 
     fn body_request(&self, tool_id: &str, clicks: Vec<usize>, theme: u64) -> ToolBodyRequest {
@@ -1820,7 +1822,7 @@ impl MessagesPanel {
             agent: self.restore_agent,
             clicks,
             theme,
-            header_only: false,
+            header_only: self.find_call(tool_id).is_some_and(is_drawn_here),
         }
     }
 

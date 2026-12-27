@@ -285,9 +285,6 @@ struct FinishedCall {
     output: String,
     state: Option<Value>,
     is_error: bool,
-    /// Set for structured outputs like a diff: the frontend draws those with
-    /// full fidelity, and a plugin would replace them with less.
-    header_only: bool,
 }
 
 impl FinishedCall {
@@ -298,7 +295,6 @@ impl FinishedCall {
             output: output.as_text(),
             state: output.state().cloned(),
             is_error,
-            header_only: output.structured_display_text().is_some(),
         }
     }
 
@@ -353,7 +349,6 @@ impl OpenSession {
                 output: text.to_owned(),
                 state: None,
                 is_error,
-                header_only: false,
             },
         })
     }
@@ -471,7 +466,7 @@ impl ToolCalls {
                 Some(agent) => root.manager().reference(*agent),
                 None => root.clone(),
             }),
-            header_only: call.header_only || *header_only,
+            header_only: *header_only,
         })
     }
 }
@@ -633,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn a_structured_output_gets_only_its_header_from_the_plugin() {
+    fn a_structured_output_is_drawn_for_whoever_does_not_draw_it_itself() {
         let (calls, log, _) = opened(Vec::new());
         let journal = calls.sessions[0].root.manager().journal().projection();
         log.record(&start(), &journal);
@@ -644,7 +639,14 @@ mod tests {
             summary: String::new(),
         };
         log.record(&done(diff), &journal);
-        assert!(calls.restore_item(&request(None)).unwrap().header_only);
+        for header_only in [true, false] {
+            let request = ToolBodyRequest {
+                header_only,
+                ..request(None)
+            };
+            let item = calls.restore_item(&request).unwrap();
+            assert_eq!(item.header_only, header_only);
+        }
     }
 
     #[test]

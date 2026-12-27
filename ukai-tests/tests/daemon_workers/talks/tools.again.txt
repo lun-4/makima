@@ -11,7 +11,8 @@
 -  3   }
 -  edit  a.rs (1 lines)
 +  edit  one
-+  edited a.rs
++  2 - one
++    + two
 +  edit  missing (1 lines)
 -  index  a.rs (2 lines) (2 lines)
 +  index  ~/project/a.rs (2 lines)

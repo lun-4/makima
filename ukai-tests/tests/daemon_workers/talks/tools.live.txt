@@ -6,7 +6,8 @@
 -  2 -     println!("one");
 -    +     println!("two");
 -  3   }
-+  edited a.rs
++  2 - one
++    + two
 ~  edit  a.rs (1 lines)
 -  index  a.rs (3 lines) (2 lines)
 +  index  a.rs (2 lines)
