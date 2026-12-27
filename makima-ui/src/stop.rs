@@ -77,7 +77,7 @@ impl StopRequest {
         Ok(Self::default())
     }
 
-    pub(crate) fn check_terminal(&self) {}
+    pub fn check_terminal(&self) {}
 
     pub(crate) fn leave_interrupts_to_editor(&self, _editing: bool) {}
 }
