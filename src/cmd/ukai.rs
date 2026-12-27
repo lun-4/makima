@@ -1,6 +1,7 @@
 //! `makima daemon` and `makima ukai`.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
@@ -16,12 +17,14 @@ use color_eyre::{Report, Result};
 use flate2::read::GzDecoder;
 use futures_lite::StreamExt;
 use jiff::{Timestamp, tz::TimeZone};
+use makima_lua::SessionsElsewhere;
 use makima_storage::auth::AUTH_DIR;
 use makima_storage::plans::PLANS_DIR;
 use makima_storage::{StateDir, now_millis, paths};
 use makima_ui::{Said, format_size, invitation_help, qr_lines, transcript};
 use smol::channel;
 use tracing::error;
+use ukai_cli::{LocalDaemon, RunFlags};
 use ukai_client::Failure;
 use ukai_daemon::{
     Access, Client, ClientError, Daemon, Mount, NativeSpawner, Network, Options, PATIENCE,
@@ -29,14 +32,14 @@ use ukai_daemon::{
 };
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, NewThread, NodeInfo,
-    Place, ProjectInfo, Remedy, RevocationImpact, StartedThread, ThreadInfo, ThreadState,
+    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, FirstRun, Message, NewThread,
+    NodeInfo, Place, ProjectInfo, Remedy, RevocationImpact, StartedThread, ThreadInfo, ThreadState,
     TransferState, ask,
 };
 
 use super::storage::{SHUTDOWN_SIGNALS, Serving, is_yes, prepare_serve};
 use super::subcmd::print_lines;
-use crate::cli::{DaemonAction, ProjectAction, ThreadAction, UkaiAction};
+use crate::cli::{Cli, DaemonAction, ProjectAction, ThreadAction, UkaiAction};
 
 pub const DAEMON_READY_MSG: &str = "ukai daemon ready, node";
 const STOPPING_MSG: &str =
@@ -97,6 +100,26 @@ const UNKNOWN_NODE: &str = "unknown machine";
 /// ukai's own state, next to makima's.
 fn ukai_dir(state: &StateDir) -> PathBuf {
     state.path().with_file_name(APP_DIR)
+}
+
+/// The environment of this process, without what is no text.
+fn shell_env() -> BTreeMap<String, String> {
+    env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
+/// The sessions that the daemon of this machine has. With the flags and the environment that this
+/// process has now, for a session that goes there.
+pub fn sessions(cli: &Cli, state: &StateDir) -> Option<Arc<dyn SessionsElsewhere>> {
+    let run = RunFlags {
+        lasting: cli.lasting_args(),
+        first: FirstRun {
+            flags: cli.first_run_args(),
+            env: shell_env(),
+        },
+    };
+    Some(Arc::new(LocalDaemon::new(state.clone(), run)))
 }
 
 /// How others reach the daemon.
@@ -196,7 +219,7 @@ struct Folders {
 /// Workers run this very program, also after an update replaced its file, and also behind a
 /// launcher.
 fn worker_options(state: &StateDir, serving: &Serving) -> Result<WorkerOptions> {
-    let binary = std::env::current_exe().context("find the makima program")?;
+    let binary = env::current_exe().context("find the makima program")?;
     let running = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
     let runs_on = match binary.starts_with(NIX_STORE) {
         true => PathBuf::from(NIX_STORE),

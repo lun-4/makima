@@ -1,37 +1,32 @@
-//! The sessions that the daemon of this machine has, as tabs of makima. Such a
-//! tab is what one is after `/rc`: the thread goes on without it, and when the
-//! daemon is gone, the tab says so.
+//! The sessions that the daemon of this machine has, for makima. A tab on one is what it is after
+//! `/rc`: the thread goes on without it, and when the daemon is gone, the tab says so.
 
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::io::BufReader;
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
-use makima_lua::{Frontend, Passage};
+use makima_lua::{Passage, SessionElsewhere, SessionsElsewhere, Taken, TakesSessions};
 use makima_storage::StateDir;
 use makima_storage::halt::halt_at;
 use makima_storage::session_lock;
-use ukai_client::{Client, ClientError, Given, NoDaemon, give, has_worker, may_give, threads_here};
+use ukai_client::{Client, ClientError, NoDaemon};
 use ukai_protocol::{FirstRun, GivenThread};
 
-use crate::workers::TabWorker;
-
-use super::daemon::setup;
+use crate::sessions::{give, has_worker, held_by_daemon, may_give, threads_here};
 
 /// What the other clients of a thread call makima.
 const CLIENT_NAME: &str = "tui";
 const ENDS_WITH: &str =
     "ends with the first worker that it starts for the session, and /yolo stays";
 
-/// The daemon of this machine. Clones share what goes to it with a session.
-#[derive(Clone)]
+/// The daemon of this machine.
 pub struct LocalDaemon {
     state: StateDir,
-    run: Arc<RunFlags>,
+    run: RunFlags,
 }
 
 /// How the user started makima, for the workers of a session that goes to the
@@ -44,50 +39,15 @@ pub struct RunFlags {
     pub first: FirstRun,
 }
 
-/// A thread that a tab can show.
-pub struct DaemonThread {
-    pub worker: TabWorker,
-    /// Where it began.
-    pub cwd: PathBuf,
-}
-
 impl LocalDaemon {
     pub fn new(state: StateDir, run: RunFlags) -> Self {
-        Self {
-            state,
-            run: Arc::new(run),
-        }
+        Self { state, run }
     }
+}
 
-    /// What ends with the first worker that the daemon has for a session.
-    pub(crate) fn ends_with(&self) -> Option<String> {
-        let flags = &self.run.first.flags;
-        (!flags.is_empty()).then(|| format!("{} {ENDS_WITH}", flags.join(" and ")))
-    }
-
-    /// Whether the daemon would take {session}. Blocks.
-    pub(crate) fn would_take(&self, session: MakimaId) -> Result<(), String> {
-        may_give(&self.state, CLIENT_NAME, &session.to_string()).map_err(|error| error.to_string())
-    }
-
-    /// Has the daemon open {session}, which is saved and released. Blocks until
-    /// it did.
-    pub(crate) fn hand_over(&self, session: MakimaId, cwd: String) -> Given {
-        let RunFlags { lasting, first } = &*self.run;
-        let thread = GivenThread {
-            session: session.to_string(),
-            cwd,
-            flags: lasting.clone(),
-            first: first.clone(),
-        };
-        halt_at("given");
-        give(&self.state, CLIENT_NAME, thread)
-    }
-
-    /// Connects to the worker of {session}, which the daemon starts if there is
-    /// none. `None` when the session is not the daemon's, so that it can be
-    /// opened here: whether that works is up to its lease. Blocks.
-    pub fn attach(&self, session: MakimaId) -> Result<Option<DaemonThread>, String> {
+impl SessionsElsewhere for LocalDaemon {
+    /// The daemon starts a worker for the session if there is none.
+    fn attach(&self, session: MakimaId) -> Result<Option<SessionElsewhere>, String> {
         let id = session.to_string();
         let threads = match threads_here(&self.state, CLIENT_NAME) {
             Ok(threads) => threads,
@@ -119,21 +79,48 @@ impl LocalDaemon {
             thread: id,
             here: Mutex::new(Some(here)),
         };
-        let frontend = Frontend::through(Arc::new(way), gone).map_err(|error| error.to_string())?;
-        Ok(Some(DaemonThread {
-            worker: TabWorker {
-                frontend,
-                setup: setup(),
-            },
+        Ok(Some(SessionElsewhere {
+            passage: Arc::new(way),
+            gone,
             cwd: thread.cwd.into(),
         }))
     }
 
-    /// The sessions that workers of the daemon have now. Blocks.
-    pub(crate) fn running(&self) -> HashSet<String> {
+    fn running(&self) -> HashSet<String> {
         let threads = threads_here(&self.state, CLIENT_NAME).unwrap_or_default();
         let running = threads.into_iter().filter(has_worker);
         running.map(|thread| thread.id).collect()
+    }
+
+    fn busy(&self, session: MakimaId) -> Option<String> {
+        held_by_daemon(&self.state, &session.to_string())
+    }
+
+    fn taker(&self) -> Option<&dyn TakesSessions> {
+        Some(self)
+    }
+}
+
+impl TakesSessions for LocalDaemon {
+    fn would_take(&self, session: MakimaId) -> Result<(), String> {
+        may_give(&self.state, CLIENT_NAME, &session.to_string()).map_err(|error| error.to_string())
+    }
+
+    fn take(&self, session: MakimaId, cwd: String) -> Taken {
+        let RunFlags { lasting, first } = &self.run;
+        let thread = GivenThread {
+            session: session.to_string(),
+            cwd,
+            flags: lasting.clone(),
+            first: first.clone(),
+        };
+        halt_at("given");
+        give(&self.state, CLIENT_NAME, thread)
+    }
+
+    fn ends_after(&self) -> Option<String> {
+        let flags = &self.run.first.flags;
+        (!flags.is_empty()).then(|| format!("{} {ENDS_WITH}", flags.join(" and ")))
     }
 }
 

@@ -1,0 +1,19 @@
+[package]
+name = "ukai-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "ukai's command line, and what it does for makima's sessions"
+license.workspace = true
+
+[dependencies]
+flume = { workspace = true }
+makima-domain = { workspace = true }
+makima-lua = { workspace = true }
+makima-storage = { workspace = true }
+ukai-client = { workspace = true }
+ukai-protocol = { workspace = true }
+
+[dev-dependencies]
+makima-protocol = { workspace = true }
+test-case = { workspace = true }

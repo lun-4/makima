@@ -2,7 +2,8 @@ use makima_config::UiConfig;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{Refusal, reopen};
 use makima_lua::{
-    CloseReason, OpenParams, OpenReason, OpenSession, SessionRequest, SessionRow, UiReply,
+    CloseReason, OpenParams, OpenReason, OpenSession, SessionElsewhere, SessionRequest, SessionRow,
+    UiReply,
 };
 use makima_providers::ModelId;
 use serde_json::json;
@@ -11,7 +12,7 @@ use tracing::warn;
 use crate::app::{LOCK_LOST_ERR, Notice, Phase};
 use crate::components::SessionReplacementKind;
 use crate::components::input::Submission;
-use crate::ukai::DaemonThread;
+use crate::workers::TabWorker;
 
 use super::runtime::install_runtime;
 use super::spawn::TabCtx;
@@ -91,13 +92,13 @@ impl SessionReplacementKind {
     }
 }
 
-/// Opens a tab on a session that the daemon runs, drawn like the other tabs.
-pub(super) async fn show_thread(
-    thread: DaemonThread,
+/// Opens a tab on a session that runs elsewhere, drawn like the other tabs.
+pub(super) async fn show_elsewhere(
+    session: SessionElsewhere,
     id: MakimaId,
     ui_config: UiConfig,
 ) -> Result<Box<SessionRuntime>, Refusal> {
-    let mut worker = thread.worker;
+    let mut worker = smol::unblock(move || TabWorker::of_elsewhere(session)).await?;
     worker.setup.ui_config = ui_config;
     let (ctx, _) = TabCtx::new(worker);
     ctx.open(OpenParams {
@@ -223,7 +224,7 @@ impl EventLoop<'_> {
     }
 
     /// Opens a session and hands its runtime to [`Self::complete_open`]; the
-    /// loop keeps rendering meanwhile. A stored session that the daemon has is
+    /// loop keeps rendering meanwhile. A stored session that runs elsewhere is
     /// shown there, and any other one opens in the host of this process.
     fn open_off_loop(&self, params: OpenParams, opening: Opening) {
         let internal_tx = self.internal_tx.clone();
@@ -231,15 +232,15 @@ impl EventLoop<'_> {
         let stored = match params.session {
             OpenSession::Stored { id }
             | OpenSession::Latest { id }
-            | OpenSession::Unsaved { id, .. } => self.daemon.clone().zip(Some(id)),
+            | OpenSession::Unsaved { id, .. } => self.elsewhere.clone().zip(Some(id)),
             OpenSession::New { .. } | OpenSession::Linked { .. } => None,
         };
         let ui_config = self.sessions[self.focused].ctx.ui_config.clone();
         let opened = async move {
-            if let Some((daemon, id)) = stored
-                && let Some(thread) = smol::unblock(move || daemon.attach(id)).await?
+            if let Some((elsewhere, id)) = stored
+                && let Some(session) = smol::unblock(move || elsewhere.attach(id)).await?
             {
-                return show_thread(thread, id, ui_config).await;
+                return show_elsewhere(session, id, ui_config).await;
             }
             let (ctx, greeting) = smol::unblock(move || own.get(fallback)).await?;
             let mut runtime = ctx.open(params).await?;
@@ -542,13 +543,13 @@ impl EventLoop<'_> {
     /// can be opened, so it does not count as open elsewhere.
     pub(super) fn list_sessions(&self, idx: usize, all: bool, reply: flume::Sender<UiReply>) {
         let listed = self.sessions[idx].app.lua_event_handle.list_sessions(all);
-        let daemon = self.daemon.clone();
+        let elsewhere = self.elsewhere.clone();
         smol::spawn(async move {
             let mut rows: Result<Vec<SessionRow>, _> = listed.await;
-            if let (Some(daemon), Ok(rows)) = (daemon, &mut rows)
+            if let (Some(elsewhere), Ok(rows)) = (elsewhere, &mut rows)
                 && rows.iter().any(|row| row.open_elsewhere)
             {
-                let running = smol::unblock(move || daemon.running()).await;
+                let running = smol::unblock(move || elsewhere.running()).await;
                 for row in rows {
                     row.open_elsewhere &= !running.contains(&row.id.to_string());
                 }

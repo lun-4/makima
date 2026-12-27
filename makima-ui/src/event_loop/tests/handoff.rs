@@ -1,24 +1,60 @@
 //! What `/rc` does here before and after the daemon has the session. The daemon
 //! itself is in `tests/daemon_workers/rc.rs`.
 
+use std::collections::HashSet;
+
 use makima_lua::session_host::DAEMONS_ALREADY;
+use makima_lua::{SessionElsewhere, SessionsElsewhere, Taken, TakesSessions};
 use makima_storage::session_lock;
-use tempfile::TempDir;
 
 use super::*;
 use crate::app::Phase;
 use crate::event_loop::handoff::{CALLED_OFF, NO_DAEMON, NOT_HANDED_OVER};
-use crate::ukai::{LocalDaemon, RunFlags};
 
 const DRAFT: &str = "typed before";
 const TYPED: &str = "typed before, and while it was closed";
 
+const NOBODY: &str = "nobody is there";
+
+/// A daemon that does not run.
+struct NoDaemon;
+
+impl SessionsElsewhere for NoDaemon {
+    fn attach(&self, _: MakimaId) -> Result<Option<SessionElsewhere>, String> {
+        Ok(None)
+    }
+
+    fn running(&self) -> HashSet<String> {
+        HashSet::new()
+    }
+
+    fn busy(&self, _: MakimaId) -> Option<String> {
+        None
+    }
+
+    fn taker(&self) -> Option<&dyn TakesSessions> {
+        Some(self)
+    }
+}
+
+impl TakesSessions for NoDaemon {
+    fn would_take(&self, _: MakimaId) -> Result<(), String> {
+        Err(NOBODY.to_owned())
+    }
+
+    fn take(&self, _: MakimaId, _: String) -> Taken {
+        Taken::Refused(NOBODY.to_owned())
+    }
+
+    fn ends_after(&self) -> Option<String> {
+        None
+    }
+}
+
 /// Runs {test} with the way to a daemon that does not run.
 fn with_no_daemon(test: impl FnOnce(&mut EventLoop<'_>)) {
-    let dir = TempDir::new().unwrap();
-    let state = StateDir::from_path(dir.path().to_path_buf());
     with_event_loop(|event_loop| {
-        event_loop.daemon = Some(LocalDaemon::new(state, RunFlags::default()));
+        event_loop.elsewhere = Some(Arc::new(NoDaemon));
         test(event_loop);
     });
 }

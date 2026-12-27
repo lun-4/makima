@@ -13,7 +13,7 @@ use makima_agent::journal::SessionJournalSnapshot;
 use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, reopen};
-use makima_lua::{AskNews, OpenSession, ToastEvent};
+use makima_lua::{AskNews, OpenSession, SessionsElsewhere, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
@@ -24,7 +24,6 @@ use crate::components::{Action, ExitRequest};
 use crate::input::InputReader;
 use crate::repaint::{Dirty, IDLE_POLL};
 use crate::stop::StopRequest;
-use crate::ukai::LocalDaemon;
 use crate::workers::{Launcher, TabWorker};
 
 use crate::terminal;
@@ -149,7 +148,7 @@ pub struct EventLoopParams {
     pub sessions: StartupSessions,
     pub launcher: Arc<dyn Launcher>,
     /// May have the sessions that the user opens.
-    pub daemon: LocalDaemon,
+    pub elsewhere: Option<Arc<dyn SessionsElsewhere>>,
     /// What the user is told on the first frame, next to what the workers say.
     pub startup_warnings: Vec<String>,
     pub exit_on_done: bool,
@@ -167,7 +166,7 @@ struct Start {
     focused: usize,
     reloads: bool,
     start_worker: StartWorker,
-    daemon: Option<LocalDaemon>,
+    elsewhere: Option<Arc<dyn SessionsElsewhere>>,
     warnings: Vec<String>,
     exit_on_done: bool,
     session_picker: bool,
@@ -181,7 +180,7 @@ impl TryFrom<EventLoopParams> for Start {
         let EventLoopParams {
             sessions,
             launcher,
-            daemon,
+            elsewhere,
             startup_warnings: warnings,
             exit_on_done,
             session_picker,
@@ -213,7 +212,7 @@ impl TryFrom<EventLoopParams> for Start {
             focused,
             reloads,
             start_worker: Arc::new(move |fallback| launcher.launch(fallback).map(TabCtx::new)),
-            daemon: Some(daemon),
+            elsewhere,
             warnings,
             exit_on_done,
             session_picker,
@@ -235,8 +234,8 @@ pub(crate) struct EventLoop<'t> {
     terminal_focused: bool,
     notifier: Option<terminal::TerminalNotifier>,
     own: OwnWorker,
-    /// See [`EventLoopParams::daemon`].
-    daemon: Option<LocalDaemon>,
+    /// See [`EventLoopParams::elsewhere`].
+    elsewhere: Option<Arc<dyn SessionsElsewhere>>,
     /// Of the one worker that a test gives all its tabs.
     #[cfg(test)]
     ctx: TabCtx,
@@ -281,7 +280,7 @@ impl<'t> EventLoop<'t> {
             focused,
             reloads,
             start_worker,
-            daemon,
+            elsewhere,
             mut warnings,
             exit_on_done,
             session_picker,
@@ -315,7 +314,7 @@ impl<'t> EventLoop<'t> {
             stop,
             focused,
             session_picker,
-            daemon,
+            elsewhere,
             ..Self::with_tabs(
                 terminal,
                 runtimes,
@@ -348,7 +347,7 @@ impl<'t> EventLoop<'t> {
             terminal_focused: false,
             notifier,
             own,
-            daemon: None,
+            elsewhere: None,
             #[cfg(test)]
             ctx: sessions[0].ctx.clone(),
             sessions,

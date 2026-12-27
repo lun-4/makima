@@ -4,7 +4,6 @@
 mod client;
 mod discovery;
 mod failure;
-mod sessions;
 
 pub use self::{
     client::{Client, ClientError},
@@ -12,6 +11,5 @@ pub use self::{
         DAEMON_FILE, DaemonFile, LOCK_FILE, NO_DAEMON, NoDaemon, OtherVersion, Versions, find,
     },
     failure::Failure,
-    sessions::{Given, give, has_worker, held_by_daemon, may_give, threads_here},
 };
 pub use ukai_protocol::mentions;

@@ -7,12 +7,10 @@
 //! makima TUI.
 
 mod compose;
-mod daemon;
 mod dialog;
 mod field;
 mod home;
 mod late;
-mod local;
 mod look;
 mod parts;
 mod qr;
@@ -43,10 +41,10 @@ use crate::input::InputReader;
 use crate::stop::StopRequest;
 use crate::terminal::{self, TerminalGuard};
 use crate::theme::{self, ThemesProvider};
+use crate::workers::ui_config_elsewhere;
 
 use home::{Go, Home, WINDOW_TITLE, Wake};
 use late::ReturnedCopy;
-pub use local::{DaemonThread, LocalDaemon, RunFlags};
 pub use look::web_look;
 pub use parts::format_size;
 pub use qr::{invitation_help, qr_lines};
@@ -74,7 +72,7 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
     color_compat::init(&env);
     EventLoop::prepare_theme();
     let input = InputReader::spawn();
-    let appearance = passed_on::appearance(daemon::ui_config().tool_output_lines)?;
+    let appearance = passed_on::appearance(ui_config_elsewhere().tool_output_lines)?;
     let appearance = serde_json::from_str(&appearance)?;
     let themes = theme::default_provider().clone();
     let shell = Shell::start(state, appearance, themes.names());

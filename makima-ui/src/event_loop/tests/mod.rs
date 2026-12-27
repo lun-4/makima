@@ -712,7 +712,7 @@ fn event_loop_on<'t>(
         terminal_focused: true,
         notifier: None,
         own: same_worker(&ctx),
-        daemon: None,
+        elsewhere: None,
         ctx,
         input: InputReader::disconnected(),
         next_wake_source: 0,

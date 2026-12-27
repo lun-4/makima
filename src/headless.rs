@@ -12,7 +12,7 @@ use makima_commands::CommandRegistry;
 use makima_config::{ProjectConfig, SessionDefaults};
 use makima_domain::ModelPolicy;
 use makima_domain::Timeouts;
-use makima_lua::EventHandle;
+use makima_lua::{EventHandle, SessionsElsewhere};
 use makima_providers::ProviderRegistry;
 use makima_providers::model::Model;
 
@@ -39,6 +39,8 @@ pub struct HeadlessParams {
     /// same way they do in the TUI.
     pub session_options: SessionOptionCatalog,
     pub lua_handle: EventHandle,
+    /// May have a session that cannot be opened here.
+    pub elsewhere: Option<Arc<dyn SessionsElsewhere>>,
 }
 
 /// Starts the project's MCP servers and waits until their tools are listed.

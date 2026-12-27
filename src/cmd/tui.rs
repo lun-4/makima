@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::mem;
@@ -14,14 +13,12 @@ use makima_agent::tools::ToolRegistry;
 use makima_config::StorageConfig;
 use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
-use makima_lua::OpenSession;
+use makima_lua::{OpenSession, SessionsElsewhere};
 use makima_storage::StateDir;
 use makima_storage::store::CwdKey;
 use makima_ui::{
-    DaemonThread, Deferral, EventLoopParams, Launcher, LocalDaemon, RunFlags, RunOutcome,
-    StartupSessions, StopRequest,
+    Deferral, EventLoopParams, Launcher, RunOutcome, StartupSessions, StopRequest, TabWorker,
 };
-use ukai_protocol::FirstRun;
 
 use super::host::InProcess;
 use super::stack::{
@@ -79,6 +76,7 @@ fn run_headless(
     storage: &StateDir,
     warnings: Vec<String>,
 ) -> Result<()> {
+    let elsewhere = super::ukai::sessions(&cli, storage);
     let tiers = model_tiers::load(storage);
     let tools = ToolRegistry::global();
     let build = Build {
@@ -129,6 +127,7 @@ fn run_headless(
         command_registry: stack.plugin_host.command_registry(),
         session_options: lua_handle.session_option_catalog(),
         lua_handle,
+        elsewhere,
     };
     if sdk {
         crate::sdk_mode::run(params).context("run sdk mode")
@@ -151,33 +150,27 @@ fn wanted_session(cli: &Cli, cwd: &Path, storage: &StateDir) -> Option<MakimaId>
     id?.parse().ok()
 }
 
-/// The session that the flags name, if the daemon of this machine has it. No
-/// host starts here for it, so nothing of its project runs here either.
+/// The session that the flags name, if it runs elsewhere. No host starts here for it, so nothing of its project runs here either.
 fn attach_first(
     cli: &Cli,
     launch_cwd: &Path,
     storage: &StateDir,
-    daemon: &LocalDaemon,
+    elsewhere: Option<&dyn SessionsElsewhere>,
 ) -> Result<Option<(StartupSessions, PathBuf)>> {
-    let Some(id) = wanted_session(cli, launch_cwd, storage) else {
+    let wanted = elsewhere.zip(wanted_session(cli, launch_cwd, storage));
+    let Some((elsewhere, id)) = wanted else {
         return Ok(None);
     };
-    let attached = daemon.attach(id).map_err(|error| eyre!(error))?;
-    Ok(attached.map(|DaemonThread { worker, cwd }| {
-        // The folder of a project may have moved since.
-        let cwd = Some(cwd).filter(|cwd| cwd.is_dir());
-        (
-            StartupSessions::Resume(worker, OpenSession::Stored { id }),
-            cwd.unwrap_or_else(|| launch_cwd.to_owned()),
-        )
-    }))
-}
-
-/// The environment of this process, without what is no text.
-fn shell_env() -> BTreeMap<String, String> {
-    env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .collect()
+    let Some(session) = elsewhere.attach(id).map_err(|error| eyre!(error))? else {
+        return Ok(None);
+    };
+    // The folder of a project may have moved since.
+    let cwd = Some(session.cwd.clone()).filter(|cwd| cwd.is_dir());
+    let worker = TabWorker::of_elsewhere(session).map_err(|error| eyre!(error))?;
+    Ok(Some((
+        StartupSessions::Resume(worker, OpenSession::Stored { id }),
+        cwd.unwrap_or_else(|| launch_cwd.to_owned()),
+    )))
 }
 
 /// Runs {ui}, which a signal or a closed terminal ends as the user does. While
@@ -230,20 +223,13 @@ fn run_tui(
     stop: &StopRequest,
     deferral: &mut Option<Deferral>,
 ) -> Result<()> {
-    // Before anything of a `.env` file is in it.
-    let run = RunFlags {
-        lasting: cli.lasting_args(),
-        first: FirstRun {
-            flags: cli.first_run_args(),
-            env: shell_env(),
-        },
-    };
     let (storage, mut warnings) = open_state(&cli)?;
+    // Before anything of a `.env` file is in the environment.
+    let elsewhere = super::ukai::sessions(&cli, &storage);
     let can_ask = io::stdin().is_terminal() && io::stderr().is_terminal();
     let prompt = cli.prompt.take();
     let cli = Arc::new(cli);
-    let daemon = LocalDaemon::new(storage.clone(), run);
-    let attached = attach_first(&cli, &launch_cwd, &storage, &daemon)?;
+    let attached = attach_first(&cli, &launch_cwd, &storage, elsewhere.as_deref())?;
     let (attached, cwd, resumed) = match attached {
         Some((sessions, cwd)) => (Some(sessions), cwd, None),
         None => {
@@ -282,7 +268,7 @@ fn run_tui(
             EventLoopParams {
                 sessions,
                 launcher: Arc::clone(&host) as Arc<dyn Launcher>,
-                daemon: daemon.clone(),
+                elsewhere: elsewhere.clone(),
                 startup_warnings: std::mem::take(&mut warnings),
                 exit_on_done: cli.exit_on_done,
                 session_picker,

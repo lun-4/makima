@@ -188,6 +188,7 @@ fn reset_sdk_params(cwd: PathBuf) -> HeadlessParams {
         command_registry: CommandRegistry::new(),
         session_options: Default::default(),
         lua_handle: makima_lua::EventHandle::disconnected_for_test(),
+        elsewhere: None,
     }
 }
 

@@ -1,14 +1,11 @@
-//! What a makima without ukai's screens asks about the threads of its daemon.
+//! What makima asks about the threads of the daemon of this machine.
 
 use std::time::Duration;
 
+use makima_lua::Taken;
 use makima_storage::StateDir;
+use ukai_client::{Client, ClientError, Failure};
 use ukai_protocol::{GivenThread, ThreadInfo, ThreadState, ask};
-
-use crate::{
-    client::{Client, ClientError},
-    failure::Failure,
-};
 
 /// What the daemon hears of who only looks.
 const ASKER: &str = "makima";
@@ -16,18 +13,8 @@ const ASKER: &str = "makima";
 /// the whole session. Each of those has a limit there.
 const TAKING_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-/// What became of a session that the daemon was to have.
-#[derive(Debug)]
-pub enum Given {
-    Taken,
-    /// The daemon does not have it, for sure.
-    Refused(String),
-    /// It may have it.
-    Unknown(String),
-}
-
 /// The threads that run on this very machine, through its daemon.
-pub fn threads_here(dir: &StateDir, client: &str) -> Result<Vec<ThreadInfo>, ClientError> {
+pub(crate) fn threads_here(dir: &StateDir, client: &str) -> Result<Vec<ThreadInfo>, ClientError> {
     let mut client = Client::connect(dir, client)?;
     let here = client.welcome.node.clone();
     let mut threads = client.request(ask::ListThreads {})?;
@@ -36,8 +23,7 @@ pub fn threads_here(dir: &StateDir, client: &str) -> Result<Vec<ThreadInfo>, Cli
 }
 
 /// Whether a worker of the daemon has the session of the thread.
-#[must_use]
-pub fn has_worker(thread: &ThreadInfo) -> bool {
+pub(crate) fn has_worker(thread: &ThreadInfo) -> bool {
     matches!(
         thread.state,
         ThreadState::Working | ThreadState::Waiting { .. } | ThreadState::Idle
@@ -46,8 +32,7 @@ pub fn has_worker(thread: &ThreadInfo) -> bool {
 
 /// What to do about a session that cannot be opened because the daemon of this machine runs it.
 /// `None` when somebody else has it.
-#[must_use]
-pub fn held_by_daemon(dir: &StateDir, session: &str) -> Option<String> {
+pub(crate) fn held_by_daemon(dir: &StateDir, session: &str) -> Option<String> {
     let threads = threads_here(dir, ASKER).ok()?;
     let held = |thread: &ThreadInfo| thread.id == session && has_worker(thread);
     threads.iter().any(held).then(|| {
@@ -58,15 +43,14 @@ pub fn held_by_daemon(dir: &StateDir, session: &str) -> Option<String> {
 }
 
 /// Whether the daemon of this machine would take a session. Nothing closes before it said so.
-pub fn may_give(dir: &StateDir, client: &str, session: &str) -> Result<(), ClientError> {
+pub(crate) fn may_give(dir: &StateDir, client: &str, session: &str) -> Result<(), ClientError> {
     Client::connect(dir, client)?.request(ask::MayTakeThread {
         session: session.to_owned(),
     })
 }
 
 /// Has the daemon open a session that nobody has open any more. Blocks until it did.
-#[must_use]
-pub fn give(dir: &StateDir, client: &str, thread: GivenThread) -> Given {
+pub(crate) fn give(dir: &StateDir, client: &str, thread: GivenThread) -> Taken {
     let connected = Client::connect(dir, client).and_then(|client| {
         client.wait_at_most(TAKING_LIMIT)?;
         Ok(client)
@@ -75,18 +59,18 @@ pub fn give(dir: &StateDir, client: &str, thread: GivenThread) -> Given {
         Ok(mut client) => outcome(client.request(ask::TakeThread {
             thread: Box::new(thread),
         })),
-        Err(error) => Given::Refused(error.to_string()),
+        Err(error) => Taken::Refused(error.to_string()),
     }
 }
 
 /// Only one answer says for sure that the daemon does not have the session.
-fn outcome(answer: Result<(), ClientError>) -> Given {
+fn outcome(answer: Result<(), ClientError>) -> Taken {
     match answer {
-        Ok(()) => Given::Taken,
+        Ok(()) => Taken::Taken,
         Err(ClientError::Daemon(error)) if Failure::of(&error) == Some(Failure::NotTaken) => {
-            Given::Refused(error.message)
+            Taken::Refused(error.message)
         }
-        Err(error) => Given::Unknown(error.to_string()),
+        Err(error) => Taken::Unknown(error.to_string()),
     }
 }
 
@@ -103,7 +87,7 @@ mod tests {
     #[test_case(ClientError::Closed, false ; "it_hung_up")]
     fn only_a_refusal_leaves_the_session_to_whoever_gave_it(answer: ClientError, refused: bool) {
         let given = outcome(Err(answer));
-        assert_eq!(matches!(given, Given::Refused(_)), refused);
-        assert_eq!(matches!(given, Given::Unknown(_)), !refused);
+        assert_eq!(matches!(given, Taken::Refused(_)), refused);
+        assert_eq!(matches!(given, Taken::Unknown(_)), !refused);
     }
 }

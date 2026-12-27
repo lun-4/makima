@@ -6,20 +6,22 @@
 //! ours again.
 
 use std::mem;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use makima_config::UiConfig;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{DAEMONS_ALREADY, Refusal};
-use makima_lua::{CloseReason, GiveParams, Given, LuaPort, OpenParams, OpenReason, OpenSession};
+use makima_lua::{
+    CloseReason, GiveParams, Given, LuaPort, OpenParams, OpenReason, OpenSession,
+    SessionsElsewhere, Taken, TakesSessions,
+};
 use tracing::warn;
-use ukai_client::Given as Handed;
 
 use crate::app::Notice;
-use crate::ukai::LocalDaemon;
 
-use super::lifecycle::show_thread;
+use super::lifecycle::show_elsewhere;
 use super::runtime::{SessionRuntime, install_runtime};
 use super::{EventLoop, InternalEvent};
 
@@ -101,7 +103,7 @@ impl EventLoop<'_> {
     /// Hands the session at {idx} to the daemon, or calls that off when it still
     /// waits. {stops_jobs} ends what runs in the background instead.
     pub(super) fn hand_over(&mut self, idx: usize, stops_jobs: bool) -> Result<(), String> {
-        let daemon = self.daemon.clone().ok_or(NO_DAEMON)?;
+        let elsewhere = self.taking().ok_or(NO_DAEMON)?;
         let runtime = &mut self.sessions[idx];
         if runtime.ctx.worker.state().is_daemons {
             return Err(DAEMONS_ALREADY.to_owned());
@@ -126,9 +128,19 @@ impl EventLoop<'_> {
         }
         runtime.begin_handoff(stops_jobs);
         self.follow_with(idx, async move {
-            Step::Asked(smol::unblock(move || daemon.would_take(id)).await)
+            let asked = move || taker(&*elsewhere)?.would_take(id);
+            Step::Asked(smol::unblock(asked).await)
         });
         Ok(())
+    }
+
+    fn taking(&self) -> Option<Arc<dyn SessionsElsewhere>> {
+        let elsewhere = self.elsewhere.as_ref();
+        elsewhere.filter(|there| there.taker().is_some()).cloned()
+    }
+
+    fn ends_after(&self) -> Option<String> {
+        self.elsewhere.as_ref()?.taker()?.ends_after()
     }
 
     /// Goes on as after a daemon that would take the session at {idx}.
@@ -283,7 +295,7 @@ impl EventLoop<'_> {
     /// The session is closed here. Has the daemon open it, or opens it again.
     fn open_there(&mut self, idx: usize) {
         let runtime = &self.sessions[idx];
-        let Some(daemon) = self.daemon.clone() else {
+        let Some(elsewhere) = self.taking() else {
             return self.open_here(idx, NO_DAEMON.to_owned());
         };
         let id = runtime.id();
@@ -291,11 +303,15 @@ impl EventLoop<'_> {
         let ui_config = runtime.ctx.ui_config.clone();
         let here = self.opening_here(idx);
         self.follow_with(idx, async move {
-            let asked = daemon.clone();
-            let kept = match smol::unblock(move || asked.hand_over(id, cwd)).await {
-                Handed::Refused(reason) => Some(reason),
-                Handed::Taken => None,
-                Handed::Unknown(reason) => {
+            let asked = Arc::clone(&elsewhere);
+            let taken = smol::unblock(move || match taker(&*asked) {
+                Ok(taker) => taker.take(id, cwd),
+                Err(reason) => Taken::Refused(reason),
+            });
+            let kept = match taken.await {
+                Taken::Refused(reason) => Some(reason),
+                Taken::Taken => None,
+                Taken::Unknown(reason) => {
                     warn!(%id, reason, "the daemon did not say whether it has the session");
                     None
                 }
@@ -303,7 +319,7 @@ impl EventLoop<'_> {
             if let Some(reason) = kept {
                 return Step::Opened(here.await, Some(reason));
             }
-            match attach(daemon, id, ui_config).await {
+            match attach(elsewhere, id, ui_config).await {
                 Ok(Some(runtime)) => Step::Opened(Ok(runtime), None),
                 Ok(None) => Step::Opened(here.await, Some(DAEMON_GONE.to_owned())),
                 Err(refusal) => Step::Opened(Err(refusal), None),
@@ -350,28 +366,31 @@ impl EventLoop<'_> {
         if let Err(error) = self.finish_replacement(idx, old, None) {
             warn!(error, "a tab was not replaced in full");
         }
+        let ends_after = self.ends_after();
         let app = &mut self.sessions[idx].app;
         app.return_to(place);
         app.notify(match kept {
             Some(reason) => Notice::error(format!("{NOT_HANDED_OVER}: {reason}")),
-            None => Notice::info(
-                match self.daemon.as_ref().and_then(LocalDaemon::ends_with) {
-                    Some(ends) => format!("{HANDED_OVER}. {ends}"),
-                    None => HANDED_OVER.to_owned(),
-                },
-            ),
+            None => Notice::info(match ends_after {
+                Some(ends) => format!("{HANDED_OVER}. {ends}"),
+                None => HANDED_OVER.to_owned(),
+            }),
         });
     }
 }
 
+fn taker(elsewhere: &dyn SessionsElsewhere) -> Result<&dyn TakesSessions, String> {
+    elsewhere.taker().ok_or_else(|| NO_DAEMON.to_owned())
+}
+
 /// `None` when the daemon does not have the session, or is gone.
 async fn attach(
-    daemon: LocalDaemon,
+    elsewhere: Arc<dyn SessionsElsewhere>,
     id: MakimaId,
     ui_config: UiConfig,
 ) -> Result<Option<Box<SessionRuntime>>, Refusal> {
-    match smol::unblock(move || daemon.attach(id)).await? {
-        Some(thread) => show_thread(thread, id, ui_config).await.map(Some),
+    match smol::unblock(move || elsewhere.attach(id)).await? {
+        Some(session) => show_elsewhere(session, id, ui_config).await.map(Some),
         None => Ok(None),
     }
 }

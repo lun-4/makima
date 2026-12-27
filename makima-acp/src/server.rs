@@ -629,12 +629,12 @@ fn session_open_error(id: MakimaId, error: OpenSessionError) -> AcpError {
     }
 }
 
-/// As [`session_open_error`], and says so when the ukai daemon has the session.
-async fn refused_open(storage: &StateDir, id: MakimaId, error: OpenSessionError) -> AcpError {
-    if matches!(error, OpenSessionError::Busy(_)) {
-        let storage = storage.clone();
-        let held =
-            smol::unblock(move || ukai_client::held_by_daemon(&storage, &id.to_string())).await;
+/// As [`session_open_error`], and says so when somebody runs the session elsewhere.
+async fn refused_open(params: &AcpParams, id: MakimaId, error: OpenSessionError) -> AcpError {
+    if matches!(error, OpenSessionError::Busy(_))
+        && let Some(elsewhere) = params.elsewhere.clone()
+    {
+        let held = smol::unblock(move || elsewhere.busy(id)).await;
         if let Some(held) = held {
             return session_registration_error(held);
         }
@@ -964,7 +964,7 @@ async fn open_acp_session(
         Err(error) => {
             return Err(match services.permission_error.take() {
                 Some(refused) => refused,
-                None => refused_open(&params.storage, id, error).await,
+                None => refused_open(params, id, error).await,
             });
         }
     };

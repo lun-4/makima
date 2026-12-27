@@ -154,7 +154,7 @@ const WORKER_LOST_MSG: &str =
     "What runs the sessions of this makima stopped unexpectedly, and the log says why.";
 const ANSWERED_BEFORE: &str = "before you, so your answer did not count";
 const RESTART_HINT: &str = "Press Enter to go on with the session here.";
-pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima daemon` runs again. Without the daemon:";
+pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima ukai daemon` runs again. Without the daemon:";
 pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
 const FLASH_COPIED: &str = "Copied selection";
 /// Presentation reserved for re-bake replies. They belong to no agent run, so

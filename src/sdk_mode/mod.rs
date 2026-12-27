@@ -538,12 +538,13 @@ impl SdkRuntime {
                 return Err(eyre!(FORK_DESTINATION_EXISTS));
             }
             Err(OpenSessionError::Busy(id)) => {
-                let storage = storage.clone();
-                let held =
-                    smol::unblock(move || ukai_client::held_by_daemon(&storage, &id.to_string()));
-                return Err(held
-                    .await
-                    .map_or_else(|| OpenSessionError::Busy(id).into(), |held| eyre!(held)));
+                let held = match params.elsewhere.clone() {
+                    Some(elsewhere) => smol::unblock(move || elsewhere.busy(id)).await,
+                    None => None,
+                };
+                return Err(
+                    held.map_or_else(|| OpenSessionError::Busy(id).into(), |held| eyre!(held))
+                );
             }
             result => result?,
         };

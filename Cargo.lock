@@ -4181,6 +4181,7 @@ dependencies = [
  "tracing-subscriber",
  "tree-sitter",
  "tree-sitter-rust",
+ "ukai-cli",
  "ukai-client",
  "ukai-daemon",
  "ukai-net",
@@ -4214,7 +4215,6 @@ dependencies = [
  "tempfile",
  "test-case",
  "tracing",
- "ukai-client",
 ]
 
 [[package]]
@@ -9181,6 +9181,20 @@ dependencies = [
  "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ukai-cli"
+version = "0.7.0"
+dependencies = [
+ "flume 0.11.1",
+ "makima-domain",
+ "makima-lua",
+ "makima-protocol",
+ "makima-storage",
+ "test-case",
+ "ukai-client",
+ "ukai-protocol",
 ]
 
 [[package]]

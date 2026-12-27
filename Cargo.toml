@@ -30,6 +30,7 @@ makima-lua = { workspace = true }
 makima-markdown = { workspace = true }
 makima-plugins = { workspace = true }
 makima-protocol = { workspace = true }
+ukai-cli = { workspace = true }
 ukai-client = { workspace = true }
 ukai-daemon = { workspace = true }
 ukai-plugins = { workspace = true }
@@ -92,6 +93,7 @@ members = [
   "makima-config-macro",
   "makima-lua-macro",
   "makima-ui",
+  "ukai-cli",
   "ukai-client",
   "ukai-core",
   "ukai-core-host",
@@ -143,6 +145,7 @@ makima-highlight = { path = "makima-highlight" }
 makima-markdown = { path = "makima-markdown" }
 makima-match = { path = "makima-match" }
 makima-plugins = { path = "makima-plugins" }
+ukai-cli = { path = "ukai-cli" }
 ukai-client = { path = "ukai-client" }
 ukai-core = { path = "ukai-core" }
 ukai-core-host = { path = "ukai-core-host" }

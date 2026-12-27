@@ -44,10 +44,10 @@ use crate::components::truncate::{ELLIPSIS, ellipsize_end};
 use crate::components::{hint_line, is_alt, is_ctrl};
 use crate::image::load_clipboard_image;
 use crate::theme::{self, ThemesProvider};
+use crate::workers::ui_config_elsewhere;
 use crate::wrap::total_rows;
 
 use super::compose::{Compose, Field, Wish};
-use super::daemon::ui_config;
 use super::late::{LateCopies, LateNews, ReturnedCopy};
 use super::parts::{Above, Choice, Deed, Purpose, Revoking, Rows, Wanted, date, format_size};
 use super::shell::{Away, Happened, News, Shell};
@@ -426,7 +426,7 @@ impl Home {
                 }
             }
             Want::Appear => {
-                let appearance = passed_on::appearance(ui_config().tool_output_lines);
+                let appearance = passed_on::appearance(ui_config_elsewhere().tool_output_lines);
                 let appearance = appearance.and_then(|text| serde_json::from_str(&text));
                 match appearance {
                     Ok(appearance) => self.act(Action::Appear { appearance }),
@@ -770,7 +770,7 @@ impl Home {
     }
 
     fn blank(&self, thread: String) -> Open {
-        Open::new(thread, ui_config(), Arc::clone(&self.themes))
+        Open::new(thread, ui_config_elsewhere(), Arc::clone(&self.themes))
     }
 
     /// Whether the key brings back the folder of the thread on screen.

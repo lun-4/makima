@@ -34,13 +34,12 @@ mod trust_card;
 mod ukai;
 pub use trust_card::ask_trust;
 pub use ukai::{
-    DaemonThread, LocalDaemon, RunFlags, Said, UkaiParams, format_size, invitation_help, qr_lines,
-    run_ukai, transcript, web_look,
+    Said, UkaiParams, format_size, invitation_help, qr_lines, run_ukai, transcript, web_look,
 };
 mod update;
 mod workers;
 pub mod wrap;
-pub use workers::{Launcher, TabWorker, WorkerSetup};
+pub use workers::{Launcher, TabWorker, WorkerSetup, ui_config_elsewhere};
 
 mod agent;
 mod event_loop;
