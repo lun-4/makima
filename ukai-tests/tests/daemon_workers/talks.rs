@@ -1,10 +1,8 @@
-//! What a tab of makima shows of a conversation, drawn in both ways that there are for now: from
-//! events, as it is on screen, and from the items of the session, as `makima ukai` does it. A file
-//! beside this one lists for each scenario where the two differ: `-` is a row from events, `+` one from
-//! items, and `~` one that has other colours. A difference that is not in there fails, and so does one
-//! that is gone. Without a list there is none. A row behind `?` is there by chance. With [`WRITE_ENV`] the files are written anew.
+//! What a tab of makima shows of a conversation: once as it went on, and once more after the session was
+//! opened again from what was saved. A file beside this one has the rows of each scenario, first those of
+//! the main chat and then, behind [`CHILD`], those of each agent. With [`WRITE_ENV`] the files are written
+//! anew. A row behind `?` is there by chance; such a mark is made by hand.
 
-use similar::{ChangeTag, TextDiff};
 use test_case::test_case;
 
 use super::super::rc::{ENTER, INTERRUPT, only_session, open_by, until_turn};
@@ -14,17 +12,22 @@ use super::web::PICTURE;
 use super::*;
 
 const WRITE_ENV: &str = "MAKIMA_TEST_WRITE";
-/// Of `makima-ui/src/app/outbox/beside.rs`.
+/// Of `makima-ui/src/app/outbox/drawn.rs`.
 const FILE_ENV: &str = "MAKIMA_TEST_CONVERSATIONS";
 const LISTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/daemon_workers/talks");
 /// How long nothing more has to come before a list is written.
 const QUIET: Duration = Duration::from_secs(3);
 const ESCAPE_TWICE: &[u8] = b"\x1b[27u\x1b[27u";
 const SHIFT_TAB: &[u8] = b"\x1b[Z";
-/// Of a listed row that is not always there. Such a mark is made by hand.
+const CHILD: &str = "agent:";
+/// Of a listed row that is not always there.
 const BY_CHANCE: &str = "? ";
+const PLANS: &str = "/plans/";
 /// How long something ran is behind that.
 const STOPPED: &str = "cancelled by user after ";
+/// Of the prompt that has a plan in it.
+const CAPTURED: &str = "Use this captured content";
+const CAPTURED_END: &str = " revision of the file.";
 const DOWN: &[u8] = b"\x1b[B";
 const CLEAR_FIELD: &[u8] = b"\x15";
 /// Says so before that, which is in the command in another way.
@@ -132,8 +135,8 @@ impl Talk {
         }
     }
 
-    /// Where the two ways differ by now, chat by chat.
-    fn differences(&self) -> String {
+    /// The rows of each chat by now.
+    fn shown(&self) -> String {
         let lines = fs::read_to_string(Self::file(&self.home, self.opened)).unwrap_or_default();
         let mut chats: Vec<(String, Value)> = Vec::new();
         for line in lines.lines() {
@@ -145,71 +148,64 @@ impl Talk {
             chats.push((agent, shown));
         }
         chats.sort_by_key(|(_, shown)| !shown["is_main"].as_bool().unwrap());
-        let mut differences = String::new();
+        let mut all = String::new();
         for (index, (_, shown)) in chats.iter().enumerate() {
-            let [chat, talk] = ["chat", "talk"].map(|way| rows_of(&shown[way]));
-            let texts = [&chat, &talk].map(|rows| {
-                let rows: Vec<&str> = rows.iter().map(|(text, _)| text.as_str()).collect();
-                rows
-            });
-            let of_child = if index > 0 { "child " } else { "" };
-            for change in TextDiff::from_slices(&texts[0], &texts[1]).iter_all_changes() {
-                let style =
-                    |rows: &[(String, String)], at: Option<usize>| rows[at.unwrap()].1.clone();
-                let mark = match change.tag() {
-                    ChangeTag::Delete => '-',
-                    ChangeTag::Insert => '+',
-                    ChangeTag::Equal
-                        if style(&chat, change.old_index()) != style(&talk, change.new_index()) =>
-                    {
-                        '~'
-                    }
-                    ChangeTag::Equal => continue,
-                };
-                differences += &format!("{of_child}{mark} {}\n", change.value());
+            if index > 0 {
+                all += &format!("{CHILD}\n");
+            }
+            let rows: Vec<String> = serde_json::from_value(shown["rows"].clone()).unwrap();
+            for row in rows {
+                // The name of a plan decides where this one ends.
+                if let Some((before, _)) = row.split_once(CAPTURED) {
+                    all += &format!("{before}{CAPTURED}\n");
+                } else if !row.ends_with(CAPTURED_END) {
+                    all += &format!("{row}\n");
+                }
             }
         }
-        self.without_names(&differences)
+        self.without_names(&all)
     }
 
-    /// What is another one each time.
+    /// Leaves out what is another one each time.
     fn without_names(&self, text: &str) -> String {
         let text = text.replace(self.home.place.0.to_str().unwrap(), "~");
-        const PLANS: &str = "/plans/";
-        let mut parts = text.split(PLANS);
-        let mut named = parts.next().unwrap_or_default().to_owned();
-        for part in parts {
-            let end = part.find(".md").unwrap_or(0);
-            // A longer name leaves less room before what is at the right.
-            let words = part[end..].split("  ").map(|words| words.trim_matches(' '));
-            let words = words.filter(|words| !words.is_empty());
-            named += &format!("{PLANS}a-plan{}", words.collect::<Vec<_>>().join("  "));
-        }
-        let mut parts = named.split(STOPPED);
-        let first = parts.next().unwrap_or_default().to_owned();
-        parts.fold(first, |text, part| {
-            let unit = part.trim_start_matches(|letter: char| letter.is_ascii_digit());
-            format!("{text}{STOPPED}some {unit}")
-        })
+        let rows = text.lines().map(|row| {
+            let mut row = row.to_owned();
+            if let Some((before, name)) = row.split_once(PLANS) {
+                let end = name.find(".md").unwrap_or(0);
+                // A longer name leaves less room before what is at the right.
+                let words = name[end..].split("  ").map(|words| words.trim_matches(' '));
+                let words: Vec<&str> = words.filter(|words| !words.is_empty()).collect();
+                row = format!("{before}{PLANS}a-plan{}", words.join("  "));
+            }
+            if let Some((before, time)) = row.split_once(STOPPED) {
+                let unit = time.trim_start_matches(|letter: char| letter.is_ascii_digit());
+                row = format!("{before}{STOPPED}some {unit}");
+            }
+            row + "\n"
+        });
+        rows.collect()
     }
 
-    /// Waits until the two ways differ as the list `step` says, and in nothing else.
+    /// Waits until the rows are those of the list `step`.
     fn compare(&self, step: &str) {
+        if let Some(keep) = env::var_os("MAKIMA_TEST_KEEP") {
+            thread::sleep(std::time::Duration::from_secs(3));
+            let to = Path::new(&keep).join(format!("{}.{step}.jsonl", self.scenario));
+            let drawn = fs::read_to_string(Self::file(&self.home, self.opened)).unwrap_or_default();
+            return fs::write(to, drawn.replace(self.home.place.0.to_str().unwrap(), "~")).unwrap();
+        }
         let list = Path::new(LISTS).join(format!("{}.{step}.txt", self.scenario));
         if env::var_os(WRITE_ENV).is_some() {
             thread::sleep(QUIET);
-            let found = self.differences();
-            if found.is_empty() {
-                return drop(fs::remove_file(list));
-            }
-            fs::create_dir_all(LISTS).unwrap();
+            let found = self.shown();
             return fs::write(list, found).unwrap();
         }
-        let listed = fs::read_to_string(&list).unwrap_or_default();
+        let listed = fs::read_to_string(&list).unwrap();
         let deadline = Instant::now() + HANG_GUARD;
         loop {
-            let found = self.differences();
-            if is_listed(&found, &listed) && Self::file(&self.home, self.opened).exists() {
+            let found = self.shown();
+            if is_listed(&found, &listed) {
                 return;
             }
             assert!(
@@ -246,10 +242,6 @@ fn is_listed(found: &str, listed: &str) -> bool {
         }) == Some(true)
     });
     is_there && listed.all(|listed| listed.starts_with(BY_CHANCE))
-}
-
-fn rows_of(rows: &Value) -> Vec<(String, String)> {
-    serde_json::from_value(rows.clone()).unwrap()
 }
 
 fn think(turn: &Turn, text: &str) {

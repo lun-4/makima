@@ -761,7 +761,7 @@ impl<'t> EventLoop<'t> {
         }
         #[cfg(debug_assertions)]
         for rt in &mut self.sessions {
-            rt.app.compare_conversations();
+            rt.app.write_conversations();
         }
         dirty
     }

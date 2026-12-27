@@ -1,0 +1,7 @@
+        you  a question for the model
+done    bash  echo between (1 lines)                                                               1↑ 1↓
+        echo between
+        ──────
+        between
+        you  one that waits
+        slow  that is all of it

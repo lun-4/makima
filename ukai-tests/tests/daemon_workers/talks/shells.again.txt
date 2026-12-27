@@ -1,0 +1,12 @@
+        you  a question for the model
+        slow  the answer of the model
+        you  I ran: $ echo 1$((1+1))3
+        Output:
+        123
+        you  go on
+done    bash  sleep 1; echo from behind (1 lines)
+        sleep 1; echo from behind
+        ──────
+        from behind
+        slow  it runs
+        slow  that is all of it

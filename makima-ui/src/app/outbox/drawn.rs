@@ -12,36 +12,41 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use makima_config::UiConfig;
+use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
-use ratatui::{Frame, Terminal};
+use ratatui::style::Modifier;
 use serde::Serialize;
 
 use crate::app::App;
-use crate::components::DisplayMessage;
 use crate::components::messages::MessagesPanel;
+use crate::components::tool_display::status_style;
+use crate::components::{DisplayMessage, ToolStatus};
 use crate::theme::ThemesProvider;
 
 const FILE_ENV: &str = "MAKIMA_TEST_CONVERSATIONS";
 const WIDTH: u16 = 100;
+const STATUSES: [(ToolStatus, &str); 3] = [
+    (ToolStatus::Success, "done"),
+    (ToolStatus::Error, "failed"),
+    (ToolStatus::InProgress, "runs"),
+];
 /// No test has a longer conversation.
 const HEIGHT: u16 = 1000;
-
-/// A row, and where in it another style begins.
-type Row = (String, String);
 
 #[derive(PartialEq, Serialize)]
 struct Shown {
     is_main: bool,
-    chat: Vec<Row>,
+    /// Each has how its call stands in front, by the colour that says so.
+    rows: Vec<String>,
 }
 
-pub(super) struct Beside {
+pub(super) struct Drawn {
     file: Option<PathBuf>,
     written: BTreeMap<String, Shown>,
 }
 
-impl Default for Beside {
+impl Default for Drawn {
     fn default() -> Self {
         Self {
             file: env::var_os(FILE_ENV).map(PathBuf::from),
@@ -52,12 +57,12 @@ impl Default for Beside {
 
 impl App {
     /// After each turn of the event loop.
-    pub(crate) fn compare_conversations(&mut self) {
+    pub(crate) fn write_conversations(&mut self) {
         let session = self.queue.session().cloned();
         let Some((session, outbox)) = session.zip(self.queue.outbox.as_mut()) else {
             return;
         };
-        let Some(file) = outbox.beside.file.clone() else {
+        let Some(file) = outbox.drawn.file.clone() else {
             return;
         };
         let look = Look {
@@ -67,20 +72,20 @@ impl App {
         if !session.is_even() || outbox.session.is_asking() {
             return;
         }
-        let written = &mut outbox.beside.written;
+        let written = &mut outbox.drawn.written;
         for (index, chat) in self.chats.iter().enumerate() {
             let Some(agent) = chat.agent_id.map(|agent| agent.to_string()) else {
                 continue;
             };
             let shown = Shown {
                 is_main: index == 0,
-                chat: look.draw(chat.messages()),
+                rows: look.draw(chat.messages()),
             };
             if written.get(&agent) == Some(&shown) {
                 continue;
             }
             if let Err(error) = write(&file, &agent, &shown) {
-                tracing::error!(%error, "conversations are not compared");
+                tracing::error!(%error, "conversations are not written down");
             }
             written.insert(agent, shown);
         }
@@ -94,34 +99,32 @@ struct Look<'a> {
 }
 
 impl Look<'_> {
-    fn draw(self, messages: &[DisplayMessage]) -> Vec<Row> {
+    fn draw(self, messages: &[DisplayMessage]) -> Vec<String> {
         let mut panel = MessagesPanel::new(self.config.clone(), None, Arc::clone(self.themes));
         let messages = messages.iter().map(|message| DisplayMessage {
             timestamp: None,
             ..message.clone()
         });
         panel.load_messages(messages.collect());
-        self.cells(|frame| panel.view(frame, frame.area(), false, true))
-    }
-
-    fn cells(self, draw: impl FnOnce(&mut Frame)) -> Vec<Row> {
         let area = Rect::new(0, 0, WIDTH, HEIGHT);
         let Ok(mut terminal) = Terminal::new(TestBackend::new(area.width, area.height));
-        let Ok(_) = terminal.draw(draw);
+        let Ok(_) = terminal.draw(|frame| panel.view(frame, frame.area(), false, true));
         let cells = terminal.backend().buffer().content();
-        let rows = cells.chunks(usize::from(area.width)).map(|cells| {
+        let rows = cells.chunks(usize::from(area.width)).filter_map(|cells| {
             let text: String = cells.iter().map(|cell| cell.symbol()).collect();
-            let mut style = String::new();
-            let mut before = None;
-            for (column, cell) in cells.iter().enumerate() {
-                let own = (cell.fg, cell.bg, cell.modifier);
-                if cell.symbol() != " " && before.replace(own) != Some(own) {
-                    style += &format!("{column}{own:?} ");
-                }
-            }
-            (text.trim_end().to_owned(), style)
+            let first = cells.iter().find(|cell| cell.symbol() != " ")?;
+            let is_chip = first.modifier.contains(Modifier::BOLD);
+            let status = STATUSES.into_iter().find_map(|(status, name)| {
+                let is_it = is_chip && status_style(status).fg == Some(first.bg);
+                is_it.then_some(name)
+            });
+            Some(format!(
+                "{:7}{}",
+                status.unwrap_or_default(),
+                text.trim_end()
+            ))
         });
-        rows.filter(|(text, _)| !text.is_empty()).collect()
+        rows.collect()
     }
 }
 

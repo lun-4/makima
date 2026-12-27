@@ -1,1 +1,11 @@
--  Cancelled
+        you  a question for the model
+        slow  the answer of the model
+done    compact  Context compacted (summary, 11 → 10 tokens) (1 lines)
+        the summary of it all
+        you  more
+        slow  more of it
+failed  compact  Compaction failed: API error (400): {"error":{"message":"the model is on holiday"}}
+failed  compact  Compaction cancelled
+        Cancelled
+        you  still there
+        slow  that is all of it

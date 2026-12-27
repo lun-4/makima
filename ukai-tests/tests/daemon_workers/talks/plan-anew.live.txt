@@ -1,0 +1,11 @@
+        you  a question for the model
+        slow  the answer of the model
+        you  think first
+done    write  ~/.local/state/makima/plans/a-plan.md (17 bytes)  1↑ 1↓
+        1 # First the tests
+        slow  it is written
+agent:
+        you  Implement the approved plan below, captured from
+        ~/.local/state/makima/plans/a-plan.md. Use this captured content
+        First the tests
+        slow  that is all of it

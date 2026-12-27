@@ -1,2 +1,8 @@
-+  echo hello
-+  ──────
+        you  a question for the model
+failed  bash  echo hello (1 lines)                                                                 1↑ 1↓
+        Permission denied for `bash` (echo hello). Do not retry. Try a different approach or ask the user
+        for guidance.
+done    question  1 question (1 lines)                                                             1↑ 1↓
+        Q1. Which one?
+            ✓ left (+)
+        slow  that is all of it

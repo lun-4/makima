@@ -1,10 +1,70 @@
--  1   fn main() {
--  2 -     println!("one");
--    +     println!("two");
--  3   }
-+  2 - one
-+    + two
--  no_such_tool  no_such_tool (1 lines)
-+  no_such_tool   (1 lines)
--  bash  bash (1 lines)
-+  bash   (1 lines)
+        you  a question for the model
+        slow[thinking]> let me think
+        slow  Title
+        some bold text
+done    bash  echo hello (1 lines)
+        echo hello
+        ──────
+        hello
+done    bash  counts (60 lines)
+        seq 60
+        ──────
+        ... (55 lines) (click to expand)
+        56
+        57
+        58
+        59
+        60
+failed  bash  echo no; exit 3 (2 lines)
+        echo no; exit 3
+        ──────
+        no
+        Exit code: 3
+done    bash  true (1 lines)
+        true
+        ──────
+        No output
+done    write  b.txt (8 bytes)
+        1 one
+        2 two
+done    read  a.rs:1-20 (3 lines)
+        1 fn main() {
+        2     println!("one");
+        3 }
+failed  read  nothing:1-20 (1 lines)
+        error: path not found: ~/project/nothing
+done    edit  a.rs
+        1   fn main() {
+        2 -     println!("one");
+          +     println!("two");
+        3   }
+failed  edit  a.rs (1 lines)
+        old_string not found in file
+done    glob  *.rs (1 lines)
+        ./a.rs
+done    glob  *.nothing (1 lines)
+        No files found
+done    grep  main (1 matches in 1 file)
+        1 fn main() {
+done    grep  no such text (1 lines)
+        No files found
+done    index  a.rs (2 lines) (2 lines)
+        fns:
+          main() [1-3]
+failed  webfetch  http://127.0.0.1:1/ (1 lines)
+        error: blocked: 127.0.0.1 is a private/metadata address (add it to `net.allowed_private_hosts` in
+        your init.lua to allow it)
+failed  no_such_tool   (1 lines)
+        unknown tool: no_such_tool
+failed  bash  bash (1 lines)
+        invalid parameter 'command': required, expected string
+done    todo_write  2 todos
+        [ ] one
+        [✓] two
+done    code_execution  2 lines (2 lines)
+        1 print(1)
+        2 print(2)
+        ──────
+        1
+        2
+        slow  that is all of it

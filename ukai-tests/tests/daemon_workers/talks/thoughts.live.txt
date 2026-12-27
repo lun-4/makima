@@ -1,4 +1,5 @@
-+  slow  (empty)
--  slow[thinking]> first thought
--  slow[thinking]> second thought
-+  slow[thinking]> first thoughtsecond thought
+        you  a question for the model
+        slow  (empty)
+        you  go on
+        slow[thinking]> first thoughtsecond thought
+        slow  first partthat is all of it

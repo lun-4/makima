@@ -22,18 +22,18 @@ use makima_lua::{
 use makima_providers::{ImageMediaType, ImageSource};
 use serde_json::Value;
 
-#[cfg(debug_assertions)]
-use self::beside::Beside;
 use self::desk::{Desk, Errand, Talks};
+#[cfg(debug_assertions)]
+use self::drawn::Drawn;
 use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
 use super::shell::ShellEvent;
 use super::{App, Msg, Notice};
 use crate::components::Status;
 use crate::components::input::Submission;
 
-#[cfg(debug_assertions)]
-mod beside;
 pub(crate) mod desk;
+#[cfg(debug_assertions)]
+mod drawn;
 #[cfg(test)]
 pub(crate) mod stand_in;
 #[cfg(test)]
@@ -109,7 +109,7 @@ pub(super) struct Outbox {
     items: HashMap<Option<AgentId>, Vec<(SessionPart, bool)>>,
     was_replayed: bool,
     #[cfg(debug_assertions)]
-    beside: Beside,
+    drawn: Drawn,
 }
 
 impl Outbox {
@@ -147,7 +147,7 @@ impl Outbox {
             items: HashMap::new(),
             was_replayed: false,
             #[cfg(debug_assertions)]
-            beside: Beside::default(),
+            drawn: Drawn::default(),
         };
         outbox.joins();
         outbox.flush();
