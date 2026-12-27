@@ -66,6 +66,8 @@ pub enum SessionPart {
         text: String,
         /// The same in the shape of `makima_protocol::buffer::BufferSnapshot`, for a rich screen.
         styled: Option<Raw>,
+        /// The header of the call in that shape, if a plugin drew it.
+        header: Option<Raw>,
     },
     /// Everything that waits for an answer, the oldest first.
     Asks(Vec<Ask>),
@@ -534,6 +536,7 @@ mod tests {
                 call: text(),
                 text: text(),
                 styled: styled(),
+                header: styled(),
             },
             SessionPart::Asks(vec![Ask::Permission {
                 id: text(),

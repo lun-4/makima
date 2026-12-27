@@ -222,7 +222,7 @@ export type SessionPart =
   | { agents: { agents: Array<Agent>; shown: string | null } }
   | { items: { total: number; at: number; items: Array<Item> } }
   | { live: Live }
-  | { body: { call: string; text: string; styled: Raw | null } }
+  | { body: { call: string; text: string; styled: Raw | null; header: Raw | null } }
   | { asks: Array<Ask> }
   | { answers: Answers }
   | { status: Status }

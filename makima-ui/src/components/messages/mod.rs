@@ -1806,6 +1806,13 @@ impl MessagesPanel {
         true
     }
 
+    pub fn tool_name(&self, tool_id: &str) -> Option<&str> {
+        match &self.find_call(tool_id)?.role {
+            DisplayRole::Tool(tool) => Some(&tool.name),
+            _ => None,
+        }
+    }
+
     pub fn has_snapshot(&self, tool_id: &str) -> bool {
         self.find_call(tool_id)
             .is_some_and(|msg| msg.render_snapshot.is_some())

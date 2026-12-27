@@ -534,11 +534,13 @@ tagged! {
             id: String,
             parent: Option<String>,
             summary: String,
+            header: Option<Buffer>,
             annotation: Option<String>,
         },
         "live_tool_buf" => CallShows { id: String, buffer: Buffer },
         "tool_snapshot" => CallDrawn { id: String, snapshot: Buffer },
         "tool_body_cleared" => CallUndrawn { id: String },
+        "tool_header_snapshot" => CallHeaded { id: String, snapshot: Buffer },
         "tool_done" => CallDone {
             id: String,
             is_error: bool,
@@ -663,6 +665,7 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Body {
         pub(crate) body: Option<Buffer>,
+        pub(crate) header: Option<Buffer>,
     }
 }
 
@@ -916,6 +919,7 @@ record! {
     pub(crate) struct Redrawn {
         pub(crate) id: String,
         pub(crate) body: Option<Buffer>,
+        pub(crate) header: Option<Buffer>,
     }
 }
 
@@ -1828,7 +1832,7 @@ mod tests {
             call: call(),
             tool: NAME.to_owned(),
             summary: MESSAGE.to_owned(),
-            header: None,
+            header: Some(snapshot()),
             annotation: None,
             input: None,
             raw_input: None,
@@ -1847,9 +1851,10 @@ mod tests {
     #[test_case(SessionEvent::TextDelta { text: NAME.to_owned() }, Happening::Text { text: NAME.to_owned() } ; "text")]
     #[test_case(SessionEvent::ThinkingDelta { text: NAME.to_owned() }, Happening::Thinking { text: NAME.to_owned() } ; "thinking")]
     #[test_case(SessionEvent::ToolPending { call: call(), name: NAME.to_owned() }, Happening::CallComing { id: CALL.to_owned(), parent: Some(NODE.to_owned()), name: NAME.to_owned() } ; "a_call_that_comes")]
-    #[test_case(SessionEvent::ToolStart(started()), Happening::CallStarted { id: CALL.to_owned(), parent: Some(NODE.to_owned()), summary: MESSAGE.to_owned(), annotation: None } ; "a_call_that_starts")]
+    #[test_case(SessionEvent::ToolStart(started()), Happening::CallStarted { id: CALL.to_owned(), parent: Some(NODE.to_owned()), summary: MESSAGE.to_owned(), header: Some(buffer()), annotation: None } ; "a_call_that_starts")]
     #[test_case(SessionEvent::LiveToolBuf { call: call(), buffer: snapshot() }, Happening::CallShows { id: CALL.to_owned(), buffer: buffer() } ; "a_buffer")]
     #[test_case(SessionEvent::ToolSnapshot { call: call(), snapshot: snapshot(), theme: None }, Happening::CallDrawn { id: CALL.to_owned(), snapshot: buffer() } ; "a_body")]
+    #[test_case(SessionEvent::ToolHeaderSnapshot { call: call(), snapshot: snapshot(), theme: None, agent: None }, Happening::CallHeaded { id: CALL.to_owned(), snapshot: buffer() } ; "a_header")]
     #[test_case(SessionEvent::ToolDone(finished()), Happening::CallDone { id: CALL.to_owned(), is_error: true, annotation: Some(MESSAGE.to_owned()), run: Some(ToolRun { duration_us: 7 }), answers: "background".to_owned() } ; "a_call_that_ends")]
     #[test_case(SessionEvent::ToolBodyCleared { call: call() }, Happening::CallUndrawn { id: CALL.to_owned() } ; "a_body_that_goes")]
     #[test_case(SessionEvent::CompactionStarted { strategy: NAME.to_owned(), context_size: 1, context_window: 2 }, Happening::Compacting { strategy: NAME.to_owned(), context_size: 1 } ; "a_compaction")]
@@ -2036,11 +2041,14 @@ mod tests {
         assert_read(&written, Headers { headers });
         let written = ToolBody {
             body: Some(snapshot()),
-            header: None,
+            header: Some(snapshot()),
             agent: None,
         };
-        let body = Some(buffer());
-        assert_read(&written, Body { body });
+        let expected = Body {
+            body: Some(buffer()),
+            header: Some(buffer()),
+        };
+        assert_read(&written, expected);
     }
 
     #[test_case(None, true ; "live")]
@@ -2680,13 +2688,14 @@ mod tests {
             theme: 0,
             body: ToolBody {
                 body: Some(snapshot()),
-                header: None,
+                header: Some(snapshot()),
                 agent: None,
             },
         };
         let expected = Redrawn {
             id: CALL.to_owned(),
             body: Some(buffer()),
+            header: Some(buffer()),
         };
         assert_read(&written, expected);
     }

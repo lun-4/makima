@@ -197,10 +197,11 @@ impl Items {
         let pieces = journal.pieces(self.agent(journal), self.first);
         let shown = pieces.take(self.told - self.first);
         let ids = shown.filter_map(|piece| match piece {
-            Piece::Call(call) => Some(call.id.clone()),
+            Piece::Call(call) => Some(&call.id),
             _ => None,
         });
-        calls.ask_headers(session, ids)
+        let ids = ids.flat_map(|id| journal.with_made(id));
+        calls.ask_headers(session, ids.map(str::to_owned))
     }
 
     /// One step. What does not fit comes with the next one.

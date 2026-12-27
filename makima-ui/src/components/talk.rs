@@ -212,7 +212,14 @@ impl Talk {
     }
 
     /// All that a call shows, once it is known. What no plugin draws is folded here.
-    pub fn body(&mut self, call: &str, text: String, styled: Option<&str>) {
+    pub fn body(&mut self, call: &str, header: Option<&str>, text: String, styled: Option<&str>) {
+        match header.map(as_json::body) {
+            // A tool that is gone, or that was called wrongly, only says its name.
+            Some(Ok(header)) if self.panel.tool_name(call) == Some(&header.first_line_text()) => {}
+            Some(Ok(header)) => self.panel.tool_header_snapshot(call, header, None, None),
+            Some(Err(error)) => tracing::warn!(%error, "a header cannot be read"),
+            None => {}
+        }
         match styled.map(as_json::body) {
             Some(Ok(body)) => {
                 self.panel.set_output(call, None);
@@ -580,6 +587,7 @@ mod tests {
         let mut talk = talk();
         talk.body(
             "call",
+            None,
             String::new(),
             Some(r#"{"version":1,"lines":[{"spans":[]}]}"#),
         );
@@ -700,6 +708,7 @@ mod tests {
         let mut talk = talk();
         talk.body(
             "call",
+            None,
             String::new(),
             Some(r#"{"version":1,"lines":[{"spans":[]}]}"#),
         );
@@ -724,7 +733,7 @@ mod tests {
         };
         let mut talk = talk();
         let text = format!("{}{LAST}", "line\n".repeat(30));
-        talk.body("call", text, None);
+        talk.body("call", None, text, None);
         talk.show(12, 11, vec![call(ToolState::Done, "line")]);
         let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
         let folded = draw(&mut talk);
@@ -736,6 +745,7 @@ mod tests {
         // A plugin drew it after all.
         talk.body(
             "call",
+            None,
             LAST.to_owned(),
             Some(r#"{"version":1,"lines":[{"spans":[]}]}"#),
         );

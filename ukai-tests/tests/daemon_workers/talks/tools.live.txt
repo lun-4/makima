@@ -1,15 +1,10 @@
-~  write  b.txt (8 bytes)
-~  read  a.rs:1-20 (3 lines)
-~  read  nothing:1-20 (1 lines)                                                               1↑ 1↓
-~  edit  a.rs
 -  1   fn main() {
 -  2 -     println!("one");
 -    +     println!("two");
 -  3   }
 +  2 - one
 +    + two
-~  edit  a.rs (1 lines)
 -  index  a.rs (3 lines) (2 lines)
-+  index  a.rs (2 lines)
++  index  a.rs (2 lines) (2 lines)
 ? +  [ ] one
 ? +  [✓] two

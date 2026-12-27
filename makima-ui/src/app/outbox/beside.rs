@@ -129,11 +129,17 @@ impl super::Outbox {
         });
         self.flush();
         for body in bodies {
-            if let SessionPart::Body { call, text, styled } = body {
-                let styled = styled.as_ref().map(|styled| styled.text());
+            if let SessionPart::Body {
+                call,
+                text,
+                styled,
+                header,
+            } = body
+            {
+                let [styled, header] = [&styled, &header].map(|it| it.as_ref().map(|it| it.text()));
                 // Only one of them has the call.
                 for talk in self.beside.talks.values_mut() {
-                    talk.body(&call, text.clone(), styled);
+                    talk.body(&call, header, text.clone(), styled);
                 }
             }
         }

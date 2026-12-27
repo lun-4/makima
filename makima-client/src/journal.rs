@@ -431,6 +431,18 @@ impl Journal {
         made.filter_map(|id| self.made.get(id))
     }
 
+    /// This call, and all that came of it.
+    pub(crate) fn with_made<'a>(&'a self, call: &'a str) -> Vec<&'a str> {
+        let mut calls = vec![call];
+        let mut place = 0;
+        while let Some(call) = calls.get(place) {
+            let made = self.makers.get(*call).into_iter().flatten();
+            calls.extend(made.map(String::as_str));
+            place += 1;
+        }
+        calls
+    }
+
     /// The call of the model that this one goes back to, which may be itself.
     pub(crate) fn made_for<'a>(&'a self, mut call: &'a str) -> &'a str {
         while let Some(made) = self.made.get(call) {

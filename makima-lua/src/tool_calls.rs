@@ -8,6 +8,7 @@ use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::session::{AnswerRouter, SessionEventPump};
 use makima_agent::tools::ToolRegistry;
+use makima_agent::tools::registry::{HeaderFuture, HeaderResult};
 use makima_agent::{
     AgentConfig, AgentEvent, AgentId, AgentRef, HistorySnapshot, SessionMailbox, ToolOutput,
 };
@@ -207,13 +208,35 @@ impl LoggedCalls {
     }
 }
 
-/// How the calls that {journal} has saved are headed, those of {ids} or all.
-/// Tools of plugins answer this themselves, so it can wait for Lua.
-pub(crate) fn tool_headers(
+/// How a call is headed. A plugin may have to write that first.
+pub(crate) struct Heading {
+    id: String,
+    text: HeaderFuture,
+    annotation: Option<String>,
+}
+
+impl Heading {
+    /// Waits for the plugin, unless `is_soon`. Then it is the name of the tool instead.
+    pub(crate) async fn write(self, is_soon: bool) -> ToolHeader {
+        let text = match is_soon {
+            true => self.text.into_ready(),
+            false => self.text.await,
+        };
+        ToolHeader {
+            id: self.id,
+            text: text.text(),
+            annotation: self.annotation,
+        }
+    }
+}
+
+/// The headings of the calls that {journal} has saved, those of {ids} or all.
+/// Arguments may be checked by Lua, so it can wait for that.
+pub(crate) fn headings(
     tools: Option<&ToolRegistry>,
     journal: &SessionJournalSnapshot,
     ids: Option<HashSet<String>>,
-) -> Vec<ToolHeader> {
+) -> Vec<Heading> {
     let mut seen = HashSet::new();
     let of_model = journal
         .histories
@@ -237,11 +260,11 @@ pub(crate) fn tool_headers(
             let call = tools
                 .and_then(|tools| tools.get(name))
                 .and_then(|tool| tool.try_parse(input?));
-            ToolHeader {
+            Heading {
                 id: id.to_owned(),
                 text: call.as_ref().map_or_else(
-                    || unparsed.to_owned(),
-                    |call| call.start_header().into_ready().text(),
+                    || HeaderFuture::Ready(HeaderResult::plain(unparsed.to_owned())),
+                    |call| call.start_header(),
                 ),
                 annotation: call.and_then(|call| call.start_annotation()),
             }

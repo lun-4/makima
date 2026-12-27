@@ -75,7 +75,7 @@ use crate::session_commands::{
 };
 use crate::session_control::SessionControl;
 use crate::session_login::{LoginSetup, OpenLogin};
-use crate::tool_calls::{SessionEnding, SessionServices, tool_headers};
+use crate::tool_calls::{SessionEnding, SessionServices, headings};
 
 pub(super) const NOT_CONFIGURABLE: &str = "this session cannot be configured";
 const NO_COMMANDS: &str = "this session runs no commands";
@@ -878,16 +878,17 @@ impl SessionInput {
                 let journal = self.root.manager().journal().projection();
                 let tools = self.tools.clone();
                 self.answer_later(async move {
-                    let headers = smol::unblock(move || {
+                    // All of a long session would keep it from opening.
+                    let is_soon = ids.is_none();
+                    let headings = smol::unblock(move || {
                         let ids = ids.map(HashSet::from_iter);
-                        tool_headers(tools.as_deref(), &journal, ids)
+                        headings(tools.as_deref(), &journal, ids)
                     });
-                    encode_outcome::<TOOL_HEADERS>(
-                        id,
-                        Ok(ToolHeaders {
-                            headers: headers.await,
-                        }),
-                    )
+                    let mut headers = Vec::new();
+                    for heading in headings.await {
+                        headers.push(heading.write(is_soon).await);
+                    }
+                    encode_outcome::<TOOL_HEADERS>(id, Ok(ToolHeaders { headers }))
                 });
                 Ok(())
             }

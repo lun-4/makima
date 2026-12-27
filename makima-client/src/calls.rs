@@ -44,6 +44,8 @@ const MADE_ROWS: usize = 300;
 #[derive(Default)]
 struct Seen {
     header: Option<String>,
+    /// As a plugin drew it, for a rich screen.
+    drawn_header: Option<Buffer>,
     annotation: Option<String>,
     /// What it draws while it runs.
     buffer: Followed,
@@ -252,13 +254,17 @@ impl Calls {
             Happening::CallStarted {
                 id,
                 summary,
+                header,
                 annotation,
                 ..
             } => {
+                let header = header.filter(|_| self.is_rich);
                 let seen = self.seen(id);
                 seen.header = Some(summary);
+                seen.drawn_header = header;
                 seen.annotation = annotation.or(seen.annotation.take());
             }
+            Happening::CallHeaded { id, snapshot } => self.drew_header(id, snapshot),
             Happening::CallShows { id, buffer } => self.seen(id).buffer.draw(buffer),
             Happening::CallDrawn { id, snapshot } => {
                 // Nobody looks yet, but what it drew last while it ran is not all of it.
@@ -266,7 +272,7 @@ impl Calls {
                     return self.seen(id).buffer.draw(snapshot);
                 }
                 let body = Some(snapshot);
-                self.drawn(&id, Body { body });
+                self.drawn(&id, Body { body, header: None });
             }
             Happening::CallDone {
                 id,
@@ -423,13 +429,24 @@ impl Calls {
     }
 
     /// The answer to that, by the call, or `TOOL_REDRAWN`.
-    pub(crate) fn drawn(&mut self, call: &str, Body { body }: Body) {
+    pub(crate) fn drawn(&mut self, call: &str, Body { body, header }: Body) {
+        if let Some(header) = header {
+            self.drew_header(call.to_owned(), header);
+        }
         if let Some(looked) = self.looked.get_mut(call)
             && body.is_some()
         {
             looked.body = body;
             looked.is_changed = true;
         }
+    }
+
+    /// Plugins write more in a header than what a call says of itself when it starts.
+    fn drew_header(&mut self, call: String, header: Buffer) {
+        let text = header.plain().lines().next().map(str::to_owned);
+        let drawn = self.is_rich.then_some(header);
+        let seen = self.seen(call);
+        (seen.header, seen.drawn_header) = (text, drawn);
     }
 
     /// Whether the worker drew it since it is over.
@@ -666,6 +683,10 @@ impl Calls {
             call: call.to_owned(),
             text: text.unwrap_or_else(printed),
             styled: buffer.filter(|_| self.is_rich).and_then(Buffer::styled),
+            header: self
+                .seen
+                .get(call)
+                .and_then(|seen| seen.drawn_header.as_ref()?.styled()),
         }
     }
 }
@@ -1186,6 +1207,33 @@ mod tests {
         let (calls, mut journal) = begun();
         apply(&mut journal, &job(&json!({ "op": "dropped" })));
         assert_eq!(only(&calls, &journal).1, ToolState::Failed);
+    }
+
+    /// A plugin says more than the call says of itself, and later.
+    #[test_case(true ; "with_its_body")]
+    #[test_case(false ; "by_itself")]
+    fn the_header_that_a_plugin_wrote_counts(comes_with_the_body: bool) {
+        const HEADER: &str = "a.rs (3 lines)";
+        let mut calls = Calls::new(true, false);
+        let mut journal = journal(&json!({ "path": "a.rs" }));
+        let started = json!({ "type": "tool_start", "id": CALL, "summary": "a.rs" });
+        hear(&mut calls, &mut journal, &started);
+        calls.look(&journal, AGENT, CALL, true);
+        let written = json!({ "version": 0, "lines": lines(&[HEADER]) });
+        if comes_with_the_body {
+            let answer = json!({ "header": written }).to_string();
+            calls.drawn(CALL, from_str(&answer).unwrap());
+        } else {
+            let event = json!({ "type": "tool_header_snapshot", "id": CALL, "snapshot": written });
+            hear(&mut calls, &mut journal, &event);
+        }
+        assert_eq!(only(&calls, &journal).0, HEADER);
+        let mut parts = Vec::new();
+        calls.show(&journal, &mut parts);
+        let Some(SessionPart::Body { header, .. }) = parts.pop() else {
+            panic!("nobody looks");
+        };
+        assert!(header.unwrap().text().contains(HEADER));
     }
 
     #[test_case(json!({ "command": COMMAND, "description": "Build it" }), "Build it" ; "described")]

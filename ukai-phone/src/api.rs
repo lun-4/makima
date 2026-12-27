@@ -622,6 +622,7 @@ pub enum ThreadPart {
         call: String,
         text: String,
         styled: Option<Raw>,
+        header: Option<Raw>,
     },
     Asks(Vec<Ask>),
     Answers(Answers),

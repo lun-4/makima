@@ -399,9 +399,14 @@ impl Open {
                 self.wants.extend(wanted);
             }
             SessionPart::Live(live) => self.talk.live(&live),
-            SessionPart::Body { call, text, styled } => {
-                let styled = styled.as_ref().map(|styled| styled.text());
-                self.talk.body(&call, text, styled);
+            SessionPart::Body {
+                call,
+                text,
+                styled,
+                header,
+            } => {
+                let [styled, header] = [&styled, &header].map(|it| it.as_ref().map(|it| it.text()));
+                self.talk.body(&call, header, text, styled);
             }
             SessionPart::Asks(asks) => {
                 let is_same = asks.first() == self.asks.first();

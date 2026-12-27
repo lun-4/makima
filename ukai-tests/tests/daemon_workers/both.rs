@@ -478,6 +478,36 @@ fn a_plan_leads_to_the_same_on_both() {
     both.end();
 }
 
+impl Both {
+    /// The same thread on both once more, with a new daemon and a new worker that have only what was
+    /// saved.
+    fn opened_again(self, id: &str) -> Self {
+        let Self { desk, makima, ukai } = self;
+        drop((makima, ukai));
+        let Machine {
+            home, host, cli, ..
+        } = desk;
+        drop(cli);
+        host.stop();
+        let host = Host::start(&home.place);
+        let desk = Machine::on(home, host);
+        let makima = open_attached(&desk.home, &["-c", id]);
+        let mut ukai = open(&desk);
+        ukai.wait_for_text(PROMPT);
+        ukai.type_keys(ENTER);
+        ukai.wait_for_text(BACK);
+        Self { desk, makima, ukai }
+    }
+
+    /// The one thread of the machine.
+    fn thread(&mut self) -> String {
+        let [thread] = &self.desk.threads()[..] else {
+            panic!("not one thread");
+        };
+        thread.id.clone()
+    }
+}
+
 /// Only what changed is in the file, as makima shows more of it around that.
 #[test]
 fn an_edit_shows_what_it_changed_on_both() {
@@ -489,5 +519,32 @@ fn an_edit_shows_what_it_changed_on_both() {
     turn.call("edit", &edit);
     both.next_turn().finish(ANSWER);
     both.same("edit", PROMPT, "+ after");
+    both.end();
+}
+
+/// Plugins write the headers of calls.
+#[test]
+fn calls_keep_their_headers_on_both_when_the_thread_is_opened_again() {
+    let (mut both, turn) = Both::new(YOLO, |home| {
+        fs::write(home.place.project().join("a.txt"), "first\nsecond\n").unwrap();
+    });
+    let todos = json!([{ "content": "one", "status": "pending" }]);
+    turn.call_all(&[
+        ("write", &json!({ "path": "b.txt", "content": "one\n" })),
+        (
+            "read",
+            &json!({ "path": "a.txt", "offset": 1, "limit": 20 }),
+        ),
+        ("todo_write", &json!({ "todos": todos })),
+        (
+            "batch",
+            &json!({ "tool_calls": [{ "tool": "glob", "parameters": { "pattern": "*.nothing" } }] }),
+        ),
+    ]);
+    both.next_turn().finish(ANSWER);
+    let id = both.thread();
+    both.desk.host.wait_idle(&id);
+    let both = both.opened_again(&id);
+    both.same("headers", PROMPT, "a.txt:1-20");
     both.end();
 }

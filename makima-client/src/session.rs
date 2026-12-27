@@ -1039,8 +1039,8 @@ impl Session {
                 }
             }
             TOOL_REDRAWN => {
-                if let Some(Redrawn { id, body }) = read(out, method, params) {
-                    self.calls.drawn(&id, Body { body });
+                if let Some(Redrawn { id, body, header }) = read(out, method, params) {
+                    self.calls.drawn(&id, Body { body, header });
                 }
             }
             COMMANDS_LIST => {
