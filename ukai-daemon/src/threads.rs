@@ -47,7 +47,7 @@ use crate::{
     channel::{Incoming, Outgoing, Pipe},
     launch::{Access, LaunchRequest, Mount, Spawner, SpecError, check, mounts_for},
     plugins::{Plugins, Served},
-    projects,
+    projects::{self, NoAnswer},
     state::{State, StateError},
     worker::{Channel, Socket, Worker, WorkerError},
 };
@@ -116,6 +116,8 @@ pub enum ThreadError {
     Spawner(String),
     #[error("the spawner '{entry}' cannot be used: {error}")]
     Spec { entry: String, error: SpecError },
+    #[error(transparent)]
+    Folder(#[from] NoAnswer),
     #[error(transparent)]
     Worker(#[from] WorkerError),
     #[error(transparent)]
@@ -598,7 +600,9 @@ impl Threads {
             lease_pid,
             flags,
         } = offered;
-        let project = projects::around(&self.0.state, Path::new(&cwd)).await;
+        let project = projects::around(&self.0.state, Path::new(&cwd))
+            .await
+            .map_err(|error| AdoptionError::Refused(error.into()))?;
         let owned = OwnedSession {
             session_id: session.clone(),
             project,

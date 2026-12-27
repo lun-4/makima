@@ -385,7 +385,10 @@ impl Starter {
             });
         }
         let project = match (project, &cwd) {
-            (None, Some(cwd)) => projects::around(&self.state, Path::new(cwd)).await,
+            (None, Some(cwd)) => {
+                let around = projects::around(&self.state, Path::new(cwd)).await;
+                around.map_err(ThreadError::from)?
+            }
             (project, _) => project,
         };
         let folder = match (cwd, &project) {
