@@ -17,8 +17,10 @@ local home = makima.uv.os_homedir()
 local sessions = {}
 local agents = {}
 local refs = {}
--- The item ids shown for each session or agent id.
-local shown = {}
+-- The item ids shown for each session and each agent. An old session can have
+-- the id of its main agent, so the two are apart.
+local shown_sessions = {}
+local shown_agents = {}
 local clicks = {}
 
 local function click(id, action)
@@ -48,8 +50,8 @@ local function click_segment(id, session_id)
 end
 
 -- Puts {owner}'s {built} items into {batch}, scoped to {scope}, and clears
--- the ones it showed before but no longer does.
-local function stage(batch, owner, built, scope)
+-- the ones it showed before, by {shown}, but no longer does.
+local function stage(batch, shown, owner, built, scope)
   local now = {}
   for name, item in pairs(built) do
     local id = owner .. ID_SEPARATOR .. name
@@ -75,12 +77,13 @@ end
 local function stage_agent(batch, view)
   local ref = refs[view.agent]
   if ref then
-    stage(batch, view.agent, items.agent_items(view, sessions[view.session_id]), { agent = ref })
+    stage(batch, shown_agents, view.agent, items.agent_items(view, sessions[view.session_id]), { agent = ref })
   end
 end
 
 local function stage_session(batch, session)
-  stage(batch, session.session_id, items.session_items(session, agents, home), { session = session.session_id })
+  local id = session.session_id
+  stage(batch, shown_sessions, id, items.session_items(session, agents, home), { session = id })
 end
 
 local function publish(batch)
@@ -98,12 +101,12 @@ local function on_session(view)
   local batch = {}
   if view.closed then
     sessions[id] = nil
-    stage(batch, id, {})
+    stage(batch, shown_sessions, id, {})
     for agent_id, agent in pairs(agents) do
       if agent.session_id == id then
         agents[agent_id] = nil
         refs[agent_id] = nil
-        stage(batch, agent_id, {})
+        stage(batch, shown_agents, agent_id, {})
       end
     end
     return publish(batch)
@@ -128,7 +131,7 @@ local function on_agent(view, handle)
   if view.closed then
     agents[id] = nil
     refs[id] = nil
-    stage(batch, id, {})
+    stage(batch, shown_agents, id, {})
   else
     agents[id] = view
     refs[id] = handle and handle:ref() or refs[id]
