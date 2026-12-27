@@ -5,7 +5,8 @@ use std::time::Instant;
 use makima_domain::LockExt;
 use makima_domain::id::AgentId;
 use makima_lua::Passed;
-use makima_protocol::method::{QUEUE_REMOVE, SESSION_ADMITTED, SESSION_INPUT};
+use makima_protocol::ask::AnswerKey;
+use makima_protocol::method::{QUESTION, QUEUE_REMOVE, SESSION_ADMITTED, SESSION_INPUT};
 use makima_providers::ImageSource;
 use serde_json::{Value, json};
 
@@ -155,6 +156,25 @@ impl FarEnd {
             },
         );
         self.answers(request, &result);
+    }
+
+    /// An agent asks the user something, with this request.
+    pub(crate) fn asks(&self, session: &str, request: &str, ask: &AnswerKey) {
+        let options = [json!({ "label": "yes" }), json!({ "label": "no" })];
+        let question = json!({ "question": "Go on?", "header": "Go on", "options": options });
+        let params =
+            json!({ "session_id": session, "ask": ask, "id": "call", "questions": [question] });
+        self.says(
+            &json!({ "jsonrpc": "2.0", "id": request, "method": QUESTION, "params": params }),
+        );
+    }
+
+    /// Whether the client answered {request}. What it wrote before is not looked at again.
+    pub(crate) fn has_answer(&self, request: &str) -> bool {
+        self.written.try_iter().any(|(line, link)| {
+            let line: Value = serde_json::from_str(&line).unwrap();
+            link == self.link && line["id"] == request && line.get("result").is_some()
+        })
     }
 
     pub(crate) fn asked_to_give_back(&self) -> Option<i64> {

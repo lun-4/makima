@@ -162,7 +162,9 @@ impl App {
 mod tests {
     use makima_agent::journal::Draft;
     use makima_domain::id::MakimaId;
+    use makima_lua::AskAnswer;
     use makima_protocol::acp::SESSION_PROMPT;
+    use makima_protocol::ask::AnswerKey;
     use makima_protocol::method::{REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE};
     use makima_providers::ImageMediaType;
     use serde_json::json;
@@ -256,6 +258,24 @@ mod tests {
         assert_eq!(app.input_box.buffer.value(), TEXT);
         assert!(app.main_chat().last_message_text().contains(FIRST));
         assert!(!app.is_sending());
+    }
+
+    /// As when `/rc` is called off at the last moment. The agent would wait without end.
+    #[test]
+    fn what_an_agent_asked_can_be_answered_after_the_input_was_left() {
+        const REQUEST: &str = "ask-1";
+        let mut app = test_app();
+        let worker = app.far_end();
+        let ask = AnswerKey {
+            agent_id: app.agent_in(None),
+            ask_id: MakimaId::generate(),
+        };
+        worker.asks(&app.state.projection.id.to_string(), REQUEST, &ask);
+        assert!(app.hear_lines());
+        assert!(!worker.has_answer(REQUEST), "the user did not answer yet");
+        app.leave_input();
+        app.answer(ask, AskAnswer::Answers(json!({})));
+        assert!(worker.has_answer(REQUEST));
     }
 
     #[test]
