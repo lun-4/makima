@@ -506,6 +506,16 @@ impl Both {
         };
         thread.id.clone()
     }
+
+    /// Whether a row of the ukai thread has this.
+    fn ukai_shows(&self, text: &str) -> bool {
+        let has_it = std::cell::Cell::new(false);
+        self.ukai.wait_until("a frame", |frame| {
+            has_it.set(rows(frame).iter().any(|row| row.contains(text)));
+            true
+        });
+        has_it.get()
+    }
 }
 
 /// Only what changed is in the file, as makima shows more of it around that.
@@ -563,5 +573,28 @@ fn a_picture_that_the_agent_looks_at_is_no_message_on_both() {
             let rows = rows(frame);
             rows.iter().filter(|row| row.starts_with("you")).count() == 1
         });
+    both.end();
+}
+
+/// The model hears of it with the next prompt. The user has seen it already.
+#[test]
+fn a_command_of_the_user_is_shown_once() {
+    let (mut both, turn) = Both::new(YOLO, |_| {});
+    turn.finish(ANSWER);
+    both.ukai.wait_for_text(ANSWER);
+    both.ukai.type_keys(b"! echo 1$((1+1))3");
+    both.ukai.wait_until("the command in the field", |frame| {
+        rows(frame)
+            .iter()
+            .any(|row| row.contains("echo 1$((1+1))3"))
+    });
+    both.ukai.type_keys(ENTER);
+    both.ukai.wait_for_text("123");
+    Both::write(&mut both.ukai, "and now");
+    let turn = both.next_turn();
+    assert!(turn.request.contains("I ran: $ echo"));
+    turn.finish("seen");
+    both.ukai.wait_for_text("seen");
+    assert!(!both.ukai_shows("I ran"));
     both.end();
 }

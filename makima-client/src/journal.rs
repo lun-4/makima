@@ -298,6 +298,9 @@ pub(crate) struct Journal {
     generations: BTreeMap<String, u64>,
     /// Until they are over and have their receipt, by the ids that the journal gives them.
     jobs: BTreeMap<String, Job>,
+    /// Agents, each with how a message begins that tells the model of a command that was
+    /// [run](Self::run_shell). Its row is there already.
+    untold: Vec<(String, String)>,
     /// The plan of each agent, which is a [`PlanEntry`].
     plans: BTreeMap<String, Raw>,
     /// Of all agents, if the prices are known.
@@ -556,8 +559,17 @@ impl Journal {
     }
 
     /// A command that the user runs beside the agent. It is in no record, and only here for as long
-    /// as the session is open.
-    pub(crate) fn run_shell(&mut self, agent: &str, id: String, said: String, input: Raw) {
+    /// as the session is open. The model hears of it if there is a `message`, which begins like that.
+    pub(crate) fn run_shell(
+        &mut self,
+        agent: &str,
+        id: String,
+        said: String,
+        input: Raw,
+        message: Option<String>,
+    ) {
+        let message = message.map(|message| (agent.to_owned(), message));
+        self.untold.extend(message);
         let said = Piece::User {
             text: said,
             pictures: Vec::new(),
@@ -981,6 +993,12 @@ impl Journal {
         let is_asked = is_asked(&message);
         let result = self.has_milestones.then(|| result_of(&message)).flatten();
         let generation = self.generation(agent);
+        let untold = self.untold.iter().position(|(of, start)| {
+            of == agent
+                && is_asked
+                && first_text(&message).is_some_and(|text| text.starts_with(start))
+        });
+        let untold = untold.map(|place| self.untold.remove(place));
         let conversation = self.of(agent);
         if is_answer {
             conversation.failure = None;
@@ -988,6 +1006,7 @@ impl Journal {
             change.spoke.push(agent.to_owned());
         } else {
             let piece = result.map(Piece::Milestone).or_else(|| asked(message));
+            let piece = piece.filter(|_| untold.is_none());
             conversation.add(id, piece.into_iter().collect()).is_asked = is_asked;
             change.heard.push(agent.to_owned());
         }
@@ -1125,6 +1144,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use makima_domain::shell::shell_message_start;
 
     const ROOT: &str = "root";
     const CHILD: &str = "child";
@@ -1190,6 +1210,27 @@ mod tests {
             spoke: vec![ROOT.to_owned()],
             ..Change::default()
         }
+    }
+
+    /// Such a command is in no record, but the message about it is.
+    #[test_case(true, &["user:! ls", "call:shell-1", "user:I ran: $ ls\n\nOutput:\na", "user:go on"] ; "that_somebody_else_ran_too")]
+    #[test_case(false, &["user:! ls", "call:shell-1", "user:go on"] ; "that_ran_here")]
+    fn the_message_about_a_command_is_not_shown_beside_it(ran_twice: bool, expected: &[&str]) {
+        let mut journal = journal([]);
+        let message = Some(shell_message_start("ls"));
+        journal.run_shell(
+            ROOT,
+            "shell-1".to_owned(),
+            "! ls".to_owned(),
+            Raw::default(),
+            message,
+        );
+        let told = "I ran: $ ls\n\nOutput:\na";
+        for id in 0..=usize::from(ran_twice) {
+            apply(&mut journal, &text(&id.to_string(), "user", told));
+        }
+        apply(&mut journal, &text("last", "user", "go on"));
+        assert_eq!(words(&journal, ROOT), expected);
     }
 
     #[test]

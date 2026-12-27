@@ -18,6 +18,7 @@ use thiserror::Error;
 use crate::{ActorError, AgentConfig, AgentRef, CancelToken, ChildGuard, ManagerError};
 
 use makima_config::Shell;
+use makima_domain::shell::shell_message_start;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -141,11 +142,6 @@ pub enum ShellError {
 pub struct ShellOutput {
     pub output: String,
     pub is_error: bool,
-}
-
-/// How the message starts that tells the model about a `!` {command}.
-pub fn shell_message_start(command: &str) -> String {
-    format!("I ran: $ {command}\n")
 }
 
 impl AgentRef {

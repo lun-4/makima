@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use makima_domain::shell::shell_message_start;
 use makima_json::from_str;
 use makima_protocol::{
     acp::{SESSION_CANCEL, SESSION_PROMPT},
@@ -2073,7 +2074,9 @@ impl Session {
                 is_visible,
             });
         }
-        self.journal.run_shell(&agent, id.clone(), said, input);
+        let message = is_visible.then(|| shell_message_start(command));
+        self.journal
+            .run_shell(&agent, id.clone(), said, input, message);
         self.calls.shell_started(&id, command);
         self.shells.insert(id, agent);
         self.lives

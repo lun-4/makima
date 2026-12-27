@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use makima_agent::shell::shell_message_start;
 use makima_agent::{AgentId, ToolDoneEvent, ToolInput, ToolStartEvent};
+use makima_domain::shell::shell_message_start;
 use makima_lua::{ShellNews, ShellNewsParams};
 
 use super::App;
@@ -276,7 +276,7 @@ mod tests {
 
     use super::{SHELL_ID_PREFIX, ShellPrefix, keep_shell_rows, parse_shell_prefix};
     use crate::components::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
-    use makima_agent::shell::shell_message_start;
+    use makima_domain::shell::shell_message_start;
     use test_case::test_case;
 
     const FIRST: &str = "first prompt";
