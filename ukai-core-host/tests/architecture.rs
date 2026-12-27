@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 /// docgen writes its types down for the page, and is no client.
-const LINKED_BY: &[&str] = &["makima-docgen", "ukai-core-host"];
+const LINKED_BY: &[&str] = &["ukai-core-host", "ukai-docgen"];
 
 /// It would take the client along with a core that panics.
 #[test]

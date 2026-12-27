@@ -243,6 +243,7 @@ fn rc_without_a_daemon_changes_nothing(elsewhere: bool) {
             },
             token: String::new(),
         };
+        fs::create_dir_all(home.place.ukai()).unwrap();
         fs::write(daemon_file(&home), serde_json::to_vec(&file).unwrap()).unwrap();
     }
     let mut tui = open_tui(&home, &["--prompt", PROMPT]);
