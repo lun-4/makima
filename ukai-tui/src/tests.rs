@@ -24,7 +24,9 @@ use ukai_core_host::{
     Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, QuestionId,
     RevokeAction, SessionAction, SourceAnswer, Time, View, Written,
 };
-use ukai_protocol::{CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo};
+use ukai_protocol::{
+    CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo, REVOKED_THREADS_GO_ON,
+};
 
 use makima_ui::app::REWIND_WARNING;
 use makima_ui::components::keybindings::key;
@@ -1590,6 +1592,7 @@ fn revocation(fates: &[(&str, bool)], is_asking: bool) -> View {
         machine: DESK.to_owned(),
         name: "desk".to_owned(),
         fates: fates.collect(),
+        goes_on: REVOKED_THREADS_GO_ON.to_owned(),
         is_asking,
     }))
 }
@@ -1605,6 +1608,7 @@ fn a_revocation_asks_what_happens_to_the_others() {
     let shown = screen.text();
     assert!(shown.contains("Revoke desk?"), "{shown}");
     assert!(shown.contains("Keep tablet") && shown.contains("Keep camera"));
+    assert!(shown.contains(REVOKED_THREADS_GO_ON), "{shown}");
     screen.key(KeyCode::Down);
     screen.keys(" ");
     let key = "camera".to_owned();
@@ -1629,6 +1633,8 @@ fn a_revocation_without_consequences_only_asks_for_a_yes(key: KeyCode, expected:
     screen.show(revocation(&[], false));
     let asked = screen.text();
     assert!(asked.contains("Revoke this machine?") && !asked.contains("Space"));
+    // It is wrapped, so its lines have the frame between them.
+    assert!(asked.contains("Threads that it"), "{asked}");
     screen.key(key);
     assert_eq!(screen.acted(), revoke(expected));
 }

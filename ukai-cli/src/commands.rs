@@ -17,8 +17,8 @@ use ukai_client::{Client, ClientError, Failure, dirs};
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
     CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, NewThread, NodeInfo,
-    Place, ProjectInfo, Remedy, RevocationImpact, StartedThread, ThreadInfo, ThreadState,
-    TransferState, ask,
+    Place, ProjectInfo, REVOKED_THREADS_GO_ON, Remedy, RevocationImpact, StartedThread, ThreadInfo,
+    ThreadState, TransferState, ask,
 };
 use ukai_tui::{Said, invitation_help, qr_lines, transcript};
 
@@ -553,6 +553,7 @@ fn impact_lines(
         };
         format!("  revoked by what goes: {}: {fate}", named(id))
     }));
+    lines.push(REVOKED_THREADS_GO_ON.to_owned());
     lines
 }
 
@@ -863,7 +864,8 @@ mod tests {
             revoked: Vec::new(),
         };
         let lines = impact_lines("a", &impact, &[], &[], &nodes);
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2], REVOKED_THREADS_GO_ON);
         assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
         assert!(!node_line(&nodes[0]).contains('\n'));
     }

@@ -340,10 +340,12 @@ impl Revoking {
 
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
         if self.shown.fates.is_empty() {
-            let text = [self.shown.name.clone(), REVOKE_ALONE_HELP.to_owned()];
+            let help = format!("{REVOKE_ALONE_HELP} {}", self.shown.goes_on);
+            let text = [self.shown.name.clone(), help];
             return boxed(frame, area, REVOKE_TITLE, &text, CONFIRM_HINT);
         }
         let mut foot: Vec<Line> = REVOKE_HELP.iter().copied().map(Line::raw).collect();
+        foot.push(Line::raw(format!("  {}", self.shown.goes_on)));
         foot.push(match self.shown.is_asking {
             true => Line::raw(REVOKE_ASKING),
             false => hint_line(REVOKE_HINT),

@@ -103,6 +103,8 @@ export type NodeInfo = { id: string; name: string; online: boolean; this: boolea
 
 export type Invitation = { ticket: string; url: string | null; qr: Array<string> };
 
+export const REVOKED_THREADS_GO_ON = "Threads that it started go on until stopped.";
+
 export type RevocationImpact = { introduced: Array<string>; revoked: Array<string> };
 
 export type ProjectInfo = { id: string; name: string; primary: Place; copies: Array<CopyInfo>; missing: Array<string> };

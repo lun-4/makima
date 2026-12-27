@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use makima_client::{Call, Failure, Raw, Time};
+use ukai_protocol::REVOKED_THREADS_GO_ON;
 
 use crate::{
     action::RevokeAction,
@@ -105,6 +106,7 @@ impl Asking {
             machine: self.machine.clone(),
             name: self.name.clone(),
             fates: self.decided.fates.clone()?,
+            goes_on: REVOKED_THREADS_GO_ON.to_owned(),
             is_asking: self.asked.is_some(),
         })
     }
@@ -281,6 +283,7 @@ mod tests {
             "Keep another machine (old) out",
         ];
         assert_eq!(labels, expected);
+        assert_eq!(asked.goes_on, REVOKED_THREADS_GO_ON);
 
         choose(&mut desk, "out old", false);
         choose(&mut desk, "in phone", true);

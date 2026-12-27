@@ -290,6 +290,9 @@ impl Invitation {
     }
 }
 
+/// What every client says before a node is revoked: its threads run on machines that are still trusted.
+pub const REVOKED_THREADS_GO_ON: &str = "Threads that it started go on until stopped.";
+
 /// What revoking a node takes with it unless the user decides otherwise.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RevocationImpact {
