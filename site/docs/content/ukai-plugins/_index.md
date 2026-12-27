@@ -291,6 +291,8 @@ makima ukai reload-plugins --use-defaults
 
 A transfer policy works the same way. Copies wait while an entry that requires `ukai/transfer` does not run, since nobody knows what it would have refused. Disable the entry to copy without it.
 
+Call `transfer:govern` in `init`, not in a task or in a child: until it is called, nobody knows that there is a policy, and copies go on without it. A policy has `send`, `receive` or both, and no other functions, so a misspelled one is an error. Copies also wait while the entry `transfer-policy` runs a plugin that requires `ukai/transfer` and registered no policy, and while any other entry like that has a child or a task that failed.
+
 ## Other machines
 
 `threads` and `models` reach every machine you enrolled. Three things to plan for:

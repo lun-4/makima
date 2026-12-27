@@ -19,6 +19,7 @@ use ukai_lua::{
 type Plugin = Entry<Package, Value>;
 
 const WATCHERS: &str = "watchers";
+const JUDGES: &str = "judges";
 const NO_LUCK: &str = "no luck";
 /// Code that never ends takes all of it.
 const LUA_SLICE: Duration = Duration::from_millis(200);
@@ -138,6 +139,12 @@ impl Fixture {
         let watch = NativeMethod::Register {
             registry: WATCHERS,
             fields: &["name"],
+            hooks: &[],
+        };
+        let judge = NativeMethod::Register {
+            registry: JUDGES,
+            fields: &[],
+            hooks: &["send", "receive"],
         };
         let natives = BTreeMap::from([(
             "journal".to_owned(),
@@ -148,6 +155,7 @@ impl Fixture {
                     ("echo".to_owned(), echo),
                     ("wait".to_owned(), wait),
                     ("watch".to_owned(), watch),
+                    ("judge".to_owned(), judge),
                 ]),
                 dimensions: &["lines"],
                 validate: Arc::new(|_| Ok(())),
@@ -872,6 +880,27 @@ fn a_handler_lives_as_long_as_its_owner() {
     fixture.compose(&[journal()]);
     assert!(fixture.host.handlers(WATCHERS, &[]).is_empty());
     assert!(handle(&fixture, "seen").is_err());
+}
+
+#[test_case("{ receive = function() end }", None ; "one hook")]
+#[test_case("{ note = 'x', send = function() end, receive = function() end }", None ; "both hooks and something else")]
+#[test_case("setmetatable({}, { __index = { send = function() end } })", None ; "a hook from a metatable")]
+#[test_case("{ send = function() end, recieve = function() end }", Some("a function 'recieve'") ; "a misspelled hook")]
+#[test_case("{}", Some("no function") ; "no hook")]
+#[test_case("{ send = 5 }", Some("'send' of the handler is no function") ; "a hook of another type")]
+#[test_case("function() end", Some("not a table") ; "a bare function")]
+fn a_handler_that_would_never_be_asked_is_refused(handler: &str, why: Option<&str>) {
+    let body = format!("log:judge(context.owner, {handler})");
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(&body))]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    let said = diagnostic(&fixture, "subject");
+    match why {
+        None => assert_eq!(said, None),
+        Some(why) => assert!(said.unwrap().contains(why)),
+    }
+    let registered = fixture.host.handlers(JUDGES, &[]).len();
+    assert_eq!(registered, usize::from(why.is_none()));
+    assert_eq!(fixture.host.has_handler(JUDGES, "subject"), why.is_none());
 }
 
 const HOOKS_CONTRACT: &str = "

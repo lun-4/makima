@@ -1215,7 +1215,8 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     }
 
     /// What is wrong in an entry beside its own setup: with a child, or with a task.
-    fn trouble(&self, entry: &str) -> Option<String> {
+    #[must_use]
+    pub fn trouble(&self, entry: &str) -> Option<String> {
         let mut children = self.others.values().filter(|other| other.entry == entry);
         let child = children.find_map(|child| {
             let error = child.last_error.as_ref()?;

@@ -21,7 +21,7 @@ use crate::{
 /// In the config directory. No other file can grant anything, and no project has one.
 pub const COMPOSITION_FILE: &str = "ukai.luau";
 pub const SPAWNER: &str = Spawner::NAME;
-const TRANSFER_POLICY: &str = "transfer-policy";
+pub const TRANSFER_POLICY: &str = "transfer-policy";
 const LUAU_ENTRIES: [&str; 3] = ["routing", TRANSFER_POLICY, "notifications"];
 pub const PROTECTED: &str = "belongs to the daemon: it can be configured, not replaced or disabled";
 pub const GRANTS_IN_INCLUDE: &str =

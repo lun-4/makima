@@ -11,7 +11,7 @@ use ed25519_dalek::SigningKey;
 use test_case::test_case;
 use ukai_directory::{Body, Directory, Key, Location, NodeId, Project};
 use ukai_net::{ByteStream, ByteWriter, Link};
-use ukai_protocol::{CopyInfo, CopyPlan, PRIMARY_OFFLINE_CODE, Place, TransferState};
+use ukai_protocol::{CopyInfo, CopyPlan, PRIMARY_OFFLINE_CODE, Place, PluginsInfo, TransferState};
 use ukai_transfer::{INSIDE_REPOSITORY, Source, WORKTREE};
 
 use super::*;
@@ -731,6 +731,96 @@ fn copies_wait_for_a_policy_that_breaks_at_run_time() {
     laptop.compose("return {}");
     let id = copy(&mut at_laptop, &project.id, &laptop_id, None).unwrap();
     copied(&mut at_laptop, &id);
+    drop((at_desk, at_laptop));
+    desk_up.stop();
+    laptop_up.stop();
+}
+
+/// `%s` runs in `init`.
+const SILENT: &str = "--!strict
+local plugin = require '@ukai-plugin'
+local transfer = require '@ukai-contracts/transfer'
+return plugin.consumer<<unknown>> {
+  name = 'silent', requires = { transfer },
+  init = function(context)
+    %s
+  end,
+}
+";
+
+/// A policy that nobody could ask must not look like one that agrees.
+#[test]
+fn copies_wait_for_a_policy_that_never_registered() {
+    const NO_LUCK: &str = "no luck";
+    const NO_POLICY: &str = "registered no policy";
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let plugins = [
+        (
+            "misspelled",
+            "context:require(transfer):govern(context.owner, { recieve = function() return {} end } :: any)",
+        ),
+        ("failed", "context:spawn(function() error 'no luck' end)"),
+        (
+            "busy",
+            "context:spawn(function() while true do coroutine.yield() end end)",
+        ),
+        (
+            "parent",
+            "context:child(plugin.consumer<<unknown>> { name = 'inner', requires = { transfer }, init = function() error 'no luck' end })",
+        ),
+        ("idle", ""),
+    ];
+    for (name, body) in plugins {
+        laptop.plugin(name, &SILENT.replace("%s", body));
+    }
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let project = add(&mut at_desk, &repository(&desk)).unwrap();
+    join(&mut at_desk, &mut at_laptop);
+    knows(&mut at_laptop, &project);
+    let laptop_id = at_laptop.welcome.node.clone();
+    let planned = |client: &mut Client| {
+        let planned = plan(client, &project.id, &laptop_id);
+        planned.map(drop).map_err(|error| error.to_string())
+    };
+    for (package, why) in [
+        ("misspelled", "a function 'recieve'"),
+        ("failed", NO_POLICY),
+        ("busy", NO_POLICY),
+        ("parent", NO_LUCK),
+        ("idle", NO_POLICY),
+    ] {
+        laptop.compose(&format!(
+            "return {{ replace = {{ ['transfer-policy'] = '{package}' }}, grants = {{ ['transfer-policy'] = {{ {GRANT} }} }} }}"
+        ));
+        let refused = planned(&mut at_laptop).unwrap_err();
+        assert!(refused.contains(why), "{package}: {refused}");
+    }
+
+    let added = |package: &str| {
+        format!(
+            "return {{ add = {{ {{ id = 'extra', package = '{package}' }} }}, grants = {{ extra = {{ {GRANT} }} }} }}"
+        )
+    };
+    laptop.compose(&added("parent"));
+    let refused = planned(&mut at_laptop).unwrap_err();
+    assert!(refused.contains(NO_LUCK), "{refused}");
+    laptop.compose(&added("failed"));
+    at_laptop
+        .request::<Value>(&Request::ReloadPlugins {})
+        .unwrap();
+    wait_until(&mut at_laptop, |client| {
+        let info: PluginsInfo = client.request(&Request::ListPlugins {}).unwrap();
+        let mut said = info
+            .entries
+            .into_iter()
+            .filter_map(|entry| entry.diagnostic);
+        said.any(|said| said.contains(NO_LUCK))
+    });
+    let refused = planned(&mut at_laptop).unwrap_err();
+    assert!(refused.contains(NO_LUCK), "{refused}");
+    laptop.compose(&added("idle"));
+    planned(&mut at_laptop).unwrap();
     drop((at_desk, at_laptop));
     desk_up.stop();
     laptop_up.stop();

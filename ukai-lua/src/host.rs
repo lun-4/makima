@@ -1162,6 +1162,21 @@ impl Host {
         handlers
     }
 
+    /// Whether an entry, or a child of it, has a handler in `registry`.
+    #[must_use]
+    pub fn has_handler(&self, registry: &str, entry: &str) -> bool {
+        let state = lock(&self.state);
+        state.registrations.iter().any(|((owner, _), it)| {
+            it.registry == registry && it.entry == entry && state.runtime.check(*owner).is_ok()
+        })
+    }
+
+    /// What is wrong with a child or a task of an entry that runs.
+    #[must_use]
+    pub fn trouble(&self, entry: &str) -> Option<String> {
+        lock(&self.state).runtime.trouble(entry)
+    }
+
     /// Runs a handler: the function `field` of a table, or the handler itself. `None` when a table
     /// has no such field. Bounded by whoever polls it.
     pub fn handle(
@@ -1570,13 +1585,18 @@ fn native_function(
                 async move { started?.await.map(Data).map_err(mlua::Error::runtime) }
             })
         }
-        NativeMethod::Register { registry, fields } => lua.create_function(
+        NativeMethod::Register {
+            registry,
+            fields,
+            hooks,
+        } => lua.create_function(
             move |lua, (_service, owner, value): (Value, Table, Value)| {
                 let owners: Table = lua.named_registry_value(OWNERS)?;
                 let owner = owners
                     .raw_get::<Option<u64>>(owner)?
                     .ok_or_else(|| mlua::Error::runtime(NEEDS_OWNER))?;
                 let fields = handler_fields(&value, fields)?;
+                check_hooks(&value, hooks)?;
                 register(
                     lua,
                     &shared,
@@ -1608,6 +1628,39 @@ fn handler_fields(handler: &Value, names: &[&str]) -> mlua::Result<BTreeMap<Stri
             handler.type_name()
         ))),
     }
+}
+
+/// A misspelled hook would never be asked, without anybody noticing.
+fn check_hooks(handler: &Value, hooks: &[&str]) -> mlua::Result<()> {
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    let refused = |what: String| {
+        let hooks = hooks.join("' and '");
+        mlua::Error::runtime(format!("{what}, and its functions can be '{hooks}'"))
+    };
+    let table = handler
+        .as_table()
+        .ok_or_else(|| refused("the handler is not a table".to_owned()))?;
+    for pair in table.pairs::<Value, Value>() {
+        let (name, value) = pair?;
+        let name = name.to_string()?;
+        if value.is_function() && !hooks.contains(&name.as_str()) {
+            return Err(refused(format!("the handler has a function '{name}'")));
+        }
+    }
+    let mut is_asked = false;
+    for hook in hooks {
+        match table.get::<Value>(*hook)? {
+            Value::Nil => {}
+            Value::Function(_) => is_asked = true,
+            _ => return Err(refused(format!("'{hook}' of the handler is no function"))),
+        }
+    }
+    if !is_asked {
+        return Err(refused("the handler has no function".to_owned()));
+    }
+    Ok(())
 }
 
 fn register(

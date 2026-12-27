@@ -80,6 +80,9 @@ pub enum NativeMethod {
         /// Strings that a handler table has to have. No two entries share a `name`,
         /// and within one the newest handler counts.
         fields: &'static [&'static str],
+        /// The functions that a handler is asked with. It is a table with one of them at least, and
+        /// with no other function. Empty for a registry that takes any handler.
+        hooks: &'static [&'static str],
     },
 }
 
