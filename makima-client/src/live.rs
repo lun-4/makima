@@ -186,7 +186,8 @@ impl Lives {
     /// After every record.
     pub(crate) fn recorded(&mut self, change: &Change) {
         for agent in &change.spoke {
-            if !self.is_complete(agent) {
+            // A compaction has a record too, and belongs to no answer.
+            if self.writing.contains_key(agent) && !self.is_complete(agent) {
                 self.recorded_early.insert(agent.clone());
             }
             self.over(agent);
@@ -500,6 +501,18 @@ mod tests {
             }
         };
         assert_eq!(show(&mut lives, ROOT).0, Some(next));
+    }
+
+    #[test]
+    fn a_record_of_something_else_does_not_take_the_next_answer_away() {
+        let mut lives = lives(&[]);
+        lives.stands(ROOT, false);
+        lives.recorded(&answer());
+        hear(
+            &mut lives,
+            &[text("all of it"), json!({ "type": "turn_complete" })],
+        );
+        assert_eq!(show(&mut lives, ROOT).0, Some(live(false, "all of it")));
     }
 
     /// The record may overtake the last events of its answer, and so may what the worker says of the
