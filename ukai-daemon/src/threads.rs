@@ -88,6 +88,8 @@ pub enum ThreadError {
     MissingFolder(PathBuf),
     #[error("{SHUTTING_DOWN}")]
     ShuttingDown,
+    #[error("{GIVEN_UP}")]
+    GivenUp,
     #[error("the thread was stopped, but its end was not saved: {0}")]
     NotSaved(String),
     #[error(
@@ -163,8 +165,10 @@ pub struct WorkerOptions {
 /// What somebody needs a worker for. Whichever it is, a turn that was given up after crashes is over.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Wish {
-    /// The thread goes on, with a message or with a turn that was cut off.
+    /// The thread goes on with a message.
     GoOn,
+    /// Nobody asks: a turn that was cut off goes on, unless that ends things again and again.
+    Continue,
     /// To look at the thread. Whoever looks hears why it rests.
     Look,
 }
@@ -907,7 +911,11 @@ impl Threads {
             last.stop().await;
         }
         self.count_crash(thread, wish == Wish::Look).await;
-        let resumed = self.resume(thread, wish, first).await;
+        let mut resumed = self.resume(thread, wish, first).await;
+        if wish != Wish::Continue && matches!(resumed, Err(ThreadError::GivenUp)) {
+            // That is on record, so now it opens with its turn over.
+            resumed = self.resume(thread, wish, first).await;
+        }
         *thread.failure.lock_unpoisoned() = resumed.as_ref().err().map(ToString::to_string);
         self.0.changed.notify(usize::MAX);
         resumed
@@ -971,10 +979,12 @@ impl Threads {
             worker.subscribe(&session_id).await?;
             if thread.activity.cut_off() == Some(CutOff::Daemon) {
                 // On record before it goes on, as it may be what ended the daemon.
-                if worker.has_interrupted_turn(&session_id).await? {
-                    self.may_go_on(thread).await;
-                }
+                let may_go_on = !worker.has_interrupted_turn(&session_id).await?
+                    || self.may_go_on(thread).await;
                 thread.activity.take_cut_off();
+                if !may_go_on {
+                    return Err(ThreadError::GivenUp);
+                }
             }
             worker.restored(&session_id)?;
             worker.activate(&session_id).await?;
@@ -989,7 +999,7 @@ impl Threads {
         };
         if let Err(error) = opened.await {
             // A crash, maybe of a turn that went on and was not known yet.
-            if !worker.is_running() {
+            if !worker.is_running() && !matches!(error, ThreadError::GivenUp) {
                 thread.activity.cuts_off(CutOff::Worker);
             }
             worker.stop().await;
@@ -1038,9 +1048,12 @@ impl Threads {
                 if self.count_crash(thread, true).await {
                     return;
                 }
-                let Err(error) = self.ensure(thread, &gate, Wish::GoOn).await else {
+                let Err(error) = self.ensure(thread, &gate, Wish::Continue).await else {
                     return;
                 };
+                if matches!(error, ThreadError::GivenUp) {
+                    return;
+                }
                 let session = thread.session_id();
                 tracing::error!(%error, session, "a thread was not continued");
                 if error.is_held_elsewhere() {
@@ -1068,7 +1081,7 @@ impl Threads {
         {
             return;
         }
-        let Err(error) = self.ensure(thread, &gate, Wish::GoOn).await else {
+        let Err(error) = self.ensure(thread, &gate, Wish::Continue).await else {
             return;
         };
         let session = thread.session_id();
@@ -1090,7 +1103,7 @@ impl Threads {
             return thread.owned.lock_unpoisoned().is_given_up;
         };
         // Only its worker knows whether it was in a turn, see `resume`.
-        if by == CutOff::Daemon && !self.was_cut_off_lately(thread) {
+        if by == CutOff::Daemon {
             return false;
         }
         thread.activity.take_cut_off();
@@ -1099,8 +1112,7 @@ impl Threads {
         }
         *thread.failure.lock_unpoisoned() = Some(GIVEN_UP.to_owned());
         self.0.changed.notify(usize::MAX);
-        // After the end of a daemon that would be a notice for every thread.
-        if tells && by == CutOff::Worker {
+        if tells {
             thread.activity.happened(Happening::Failed);
         }
         true

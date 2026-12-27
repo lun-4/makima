@@ -1469,6 +1469,33 @@ fn the_end_of_a_daemon_is_no_crash_of_an_idle_thread() {
     host.stop();
 }
 
+/// Its turn was cut off once, and it was over when the daemon ended.
+#[test]
+fn the_end_of_a_daemon_is_no_second_crash_of_an_idle_thread() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    host.crash(&session, &turn);
+    home.provider.next_turn().finish(ANSWER);
+    host.wait_idle(&session);
+    host.stop();
+
+    let mut daemon = DaemonProcess::start(&home.place, None);
+    let mut client = connect(&home.place, "test");
+    let rename = Request::RenameThread {
+        machine: client.welcome.node.clone(),
+        thread: session.clone(),
+        title: "it has a worker again".to_owned(),
+    };
+    client.request::<Value>(&rename).unwrap();
+    drop(client);
+    daemon.kill();
+
+    let host = Host::start(&home.place);
+    host.wait_idle(&session);
+    host.stop();
+}
+
 /// Revoking a machine, or the token of a device, ends what it has open at once.
 #[test]
 fn revoke_ends_open_channels() {
