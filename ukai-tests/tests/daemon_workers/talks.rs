@@ -1,0 +1,502 @@
+//! What a tab of makima shows of a conversation, drawn in both ways that there are for now: from
+//! events, as it is on screen, and from the items of the session, as `makima ukai` does it. A file
+//! beside this one lists for each scenario where the two differ: `-` is a row from events, `+` one from
+//! items, and `~` one that has other colours. A difference that is not in there fails, and so does one
+//! that is gone. With [`WRITE_ENV`] the files are written anew.
+
+use similar::{ChangeTag, TextDiff};
+
+use super::super::rc::{ENTER, INTERRUPT, only_session, open_by, until_turn};
+use super::super::terminal::Tui;
+use super::web::PICTURE;
+use super::*;
+
+const WRITE_ENV: &str = "MAKIMA_TEST_WRITE";
+/// Of `makima-ui/src/app/outbox/beside.rs`.
+const FILE_ENV: &str = "MAKIMA_TEST_CONVERSATIONS";
+const LISTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/daemon_workers/talks");
+/// How long nothing more has to come before a list is written.
+const QUIET: Duration = Duration::from_secs(3);
+const ESCAPE_TWICE: &[u8] = b"\x1b[27u\x1b[27u";
+const SHIFT_TAB: &[u8] = b"\x1b[Z";
+const DOWN: &[u8] = b"\x1b[B";
+const CLEAR_FIELD: &[u8] = b"\x15";
+const DONE: &str = "that is all of it";
+
+struct Talk {
+    home: Home,
+    tui: Tui,
+    scenario: &'static str,
+    /// How many times it was opened.
+    opened: usize,
+}
+
+impl Talk {
+    fn new(scenario: &'static str, init: &str) -> Self {
+        Self::on(scenario, init, |_| {})
+    }
+
+    fn on(scenario: &'static str, init: &str, prepare: impl FnOnce(&Home)) -> Self {
+        let home = Home::new();
+        home.set_init(init);
+        prepare(&home);
+        let tui = Self::open(&home, 0, &[]);
+        Self {
+            home,
+            tui,
+            scenario,
+            opened: 0,
+        }
+    }
+
+    fn file(home: &Home, opened: usize) -> PathBuf {
+        home.place.0.join(format!("conversations-{opened}.jsonl"))
+    }
+
+    fn open(home: &Home, opened: usize, args: &[&str]) -> Tui {
+        let mut command = home.command();
+        command.env(FILE_ENV, Self::file(home, opened));
+        let tui = open_by(command, args);
+        tui.wait_for_text("\u{276f}");
+        tui
+    }
+
+    /// Waits for this makima to end, and opens the session in another one, from what was saved.
+    fn opens_again(self) -> Self {
+        let Self {
+            home,
+            tui,
+            scenario,
+            opened,
+        } = self;
+        tui.wait();
+        let session = only_session(&home);
+        poll_until("the session to be free", || home.place.is_free(&session));
+        let opened = opened + 1;
+        let tui = Self::open(&home, opened, &["-c", &session]);
+        Self {
+            home,
+            tui,
+            scenario,
+            opened,
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        self.tui.type_keys(text.as_bytes());
+        self.tui.wait_for_text(text);
+        self.tui.type_keys(ENTER);
+    }
+
+    fn ask(&mut self, text: &str) -> Turn {
+        self.write(text);
+        self.next_turn()
+    }
+
+    fn answered(&mut self, text: &str, answer: &str) {
+        self.ask(text).finish(answer);
+        self.tui.wait_for_text(answer);
+    }
+
+    fn run_shell(&mut self, command: &str, shown: &str) {
+        self.tui.type_keys(command.as_bytes());
+        self.tui.wait_for_text("[BASH]");
+        self.tui.type_keys(ENTER);
+        self.tui.wait_for_text(shown);
+    }
+
+    fn next_turn(&self) -> Turn {
+        self.home.provider.next_turn()
+    }
+
+    /// The turns of a new agent, and of the one that started it, which go on side by side.
+    fn child_and_main(&self) -> (Turn, Turn) {
+        let [first, second] = [(); 2].map(|()| self.next_turn());
+        match first.request.contains(PROMPT) {
+            true => (second, first),
+            false => (first, second),
+        }
+    }
+
+    /// Where the two ways differ by now, chat by chat.
+    fn differences(&self) -> String {
+        let lines = fs::read_to_string(Self::file(&self.home, self.opened)).unwrap_or_default();
+        let mut chats: Vec<(String, Value)> = Vec::new();
+        for line in lines.lines() {
+            // The last one may not be written to its end.
+            let Ok((agent, shown)) = serde_json::from_str::<(String, Value)>(line) else {
+                continue;
+            };
+            chats.retain(|(known, _)| *known != agent);
+            chats.push((agent, shown));
+        }
+        chats.sort_by_key(|(_, shown)| !shown["is_main"].as_bool().unwrap());
+        let mut differences = String::new();
+        for (index, (_, shown)) in chats.iter().enumerate() {
+            let [chat, talk] = ["chat", "talk"].map(|way| rows_of(&shown[way]));
+            let texts = [&chat, &talk].map(|rows| {
+                let rows: Vec<&str> = rows.iter().map(|(text, _)| text.as_str()).collect();
+                rows
+            });
+            let of_child = if index > 0 { "child " } else { "" };
+            for change in TextDiff::from_slices(&texts[0], &texts[1]).iter_all_changes() {
+                let style =
+                    |rows: &[(String, String)], at: Option<usize>| rows[at.unwrap()].1.clone();
+                let mark = match change.tag() {
+                    ChangeTag::Delete => '-',
+                    ChangeTag::Insert => '+',
+                    ChangeTag::Equal
+                        if style(&chat, change.old_index()) != style(&talk, change.new_index()) =>
+                    {
+                        '~'
+                    }
+                    ChangeTag::Equal => continue,
+                };
+                differences += &format!("{of_child}{mark} {}\n", change.value());
+            }
+        }
+        self.without_names(&differences)
+    }
+
+    /// What is another one each time.
+    fn without_names(&self, text: &str) -> String {
+        let text = text.replace(self.home.place.0.to_str().unwrap(), "~");
+        const PLANS: &str = "/plans/";
+        let mut parts = text.split(PLANS);
+        let mut named = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let end = part.find(".md").unwrap_or(0);
+            named += &format!("{PLANS}a-plan{}", &part[end..]);
+        }
+        named
+    }
+
+    /// Waits until the two ways differ as the list `step` says, and in nothing else.
+    fn compare(&self, step: &str) {
+        let list = Path::new(LISTS).join(format!("{}.{step}.txt", self.scenario));
+        if env::var_os(WRITE_ENV).is_some() {
+            thread::sleep(QUIET);
+            fs::create_dir_all(LISTS).unwrap();
+            return fs::write(list, self.differences()).unwrap();
+        }
+        let listed = fs::read_to_string(&list).unwrap_or_default();
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            let found = self.differences();
+            if found == listed && Self::file(&self.home, self.opened).exists() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} differs.\nlisted:\n{listed}\nfound:\n{found}",
+                list.display()
+            );
+            thread::sleep(OFTEN);
+        }
+    }
+
+    /// Looks at it when all was said, and once more after it was opened again.
+    fn compare_both(mut self) {
+        self.tui.wait_for_text(DONE);
+        self.compare("live");
+        for _ in 0..2 {
+            self.tui.type_keys(INTERRUPT);
+        }
+        let again = self.opens_again();
+        again.tui.wait_for_text(DONE);
+        again.compare("again");
+    }
+}
+
+fn rows_of(rows: &Value) -> Vec<(String, String)> {
+    serde_json::from_value(rows.clone()).unwrap()
+}
+
+fn think(turn: &Turn, text: &str) {
+    let thought = chunk(json!({ "reasoning_content": text }), None);
+    turn.reply.send(thought).unwrap();
+}
+
+#[test]
+fn tools() {
+    let mut talk = Talk::new("tools", YOLO);
+    let project = talk.home.place.project();
+    let at = |name: &str| project.join(name).to_str().unwrap().to_owned();
+    fs::write(at("a.rs"), "fn main() {\n    println!(\"one\");\n}\n").unwrap();
+    let turn = talk.ask(PROMPT);
+    think(&turn, "let me think");
+    turn.say("# Title\n\nsome **bold** text\n");
+    let missing = json!({ "path": at("nothing"), "offset": 1, "limit": 20 });
+    turn.call_all(&[
+        ("bash", &json!({ "command": "echo hello" })),
+        (
+            "bash",
+            &json!({ "command": "seq 60", "description": "counts" }),
+        ),
+        ("bash", &json!({ "command": "exit 3" })),
+        ("bash", &json!({ "command": "true" })),
+        (
+            "write",
+            &json!({ "path": at("b.txt"), "content": "one\ntwo\n" }),
+        ),
+        (
+            "read",
+            &json!({ "path": at("a.rs"), "offset": 1, "limit": 20 }),
+        ),
+        ("read", &missing),
+    ]);
+    let turn = talk.next_turn();
+    turn.say("\n\n");
+    let edit = |from: &str| json!({ "path": at("a.rs"), "old_string": from, "new_string": "two" });
+    let todos = json!([
+        { "content": "one", "status": "pending" },
+        { "content": "two", "status": "completed" },
+    ]);
+    turn.call_all(&[
+        ("edit", &edit("one")),
+        ("edit", &edit("missing")),
+        ("glob", &json!({ "pattern": "*.rs" })),
+        ("glob", &json!({ "pattern": "*.nothing" })),
+        ("grep", &json!({ "pattern": "main" })),
+        ("grep", &json!({ "pattern": "no such text" })),
+        ("index", &json!({ "path": at("a.rs") })),
+        ("webfetch", &json!({ "url": "http://127.0.0.1:1/" })),
+        ("no_such_tool", &json!({ "a": 1 })),
+        ("bash", &json!({ "nothing": 1 })),
+        ("todo_write", &json!({ "todos": todos })),
+        ("code_execution", &json!({ "code": "print(1)\nprint(2)" })),
+    ]);
+    talk.next_turn().finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn calls_of_calls_and_agents() {
+    let mut talk = Talk::new("nested", YOLO);
+    talk.ask(PROMPT).call(
+        "batch",
+        &json!({ "tool_calls": [
+            { "tool": "bash", "parameters": { "command": "echo in a batch" } },
+            { "tool": "bash", "parameters": { "command": "exit 1" } },
+            { "tool": "glob", "parameters": { "pattern": "*.nothing" } },
+        ] }),
+    );
+    let spawn = json!({ "description": "a scout", "prompt": "look around" });
+    talk.next_turn().call("task_spawn", &spawn);
+    let (scout, main) = talk.child_and_main();
+    main.finish("somebody looks");
+    scout.call("bash", &json!({ "command": "echo from the scout" }));
+    talk.next_turn().finish("nothing there");
+    talk.next_turn().finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn an_agent_that_fails() {
+    let mut talk = Talk::new("failed-agent", YOLO);
+    let spawn = json!({ "description": "a scout", "prompt": "look around" });
+    talk.ask(PROMPT).call("task_spawn", &spawn);
+    let (scout, main) = talk.child_and_main();
+    main.finish("somebody looks");
+    talk.home.provider.refuse_next(400);
+    scout.call("bash", &json!({ "command": "echo from the scout" }));
+    talk.next_turn().finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn commands_of_the_user_and_a_job() {
+    let mut talk = Talk::new("shells", YOLO);
+    talk.answered(PROMPT, ANSWER);
+    talk.run_shell("! echo 1$((1+1))3", "123");
+    talk.run_shell("!! echo 4$((2+3))6", "456");
+    let job = json!({ "command": "sleep 1; echo from behind", "background": true });
+    talk.ask("go on").call("bash", &job);
+    talk.next_turn().finish("it runs");
+    talk.next_turn().finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn compactions() {
+    let mut talk = Talk::new("compactions", YOLO);
+    talk.answered(PROMPT, ANSWER);
+    talk.answered("/compact", "the summary of it all");
+    talk.answered("more", "more of it");
+    talk.home.provider.refuse_next(400);
+    talk.write("/compact");
+    talk.tui.wait_for_text("Compaction failed");
+    let turn = talk.ask("/compact");
+    talk.tui.type_keys(ESCAPE_TWICE);
+    talk.tui.wait_for_text("Compaction cancelled");
+    drop(turn);
+    talk.ask("still there").finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn a_stop_in_an_answer() {
+    let mut talk = Talk::new("stopped-answer", YOLO);
+    let turn = talk.ask(PROMPT);
+    turn.say("half of an ans");
+    talk.tui.wait_for_text("half of an ans");
+    talk.tui.type_keys(ESCAPE_TWICE);
+    talk.tui.wait_for_text("Cancelled");
+    turn.assert_cut_off();
+    talk.ask("again").finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn a_stop_in_a_call() {
+    let mut talk = Talk::new("stopped-call", YOLO);
+    let call = json!({ "command": "echo begun; sleep 100" });
+    talk.ask(PROMPT).call("bash", &call);
+    talk.tui.wait_for_text("begun");
+    talk.tui.type_keys(ESCAPE_TWICE);
+    talk.tui.wait_for_text("Cancelled");
+    talk.ask("and then").finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn a_makima_that_died_in_a_call() {
+    let mut talk = Talk::new("died", YOLO);
+    let call = json!({ "command": "echo begun; sleep 100" });
+    talk.ask(PROMPT).call("bash", &call);
+    talk.tui.wait_for_text("begun");
+    let id = i32::try_from(talk.tui.child.id()).unwrap();
+    // SAFETY: no memory is involved.
+    unsafe { libc::kill(id, libc::SIGKILL) };
+    let talk = talk.opens_again();
+    talk.next_turn().finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn a_turn_that_fails() {
+    let mut talk = Talk::new("failed", YOLO);
+    talk.home.provider.refuse_next(400);
+    talk.write(PROMPT);
+    talk.tui.wait_for_text("400");
+    talk.answered("again", ANSWER);
+    talk.home.provider.refuse_next(500);
+    talk.ask("a busy one").finish(DONE);
+    talk.compare_both();
+}
+
+fn plan(scenario: &'static str) -> Talk {
+    let mut talk = Talk::new(scenario, YOLO);
+    talk.answered(PROMPT, ANSWER);
+    talk.tui.type_keys(SHIFT_TAB);
+    talk.tui.wait_for_text("[PLAN]");
+    let turn = talk.ask("think first");
+    let plan = json!({ "path": plan_path(&turn.request), "content": "# First the tests" });
+    turn.call("write", &plan);
+    talk.next_turn().finish("it is written");
+    talk.tui.wait_for_text("Plan complete");
+    talk.compare("written");
+    talk
+}
+
+#[test]
+fn a_plan() {
+    let mut talk = plan("plan");
+    for _ in 0..2 {
+        talk.tui.type_keys(DOWN);
+    }
+    until_turn(&talk.home, &mut talk.tui, ENTER).finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn a_plan_in_a_new_session() {
+    let mut talk = plan("plan-anew");
+    talk.tui.type_keys(DOWN);
+    until_turn(&talk.home, &mut talk.tui, ENTER).finish(DONE);
+    talk.tui.wait_for_text(DONE);
+    talk.compare("live");
+}
+
+#[test]
+fn going_back() {
+    let mut talk = Talk::new("back", YOLO);
+    talk.answered(PROMPT, ANSWER);
+    talk.answered("something else", "another answer");
+    talk.tui.type_keys(ESCAPE_TWICE);
+    talk.tui.wait_for_text("Current context");
+    talk.tui.type_keys(ENTER);
+    talk.tui.wait_for_text("Rewound");
+    talk.tui.type_keys(CLEAR_FIELD);
+    talk.ask("yet another").finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn a_message_that_waits() {
+    let mut talk = Talk::new("queued", YOLO);
+    let turn = talk.ask(PROMPT);
+    talk.write("one that waits");
+    turn.call("bash", &json!({ "command": "echo between" }));
+    talk.next_turn().finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn what_the_agent_asks() {
+    let mut talk = Talk::new("asks", "");
+    let call = json!({ "command": "echo hello" });
+    talk.ask(PROMPT).call("bash", &call);
+    talk.tui.wait_for_text("defer, keep typing");
+    talk.tui.type_keys(b"n");
+    talk.tui.wait_for_text("guidance");
+    let turn = until_turn(&talk.home, &mut talk.tui, ENTER);
+    turn.call("question", &a_question());
+    talk.tui.wait_for_text("the right one");
+    until_turn(&talk.home, &mut talk.tui, ENTER).finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn thoughts_and_no_answer() {
+    let mut talk = Talk::new("thoughts", YOLO);
+    talk.ask(PROMPT).finish("");
+    let turn = talk.ask("go on");
+    think(&turn, "first thought");
+    turn.say("first part");
+    talk.tui.wait_for_text("first part");
+    think(&turn, "second thought");
+    turn.finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn pictures() {
+    let mut talk = Talk::on("pictures", YOLO, Home::let_it_see);
+    let picture = talk.home.place.project().join("pixel.png");
+    fs::write(&picture, PICTURE).unwrap();
+    let pasted = format!("\x1b[200~{}\x1b[201~", picture.display());
+    talk.tui.type_keys(pasted.as_bytes());
+    talk.tui.wait_for_text("1 image");
+    let turn = talk.ask("look");
+    turn.call("view_image", &json!({ "path": picture }));
+    talk.next_turn().finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn a_post_of_a_plugin() {
+    const TELLS: &str = r#"makima.setup({ always_yolo = true })
+makima.api.register_command({
+  name = "tell", tui_only = true, description = "Tells",
+  handler = function(_, ctx)
+    makima.ui.post(ctx, "a warning", { level = "warn" })
+  end,
+})"#;
+    let mut talk = Talk::new("post", TELLS);
+    talk.answered(PROMPT, ANSWER);
+    talk.write("/tell");
+    talk.tui.wait_for_text("a warning");
+    talk.ask("go on").finish(DONE);
+    talk.compare_both();
+}

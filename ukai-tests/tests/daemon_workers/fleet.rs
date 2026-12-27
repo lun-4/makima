@@ -34,6 +34,8 @@ const THIRD: &str = "what the desk said at dusk";
 mod both;
 #[path = "phone.rs"]
 mod phone;
+#[path = "talks.rs"]
+mod talks;
 #[path = "tui.rs"]
 mod tui;
 #[path = "waiting.rs"]

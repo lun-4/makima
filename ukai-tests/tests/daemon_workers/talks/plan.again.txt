@@ -1,0 +1,2 @@
+-  write  ~/.local/state/makima/plans/a-plan.md (17 bytes)
++  write  # First the tests (17 bytes)

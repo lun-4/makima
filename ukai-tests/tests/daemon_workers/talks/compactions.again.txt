@@ -1,0 +1,6 @@
+-  you  What did we do so far?
+-  makima  the summary of it all
++  you  a question for the model
++  slow  the answer of the model
++  compact  Context compacted (1 lines)
++  the summary of it all

@@ -9455,6 +9455,7 @@ dependencies = [
  "qrcode",
  "serde",
  "serde_json",
+ "similar",
  "smol",
  "tempfile",
  "test-case",

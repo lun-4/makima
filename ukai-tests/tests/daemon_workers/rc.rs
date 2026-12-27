@@ -179,7 +179,7 @@ fn only_thread(host: &Host) -> String {
 }
 
 /// The one session that there is.
-fn only_session(home: &Home) -> String {
+pub(super) fn only_session(home: &Home) -> String {
     let sessions = store(home).list(&Default::default()).unwrap();
     let [session] = sessions.as_slice() else {
         panic!("not one session");
@@ -588,7 +588,7 @@ fn open_tui(home: &Home, args: &[&str]) -> Tui {
     open_by(home.command(), args)
 }
 
-fn open_by(mut command: Command, args: &[&str]) -> Tui {
+pub(super) fn open_by(mut command: Command, args: &[&str]) -> Tui {
     command.env("TERM", "xterm-256color");
     command.arg(MODEL_ARG).args(args);
     Tui::open(command)

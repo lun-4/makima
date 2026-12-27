@@ -1,0 +1,4 @@
++  slow  (empty)
+-  slow[thinking]> first thought
+-  slow[thinking]> second thought
++  slow[thinking]> first thoughtsecond thought

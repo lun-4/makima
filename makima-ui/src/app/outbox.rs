@@ -21,6 +21,8 @@ use makima_lua::{
 use makima_providers::{ImageMediaType, ImageSource};
 use serde_json::Value;
 
+#[cfg(debug_assertions)]
+use self::beside::Beside;
 use self::desk::{Desk, Errand, Talks};
 use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
 use super::shell::ShellEvent;
@@ -28,6 +30,8 @@ use super::{App, Msg, Notice};
 use crate::components::Status;
 use crate::components::input::Submission;
 
+#[cfg(debug_assertions)]
+mod beside;
 pub(crate) mod desk;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -98,6 +102,8 @@ pub(super) struct Outbox {
     is_ahead: bool,
     /// What came back while another message was sent, which may still be in the field.
     held_back: Vec<FieldNews>,
+    #[cfg(debug_assertions)]
+    beside: Beside,
 }
 
 impl Outbox {
@@ -132,6 +138,8 @@ impl Outbox {
             is_away: false,
             is_ahead: false,
             held_back: Vec::new(),
+            #[cfg(debug_assertions)]
+            beside: Beside::default(),
         };
         outbox.joins();
         outbox.flush();

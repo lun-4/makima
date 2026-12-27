@@ -1,0 +1,2 @@
+-  bash  echo begun; sleep 100
++  bash  echo begun; sleep 100 (2 lines)                                                      1↑ 1↓

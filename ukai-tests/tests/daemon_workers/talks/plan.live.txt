@@ -1,0 +1,6 @@
+~  write  ~/.local/state/makima/plans/a-plan.md (17 bytes)     1↑ 1↓
+-  ──────────────────────────────────────────────────────────────────────────────────────────────────
+-  First the tests
+-  ──────────────────────────────────────────────────────────────────────────────────────────────────
+-  ~/.local/state/makima/plans/a-plan.md
+-  Ctrl+O to open in editor ($VISUAL / $EDITOR)

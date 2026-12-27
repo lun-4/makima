@@ -759,6 +759,10 @@ impl<'t> EventLoop<'t> {
             let text = format!("{TAB_STOPPED}: {title}");
             self.focused_app().notify(Notice::error(text));
         }
+        #[cfg(debug_assertions)]
+        for rt in &mut self.sessions {
+            rt.app.compare_conversations();
+        }
         dirty
     }
 

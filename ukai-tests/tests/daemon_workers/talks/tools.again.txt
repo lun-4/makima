@@ -1,0 +1,25 @@
+-  write  b.txt (8 bytes)
++  write  one (8 bytes)
+-  read  a.rs:1-20 (3 lines)
++  read  ~/project/a.rs (3 lines)
+-  read  nothing:1-20 (1 lines)
++  read  ~/project/nothing (1 lines)
+-  edit  a.rs
+-  1   fn main() {
+-  2 -     println!("one");
+-    +     println!("two");
+-  3   }
+-  edit  a.rs (1 lines)
++  edit  one
++  edited a.rs
++  edit  missing (1 lines)
+-  index  a.rs (2 lines) (2 lines)
++  index  ~/project/a.rs (2 lines)
+-  no_such_tool  no_such_tool (1 lines)
++  no_such_tool   (1 lines)
+-  bash  bash (1 lines)
++  bash   (1 lines)
+-  todo_write  2 todos
++  todo_write 
+-  code_execution  2 lines (2 lines)
++  code_execution  print(1) (2 lines)

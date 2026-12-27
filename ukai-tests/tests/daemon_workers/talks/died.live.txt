@@ -1,0 +1,4 @@
+-  bash  bash (1 lines · 1 lines)
++  bash  echo begun; sleep 100 (1 lines)
++  echo begun; sleep 100
++  ──────

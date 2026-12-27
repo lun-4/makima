@@ -1,0 +1,2 @@
+~  task_spawn  a scout (1 lines · mock/slow)                                                  1↑ 1↓
+child -  API error (400): {"error":{"message":"the model is on holiday"}}
