@@ -143,6 +143,8 @@ impl Outbox {
         };
         outbox.joins();
         outbox.flush();
+        // The number of the connection is there already if it is not the first one.
+        outbox.hear_all();
         outbox
     }
 
@@ -507,6 +509,8 @@ impl App {
         let shown = (self.status != Status::Streaming).then_some(self.run_id);
         let outbox = self.queue.outbox.as_mut()?;
         outbox.shown = shown;
+        // What a part of the screen asked before must not come behind what is done now.
+        outbox.run_errands();
         Some(outbox)
     }
 

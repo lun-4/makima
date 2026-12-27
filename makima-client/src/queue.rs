@@ -108,6 +108,13 @@ struct Taking {
     all: Vec<Removing>,
 }
 
+impl Taking {
+    fn is_open(&self) -> bool {
+        let is_open = |it: &Removing| matches!(it, Removing::Asked { .. } | Removing::Undecided(_));
+        self.all.iter().any(is_open)
+    }
+}
+
 /// Something on its way out of the worker's queue.
 enum Removing {
     Asked {
@@ -392,15 +399,21 @@ impl Queue {
     /// comes back now.
     pub(crate) fn decided(&mut self, request: i64, dropped: Option<Message>) -> Vec<Message> {
         let is_it = |it: &Removing| matches!(it, Removing::Undecided(of) if *of == request);
-        let mut taking = self.removing.iter();
-        let Some(place) = taking.position(|taking| taking.all.iter().any(is_it)) else {
+        // Whoever stopped twice waits for it twice, and it comes back once.
+        let all = self.removing.iter_mut().flat_map(|taking| &mut taking.all);
+        let mut undecided = all.filter(|it| is_it(it)).peekable();
+        if undecided.peek().is_none() {
             return dropped.into_iter().collect();
-        };
-        let mut all = self.removing[place].all.iter_mut();
-        if let Some(undecided) = all.find(|it| is_it(it)) {
-            *undecided = dropped.map_or(Removing::Gone, Removing::Removed);
         }
-        self.settled(place).1
+        let mut dropped = dropped;
+        for undecided in undecided {
+            *undecided = dropped.take().map_or(Removing::Gone, Removing::Removed);
+        }
+        let mut back = Vec::new();
+        while let Some(place) = self.removing.iter().position(|taking| !taking.is_open()) {
+            back.extend(self.settled(place).1);
+        }
+        back
     }
 
     /// The agent goes on, so nothing of it is thrown away.
@@ -459,8 +472,7 @@ impl Queue {
     }
 
     fn settled(&mut self, place: usize) -> (String, Vec<Message>) {
-        let is_open = |it: &Removing| matches!(it, Removing::Asked { .. } | Removing::Undecided(_));
-        if self.removing[place].all.iter().any(is_open) {
+        if self.removing[place].is_open() {
             return (String::new(), Vec::new());
         }
         let Taking { agent, all } = self.removing.remove(place);
@@ -860,6 +872,24 @@ mod tests {
             expected.iter().copied().map(message).collect::<Vec<_>>()
         );
         assert_eq!(queue.unsettled().count(), 0);
+    }
+
+    /// The worker is slow, and the user sent something between two stops.
+    #[test]
+    fn one_answer_is_enough_for_two_stops() {
+        let entry = json!({ "id": { "submission": 7 }, "type": "message", "text": FIRST });
+        let standing =
+            json!({ "agent": ROOT, "status": "running", "presentation": 3, "queue": [entry] });
+        let mut queue = Queue::default();
+        queue.sends(1, ROOT.to_owned(), message(FIRST), Way::Sent);
+        queue.stands(from_str(&standing.to_string()).unwrap());
+        queue.confirmed(1);
+        assert_eq!(queue.stops_unasked(ROOT), []);
+        queue.sends(2, ROOT.to_owned(), message(SECOND), Way::Expanding);
+        assert_eq!(queue.stops_unasked(ROOT), []);
+        let dropped = queue.dropped(1);
+        assert_eq!(queue.decided(1, dropped), [FIRST, SECOND].map(message));
+        assert!(queue.is_settled());
     }
 
     /// The second click of a double one would delete the message that took its place.

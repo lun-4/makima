@@ -162,8 +162,10 @@ impl App {
 mod tests {
     use makima_agent::journal::Draft;
     use makima_domain::id::MakimaId;
+    use makima_lua::AskAnswer;
     use makima_protocol::acp::SESSION_PROMPT;
-    use makima_protocol::method::{REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE};
+    use makima_protocol::ask::AnswerKey;
+    use makima_protocol::method::{COMMANDS_RUN, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE};
     use makima_providers::ImageMediaType;
     use serde_json::json;
 
@@ -256,6 +258,24 @@ mod tests {
         assert_eq!(app.input_box.buffer.value(), TEXT);
         assert!(app.main_chat().last_message_text().contains(FIRST));
         assert!(!app.is_sending());
+    }
+
+    /// As when `/rc` is called off at the last moment. The agent would wait without end.
+    #[test]
+    fn what_an_agent_asked_can_be_answered_after_the_input_was_left() {
+        const REQUEST: &str = "ask-1";
+        let mut app = test_app();
+        let worker = app.far_end();
+        let ask = AnswerKey {
+            agent_id: app.agent_in(None),
+            ask_id: MakimaId::generate(),
+        };
+        worker.asks(&app.state.projection.id.to_string(), REQUEST, &ask);
+        assert!(app.hear_lines());
+        assert!(!worker.has_answer(REQUEST), "the user did not answer yet");
+        app.leave_input();
+        app.answer(ask, AskAnswer::Answers(json!({})));
+        assert!(worker.has_answer(REQUEST));
     }
 
     #[test]
@@ -389,6 +409,30 @@ mod tests {
         worker.answers(waking, &json!(null));
         assert!(app.hear_lines());
         assert_eq!(woken.try_recv(), Ok(Ok(())));
+    }
+
+    /// The client drops lines for a connection that is gone.
+    #[test]
+    fn the_first_question_of_a_tab_goes_over_the_connection_that_is_there() {
+        let mut app = test_app();
+        let worker = app.far_end_over(2);
+        let agent = app.agent_in(None);
+        app.ask_later(|calls| calls.wake(agent), |_, _| {});
+        assert!(worker.asked(SESSION_WAKE).is_some());
+    }
+
+    /// A plugin could undo what its command did, as with a preview that is cancelled.
+    #[test]
+    fn what_a_part_of_the_screen_said_goes_out_before_a_command() {
+        let mut app = test_app();
+        let worker = app.far_end();
+        worker.methods();
+        let desk = app.desk().unwrap().clone();
+        let telling = desk.calls().save();
+        let told = telling.method;
+        desk.tell(telling);
+        app.run_command(None, "/theme".to_owned(), Vec::new());
+        assert_eq!(worker.methods()[..2], [told, COMMANDS_RUN]);
     }
 
     /// Its text may be nowhere else.
