@@ -119,7 +119,8 @@ pub enum Command {
     /// List the entries of the daemon's composition, with what is wrong with them
     Plugins,
     /// Run a command of a plugin, or list them all
-    Command {
+    #[command(name = "command")]
+    Run {
         name: Option<String>,
         /// Passed on as they are, with a space between them
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

@@ -31,7 +31,8 @@ pub fn open_private(
 }
 
 #[cfg(unix)]
-fn create_private_dir(root: &Path) -> Result<(), StoreError> {
+/// Creates {root} for nobody but its owner.
+pub fn create_private_dir(root: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::DirBuilderExt;
     const OWNER_ONLY: u32 = 0o700;
     fs::DirBuilder::new()
@@ -42,7 +43,8 @@ fn create_private_dir(root: &Path) -> Result<(), StoreError> {
 }
 
 #[cfg(not(unix))]
-fn create_private_dir(root: &Path) -> Result<(), StoreError> {
+/// Creates {root} for nobody but its owner.
+pub fn create_private_dir(root: &Path) -> Result<(), StoreError> {
     Ok(fs::create_dir_all(root)?)
 }
 

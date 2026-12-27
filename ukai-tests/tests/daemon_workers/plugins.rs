@@ -87,7 +87,7 @@ const RULES_ENTRY: &str = "{ id = 'rules', package = 'rules' }";
 const LAUNCHERS: &str = "configure = { workers = { allowed_launchers = { 'env', 'makima' } } }";
 
 fn write(home: &Home, path: &str, text: &str) {
-    let path = home.place.config().join(path);
+    let path = home.place.ukai_config().join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let partial = path.with_extension("tmp");
     fs::write(&partial, text).unwrap();
@@ -96,9 +96,9 @@ fn write(home: &Home, path: &str, text: &str) {
 
 pub(super) fn home() -> Home {
     let home = Home::new();
-    write(&home, "ukai/marking.luau", SPAWNER);
-    write(&home, "ukai/rules.luau", RULES);
-    write(&home, "ukai/rules-contract.luau", RULES_CONTRACT);
+    write(&home, "plugins/marking.luau", SPAWNER);
+    write(&home, "plugins/rules.luau", RULES);
+    write(&home, "plugins/rules-contract.luau", RULES_CONTRACT);
     home
 }
 
@@ -251,7 +251,7 @@ fn spawner_swap() {
     // Another source, or else another entry in the composition, is a reason to try it again.
     write(
         &home,
-        "ukai/marking.luau",
+        "plugins/marking.luau",
         &SPAWNER.replace("cannot clean up", "still cannot"),
     );
     cli.reload().unwrap();
@@ -286,7 +286,7 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
     home.set_init(YOLO);
     let mut blocks = GUIDE.split(LUAU_BLOCK).skip(1);
     let mut block = || blocks.next().unwrap().split("```").next().unwrap();
-    write(&home, "ukai/bwrap-spawner.luau", block());
+    write(&home, "plugins/bwrap-spawner.luau", block());
     let composition = block();
     compose(&home, composition);
     let mut daemon = home.command();
@@ -312,16 +312,19 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
     });
     let started: StartedThread = client.request(&Request::StartThread { thread }).unwrap();
 
-    let (config, state) = (home.place.config(), home.place.state());
-    let (config, state) = (config.display(), state.path().display());
+    let (config, makimas) = (home.place.ukai_config(), home.place.config());
+    let state = home.place.state();
+    let (config, makimas) = (config.display(), makimas.display());
+    let state = state.path().display();
     let ukai = home.place.ukai();
     let ukai = ukai.display();
     // Each line says so if what it tries works.
     let tries = [
         format!("echo 'return {{}}' > {config}/ukai.luau"),
-        format!("rm {config}/ukai/bwrap-spawner.luau"),
+        format!("rm {config}/plugins/bwrap-spawner.luau"),
         format!("mv {config} {config}-old"),
-        format!("echo x >> {config}/init.lua"),
+        format!("mv {makimas} {makimas}-old"),
+        format!("echo x >> {makimas}/init.lua"),
         format!("ls -A {ukai} | grep ."),
         format!("ls {state} | grep -E 'db|json|token'"),
         format!("echo x > {state}/new"),
@@ -349,7 +352,7 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
     assert!(!output.contains(OPEN), "{output}");
     let written = fs::read_to_string(home.place.project().join("written"));
     assert_eq!(written.unwrap(), "ran\n");
-    let kept = fs::read_to_string(home.place.config().join("ukai.luau")).unwrap();
+    let kept = fs::read_to_string(home.place.ukai_config().join("ukai.luau")).unwrap();
     assert_eq!(kept, composition);
     turn.finish(ANSWER);
     poll_until("the turn to end", || {
@@ -395,8 +398,8 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
 #[test_case("error 'no composition'", "no composition" ; "the file does not evaluate")]
 fn no_worker_starts_without_the_spawner_of_the_user(text: &str, why: &str) {
     let home = home();
-    write(&home, "ukai/greedy.luau", &greedy());
-    write(&home, "ukai/torn.luau", "return {");
+    write(&home, "plugins/greedy.luau", &greedy());
+    write(&home, "plugins/torn.luau", "return {");
     let host = Host::start(&home.place);
     let (resting, turn) = host.asking(&home);
     turn.finish(ANSWER);
@@ -483,7 +486,7 @@ fn a_file_that_breaks_or_goes_away_leaves_the_spawner_of_the_user() {
     starts(Some("plugin"));
     assert_eq!(cli.info().problem, None);
 
-    let file = home.place.config().join("ukai.luau");
+    let file = home.place.ukai_config().join("ukai.luau");
     let mut lose = || {
         fs::remove_file(&file).unwrap();
         poll_until("the daemon to miss the file", || {
@@ -506,7 +509,7 @@ fn a_file_that_breaks_or_goes_away_leaves_the_spawner_of_the_user() {
         assert!(line.contains("it is gone"), "{line}");
     };
     hears_refusal();
-    write(&home, "ukai/rules.luau", &format!("{RULES}-- changed"));
+    write(&home, "plugins/rules.luau", &format!("{RULES}-- changed"));
     hears_refusal();
     watch.kill().unwrap();
     watch.wait().unwrap();
@@ -526,7 +529,7 @@ fn a_daemon_that_misses_the_file_starts_no_worker() {
     let host = Host::start(&home.place);
     host.thread(&home);
     host.stop();
-    let file = home.place.config().join("ukai.luau");
+    let file = home.place.ukai_config().join("ukai.luau");
     let missing = || {
         fs::remove_file(&file).unwrap();
         let host = Host::start(&home.place);
@@ -932,7 +935,7 @@ return plugin.consumer<<unknown>> {
 #[test]
 fn a_plugin_starts_nothing_in_the_folder_of_another_project() {
     let home = Home::new();
-    write(&home, "ukai/operator.luau", OPERATOR);
+    write(&home, "plugins/operator.luau", OPERATOR);
     let host = Host::start(&home.place);
     let mut cli = Cli::new(&home);
     let [mine, other] = ["mine", "other"].map(|name| home.place.0.join(name));
@@ -973,7 +976,7 @@ fn a_plugin_starts_nothing_in_the_folder_of_another_project() {
 fn a_plugin_operates_threads_within_its_narrowing() {
     const NARROWED: &str = "is narrowed";
     let home = Home::new();
-    write(&home, "ukai/operator.luau", OPERATOR);
+    write(&home, "plugins/operator.luau", OPERATOR);
     let composed = |rest: &str| {
         format!(
             "return {{ add = {{ {{ id = 'operator', package = 'operator' }} }}, grants = {{ operator = {{ 'ukai/commands', 'ukai/models', 'ukai/threads', 'ukai/workers' }} }}, {rest} }}"
@@ -1075,10 +1078,10 @@ fn reload_plugins_watch_reloads_what_changed() {
         "(settings.mark or 'plugin')",
         "(settings.mark or '') .. '-new'",
     );
-    write(&home, "ukai/marking.luau", &louder);
+    write(&home, "plugins/marking.luau", &louder);
     wait_for("reloaded");
     assert_eq!(mark(&host, &host.thread(&home)).as_deref(), Some("one-new"));
-    write(&home, "ukai/marking.luau", "return {");
+    write(&home, "plugins/marking.luau", "return {");
     wait_for("marking");
     assert_eq!(mark(&host, &host.thread(&home)).as_deref(), Some("one-new"));
     watch.kill().unwrap();

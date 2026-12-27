@@ -38,7 +38,7 @@ pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 #[derive(Clone)]
 pub struct PluginOptions {
-    /// Where `ukai.luau` and the folder `ukai/` are.
+    /// Where `ukai.luau` and the folder `plugins/` are.
     pub config: PathBuf,
     /// How often `ukai.luau` and what it includes are looked at.
     pub poll: Duration,

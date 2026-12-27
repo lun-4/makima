@@ -143,7 +143,7 @@ impl Machine {
     }
 
     fn compose(&self, text: &str) {
-        fs::write(self.home.place.config().join("ukai.luau"), text).unwrap();
+        fs::write(self.home.place.ukai_config().join("ukai.luau"), text).unwrap();
     }
 
     fn stop(self) {
@@ -1097,9 +1097,13 @@ const COUNTED: &str = "return {
 
 fn with_counter() -> Machine {
     let home = Home::new();
-    fs::create_dir_all(home.place.config().join("ukai")).unwrap();
-    fs::write(home.place.config().join("ukai/counter.luau"), COUNTER).unwrap();
-    fs::write(home.place.config().join("ukai.luau"), COUNTED).unwrap();
+    fs::create_dir_all(home.place.ukai_config().join("plugins")).unwrap();
+    fs::write(
+        home.place.ukai_config().join("plugins/counter.luau"),
+        COUNTER,
+    )
+    .unwrap();
+    fs::write(home.place.ukai_config().join("ukai.luau"), COUNTED).unwrap();
     Machine::with(home)
 }
 
@@ -1817,7 +1821,7 @@ return plugin.consumer<<unknown>> {
 #[test]
 fn a_plugin_prompts_what_it_just_started_on_another_machine() {
     let home = Home::new();
-    let scripts = home.place.config().join("ukai");
+    let scripts = home.place.ukai_config().join("plugins");
     fs::create_dir_all(&scripts).unwrap();
     fs::write(scripts.join("delegate.luau"), DELEGATE).unwrap();
     plugins::compose(

@@ -11,9 +11,9 @@ use color_eyre::{Report, Result};
 use flate2::read::GzDecoder;
 use jiff::{Timestamp, tz::TimeZone};
 use makima_cli::{is_yes, print_lines};
-use makima_storage::{StateDir, paths};
+use makima_storage::StateDir;
 use makima_ui::format_size;
-use ukai_client::{Client, ClientError, Failure};
+use ukai_client::{Client, ClientError, Failure, dirs};
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
     CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, NewThread, NodeInfo,
@@ -69,7 +69,7 @@ pub fn run(
     mut out: &mut dyn Write,
 ) -> Result<()> {
     match action {
-        Command::Check => return check(&paths::config_dir()?, out),
+        Command::Check => return check(&dirs::config_dir()?, out),
         Command::Web {
             export: Some(folder),
             ..
@@ -103,12 +103,12 @@ pub fn run(
             print_lines(&mut out, models.iter().map(|model| model.id.clone()))?;
         }
         Command::Plugins => plugins(&mut client, out)?,
-        Command::Command { name: None, .. } => {
+        Command::Run { name: None, .. } => {
             let commands = client.request(ask::ListCommands {})?;
             let line = |CommandInfo { name, description }| format!("{name}  {description}");
             print_lines(&mut out, commands.into_iter().map(line))?;
         }
-        Command::Command {
+        Command::Run {
             name: Some(name),
             arguments,
         } => {
@@ -132,7 +132,7 @@ pub fn run(
             if !watch {
                 return reload(&mut client, out);
             }
-            let config = paths::config_dir()?;
+            let config = dirs::config_dir()?;
             // First, or what changes during the reload would never be noticed.
             let known = Sources::read(&config)?;
             reload(&mut client, out).or_else(|error| writeln!(out, "{error}"))?;
@@ -1152,19 +1152,19 @@ mod tests {
             check(config.path(), &mut out)?;
             Ok::<_, Report>(String::from_utf8(out)?)
         };
-        write(config.path().join("ukai/mine.luau"), PLUGIN);
+        write(config.path().join("plugins/mine.luau"), PLUGIN);
         write(
             config.path().join("ukai.luau"),
             "return { add = { { id = 'mine', package = 'mine' } } }",
         );
         assert!(checked().unwrap().starts_with(CHECKED_MSG));
         write(
-            config.path().join("ukai/mine.luau"),
+            config.path().join("plugins/mine.luau"),
             &PLUGIN.replace("'mine'", "5"),
         );
         let problems = checked().unwrap_err().to_string();
         assert!(problems.contains("mine.luau:3:"), "{problems}");
-        write(config.path().join("ukai/mine.luau"), PLUGIN);
+        write(config.path().join("plugins/mine.luau"), PLUGIN);
         write(
             config.path().join("ukai.luau"),
             "return { add = { { id = 'mine', package = 'yours' } } }",

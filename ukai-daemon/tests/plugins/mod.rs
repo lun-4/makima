@@ -73,7 +73,7 @@ impl Machine {
     }
 
     pub(crate) fn plugin(&self, name: &str, text: &str) {
-        self.write(&format!("ukai/{name}.luau"), text);
+        self.write(&format!("plugins/{name}.luau"), text);
     }
 
     pub(crate) fn compose(&self, text: &str) {

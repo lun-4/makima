@@ -154,7 +154,7 @@ fn wait_stored(home: &Home, session: &str, text: &str) {
 }
 
 fn daemon_file(home: &Home) -> PathBuf {
-    home.place.state().path().join(DAEMON_FILE)
+    home.place.ukai().join(DAEMON_FILE)
 }
 
 /// A makima with a session that has an answer.

@@ -46,6 +46,7 @@ use home::{Go, Home, WINDOW_TITLE, Wake};
 use late::ReturnedCopy;
 pub use look::web_look;
 pub use qr::{invitation_help, qr_lines};
+pub use shell::SLOTS_DIR;
 use shell::Shell;
 pub use transcript::{Said, transcript};
 

@@ -338,10 +338,14 @@ impl Place {
         self.0.join(".config").join(APP_DIR)
     }
 
+    fn ukai_config(&self) -> PathBuf {
+        self.0.join(".config/ukai")
+    }
+
     fn plugins(&self) -> PluginOptions {
         PluginOptions {
             poll: OFTEN,
-            ..PluginOptions::new(self.config())
+            ..PluginOptions::new(self.ukai_config())
         }
     }
 
@@ -447,7 +451,7 @@ impl Home {
     fn without_provider() -> Self {
         let root = tempfile::tempdir().unwrap();
         let place = Place::new(fs::canonicalize(root.path()).unwrap());
-        for dir in [place.config(), place.project()] {
+        for dir in [place.config(), place.ukai_config(), place.project()] {
             fs::create_dir_all(dir).unwrap();
         }
         let state = place.state();
@@ -608,7 +612,10 @@ impl Host {
                     token: token.clone(),
                 },
                 state: state.path().to_owned(),
-                mounts: vec![Mount::new(place.config(), Access::Read)],
+                mounts: vec![
+                    Mount::new(place.config(), Access::Read),
+                    Mount::new(place.ukai_config(), Access::Read),
+                ],
                 env: place.env(),
                 spawner: Arc::new(InPlace {
                     env: place.env(),
@@ -623,7 +630,6 @@ impl Host {
                 phone_page,
             },
             now: Arc::new(move || now.load(Ordering::Relaxed)),
-            state,
         })
         .unwrap();
         let daemon = Arc::new(daemon);

@@ -176,9 +176,9 @@ fn a_composition_can_say_everything_that_its_types_allow() {
     let mut config = Config::new(&[
         (COMPOSITION_FILE, EVERYTHING),
         ("more/work.luau", INCLUDED),
-        ("ukai/audit.luau", AUDIT),
-        ("ukai/quiet.luau", QUIET),
-        ("ukai/v1.2/quiet.luau", QUIET),
+        ("plugins/audit.luau", AUDIT),
+        ("plugins/quiet.luau", QUIET),
+        ("plugins/v1.2/quiet.luau", QUIET),
     ]);
     config.compose().unwrap();
     for path in ["group/quiet", "routing"] {
@@ -233,7 +233,7 @@ return plugin.compose {{
 }}
 "
     );
-    let mut config = Config::new(&[("ukai/deep.luau", DEEP), (COMPOSITION_FILE, &text)]);
+    let mut config = Config::new(&[("plugins/deep.luau", DEEP), (COMPOSITION_FILE, &text)]);
     let composed = config.compose();
     let sources = Sources::read(config.dir.path()).unwrap();
     let files = [(config.dir.path().join(COMPOSITION_FILE), text)];
@@ -256,7 +256,7 @@ return plugin.compose {{
 #[test]
 fn the_checker_names_the_file_of_a_type_error() {
     let broken = QUIET.replace("name = 'quiet'", "name = 5");
-    let config = Config::new(&[("ukai/deep/quiet.luau", &broken)]);
+    let config = Config::new(&[("plugins/deep/quiet.luau", &broken)]);
     let sources = Sources::read(config.dir.path()).unwrap();
     let report = check(&sources, &["@user/deep/quiet"], &BTreeMap::new()).unwrap();
     let path = config.dir.path().join(PLUGIN_DIR).join("deep/quiet.luau");
@@ -268,7 +268,7 @@ fn the_checker_names_the_file_of_a_type_error() {
 fn an_entry_of_the_user_needs_a_grant() {
     let add = "return { add = { { id = 'audit', package = 'audit' } }";
     let mut config = Config::new(&[
-        ("ukai/audit.luau", AUDIT),
+        ("plugins/audit.luau", AUDIT),
         (COMPOSITION_FILE, &format!("{add} }}")),
     ]);
     config.compose().unwrap();
@@ -303,7 +303,7 @@ fn an_entry_of_the_user_needs_a_grant() {
 #[test_case("return {", COMPOSITION_FILE ; "syntax_error")]
 fn a_wrong_composition_changes_nothing(text: &str, why: &str) {
     let mut config = Config::new(&[
-        ("ukai/quiet.luau", QUIET),
+        ("plugins/quiet.luau", QUIET),
         ("bad.luau", "return { grants = {} , x = 1 }"),
         ("a.luau", "return { { id = 'b', include = './b.luau' } }"),
         ("b.luau", "return { { id = 'a', include = '../a.luau' } }"),

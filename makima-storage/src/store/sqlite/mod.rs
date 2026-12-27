@@ -32,7 +32,7 @@ use self::journal::{
     ChunkLimits, DELETING, IMPORTING, LIVE, REWRITING, RewriteExpectation, RewriteStep,
 };
 pub use self::migrations::{Migration, migrate};
-pub use self::private::open_private;
+pub use self::private::{create_private_dir, open_private};
 pub use self::spending::read_spending;
 pub(crate) use self::state::StateTx;
 use crate::lock::Lock;

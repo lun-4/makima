@@ -3,9 +3,9 @@
 //! `Action`s returned by `App::update()`. Scroll and drag events are coalesced from
 //! the queue to avoid jank.
 //!
-//! What is public and hidden from the docs is for `ukai-tui`, which draws a session with the same parts.
+//! Most modules are public only for `ukai-tui`, which draws a session with the same parts.
 
-// Many types are public for `ukai-tui` alone.
+// Of those types.
 #![allow(clippy::new_without_default)]
 
 pub mod animation;

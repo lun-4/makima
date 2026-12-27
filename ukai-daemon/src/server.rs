@@ -21,9 +21,12 @@ use makima_protocol::{
     },
 };
 use makima_storage::{
-    StateDir, StorageError,
+    StorageError,
     lock::LockError,
-    store::{Store, StoreError, sqlite::supported_schema},
+    store::{
+        Store, StoreError,
+        sqlite::{create_private_dir, supported_schema},
+    },
 };
 use makima_store_remote::{
     announce::{Announcement, kept_token},
@@ -84,9 +87,7 @@ const READ_BYTES: usize = 64 << 10;
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Options {
-    /// makima's state directory, where local processes look for the daemon.
-    pub state: StateDir,
-    /// ukai's own directory, which holds `ukai.db`.
+    /// ukai's own state directory, which holds `ukai.db`, and where local processes look for the daemon.
     pub ukai: PathBuf,
     /// Where copies of projects land.
     pub projects: PathBuf,
@@ -348,7 +349,6 @@ impl Daemon {
     /// Opens `ukai.db`, listens on loopback and writes `daemon.json`. Blocks on the disk.
     pub fn start(options: Options) -> Result<Self, StartError> {
         let Options {
-            state,
             ukai,
             projects,
             scratch,
@@ -361,8 +361,9 @@ impl Daemon {
             web,
             now,
         } = options;
+        create_private_dir(&ukai)?;
         let mut announcement =
-            Announcement::lock(&state.path().join(LOCK_FILE)).map_err(|error| match error {
+            Announcement::lock(&ukai.join(LOCK_FILE)).map_err(|error| match error {
                 LockError::Held { .. } => StartError::AlreadyRunning,
                 error => StartError::Lock(error),
             })?;
@@ -411,9 +412,9 @@ impl Daemon {
                 (None, Err(error.to_string().into()))
             }
         };
-        let token = kept_token(&state.path().join(TOKEN_FILE))?;
+        let token = kept_token(&ukai.join(TOKEN_FILE))?;
         announcement.publish(
-            state.path().join(DAEMON_FILE),
+            ukai.join(DAEMON_FILE),
             &DaemonFile {
                 port: listener.local_addr()?.port(),
                 pid: process::id(),

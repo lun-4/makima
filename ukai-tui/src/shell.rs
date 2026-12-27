@@ -22,7 +22,7 @@ use makima_storage::lock::Lock;
 use makima_storage::{StateDir, StorageError, atomic_write_owner_only, now_millis};
 use smol::net::TcpStream;
 use smol::{Task, Timer, block_on};
-use ukai_client::{ClientError, find};
+use ukai_client::{ClientError, dirs, find};
 use ukai_core_host::view::{Notice, ThreadPart};
 use ukai_core_host::{
     Action, Effect, Ended, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId, Time,
@@ -33,9 +33,10 @@ use super::world::World;
 
 /// Until the daemon told what this machine is called.
 pub(super) const NAMELESS: &str = "ukai";
-const SLOTS_DIR: &str = "ukai-tui";
+/// Of the state directory of ukai.
+pub const SLOTS_DIR: &str = "tui";
 /// Beside the slots, all of which are read.
-const SLOTS_LOCK: &str = "ukai-tui.lock";
+const SLOTS_LOCK: &str = "tui.lock";
 /// A save takes no longer than the disk.
 const LOCK_LIMIT: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(5);
@@ -223,7 +224,7 @@ impl Shell {
         thread::Builder::new()
             .name(STARTER.to_owned())
             .spawn(move || {
-                start.stored = stored(&state.path().join(SLOTS_DIR));
+                start.stored = stored(&dirs::state_dir(&state).join(SLOTS_DIR));
                 let token = find(&state).ok().map(|daemon| daemon.token);
                 let session = Session::new(&start);
                 // Nobody waits for it when the user left meanwhile.
@@ -521,7 +522,7 @@ impl Shell {
     async fn end(mut self) {
         // Another makima may have written since the last save, also while this one makes its last.
         for _ in 0..LAST_SAVES {
-            for (slot, text) in stored(&self.state.path().join(SLOTS_DIR)) {
+            for (slot, text) in stored(&dirs::state_dir(&self.state).join(SLOTS_DIR)) {
                 let text = Some(text);
                 self.give(Input::Stored { slot, text });
             }
@@ -699,8 +700,8 @@ async fn save(state: StateDir, saves: Receiver<Save>, #[cfg(test)] slow: SlowSav
         news,
     }) = saves.recv_async().await
     {
-        let (path, new) = (state.path().join(SLOTS_DIR).join(&slot), text);
-        let lock = state.path().join(SLOTS_LOCK);
+        let (path, new) = (dirs::state_dir(&state).join(SLOTS_DIR).join(&slot), text);
+        let lock = dirs::state_dir(&state).join(SLOTS_LOCK);
         #[cfg(test)]
         let slow = Arc::clone(&slow);
         let (before, saved) = smol::unblock(move || {
@@ -821,7 +822,7 @@ mod tests {
     #[test]
     fn what_was_typed_is_there_the_next_time() {
         let dir = tempfile::tempdir().unwrap();
-        let state = StateDir::from_path(dir.path().into());
+        let state = StateDir::from_path(dir.path().join("makima"));
         let mut shell = running(&state);
         write(&mut shell, TYPED);
         shell.close();
@@ -836,7 +837,7 @@ mod tests {
         /// The core wrote into the field when it made it, and when the thread was opened.
         const OPENED: u32 = 2;
         let dir = tempfile::tempdir().unwrap();
-        let state = StateDir::from_path(dir.path().into());
+        let state = StateDir::from_path(dir.path().join("makima"));
         let (mut one, mut other) = (running(&state), running(&state));
         write(&mut one, TYPED);
         let thread = THREAD.to_owned();
@@ -852,7 +853,7 @@ mod tests {
         other.act(Action::Thread { thread, act });
         one.close();
         other.close();
-        let slots = stored(&state.path().join(SLOTS_DIR));
+        let slots = stored(&dirs::state_dir(&state).join(SLOTS_DIR));
         let drafts = slots.values().next().unwrap();
         assert!(
             drafts.contains(TYPED) && drafts.contains(THREAD),
@@ -883,7 +884,7 @@ mod tests {
         const OTHER: &str = "in the other one";
         const AT_ONCE: Duration = Duration::from_millis(500);
         let dir = tempfile::tempdir().unwrap();
-        let state = StateDir::from_path(dir.path().into());
+        let state = StateDir::from_path(dir.path().join("makima"));
         let (mut one, mut other) = (running(&state), running(&state));
         if matches!(slow, Slow::Before) {
             // The next letter waits for the next save, which is that of the end.
@@ -922,7 +923,7 @@ mod tests {
         one_is_closed.recv_timeout(HANG_GUARD).unwrap();
         one.join().unwrap();
         other.join().unwrap();
-        let slots = stored(&state.path().join(SLOTS_DIR));
+        let slots = stored(&dirs::state_dir(&state).join(SLOTS_DIR));
         let drafts = slots.values().next().unwrap();
         assert!(drafts.contains(TYPED) && drafts.contains(OTHER), "{drafts}");
     }
@@ -930,7 +931,7 @@ mod tests {
     #[test]
     fn without_a_daemon_there_is_a_reason_and_every_question_has_an_answer() {
         let dir = tempfile::tempdir().unwrap();
-        let mut shell = running(&StateDir::from_path(dir.path().into()));
+        let mut shell = running(&StateDir::from_path(dir.path().join("makima")));
         let asked = shell.question(|question| Action::Ask {
             question: Some(question),
             method: "_ukai/nodes/list".to_owned(),

@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::thread;
@@ -20,6 +21,7 @@ use makima_storage::plans::PLANS_DIR;
 use makima_storage::{StateDir, now_millis, paths};
 use smol::channel;
 use tracing::error;
+use ukai_client::dirs;
 use ukai_daemon::{
     Access, Daemon, Mount, NativeSpawner, Network, Options, PATIENCE, PluginOptions, Relay, Web,
     WorkerOptions,
@@ -40,16 +42,10 @@ const PROJECT_STATE_DIR: &str = "projects";
 const SCRATCH_DIR: &str = "scratch";
 pub(crate) const RELAY_OFF: &str = "off";
 const REDIAL: Duration = Duration::from_secs(10);
-const APP_DIR: &str = "ukai";
 const MIGRATION_POLL: Duration = Duration::from_secs(30);
 const IDLE_POLL: Duration = Duration::from_secs(30);
 /// Where a program built by Nix has everything it runs on.
 const NIX_STORE: &str = "/nix/store";
-
-/// ukai's own state, next to makima's.
-fn ukai_dir(state: &StateDir) -> PathBuf {
-    state.path().with_file_name(APP_DIR)
-}
 
 /// How others reach the daemon.
 pub(crate) struct Reach {
@@ -99,7 +95,7 @@ pub fn daemon(state: &StateDir, args: DaemonArgs) -> Result<()> {
     };
     let projects = match projects_dir {
         Some(dir) => std::path::absolute(dir).context("resolve the projects directory")?,
-        None => paths::data_dir()
+        None => dirs::data_dir()
             .context("resolve data directory")?
             .join(PROJECTS_DIR),
     };
@@ -121,7 +117,9 @@ pub fn daemon(state: &StateDir, args: DaemonArgs) -> Result<()> {
         .name(SIGNAL_THREAD.to_owned())
         .spawn(move || smol::block_on(watching))
         .context("watch for shutdown signals")?;
-    let config = paths::config_dir().context("resolve the config directory")?;
+    let config = dirs::config_dir().context("resolve the config directory")?;
+    // A sandbox shows it to the worker, which it can only do with one that is there.
+    fs::create_dir_all(&config).with_context(|| format!("create {}", config.display()))?;
     let folders = Folders { projects, config };
     run_daemon(state, listen, advertise, reach, folders, async move {
         let _ = stopped.recv().await;
@@ -165,7 +163,7 @@ pub(crate) struct Folders {
 
 /// Workers run this very program, also after an update replaced its file, and also behind a
 /// launcher.
-fn worker_options(state: &StateDir, serving: &Serving) -> Result<WorkerOptions> {
+fn worker_options(state: &StateDir, serving: &Serving, config: &Path) -> Result<WorkerOptions> {
     let binary = env::current_exe().context("find the makima program")?;
     let running = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
     let runs_on = match binary.starts_with(NIX_STORE) {
@@ -176,7 +174,9 @@ fn worker_options(state: &StateDir, serving: &Serving) -> Result<WorkerOptions> 
         Mount::new(runs_on, Access::Read),
         // The tokens of the daemon and the store, and every session.
         Mount::new(state.path(), Access::None),
-        Mount::new(ukai_dir(state), Access::None),
+        Mount::new(dirs::state_dir(state), Access::None),
+        // It says which sandbox there is.
+        Mount::new(config, Access::Read),
     ];
     let of_the_user = [
         (paths::config_dir(), Access::Read),
@@ -215,8 +215,7 @@ pub(crate) fn run_daemon(
     let serving = prepare_serve(state, listen, advertise, &mut io::stderr())?;
     let without_page = reach.web.listen.and_then(|_| ukai_web::check_page().err());
     let daemon = Daemon::start(Options {
-        state: state.clone(),
-        ukai: ukai_dir(state),
+        ukai: dirs::state_dir(state),
         scratch: folders.projects.with_file_name(SCRATCH_DIR),
         projects: folders.projects,
         makima_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -224,7 +223,7 @@ pub(crate) fn run_daemon(
         migration_poll: MIGRATION_POLL,
         network: reach.network,
         web: reach.web,
-        workers: worker_options(state, &serving)?,
+        workers: worker_options(state, &serving, &folders.config)?,
         plugins: PluginOptions::new(folders.config),
         now: Arc::new(now_millis),
     })?;

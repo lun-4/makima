@@ -2,6 +2,7 @@
 //! finding the daemon, requests, events, and channels to threads ([`Client`]).
 
 mod client;
+pub mod dirs;
 mod discovery;
 mod failure;
 

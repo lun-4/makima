@@ -19,8 +19,8 @@ static ENTRIES: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/luau/entries");
 pub const BUNDLED: &str = "@ukai/";
 /// The names of modules from the user's plugin folder.
 pub const USER: &str = "@user/";
-/// The plugin folder in the config directory.
-pub const PLUGIN_DIR: &str = "ukai";
+/// The plugin folder in the config directory of ukai.
+pub const PLUGIN_DIR: &str = "plugins";
 const EXTENSION: &str = "luau";
 
 #[derive(Debug, Error)]

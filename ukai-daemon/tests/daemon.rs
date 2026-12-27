@@ -114,7 +114,6 @@ impl Machine {
         migration_poll: Duration,
     ) -> Result<Running, StartError> {
         let daemon = Daemon::start(Options {
-            state: self.state(),
             ukai: self.root.path().join("ukai"),
             projects: self.projects(),
             scratch: self.root.path().join("scratch"),
