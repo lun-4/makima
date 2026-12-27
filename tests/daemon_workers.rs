@@ -931,6 +931,41 @@ fn a_daemon_outlives_the_shell_of_a_closed_terminal_until_it_has_saved() {
     assert!(says("ukai daemon stopped"), "it was cut short");
 }
 
+/// A folder on a network drive that does not answer holds up the only thread of the executor.
+#[test]
+fn a_daemon_ends_although_its_executor_stands_still() {
+    let home = Home::new();
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let impatient = Pace {
+        patience: Duration::from_secs(2),
+        ..Pace::default()
+    };
+    let host = Host::start_paced(
+        store,
+        &home.place,
+        NetworkAccess::Host,
+        Relay::Off,
+        None,
+        impatient,
+    );
+    host.thread(&home);
+    let (answer, folder) = flume::bounded::<()>(0);
+    let (stand, stands) = flume::bounded(1);
+    smol::spawn(async move {
+        stand.send(()).unwrap();
+        let _ = folder.recv();
+    })
+    .detach();
+    stands.recv_timeout(HANG_GUARD).unwrap();
+    let (over, ended) = flume::bounded(1);
+    thread::spawn(move || {
+        host.stop();
+        over.send(()).unwrap();
+    });
+    assert_eq!(ended.recv_timeout(HANG_GUARD), Ok(()));
+    drop(answer);
+}
+
 /// A daemon that can be killed, with one thread that has a prompt.
 struct Doomed {
     process: Child,

@@ -42,6 +42,7 @@ pub const DAEMON_READY_MSG: &str = "ukai daemon ready, node";
 const STOPPING_MSG: &str =
     "stopping, and saving what the threads do; press Ctrl-C again to stop at once";
 const EXIT_CUT_SHORT: i32 = 130;
+const SIGNAL_THREAD: &str = "signal-watch";
 const REPEAT_AFTER: Duration = Duration::from_secs(1);
 pub const DAEMON_STOPPED_MSG: &str = "ukai daemon stopped";
 pub const NO_PROJECTS_MSG: &str = "no projects yet; add one with `makima ukai project add`";
@@ -133,20 +134,27 @@ pub fn daemon(
             .join(PROJECTS_DIR),
     };
     let mut signals = Signals::new(shutdown_signals()).context("listen for shutdown signals")?;
-    let config = paths::config_dir().context("resolve the config directory")?;
-    let folders = Folders { projects, config };
-    run_daemon(state, listen, advertise, reach, folders, async move {
+    let (stop, stopped) = channel::bounded::<()>(1);
+    let watching = async move {
         signals.next().await;
         let asked = Instant::now();
         say(STOPPING_MSG);
-        smol::spawn(async move {
-            while let Some(signal) = signals.next().await {
-                if signal.is_ok_and(|signal| insists(signal, asked.elapsed())) {
-                    process::exit(EXIT_CUT_SHORT);
-                }
+        stop.close();
+        while let Some(signal) = signals.next().await {
+            if signal.is_ok_and(|signal| insists(signal, asked.elapsed())) {
+                process::exit(EXIT_CUT_SHORT);
             }
-        })
-        .detach();
+        }
+    };
+    // Of its own: a folder that does not answer may hold up every other one.
+    thread::Builder::new()
+        .name(SIGNAL_THREAD.to_owned())
+        .spawn(move || smol::block_on(watching))
+        .context("watch for shutdown signals")?;
+    let config = paths::config_dir().context("resolve the config directory")?;
+    let folders = Folders { projects, config };
+    run_daemon(state, listen, advertise, reach, folders, async move {
+        let _ = stopped.recv().await;
     })?;
     say(DAEMON_STOPPED_MSG);
     Ok(())

@@ -66,7 +66,10 @@ pub const RECOVERY_PAUSE: Duration = Duration::from_secs(60 * 60);
 /// connect, that is shorter than the worker waits for the answer: it leaves then, and a refusal
 /// would leave the session to nobody.
 const ADOPTION_GATE_LIMIT: Duration = Duration::from_secs(3);
-const SHUTDOWN_LIMIT: Duration = Duration::from_secs(40);
+/// On top of [`WorkerOptions::patience`], for workers that stop.
+const SHUTDOWN_MARGIN: Duration = Duration::from_secs(10);
+/// For those that are killed. A folder that does not answer may hold up whoever would do it.
+const KILLS_LIMIT: Duration = Duration::from_secs(5);
 /// Some providers take their time to list what they have.
 const MODELS_TIMEOUT: Duration = Duration::from_secs(60);
 pub const NO_PROVIDER: &str = "no provider configured on";
@@ -1193,7 +1196,7 @@ impl Threads {
             true
         };
         let is_late = async {
-            Timer::after(SHUTDOWN_LIMIT).await;
+            Timer::after(self.0.workers.patience + SHUTDOWN_MARGIN).await;
             false
         };
         if !is_over.or(is_late).await {
@@ -1203,9 +1206,17 @@ impl Threads {
                 .filter_map(|thread| thread.worker.lock_unpoisoned().clone())
                 .map(|worker| smol::spawn(async move { worker.kill().await }))
                 .collect();
-            for kill in kills {
-                kill.await;
-            }
+            let killed = async {
+                for kill in kills {
+                    kill.await;
+                }
+            };
+            killed
+                .or(async {
+                    Timer::after(KILLS_LIMIT).await;
+                    tracing::error!("session workers were not killed, and leave by themselves");
+                })
+                .await;
         }
         let state = Arc::clone(&self.0.state);
         if let Err(error) = smol::unblock(move || state.ends()).await {
