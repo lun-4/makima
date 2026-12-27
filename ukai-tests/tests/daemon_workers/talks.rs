@@ -2,7 +2,7 @@
 //! events, as it is on screen, and from the items of the session, as `makima ukai` does it. A file
 //! beside this one lists for each scenario where the two differ: `-` is a row from events, `+` one from
 //! items, and `~` one that has other colours. A difference that is not in there fails, and so does one
-//! that is gone. With [`WRITE_ENV`] the files are written anew.
+//! that is gone. Without a list there is none. With [`WRITE_ENV`] the files are written anew.
 
 use similar::{ChangeTag, TextDiff};
 
@@ -176,8 +176,12 @@ impl Talk {
         let list = Path::new(LISTS).join(format!("{}.{step}.txt", self.scenario));
         if env::var_os(WRITE_ENV).is_some() {
             thread::sleep(QUIET);
+            let found = self.differences();
+            if found.is_empty() {
+                return drop(fs::remove_file(list));
+            }
             fs::create_dir_all(LISTS).unwrap();
-            return fs::write(list, self.differences()).unwrap();
+            return fs::write(list, found).unwrap();
         }
         let listed = fs::read_to_string(&list).unwrap_or_default();
         let deadline = Instant::now() + HANG_GUARD;
