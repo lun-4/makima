@@ -20,6 +20,7 @@ mod commands;
 mod compactions;
 mod composer;
 mod connection;
+mod conversations;
 mod dialogs;
 mod drafts;
 mod field;

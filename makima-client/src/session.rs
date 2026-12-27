@@ -56,6 +56,7 @@ use crate::{
         Call, Connection, Heard, NOT_HERE, Question, answer, notification, refusal,
         refusal_of_unknown,
     },
+    conversations::Conversations,
     dialogs::{Asked, Dialogs, Do, Scene},
     items::Items,
     journal::{Cursor, Journal},
@@ -295,6 +296,8 @@ pub struct Session {
     lives: Lives,
     calls: Calls,
     items: Items,
+    /// Empty unless its holder asks for [all of them](Self::show_all).
+    conversations: Conversations,
     asks: Asks,
     attention: Attention,
     queue: Queue,
@@ -339,6 +342,7 @@ impl Session {
             lives: Lives::new(screen.word),
             calls: Calls::new(screen.is_rich, screen.has_milestones),
             items: Items::default(),
+            conversations: Conversations::default(),
             asks: Asks::default(),
             attention: Attention::default(),
             queue: Queue::default(),
@@ -612,6 +616,7 @@ impl Session {
         self.journal.lost();
         self.calls.lost();
         self.items.lost();
+        self.conversations.lost();
         self.asks.lost();
         self.commands.lost();
         self.answer_none(turn.out);
@@ -774,12 +779,7 @@ impl Session {
     /// Everything up to now is here.
     fn subscribed(&mut self, turn: &mut Turn<'_>, how: &Subscribed) {
         self.cursor.caught_up(how.log_version, how.next_ord);
-        if let Some(journal) = self.coming.take() {
-            self.journal = journal;
-            self.lives.replaced(&self.journal);
-            self.items.replaced();
-        }
-        self.lives.ready();
+        self.catches_up();
         self.step = Step::Ready;
         self.lost = None;
         let sync = Call::new(SESSION_SYNC, &self.session());
@@ -789,6 +789,18 @@ impl Session {
             self.ask(turn, &asked, About::Body(call));
         }
         self.surfaces.ready();
+    }
+
+    /// The replay is complete that the last `JOURNAL_START` began. For a holder that subscribed
+    /// [itself](Self::joins).
+    pub fn catches_up(&mut self) {
+        if let Some(journal) = self.coming.take() {
+            self.journal = journal;
+            self.lives.replaced(&self.journal);
+            self.items.replaced();
+            self.conversations.replaced();
+        }
+        self.lives.ready();
     }
 
     fn ask_history(&mut self, turn: &mut Turn<'_>) {
@@ -847,7 +859,9 @@ impl Session {
         match heard {
             Heard::TurnedAway(failure) => self.give_up(turn, composer, failure.message),
             Heard::Notice { method, params } => {
-                let is_dropped = self.is_left && !OF_WHOEVER_LEFT.contains(&method.as_str());
+                // A holder with fields tells the user itself what went wrong in a conversation.
+                let is_dropped = (self.is_left && !OF_WHOEVER_LEFT.contains(&method.as_str()))
+                    || (self.has_fields && method == SESSION_EVENT);
                 let before = turn.out.notices();
                 self.hear_notice(turn, composer, &method, &params);
                 // The user may come back while the link is there, but is told nothing until then.
@@ -897,6 +911,7 @@ impl Session {
                 self.lives.recorded(&change);
                 self.calls.recorded(&change);
                 self.items.recorded(&self.journal, &change);
+                self.conversations.recorded(&self.journal, &change);
             }
             JOURNAL_SAVED => {
                 if let Some(SavedUpTo { ord, later }) = read(out, method, params) {
@@ -1138,7 +1153,10 @@ impl Session {
                     composer.mention();
                     self.look_for(turn, composer);
                 }
-                Todo::NamesChanged { is_thinking } => self.items.names_changed(is_thinking),
+                Todo::NamesChanged { is_thinking } => {
+                    self.items.names_changed(is_thinking);
+                    self.conversations.names_changed(is_thinking);
+                }
                 Todo::Dialog(wanted) => {
                     let (out, dialogs) = (&mut *turn.out, &mut self.dialogs);
                     match wanted {
@@ -1472,7 +1490,12 @@ impl Session {
             }
             (About::Name(writer), Ok(name)) => {
                 let name = read::<WriterName>(turn.out, MESSAGE_LABEL, &name);
-                self.items.named(writer, name.and_then(|name| name.label));
+                let name = name.and_then(|name| name.label);
+                if self.has_fields {
+                    self.conversations.named(writer, name);
+                } else {
+                    self.items.named(writer, name);
+                }
             }
             (About::Saved, answer) => {
                 self.surfaces.saved(turn.out, answer.as_ref().map(drop));
@@ -1621,10 +1644,7 @@ impl Session {
             SessionAction::Tasks { are_shown } => self.tasks.wanted(are_shown),
             SessionAction::Look { call, is_seen } => {
                 let agent = self.agent().unwrap_or_default();
-                let asked = self.calls.look(&self.journal, &agent, &call, is_seen);
-                if let Some(asked) = asked.filter(|_| self.is_ready()) {
-                    self.ask(turn, &asked, About::Body(call));
-                }
+                self.look(turn, &agent, call, is_seen);
             }
             SessionAction::Click { call, line } => {
                 if self.is_ready()
@@ -1745,6 +1765,14 @@ impl Session {
                 self.surfaces.event(out, now, agent, (&name, id), &event);
                 self.do_todos(turn, composer);
             }
+        }
+    }
+
+    /// Whether the whole body of a call of this agent is on screen.
+    pub fn look(&mut self, turn: &mut Turn<'_>, agent: &str, call: String, is_seen: bool) {
+        let asked = self.calls.look(&self.journal, agent, &call, is_seen);
+        if let Some(asked) = asked.filter(|_| self.is_ready()) {
+            self.ask(turn, &asked, About::Body(call));
         }
     }
 
@@ -2333,6 +2361,37 @@ impl Session {
         self.asks.show(parts);
         self.attention.show(parts);
         composer.show(parts);
+    }
+
+    /// As [`Self::show`], for a holder [without fields](Self::without_fields) that draws all agents: the
+    /// items, live text and status of each, with its id. Asks the worker for what they lack.
+    pub fn show_all(&mut self, turn: &mut Turn<'_>) -> Vec<(String, SessionPart)> {
+        let parts = self
+            .conversations
+            .show(&self.journal, &mut self.calls, &mut self.lives);
+        if self.is_ready() {
+            let asked = self
+                .conversations
+                .ask(&self.id, &self.journal, &mut self.calls);
+            for (writer, call) in asked {
+                let about = writer.map_or(About::Headers, About::Name);
+                self.ask(turn, &call, about);
+            }
+        }
+        parts
+    }
+
+    /// Whether an answer of the worker is on its way.
+    #[must_use]
+    pub fn is_asking(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|it| it.waits_for(|_| true))
+    }
+
+    /// The bodies that changed and that somebody [looks](Self::look) at.
+    pub fn show_bodies(&mut self, parts: &mut Vec<SessionPart>) {
+        self.calls.show(&self.journal, parts);
     }
 }
 

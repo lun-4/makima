@@ -43,6 +43,21 @@ struct Room {
 }
 
 impl Room {
+    fn of_a_step() -> Self {
+        Self {
+            items: MOST_ITEMS,
+            bytes: MOST_BYTES,
+        }
+    }
+
+    /// For a screen that takes a whole conversation at once.
+    fn endless() -> Self {
+        Self {
+            items: usize::MAX,
+            bytes: usize::MAX,
+        }
+    }
+
     fn takes(&mut self, item: &Item) -> bool {
         let bytes = size(item);
         let is_first = self.items == MOST_ITEMS;
@@ -72,6 +87,13 @@ impl Default for Items {
 }
 
 impl Items {
+    pub(crate) fn of(agent: String) -> Self {
+        Self {
+            agent: Some(agent),
+            ..Self::default()
+        }
+    }
+
     /// The agent on screen.
     pub(crate) fn agent<'a>(&'a self, journal: &'a Journal) -> &'a str {
         let agent = self.agent.as_deref().or(journal.root());
@@ -188,15 +210,31 @@ impl Items {
         calls: &mut Calls,
         parts: &mut Vec<SessionPart>,
     ) {
+        let changed = changed(journal, calls);
+        self.step(journal, calls, &changed, Room::of_a_step(), parts);
+    }
+
+    /// Everything at once. `changed` is from [`changed`].
+    pub(crate) fn show_all(
+        &mut self,
+        journal: &Journal,
+        calls: &mut Calls,
+        changed: &BTreeSet<String>,
+        parts: &mut Vec<SessionPart>,
+    ) {
+        self.step(journal, calls, changed, Room::endless(), parts);
+    }
+
+    fn step(
+        &mut self,
+        journal: &Journal,
+        calls: &mut Calls,
+        changed: &BTreeSet<String>,
+        mut room: Room,
+        parts: &mut Vec<SessionPart>,
+    ) {
         let agent = self.agent(journal).to_owned();
         let total = journal.len(&agent);
-        let changed = calls.take_changed();
-        let changed = changed.iter().map(|call| journal.made_for(call).to_owned());
-        let changed: BTreeSet<String> = changed.collect();
-        let mut room = Room {
-            items: MOST_ITEMS,
-            bytes: MOST_BYTES,
-        };
         let from = parts.len();
         if mem::take(&mut self.is_anew) {
             if self.told > 0 || mem::take(&mut self.is_cut) {
@@ -208,7 +246,7 @@ impl Items {
             self.first = total;
             self.show_before(journal, calls, &agent, &mut room, parts);
         } else {
-            self.show_changed(journal, calls, &agent, &changed, &mut room, parts);
+            self.show_changed(journal, calls, &agent, changed, &mut room, parts);
             if mem::take(&mut self.wants_earlier) {
                 self.show_before(journal, calls, &agent, &mut room, parts);
             }
@@ -297,6 +335,13 @@ impl Items {
             parts.push(part(self.told, at, items));
         }
     }
+}
+
+/// The calls of models that do not look as they did.
+pub(crate) fn changed(journal: &Journal, calls: &mut Calls) -> BTreeSet<String> {
+    let changed = calls.take_changed().into_iter();
+    let changed = changed.map(|call| journal.made_for(&call).to_owned());
+    changed.collect()
 }
 
 fn writer_of(agent: &str, piece: &Piece) -> Option<Writer> {

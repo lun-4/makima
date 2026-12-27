@@ -44,7 +44,7 @@ struct Writing {
 
 /// What the screen has.
 #[derive(Default)]
-struct Told {
+pub(crate) struct Told {
     agent: String,
     /// So many bytes of the text and the thoughts.
     text: usize,
@@ -53,8 +53,6 @@ struct Told {
     retry: Option<String>,
     writer: Option<String>,
     status: Status,
-    /// What it has is of another agent, or of an answer that is over.
-    is_void: bool,
 }
 
 const NOT_SAVED: &str = "This {it} is not saved";
@@ -64,6 +62,8 @@ const NOT_SAVED: &str = "This {it} is not saved";
 pub(crate) struct Lives {
     word: Word,
     writing: BTreeMap<String, Writing>,
+    /// What a screen has of them is of an answer that is over.
+    voided: BTreeSet<String>,
     working: BTreeSet<String>,
     /// The answer that they still write has a record already.
     recorded_early: BTreeSet<String>,
@@ -167,8 +167,8 @@ impl Lives {
     /// What it wrote is in a record, or void.
     fn over(&mut self, agent: &str) {
         self.missed.remove(agent);
-        if self.writing.remove(agent).is_some() && self.told.agent == agent {
-            self.told.is_void = true;
+        if self.writing.remove(agent).is_some() {
+            self.voided.insert(agent.to_owned());
         }
     }
 
@@ -241,8 +241,7 @@ impl Lives {
 
     /// A replay from the start is complete, and `journal` takes the place of the one before.
     pub(crate) fn replaced(&mut self, journal: &Journal) {
-        self.writing.clear();
-        self.told.is_void = true;
+        self.voided.extend(mem::take(&mut self.writing).into_keys());
         let failures = journal.failures();
         let failures = failures.map(|(agent, reason)| (agent.to_owned(), reason.to_owned()));
         self.failures = failures.collect();
@@ -297,16 +296,30 @@ impl Lives {
 
     /// What changed of `agent`, which is on screen.
     pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<SessionPart>) {
+        let mut told = mem::take(&mut self.told);
+        let writer = self.writer.clone();
+        self.tell(agent, writer, &mut told, parts);
+        self.told = told;
+    }
+
+    /// As [`Self::show`], for a screen that has `told` and calls the agent `writer`.
+    pub(crate) fn tell(
+        &mut self,
+        agent: &str,
+        writer: Option<String>,
+        told: &mut Told,
+        parts: &mut Vec<SessionPart>,
+    ) {
         let nothing = Writing::default();
         let writing = self.writing.get(agent).unwrap_or(&nothing);
-        let told = &mut self.told;
-        if told.agent != agent {
+        let is_over = self.voided.remove(agent);
+        let is_other_agent = told.agent != agent;
+        if is_other_agent {
             agent.clone_into(&mut told.agent);
-            told.is_void = true;
         }
         let has_text = told.text > 0 || told.thinking > 0;
         let has_any = has_text || !told.coming.is_empty() || told.retry.is_some();
-        let is_anew = mem::take(&mut told.is_void) && has_any;
+        let is_anew = (is_over || is_other_agent) && has_any;
         if is_anew {
             (told.text, told.thinking) = (0, 0);
         }
@@ -314,7 +327,7 @@ impl Lives {
         let coming: Vec<String> = coming.collect();
         let is_longer = writing.text.len() > told.text || writing.thinking.len() > told.thinking;
         let is_written = !writing.text.is_empty() || !writing.thinking.is_empty();
-        let writer = self.writer.clone().filter(|_| is_written);
+        let writer = writer.filter(|_| is_written);
         let is_other = coming != told.coming || writing.retry != told.retry;
         if is_anew || is_longer || is_other || writer != told.writer {
             parts.push(SessionPart::Live(Live {
