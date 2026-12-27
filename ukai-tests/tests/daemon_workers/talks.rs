@@ -2,12 +2,14 @@
 //! events, as it is on screen, and from the items of the session, as `makima ukai` does it. A file
 //! beside this one lists for each scenario where the two differ: `-` is a row from events, `+` one from
 //! items, and `~` one that has other colours. A difference that is not in there fails, and so does one
-//! that is gone. Without a list there is none. With [`WRITE_ENV`] the files are written anew.
+//! that is gone. Without a list there is none. A row behind `?` is there by chance. With [`WRITE_ENV`] the files are written anew.
 
 use similar::{ChangeTag, TextDiff};
+use test_case::test_case;
 
 use super::super::rc::{ENTER, INTERRUPT, only_session, open_by, until_turn};
 use super::super::terminal::Tui;
+use super::both::rows;
 use super::web::PICTURE;
 use super::*;
 
@@ -19,11 +21,20 @@ const LISTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/daemon_workers/t
 const QUIET: Duration = Duration::from_secs(3);
 const ESCAPE_TWICE: &[u8] = b"\x1b[27u\x1b[27u";
 const SHIFT_TAB: &[u8] = b"\x1b[Z";
+/// Of a listed row that is not always there. Such a mark is made by hand.
+const BY_CHANCE: &str = "? ";
+/// How long something ran is behind that.
+const STOPPED: &str = "cancelled by user after ";
 const DOWN: &[u8] = b"\x1b[B";
 const CLEAR_FIELD: &[u8] = b"\x15";
 /// Says so before that, which is in the command in another way.
 const SLEEPS: &str = "echo 1$((1+1))3; sleep 100";
 const SLEEPS_SAYS: &str = "123";
+/// It prints something, as the plugin draws a call that failed without a word in two ways: with "No
+/// output" when it ends, and without that when it is drawn again.
+const FAILS: &str = "echo no; exit 3";
+/// In the field, for as long as a turn goes on.
+const WORKS: &str = "Queue another prompt";
 const DONE: &str = "that is all of it";
 
 struct Talk {
@@ -174,7 +185,12 @@ impl Talk {
             let words = words.filter(|words| !words.is_empty());
             named += &format!("{PLANS}a-plan{}", words.collect::<Vec<_>>().join("  "));
         }
-        named
+        let mut parts = named.split(STOPPED);
+        let first = parts.next().unwrap_or_default().to_owned();
+        parts.fold(first, |text, part| {
+            let unit = part.trim_start_matches(|letter: char| letter.is_ascii_digit());
+            format!("{text}{STOPPED}some {unit}")
+        })
     }
 
     /// Waits until the two ways differ as the list `step` says, and in nothing else.
@@ -193,7 +209,7 @@ impl Talk {
         let deadline = Instant::now() + HANG_GUARD;
         loop {
             let found = self.differences();
-            if found == listed && Self::file(&self.home, self.opened).exists() {
+            if is_listed(&found, &listed) && Self::file(&self.home, self.opened).exists() {
                 return;
             }
             assert!(
@@ -208,6 +224,8 @@ impl Talk {
     /// Looks at it when all was said, and once more after it was opened again.
     fn compare_both(mut self) {
         self.tui.wait_for_text(DONE);
+        // Before that, the keys would stop the turn.
+        self.tui.wait_for_frame(WORKS, false);
         self.compare("live");
         for _ in 0..2 {
             self.tui.type_keys(INTERRUPT);
@@ -216,6 +234,18 @@ impl Talk {
         again.tui.wait_for_text(DONE);
         again.compare("again");
     }
+}
+
+/// Whether `found` is all that is `listed`, apart from what is there only by chance.
+fn is_listed(found: &str, listed: &str) -> bool {
+    let mut listed = listed.lines();
+    let is_there = found.lines().all(|row| {
+        listed.find_map(|listed| match listed.strip_prefix(BY_CHANCE) {
+            Some(listed) => (listed == row).then_some(true),
+            None => Some(listed == row),
+        }) == Some(true)
+    });
+    is_there && listed.all(|listed| listed.starts_with(BY_CHANCE))
 }
 
 fn rows_of(rows: &Value) -> Vec<(String, String)> {
@@ -243,7 +273,7 @@ fn tools() {
             "bash",
             &json!({ "command": "seq 60", "description": "counts" }),
         ),
-        ("bash", &json!({ "command": "exit 3" })),
+        ("bash", &json!({ "command": FAILS })),
         ("bash", &json!({ "command": "true" })),
         (
             "write",
@@ -288,7 +318,7 @@ fn calls_of_calls_and_agents() {
         "batch",
         &json!({ "tool_calls": [
             { "tool": "bash", "parameters": { "command": "echo in a batch" } },
-            { "tool": "bash", "parameters": { "command": "exit 1" } },
+            { "tool": "bash", "parameters": { "command": FAILS } },
             { "tool": "glob", "parameters": { "pattern": "*.nothing" } },
         ] }),
     );
@@ -448,6 +478,10 @@ fn a_message_that_waits() {
     let mut talk = Talk::new("queued", YOLO);
     let turn = talk.ask(PROMPT);
     talk.write("one that waits");
+    talk.tui.wait_until("the message to wait", |frame| {
+        let mut rows = rows(frame).into_iter();
+        rows.any(|row| row.contains("one that waits - "))
+    });
     turn.call("bash", &json!({ "command": "echo between" }));
     talk.next_turn().finish(DONE);
     talk.compare_both();
@@ -510,4 +544,13 @@ makima.api.register_command({
     talk.tui.wait_for_text("a warning");
     talk.ask("go on").finish(DONE);
     talk.compare_both();
+}
+
+#[test_case("- a\n+ b\n", true ; "all_of_it")]
+#[test_case("- a\n", true ; "without_what_is_there_by_chance")]
+#[test_case("+ b\n", false ; "without_a_listed_one")]
+#[test_case("- a\n+ b\n+ c\n", false ; "with_one_more")]
+#[test_case("+ b\n- a\n", false ; "in_another_order")]
+fn a_difference_is_listed(found: &str, expected: bool) {
+    assert_eq!(is_listed(found, "- a\n? + b\n"), expected);
 }

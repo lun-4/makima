@@ -1,5 +1,5 @@
--  batch  3 tools (10 lines)
-+  batch   (10 lines)
+-  batch  3 tools (11 lines)
++  batch   (11 lines)
 -    glob  *.nothing (1 lines)
 +    glob  glob (1 lines)
 ~  task_spawn  a scout (1 lines)

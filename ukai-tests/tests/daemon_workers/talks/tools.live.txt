@@ -10,5 +10,5 @@
 ~  edit  a.rs (1 lines)
 -  index  a.rs (3 lines) (2 lines)
 +  index  a.rs (2 lines)
-+  [ ] one
-+  [✓] two
+? +  [ ] one
+? +  [✓] two
