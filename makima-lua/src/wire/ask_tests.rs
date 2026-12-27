@@ -175,7 +175,9 @@ fn next_ask(client: &SessionClient) -> AskNews {
         SessionNews::Agent(envelope) => panic!("{NOT_ASKED}, got {:?}", envelope.event),
         SessionNews::Approval(news) => panic!("{NOT_ASKED}, got {news:?}"),
         SessionNews::Command(event) => panic!("{NOT_ASKED}, got {event:?}"),
-        SessionNews::Dropped(_) | SessionNews::Resumed(_) => panic!("{NOT_ASKED}"),
+        SessionNews::Dropped(_) | SessionNews::Root(_) | SessionNews::Resumed(_) => {
+            panic!("{NOT_ASKED}")
+        }
     }
 }
 
@@ -227,6 +229,7 @@ fn an_ask_reaches_the_client_and_its_answer_the_agent(wire: bool, kind: Kind) {
             | SessionNews::Approval(_)
             | SessionNews::Command(_)
             | SessionNews::Dropped(_)
+            | SessionNews::Root(_)
             | SessionNews::Resumed(_) => {
                 panic!("{NOT_ASKED}")
             }

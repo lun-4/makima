@@ -17,7 +17,7 @@
     {"on": "thread", "say": {"jsonrpc": "2.0", "id": 3, "method": "_makima/ui/action", "params": {"type": "session", "request": {"type": "delete", "id": "CiM7Wiw1Z99zn1uHHFCRj"}}}},
     {"on": "thread", "expect": {"id": 3, "error": {"message": {"has": "cannot be deleted"}}}},
     {"on": "thread", "say": {"jsonrpc": "2.0", "id": 4, "method": "_makima/ui/action", "params": {"type": "session", "request": {"type": "list_all"}}}},
-    {"on": "thread", "expect": {"id": 4, "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "machine_name": "desk", "project_name": "app"}, {"id": "CiM72kr4c6mc7jweUKkGA"}, {"id": "CiM73hctC74tVpBE38bvV"}, {"id": "CiM7Wjmrbk8ZCWNJAB3wB"}, {"id": "CiM72dssrYGaSQSJso3ZU", "machine_name": "attic", "project_name": "app"}]}},
+    {"on": "thread", "expect": {"id": 4, "result": [{"id": "CiM7Wiw1Z99zn1uHHFCRj", "place": "app · desk"}, {"id": "CiM72kr4c6mc7jweUKkGA"}, {"id": "CiM73hctC74tVpBE38bvV"}, {"id": "CiM7Wjmrbk8ZCWNJAB3wB"}, {"id": "CiM72dssrYGaSQSJso3ZU", "place": "app · attic"}]}},
     {"on": "thread", "say": {"jsonrpc": "2.0", "id": 5, "method": "_makima/ui/action", "params": {"type": "session", "request": {"type": "delete", "id": "CiM72dssrYGaSQSJso3ZU"}}}},
     {"on": "errand", "expect": {"method": "_ukai/threads/delete", "params": {"machine": "other-machine", "thread": "CiM72dssrYGaSQSJso3ZU"}}}
   ]

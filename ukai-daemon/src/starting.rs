@@ -377,7 +377,13 @@ impl Starter {
         // Its project may have a sandbox of its own, also for whoever names only the folder. Who names
         // both cannot have the thread work for one project in the folder of another.
         if let (Some(project), Some(cwd)) = (&project, &cwd)
-            && !projects::has(&self.state, project, Path::new(cwd)).await
+            && !projects::has(
+                &self.state,
+                self.threads.folders().links(),
+                project,
+                Path::new(cwd),
+            )
+            .await
         {
             return Err(StartError::OtherFolder {
                 cwd: cwd.clone(),
@@ -386,15 +392,16 @@ impl Starter {
         }
         let project = match (project, &cwd) {
             (None, Some(cwd)) => {
-                let around = projects::around(&self.state, Path::new(cwd)).await;
-                around.map_err(ThreadError::from)?
+                let links = self.threads.folders().links();
+                let around = projects::around(&self.state, links, Path::new(cwd));
+                around.await.map_err(ThreadError::from)?
             }
             (project, _) => project,
         };
         let folder = match (cwd, &project) {
             (Some(cwd), _) => Some(PathBuf::from(cwd)),
-            (None, None) => Some(self.scratch_folder(&id)?),
-            (None, Some(project)) => self.folder(project)?,
+            (None, None) => Some(self.scratch_folder(&id).await?),
+            (None, Some(project)) => self.folder(project).await?,
         };
         let pending = Arc::new(Pending {
             project,
@@ -448,19 +455,23 @@ impl Starter {
         self.pending.lock_unpoisoned().contains_key(id)
     }
 
-    fn scratch_folder(&self, id: &MakimaId) -> Result<PathBuf, StartError> {
+    async fn scratch_folder(&self, id: &MakimaId) -> Result<PathBuf, StartError> {
         let folder = self.scratch.join(id.to_string());
-        fs::create_dir_all(&folder).map_err(StartError::Scratch)?;
-        Ok(folder)
+        let made = smol::unblock(move || fs::create_dir_all(&folder).map(|()| folder));
+        made.await.map_err(StartError::Scratch)
     }
 
     /// The project's folder here. `None` when it has to be copied, for the first time or again.
-    fn folder(&self, project: &str) -> Result<Option<PathBuf>, StartError> {
+    async fn folder(&self, project: &str) -> Result<Option<PathBuf>, StartError> {
         let entry = projects::find(&self.state, project).map_err(CopyError::from)?;
         let here = self.state.node;
+        let is_there = async |path: &str| {
+            let there = self.threads.folders().has(Path::new(path)).await;
+            there.map_err(ThreadError::from)
+        };
         if entry.primary.machine == here {
             let path = entry.primary.path;
-            if !Path::new(&path).is_dir() {
+            if !is_there(&path).await? {
                 return Err(StartError::PrimaryMissing {
                     name: entry.name,
                     path,
@@ -468,10 +479,10 @@ impl Starter {
             }
             return Ok(Some(path.into()));
         }
-        let copy = projects::copy_on(&self.state, project, here);
-        Ok(copy
-            .map(|copy| PathBuf::from(copy.path))
-            .filter(|path| path.is_dir()))
+        match projects::copy_on(&self.state, project, here) {
+            Some(copy) if is_there(&copy.path).await? => Ok(Some(copy.path.into())),
+            _ => Ok(None),
+        }
     }
 
     async fn copy_first(

@@ -25,8 +25,8 @@ pub const FAILED_CODE: i64 = -32000;
 pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
 /// The copy that a thread needs has to be confirmed. The error's data is its [`CopyPlan`].
 pub const CONFIRM_CODE: i64 = -32004;
-/// The daemon does not have the session, and never will from this request. After
-/// any other failure of an adoption it may.
+/// The daemon does not have the session, and never will from this request. After any other failure of
+/// [`Request::TakeThread`] it may.
 pub const NOT_TAKEN_CODE: i64 = -32003;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -289,6 +289,9 @@ impl Invitation {
         format!("makima ukai enroll {}", self.ticket)
     }
 }
+
+/// What every client says before a node is revoked: its threads run on machines that are still trusted.
+pub const REVOKED_THREADS_GO_ON: &str = "Threads that it started go on until stopped.";
 
 /// What revoking a node takes with it unless the user decides otherwise.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

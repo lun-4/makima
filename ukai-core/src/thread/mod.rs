@@ -30,7 +30,7 @@ use crate::{
     known::Known,
     part::{Part, Turn, read},
     questions::{Asker, BROKEN},
-    stored::Drafts,
+    stored::{Drafts, Sent},
     time::Pauses,
     values::{AskId, StreamId},
     view::{Notice, Place, View},
@@ -41,6 +41,7 @@ use crate::{
 const LISTED_LIMIT: Duration = Duration::from_secs(2);
 const NOT_THERE: &str = "This thread is not there.";
 const NO_PICTURE: &str = "this picture is not there";
+const PICTURES_GONE: &str = "Its pictures are gone.";
 
 enum Step {
     /// There is no way to its machine yet, or it is not known.
@@ -501,8 +502,8 @@ pub(crate) struct Threads {
     leaving: Vec<Thread>,
     /// By thread, also of those that were left with more in the field than a text.
     composers: BTreeMap<String, Composer>,
-    /// The texts that no worker confirmed yet, by [draft](Drafts::of_agent), as the drafts have them.
-    sent: BTreeMap<String, String>,
+    /// What no worker confirmed yet, by [draft](Drafts::of_agent), as the drafts have it.
+    sent: BTreeMap<String, Sent>,
 }
 
 impl Threads {
@@ -525,8 +526,12 @@ impl Threads {
         let composer = self.composers.entry(id.clone());
         let composer = composer.or_insert_with(|| Composer::new(turn.known.drafts.of(&id)));
         composer.opens();
-        if turn.known.drafts.has_returned(&id) {
-            turn.out.notice(MAY_HAVE_ARRIVED.to_owned(), true);
+        if let Some(lacks_pictures) = turn.known.drafts.has_returned(&id) {
+            let notice = match lacks_pictures {
+                true => format!("{MAY_HAVE_ARRIVED} {PICTURES_GONE}"),
+                false => MAY_HAVE_ARRIVED.to_owned(),
+            };
+            turn.out.notice(notice, true);
         }
         turn.known.open_threads.insert(id.clone());
         // One with a command that runs goes on over its link, as only that can stop the command.
@@ -624,8 +629,8 @@ impl Threads {
 
     /// Another core of this device wrote some of them.
     pub(crate) fn drafts_changed(&mut self, known: &mut Known) {
-        for (draft, text) in &self.sent {
-            known.drafts.claim(draft, text);
+        for (draft, sent) in &self.sent {
+            known.drafts.claim(draft, sent);
         }
         for (thread, composer) in &mut self.composers {
             composer.follow(known.drafts.of(thread));
@@ -634,26 +639,30 @@ impl Threads {
 
     /// What was sent and may not arrive outlives this client too.
     pub(crate) fn keep_sent(&mut self, known: &mut Known) {
-        let mut sent: BTreeMap<String, String> = BTreeMap::new();
+        let mut sent: BTreeMap<String, Sent> = BTreeMap::new();
         for thread in self.leaving.iter().chain(self.open.values()) {
             let unsettled = thread.session.unsettled();
-            for (agent, text) in unsettled.filter(|(_, text)| !text.is_empty()) {
+            for (agent, text, has_pictures) in unsettled {
+                if text.is_empty() && !has_pictures {
+                    continue;
+                }
                 let draft = Drafts::of_agent(thread.id(), agent);
                 let all = sent.entry(draft).or_default();
-                if !all.is_empty() {
-                    all.push_str(BETWEEN);
+                all.has_pictures |= has_pictures;
+                if !all.text.is_empty() && !text.is_empty() {
+                    all.text.push_str(BETWEEN);
                 }
-                all.push_str(text);
+                all.text.push_str(text);
             }
         }
         if sent == self.sent {
             return;
         }
         for draft in self.sent.keys().filter(|draft| !sent.contains_key(*draft)) {
-            known.drafts.sends(draft, "");
+            known.drafts.sends(draft, &Sent::default());
         }
-        for (draft, text) in &sent {
-            known.drafts.sends(draft, text);
+        for (draft, sent) in &sent {
+            known.drafts.sends(draft, sent);
         }
         self.sent = sent;
     }
@@ -1240,7 +1249,7 @@ mod tests {
         assert_eq!(reply["id"], "x");
         let row = |id: &str| {
             json!({ "id": id, "title": TITLE, "status": "needs_input", "updated_at": 5,
-                "cwd": "/home", "machine": DESK, "machine_name": "desk", "focused": id == THREAD,
+                "cwd": "/home", "place": "desk", "focused": id == THREAD,
                 "open_elsewhere": false })
         };
         assert_eq!(reply["result"], json!([row(THREAD), row(OTHER)]));

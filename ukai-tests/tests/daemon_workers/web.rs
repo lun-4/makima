@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use makima_protocol::method::BAR;
 use qrcode::{Color, EcLevel, QrCode};
 use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, SERVER, WRONG_HOST, WRONG_ORIGIN};
+use ukai_protocol::REVOKED_THREADS_GO_ON;
 
 use super::super::browser::{Browser, Page, Screen};
 use test_case::test_case;
@@ -1261,6 +1262,7 @@ fn a_device_is_added_from_the_page() {
 
     page.click("Revoke");
     page.wait_for_text("It is shut out of all your machines");
+    page.wait_for_text(REVOKED_THREADS_GO_ON);
     page.click("Revoke");
     page.wait_until(
         "[...document.querySelectorAll('.said')].some((it) => it.innerText.includes('is shut out'))",

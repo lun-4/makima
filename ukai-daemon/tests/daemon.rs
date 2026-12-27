@@ -33,7 +33,7 @@ use ukai_daemon::{
     Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
     NO_MACHINE, NOT_ENROLLED, NOT_FROM_A_PHONE, NativeSpawner, Network, NoDaemon, OWNER_ONLY,
     Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError,
-    TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find,
+    TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find, is_there,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
@@ -189,6 +189,7 @@ impl Machine {
             mounts: Vec::new(),
             env: BTreeMap::new(),
             spawner: Arc::clone(&self.spawner),
+            is_there: Arc::new(is_there),
             idle_poll: NEVER,
             patience: PATIENCE,
         }

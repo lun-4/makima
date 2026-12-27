@@ -475,6 +475,7 @@ pub struct Revocation {
     pub machine: String,
     pub name: String,
     pub fates: Vec<Fate>,
+    pub goes_on: String,
     pub is_asking: bool,
 }
 

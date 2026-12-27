@@ -141,12 +141,15 @@ impl Worker {
         activity: Arc<Activity>,
     ) -> Result<Self, WorkerError> {
         let not_started = |error: String| WorkerError::NotStarted(error);
-        let mut child = command(spec, env)
+        let mut command = command(spec, env);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        // It looks for the program and the folder.
+        let mut child = smol::unblock(move || command.spawn())
+            .await
             .map_err(|error| not_started(format!("{}: {error}", spec.argv[0])))?;
         let pid = child.id();
         let (Some(mut stdin), Some(stdout), Some(stderr)) =

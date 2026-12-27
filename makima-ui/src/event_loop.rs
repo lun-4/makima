@@ -674,7 +674,7 @@ impl<'t> EventLoop<'t> {
             }
             Wake::Ask(i, news) => self.handle_ask(i, news),
             Wake::Approval(i, news) => self.complete_plan_approval(i, news),
-            Wake::Actor(i, event) => self.sessions[i].app.handle_actor_event(event),
+            Wake::Actor(i, event) => self.sessions[i].app.handle_actor_event(*event),
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}

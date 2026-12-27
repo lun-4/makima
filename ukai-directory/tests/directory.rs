@@ -1128,6 +1128,23 @@ fn a_signature_without_the_prefix_is_none() {
     }
 }
 
+#[test]
+fn a_forged_entry_leaves_the_others_of_its_batch_alone() {
+    let mut desk = Device::founder(1);
+    desk.introduce(2);
+    desk.write(project("p"), at(1, "/p"), NOW);
+    let signed = desk.directory.newer_than(&Digest::new());
+    let mut batch = without_prefix(&signed);
+    let forged = batch.len();
+    batch.extend(signed.clone());
+    let mut laptop = Directory::new(id(2));
+    let mut refused = Vec::new();
+    let news = laptop.accept_all(batch.clone(), |error| refused.push(error));
+    assert_eq!(news, signed);
+    assert_eq!(refused.len(), forged);
+    assert!(laptop.accept_all(batch, drop).is_empty());
+}
+
 /// As they were signed before there was a prefix. Every key here is one of a device.
 fn without_prefix(entries: &[SignedEntry]) -> Vec<SignedEntry> {
     let again = entries.iter().map(|entry| {

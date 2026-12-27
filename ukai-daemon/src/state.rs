@@ -76,14 +76,12 @@ impl State {
         let mut directory = Directory::new(node);
         let is_old = renewal.is_some();
         let renewal = renewal.unwrap_or_default();
-        for entry in stored.into_iter().chain(renewal.entries) {
-            match directory.accept(entry) {
-                Ok(_) => {}
-                // What counts of it is in the renewal.
-                Err(EntryError::BadSignature) if is_old => {}
-                Err(error) => ignored(&error),
+        directory.accept_all(stored.into_iter().chain(renewal.entries), |error| {
+            // What counts of an old one is in the renewal.
+            if !(is_old && matches!(error, EntryError::BadSignature)) {
+                ignored(&error);
             }
-        }
+        });
         if is_old {
             let entries = rows(&directory.newer_than(&Digest::new()))?;
             store.renew(&node.to_string(), &entries, &renewal.made_folders)?;
@@ -175,14 +173,10 @@ impl State {
         let now = (self.now)();
         let (_, (news, own)) = self.change(|directory| {
             let before = directory.clone();
-            let mut news = Vec::new();
-            for entry in entries {
-                match directory.accept(entry.clone()) {
-                    Ok(true) => news.push(entry),
-                    Ok(false) => {}
-                    Err(error) => tracing::warn!(%error, "directory entry from a peer refused"),
-                }
-            }
+            let news = directory.accept_all(
+                entries,
+                |error| tracing::warn!(%error, "directory entry from a peer refused"),
+            );
             let mut own = Vec::new();
             if let Some(node) = directory.way_back(&before) {
                 tracing::info!(%node, "whoever let this machine in was revoked, going on with another");

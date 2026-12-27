@@ -2,6 +2,7 @@
 //! reach each other over real links.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use makima_protocol::method::{ANSWERED, COMMANDS_LIST, FILES_COMPLETE, JOURNAL_SAVED};
 use makima_protocol::rpc::Message as Rpc;
@@ -43,6 +44,8 @@ mod web;
 /// How long it takes to notice that a node is gone, see `SILENCE_LIMIT_MS` in ukai-net.
 const SILENCE: Duration = Duration::from_secs(15);
 const TABLET: &str = "tablet";
+/// How a daemon ends that the user did not let save, as a shell has it for Ctrl-C.
+const CUT_SHORT: i32 = 130;
 const QUESTION_TEXT: &str = "Which one?";
 
 /// A machine with a daemon and a client of it.
@@ -1360,6 +1363,90 @@ fn a_thread_whose_start_was_cut_off_starts_under_the_next_daemon() {
     desk.stop();
 }
 
+/// The thread in it neither starts nor is shown as one whose folder is gone, and it holds up nothing
+/// else.
+#[test]
+fn a_folder_that_hangs_holds_up_its_own_thread_only() {
+    let home = Home::new();
+    let away = home.place.0.join("away");
+    fs::create_dir(&away).unwrap();
+    let is_away = Arc::new(AtomicBool::new(false));
+    let (answer, server) = flume::bounded::<()>(0);
+    let pace = Pace {
+        is_there: {
+            let (away, is_away) = (away.clone(), Arc::clone(&is_away));
+            Arc::new(move |folder: &Path| {
+                if folder == away && is_away.load(Ordering::Acquire) {
+                    let _ = server.recv();
+                }
+                is_there(folder)
+            })
+        },
+        ..Pace::default()
+    };
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let network = NetworkAccess::Host;
+    let host = Host::start_paced(store, &home.place, network, Relay::Off, None, pace);
+    let mut desk = Machine::on(home, host);
+    let there = NewThread {
+        project: None,
+        cwd: away,
+        model: None,
+    };
+    let session = smol::block_on(desk.host.threads.start(there)).unwrap();
+    desk.ask::<Value>(&Request::StopThread {
+        machine: desk.node.clone(),
+        thread: session.clone(),
+    });
+    is_away.store(true, Ordering::Release);
+
+    let (threads, opened) = (desk.host.threads.clone(), session.clone());
+    let opening = thread::spawn(move || smol::block_on(threads.attach(&opened, PHONE)).map(drop));
+    let (other, turn) = desk.host.asking(&desk.home);
+    turn.finish(ANSWER);
+    desk.host.wait_idle(&other);
+    assert!(!desk.thread(&session).unwrap().folder_missing);
+    let refused = opening.join().unwrap().unwrap_err();
+    assert!(
+        matches!(refused, ThreadError::FolderNotKnown(_)),
+        "{refused}"
+    );
+
+    drop(answer);
+    desk.host.attach(&session).answer_to(1);
+    desk.stop();
+}
+
+/// The worker does not answer, so the daemon would wait for it.
+#[test]
+fn a_second_interrupt_ends_a_daemon_that_waits() {
+    let home = Home::new();
+    let mut daemon = home.command();
+    daemon.args(["ukai", "daemon", "--listen=127.0.0.1:0", "--web=off"]);
+    daemon.args(["--relay=off", "--no-discovery", "--no-local-discovery"]);
+    let mut daemon = daemon.stderr(Stdio::piped()).spawn().unwrap();
+    let mut said = BufReader::new(daemon.stderr.take().unwrap())
+        .lines()
+        .map(Result::unwrap);
+    assert!(said.any(|line| line.contains("ukai daemon ready")));
+    let mut client = connect(&home.place, "test");
+    let thread = Box::new(on(&client.welcome.node));
+    let StartedThread { thread, .. } = client.request(&Request::StartThread { thread }).unwrap();
+    let worker = home.place.lease(&thread).unwrap().pid;
+    signal(worker, libc::SIGSTOP);
+
+    signal(daemon.id(), libc::SIGINT);
+    assert!(said.any(|line| line.contains("press Ctrl-C again")));
+    // One that comes at once is taken for the first one, which a supervisor may send twice.
+    poll_until("the daemon to end", || {
+        signal(daemon.id(), libc::SIGINT);
+        daemon.try_wait().unwrap().is_some()
+    });
+    assert_eq!(daemon.wait().unwrap().code(), Some(CUT_SHORT));
+    signal(worker, libc::SIGCONT);
+    poll_until("the worker to exit", || !is_running(worker));
+}
+
 /// Nothing of it was cut off, so the next crash is the first one.
 #[test]
 fn the_end_of_a_daemon_is_no_crash_of_an_idle_thread() {
@@ -1379,6 +1466,33 @@ fn the_end_of_a_daemon_is_no_crash_of_an_idle_thread() {
     host.crash(&thread, &turn);
     home.provider.next_turn().finish(ANSWER);
     host.wait_idle(&thread);
+    host.stop();
+}
+
+/// Its turn was cut off once, and it was over when the daemon ended.
+#[test]
+fn the_end_of_a_daemon_is_no_second_crash_of_an_idle_thread() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    host.crash(&session, &turn);
+    home.provider.next_turn().finish(ANSWER);
+    host.wait_idle(&session);
+    host.stop();
+
+    let mut daemon = DaemonProcess::start(&home.place, None);
+    let mut client = connect(&home.place, "test");
+    let rename = Request::RenameThread {
+        machine: client.welcome.node.clone(),
+        thread: session.clone(),
+        title: "it has a worker again".to_owned(),
+    };
+    client.request::<Value>(&rename).unwrap();
+    drop(client);
+    daemon.kill();
+
+    let host = Host::start(&home.place);
+    host.wait_idle(&session);
     host.stop();
 }
 

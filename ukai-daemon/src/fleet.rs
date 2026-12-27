@@ -2,7 +2,6 @@
 //! what it is asked about another machine's thread it passes on.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io,
     mem::discriminant,
@@ -79,20 +78,6 @@ pub(crate) struct Fleet {
 struct Snapshot {
     threads: Vec<ThreadInfo>,
     missing: Vec<String>,
-}
-
-/// Which folders are there. Each is looked at once, so that a project and its threads do not
-/// disagree about one that goes meanwhile.
-#[derive(Default)]
-struct Folders(RefCell<BTreeMap<PathBuf, bool>>);
-
-impl Folders {
-    fn has(&self, folder: &Path) -> bool {
-        let mut seen = self.0.borrow_mut();
-        *seen
-            .entry(folder.to_owned())
-            .or_insert_with(|| folder.is_dir())
-    }
 }
 
 pub(crate) struct Parts {
@@ -231,9 +216,7 @@ impl Fleet {
 
     /// Tells everybody about this machine's threads if something is new.
     async fn publish(&self) {
-        let (state, threads) = (Arc::clone(&self.state), self.threads.clone());
-        let (starter, store) = (Arc::clone(&self.starter), Arc::clone(&self.store));
-        let now = smol::unblock(move || snapshot(&state, &threads, &starter, &*store)).await;
+        let now = self.snapshot().await;
         let (before, now) = {
             let mut local = self.local.lock_unpoisoned();
             if **local == now {
@@ -368,28 +351,60 @@ impl Fleet {
         gone.or(tell).await
     }
 
-    /// Every thread that is known, the newest first.
-    pub(crate) fn list(&self) -> Vec<ThreadInfo> {
-        let here = snapshot(&self.state, &self.threads, &self.starter, &*self.store);
-        self.with_others(here.threads)
+    async fn snapshot(&self) -> Snapshot {
+        // Each folder is looked at once, so that a project and its threads do not disagree about one
+        // that goes meanwhile.
+        let gone = self.threads.folders().gone(self.folders()).await;
+        let store = Arc::clone(&self.store);
+        let mut stored = smol::unblock(move || titles(&*store)).await;
+        // From here on nothing waits, so whoever is done last knows the threads as they are now.
+        let threads = threads_here(&self.state, &self.threads, &self.starter, |thread| {
+            let (project, cwd) = (thread.project.as_deref(), Path::new(&thread.cwd));
+            let (title, updated_at) = stored.remove(&thread.session_id).unwrap_or_default();
+            Stored {
+                title,
+                updated_at,
+                folder_missing: projects::has_no_folder(&self.state, project, cwd, &gone),
+            }
+        });
+        Snapshot {
+            threads,
+            missing: projects::missing_here(&self.state, &gone),
+        }
     }
 
-    /// As [`Self::list`], from memory only: titles are those from the last change.
+    /// Where the threads of this machine work, and its projects are.
+    fn folders(&self) -> BTreeSet<PathBuf> {
+        let threads = self.threads.list().into_iter();
+        let places = projects::places_here(&self.state).into_iter();
+        threads
+            .map(|thread| thread.cwd.into())
+            .chain(places.map(|(_, path)| path))
+            .collect()
+    }
+
+    /// Every thread that is known, the newest first.
+    pub(crate) async fn list(&self) -> Vec<ThreadInfo> {
+        self.with_others(self.snapshot().await.threads)
+    }
+
+    /// As [`Self::list`], from memory only: titles and folders are as at the last change.
     pub(crate) fn known(&self) -> Vec<ThreadInfo> {
-        let told = Arc::clone(&self.local.lock_unpoisoned());
-        let told = told.threads.iter();
-        let titles = told
-            .map(|thread| {
-                let stored = (thread.title.clone(), thread.updated_at);
-                (thread.id.clone(), stored)
+        let last = Arc::clone(&self.local.lock_unpoisoned());
+        let known = |thread: &threads::ThreadInfo| {
+            let mut last = last.threads.iter();
+            let last = last.find(|last| last.id == thread.session_id);
+            last.map_or_else(Stored::default, |last| Stored {
+                title: last.title.clone(),
+                updated_at: last.updated_at,
+                folder_missing: last.folder_missing,
             })
-            .collect();
+        };
         self.with_others(threads_here(
             &self.state,
             &self.threads,
             &self.starter,
-            &Folders::default(),
-            titles,
+            known,
         ))
     }
 
@@ -423,7 +438,10 @@ impl Fleet {
     }
 
     /// The machines on which the folder of a project is gone.
-    pub(crate) fn missing(&self) -> BTreeMap<String, Vec<String>> {
+    pub(crate) async fn missing(&self) -> BTreeMap<String, Vec<String>> {
+        let places = projects::places_here(&self.state).into_iter();
+        let places = places.map(|(_, path)| path).collect();
+        let gone = self.threads.folders().gone(places).await;
         let mut missing = BTreeMap::<String, Vec<String>>::new();
         let mut add = |machine: NodeId, projects: &[String]| {
             for project in projects {
@@ -431,10 +449,7 @@ impl Fleet {
                 machines.push(machine.to_string());
             }
         };
-        add(
-            self.state.node,
-            &missing_here(&self.state, &Folders::default()),
-        );
+        add(self.state.node, &projects::missing_here(&self.state, &gone));
         for (node, snapshot) in &*self.remote.lock_unpoisoned() {
             if self.mesh.is_online(*node) {
                 add(*node, &snapshot.missing);
@@ -473,7 +488,9 @@ impl Fleet {
                 written(smol::unblock(move || copies.plan(&project, from)).await?)
             }
             Errand::Remove { project, path } => {
-                if self.state.is_made_folder(&path).map_err(failed)? {
+                let (state, folder) = (Arc::clone(&self.state), path.clone());
+                let is_made = smol::unblock(move || state.is_made_folder(&folder)).await;
+                if is_made.map_err(failed)? {
                     self.check_unused(&path)?;
                 }
                 written(smol::unblock(move || copies.remove(&project, &path)).await?)
@@ -841,36 +858,39 @@ fn named<'a>(
     }
 }
 
-fn snapshot(state: &State, threads: &Threads, starter: &Starter, store: &dyn Store) -> Snapshot {
+/// The titles of threads and when they changed, by thread. Blocks on the disk.
+fn titles(store: &dyn Store) -> BTreeMap<String, (String, u64)> {
     let stored = store.list(&ListFilter::default()).unwrap_or_else(|error| {
         tracing::warn!(%error, "titles of threads not read");
         Vec::new()
     });
-    let stored = stored
+    stored
         .into_iter()
         .map(|summary| (summary.id.to_string(), (summary.title, summary.updated_at)))
-        .collect();
-    let folders = Folders::default();
-    // First, as a thread may work further down in a folder that goes meanwhile.
-    let missing = missing_here(state, &folders);
-    Snapshot {
-        threads: threads_here(state, threads, starter, &folders, stored),
-        missing,
-    }
+        .collect()
 }
 
-/// `stored` has the titles and when they changed, by thread.
+/// What the disk says of a thread.
+#[derive(Default)]
+struct Stored {
+    title: String,
+    updated_at: u64,
+    folder_missing: bool,
+}
+
 fn threads_here(
     state: &State,
     threads: &Threads,
     starter: &Starter,
-    folders: &Folders,
-    mut stored: BTreeMap<String, (String, u64)>,
+    mut stored: impl FnMut(&threads::ThreadInfo) -> Stored,
 ) -> Vec<ThreadInfo> {
     let here = state.node.to_string();
     let running = threads.list().into_iter().map(|info| {
-        let (project, cwd) = (info.project.as_deref(), Path::new(&info.cwd));
-        let folder = projects::folder_of_thread(state, project, cwd, |folder| folders.has(folder));
+        let Stored {
+            title,
+            updated_at,
+            folder_missing,
+        } = stored(&info);
         let threads::ThreadInfo {
             session_id,
             project,
@@ -892,7 +912,6 @@ fn threads_here(
                 None => ThreadState::Idle,
             },
         };
-        let (title, updated_at) = stored.remove(&session_id).unwrap_or_default();
         ThreadInfo {
             id: session_id,
             machine: here.clone(),
@@ -904,7 +923,7 @@ fn threads_here(
             attached: attached as u64,
             jobs: jobs as u64,
             online: true,
-            folder_missing: folder.is_none(),
+            folder_missing,
         }
     });
     let mut all: Vec<ThreadInfo> = running.collect();
@@ -933,36 +952,12 @@ fn threads_here(
     all
 }
 
-/// Projects that should have a folder on this machine and do not.
-fn missing_here(state: &State, folders: &Folders) -> Vec<String> {
-    let here = state.node.to_string();
-    let gone = |place: &ukai_protocol::Place| {
-        place.machine == here && !folders.has(Path::new(&place.path))
-    };
-    projects::list(state)
-        .into_iter()
-        .filter(|project| {
-            let copies = project.copies.iter().map(|copy| &copy.place);
-            copies.chain([&project.primary]).any(gone)
-        })
-        .map(|project| project.id)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::{fs, slice};
-
     use test_case::test_case;
     use ukai_protocol::Ask::{Permission, Question};
-    use ukai_store::UkaiStore;
 
-    use super::{
-        Folders, Happening, Snapshot, State, ThreadInfo, ThreadState, missed, missing_here,
-        projects,
-    };
+    use super::{Happening, Snapshot, ThreadInfo, ThreadState, missed};
 
     const PERMISSION: ThreadState = ThreadState::Waiting { on: Permission };
     const QUESTION: ThreadState = ThreadState::Waiting { on: Question };
@@ -985,30 +980,6 @@ mod tests {
             threads: threads.collect(),
             missing: Vec::new(),
         }
-    }
-
-    #[test]
-    fn a_folder_that_goes_meanwhile_is_there_for_the_whole_snapshot() {
-        let root = tempfile::tempdir().unwrap();
-        let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
-        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
-        let folder = root.path().join("app");
-        fs::create_dir(&folder).unwrap();
-        let project = projects::add(&state, &folder, None).unwrap();
-        let folder = PathBuf::from(&project.primary.path);
-
-        let folders = Folders::default();
-        assert!(missing_here(&state, &folders).is_empty());
-        fs::remove_dir(&folder).unwrap();
-        let of_thread = |folders: &Folders| {
-            let id = Some(project.id.as_str());
-            projects::folder_of_thread(&state, id, &folder, |folder| folders.has(folder))
-        };
-        assert_eq!(of_thread(&folders), Some(folder.clone()));
-
-        let next = Folders::default();
-        assert_eq!(missing_here(&state, &next), slice::from_ref(&project.id));
-        assert_eq!(of_thread(&next), None);
     }
 
     #[test_case(Some(ThreadState::Working), ThreadState::Idle => Some(Happening::Finished))]

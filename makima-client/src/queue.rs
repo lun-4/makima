@@ -397,18 +397,27 @@ impl Queue {
         }
     }
 
-    /// The texts that [`Self::lost`] would give back now, each with its agent.
-    pub(crate) fn unsettled(&self) -> impl Iterator<Item = (&str, &str)> {
+    /// What [`Self::lost`] would give back now: the agent and the text of each, and whether the
+    /// message has pictures.
+    pub(crate) fn unsettled(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        fn of<'a>(agent: &'a str, message: &'a Message) -> (&'a str, &'a str, bool) {
+            (agent, &message.text, !message.pictures.is_empty())
+        }
         let removing = self.removing.iter().flat_map(|taking| {
-            let all = taking.all.iter().filter_map(|removing| match removing {
-                Removing::Asked { waiting, .. } => Some(waiting.text.as_str()),
-                Removing::Removed(message) => Some(message.text.as_str()),
-                Removing::Gone => None,
-            });
-            all.map(|text| (taking.agent.as_str(), text))
+            let agent = taking.agent.as_str();
+            taking
+                .all
+                .iter()
+                .filter_map(move |removing| match removing {
+                    Removing::Asked { waiting, .. } => {
+                        Some((agent, waiting.text.as_str(), waiting.pictures > 0))
+                    }
+                    Removing::Removed(message) => Some(of(agent, message)),
+                    Removing::Gone => None,
+                })
         });
         let sent = self.sent.values().filter(|sent| !sent.is_confirmed);
-        removing.chain(sent.map(|sent| (sent.agent.as_str(), sent.message.text.as_str())))
+        removing.chain(sent.map(|sent| of(&sent.agent, &sent.message)))
     }
 
     /// Whether nothing would be missed if the link ended now.
@@ -589,7 +598,8 @@ mod tests {
     fn a_lost_link_gives_back_all_but_what_went_in(gone: i64, text: &str, lacks_pictures: bool) {
         let mut queue = removing();
         queue.removed(gone, None);
-        assert_eq!(queue.unsettled().collect::<Vec<_>>(), [(ROOT, text)]);
+        let unsettled: Vec<_> = queue.unsettled().collect();
+        assert_eq!(unsettled, [(ROOT, text, lacks_pictures)]);
         let expected = Returned {
             messages: vec![(ROOT.to_owned(), message(text))],
             // The worker did not say whether the other one is out of the queue.
@@ -615,8 +625,8 @@ mod tests {
             queue.confirmed(1);
         }
         assert_eq!(queue.is_settled(), is_confirmed);
-        let unsettled = queue.unsettled().map(|(_, text)| text);
-        assert_eq!(unsettled.collect::<Vec<_>>(), expected);
+        let unsettled: Vec<&str> = queue.unsettled().map(|(_, text, _)| text).collect();
+        assert_eq!(unsettled, expected);
         let expected = Returned {
             messages: expected
                 .iter()

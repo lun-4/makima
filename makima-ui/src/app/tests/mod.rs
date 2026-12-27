@@ -2801,6 +2801,7 @@ impl App {
             }
             SessionNews::Agent(envelope) => actions.extend(self.update(Msg::Agent(envelope))),
             SessionNews::Dropped(prompt) => self.take_back_dropped(prompt),
+            SessionNews::Root(event) => self.handle_actor_event(*event),
             SessionNews::Resumed(running) => self.resume_session(*running),
             SessionNews::Ask(news) => actions.extend(self.update(Msg::Ask(news))),
             SessionNews::Approval(news) => panic!("only the event loop approves plans: {news:?}"),

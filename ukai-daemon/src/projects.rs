@@ -1,17 +1,18 @@
 //! Project records: which folder on which machine is a project's primary, and where its copies are.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures_lite::FutureExt;
 use makima_storage::paths::{canonicalize_clean, normalize_path};
 use makima_store_remote::protocol::generate_token;
-use smol::Timer;
 use thiserror::Error;
 use ukai_directory::{Body, Copy, Directory, Key, Location, NodeId, Project};
 use ukai_plugins::contracts::PROJECT_PREFIX;
 use ukai_protocol::{CopyInfo, Place, ProjectInfo};
 
+use crate::folders::{Folders, Looks, NotKnown};
 use crate::state::{State, StateError};
 
 const PROJECT_ID_CHARS: usize = 12;
@@ -19,8 +20,6 @@ const SHORT_ID_CHARS: usize = 8;
 /// File systems allow 255 for a whole name.
 const MAX_NAME_BYTES: usize = 100;
 /// How long the folders of projects are looked at.
-/// The folder itself, and then every project.
-const LOOKS: usize = 2;
 const LOOK_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error)]
@@ -141,19 +140,30 @@ pub(crate) fn at(state: &State, path: &str) -> Option<ProjectInfo> {
 /// The project that a folder of this machine is in. Of several, the innermost.
 ///
 /// A folder on a drive that hangs never answers, and somebody may wait who has given a lease away.
-/// So after [`LOOK_LIMIT`] what is known by then counts: first the paths as they are written, then
-/// with the links in `folder` followed, and then with those in the paths of the projects too, which
-/// had none when they were added. Fails when not even the links in `folder` were followed.
-pub(crate) async fn around(state: &State, folder: &Path) -> Result<Option<String>, NoAnswer> {
-    around_by(state, folder, canonicalize_clean)
-        .await
-        .of(folder)
+/// So after [`LOOK_LIMIT`] what is known by then counts: the paths as they are written, and of those
+/// that answered also where their links lead. The ones of projects had none when they were added.
+/// Fails when the links in `folder` itself were not followed.
+pub(crate) async fn around(
+    state: &State,
+    links: &Arc<Looks<PathBuf>>,
+    folder: &Path,
+) -> Result<Option<String>, NoAnswer> {
+    let around = look_around(state, links, folder).await;
+    match around.is_found {
+        true => Ok(around.project),
+        false => Err(NoAnswer(folder.to_owned())),
+    }
 }
 
 /// Whether a thread of `project` may work in `folder`: no other project is around it. Says no as well
 /// when that is not known in time.
-pub(crate) async fn has(state: &State, project: &str, folder: &Path) -> bool {
-    let around = around_by(state, folder, canonicalize_clean).await;
+pub(crate) async fn has(
+    state: &State,
+    links: &Arc<Looks<PathBuf>>,
+    project: &str,
+    folder: &Path,
+) -> bool {
+    let around = look_around(state, links, folder).await;
     around.is_sure && around.project.as_deref() == Some(project)
 }
 
@@ -165,20 +175,7 @@ struct Around {
     is_sure: bool,
 }
 
-impl Around {
-    fn of(self, folder: &Path) -> Result<Option<String>, NoAnswer> {
-        match self.is_found {
-            true => Ok(self.project),
-            false => Err(NoAnswer(folder.to_owned())),
-        }
-    }
-}
-
-async fn around_by(
-    state: &State,
-    folder: &Path,
-    resolve: impl Fn(&Path) -> PathBuf + Send + 'static,
-) -> Around {
+async fn look_around(state: &State, links: &Arc<Looks<PathBuf>>, folder: &Path) -> Around {
     let mut places = places_here(state);
     if places.is_empty() {
         return Around {
@@ -187,40 +184,26 @@ async fn around_by(
             is_sure: true,
         };
     }
-    let mut project = innermost(&places, &normalize_path(folder));
-    let folder = folder.to_owned();
-    let (tell, news) = flume::unbounded();
-    smol::unblock(move || {
-        let folder = resolve(&folder);
-        let _ = tell.send(innermost(&places, &folder));
-        let resolved = places.iter().map(|(id, path)| (id.clone(), resolve(path)));
-        let resolved: Vec<_> = resolved.collect();
-        places.extend(resolved);
-        let _ = tell.send(innermost(&places, &folder));
-    })
-    .detach();
-    let mut limit = Timer::after(LOOK_LIMIT);
-    let mut looks = 0;
-    loop {
-        let next = async { news.recv_async().await.ok() };
-        let late = async {
-            (&mut limit).await;
-            tracing::warn!("a folder of a project does not answer");
-            None
-        };
-        let Some(found) = next.or(late).await else {
-            return Around {
-                project,
-                is_found: looks > 0,
-                is_sure: looks == LOOKS,
-            };
-        };
-        project = found;
-        looks += 1;
+    let written = places.iter().map(|(_, path)| path.clone());
+    let asked: BTreeSet<PathBuf> = written.chain([folder.to_owned()]).collect();
+    let count = asked.len();
+    let real = links.at(asked, LOOK_LIMIT).await;
+    let resolved = places
+        .iter()
+        .filter_map(|(id, path)| Some((id.clone(), real.get(path)?.clone())));
+    let resolved: Vec<_> = resolved.collect();
+    places.extend(resolved);
+    let found = real.get(folder);
+    let as_written = normalize_path(folder);
+    Around {
+        project: innermost(&places, found.unwrap_or(&as_written)),
+        is_found: found.is_some(),
+        is_sure: real.len() == count,
     }
 }
 
-fn places_here(state: &State) -> Vec<(String, PathBuf)> {
+/// Every folder that a project has on this machine, with the project.
+pub(crate) fn places_here(state: &State) -> Vec<(String, PathBuf)> {
     let here = state.node.to_string();
     let places = list(state).into_iter().flat_map(|project| {
         let copies = project.copies.into_iter().map(|copy| copy.place);
@@ -277,17 +260,40 @@ pub(crate) fn folder_here(state: &State, id: &str) -> Option<PathBuf> {
 }
 
 /// Where a thread works: the folder it began in or, once that is gone, the one its project has by
-/// now. `None` when neither `is_there`.
-pub(crate) fn folder_of_thread(
+/// now. `None` when neither is there. As long as it is not known whether one is gone, no other takes
+/// its place.
+pub(crate) async fn folder_of_thread(
+    state: &State,
+    folders: &Folders,
+    project: Option<&str>,
+    cwd: &Path,
+) -> Result<Option<PathBuf>, NotKnown> {
+    if folders.has(cwd).await? {
+        return Ok(Some(cwd.to_owned()));
+    }
+    let Some(folder) = project.and_then(|project| folder_here(state, project)) else {
+        return Ok(None);
+    };
+    Ok(folders.has(&folder).await?.then_some(folder))
+}
+
+/// Whether [`folder_of_thread`] has none, if the `gone` folders are.
+pub(crate) fn has_no_folder(
     state: &State,
     project: Option<&str>,
     cwd: &Path,
-    is_there: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    if is_there(cwd) {
-        return Some(cwd.to_owned());
-    }
-    folder_here(state, project?).filter(|folder| is_there(folder))
+    gone: &BTreeSet<PathBuf>,
+) -> bool {
+    let of_project = || project.and_then(|project| folder_here(state, project));
+    gone.contains(cwd) && of_project().is_none_or(|folder| gone.contains(&folder))
+}
+
+/// Projects that should have a folder on this machine and do not, if the `gone` folders are.
+pub(crate) fn missing_here(state: &State, gone: &BTreeSet<PathBuf>) -> Vec<String> {
+    let places = places_here(state).into_iter();
+    let missing = places.filter(|(_, path)| gone.contains(path));
+    let missing: BTreeSet<String> = missing.map(|(id, _)| id).collect();
+    missing.into_iter().collect()
 }
 
 /// What a copy's folder is called: readable, unique, and one plain path component whatever the
@@ -408,6 +414,7 @@ mod tests {
     use ukai_store::UkaiStore;
 
     use super::*;
+    use crate::folders::{is_there, tests::hanging};
 
     const LAPTOP: NodeId = NodeId::from_bytes([7; 32]);
 
@@ -419,7 +426,7 @@ mod tests {
     fn a_folder_the_user_added_never_becomes_ukais_by_swapping() {
         let root = tempfile::tempdir().unwrap();
         let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
-        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
+        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
         let folder = root.path().join("app");
         std::fs::create_dir(&folder).unwrap();
         let project = add(&state, &folder, None).unwrap();
@@ -477,7 +484,7 @@ mod tests {
     fn a_folder_belongs_to_the_innermost_project_around_it(folder: &str, expected: Option<&str>) {
         let root = tempfile::tempdir().unwrap();
         let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
-        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
+        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
         let at = |folder: &str| {
             let path = root.path().join(folder);
             std::fs::create_dir_all(&path).unwrap();
@@ -509,7 +516,8 @@ mod tests {
             id if id == lib.id => "lib",
             _ => "elsewhere",
         };
-        let found = smol::block_on(around(&state, &at(folder))).unwrap();
+        let links = Looks::new(canonicalize_clean);
+        let found = smol::block_on(around(&state, &links, &at(folder))).unwrap();
         assert_eq!(found.map(name), expected);
     }
 
@@ -518,23 +526,18 @@ mod tests {
     fn a_project_that_hangs_does_not_keep_the_others() {
         let root = tempfile::tempdir().unwrap();
         let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
-        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
+        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
         let folders = ["app", "away"].map(|name| root.path().join(name));
         let [app, _] = folders.each_ref().map(|folder| {
             std::fs::create_dir(folder).unwrap();
             add(&state, folder, None).unwrap()
         });
         let away = canonicalize_clean(&folders[1]);
-        let (answers, server) = flume::bounded::<()>(0);
-        let resolve = move |path: &Path| {
-            if path == away {
-                let _ = server.recv();
-            }
-            canonicalize_clean(path)
-        };
-        let found = smol::block_on(around_by(&state, &folders[0], resolve));
+        let (server, resolve) = hanging(away, canonicalize_clean);
+        let links = Looks::new(resolve);
+        let found = smol::block_on(look_around(&state, &links, &folders[0]));
         assert_eq!((found.project, found.is_sure), (Some(app.id), false));
-        drop(answers);
+        drop(server);
     }
 
     /// Without its sandbox, its thread could do more than the user allowed.
@@ -542,19 +545,52 @@ mod tests {
     fn a_folder_that_hangs_is_not_taken_for_one_without_a_project() {
         let root = tempfile::tempdir().unwrap();
         let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
-        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
+        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
         let app = root.path().join("app");
         std::fs::create_dir(&app).unwrap();
         add(&state, &app, None).unwrap();
         let link = root.path().join("link");
-        let (answers, server) = flume::bounded::<()>(0);
-        let resolve = move |_: &Path| {
-            let _ = server.recv();
-            app.clone()
-        };
-        let found = smol::block_on(around_by(&state, &link, resolve)).of(&link);
+        let (server, resolve) = hanging(link.clone(), move |_| app.clone());
+        let links = Looks::new(resolve);
+        let found = smol::block_on(around(&state, &links, &link));
         assert_eq!(found.unwrap_err().to_string(), NoAnswer(link).to_string());
-        drop(answers);
+        drop(server);
+    }
+
+    /// The other one may be an old copy, and a thread that is said to have none can only be read.
+    #[test]
+    fn a_thread_does_not_leave_a_folder_that_hangs() {
+        let root = tempfile::tempdir().unwrap();
+        let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
+        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
+        let folder = root.path().join("app");
+        std::fs::create_dir(&folder).unwrap();
+        let app = add(&state, &folder, None).unwrap();
+        let primary = PathBuf::from(&app.primary.path);
+        let away = root.path().join("away");
+        let project = Some(app.id.as_str());
+
+        let broken = away.clone();
+        let folders = Folders::new(Arc::new(move |folder: &Path| match folder == broken {
+            true => Err(std::io::ErrorKind::TimedOut.into()),
+            false => is_there(folder),
+        }));
+        let at = |cwd: &Path| smol::block_on(folder_of_thread(&state, &folders, project, cwd));
+        assert!(at(&away).is_err());
+        assert_eq!(
+            at(&root.path().join("gone")).unwrap(),
+            Some(primary.clone())
+        );
+
+        let gone = |all: &[&PathBuf]| {
+            let gone: BTreeSet<PathBuf> = all.iter().map(|path| (*path).clone()).collect();
+            let missing = !missing_here(&state, &gone).is_empty();
+            (missing, has_no_folder(&state, project, &away, &gone))
+        };
+        assert_eq!(gone(&[]), (false, false));
+        assert_eq!(gone(&[&away]), (false, false));
+        assert_eq!(gone(&[&primary]), (true, false));
+        assert_eq!(gone(&[&away, &primary]), (true, true));
     }
 
     /// The folder of the project moved, and a link took its place.
@@ -563,13 +599,14 @@ mod tests {
     fn a_folder_behind_a_new_link_is_still_in_its_project() {
         let root = tempfile::tempdir().unwrap();
         let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
-        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
+        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
         let (before, now) = (root.path().join("app"), root.path().join("moved"));
         std::fs::create_dir(&before).unwrap();
         let app = add(&state, &before, None).unwrap();
         std::fs::rename(&before, &now).unwrap();
         std::os::unix::fs::symlink(&now, &before).unwrap();
-        let found = smol::block_on(around(&state, &now)).unwrap();
+        let links = Looks::new(canonicalize_clean);
+        let found = smol::block_on(around(&state, &links, &now)).unwrap();
         assert_eq!(found, Some(app.id));
     }
 

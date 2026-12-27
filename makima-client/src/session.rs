@@ -408,10 +408,11 @@ impl Session {
         self.dialogs.is_logging_in()
     }
 
-    /// The texts that no worker confirmed yet, by agent as in [`Composer::take_drafts`].
-    pub fn unsettled(&self) -> impl Iterator<Item = (&str, &str)> {
+    /// What no worker confirmed yet: the agent as in [`Composer::take_drafts`], the text, and whether
+    /// the message has pictures.
+    pub fn unsettled(&self) -> impl Iterator<Item = (&str, &str, bool)> {
         let unsettled = self.queue.unsettled();
-        unsettled.map(|(agent, text)| (self.draft_of(agent), text))
+        unsettled.map(|(agent, text, has_pictures)| (self.draft_of(agent), text, has_pictures))
     }
 
     /// The agent on screen, once one is known.

@@ -534,7 +534,7 @@ case("click_opens_the_session_under_the_pointer", function()
 end)
 
 local function thread(overrides)
-  local s = stored_row({ status = "idle", machine = "c1fd", machine_name = "desk" })
+  local s = stored_row({ status = "idle", place = "desk" })
   for k, v in pairs(overrides) do
     s[k] = v
   end
@@ -554,12 +554,11 @@ case("in_ukai_the_list_has_every_thread_and_says_where_it_is", function()
       thread({
         id = "two",
         title = "second",
-        machine_name = "attic",
-        project_name = "web",
+        place = "web · attic",
         status = "needs_input",
         updated_at = NOW - 1,
       }),
-      thread({ id = "three", title = "third", machine_name = "attic", updated_at = NOW - 2 }),
+      thread({ id = "three", title = "third", place = "attic", updated_at = NOW - 2 }),
     },
   }
   local seen

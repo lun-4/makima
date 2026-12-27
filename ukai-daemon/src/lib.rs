@@ -6,6 +6,7 @@ mod asks;
 mod channel;
 mod copies;
 mod fleet;
+mod folders;
 mod launch;
 mod mesh;
 mod plugins;
@@ -21,6 +22,7 @@ mod worker;
 
 pub use self::{
     copies::{CopyError, LOST_CONTACT},
+    folders::{IsThere, NotKnown, is_there},
     launch::{
         Access, LaunchRequest, LaunchSpec, Mount, NativeSpawner, NetworkAccess, Spawner, SpecError,
     },

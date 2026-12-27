@@ -54,10 +54,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
-    Access, Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, Mount,
-    NO_PROVIDER, NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE,
+    Access, Attachment, Daemon, IDLE_LIMIT, IsThere, LaunchRequest, LaunchSpec, MODELS_LIFETIME,
+    Mount, NO_PROVIDER, NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE,
     PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web,
-    WorkerOptions,
+    WorkerOptions, is_there,
 };
 use ukai_store::UkaiStore;
 
@@ -520,6 +520,8 @@ struct Pace {
     patience: Duration,
     /// How often the daemon looks after its workers.
     idle_poll: Duration,
+    /// How it looks for folders.
+    is_there: IsThere,
 }
 
 impl Default for Pace {
@@ -527,6 +529,7 @@ impl Default for Pace {
         Self {
             patience: PATIENCE,
             idle_poll: OFTEN,
+            is_there: Arc::new(is_there),
         }
     }
 }
@@ -621,6 +624,7 @@ impl Host {
                     env: place.env(),
                     network,
                 }),
+                is_there: pace.is_there,
                 idle_poll: pace.idle_poll,
                 patience: pace.patience,
             },

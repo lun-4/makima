@@ -11,7 +11,7 @@
 //! since. All of it works without a link too, and outlives the session that it is for. Whoever holds
 //! it keeps the [drafts](Composer::take_drafts).
 
-use std::{collections::BTreeMap, iter, mem};
+use std::mem;
 
 use crate::{
     action::Written,
@@ -73,6 +73,8 @@ struct Recalled {
 /// What the user writes to one agent.
 #[derive(Default)]
 struct Input {
+    /// As in [`MAIN`].
+    agent: String,
     writing: Writing,
     /// Whoever keeps the draft does not know it yet.
     is_unkept: bool,
@@ -84,11 +86,10 @@ struct Input {
 
 /// Where the user writes to a session.
 pub struct Composer {
-    /// The agent on screen, as in [`MAIN`].
-    agent: String,
-    front: Input,
-    /// Those of the other agents that somebody wrote to.
-    others: BTreeMap<String, Input>,
+    /// Those of the main agent and of the others that somebody wrote to.
+    inputs: Vec<Input>,
+    /// The place of the one for the agent on screen.
+    front: usize,
     returned: u32,
     /// The oldest first.
     history: Vec<String>,
@@ -97,8 +98,11 @@ pub struct Composer {
 }
 
 impl Input {
-    fn with(text: &str) -> Self {
-        let mut input = Self::default();
+    fn new(agent: &str, text: &str) -> Self {
+        let mut input = Self {
+            agent: agent.to_owned(),
+            ..Self::default()
+        };
         input.writing.change(text.to_owned(), text.len());
         input
     }
@@ -172,13 +176,16 @@ impl Composer {
     /// `kept` are the drafts that were kept, by agent.
     #[must_use]
     pub fn new<'a>(kept: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
-        let written = kept.map(|(agent, text)| (agent.to_owned(), Input::with(text)));
-        let mut others: BTreeMap<String, Input> = written.collect();
-        let front = others.remove(MAIN).unwrap_or_else(|| Input::with(""));
+        let mut inputs = vec![Input::new(MAIN, "")];
+        for (agent, text) in kept {
+            match agent {
+                MAIN => inputs[0] = Input::new(agent, text),
+                _ => inputs.push(Input::new(agent, text)),
+            }
+        }
         Self {
-            agent: MAIN.to_owned(),
-            front,
-            others,
+            inputs,
+            front: 0,
             returned: 0,
             history: Vec::new(),
             told: None,
@@ -187,71 +194,70 @@ impl Composer {
 
     /// The drafts that are others than before, by agent, to be kept.
     pub fn take_drafts(&mut self) -> impl Iterator<Item = (&str, &str)> {
-        let front = iter::once((&self.agent, &mut self.front));
-        let all = front.chain(&mut self.others);
-        all.filter_map(|(agent, input)| {
+        self.inputs.iter_mut().filter_map(|input| {
             let is_unkept = mem::take(&mut input.is_unkept);
-            is_unkept.then(|| (agent.as_str(), input.draft()))
+            is_unkept.then(|| (input.agent.as_str(), input.draft()))
         })
     }
 
+    fn front(&mut self) -> &mut Input {
+        &mut self.inputs[self.front]
+    }
+
     pub(crate) fn writing(&mut self) -> &mut Writing {
-        &mut self.front.writing
+        &mut self.front().writing
     }
 
     /// Brings the draft of this agent to the front. What was typed for the one before does not get
     /// into it: no draft had its revision.
     pub(crate) fn turn_to(&mut self, agent: &str) {
-        if self.agent == agent {
-            return;
+        let place = self.place(agent);
+        if place != self.front {
+            let revision = self.front().writing.field().revision;
+            self.front = place;
+            self.front().writing.supersede(revision);
         }
-        let next = self.others.remove(agent).unwrap_or_default();
-        let revision = self.front.writing.field().revision;
-        let before = mem::replace(&mut self.agent, agent.to_owned());
-        self.others
-            .insert(before, mem::replace(&mut self.front, next));
-        self.front.writing.supersede(revision);
     }
 
     /// On a new screen, which has nothing in its field yet.
     pub fn opens(&mut self) {
         self.told = None;
-        let text = self.front.writing.field().text.clone();
-        let caret = self.front.writing.caret();
-        self.front.writing.change(text, caret);
+        let writing = &mut self.front().writing;
+        let text = writing.field().text.clone();
+        let caret = writing.caret();
+        writing.change(text, caret);
     }
 
     /// Somebody else may have written the drafts, which `kept` finds by agent. What waits for its
     /// pictures stays as it is.
     pub fn follow<'a>(&mut self, kept: impl Iterator<Item = (&'a str, &'a str)>) {
-        let kept: BTreeMap<&str, &str> = kept.collect();
-        for agent in kept.keys().filter(|agent| **agent != self.agent) {
-            self.others.entry((*agent).to_owned()).or_default();
+        let kept: Vec<(&str, &str)> = kept.collect();
+        for (agent, _) in &kept {
+            self.place(agent);
         }
-        let front = iter::once((&self.agent, &mut self.front));
-        for (agent, input) in front.chain(&mut self.others) {
-            input.follow(kept.get(agent.as_str()).copied().unwrap_or_default());
+        for input in &mut self.inputs {
+            let text = kept.iter().find(|(agent, _)| *agent == input.agent);
+            input.follow(text.map_or("", |(_, text)| text));
         }
     }
 
-    fn inputs(&self) -> impl Iterator<Item = &Input> {
-        iter::once(&self.front).chain(self.others.values())
-    }
-
-    fn inputs_mut(&mut self) -> impl Iterator<Item = &mut Input> {
-        iter::once(&mut self.front).chain(self.others.values_mut())
+    /// Where the input for this agent is, which begins with that.
+    fn place(&mut self, agent: &str) -> usize {
+        let place = self.inputs.iter().position(|input| input.agent == agent);
+        place.unwrap_or_else(|| {
+            self.inputs.push(Input::new(agent, ""));
+            self.inputs.len() - 1
+        })
     }
 
     fn of(&mut self, agent: &str) -> &mut Input {
-        if self.agent == agent {
-            return &mut self.front;
-        }
-        self.others.entry(agent.to_owned()).or_default()
+        let place = self.place(agent);
+        &mut self.inputs[place]
     }
 
     /// The one that has this picture while it is read.
     fn that_reads(&mut self, id: u32) -> Option<&mut Input> {
-        let mut inputs = self.inputs_mut();
+        let mut inputs = self.inputs.iter_mut();
         inputs.find(|input| {
             input
                 .attachments
@@ -261,21 +267,24 @@ impl Composer {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.front.attachments.is_empty() && self.front.writing.field().text.is_empty()
+        let front = &self.inputs[self.front];
+        front.attachments.is_empty() && front.writing.field().text.is_empty()
     }
 
     /// Whether it has more than the texts, which are stored.
     pub fn has_pictures(&self) -> bool {
-        self.inputs().any(|input| !input.attachments.is_empty())
+        self.inputs
+            .iter()
+            .any(|input| !input.attachments.is_empty())
     }
 
     pub fn is_held(&self) -> bool {
-        self.inputs().any(|input| input.is_held)
+        self.inputs.iter().any(|input| input.is_held)
     }
 
     /// Whether it counts.
     pub(crate) fn write(&mut self, written: Written) -> bool {
-        let front = &mut self.front;
+        let front = self.front();
         let is_same = front.writing.field().text == written.text;
         let counts = front.writing.write(written);
         // Whoever only moves the caret still looks at an earlier message.
@@ -288,7 +297,7 @@ impl Composer {
 
     /// Whether there was such a choice.
     pub(crate) fn choose(&mut self, choice: u32) -> bool {
-        let front = &mut self.front;
+        let front = self.front();
         let has_changed = front.writing.take(choice);
         if has_changed {
             front.recalled = None;
@@ -301,7 +310,7 @@ impl Composer {
 
     /// What the user sent, on any client. It does not change under somebody who looks through it.
     pub(crate) fn remembers(&mut self, history: Vec<String>) {
-        if self.front.recalled.is_none() {
+        if self.front().recalled.is_none() {
             self.history = history;
         }
     }
@@ -319,7 +328,7 @@ impl Composer {
 
     /// Behind the newest one is what was written before.
     pub(crate) fn recall(&mut self, is_older: bool) {
-        let front = &mut self.front;
+        let front = &mut self.inputs[self.front];
         let newest = self.history.len();
         let at = front.recalled.as_ref().map_or(newest, |it| it.at);
         let next = if is_older {
@@ -345,11 +354,11 @@ impl Composer {
 
     /// The one at `at` of `listed`, as going back to it does. Whether there is one.
     pub(crate) fn recall_one(&mut self, listed: Vec<String>, at: usize) -> bool {
-        let does_take = at < listed.len() && !self.front.is_held;
+        let does_take = at < listed.len() && !self.front().is_held;
         if does_take {
-            let written = self.front.written();
+            let written = self.front().written();
             self.history = listed;
-            self.front.recalled = Some(Recalled {
+            self.front().recalled = Some(Recalled {
                 at: at + 1,
                 written,
             });
@@ -363,14 +372,14 @@ impl Composer {
     /// The shell reads it now. `picture` has no data yet.
     pub(crate) fn attach(&mut self, out: &mut Out, id: u32, picture: Picture, bytes: u64) {
         let name = &picture.name;
-        let problem = if self.front.is_held {
+        let problem = if self.front().is_held {
             STILL_HELD.to_owned()
         } else if !MEDIA_TYPES.contains(&picture.media_type.as_str()) {
             format!("{name} is no PNG, JPEG, GIF or WebP image")
         } else if bytes > MOST_BYTES {
             format!("{name} is larger than {} MB", MOST_BYTES >> 20)
         } else {
-            self.front.attachments.push(Attachment {
+            self.front().attachments.push(Attachment {
                 id,
                 picture,
                 is_read: false,
@@ -405,20 +414,20 @@ impl Composer {
 
     /// Once it is read.
     pub(crate) fn picture(&self, id: u32) -> Option<&Picture> {
-        let mut attachments = self.inputs().flat_map(|input| &input.attachments);
+        let mut attachments = self.inputs.iter().flat_map(|input| &input.attachments);
         let attachment = attachments.find(|it| it.id == id && it.is_read);
         attachment.map(|it| &it.picture)
     }
 
     pub(crate) fn detach(&mut self, id: u32) {
-        self.front.attachments.retain(|it| it.id != id);
+        self.front().attachments.retain(|it| it.id != id);
     }
 
     // Sending
 
     /// Gives the message for the agent on screen if it can go out now. `barred` is why nothing can.
     pub(crate) fn send(&mut self, out: &mut Out, barred: Option<&str>) -> Option<Message> {
-        let front = &mut self.front;
+        let front = self.front();
         let has_text = !front.writing.field().text.trim().is_empty();
         if front.is_held || !(has_text || !front.attachments.is_empty()) {
             return None;
@@ -436,14 +445,13 @@ impl Composer {
 
     /// An agent with a held message whose pictures are all read.
     pub(crate) fn due(&self) -> Option<String> {
-        let front = iter::once((&self.agent, &self.front));
-        let mut all = front.chain(&self.others);
-        let due = all.find(|(_, input)| input.is_held && input.is_read());
-        due.map(|(agent, _)| agent.clone())
+        let mut inputs = self.inputs.iter();
+        let due = inputs.find(|input| input.is_held && input.is_read());
+        due.map(|input| input.agent.clone())
     }
 
     pub(crate) fn unhold(&mut self) {
-        self.front.is_held = false;
+        self.front().is_held = false;
     }
 
     /// What waits for its pictures to go out to this agent stays in the field.
@@ -453,7 +461,7 @@ impl Composer {
 
     /// No message that waits for its pictures goes out.
     pub fn stays(&mut self, out: &mut Out, reason: &str) {
-        for input in self.inputs_mut().filter(|input| input.is_held) {
+        for input in self.inputs.iter_mut().filter(|input| input.is_held) {
             input.stays(out, reason);
         }
     }
@@ -464,7 +472,7 @@ impl Composer {
 
     /// Begins a mention of a file where the user writes.
     pub(crate) fn mention(&mut self) {
-        let front = &mut self.front;
+        let front = self.front();
         let mut text = front.writing.before().to_owned();
         let rest = front.writing.field().text[text.len()..].to_owned();
         if text.ends_with(|letter: char| !letter.is_whitespace()) {
@@ -516,7 +524,7 @@ impl Composer {
     }
 
     pub(crate) fn show(&mut self, parts: &mut Vec<SessionPart>) {
-        let front = &self.front;
+        let front = &self.inputs[self.front];
         let pictures = front.attachments.iter().map(|it| Attached {
             id: it.id,
             name: it.picture.name.clone(),
@@ -548,6 +556,8 @@ pub(crate) fn refuse_pictures(out: &mut Out) {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use test_case::test_case;
 
     use super::*;
@@ -573,7 +583,7 @@ mod tests {
 
     fn write(composer: &mut Composer, text: &str) {
         let written = Written {
-            revision: composer.front.writing.field().revision,
+            revision: composer.front().writing.field().revision,
             text: text.to_owned(),
             caret: u32::MAX,
         };
@@ -588,7 +598,7 @@ mod tests {
     }
 
     fn text(composer: &Composer) -> &str {
-        &composer.front.writing.field().text
+        &composer.inputs[composer.front].writing.field().text
     }
 
     fn follow(composer: &mut Composer, text: &str) {
@@ -641,9 +651,14 @@ mod tests {
         assert!(!composer.is_held());
         let expected = format!("{BACK}{BETWEEN}{TYPED}");
         assert_eq!(text(&composer), expected);
-        assert_eq!(composer.front.writing.caret(), expected.len());
+        assert_eq!(composer.front().writing.caret(), expected.len());
         assert_eq!(kept(&mut composer), expected);
-        let ids: Vec<u32> = composer.front.attachments.iter().map(|it| it.id).collect();
+        let ids: Vec<u32> = composer
+            .front()
+            .attachments
+            .iter()
+            .map(|it| it.id)
+            .collect();
         assert_eq!(ids, [FIRST_RETURNED, FIRST_RETURNED + 1, 1]);
     }
 
@@ -697,9 +712,9 @@ mod tests {
         assert_eq!(text(&composer), BACK);
         composer.recall(false);
         assert_eq!(text(&composer), "a");
-        let before = composer.front.writing.field().clone();
+        let before = composer.front().writing.field().clone();
         follow(&mut composer, "a");
-        assert_eq!(*composer.front.writing.field(), before);
+        assert_eq!(*composer.front().writing.field(), before);
         let mut out = Out::default();
         composer.attach(&mut out, 1, picture(PNG), 1);
         composer.send(&mut out, None);
@@ -736,7 +751,7 @@ mod tests {
     fn each_agent_has_a_draft_of_its_own() {
         let mut composer = Composer::new([(MAIN, "kept"), (CHILD, BACK)].into_iter());
         assert_eq!(text(&composer), "kept");
-        let before = composer.front.writing.field().revision;
+        let before = composer.front().writing.field().revision;
         composer.turn_to(CHILD);
         assert_eq!(text(&composer), BACK);
         let late = Written {
@@ -752,17 +767,15 @@ mod tests {
             .map(|(agent, text)| (agent.to_owned(), text.to_owned()))
             .collect();
         let refused = format!("refused{BETWEEN}kept");
-        let expected = [(CHILD, TYPED), (MAIN, &refused)];
+        let expected = [(MAIN, refused.as_str()), (CHILD, TYPED)];
         assert_eq!(
             kept,
             expected.map(|(agent, text)| (agent.to_owned(), text.to_owned()))
         );
-        assert!(composer.front.attachments.is_empty());
+        assert!(composer.front().attachments.is_empty());
         composer.turn_to(MAIN);
-        assert_eq!(
-            (text(&composer), composer.front.attachments.len()),
-            (&*refused, 1)
-        );
+        assert_eq!(text(&composer), refused);
+        assert_eq!(composer.front().attachments.len(), 1);
     }
 
     #[test]

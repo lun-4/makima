@@ -45,6 +45,7 @@ use ukai_store::OwnedSession;
 use crate::{
     activity::{Activity, Attached, CutOff},
     channel::{Incoming, Outgoing, Pipe},
+    folders::{Folders, IsThere, NotKnown},
     launch::{Access, LaunchRequest, Mount, Spawner, SpecError, check, mounts_for},
     plugins::{Plugins, Served},
     projects::{self, NoAnswer},
@@ -87,6 +88,8 @@ pub enum ThreadError {
     MissingFolder(PathBuf),
     #[error("{SHUTTING_DOWN}")]
     ShuttingDown,
+    #[error("{GIVEN_UP}")]
+    GivenUp,
     #[error("the thread was stopped, but its end was not saved: {0}")]
     NotSaved(String),
     #[error(
@@ -115,6 +118,8 @@ pub enum ThreadError {
     Spec { entry: String, error: SpecError },
     #[error(transparent)]
     Folder(#[from] NoAnswer),
+    #[error(transparent)]
+    FolderNotKnown(#[from] NotKnown),
     #[error(transparent)]
     Worker(#[from] WorkerError),
     #[error(transparent)]
@@ -149,6 +154,8 @@ pub struct WorkerOptions {
     pub env: BTreeMap<String, String>,
     /// The entry `spawner`, unless `ukai.luau` replaces it.
     pub spawner: Arc<dyn Spawner>,
+    /// How it looks for folders.
+    pub is_there: IsThere,
     /// How often idle workers are looked for.
     pub idle_poll: Duration,
     /// How long a worker may leave a simple request without an answer before it counts as stuck.
@@ -158,8 +165,10 @@ pub struct WorkerOptions {
 /// What somebody needs a worker for. Whichever it is, a turn that was given up after crashes is over.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Wish {
-    /// The thread goes on, with a message or with a turn that was cut off.
+    /// The thread goes on with a message.
     GoOn,
+    /// Nobody asks: a turn that was cut off goes on, unless that ends things again and again.
+    Continue,
     /// To look at the thread. Whoever looks hears why it rests.
     Look,
 }
@@ -232,6 +241,7 @@ struct Inner {
     changed: Arc<Event>,
     closing: AtomicBool,
     models: AsyncMutex<Option<Models>>,
+    folders: Folders,
 }
 
 /// Session and what happened in it.
@@ -343,6 +353,7 @@ impl Threads {
             (id, Arc::new(Thread::new(owned, Arc::new(activity))))
         });
         let threads = Mutex::new(threads.collect());
+        let folders = Folders::new(Arc::clone(&workers.is_there));
         Ok(Self(Arc::new(Inner {
             state,
             workers,
@@ -352,7 +363,12 @@ impl Threads {
             changed,
             closing: AtomicBool::new(false),
             models: AsyncMutex::default(),
+            folders,
         })))
+    }
+
+    pub(crate) fn folders(&self) -> &Folders {
+        &self.0.folders
     }
 
     /// Notified whenever [`Self::list`] may say something else.
@@ -407,6 +423,9 @@ impl Threads {
             cwd,
             model,
         } = new;
+        if !self.folders().has(&cwd).await? {
+            return Err(ThreadError::MissingFolder(cwd));
+        }
         let activity = self.activity();
         let worker = self
             .launch(
@@ -582,7 +601,8 @@ impl Threads {
             flags,
             first,
         } = given;
-        let project = projects::around(&self.0.state, Path::new(&cwd))
+        let links = self.folders().links();
+        let project = projects::around(&self.0.state, links, Path::new(&cwd))
             .await
             .map_err(ThreadError::from)?;
         let owned = OwnedSession {
@@ -820,20 +840,29 @@ impl Threads {
         if self.0.closing.load(Ordering::Acquire) {
             return Err(ThreadError::ShuttingDown);
         }
-        if !cwd.is_dir() {
-            return Err(ThreadError::MissingFolder(cwd.to_owned()));
-        }
-        let workers = &self.0.workers;
         let plugins = &self.0.plugins;
         let once = first.map_or(&[][..], |first| &first.flags);
         let flags = [flags, once].concat();
-        let request = launch_request(workers, cwd, session_id, project, &flags)?;
+        let session_id = session_id.map(str::to_owned);
+        let (threads, cwd) = (self.clone(), cwd.to_owned());
+        let project = project.map(str::to_owned);
+        let request = smol::unblock(move || {
+            launch_request(
+                &threads.0.workers,
+                cwd,
+                session_id.as_deref(),
+                project,
+                &flags,
+            )
+        });
+        let request = request.await?;
         let Served { entry, value: spec } = plugins
             .launch_spec(&request)
             .await
             .map_err(ThreadError::Spawner)?;
         check(&spec, &request, &plugins.allowed_launchers())
             .map_err(|error| ThreadError::Spec { entry, error })?;
+        let workers = &self.0.workers;
         Ok(Worker::launch(
             &spec,
             first.map(|first| &first.env),
@@ -882,7 +911,11 @@ impl Threads {
             last.stop().await;
         }
         self.count_crash(thread, wish == Wish::Look).await;
-        let resumed = self.resume(thread, wish, first).await;
+        let mut resumed = self.resume(thread, wish, first).await;
+        if wish != Wish::Continue && matches!(resumed, Err(ThreadError::GivenUp)) {
+            // That is on record, so now it opens with its turn over.
+            resumed = self.resume(thread, wish, first).await;
+        }
         *thread.failure.lock_unpoisoned() = resumed.as_ref().err().map(ToString::to_string);
         self.0.changed.notify(usize::MAX);
         resumed
@@ -903,8 +936,9 @@ impl Threads {
         let activity = Arc::clone(&thread.activity);
         let began_in = PathBuf::from(&owned.cwd);
         let project = owned.project.as_deref();
-        let folder = projects::folder_of_thread(&self.0.state, project, &began_in, Path::is_dir)
-            .ok_or_else(|| ThreadError::MissingFolder(began_in.clone()))?;
+        let folder =
+            projects::folder_of_thread(&self.0.state, self.folders(), project, &began_in).await?;
+        let folder = folder.ok_or_else(|| ThreadError::MissingFolder(began_in.clone()))?;
         let moved = folder != began_in;
         owned.cwd = folder.to_string_lossy().into_owned();
         let worker = self
@@ -945,10 +979,12 @@ impl Threads {
             worker.subscribe(&session_id).await?;
             if thread.activity.cut_off() == Some(CutOff::Daemon) {
                 // On record before it goes on, as it may be what ended the daemon.
-                if worker.has_interrupted_turn(&session_id).await? {
-                    self.may_go_on(thread).await;
-                }
+                let may_go_on = !worker.has_interrupted_turn(&session_id).await?
+                    || self.may_go_on(thread).await;
                 thread.activity.take_cut_off();
+                if !may_go_on {
+                    return Err(ThreadError::GivenUp);
+                }
             }
             worker.restored(&session_id)?;
             worker.activate(&session_id).await?;
@@ -963,7 +999,7 @@ impl Threads {
         };
         if let Err(error) = opened.await {
             // A crash, maybe of a turn that went on and was not known yet.
-            if !worker.is_running() {
+            if !worker.is_running() && !matches!(error, ThreadError::GivenUp) {
                 thread.activity.cuts_off(CutOff::Worker);
             }
             worker.stop().await;
@@ -1012,9 +1048,12 @@ impl Threads {
                 if self.count_crash(thread, true).await {
                     return;
                 }
-                let Err(error) = self.ensure(thread, &gate, Wish::GoOn).await else {
+                let Err(error) = self.ensure(thread, &gate, Wish::Continue).await else {
                     return;
                 };
+                if matches!(error, ThreadError::GivenUp) {
+                    return;
+                }
                 let session = thread.session_id();
                 tracing::error!(%error, session, "a thread was not continued");
                 if error.is_held_elsewhere() {
@@ -1042,7 +1081,7 @@ impl Threads {
         {
             return;
         }
-        let Err(error) = self.ensure(thread, &gate, Wish::GoOn).await else {
+        let Err(error) = self.ensure(thread, &gate, Wish::Continue).await else {
             return;
         };
         let session = thread.session_id();
@@ -1064,7 +1103,7 @@ impl Threads {
             return thread.owned.lock_unpoisoned().is_given_up;
         };
         // Only its worker knows whether it was in a turn, see `resume`.
-        if by == CutOff::Daemon && !self.was_cut_off_lately(thread) {
+        if by == CutOff::Daemon {
             return false;
         }
         thread.activity.take_cut_off();
@@ -1073,8 +1112,7 @@ impl Threads {
         }
         *thread.failure.lock_unpoisoned() = Some(GIVEN_UP.to_owned());
         self.0.changed.notify(usize::MAX);
-        // After the end of a daemon that would be a notice for every thread.
-        if tells && by == CutOff::Worker {
+        if tells {
             thread.activity.happened(Happening::Failed);
         }
         true
@@ -1245,11 +1283,12 @@ fn activity(state: &State, changed: &Arc<Event>, happened: &Happened) -> Activit
     })
 }
 
+/// Blocks on the disk.
 fn launch_request(
     workers: &WorkerOptions,
-    cwd: &Path,
+    cwd: PathBuf,
     session_id: Option<&str>,
-    project: Option<&str>,
+    project: Option<String>,
     flags: &[String],
 ) -> Result<LaunchRequest, ThreadError> {
     let store = format!("--storage-server={}", workers.store.url);
@@ -1268,13 +1307,13 @@ fn launch_request(
         mounts.push(Mount::new(offload, Access::Write));
     }
     // A worker that only lists models has no session, and works nowhere.
-    let (mounts, exposed) = mounts_for(&mounts, session_id.map(|_| cwd));
+    let (mounts, exposed) = mounts_for(&mounts, session_id.map(|_| cwd.as_path()));
     Ok(LaunchRequest {
         argv,
         program: workers.program_file.clone(),
         env: workers.env.clone(),
-        cwd: cwd.to_owned(),
-        project: project.map(str::to_owned),
+        cwd,
+        project,
         mounts,
         exposed,
     })

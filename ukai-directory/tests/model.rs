@@ -817,13 +817,27 @@ impl Group {
         let same = &self.members[by].directory;
         let mut entries: Vec<SignedEntry> = same.newer_than(&Vec::new());
         random.shuffle(&mut entries);
-        let mut other = Directory::new(self.ids[by]);
-        for entry in entries {
-            other.accept(entry).unwrap();
+        let mut one_by_one = Directory::new(self.ids[by]);
+        for entry in entries.clone() {
+            one_by_one.accept(entry).unwrap();
         }
-        assert!(other.trusted().eq(same.trusted()), "{:#?}", self.log);
-        assert!(other.revoked().eq(same.revoked()), "{:#?}", self.log);
-        assert!(other.live().eq(same.live()), "{:#?}", self.log);
+        let mut in_batches = Directory::new(self.ids[by]);
+        let mut rest = entries.as_slice();
+        while !rest.is_empty() {
+            let (batch, later) = rest.split_at(1 + random.below(rest.len()));
+            let news = in_batches.accept_all(batch.to_vec(), |error| panic!("{error}"));
+            assert_eq!(news, batch, "{:#?}", self.log);
+            rest = later;
+        }
+        for other in [one_by_one, in_batches] {
+            assert!(other.trusted().eq(same.trusted()), "{:#?}", self.log);
+            assert!(other.revoked().eq(same.revoked()), "{:#?}", self.log);
+            assert!(other.live().eq(same.live()), "{:#?}", self.log);
+            let phones = |of: &Directory| -> Vec<NodeId> {
+                of.trusted().filter(|node| of.is_phone(*node)).collect()
+            };
+            assert_eq!(phones(&other), phones(same), "{:#?}", self.log);
+        }
     }
 }
 

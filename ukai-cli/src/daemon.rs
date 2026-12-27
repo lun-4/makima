@@ -25,7 +25,7 @@ use tracing::error;
 use ukai_client::dirs;
 use ukai_daemon::{
     Access, Daemon, Mount, NativeSpawner, Network, Options, PATIENCE, PluginOptions, Relay, Web,
-    WorkerOptions,
+    WorkerOptions, is_there,
 };
 
 use crate::args::{DaemonArgs, WebAddress};
@@ -207,6 +207,7 @@ fn worker_options(state: &StateDir, serving: &Serving, config: &Path) -> Result<
         mounts,
         env: BTreeMap::new(),
         spawner: Arc::new(NativeSpawner),
+        is_there: Arc::new(is_there),
         idle_poll: IDLE_POLL,
         patience: PATIENCE,
     })

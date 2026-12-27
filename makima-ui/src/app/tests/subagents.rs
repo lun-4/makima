@@ -1,5 +1,6 @@
 use super::*;
 use crate::BUNDLE;
+use makima_agent::actor::{ActorEvent, ChildDelivery, DeliveryEvent, DeliveryStatus, TurnResult};
 use makima_agent::tools::TASK_SPAWN_TOOL_NAME;
 use makima_agent::{CallRef, SnapshotLine};
 use test_case::test_case;
@@ -176,6 +177,59 @@ fn subagent_post_lands_in_the_child_chat() {
     assert_ne!(chat_idx, 0);
     assert_last_is_post(&app.chats[chat_idx]);
     assert!(app.session_projection().posts.as_slice().is_empty());
+}
+
+/// The agent reads the result between two answers.
+#[test]
+fn a_result_of_a_child_stands_between_the_answers() {
+    const BEFORE: &str = "somebody looks";
+    const AFTER: &str = "so there is nothing";
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: BEFORE.into(),
+    }));
+    let outcome = TurnOutcome::completed(
+        AgentId::generate(),
+        TurnId::generate(),
+        Default::default(),
+        1,
+        DoneReason::EndTurn,
+    );
+    let result = TurnResult {
+        outcome,
+        text: "nothing there".into(),
+        output: Vec::new(),
+        provenance: Default::default(),
+        duration_ms: 0,
+        background_calls: Vec::new(),
+    };
+    app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
+        delivery: Arc::new(ChildDelivery {
+            label: Some("a scout".into()),
+            result,
+        }),
+        status: DeliveryStatus::Executed {
+            parent_turn_id: TurnId::generate(),
+        },
+    }));
+    app.update(agent_msg(AgentEvent::TextDelta { text: AFTER.into() }));
+    app.main_chat().flush();
+    let chat = app.main_chat();
+    let shown: Vec<_> = (0..chat.message_count())
+        .map(|index| chat.message_at(index).unwrap())
+        .collect();
+    let roles: Vec<_> = shown.iter().map(|message| &message.role).collect();
+    assert_eq!(
+        roles,
+        [
+            &DisplayRole::Assistant,
+            &DisplayRole::Done,
+            &DisplayRole::Assistant
+        ]
+    );
+    assert_eq!((&*shown[0].text, &*shown[2].text), (BEFORE, AFTER));
 }
 
 /// A child chat without a live actor shows its own thinking setting, whose

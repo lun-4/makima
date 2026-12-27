@@ -5861,8 +5861,8 @@ background scan, so a slow disk never blocks the UI. `open_elsewhere` is
 true while another makima instance has the session open. `message_count`
 counts main transcript messages only and excludes subagent histories.
 
-In ukai it lists the threads of this project on this machine. A row has
-`machine`, `machine_name` and `project_name` there, and no `message_count`.
+In ukai it lists the threads of this project on this machine. A row says in
+`place` where the thread is, and has no `message_count`.
 
 **Returns:** (`table|nil`, `string|nil`) Array of `{id, title, updated_at, cwd, message_count, open_elsewhere}`, or nil and an error.
 
@@ -5913,7 +5913,7 @@ intermediate "idle" status.
 
 In ukai these are the threads of this project on this machine that have a
 worker, and so none of another machine. `focused` is the one that the plugin
-runs in. A row has `machine`, `machine_name` and `project_name` there, and no
+runs in. A row says in `place` where the thread is, and has no
 `message_count`.
 
 **Returns:** (`table|nil`, `string|nil`) Array of `{id, title, status, updated_at, message_count, focused}`, or nil and an error.

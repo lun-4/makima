@@ -6,7 +6,8 @@ Agreed by luna and philpax on 2026-12-27, after [the review of PR #515](https://
 
 - makima owns everything about one session. ukai adds machines, projects and threads on top. ukai is a superset of makima that can be left out.
 - No crate of makima depends on a crate of ukai or contains its code. What both need exists once, in makima, and makes sense with ukai deleted.
-- The glue in makima (`/rc`, a tab on a session of the daemon) sits in few modules behind the Cargo feature `ukai`, which is on by default. makima builds, passes its tests and works without it.
+- The Cargo feature `ukai`, which is on by default, decides whether anything of ukai is in the binary: `ukai-cli`, `src/ukai.rs`, the plugin `/rc` and `makima.session.hand_over`. makima builds, passes its tests and works without it.
+- The rest of the glue is always compiled: a tab on a session that runs elsewhere and the handoff in `makima-ui`, and `makima-lua/src/session_host/give.rs`. It asks the traits in `makima-lua/src/elsewhere.rs` and knows no daemon. Only the binary passes somebody in who implements them, so without the feature nothing gets there.
 - One binary. `makima ukai ...` has all commands of ukai, and a binary started as `ukai` behaves like `makima ukai`.
 - One implementation of what a client does with a session. Two that drift apart are what the shared core was made to end.
 
@@ -71,7 +72,7 @@ Each leaves everything green, and each is a commit or more.
 6. Everything that makes machines enrol again, in one update: the directories of step 5, a prefix in front of signed entries, and no `kept` in a revocation. Done, as version 3 of the peer protocol. A daemon with a directory from before writes its projects and own copies anew, with the stamps that they had, and forgets the other nodes.
 7. `makima-client`. Done. A `Session` begins where a worker answers, and `ukai-core/src/thread/mod.rs` finds the way there. `ukai-json` is `makima-json` now, and the types of an open session say "session".
 8. Tests that play one session through both TUIs, then one screen, then makima's tabs on `makima-client`.
-   Begun. The tests are `ukai-tests/tests/daemon_workers/both.rs`. Both TUIs share their components, the places of the parts on screen (`makima-ui/src/components/session_layout.rs`) how a call looks, the rows of stops, compactions, going back and background agents (`components/event_rows.rs`), the form of a plan and the list of agents (`components/task_list.rs`), and `both.rs` compares them. Not yet: the state, the keys and the order of what is drawn, which `App` and `ukai-tui/src/thread.rs` each have for themselves, and makima's tabs on `makima-client`.
+   Begun. The tests are `ukai-tests/tests/daemon_workers/both.rs`. Both TUIs share their components, the places of the parts on screen (`makima-ui/src/components/session_layout.rs`) how a call looks, the rows of stops, compactions, going back and background agents (`components/event_rows.rs`), the form of a plan and the list of agents (`components/task_list.rs`), and `both.rs` compares them. What a draft has and when it is written is decided once: `Composer` for a field for each agent, and `makima-client/src/drafts.rs` for the drafts that a session keeps, which `App` uses. Not yet: the state, the keys and the order of what is drawn, which `App` and `ukai-tui/src/thread.rs` each have for themselves, and makima's tabs on `Session`: they follow their worker through `SessionClient`, and send and ask through it.
 
 A crate for starting workers (`makima-worker` in the review) is not needed once only the daemon starts them.
 

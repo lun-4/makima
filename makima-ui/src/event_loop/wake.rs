@@ -67,7 +67,7 @@ pub(super) enum Wake {
     Dropped(usize, DroppedPrompt),
     /// See [`SessionNews::Resumed`].
     Resumed(usize, Box<RunningCalls>),
-    Actor(usize, ActorEvent),
+    Actor(usize, Box<ActorEvent>),
     Shell(usize, ShellEvent),
     /// Something the session shows changed without an event.
     Changed(usize),
@@ -82,6 +82,7 @@ impl Wake {
             SessionNews::Approval(news) => Self::Approval(index, news),
             SessionNews::Command(event) => Self::Command(index, event),
             SessionNews::Dropped(prompt) => Self::Dropped(index, prompt),
+            SessionNews::Root(event) => Self::Actor(index, event),
             SessionNews::Resumed(running) => Self::Resumed(index, running),
         }
     }
@@ -103,19 +104,12 @@ impl GlobalSource {
 pub(super) enum TabSource {
     Ui,
     Agent,
-    Actor,
     Shell,
     Changed,
 }
 
 impl TabSource {
-    const ALL: [Self; 5] = [
-        Self::Ui,
-        Self::Agent,
-        Self::Actor,
-        Self::Shell,
-        Self::Changed,
-    ];
+    const ALL: [Self; 4] = [Self::Ui, Self::Agent, Self::Shell, Self::Changed];
 }
 
 #[derive(Clone, Copy)]
@@ -190,11 +184,6 @@ impl EventLoop<'_> {
                         .events
                         .try_next()
                         .map(|news| Wake::session(i, news)),
-                    TabSource::Actor => rt
-                        .handles
-                        .events
-                        .try_next_actor()
-                        .map(|ev| Wake::Actor(i, ev)),
                     TabSource::Shell => rt
                         .handles
                         .events
@@ -239,15 +228,6 @@ impl EventLoop<'_> {
                         Box::pin(async move {
                             match events.next().await {
                                 Some(news) => Wake::session(i, news),
-                                None => pending().await,
-                            }
-                        })
-                    }
-                    Source::Session(i, TabSource::Actor) => {
-                        let events = &self.sessions[i].handles.events;
-                        Box::pin(async move {
-                            match events.next_actor().await {
-                                Some(event) => Wake::Actor(i, event),
                                 None => pending().await,
                             }
                         })

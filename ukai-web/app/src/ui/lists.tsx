@@ -255,11 +255,11 @@ export function Revoking() {
   const shell = useShell();
   const revocation = useView(({ revocation }) => revocation);
   if (!revocation) return null;
-  const { name, fates, is_asking } = revocation;
+  const { name, fates, goes_on, is_asking } = revocation;
   const close = () => shell.act({ revoke: "close" });
   return (
     <Dialog title={`Revoke ${name}?`} close={close}>
-      <p>It is shut out of all your machines for good. What it has open ends at once.</p>
+      <p>It is shut out of all your machines for good. What it has open ends at once. {goes_on}</p>
       {fates.length > 0 && (
         <>
           <p>
