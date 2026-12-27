@@ -71,7 +71,7 @@ Each leaves everything green, and each is a commit or more.
 6. Everything that makes machines enrol again, in one update: the directories of step 5, a prefix in front of signed entries, and no `kept` in a revocation. Done, as version 3 of the peer protocol. A daemon with a directory from before writes its projects and own copies anew, with the stamps that they had, and forgets the other nodes.
 7. `makima-client`. Done. A `Session` begins where a worker answers, and `ukai-core/src/thread/mod.rs` finds the way there. `ukai-json` is `makima-json` now, and the types of an open session say "session".
 8. Tests that play one session through both TUIs, then one screen, then makima's tabs on `makima-client`.
-   Begun. The tests are `ukai-tests/tests/daemon_workers/both.rs`. Both TUIs share their components, the places of the parts on screen (`makima-ui/src/components/session_layout.rs`) and how a call looks. Not yet: the state, the keys and the order of what is drawn, which `App` and `ukai-tui/src/thread.rs` each have for themselves, and makima's tabs on `makima-client`.
+   Begun. The tests are `ukai-tests/tests/daemon_workers/both.rs`. Both TUIs share their components, the places of the parts on screen (`makima-ui/src/components/session_layout.rs`) how a call looks, the rows of stops, compactions, going back and background agents (`components/event_rows.rs`), the form of a plan and the list of agents (`components/task_list.rs`), and `both.rs` compares them. Not yet: the state, the keys and the order of what is drawn, which `App` and `ukai-tui/src/thread.rs` each have for themselves, and makima's tabs on `makima-client`.
 
 A crate for starting workers (`makima-worker` in the review) is not needed once only the daemon starts them.
 

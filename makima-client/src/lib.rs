@@ -50,7 +50,7 @@ pub use self::{
     field::{Candidate, Writing},
     lines::Lines,
     out::{Effect, Go, Notice, Out, Reply, decode},
-    session::{Around, Cells, NOT_CONNECTED, Screen, Session, Turn},
+    session::{Around, Cells, NOT_CONNECTED, Screen, Session, Turn, Word},
     time::{Clock, Time},
     transcript::Transcript,
     values::{QuestionId, Raw},

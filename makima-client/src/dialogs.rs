@@ -26,6 +26,7 @@ use crate::{
     action::DialogAction,
     connection::Call,
     out::{Go, Notice, Out, json, read},
+    session::Word,
     values::Raw,
     view::{Dialog, DialogField, DialogKind, DialogOption, PlanChoice, PlanOffer, SessionPart},
     wire::{
@@ -40,7 +41,7 @@ const REWIND_WARNING: &str =
 const CURRENT: &str = "Current context";
 const CUT_OFF: &str = "Rewound";
 const PLANNING: &str = "Planning";
-const PLANNING_THREAD: &str = "Back to the thread of the plan";
+const PLANNING_THREAD: &str = "Back to the {it} of the plan";
 const PLANNING_WARNING: &str = "Files that changed since stay changed";
 const PICTURES_ONLY: &str = "[image]";
 const NOWHERE: &str = "There is no earlier prompt to go back to";
@@ -135,6 +136,7 @@ enum Open {
 }
 
 pub(crate) struct Dialogs {
+    word: Word,
     session: String,
     is_rich: bool,
     /// Of the dialog that is shown now, or next.
@@ -247,11 +249,12 @@ impl Server {
 
 impl Offer {
     /// The newest prompt first, and the session of the plan last. Each with its place in the offer.
-    fn targets(&self) -> Vec<(usize, DialogOption)> {
+    fn targets(&self, word: Word) -> Vec<(usize, DialogOption)> {
         let targets = self.targets.iter().enumerate();
         let (prompts, others): (Vec<_>, Vec<_>) =
             targets.partition(|(_, target)| matches!(target, GoBack::Prompt { .. }));
         let targets = prompts.into_iter().rev().chain(others);
+        let planning = word.within(PLANNING_THREAD);
         let options = targets.filter_map(|(at, target)| {
             let (label, detail, section) = match target {
                 GoBack::Prompt { text, is_cut_off } => {
@@ -259,7 +262,7 @@ impl Offer {
                     let section = if *is_cut_off { CUT_OFF } else { CURRENT };
                     (text, None, section)
                 }
-                GoBack::Planning => (PLANNING_THREAD, Some(PLANNING_WARNING), PLANNING),
+                GoBack::Planning => (planning.as_str(), Some(PLANNING_WARNING), PLANNING),
                 GoBack::Unknown => return None,
             };
             let option = DialogOption {
@@ -289,8 +292,9 @@ fn options(targets: Vec<(usize, DialogOption)>) -> Vec<DialogOption> {
 
 impl Dialogs {
     /// `is_rich` as in [`Screen`](crate::Screen).
-    pub(crate) fn new(session: &str, is_rich: bool) -> Self {
+    pub(crate) fn new(session: &str, is_rich: bool, word: Word) -> Self {
         Self {
+            word,
             session: session.to_owned(),
             is_rich,
             id: 0,
@@ -934,7 +938,7 @@ impl Dialogs {
                 is_committed,
                 ..
             }) => {
-                let Some((target, _)) = offer.targets().into_iter().nth(choice) else {
+                let Some((target, _)) = offer.targets(self.word).into_iter().nth(choice) else {
                     return;
                 };
                 if mem::replace(is_committed, true) {
@@ -1022,7 +1026,7 @@ impl Dialogs {
                 text: REWIND_WARNING.to_owned(),
                 options: offer
                     .as_ref()
-                    .map(Offer::targets)
+                    .map(|offer| offer.targets(self.word))
                     .map_or_else(Vec::new, options),
                 is_waiting: *is_committed || offer.is_none(),
                 ..dialog(DialogKind::Rewind, REWIND_TITLE)
@@ -1139,7 +1143,7 @@ mod tests {
     impl User {
         fn new() -> Self {
             let mut user = Self {
-                dialogs: Dialogs::new("session", true),
+                dialogs: Dialogs::new("session", true, Word::default()),
                 out: Out::default(),
             };
             user.dialogs.follow(scene(false, false));
@@ -1227,7 +1231,8 @@ mod tests {
     #[test]
     fn the_newest_prompt_to_go_back_to_is_the_first() {
         let mut user = offered();
-        assert_eq!(user.labels(), [PICTURES_ONLY, "first", PLANNING_THREAD]);
+        let planning = Word::default().within(PLANNING_THREAD);
+        assert_eq!(user.labels(), [PICTURES_ONLY, "first", &planning]);
         user.chooses("first");
         let commit = json!({ "session_id": "session", "rewind": 7, "target": 0 });
         assert_eq!(user.told(), [(REWIND_COMMIT.to_owned(), commit)]);

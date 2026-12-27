@@ -64,7 +64,7 @@ use crate::{
     connection::{Call, NOT_HERE},
     field::Writing,
     out::{Out, json, read},
-    session::Screen,
+    session::{Screen, Word},
     time::Time,
     values::Raw,
     view::{Field, SessionPart, Surface},
@@ -75,7 +75,8 @@ use crate::{
     },
 };
 
-const NO_WINDOWS: &str = "This opened a window, which cannot be shown here. Look at it on another client of this thread.";
+const NO_WINDOWS: &str =
+    "This opened a window, which cannot be shown here. Look at it on another client of this {it}.";
 const WINDOW: &str = "window";
 const PICKER: &str = "picker";
 const MENU: &str = "menu";
@@ -284,6 +285,7 @@ struct Shown {
 
 pub(crate) struct Surfaces {
     session: String,
+    word: Word,
     is_rich: bool,
     themes: Vec<String>,
     own_menus: Vec<String>,
@@ -516,6 +518,7 @@ impl Surfaces {
         Self {
             session: session.to_owned(),
             is_rich: screen.is_rich,
+            word: screen.word,
             themes: screen.themes.clone(),
             own_menus: screen.own_menus.clone(),
             splash: None,
@@ -611,7 +614,7 @@ impl Surfaces {
             && !self.is_rich
             && let Some(WindowOpened { focus: true, .. }) = read(out, method, params)
         {
-            out.notice(NO_WINDOWS.to_owned(), false);
+            out.notice(self.word.within(NO_WINDOWS), false);
         }
         if !is_known || !self.is_rich {
             return is_known;
@@ -1619,6 +1622,7 @@ mod tests {
     impl Worker {
         fn new(is_rich: bool) -> Self {
             let screen = Screen {
+                word: Word::default(),
                 is_rich,
                 has_milestones: is_rich,
                 themes: vec![THEME.to_owned()],
@@ -2576,7 +2580,8 @@ mod tests {
         worker.says(UI_ACTION, &UiAction::MessageLabelChanged { label });
         let is_thinking = true;
         assert_eq!(worker.todos(), [Todo::NamesChanged { is_thinking }]);
-        assert_eq!(worker.notices(), [NO_WINDOWS, REFUSED]);
+        let no_windows = Word::default().within(NO_WINDOWS);
+        assert_eq!(worker.notices(), [no_windows.as_str(), REFUSED]);
         assert!(worker.names().is_empty());
     }
 

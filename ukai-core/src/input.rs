@@ -58,6 +58,7 @@ impl Screen {
     /// What a session has to know of it.
     pub(crate) fn of_session(&self) -> client::Screen {
         client::Screen {
+            word: client::Word::Thread,
             is_rich: self.is_rich,
             has_milestones: self.has_milestones,
             appearance: self.appearance.clone(),

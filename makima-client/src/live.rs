@@ -19,6 +19,7 @@ use std::{
 use crate::{
     journal::{Change, Journal},
     out::Out,
+    session::Word,
     view::{Live, SessionPart, Status},
     wire::{Happened, Happening, TurnOutcome},
 };
@@ -52,11 +53,12 @@ struct Told {
     is_void: bool,
 }
 
-const NOT_SAVED: &str = "This thread is not saved";
+const NOT_SAVED: &str = "This {it} is not saved";
 
 /// All agents of a session.
 #[derive(Default)]
 pub(crate) struct Lives {
+    word: Word,
     writing: BTreeMap<String, Writing>,
     working: BTreeSet<String>,
     /// They may have written something while the link was gone.
@@ -77,6 +79,13 @@ pub(crate) struct Lives {
 }
 
 impl Lives {
+    pub(crate) fn new(word: Word) -> Self {
+        Self {
+            word,
+            ..Self::default()
+        }
+    }
+
     /// `SESSION_EVENT`, by `agent`.
     pub(crate) fn happened(&mut self, out: &mut Out, agent: &str, happened: &Happened) {
         if self.is_stopped(agent, happened) {
@@ -170,7 +179,7 @@ impl Lives {
 
     /// `SESSION_STATE`.
     pub(crate) fn saves(&mut self, error: Option<&str>) {
-        self.not_saved = error.map(|error| format!("{NOT_SAVED}: {error}"));
+        self.not_saved = error.map(|error| format!("{}: {error}", self.word.within(NOT_SAVED)));
     }
 
     /// `SESSION_INPUT`.

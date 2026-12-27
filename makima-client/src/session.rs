@@ -24,19 +24,21 @@ use std::{
 use makima_json::from_str;
 use makima_protocol::{
     acp::{SESSION_CANCEL, SESSION_PROMPT},
+    input::TitleParams,
     method::{
         ANSWERED, APPEARANCE, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
         COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
         JOURNAL_START, LOGIN_NEWS, MCP_LIST, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE,
         REFERENCES_EXPAND, REFERENCES_LIST, SCREEN, SESSION_ADMITTED, SESSION_BACKGROUND,
-        SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT, SESSION_STATE,
-        SESSION_SYNC, SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, STATE_GET, STATE_SET,
-        SUBSCRIBE, TOOL_BUF, TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
+        SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_HOLD, SESSION_INPUT,
+        SESSION_SAVE, SESSION_STATE, SESSION_SYNC, SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL,
+        SHELL_NEWS, SHELL_RUN, STATE_GET, STATE_SET, SUBSCRIBE, TOOL_BUF, TOOL_HEADERS,
+        TOOL_REDRAWN, UNSUBSCRIBED,
     },
     queue::{FIELD_IN_USE, RAN_ALREADY},
     reference::ExpandParams,
     rpc::NO_CLIENT_ATTACHED_CODE,
-    session::SESSION_REFUSED_CODE,
+    session::{HoldParams, SESSION_REFUSED_CODE},
     subscribe::{SessionParams, SubscribeParams},
 };
 use serde::{Deserialize, Serialize};
@@ -88,14 +90,14 @@ const READ_AT_ONCE: usize = 100;
 /// A message joins the turn that runs.
 const JOIN: &str = "join";
 const USER: &str = "user";
-const CLOSED_THERE: &str = "Another client closed this thread";
-const OPENING: &str = "The thread is still being opened";
-const READ_ONLY: &str = "The folder of this thread is gone, so nothing can run there";
+const CLOSED_THERE: &str = "Another client closed this {it}";
+const OPENING: &str = "The {it} is still being opened";
+const READ_ONLY: &str = "The folder of this {it} is gone, so nothing can run there";
 const DROPPED: &str = "The agent was stopped or went back, and did not get your message";
 const NO_SUCH_AGENT: &str = "This agent has said nothing yet";
 const UNKNOWN_PROMPT: &str = "This prompt is not in the history, or the field is not free";
 const NOTHING: &str = "null";
-const MAY_GO_ON: &str = "The machine did not confirm the stop, so the agent may not have stopped. Look at the thread again.";
+const MAY_GO_ON: &str = "The machine did not confirm the stop, so the agent may not have stopped. Look at the {it} again.";
 const LACKS_PICTURES: &str =
     "The link broke while a message was taken back, and its pictures did not come back with it";
 const NO_PICTURE: &str = "this picture is not there";
@@ -104,7 +106,7 @@ const LOGIN_LOST: &str =
     "The connection broke, and the login ended with it. Begin it again with /login.";
 const SHELL_LOST: &str = "The link broke while this ran";
 const SHELL_LOST_BEHIND: &str =
-    "The link broke, and the command that you left running in this thread ended with it";
+    "The link broke, and the command that you left running in this {it} ended with it";
 const SHELL_STOPPED: &str = "Stopped";
 /// What counts for somebody who left a session. The link waits for some of it.
 const OF_WHOEVER_LEFT: [&str; 4] = [
@@ -113,7 +115,7 @@ const OF_WHOEVER_LEFT: [&str; 4] = [
     SHELL_NEWS,
     COMMANDS_NEWS,
 ];
-const LEFT: &str = "The user left the thread";
+const LEFT: &str = "The user left the {it}";
 const ONLY_CD: &str = "Only /cd can change the working directory";
 
 /// What an answer of the worker is about.
@@ -185,9 +187,33 @@ struct Told {
     agents: (Vec<Agent>, Option<String>),
 }
 
+/// What the user calls it, in what they are told of it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Word {
+    #[default]
+    Session,
+    Thread,
+}
+
+impl Word {
+    const PLACE: &str = "{it}";
+
+    /// `text` with the word where it has `{it}`.
+    pub(crate) fn within(self, text: &str) -> String {
+        let word = match self {
+            Self::Session => "session",
+            Self::Thread => "thread",
+        };
+        text.replace(Self::PLACE, word)
+    }
+}
+
 /// What there is to show a session on.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Screen {
+    #[serde(default)]
+    pub word: Word,
     /// It draws styled lines and what plugins show. Otherwise the worker is refused those.
     pub is_rich: bool,
     /// It draws a [`Milestone`](crate::view::Milestone), and what was
@@ -233,6 +259,9 @@ pub struct Cells {
 /// See the [crate] for what whoever holds it has to do.
 pub struct Session {
     id: String,
+    word: Word,
+    /// No agent goes on by itself while its holder waits for something.
+    is_held: bool,
     appearance: Raw,
     cells: Option<Cells>,
     /// Nobody looks at it any more.
@@ -273,8 +302,10 @@ impl Session {
     #[must_use]
     pub fn new(id: String, screen: &Screen) -> Self {
         let surfaces = Surfaces::new(&id, screen);
-        let dialogs = Dialogs::new(&id, screen.is_rich);
+        let dialogs = Dialogs::new(&id, screen.is_rich, screen.word);
         Self {
+            word: screen.word,
+            is_held: false,
             id,
             appearance: screen.appearance.clone(),
             cells: None,
@@ -287,7 +318,7 @@ impl Session {
             journal: Journal::new(screen.has_milestones),
             coming: None,
             cursor: Cursor::default(),
-            lives: Lives::default(),
+            lives: Lives::new(screen.word),
             calls: Calls::new(screen.is_rich, screen.has_milestones),
             items: Items::default(),
             asks: Asks::default(),
@@ -380,13 +411,14 @@ impl Session {
     }
 
     /// Why nothing can be sent.
-    fn barred(&self) -> Option<&str> {
-        match self.step {
-            Step::Ready => None,
-            Step::Reading | Step::Read => Some(READ_ONLY),
-            _ if self.lost.is_some() => Some(NOT_CONNECTED),
-            _ => Some(OPENING),
-        }
+    fn barred(&self) -> Option<String> {
+        let reason = match self.step {
+            Step::Ready => return None,
+            Step::Reading | Step::Read => READ_ONLY,
+            _ if self.lost.is_some() => NOT_CONNECTED,
+            _ => OPENING,
+        };
+        Some(self.word.within(reason))
     }
 
     fn tell(&self, turn: &mut Turn<'_>, text: String, is_error: bool) {
@@ -492,7 +524,7 @@ impl Session {
         }
         self.dialogs.lost();
         if self.is_left && !self.shells.is_empty() {
-            self.tell(turn, SHELL_LOST_BEHIND.to_owned(), true);
+            self.tell(turn, self.word.within(SHELL_LOST_BEHIND), true);
         }
         for (id, _) in mem::take(&mut self.shells) {
             self.end_shell(&id, SHELL_LOST.to_owned(), true);
@@ -504,7 +536,7 @@ impl Session {
         self.asks.lost();
         self.commands.lost();
         if !mem::take(&mut self.stopping).is_empty() {
-            self.tell(turn, MAY_GO_ON.to_owned(), true);
+            self.tell(turn, self.word.within(MAY_GO_ON), true);
         }
         let returned = self.queue.lost();
         composer.take_back(returned.messages);
@@ -552,10 +584,43 @@ impl Session {
             session_id: self.id.clone(),
             after_ord,
             log_version: after_ord.and(self.cursor.log_version),
-            held: false,
+            held: self.is_held,
         };
         self.ask(turn, &Call::new(SUBSCRIBE, &params), About::Subscribe);
         self.step = Step::Subscribing;
+    }
+
+    /// Whether agents wait for the user from here on, also over the next link. It can be said before
+    /// there is one, so that none goes on in between.
+    pub fn hold(&mut self, turn: &mut Turn<'_>, is_held: bool) {
+        if self.is_held == is_held {
+            return;
+        }
+        self.is_held = is_held;
+        let params = HoldParams {
+            session_id: self.id.clone(),
+            held: is_held,
+        };
+        self.notify(turn, &Call::new(SESSION_HOLD, &params));
+    }
+
+    /// The worker tells the new title to everybody. Without one the user hears why it stays.
+    pub fn rename(&mut self, turn: &mut Turn<'_>, title: String) {
+        let session_id = self.id.clone();
+        let params = TitleParams { session_id, title };
+        self.tell_worker(turn, &Call::new(SESSION_TITLE, &params));
+    }
+
+    /// Has it saved although nobody wrote anything in it yet.
+    pub fn save(&mut self, turn: &mut Turn<'_>) {
+        self.tell_worker(turn, &Call::new(SESSION_SAVE, &self.session()));
+    }
+
+    fn tell_worker(&self, turn: &mut Turn<'_>, call: &Call) {
+        match self.barred() {
+            Some(reason) => turn.out.notice(reason, true),
+            None => self.notify(turn, call),
+        }
     }
 
     /// The device slept, so whatever looks alive may not be.
@@ -859,7 +924,7 @@ impl Session {
                 },
                 _ => {}
             },
-            UNSUBSCRIBED => self.give_up(turn, composer, CLOSED_THERE.to_owned()),
+            UNSUBSCRIBED => self.give_up(turn, composer, self.word.within(CLOSED_THERE)),
             _ => {
                 if self.surfaces.hear(out, turn.now, method, params) {
                     self.do_todos(turn, composer);
@@ -1053,7 +1118,7 @@ impl Session {
         let Question { id, method, params } = question;
         let (out, now) = (&mut *turn.out, turn.now);
         if self.is_left && !asks::is_ask(method) {
-            let reply = Reply::Refusal(NO_CLIENT_ATTACHED_CODE, LEFT.to_owned());
+            let reply = Reply::Refusal(NO_CLIENT_ATTACHED_CODE, self.word.within(LEFT));
             return self.reply(turn, id, &reply);
         }
         if self.surfaces.asked(out, now, id.clone(), method, params) {
@@ -1399,7 +1464,7 @@ impl Session {
             }
             SessionAction::Configure(change) => {
                 if let Some(reason) = self.barred() {
-                    return turn.out.notice(reason.to_owned(), true);
+                    return turn.out.notice(reason, true);
                 }
                 let agent = self.agent().unwrap_or_default();
                 if self.queue.is_dormant(&agent) {
@@ -1415,7 +1480,7 @@ impl Session {
             }
             SessionAction::Rewind | SessionAction::Plan | SessionAction::EditPlan => {
                 if let Some(reason) = self.barred() {
-                    return turn.out.notice(reason.to_owned(), true);
+                    return turn.out.notice(reason, true);
                 }
                 match act {
                     SessionAction::Rewind => self.dialogs.rewind(),
@@ -1428,7 +1493,7 @@ impl Session {
                 if let Some(reason) = self.barred()
                     && self.dialogs.needs_the_worker(id, &act)
                 {
-                    return turn.out.notice(reason.to_owned(), true);
+                    return turn.out.notice(reason, true);
                 }
                 self.dialogs.act(turn.out, id, act);
                 self.do_dialogs(turn, composer);
@@ -1510,7 +1575,7 @@ impl Session {
             ComposeAction::Detach { id } => composer.detach(id),
             ComposeAction::Send => {
                 let agent = self.agent().unwrap_or_default();
-                let message = composer.send(turn.out, &agent, self.barred());
+                let message = composer.send(turn.out, &agent, self.barred().as_deref());
                 if let Some(message) = message {
                     self.send(turn, composer, agent, message);
                 }
@@ -1732,7 +1797,7 @@ impl Session {
 
     fn unqueue(&mut self, turn: &mut Turn<'_>, id: &str, is_edited: bool) {
         if let Some(reason) = self.barred() {
-            return turn.out.notice(reason.to_owned(), true);
+            return turn.out.notice(reason, true);
         }
         let agent = self.agent().unwrap_or_default();
         let Some((id, waits)) = self.queue.entry(&agent, id) else {
@@ -1762,7 +1827,7 @@ impl Session {
     /// Whatever waits would end with the turn, and nobody would have it.
     fn stop(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, agent: &str) {
         if let Some(reason) = self.barred() {
-            return turn.out.notice(reason.to_owned(), true);
+            return turn.out.notice(reason, true);
         }
         let is_beside = |of: &String| *of == agent;
         let shells = self.shells.iter().filter(|(_, of)| is_beside(of));
@@ -1969,9 +2034,11 @@ fn pictures(images: Vec<Attachment>) -> Vec<Picture> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::*;
+    use crate::out::Effect;
 
     #[test_case("!ls", Some(("ls", true)) ; "for_the_agent")]
     #[test_case("!! cargo build", Some(("cargo build", false)) ; "for_the_user")]
@@ -1987,5 +2054,100 @@ mod tests {
     #[test_case("a@b", false ; "without_a_colon")]
     fn only_references_are_replaced(text: &str, expected: bool) {
         assert_eq!(has_references(text), expected);
+    }
+
+    const ID: &str = "session";
+    const TITLE: &str = "another title";
+
+    struct Holder {
+        session: Session,
+        out: Out,
+    }
+
+    impl Holder {
+        fn new(word: Word) -> Self {
+            let screen = Screen {
+                word,
+                is_rich: true,
+                has_milestones: true,
+                appearance: Raw::default(),
+                themes: Vec::new(),
+                own_menus: Vec::new(),
+            };
+            Self {
+                session: Session::new(ID.to_owned(), &screen),
+                out: Out::default(),
+            }
+        }
+
+        fn does(&mut self, act: impl FnOnce(&mut Session, &mut Turn<'_>)) {
+            let mut turn = Turn {
+                now: Time::default(),
+                around: Around::default(),
+                out: &mut self.out,
+            };
+            act(&mut self.session, &mut turn);
+        }
+
+        fn connect(&mut self) {
+            self.does(|session, turn| session.connected(turn, 0));
+        }
+
+        fn is_ready(&mut self) {
+            let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": {} }).to_string();
+            let mut composer = Composer::new("");
+            self.does(|session, turn| session.hear(turn, &mut composer, answer.as_bytes()));
+            assert!(self.session.is_ready());
+        }
+
+        /// The params of what went out as `method`.
+        fn told(&mut self, method: &str) -> Vec<Value> {
+            let lines = self
+                .out
+                .take()
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::Write(line) => Some(serde_json::from_str::<Value>(&line).unwrap()),
+                    _ => None,
+                });
+            let mut lines = lines.collect::<Vec<_>>();
+            lines.retain(|line| line["method"] == method);
+            lines.iter_mut().map(|line| line["params"].take()).collect()
+        }
+    }
+
+    /// Else an agent goes on by itself before the holder can say it.
+    #[test]
+    fn a_session_is_held_from_the_first_moment_of_each_link() {
+        let mut holder = Holder::new(Word::Session);
+        holder.does(|session, turn| session.hold(turn, true));
+        assert!(holder.out.take().is_empty());
+        for _ in 0..2 {
+            holder.connect();
+            assert_eq!(holder.told(SUBSCRIBE)[0]["held"], true);
+        }
+        for _ in 0..2 {
+            holder.does(|session, turn| session.hold(turn, false));
+        }
+        let expected = json!({ "session_id": ID, "held": false });
+        assert_eq!(holder.told(SESSION_HOLD), [expected]);
+    }
+
+    #[test_case(Word::Session, "The session is still being opened" ; "a_session")]
+    #[test_case(Word::Thread, "The thread is still being opened" ; "a_thread")]
+    fn a_new_title_needs_a_worker(word: Word, refusal: &str) {
+        let mut holder = Holder::new(word);
+        let rename =
+            |session: &mut Session, turn: &mut Turn<'_>| session.rename(turn, TITLE.to_owned());
+        holder.connect();
+        holder.does(rename);
+        assert_eq!(holder.told(SESSION_TITLE), [] as [Value; 0]);
+        assert_eq!(holder.out.take_notices()[0].text, refusal);
+        holder.is_ready();
+        holder.does(rename);
+        holder.does(Session::save);
+        let expected = json!({ "session_id": ID, "title": TITLE });
+        assert_eq!(holder.told(SESSION_TITLE), [expected]);
+        assert!(holder.out.take_notices().is_empty());
     }
 }
