@@ -1,30 +1,17 @@
-//! Every client runs the same `ukai-core.wasm`. One that linked the core as well could do something
-//! else than the others.
+//! Every client in Rust runs the core through this crate, which catches its panics.
 
 use std::{fs, path::Path};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-const TESTS: &str = "#[cfg(test)]";
 /// docgen writes its types down for the page, and is no client.
 const LINKED_BY: &[&str] = &["makima-docgen", "ukai-core-host"];
-/// What of `ukai-core` does something. All else in it are types.
-const LOGIC: &[&str] = &["Core", "Clock", "Ticket", "TicketError", "replay"];
-const EVERYTHING: &str = "ukai_core::*";
 
+/// It would take the client along with a core that panics.
 #[test]
-fn the_host_takes_only_types_from_the_core() {
-    for entry in fs::read_dir(SOURCE).unwrap() {
-        let path = entry.unwrap().path();
-        let text = fs::read_to_string(&path).unwrap();
-        let code = text.lines().take_while(|line| *line != TESTS);
-        for line in code.filter(|line| !line.trim_start().starts_with("//")) {
-            let mut words = line.split(|letter: char| !letter.is_alphanumeric());
-            let logic = words.find(|word| LOGIC.contains(word));
-            assert_eq!(logic, None, "{}: {line}", path.display());
-            assert!(!line.contains(EVERYTHING), "{}: {line}", path.display());
-        }
-    }
+fn a_panic_unwinds() {
+    let manifest = fs::read_to_string(Path::new(ROOT).join("Cargo.toml")).unwrap();
+    let mut settings = manifest.lines().map(str::trim);
+    assert!(!settings.any(|line| line.starts_with("panic") && line.contains("abort")));
 }
 
 #[test]

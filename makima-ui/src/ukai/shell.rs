@@ -25,7 +25,7 @@ use smol::{Task, Timer, block_on};
 use ukai_client::{ClientError, find};
 use ukai_core_host::view::{Notice, ThreadPart};
 use ukai_core_host::{
-    Action, Effect, Fault, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId, Time,
+    Action, Effect, Ended, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId, Time,
     Via, fresh_seed,
 };
 
@@ -102,7 +102,7 @@ pub(super) enum News {
 pub(super) struct Begun {
     start: Start,
     token: Option<String>,
-    session: Result<Session, Fault>,
+    session: Result<Session, Ended>,
 }
 
 struct Save {
@@ -133,7 +133,7 @@ struct Session {
 }
 
 impl Session {
-    fn new(start: &Start) -> Result<Self, Fault> {
+    fn new(start: &Start) -> Result<Self, Ended> {
         let (news, heard) = flume::bounded(QUEUED_NEWS);
         Ok(Self {
             host: Host::new(start)?,
@@ -164,20 +164,20 @@ impl Session {
         heard.or(tick).await
     }
 
-    fn handle(&mut self, input: &Input, steady: Duration) -> Result<Vec<Effect>, Fault> {
-        match input {
+    fn handle(&mut self, input: Input, steady: Duration) -> Result<Vec<Effect>, Ended> {
+        match &input {
             Input::Tick => self.wake_at = None,
             Input::Saved { .. } => self.saving -= 1,
             _ => {}
         }
         let steady_ms = u64::try_from(steady.as_millis()).unwrap_or(u64::MAX);
-        self.now = self.host.now(now_millis(), steady_ms)?;
+        self.now = self.host.now(now_millis(), steady_ms);
         self.host.handle(self.now, input)
     }
 }
 
 enum Core {
-    /// Compiling it takes a while.
+    /// Reads what is saved.
     Starting(Receiver<Box<Begun>>),
     Running(Box<Session>),
     Down,
@@ -359,7 +359,7 @@ impl Shell {
         }
     }
 
-    fn begin(&mut self, session: Result<Session, Fault>) {
+    fn begin(&mut self, session: Result<Session, Ended>) {
         match session {
             Ok(session) => self.core = Core::Running(Box::new(session)),
             Err(fault) => return self.ended(&fault),
@@ -376,7 +376,7 @@ impl Shell {
         }
     }
 
-    fn ended(&mut self, fault: &Fault) {
+    fn ended(&mut self, fault: &Ended) {
         tracing::error!(%fault, "a core ended");
         if let Core::Running(session) = std::mem::replace(&mut self.core, Core::Down) {
             let answers = session.questions.iter().map(|question| Happened::Answer {
@@ -389,7 +389,7 @@ impl Shell {
         self.world = Arc::default();
         self.ends.retain(|at| at.elapsed() < ENDS_WITHIN);
         self.ends.push(Instant::now());
-        if matches!(fault, Fault::Ended(_)) && self.ends.len() < MOST_ENDS {
+        if self.ends.len() < MOST_ENDS {
             return self.begin(Session::new(&self.start));
         }
         Arc::make_mut(&mut self.world).fault = Some(fault.to_string());
@@ -408,7 +408,7 @@ impl Shell {
             let Core::Running(session) = &mut self.core else {
                 return;
             };
-            match session.handle(&input, self.began.elapsed()) {
+            match session.handle(input, self.began.elapsed()) {
                 Ok(effects) => {
                     for effect in effects {
                         inputs.extend(self.carry_out(effect));
@@ -550,7 +550,7 @@ impl Shell {
 
     #[cfg(test)]
     pub(super) fn break_core(&mut self) {
-        self.ended(&Fault::Ended(String::new()));
+        self.ended(&Ended(String::new()));
     }
 
     #[cfg(test)]
@@ -951,10 +951,16 @@ mod tests {
     }
 
     #[test]
-    fn a_core_that_cannot_run_says_why() {
+    fn a_core_that_ends_too_often_stays_down_and_says_why() {
         let mut shell = Shell::played(World::default());
-        shell.ended(&Fault::NotBuilt);
-        assert_eq!(shell.world.fault, Some(Fault::NotBuilt.to_string()));
+        let fault = Ended(String::new());
+        for _ in 1..MOST_ENDS {
+            shell.ended(&fault);
+            assert!(matches!(shell.core, Core::Running(_)));
+        }
+        shell.ended(&fault);
+        assert!(matches!(shell.core, Core::Down));
+        assert_eq!(shell.world.fault, Some(fault.to_string()));
     }
 
     /// Answers everything with an empty list.

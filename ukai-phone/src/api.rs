@@ -158,15 +158,9 @@ impl Core {
     }
 
     /// Why a text lets this phone in nowhere, or nothing if it has a code in it.
-    pub async fn ticket_problem(&self, text: String, needs_relay: bool) -> Option<String> {
-        let (reply, problem) = flume::bounded(1);
-        let _ = self.orders.send(Order::Check {
-            text,
-            needs_relay,
-            reply,
-        });
-        let problem = problem.into_recv_async().await;
-        problem.unwrap_or_else(|_| Some(NO_CORE.to_owned()))
+    #[must_use]
+    pub fn ticket_problem(&self, text: String, needs_relay: bool) -> Option<String> {
+        ukai_core_host::ticket_problem(&text, needs_relay)
     }
 }
 

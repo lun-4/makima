@@ -1,4 +1,4 @@
-# Builds and tests ukai's web client once, with the ukai-core.wasm that every client runs. The artifact
+# Builds and tests ukai's web client once, with the ukai-core.wasm that it runs. The artifact
 # `ukai-web` belongs into ukai-web/dist, and `just web-all` takes it for what it would build. The tests
 # in a browser are among those of the job `test` in rust.yml, since they need a daemon.
 name: Web client

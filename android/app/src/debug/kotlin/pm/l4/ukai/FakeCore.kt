@@ -58,7 +58,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
 
     override fun asleep() = Unit
 
-    override suspend fun ticketProblem(text: String, needsRelay: Boolean): String? = null
+    override fun ticketProblem(text: String, needsRelay: Boolean): String? = null
 
     override suspend fun attachment(thread: String, id: UInt): String =
         throw CoreException.Failed("no picture is attached here")

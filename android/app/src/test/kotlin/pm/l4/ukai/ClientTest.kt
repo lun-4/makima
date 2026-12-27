@@ -49,7 +49,7 @@ private class ScriptedCore : CoreInterface {
     override fun asleep() = Unit
     override suspend fun ask(method: String, params: String) = "null"
     override suspend fun attachment(thread: String, id: UInt) = "null"
-    override suspend fun ticketProblem(text: String, needsRelay: Boolean): String? = null
+    override fun ticketProblem(text: String, needsRelay: Boolean): String? = null
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

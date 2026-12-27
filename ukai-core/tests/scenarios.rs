@@ -1,4 +1,4 @@
-//! Plays `scenarios/` against the core, and in ukai-core-host against its `.wasm`.
+//! Plays `scenarios/` against the core, and in ukai-web against its `.wasm`.
 //! `.agents/makima-plans/120-ukai-core-behaviour.md` says what each step means. `not_yet.txt` has
 //! the scenarios that the core fails, and one that passes has to leave it.
 //!

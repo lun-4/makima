@@ -11,7 +11,7 @@ use crate::{
 
 const BEGIN: Time = Time(1_000_000);
 
-/// What a script is played to: the core, or a host around its `.wasm`.
+/// What a script is played to: the core, or the page's `.wasm` of it.
 pub trait Play {
     fn begin(start: &Start) -> Self;
     fn handle(&mut self, now: Time, input: Input) -> Vec<Effect>;

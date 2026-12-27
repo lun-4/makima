@@ -231,7 +231,7 @@ Found bugs worth a fix in today's clients, if the core takes long: stop-1 and se
 
 ## The scenarios
 
-163 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
+163 files. A client passes one if every step holds. The core passes all of them, natively and as the `ukai-core.wasm` of the page.
 
 The messages are recordings of real daemons and workers (`tests/daemon_workers`), some with one field changed. Records, ids and order are as they came. The Rust types read all of them and write them back the same, but for the four that are unknown on purpose (`from_the_future`). That check was a throwaway test.
 
@@ -267,7 +267,7 @@ Every step is one of these. Time passes only with `wait`.
 | `{"image": name, "is": "read"}` or `"failed"` | a picture that was still being read |
 | `{"keys": n}` | the client has used so many keys |
 
-`cargo nextest run -p ukai-core -p ukai-core-host` plays them.
+`cargo nextest run -p ukai-core -p ukai-web` plays them.
 
 ## Questions for luna
 

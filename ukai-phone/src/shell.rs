@@ -18,7 +18,7 @@ use flume::{Receiver, Sender};
 use futures_lite::FutureExt;
 use smol::{LocalExecutor, Task, Timer, block_on};
 use ukai_core_host::{
-    Action, Effect, Fault, Host, Input, LinkId, QuestionId, Raw, SaveId, Start, StreamId, Time,
+    Action, Effect, Ended, Host, Input, LinkId, QuestionId, Raw, SaveId, Start, StreamId, Time,
     Via, View,
     view::{Contact, Notice},
 };
@@ -49,12 +49,6 @@ pub(crate) enum Order {
     Ask {
         ask: Asking,
         reply: Sender<Result<Raw, String>>,
-    },
-    /// Why a text has no ticket in it.
-    Check {
-        text: String,
-        needs_relay: bool,
-        reply: Sender<Option<String>>,
     },
     News(News),
     /// After a rest, as no core runs.
@@ -97,7 +91,7 @@ struct Session {
 }
 
 impl Session {
-    fn new(start: &Start) -> Result<Self, Fault> {
+    fn new(start: &Start) -> Result<Self, Ended> {
         let (news, heard) = flume::bounded(QUEUED_NEWS);
         Ok(Self {
             host: Host::new(start)?,
@@ -294,7 +288,7 @@ impl Shell<'_> {
         }
     }
 
-    fn ended(&mut self, fault: &Fault) {
+    fn ended(&mut self, fault: &Ended) {
         tracing::error!(%fault, "a core ended");
         if let Some(mut session) = self.session.take() {
             if session.began.elapsed() >= ENDS_WITHIN {
@@ -306,7 +300,7 @@ impl Shell<'_> {
         self.lost_since.get_or_insert_with(|| Time(wall_ms()));
         self.ends.retain(|at| at.elapsed() < ENDS_WITHIN);
         self.ends.push(Instant::now());
-        if matches!(fault, Fault::Ended(_)) && self.ends.len() < MOST_ENDS {
+        if self.ends.len() < MOST_ENDS {
             return self.begin();
         }
         self.rest(ENDS_WITHIN, fault.to_string());
@@ -330,22 +324,6 @@ impl Shell<'_> {
                 };
                 session.questions.insert(question, reply);
                 self.give(Input::Act(ask(question)));
-            }
-            Order::Check {
-                text,
-                needs_relay,
-                reply,
-            } => {
-                let session = self.session.as_mut();
-                let problem = session.map(|it| it.host.ticket_problem(&text, needs_relay));
-                let _ = reply.send(match problem {
-                    Some(Ok(problem)) => problem,
-                    Some(Err(fault)) => {
-                        self.ended(&fault);
-                        Some(fault.to_string())
-                    }
-                    None => Some(NO_CORE.to_owned()),
-                });
             }
             Order::News(News::Input(input)) => self.give(input),
             Order::News(News::Up(link, made)) => self.up(link, made),
@@ -396,12 +374,8 @@ impl Shell<'_> {
             Input::Tick => session.wake_at = None,
             _ => {}
         }
-        let now = session.host.now(wall_ms(), steady_ms);
-        let effects = now.and_then(|now| {
-            session.now = now;
-            session.host.handle(now, &input)
-        });
-        match effects {
+        session.now = session.host.now(wall_ms(), steady_ms);
+        match session.host.handle(session.now, input) {
             Ok(effects) => {
                 for effect in effects {
                     self.carry_out(effect);
@@ -653,14 +627,20 @@ mod tests {
         assert!(matches!(views.as_slice(), [View::Notice(it)] if it.text.contains(REASON)));
     }
 
+    /// The core ends once more than is tried again at once.
+    fn end_for_long(shell: &mut Shell<'_>) {
+        shell.ends = vec![Instant::now(); MOST_ENDS - 1];
+        shell.ended(&Ended(String::new()));
+    }
+
     #[test]
-    fn a_core_that_cannot_run_is_tried_again_after_a_rest() {
+    fn a_core_that_ends_too_often_is_tried_again_after_a_rest() {
         let executor = LocalExecutor::new();
         let shown = Arc::new(Shown::default());
         let (_orders, received) = flume::unbounded();
         let mut shell = shell(&executor, &shown);
         let before = Instant::now();
-        shell.ended(&Fault::NotBuilt);
+        end_for_long(&mut shell);
         assert!(shown.take_since() > EARLIER);
         assert!(shell.begin_at.is_some_and(|at| at >= before + ENDS_WITHIN));
         shell.begin_at = Some(before);
@@ -671,12 +651,12 @@ mod tests {
 
         // The time goes on from the first failure, until a core ran for long.
         shell.lost_since = Some(EARLIER);
-        shell.ended(&Fault::NotBuilt);
+        end_for_long(&mut shell);
         assert_eq!(shown.take_since(), EARLIER);
         assert_eq!(shown.begun_anew.load(Ordering::Relaxed), 1);
         shell.begin();
         shell.session.as_mut().unwrap().began -= ENDS_WITHIN;
-        shell.ended(&Fault::NotBuilt);
+        end_for_long(&mut shell);
         assert!(shown.take_since() > EARLIER);
     }
 }

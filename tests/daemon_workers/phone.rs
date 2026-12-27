@@ -911,7 +911,7 @@ fn a_phone_works_without_a_relay() {
     let mut app = App::new(&store);
     let problem = |needs_relay| {
         let text = invitation.ticket.clone();
-        block_on(app.core.ticket_problem(text, needs_relay))
+        app.core.ticket_problem(text, needs_relay)
     };
     assert!(problem(true).is_some() && problem(false).is_none());
     app.enroll(&invitation.command()).unwrap();

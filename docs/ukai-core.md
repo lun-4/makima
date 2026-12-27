@@ -1,24 +1,20 @@
 # The shared core of ukai
 
-The web client, the Android app and the TUI of `makima ukai` do the same thing when a link breaks while you send a message. That is decided once, in `ukai-core`, and built once, as `ukai-core.wasm`. The web client, the Android app and the TUI all run that file.
+The web client, the Android app and the TUI of `makima ukai` do the same thing when a link breaks while you send a message. That is decided once, in `ukai-core`. The TUI and the Android app have it compiled in, and the web client runs it as `ukai-core.wasm`.
 
 ```text
           ukai-core            decides. No I/O, no clock, no random bytes
-              |
-        ukai-core-wasm         one file with plain exports and no imports
-              |
-       ukai-core.wasm
-        /             \
-  browser          ukai-core-host                  wasmtime
-     |              /          \
+         /         \
+ ukai-core-wasm   ukai-core-host                   a panic ends only the core
+      |              /          \
   ukai-web     ukai-phone     makima-ui           carry out what it says
   app/src/     src/shell.rs   src/ukai/shell.rs
   shell.ts
-     |              |              |
+      |             |              |
   React     Kotlin, over UniFFI  ratatui          show what it says
 ```
 
-One file, and not one source that each client compiles, so that no client can differ through a feature, a target or code that only it links.
+It is one source, and the same scenarios play against both builds of it, so that no client can differ.
 
 ## One call
 
@@ -61,8 +57,8 @@ If you are about to write an `if` about a thread or a message into a shell, it m
 
 ## How it is tested
 
-- `ukai-core/scenarios/` has whole sessions as JSON, recorded from real daemons and workers. They play twice: against the source, and against `ukai-core.wasm` in `ukai-core-host`. So a client gets no scenarios of its own.
-- `ukai-core/tests/architecture.rs` keeps I/O, clocks and hash maps out, since the same inputs have to give the same effects. `ukai-core-host/tests/architecture.rs` keeps clients from linking the core.
+- `ukai-core/scenarios/` has whole sessions as JSON, recorded from real daemons and workers. They play twice: against the source, and against `ukai-core.wasm` in node, through the `core.ts` of the page. So a client gets no scenarios of its own.
+- `ukai-core/tests/architecture.rs` keeps I/O, clocks and hash maps out, since the same inputs have to give the same effects. `ukai-core-host/tests/architecture.rs` keeps clients from running the core without what catches its panics.
 - `just web-test` runs the shell of the page without a browser. `tests/daemon_workers/web.rs` and `phone.rs` run both shells against real daemons.
 
 To fix a rule, write the scenario first and play it alone:
@@ -73,7 +69,7 @@ SCENARIO=send-refused cargo nextest run -p ukai-core --test scenarios --no-captu
 
 ## How it is built
 
-`just web-core` builds the file into `ukai-web/dist/` if a source changed. `just web-all`, `just test`, `just ci` and `just android` do it first. The build scripts of `ukai-web` and `ukai-core-host` embed it from there. A plain `cargo build` without it works, and what needs the core says so when it runs. [CONTRIBUTING.md](../CONTRIBUTING.md) lists the tools.
+The TUI and the Android app need nothing special. For the page, `just web-core` builds `ukai-core.wasm` into `ukai-web/dist/` if a source changed, and `just web-all`, `just test` and `just ci` do it first. The build script of `ukai-web` embeds it from there. A plain `cargo build` without it works, and has no web client. [CONTRIBUTING.md](../CONTRIBUTING.md) lists the tools.
 
 ## Further reading
 

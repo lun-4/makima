@@ -52,19 +52,15 @@ jobs:
               - "Cargo.lock"
               - "patches/**"
               - "justfile"
-              - ".github/workflows/web.yml"
               - "android/**"
               - "makima-domain/**"
               - "makima-protocol/**"
               - "ukai-core/**"
               - "ukai-core-host/**"
-              - "ukai-core-wasm/**"
               - "ukai-json/**"
               - "ukai-net/**"
               - "ukai-phone/**"
               - "ukai-protocol/**"
-              - "ukai-web/app/pack.mjs"
-              - "ukai-web/built.rs"
               - ".github/workflows/rust.yml"
 
   fmt:
@@ -111,7 +107,7 @@ jobs:
   web:
     name: Web client
     needs: changes
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.android == 'true'
+    if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/web.yml
 
   test:
@@ -135,8 +131,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      # The tests of the web client use the runner's own Chrome. Many tests start daemons, workers and
-      # wasm compilers. The 64 at once of .config/nextest.toml starve each other on the 4 cores here
+      # The tests of the web client use the runner's own Chrome. Many tests start daemons and
+      # workers. The 64 at once of .config/nextest.toml starve each other on the 4 cores here
       # until their hang guards fire.
       - run: just test
         env:
@@ -148,7 +144,7 @@ jobs:
   # Tests and APKs, without a device. `just test` runs ukai-phone against real daemons.
   android:
     name: Android app
-    needs: [changes, web]
+    needs: changes
     if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     env:
@@ -157,19 +153,12 @@ jobs:
       NDK_VERSION: 30.0.16248370
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: ukai-web
-          path: ukai-web/dist
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: just
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

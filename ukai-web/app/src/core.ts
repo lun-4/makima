@@ -47,9 +47,9 @@ export class Core {
     return this.#told(this.#exports.received(now, stream, ...this.#put(bytes)));
   }
 
-  /** Why a text lets this browser in nowhere, if so. */
-  ticketProblem(ticket: string): string | undefined {
-    const at = this.#exports.ticket_problem(...this.#put(new TextEncoder().encode(ticket)), 1);
+  /** Why a text lets this device in nowhere, if so. A browser needs a relay. */
+  ticketProblem(ticket: string, needsRelay = true): string | undefined {
+    const at = this.#exports.ticket_problem(...this.#put(new TextEncoder().encode(ticket)), Number(needsRelay));
     return at ? text.decode(this.#take(at)) : undefined;
   }
 

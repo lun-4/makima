@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds ukai-core to ukai-web/dist/ukai-core.wasm.gz, the file that every client runs. Needs the
+# Builds ukai-core to ukai-web/dist/ukai-core.wasm.gz, the file that the page runs. Needs the
 # target wasm32-unknown-unknown, wasm-opt and node. `just web-core` runs it when a source changed.
 set -euo pipefail
 cd "$(dirname "$0")"

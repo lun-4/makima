@@ -36,7 +36,6 @@ use makima_config::env::ClientEnv;
 use makima_lua::passed_on;
 use makima_storage::StateDir;
 use ratatui::DefaultTerminal;
-use ukai_core_host::check_built;
 
 use crate::color_compat;
 use crate::event_loop::EventLoop;
@@ -68,8 +67,6 @@ pub struct UkaiParams {
 /// ends it. They go on.
 pub fn run_ukai(params: UkaiParams) -> Result<()> {
     let UkaiParams { state, cwd, stop } = params;
-    // On a screen of its own, it would be gone with the screen.
-    check_built()?;
     // The terminal prints when it is dropped, so a closed one must be known
     // before that.
     let (guard, mut terminal) = TerminalGuard::init().inspect_err(|_| stop.check_terminal())?;

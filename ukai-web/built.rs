@@ -1,5 +1,4 @@
-//! What `just web-all` leaves in `dist/`, for the build scripts that embed it: that of this crate,
-//! and that of ukai-core-host. Both run in a folder beside this one.
+//! What `just web-all` leaves in `dist/`, for the build script that embeds it.
 
 use std::{
     collections::BTreeSet,

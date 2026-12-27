@@ -3,7 +3,7 @@ name = "ukai-core-wasm"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "ukai-core as the one file that every client runs, compiled by `just web-core`"
+description = "ukai-core as the file that the page runs, compiled by `just web-core`"
 
 [lib]
 name = "ukai_core_wasm"

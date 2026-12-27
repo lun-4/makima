@@ -293,7 +293,6 @@ shell-words = "1"
 agent-client-protocol-schema = { version = "0.13", features = ["unstable_boolean_config", "unstable_cancel_request", "unstable_elicitation"] }
 
 wait-timeout = "0.2"
-wasmtime = { version = "52", default-features = false, features = ["cranelift", "parallel-compilation", "runtime", "std"] }
 
 # Thin LTO keeps most of the runtime win of fat LTO at a fraction of its link
 # time, which `cargo install` and `cargo build --release` pay on every machine.

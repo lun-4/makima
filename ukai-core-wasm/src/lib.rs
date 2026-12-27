@@ -1,4 +1,4 @@
-//! `ukai-core` as one file that every client runs. It imports nothing, so any runtime loads it.
+//! `ukai-core` as the file that the page runs. It imports nothing.
 //!
 //! What goes in lies in memory from [`alloc`], and the call that gets it frees it. What comes out
 //! is a block: its length as a little-endian `u32`, and that many bytes. The shell reads it and
