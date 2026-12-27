@@ -15,10 +15,10 @@ pub use ukai_core_host::{
     RevokeAction, SessionAction as ThreadAction, SourceAnswer, Time, View, Written,
     view::{
         Agent, Answers, Ask, Attached, Choice, Contact, Copying, Dialog, DialogField, DialogKind,
-        DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, Model, NewThread,
-        Notice, Place, Placement, Project, ProjectCopy, Question, QuestionOption, Queued,
-        Revocation, SessionLink as ThreadLink, SessionPart as ThreadPart, Setup, StartQuestion,
-        Status, Surface, ThinkingChoice, Thread, ThreadState, ToolState, Waiting,
+        DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, MadeCall, Model,
+        NewThread, Notice, Place, Placement, Project, ProjectCopy, Question, QuestionOption,
+        Queued, Revocation, SessionLink as ThreadLink, SessionPart as ThreadPart, Setup,
+        StartQuestion, Status, Surface, ThinkingChoice, Thread, ThreadState, ToolState, Waiting,
     },
 };
 use ukai_core_host::{Input, Screen, Start, fresh_seed};
@@ -666,7 +666,23 @@ pub enum Item {
         state: ToolState,
         lines: Vec<String>,
         duration_ms: Option<u64>,
+        annotation: Option<String>,
+        output_lines: u32,
+        made: Vec<MadeCall>,
+        shows_made: bool,
     },
+}
+
+#[uniffi::remote(Record)]
+pub struct MadeCall {
+    pub call: String,
+    pub depth: u32,
+    pub name: String,
+    pub header: String,
+    pub state: ToolState,
+    pub annotation: Option<String>,
+    pub output_lines: u32,
+    pub shows_made: bool,
 }
 
 #[uniffi::remote(Enum)]

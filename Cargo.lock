@@ -9464,6 +9464,7 @@ dependencies = [
  "ukai-protocol",
  "ukai-store",
  "ukai-web",
+ "unicode-width",
 ]
 
 [[package]]
@@ -9493,6 +9494,7 @@ dependencies = [
  "jiff 0.2.35",
  "makima-agent",
  "makima-config",
+ "makima-domain",
  "makima-lua",
  "makima-providers",
  "makima-storage",

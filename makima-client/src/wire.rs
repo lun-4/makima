@@ -12,6 +12,9 @@ use serde::Serialize;
 
 use crate::values::Raw;
 
+/// The kinds of output that are a text.
+const TEXT_OUTPUTS: [&str; 2] = ["Plain", "Markdown"];
+
 record! {
     /// Of `makima_protocol::rpc::RpcError`.
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,8 +101,39 @@ tagged! {
             parent: Option<String>,
             tool: String,
             summary: String = default,
+            children: Option<String>,
         },
-        "ended" => Ended { is_error: bool = default },
+        "ended" => Ended {
+            is_error: bool = default,
+            annotation: Option<String>,
+            output: Maybe<OutputLines> = default,
+        },
+    }
+}
+
+/// How many lines a `makima_agent::ToolOutput` has, if it is a text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OutputLines(pub(crate) u32);
+
+record! {
+    struct TextOutput<'a> {
+        text: Cow<'a, str>,
+    }
+}
+
+impl<'json> FromJson<'json> for OutputLines {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        let mut lines = 0;
+        reader.object(&mut |reader, kind| {
+            if TEXT_OUTPUTS.contains(&kind) {
+                let TextOutput { text } = TextOutput::read(reader)?;
+                lines = u32::try_from(text.lines().count()).unwrap_or(u32::MAX);
+            } else {
+                RawRef::<'json>::read(reader)?;
+            }
+            Ok(())
+        })?;
+        Ok(Self(lines))
     }
 }
 

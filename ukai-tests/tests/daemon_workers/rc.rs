@@ -633,8 +633,13 @@ fn command_line(tui: &mut Tui, command: &str) {
 fn command_until_turn(home: &Home, tui: &mut Tui, command: &str, shown: &str) -> Turn {
     tui.type_keys(command.as_bytes());
     tui.wait_for_text(shown);
+    until_turn(home, tui, ENTER)
+}
+
+/// Presses it until the provider hears of it: a key can get lost beside a new size of the terminal.
+pub(super) fn until_turn(home: &Home, tui: &mut Tui, key: &[u8]) -> Turn {
     loop {
-        tui.type_keys(ENTER);
+        tui.type_keys(key);
         if let Ok(turn) = home.provider.turns.recv_timeout(ENTER_LOST) {
             return turn;
         }

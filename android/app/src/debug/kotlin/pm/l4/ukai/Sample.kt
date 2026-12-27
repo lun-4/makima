@@ -94,7 +94,7 @@ object Sample {
     ).map { Model(it, it.substringBefore('/')) }
 
     private fun call(id: String, name: String, header: String, ms: Long?, state: ToolState = ToolState.DONE, vararg lines: String) =
-        Item.Tool(id, name, header, state, lines.toList(), ms?.toULong())
+        Item.Tool(id, name, header, state, lines.toList(), ms?.toULong(), null, 0u, emptyList(), false)
 
     fun asks(id: String): List<Ask> = when (id) {
         "build" -> listOf(

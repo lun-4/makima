@@ -831,7 +831,7 @@ pub fn truncate_to_header(text: &mut String) {
     text.truncate(end);
 }
 
-pub(crate) fn append_annotation(ann: &mut Option<String>, suffix: &str) {
+pub fn append_annotation(ann: &mut Option<String>, suffix: &str) {
     match ann {
         Some(a) => write!(a, " · {suffix}").unwrap(),
         None => *ann = Some(suffix.to_owned()),

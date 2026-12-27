@@ -12,7 +12,7 @@ class TranscriptTest {
     private val user = Item.User("do it", 0u)
     private val agent = Item.Agent("done", null)
     private val thought = Item.Thinking("hm", null)
-    private fun call(state: ToolState = ToolState.DONE) = Item.Tool("c", "bash", "ls", state, emptyList(), null)
+    private fun call(state: ToolState = ToolState.DONE) = Item.Tool("c", "bash", "ls", state, emptyList(), null, null, 0u, emptyList(), false)
 
     private fun keys(items: List<Item>, foldNewest: Boolean) = rows(Conversation(items = items), foldNewest).map { it.key }
 

@@ -39,6 +39,7 @@ use makima_storage::version;
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
 #[cfg(test)]
@@ -351,15 +352,30 @@ impl MessagesPanel {
         }
         for mut msg in msgs {
             if let Some(known) = msg.role.tool_id().and_then(|id| before.remove(id)) {
-                msg.render_snapshot = known.render_snapshot;
-                msg.render_header = known.render_header;
-                if known.tool_output.is_some() {
-                    truncate_to_header(&mut msg.text);
-                }
-                msg.tool_output = known.tool_output;
-                msg.snapshot_theme_gen = known.snapshot_theme_gen;
+                keep_drawn(known, &mut msg);
             }
             self.push(msg);
+        }
+    }
+
+    /// The call as it stands now, with those that it made. What was drawn of them stays.
+    pub fn replace_call(&mut self, mut call: DisplayMessage) {
+        let Some(id) = call.role.tool_id().map(str::to_owned) else {
+            return;
+        };
+        let Some(known) = self.find_call_mut(&id) else {
+            return;
+        };
+        let mut before = Vec::new();
+        name_calls(&known.calls, &mut before);
+        let nothing = DisplayMessage::new(DisplayRole::Done, String::new());
+        keep_drawn(mem::replace(known, nothing), &mut call);
+        let mut after = Vec::new();
+        name_calls(&call.calls, &mut after);
+        *known = call;
+        self.redraw_call(&id);
+        for (made, _) in after.iter().filter(|made| !before.contains(made)) {
+            self.redraw_call(made);
         }
     }
 
@@ -2402,6 +2418,35 @@ fn find_call<'a>(messages: &'a [DisplayMessage], id: &str) -> Option<&'a Display
             find_call(&msg.calls, id)
         }
     })
+}
+
+/// What a worker drew of a call, which comes only once.
+fn keep_drawn(known: DisplayMessage, now: &mut DisplayMessage) {
+    now.render_snapshot = known.render_snapshot;
+    now.render_header = known.render_header;
+    if known.tool_output.is_some() {
+        truncate_to_header(&mut now.text);
+    }
+    now.tool_output = known.tool_output;
+    now.snapshot_theme_gen = known.snapshot_theme_gen;
+    now.timestamp = now.timestamp.take().or(known.timestamp);
+    let mut made = known.calls;
+    for call in &mut now.calls {
+        let is_it = |made: &DisplayMessage| made.role.tool_id() == call.role.tool_id();
+        if let Some(place) = made.iter().position(is_it) {
+            keep_drawn(made.swap_remove(place), call);
+        }
+    }
+}
+
+/// The calls, at any depth, each with how far it got.
+fn name_calls(calls: &[DisplayMessage], found: &mut Vec<(String, ToolStatus)>) {
+    for call in calls {
+        if let DisplayRole::Tool(tool) = &call.role {
+            found.push((tool.id.clone(), tool.status));
+        }
+        name_calls(&call.calls, found);
+    }
 }
 
 fn find_call_mut<'a>(

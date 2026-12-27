@@ -18,9 +18,9 @@ use serde::Serialize;
 use crate::{
     buffer::Followed,
     connection::Call,
-    journal::{Change, Journal, Piece, ToolCall},
+    journal::{Change, Journal, Made, Piece, ToolCall},
     values::Raw,
-    view::{Item, SessionPart, ToolState},
+    view::{Item, MadeCall, SessionPart, ToolState},
     wire::{Body, Buffer, BufferNews, Happening, Headers, Maybe, ToolRun},
 };
 
@@ -58,6 +58,17 @@ struct Looked {
     /// Since the call was over, the oldest first. They change what is drawn.
     clicks: Vec<Clicked>,
     is_changed: bool,
+    refused: Refused,
+}
+
+/// A worker draws no body of a call that runs, and may say so for one that is over by now.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Refused {
+    #[default]
+    No,
+    /// It is asked again once the call is over.
+    Once,
+    ForGood,
 }
 
 pub(crate) struct Calls {
@@ -167,6 +178,10 @@ impl Calls {
             }
             Happening::CallShows { id, buffer } => self.seen(id).buffer.draw(buffer),
             Happening::CallDrawn { id, snapshot } => {
+                // Nobody looks yet, but what it drew last while it ran is not all of it.
+                if !self.looked.contains_key(&id) && self.buffer(&id).is_some() {
+                    return self.seen(id).buffer.draw(snapshot);
+                }
                 let body = Some(snapshot);
                 self.drawn(&id, Body { body });
             }
@@ -334,6 +349,37 @@ impl Calls {
         }
     }
 
+    /// Whether the worker drew it since it is over.
+    pub(crate) fn has_body(&self, call: &str) -> bool {
+        let looked = self.looked.get(call);
+        looked.is_some_and(|looked| looked.body.is_some())
+    }
+
+    /// The worker has no body for it.
+    pub(crate) fn refused(&mut self, call: &str) {
+        if let Some(looked) = self.looked.get_mut(call) {
+            looked.refused = match looked.refused {
+                Refused::No => Refused::Once,
+                Refused::Once | Refused::ForGood => Refused::ForGood,
+            };
+        }
+    }
+
+    /// Bodies that a worker did not have while their calls ran, each with its call.
+    pub(crate) fn ask_refused(&mut self, journal: &Journal) -> Vec<(String, Call)> {
+        let refused = self.looked.iter();
+        let refused = refused.filter(|(call, looked)| {
+            looked.refused == Refused::Once && looked.body.is_none() && self.is_over(journal, call)
+        });
+        let refused: Vec<String> = refused.map(|(call, _)| call.clone()).collect();
+        let asked = refused.into_iter().filter_map(|call| {
+            self.looked.get_mut(&call)?.refused = Refused::ForGood;
+            let asked = self.ask_body(journal, &call)?;
+            Some((call, asked))
+        });
+        asked.collect()
+    }
+
     /// The link is gone, with everything that was asked.
     pub(crate) fn lost(&mut self) {
         for seen in self.seen.values_mut() {
@@ -402,13 +448,15 @@ impl Calls {
         // A worker that does not have the tool, or not yet, only says its name.
         let header = seen.header.clone().filter(|header| *header != call.name);
         let header = header.unwrap_or_else(|| summary(&call.input));
+        let annotation = annotation(journal, &call.id, seen);
         Item::Tool {
             call: call.id.clone(),
             name: call.name.clone(),
-            header: match &seen.annotation {
-                Some(annotation) => format!("{header}{ANNOTATION}{annotation}"),
-                None => header,
-            },
+            header: annotated(header, annotation.as_deref()),
+            annotation,
+            output_lines: output_lines(journal, &call.id),
+            made: self.made(journal, &call.id),
+            shows_made: journal.shows_made(&call.id),
             state: match has_failed {
                 _ if !self.is_over(journal, &call.id) => ToolState::Running,
                 Some(true) => ToolState::Failed,
@@ -420,6 +468,36 @@ impl Calls {
             },
             duration_ms: seen.duration_ms,
         }
+    }
+
+    /// The calls that this one made, with all that those made behind each.
+    fn made(&self, journal: &Journal, call: &str) -> Vec<MadeCall> {
+        let mut found = Vec::new();
+        let mut left: Vec<(u32, &Made)> = journal.made_by(call).rev().map(|it| (0, it)).collect();
+        while let Some((depth, made)) = left.pop() {
+            let unseen = Seen::default();
+            let seen = self.seen.get(&made.call).unwrap_or(&unseen);
+            let header = seen.header.as_ref().filter(|header| **header != made.tool);
+            let header = header.unwrap_or(&made.summary).clone();
+            let annotation = annotation(journal, &made.call, seen);
+            found.push(MadeCall {
+                call: made.call.clone(),
+                depth,
+                name: made.tool.clone(),
+                header: annotated(header, annotation.as_deref()),
+                state: match made.has_failed {
+                    None => ToolState::Running,
+                    Some(true) => ToolState::Failed,
+                    Some(false) => ToolState::Done,
+                },
+                annotation,
+                output_lines: output_lines(journal, &made.call),
+                shows_made: journal.shows_made(&made.call),
+            });
+            let deeper = journal.made_by(&made.call).rev();
+            left.extend(deeper.map(|it| (depth + 1, it)));
+        }
+        found
     }
 
     /// The bodies that changed and are on screen.
@@ -460,6 +538,25 @@ impl Seen {
     }
 }
 
+/// What a call said of itself when it started or was asked for, and when it ended.
+fn annotation(journal: &Journal, call: &str, seen: &Seen) -> Option<String> {
+    let of_end = || journal.end(call).and_then(|end| end.annotation.clone());
+    seen.annotation.clone().or_else(of_end)
+}
+
+fn annotated(header: String, annotation: Option<&str>) -> String {
+    match annotation {
+        Some(annotation) => format!("{header}{ANNOTATION}{annotation}"),
+        None => header,
+    }
+}
+
+fn output_lines(journal: &Journal, call: &str) -> u32 {
+    let end = journal.end(call).filter(|_| !journal.is_job(call));
+    let end = end.filter(|end| end.annotation.is_none());
+    end.map_or(0, |end| end.lines)
+}
+
 /// What a call that runs shows without a body: what it prints, or else the calls that it made.
 fn printed(journal: &Journal, call: &str, seen: Option<&Seen>) -> String {
     let printed = seen.map(Seen::printed).unwrap_or_default();
@@ -468,6 +565,7 @@ fn printed(journal: &Journal, call: &str, seen: Option<&Seen>) -> String {
     }
     let made: Vec<String> = journal
         .made_by(call)
+        .rev()
         .take(SHOWN_MADE)
         .map(|made| {
             let state = match made.has_failed {
@@ -475,7 +573,10 @@ fn printed(journal: &Journal, call: &str, seen: Option<&Seen>) -> String {
                 Some(true) => ": failed",
                 Some(false) => ": done",
             };
-            format!("{}{state}", made.what.trim_end())
+            format!(
+                "{}{state}",
+                format!("{} {}", made.tool, made.summary).trim_end()
+            )
         })
         .collect();
     made.into_iter().rev().collect::<Vec<_>>().join("\n")
@@ -684,6 +785,70 @@ mod tests {
 
     fn made(op: &Value) -> Value {
         json!({ "t": "call", "id": "nested", "d": op })
+    }
+
+    #[test]
+    fn a_call_has_those_that_it_made_with_how_they_ended() {
+        let (calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        let mut record = |id: &str, op: &Value| {
+            let change = apply(&mut journal, &json!({ "t": "call", "id": id, "d": op }));
+            let goes_back = change.calls.iter().map(|call| journal.made_for(call));
+            assert!(goes_back.into_iter().all(|call| call == CALL));
+        };
+        let opened = |parent: Option<&str>, children: Option<&str>| {
+            json!({ "op": "opened", "parent": parent, "tool": "read", "summary": "a",
+                "children": children })
+        };
+        record(CALL, &opened(None, Some("result")));
+        record("first", &opened(Some(CALL), None));
+        record("deeper", &opened(Some("first"), None));
+        record("second", &opened(Some(CALL), None));
+        let output = json!({ "Plain": { "text": "one\ntwo", "extra": 1 } });
+        record("first", &json!({ "op": "ended", "output": output }));
+        let ended = json!({ "op": "ended", "is_error": true, "annotation": "3 matches",
+            "output": output });
+        record("second", &ended);
+        let piece = journal.pieces(AGENT, 0).next().unwrap();
+        let Item::Tool {
+            made, shows_made, ..
+        } = calls.item(&journal, piece)
+        else {
+            panic!("a call is no other item");
+        };
+        assert!(shows_made);
+        let made: Vec<_> = made
+            .iter()
+            .map(|it| {
+                (
+                    it.call.as_str(),
+                    it.depth,
+                    it.state,
+                    it.output_lines,
+                    &*it.header,
+                )
+            })
+            .collect();
+        let expected = [
+            ("first", 0, ToolState::Done, 2, "a"),
+            ("deeper", 1, ToolState::Running, 0, "a"),
+            ("second", 0, ToolState::Failed, 0, "a \u{b7} 3 matches"),
+        ];
+        assert_eq!(made, expected);
+    }
+
+    #[test]
+    fn a_body_that_was_refused_is_asked_for_again_once_the_call_is_over() {
+        let (mut calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        assert!(calls.look(&journal, AGENT, CALL, true).is_some());
+        calls.refused(CALL);
+        assert!(calls.ask_refused(&journal).is_empty());
+        apply(
+            &mut journal,
+            &json!({ "t": "call", "id": CALL, "d": { "op": "ended" } }),
+        );
+        assert_eq!(calls.ask_refused(&journal).len(), 1);
+        calls.refused(CALL);
+        assert!(calls.ask_refused(&journal).is_empty());
     }
 
     #[test_case("a_buffer" ; "unless_it_draws")]

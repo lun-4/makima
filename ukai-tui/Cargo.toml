@@ -15,6 +15,7 @@ futures-lite = { workspace = true }
 jiff = { workspace = true }
 makima-agent = { workspace = true }
 makima-config = { workspace = true }
+makima-domain = { workspace = true }
 makima-lua = { workspace = true }
 makima-providers = { workspace = true }
 makima-storage = { workspace = true }

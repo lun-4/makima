@@ -34,3 +34,4 @@ ukai-plugins = { workspace = true }
 ukai-protocol = { workspace = true }
 ukai-store = { workspace = true, features = ["test-support"] }
 ukai-web = { workspace = true }
+unicode-width = { workspace = true }

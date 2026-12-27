@@ -150,6 +150,8 @@ enum About {
     Stop,
     Headers,
     Body(String),
+    /// The same, once the call is over. What came meanwhile is at least as good.
+    LateBody(String),
     Search(Search),
     History,
     /// What plugins call somebody who writes.
@@ -440,6 +442,9 @@ impl Session {
         } = self;
         if let Some(call) = items.ask_headers(id, journal, calls) {
             self.ask(turn, &call, About::Headers);
+        }
+        for (call, asked) in self.calls.ask_refused(&self.journal) {
+            self.ask(turn, &asked, About::LateBody(call));
         }
         for (writer, call) in self.items.ask_writers(&self.journal) {
             self.ask(turn, &call, About::Name(writer));
@@ -1154,6 +1159,13 @@ impl Session {
                     self.calls.drawn(&call, body);
                 }
             }
+            (About::LateBody(call), Ok(body)) => {
+                if let Some(body) = read::<Body>(turn.out, &call, &body)
+                    && !self.calls.has_body(&call)
+                {
+                    self.calls.drawn(&call, body);
+                }
+            }
             (About::Search(search), answer) => self.found(turn, composer, search, answer.ok()),
             (About::History, Ok(history)) => {
                 if let Some(History { entries }) = read(turn.out, STATE_GET, &history) {
@@ -1181,9 +1193,19 @@ impl Session {
             }
             (About::Told, Err(failure)) => self.tell(turn, failure.message, true),
             (
-                About::Asked | About::Headers | About::Body(_) | About::History | About::Name(_),
+                about @ (About::Asked
+                | About::Headers
+                | About::Body(_)
+                | About::LateBody(_)
+                | About::History
+                | About::Name(_)),
                 Err(Failure { message, .. }),
-            ) => turn.out.log(format!("a worker did not answer: {message}")),
+            ) => {
+                if let About::Body(call) = about {
+                    self.calls.refused(&call);
+                }
+                turn.out.log(format!("a worker did not answer: {message}"));
+            }
             (About::Alive | About::Told, _) => {}
         }
     }

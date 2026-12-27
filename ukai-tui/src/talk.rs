@@ -4,22 +4,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use makima_config::UiConfig;
+use makima_config::{ClockFormat, UiConfig};
+use makima_domain::calls::ChildCalls;
 use makima_lua::{WinView, as_json};
 use makima_providers::ImageSource;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use serde_json::json;
 use ukai_core_host::SessionAction;
-use ukai_core_host::view::{Item, Live, ToolState};
+use ukai_core_host::view::{Item, Live, MadeCall, ToolState};
 
 use makima_ui::components::messages::MessagesPanel;
-use makima_ui::components::tool_display::{assistant_prefix, label_prefix, thinking_prefix};
+use makima_ui::components::tool_display::{
+    append_annotation, assistant_prefix, chip_prefix, format_timestamp_now, label_prefix,
+    thinking_prefix,
+};
 use makima_ui::components::{DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus};
 use makima_ui::selection::Selection;
 use makima_ui::theme::ThemesProvider;
 
 use super::surfaces::{ONLY, SPLASH, touch};
+
+/// Between a header and its annotation, as the core writes them in one line.
+const ANNOTATION: &str = " · ";
 
 pub(super) struct Talk {
     pub(super) panel: MessagesPanel,
@@ -40,11 +47,13 @@ pub(super) struct Talk {
     pub(super) retry: Option<String>,
     /// The size that the worker draws the splash of an empty conversation in.
     splash: Option<(u16, u16)>,
+    clock: ClockFormat,
 }
 
 impl Talk {
     pub(super) fn new(config: UiConfig, themes: Arc<dyn ThemesProvider>) -> Self {
         Self {
+            clock: config.clock_format,
             panel: MessagesPanel::new(config, None, themes),
             first: 0,
             items: Vec::new(),
@@ -99,9 +108,8 @@ impl Talk {
             };
             match (&item, &*known) {
                 (new, old) if new == old => {}
-                (Item::Tool { call, state, .. }, Item::Tool { call: old, .. }) if call == old => {
-                    let text = text_of(&item);
-                    self.panel.update_call(call, status_of(*state), text);
+                (Item::Tool { call, .. }, Item::Tool { call: old, .. }) if call == old => {
+                    self.panel.replace_call(message_of(&item));
                     *known = item;
                 }
                 _ => {
@@ -129,8 +137,17 @@ impl Talk {
     }
 
     fn write(&mut self, from: usize, items: Vec<Item>) {
-        self.panel
-            .rewrite(from, items.iter().map(message_of).collect());
+        let is_new = |index: usize| from > 0 && from + index >= self.items.len();
+        let messages = items.iter().enumerate().map(|(index, item)| {
+            let mut message = message_of(item);
+            // Of one that was there before, nobody here saw the beginning.
+            if is_new(index) && is_running(item) {
+                message.timestamp = Some(format_timestamp_now(self.clock));
+            }
+            message
+        });
+        let messages = messages.collect();
+        self.panel.rewrite(from, messages);
         for (index, item) in items.iter().enumerate() {
             let at = (self.first + from + index) as u32;
             if let Item::User { pictures, .. } = item {
@@ -162,9 +179,11 @@ impl Talk {
             panel.streaming_text.clear();
             panel.streaming_thinking.clear();
         }
-        let prefix = |of: fn() -> Arc<str>| live.writer.as_deref().map_or_else(of, label_prefix);
-        panel.streaming_text.set_prefix(prefix(assistant_prefix));
-        panel.streaming_thinking.set_prefix(prefix(thinking_prefix));
+        let writer = live.writer.as_deref();
+        let of_text = writer.map_or_else(assistant_prefix, chip_prefix);
+        panel.streaming_text.set_prefix(of_text);
+        let of_thinking = writer.map_or_else(thinking_prefix, label_prefix);
+        panel.streaming_thinking.set_prefix(of_thinking);
         if !live.text.is_empty() {
             panel.streaming_text.push(&live.text);
         }
@@ -285,9 +304,15 @@ fn text_of(item: &Item) -> String {
         | Item::Agent { text, .. }
         | Item::Thinking { text, .. }
         | Item::Note { text, .. } => text.clone(),
-        Item::Tool { header, lines, .. } => {
+        Item::Tool {
+            header,
+            lines,
+            annotation,
+            ..
+        } => {
+            let header = without(header, annotation.as_deref());
             let lines = lines.iter().map(String::as_str);
-            let text: Vec<&str> = [header.as_str()].into_iter().chain(lines).collect();
+            let text: Vec<&str> = [header].into_iter().chain(lines).collect();
             text.join("\n")
         }
     }
@@ -309,10 +334,65 @@ fn message_of(item: &Item) -> DisplayMessage {
         })),
     };
     let mut message = DisplayMessage::new(role, text_of(item));
-    if let Item::Agent { writer, .. } | Item::Thinking { writer, .. } = item {
-        message.label = writer.as_deref().map(label_prefix);
+    match item {
+        Item::Agent { writer, .. } => message.label = writer.as_deref().map(chip_prefix),
+        Item::Thinking { writer, .. } => message.label = writer.as_deref().map(label_prefix),
+        Item::Tool {
+            annotation,
+            output_lines,
+            made,
+            shows_made,
+            ..
+        } => {
+            message.annotation = annotated(annotation.as_deref(), *output_lines);
+            message.children = shows_made.then_some(ChildCalls::Result);
+            message.calls = calls_of(made, 0).0;
+        }
+        Item::User { .. } | Item::Note { .. } => {}
     }
     message
+}
+
+fn is_running(item: &Item) -> bool {
+    let running = ToolState::Running;
+    matches!(item, Item::Tool { state, .. } if *state == running)
+}
+
+/// The panel has a place of its own for the annotation.
+fn without<'a>(header: &'a str, annotation: Option<&str>) -> &'a str {
+    let short = annotation.and_then(|it| header.strip_suffix(it)?.strip_suffix(ANNOTATION));
+    short.unwrap_or(header)
+}
+
+/// As a session of makima says how much a call said.
+fn annotated(annotation: Option<&str>, lines: u32) -> Option<String> {
+    let mut annotation = annotation.map(str::to_owned);
+    if lines > 0 {
+        append_annotation(&mut annotation, &format!("{lines} lines"));
+    }
+    annotation
+}
+
+/// The calls of this depth at the front, and how many of `made` they and theirs are.
+fn calls_of(made: &[MadeCall], depth: u32) -> (Vec<DisplayMessage>, usize) {
+    let mut calls = Vec::new();
+    let mut at = 0;
+    while let Some(call) = made.get(at).filter(|call| call.depth == depth) {
+        let role = ToolRole {
+            id: call.call.clone(),
+            status: status_of(call.state),
+            name: call.name.as_str().into(),
+        };
+        let header = without(&call.header, call.annotation.as_deref()).to_owned();
+        let mut message = DisplayMessage::new(DisplayRole::Tool(Box::new(role)), header);
+        message.annotation = annotated(call.annotation.as_deref(), call.output_lines);
+        message.children = call.shows_made.then_some(ChildCalls::Result);
+        let (deeper, count) = calls_of(&made[at + 1..], depth + 1);
+        message.calls = deeper;
+        calls.push(message);
+        at += 1 + count;
+    }
+    (calls, at)
 }
 
 #[cfg(test)]
@@ -339,6 +419,10 @@ mod tests {
             state,
             lines: vec![line.to_owned()],
             duration_ms: None,
+            annotation: None,
+            output_lines: 0,
+            made: Vec::new(),
+            shows_made: false,
         }
     }
 

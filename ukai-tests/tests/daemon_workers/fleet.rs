@@ -29,6 +29,8 @@ const FIRST: &str = "what the desk said at dawn";
 const SECOND: &str = "what the desk said at noon";
 const THIRD: &str = "what the desk said at dusk";
 
+#[path = "both.rs"]
+mod both;
 #[path = "phone.rs"]
 mod phone;
 #[path = "tui.rs"]

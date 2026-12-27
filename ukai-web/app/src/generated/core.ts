@@ -244,7 +244,9 @@ export type Item =
   | { agent: { text: string; writer: string | null } }
   | { thinking: { text: string; writer: string | null } }
   | { note: { text: string; is_error: boolean } }
-  | { tool: { call: string; name: string; header: string; state: ToolState; lines: Array<string>; duration_ms: number | null } };
+  | { tool: { call: string; name: string; header: string; state: ToolState; lines: Array<string>; duration_ms: number | null; annotation: string | null; output_lines: number; made: Array<MadeCall>; shows_made: boolean } };
+
+export type MadeCall = { call: string; depth: number; name: string; header: string; state: ToolState; annotation: string | null; output_lines: number; shows_made: boolean };
 
 export type ToolState =
   | "running"

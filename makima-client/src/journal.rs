@@ -19,10 +19,13 @@ use crate::{
     view::Agent,
     wire::{
         AgentRecord, Block, CallOp, Change as StateChange, JobCall, JobResult, Maybe, Message,
-        ModeName, ModelName, Picture, PlanEntry, Record, Thinking, TurnOutcome, cost_of,
+        ModeName, ModelName, OutputLines, Picture, PlanEntry, Record, Thinking, TurnOutcome,
+        cost_of,
     },
 };
 
+/// Of `makima_domain::calls::ChildCalls`.
+const MADE_IS_RESULT: &str = "result";
 const SUMMARIZED: &str = "Everything above was summarized for the model.";
 const UNREADABLE: &str = "a record does not decode";
 const ERROR_LEVEL: &str = "error";
@@ -113,11 +116,20 @@ struct Job {
     is_over: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct End {
+    pub(crate) annotation: Option<String>,
+    /// None for an output that is no text.
+    pub(crate) lines: u32,
+}
+
 /// A call that another one made.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Made {
+    pub(crate) call: String,
     by: String,
-    pub(crate) what: String,
+    pub(crate) tool: String,
+    pub(crate) summary: String,
     /// Once it is over.
     pub(crate) has_failed: Option<bool>,
 }
@@ -211,6 +223,9 @@ pub(crate) struct Journal {
     outcomes: BTreeMap<String, Outcome>,
     /// Calls that are over, maybe without an outcome yet.
     ended: BTreeSet<String>,
+    ends: BTreeMap<String, End>,
+    /// Calls whose [made](Self::made) ones are what they have to show.
+    showing_made: BTreeSet<String>,
     /// The calls that other calls made, and which each of those made, in order.
     made: BTreeMap<String, Made>,
     makers: BTreeMap<String, Vec<String>>,
@@ -328,17 +343,42 @@ impl Journal {
         self.ended.contains(call) && !self.is_job(call)
     }
 
-    /// The calls that this one made, the newest first.
-    pub(crate) fn made_by(&self, call: &str) -> impl Iterator<Item = &Made> {
-        let made = self.makers.get(call).into_iter().flatten().rev();
+    /// The calls that this one made, the oldest first.
+    pub(crate) fn made_by(&self, call: &str) -> impl DoubleEndedIterator<Item = &Made> {
+        let made = self.makers.get(call).into_iter().flatten();
         made.filter_map(|id| self.made.get(id))
     }
 
+    /// The call of the model that this one goes back to, which may be itself.
+    pub(crate) fn made_for<'a>(&'a self, mut call: &'a str) -> &'a str {
+        while let Some(made) = self.made.get(call) {
+            call = &made.by;
+        }
+        call
+    }
+
+    /// Whether the calls that this one makes are what it has to show.
+    pub(crate) fn shows_made(&self, call: &str) -> bool {
+        self.showing_made.contains(call)
+    }
+
+    /// What there is to know of how a call ended, besides what it says.
+    pub(crate) fn end(&self, call: &str) -> Option<&End> {
+        self.ends.get(call)
+    }
+
     /// One that is there already runs again, and what it made is void.
-    fn open_call(&mut self, id: String, by: Option<String>, what: String, change: &mut Change) {
+    fn open_call(
+        &mut self,
+        id: String,
+        by: Option<String>,
+        (tool, summary): (String, String),
+        change: &mut Change,
+    ) {
         let mut void = vec![id.clone()];
         while let Some(id) = void.pop() {
             self.ended.remove(&id);
+            self.ends.remove(&id);
             if let Some(Made { by, .. }) = self.made.remove(&id)
                 && let Some(made) = self.makers.get_mut(&by)
             {
@@ -350,11 +390,12 @@ impl Journal {
             let made = self.makers.entry(by.clone()).or_default();
             made.push(id.clone());
             change.calls.push(by.clone());
-            let has_failed = None;
             let made = Made {
+                call: id.clone(),
                 by,
-                what,
-                has_failed,
+                tool,
+                summary,
+                has_failed: None,
             };
             self.made.insert(id.clone(), made);
         }
@@ -526,8 +567,23 @@ impl Journal {
                     parent,
                     tool,
                     summary,
-                } => self.open_call(id, parent, format!("{tool} {summary}"), change),
-                CallOp::Ended { is_error } => {
+                    children,
+                } => {
+                    if children.as_deref() == Some(MADE_IS_RESULT) {
+                        self.showing_made.insert(id.clone());
+                    }
+                    self.open_call(id, parent, (tool, summary), change);
+                }
+                CallOp::Ended {
+                    is_error,
+                    annotation,
+                    output,
+                } => {
+                    let end = End {
+                        annotation,
+                        lines: output.0.map_or(0, |OutputLines(lines)| lines),
+                    };
+                    self.ends.insert(id.clone(), end);
                     if let Some(made) = self.made.get_mut(&id) {
                         made.has_failed = Some(is_error);
                         change.calls.push(made.by.clone());

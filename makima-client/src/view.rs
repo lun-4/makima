@@ -131,7 +131,32 @@ pub enum Item {
         lines: Vec<String>,
         /// Only of calls that ended while the session was open.
         duration_ms: Option<u64>,
+        /// What there is to know besides, as the end of `header` has it: a time limit, a size.
+        annotation: Option<String>,
+        /// How many lines it said, once it is done and says nothing itself of what came out. None for
+        /// something else than a text.
+        output_lines: u32,
+        /// The calls that it made, and that those made, in the order they were made. Each stands
+        /// before those that it made itself.
+        made: Vec<MadeCall>,
+        /// They are what it has to show, and its own body is not.
+        shows_made: bool,
     },
+}
+
+/// A call that another one made. Its body can be [looked](crate::SessionAction::Look) at too.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MadeCall {
+    pub call: String,
+    /// How many calls are between it and the one of the model.
+    pub depth: u32,
+    /// As for [`Item::Tool`], and the next ones too.
+    pub name: String,
+    pub header: String,
+    pub state: ToolState,
+    pub annotation: Option<String>,
+    pub output_lines: u32,
+    pub shows_made: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -359,6 +384,19 @@ mod tests {
                     state: ToolState::Failed,
                     lines: vec![text()],
                     duration_ms: None,
+                    annotation: Some(text()),
+                    output_lines: 1,
+                    made: vec![MadeCall {
+                        call: text(),
+                        depth: 0,
+                        name: text(),
+                        header: text(),
+                        state: ToolState::Done,
+                        annotation: None,
+                        output_lines: 0,
+                        shows_made: false,
+                    }],
+                    shows_made: true,
                 }],
             },
             SessionPart::Live(Live::default()),

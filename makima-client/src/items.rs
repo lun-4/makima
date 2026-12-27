@@ -191,6 +191,8 @@ impl Items {
         let agent = self.agent(journal).to_owned();
         let total = journal.len(&agent);
         let changed = calls.take_changed();
+        let changed = changed.iter().map(|call| journal.made_for(call).to_owned());
+        let changed: BTreeSet<String> = changed.collect();
         let mut room = Room {
             items: MOST_ITEMS,
             bytes: MOST_BYTES,

@@ -5,6 +5,7 @@ use test_case::test_case;
 
 use super::super::rc::{ENTER, ESCAPE, INTERRUPT, MODEL_ARG, open_attached};
 use super::super::terminal::Tui;
+use super::both::rows;
 use super::waiting::{self, Screen};
 use super::*;
 
@@ -18,7 +19,7 @@ const AGENTS: &[u8] = b"\x18";
 /// On the row above a thread, while it is connected.
 pub(super) const BACK: &str = "Alt+Q";
 const NOT_CONNECTED: &str = "not connected";
-const TOO_EARLY: &str = "one moment...";
+pub(super) const TOO_EARLY: &str = "one moment...";
 const PERMISSION_TITLE: &str = " Permission Required ";
 /// Only below the list of threads.
 const LIST: &str = " delete";
@@ -339,8 +340,7 @@ fn a_subagent_has_its_path_and_a_batch_lists_its_calls() {
         ] }),
     );
     let shows = |tui: &mut Tui, text: &str| {
-        let is_there =
-            |frame: &[u8]| without_colors(&String::from_utf8_lossy(frame)).contains(text);
+        let is_there = |frame: &[u8]| rows(frame).iter().any(|row| row.contains(text));
         tui.wait_until(text, is_there);
     };
     let mut tui = open(&desk);
@@ -352,8 +352,8 @@ fn a_subagent_has_its_path_and_a_batch_lists_its_calls() {
     tui.type_keys(DOWN);
     tui.type_keys(ENTER);
     shows(&mut tui, PATH);
-    shows(&mut tui, "bash true: done");
-    shows(&mut tui, "bash for i in");
+    shows(&mut tui, "true (1 lines)");
+    shows(&mut tui, "Waiting for output");
     fs::write(&go, "").unwrap();
     desk.home.provider.next_turn().finish("nothing there");
     tui.wait_for_text("nothing there");
