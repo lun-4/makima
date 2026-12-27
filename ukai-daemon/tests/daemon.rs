@@ -936,7 +936,7 @@ fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
     assert!(refused.contains(BAD_SECRET), "{refused}");
 
     let next = ticket(&mut at_desk);
-    enroll(&mut at_laptop, &format!("makima daemon enroll {next}\n")).unwrap();
+    enroll(&mut at_laptop, &format!("makima ukai enroll {next}\n")).unwrap();
     let late = ticket(&mut at_desk);
     let lifetime = TICKET_LIFETIME.as_millis() as u64;
     desk.clock.fetch_add(lifetime, Ordering::Relaxed);

@@ -26,7 +26,7 @@ pub fn run(
     let storage = StateDir::resolve().context("resolve data directory")?;
     open_store_or_warn(&cli.storage_selection()?, &storage)?;
 
-    let elsewhere = super::ukai::sessions(cli, &storage);
+    let elsewhere = crate::ukai::sessions(cli, &storage);
     let trust = project::resolve(&storage, &cwd, trust_mode);
     load_env_files(&trust.project_config);
 

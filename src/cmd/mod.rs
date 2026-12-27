@@ -3,9 +3,8 @@ mod host;
 mod stack;
 pub mod stats;
 mod storage;
-mod subcmd;
+pub(crate) mod subcmd;
 mod tui;
-mod ukai;
 mod worker;
 
 use std::env;
@@ -21,18 +20,13 @@ use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::env::ClientEnv;
 use makima_config::project::ProjectConfig;
-use makima_config::{
-    AgentConfig, Config, PermissionsConfig, StorageConfig, is_valid_wire_name, load_permissions,
-};
+use makima_config::{AgentConfig, Config, PermissionsConfig, is_valid_wire_name, load_permissions};
 use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
 use tracing::warn;
-use ukai_tui::UkaiParams;
-
-use ukai_daemon::Web;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, WebAddress, tool_name_forms,
+    AuthAction, Cli, Command, McpAction, StorageAction, TrustAction, tool_name_forms,
 };
 use crate::project_trust;
 use crate::storage_setup::open_store_or_warn;
@@ -45,7 +39,7 @@ const UNKNOWN_DISALLOWED_ERR: &str =
 const TOOL_NAME_HINT: &str = "Tool names hold only ASCII letters, digits, '-' and '_'. \
      Only a bare '*' is a wildcard, as in 'server.*'";
 
-fn startup_cwd() -> Result<PathBuf> {
+pub(crate) fn startup_cwd() -> Result<PathBuf> {
     env::current_dir().context(CWD_ERR)
 }
 
@@ -263,58 +257,8 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             cli.automode |= automode;
             acp::run(&cli, startup_cwd()?, model, trust_mode)?;
         }
-        Some(Command::Daemon {
-            action: Some(action),
-            ..
-        }) => {
-            let storage = StateDir::resolve().context("resolve state directory")?;
-            ukai::on_stdio(|input, out| ukai::membership(action, &storage, input, out))?;
-        }
-        Some(Command::Daemon {
-            listen,
-            advertise,
-            relay,
-            no_discovery,
-            no_local_discovery,
-            web: WebAddress(web),
-            phone_page,
-            projects_dir,
-            action: None,
-        }) => {
-            let storage = StateDir::resolve().context("resolve state directory")?;
-            let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
-            logging::init(&config.storage, &ClientEnv::default());
-            ukai::daemon(
-                &storage,
-                listen,
-                advertise,
-                ukai::Reach {
-                    network: ukai::network(relay, no_discovery, no_local_discovery),
-                    web: Web {
-                        listen: web,
-                        phone_page,
-                    },
-                },
-                projects_dir,
-            )?;
-        }
-        Some(Command::Ukai { action: None }) => {
-            let state = select_store(&cli)?;
-            logging::init(&StorageConfig::default(), &ClientEnv::default());
-            let cwd = startup_cwd()?;
-            tui::run_until_stopped(|stop, deferral| {
-                *deferral = Some(stop.defer());
-                let stop = stop.clone();
-                let params = UkaiParams { state, cwd, stop };
-                ukai_tui::run_ukai(params).context("run the ukai TUI")
-            })?;
-        }
-        Some(Command::Ukai {
-            action: Some(action),
-        }) => {
-            let storage = StateDir::resolve().context("resolve state directory")?;
-            ukai::on_stdio(|input, out| ukai::run(action, &storage, input, out))?;
-        }
+        #[cfg(feature = "ukai")]
+        Some(Command::Ukai(command)) => crate::ukai::run(command, &cli)?,
         Some(Command::Storage { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
             storage_command(action, &cli, &storage)?;

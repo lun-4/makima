@@ -1,4 +1,4 @@
-//! `makima daemon`: one per machine. It owns the directory of nodes and projects, runs the threads
+//! `makima ukai daemon`: one per machine. It owns the directory of nodes and projects, runs the threads
 //! of this machine in workers of its own, and answers ukai clients on loopback.
 
 mod activity;

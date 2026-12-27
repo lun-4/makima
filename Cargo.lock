@@ -4150,7 +4150,6 @@ dependencies = [
  "color-eyre",
  "crossterm",
  "event-listener",
- "flate2",
  "flume 0.11.1",
  "futures-lite",
  "isahc",
@@ -4158,6 +4157,7 @@ dependencies = [
  "libc",
  "makima-acp",
  "makima-agent",
+ "makima-cli",
  "makima-commands",
  "makima-config",
  "makima-domain",
@@ -4189,7 +4189,6 @@ dependencies = [
  "ukai-plugins",
  "ukai-protocol",
  "ukai-store",
- "ukai-tui",
  "ukai-web",
  "uuid",
 ]
@@ -4266,6 +4265,27 @@ dependencies = [
  "toml_edit 0.22.27",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "makima-cli"
+version = "0.7.0"
+dependencies = [
+ "async-signal",
+ "color-eyre",
+ "futures-lite",
+ "libc",
+ "makima-config",
+ "makima-domain",
+ "makima-lua",
+ "makima-storage",
+ "makima-store-remote",
+ "makima-ui",
+ "smol",
+ "tempfile",
+ "test-case",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -9187,14 +9207,32 @@ dependencies = [
 name = "ukai-cli"
 version = "0.7.0"
 dependencies = [
+ "async-signal",
+ "clap",
+ "color-eyre",
+ "flate2",
  "flume 0.11.1",
+ "futures-lite",
+ "jiff 0.2.35",
+ "libc",
+ "makima-cli",
+ "makima-config",
  "makima-domain",
  "makima-lua",
  "makima-protocol",
  "makima-storage",
+ "makima-store-remote",
+ "makima-ui",
+ "smol",
+ "tempfile",
  "test-case",
+ "tracing",
  "ukai-client",
+ "ukai-daemon",
+ "ukai-plugins",
  "ukai-protocol",
+ "ukai-tui",
+ "ukai-web",
 ]
 
 [[package]]

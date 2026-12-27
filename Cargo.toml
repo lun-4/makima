@@ -21,6 +21,7 @@ makima-domain = { workspace = true }
 makima-ui = { workspace = true }
 makima-agent = { workspace = true }
 makima-acp = { workspace = true }
+makima-cli = { workspace = true }
 makima-config = { workspace = true }
 makima-commands = { workspace = true }
 makima-providers = { workspace = true }
@@ -30,14 +31,7 @@ makima-lua = { workspace = true }
 makima-markdown = { workspace = true }
 makima-plugins = { workspace = true }
 makima-protocol = { workspace = true }
-ukai-cli = { workspace = true }
-ukai-client = { workspace = true }
-ukai-daemon = { workspace = true }
-ukai-plugins = { workspace = true }
-ukai-protocol = { workspace = true }
-ukai-tui = { workspace = true }
-ukai-web = { workspace = true }
-flate2 = { workspace = true }
+ukai-cli = { workspace = true, optional = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
 crossterm = { workspace = true }
@@ -58,6 +52,11 @@ event-listener = { workspace = true }
 open = { workspace = true }
 async-signal = { workspace = true }
 
+[features]
+default = ["ukai"]
+# ukai: threads on all your machines, and `/rc`. Without it nothing of ukai is in the program.
+ukai = ["dep:ukai-cli"]
+
 [dev-dependencies]
 makima-storage = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
@@ -66,9 +65,14 @@ tree-sitter-rust = { workspace = true }
 async-tungstenite = { workspace = true }
 base64 = { workspace = true }
 qrcode = { workspace = true }
+ukai-client = { workspace = true }
+ukai-daemon = { workspace = true }
 ukai-net = { workspace = true, features = ["test-support"] }
 ukai-phone = { workspace = true }
+ukai-plugins = { workspace = true }
+ukai-protocol = { workspace = true }
 ukai-store = { workspace = true, features = ["test-support"] }
+ukai-web = { workspace = true }
 
 [workspace]
 members = [
@@ -79,6 +83,7 @@ members = [
   "makima-acp",
   "makima-domain",
   "makima-agent",
+  "makima-cli",
   "makima-config",
   "makima-commands",
   "makima-docgen",
@@ -134,6 +139,7 @@ cordis-runtime = { path = "cordis-runtime" }
 makima-agent = { path = "makima-agent" }
 makima-domain = { path = "makima-domain" }
 makima-acp = { path = "makima-acp" }
+makima-cli = { path = "makima-cli" }
 makima-config = { path = "makima-config" }
 makima-commands = { path = "makima-commands" }
 makima-interpreter = { path = "makima-interpreter" }

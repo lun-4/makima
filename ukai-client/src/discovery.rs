@@ -21,7 +21,7 @@ pub const DAEMON_FILE: &str = "daemon.json";
 /// live file from a stale one better than a pid, which another process may have by now.
 pub const LOCK_FILE: &str = "daemon.lock";
 
-pub const NO_DAEMON: &str = "no ukai daemon runs on this machine; start one with `makima daemon`";
+pub const NO_DAEMON: &str = "no ukai daemon runs on this machine; start one with `makima ukai daemon`";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaemonFile {
@@ -38,7 +38,7 @@ pub struct DaemonFile {
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum OtherVersion {
     #[error(
-        "the ukai daemon is older than this makima ({0}); stop it and start it again with `makima daemon`"
+        "the ukai daemon is older than this makima ({0}); stop it and start it again with `makima ukai daemon`"
     )]
     Older(Versions),
     #[error("the ukai daemon is newer than this makima ({0}); update this one")]
@@ -89,7 +89,7 @@ impl DaemonFile {
 pub enum NoDaemon {
     #[error("{NO_DAEMON}")]
     None,
-    #[error("the ukai daemon of this machine is gone; start it again with `makima daemon`")]
+    #[error("the ukai daemon of this machine is gone; start it again with `makima ukai daemon`")]
     Stale,
     #[error("the ukai daemon of this state directory runs on {0}, and not on this machine")]
     OtherHost(String),

@@ -369,8 +369,7 @@ const RAW_STORE_OWNERS: &[&str] = &[
     "makima-store-remote/src",
     // Only in debug builds.
     "makima-agent/src/test_util",
-    "src/storage_setup.rs",
-    "src/cmd/storage.rs",
+    "makima-cli/src",
 ];
 const STORE_DB_FILE: &str = "makima.db";
 const UKAI_STORE_CRATE: &str = "ukai-store";

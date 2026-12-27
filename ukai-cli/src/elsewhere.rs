@@ -1,8 +1,9 @@
 //! The sessions that the daemon of this machine has, for makima. A tab on one is what it is after
 //! `/rc`: the thread goes on without it, and when the daemon is gone, the tab says so.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
+use std::env;
 use std::io::BufReader;
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
@@ -34,9 +35,29 @@ pub struct LocalDaemon {
 #[derive(Default)]
 pub struct RunFlags {
     /// For every worker of it.
-    pub lasting: Vec<String>,
+    lasting: Vec<String>,
     /// For the first one alone, as the environment.
-    pub first: FirstRun,
+    first: FirstRun,
+}
+
+impl RunFlags {
+    /// With the environment that this process has now.
+    pub fn now(lasting: Vec<String>, first: Vec<String>) -> Self {
+        Self {
+            lasting,
+            first: FirstRun {
+                flags: first,
+                env: shell_env(),
+            },
+        }
+    }
+}
+
+/// The environment of this process, without what is no text.
+fn shell_env() -> BTreeMap<String, String> {
+    env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
 }
 
 impl LocalDaemon {

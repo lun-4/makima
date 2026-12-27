@@ -110,6 +110,16 @@ fn store_url(value: &str) -> Result<String, String> {
     }
 }
 
+/// The url that others are told.
+pub fn parse_advertise(value: &str) -> Result<String, String> {
+    match parse_storage_server(value)? {
+        StorageServer::Url(url) => Ok(url),
+        StorageServer::Auto | StorageServer::Off => {
+            Err(format!("expected a ws:// url, got '{value}'"))
+        }
+    }
+}
+
 /// The flag wins over the environment, which wins over `auto`.
 pub fn select(flag: Option<StorageServer>, env: Option<&str>) -> Result<StorageServer> {
     if let Some(flag) = flag {
@@ -559,11 +569,10 @@ fn log_status_transitions(store: Arc<dyn Store>, url: String) {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
 
-    use clap::Parser;
     use makima_domain::id::MakimaId;
     use makima_lua::test_support::REFUSED_ADDR;
     use makima_storage::store::sqlite::DB_FILE;
@@ -574,7 +583,6 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::cli::Cli;
 
     const HOSTNAME: &str = "host";
     const OTHER_HOSTNAME: &str = "vm";
@@ -593,12 +601,9 @@ pub(crate) mod tests {
     const MOUNT_ERROR: &str = "read /proc/self/mountinfo: permission denied";
     const ENV_TOKEN: &str = "from-env";
     const UNREADABLE_SERVER_FILE: &str = "not json";
-    const BARE_URL: &str = "ws://10.0.0.1:7744";
-    const SLASH_URL: &str = "ws://10.0.0.1:7744/";
     const SPENDING_CWD: &str = "/work/spending";
-    const OTHER_PATH_URL: &str = "ws://10.0.0.1:7744/v2/store";
 
-    pub(crate) fn state_dir(tmp: &tempfile::TempDir) -> StateDir {
+    fn state_dir(tmp: &tempfile::TempDir) -> StateDir {
         StateDir::from_path(tmp.path().to_path_buf())
     }
 
@@ -981,23 +986,6 @@ pub(crate) mod tests {
         let error = select(None, Some("http://x")).unwrap_err().to_string();
         assert!(error.starts_with(STORAGE_SERVER_ENV), "{error}");
         assert!(error.contains(INVALID_SELECTION_ERR), "{error}");
-    }
-
-    #[test_case(&[] => Some(None); "absent")]
-    #[test_case(&["--storage-server", AUTO] => Some(Some(StorageServer::Auto)); "auto")]
-    #[test_case(&["--storage-server", OFF] => Some(Some(StorageServer::Off)); "off")]
-    #[test_case(&["--storage-server", URL] => Some(Some(StorageServer::Url(URL.to_owned()))); "ws_url")]
-    #[test_case(&["sessions", "--json", "--storage-server", OFF] => Some(Some(StorageServer::Off)); "global_after_subcommand")]
-    #[test_case(&["--storage-server", "wss://x/v1/store"] => None; "tls_url_is_invalid")]
-    #[test_case(&["--storage-server", "ws://"] => None; "bare_scheme_is_invalid")]
-    #[test_case(&["--storage-server", "on"] => None; "unknown_word_is_invalid")]
-    #[test_case(&["--storage-server", BARE_URL] => Some(Some(StorageServer::Url(URL.to_owned()))); "bare_host_gets_the_store_path")]
-    #[test_case(&["--storage-server", SLASH_URL] => Some(Some(StorageServer::Url(URL.to_owned()))); "root_path_gets_the_store_path")]
-    #[test_case(&["--storage-server", OTHER_PATH_URL] => None; "other_path_is_invalid")]
-    fn storage_server_flag_parses(args: &[&str]) -> Option<Option<StorageServer>> {
-        Cli::try_parse_from(std::iter::once("makima").chain(args.iter().copied()))
-            .ok()
-            .map(|cli| cli.storage_server)
     }
 
     #[test_case(StorageServer::Off; "off")]

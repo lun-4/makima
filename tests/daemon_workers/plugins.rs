@@ -292,6 +292,7 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
     let mut daemon = home.command();
     let mut daemon = daemon
         .args([
+            "ukai",
             "daemon",
             "--listen=127.0.0.1:0",
             "--relay=off",

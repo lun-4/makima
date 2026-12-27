@@ -889,7 +889,7 @@ fn has_database_open(pid: u32) -> bool {
 fn a_daemon_whose_terminal_closes_ends_in_order() {
     let home = Home::new();
     let mut daemon = Command::new(PROGRAM)
-        .args(["daemon", "--listen", "127.0.0.1:0", "--web", "off"])
+        .args(["ukai", "daemon", "--listen", "127.0.0.1:0", "--web", "off"])
         .args(["--relay", "off", "--no-discovery", "--no-local-discovery"])
         .env_clear()
         .envs(home.place.env())
@@ -1043,6 +1043,7 @@ fn db_modes() {
         command.spawn().unwrap()
     };
     let mut daemon = serving(&[
+        "ukai",
         "daemon",
         "--listen=127.0.0.1:0",
         "--relay=off",
@@ -1064,7 +1065,7 @@ fn db_modes() {
     let mut storage = serving(&["storage", "serve", "--listen=127.0.0.1:0"]);
     let mut said = BufReader::new(storage.stderr.take().unwrap()).lines();
     assert!(said.any(|line| line.unwrap().contains("ws://")));
-    let second = serving(&["daemon", "--listen=127.0.0.1:0", "--relay=off"]);
+    let second = serving(&["ukai", "daemon", "--listen=127.0.0.1:0", "--relay=off"]);
     let refused = second.wait_with_output().unwrap();
     assert!(!refused.status.success());
     let reason = String::from_utf8(refused.stderr).unwrap();

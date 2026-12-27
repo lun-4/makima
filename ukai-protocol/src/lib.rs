@@ -286,7 +286,7 @@ impl Invitation {
     /// Run on a machine, this makes it one of the user's.
     #[must_use]
     pub fn command(&self) -> String {
-        format!("makima daemon enroll {}", self.ticket)
+        format!("makima ukai enroll {}", self.ticket)
     }
 }
 

@@ -484,7 +484,7 @@ fn a_daemon_does_what_its_flags_say() {
     let (projects, relay) = (home.place.0.join("my copies"), TestRelay::start());
     let mut daemon = home
         .command()
-        .args(["daemon", "--listen=127.0.0.1:0", "--web=off"])
+        .args(["ukai", "daemon", "--listen=127.0.0.1:0", "--web=off"])
         .args(["--no-discovery", "--no-local-discovery", "--relay"])
         .arg(relay.url())
         .arg("--phone-page")

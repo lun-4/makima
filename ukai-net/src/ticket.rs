@@ -82,7 +82,7 @@ mod tests {
             text.clone(),
             format!("  {text}\n"),
             format!("https://example.org/ukai1/#{text}"),
-            format!("makima daemon enroll {text} # on the desk"),
+            format!("makima ukai enroll {text} # on the desk"),
         ] {
             assert_eq!(Ticket::find(&pasted).as_ref(), Some(&ticket), "{pasted}");
         }

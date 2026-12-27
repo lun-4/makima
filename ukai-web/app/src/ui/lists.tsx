@@ -224,7 +224,7 @@ function AddDevice(props: { invitation: Invitation; known: string[]; close: () =
     shell.store.say(`${newcomer.name} is one of your devices now`);
     close();
   }, [newcomer?.id]);
-  const command = `makima daemon enroll ${invitation.ticket}`;
+  const command = `makima ukai enroll ${invitation.ticket}`;
   const copy = () =>
     void navigator.clipboard.writeText(command).then(() => shell.store.say("Copied"), shell.complain);
   return (

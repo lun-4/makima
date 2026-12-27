@@ -1,15 +1,14 @@
 use std::env;
 use std::io::{self, IsTerminal, Read};
-use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 use crossterm::style::Stylize;
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
+use makima_cli::run_until_stopped;
 use makima_config::StorageConfig;
 use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
@@ -76,7 +75,7 @@ fn run_headless(
     storage: &StateDir,
     warnings: Vec<String>,
 ) -> Result<()> {
-    let elsewhere = super::ukai::sessions(&cli, storage);
+    let elsewhere = crate::ukai::sessions(&cli, storage);
     let tiers = model_tiers::load(storage);
     let tools = ToolRegistry::global();
     let build = Build {
@@ -173,32 +172,6 @@ fn attach_first(
     )))
 }
 
-/// Runs {ui}, which a signal or a closed terminal ends as the user does. While
-/// {ui} leaves a share in the [`Deferral`], it gets the time for that. Without
-/// one the process ends at once.
-pub(super) fn run_until_stopped(
-    ui: impl FnOnce(&StopRequest, &mut Option<Deferral>) -> Result<()>,
-) -> Result<()> {
-    let stop = StopRequest::watch().context("watch for signals")?;
-    let mut deferral = None;
-    let result = ui(&stop, &mut deferral);
-    // The process ends by itself now, and a signal must not cut that short.
-    mem::forget(deferral);
-    let Some(code) = stop.exit_code() else {
-        return result;
-    };
-    // A request is under way, so a failure is no news: the terminal may be gone.
-    if let Err(error) = result {
-        tracing::warn!(%error, "failed while asked to stop");
-    }
-    while !stop.is_deferred() {
-        // The watching thread is about to end the process.
-        thread::park();
-    }
-    crate::flush_defaults();
-    std::process::exit(code);
-}
-
 pub fn run(cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     if cli.print && session_picker_requested(&cli) {
         bail!(PICKER_NEEDS_TUI_ERR);
@@ -225,7 +198,7 @@ fn run_tui(
 ) -> Result<()> {
     let (storage, mut warnings) = open_state(&cli)?;
     // Before anything of a `.env` file is in the environment.
-    let elsewhere = super::ukai::sessions(&cli, &storage);
+    let elsewhere = crate::ukai::sessions(&cli, &storage);
     let can_ask = io::stdin().is_terminal() && io::stderr().is_terminal();
     let prompt = cli.prompt.take();
     let cli = Arc::new(cli);
@@ -286,7 +259,7 @@ fn run_tui(
                 }
                 host.finish();
                 if code != 0 {
-                    crate::flush_defaults();
+                    makima_cli::flush_defaults();
                     std::process::exit(code);
                 }
                 return Ok(());

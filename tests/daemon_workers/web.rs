@@ -1233,7 +1233,7 @@ fn a_device_is_added_from_the_page() {
     let page = desk.browse(&browser, Screen::Phone);
     page.click("Machines");
     page.click("Add a device");
-    page.wait_for_text("makima daemon enroll");
+    page.wait_for_text("makima ukai enroll");
     page.picture("add-device-phone");
     page.eval(HEARS_COPIES);
     page.click("Copy the command");

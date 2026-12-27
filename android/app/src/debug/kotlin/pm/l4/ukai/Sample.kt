@@ -214,7 +214,7 @@ object Sample {
         > A machine that is asleep stays in the list, and its threads can be read again once it wakes.
 
         ```sh
-        makima daemon enroll ${'$'}(ssh laptop makima daemon enroll --print-ticket)
+        makima ukai enroll ${'$'}(ssh laptop makima ukai enroll --print-ticket)
         makima ukai threads --machine laptop
         ```
 

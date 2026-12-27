@@ -1,54 +1,29 @@
-//! `makima daemon` and `makima ukai`.
+//! The commands of ukai that ask the daemon for something.
 
-use std::collections::BTreeMap;
-use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process;
-use std::sync::Arc;
+use std::path::Path;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use async_signal::{Signal, Signals};
 use color_eyre::eyre::{Context, bail};
 use color_eyre::{Report, Result};
 use flate2::read::GzDecoder;
-use futures_lite::StreamExt;
 use jiff::{Timestamp, tz::TimeZone};
-use makima_lua::SessionsElsewhere;
-use makima_storage::auth::AUTH_DIR;
-use makima_storage::plans::PLANS_DIR;
-use makima_storage::{StateDir, now_millis, paths};
+use makima_cli::{is_yes, print_lines};
+use makima_storage::{StateDir, paths};
 use makima_ui::format_size;
-use smol::channel;
-use tracing::error;
-use ukai_cli::{LocalDaemon, RunFlags};
-use ukai_client::Failure;
-use ukai_daemon::{
-    Access, Client, ClientError, Daemon, Mount, NativeSpawner, Network, Options, PATIENCE,
-    PluginOptions, Relay, Web, WorkerOptions,
-};
+use ukai_client::{Client, ClientError, Failure};
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, FirstRun, Message, NewThread,
-    NodeInfo, Place, ProjectInfo, Remedy, RevocationImpact, StartedThread, ThreadInfo, ThreadState,
+    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, NewThread, NodeInfo,
+    Place, ProjectInfo, Remedy, RevocationImpact, StartedThread, ThreadInfo, ThreadState,
     TransferState, ask,
 };
 use ukai_tui::{Said, invitation_help, qr_lines, transcript};
 
-use super::storage::{SHUTDOWN_SIGNALS, Serving, is_yes, prepare_serve};
-use super::subcmd::print_lines;
-use crate::cli::{Cli, DaemonAction, ProjectAction, ThreadAction, UkaiAction};
+use crate::args::{Command, ProjectAction, ThreadAction};
 
-pub const DAEMON_READY_MSG: &str = "ukai daemon ready, node";
-const STOPPING_MSG: &str =
-    "stopping, and saving what the threads do; press Ctrl-C again to stop at once";
-const EXIT_CUT_SHORT: i32 = 130;
-const SIGNAL_THREAD: &str = "signal-watch";
-const REPEAT_AFTER: Duration = Duration::from_secs(1);
-pub const DAEMON_STOPPED_MSG: &str = "ukai daemon stopped";
 pub const NO_PROJECTS_MSG: &str = "no projects yet; add one with `makima ukai project add`";
 pub const FORGOT_MSG: &str = "forgot the project; its folders are untouched";
 pub const ENROLLED_MSG: &str = "enrolled; `makima ukai nodes` lists your machines";
@@ -81,238 +56,21 @@ const NOT_APPLIED: &str =
     "ukai.luau does not run as it is now, and the entries are those from before:";
 /// How often `reload-plugins --watch` looks at the files.
 const WATCH_POLL: Duration = Duration::from_millis(300);
-const PROJECTS_DIR: &str = "projects";
-/// Of the state directory. The notes of `memory` are there, by project.
-const PROJECT_STATE_DIR: &str = "projects";
-const SCRATCH_DIR: &str = "scratch";
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M";
 /// Progress is printed once per this many percent.
 const PERCENT_STEP: u64 = 10;
-const RELAY_OFF: &str = "off";
-const REDIAL: Duration = Duration::from_secs(10);
 const CLIENT_NAME: &str = "makima ukai";
-const APP_DIR: &str = "ukai";
-const MIGRATION_POLL: Duration = Duration::from_secs(30);
-const IDLE_POLL: Duration = Duration::from_secs(30);
-/// Where a program built by Nix has everything it runs on.
-const NIX_STORE: &str = "/nix/store";
 const UNKNOWN_NODE: &str = "unknown machine";
 
-/// ukai's own state, next to makima's.
-fn ukai_dir(state: &StateDir) -> PathBuf {
-    state.path().with_file_name(APP_DIR)
-}
-
-/// The environment of this process, without what is no text.
-fn shell_env() -> BTreeMap<String, String> {
-    env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .collect()
-}
-
-/// The sessions that the daemon of this machine has. With the flags and the environment that this
-/// process has now, for a session that goes there.
-pub fn sessions(cli: &Cli, state: &StateDir) -> Option<Arc<dyn SessionsElsewhere>> {
-    let run = RunFlags {
-        lasting: cli.lasting_args(),
-        first: FirstRun {
-            flags: cli.first_run_args(),
-            env: shell_env(),
-        },
-    };
-    Some(Arc::new(LocalDaemon::new(state.clone(), run)))
-}
-
-/// How others reach the daemon.
-pub struct Reach {
-    pub network: Network,
-    pub web: Web,
-}
-
-pub fn network(relay: Option<String>, no_discovery: bool, no_local_discovery: bool) -> Network {
-    Network {
-        relay: match relay {
-            None => Relay::Public,
-            Some(relay) if relay == RELAY_OFF => Relay::Off,
-            Some(url) => Relay::Custom(url),
-        },
-        discovery: !no_discovery,
-        local_discovery: !no_local_discovery,
-        bind: None,
-        redial: REDIAL,
-    }
-}
-
-/// Runs until SIGINT or SIGTERM (Ctrl-C on Windows), serving `makima.db` as `storage serve` does.
-pub fn daemon(
-    state: &StateDir,
-    listen: SocketAddr,
-    advertise: Option<String>,
-    reach: Reach,
-    projects_dir: Option<PathBuf>,
-) -> Result<()> {
-    let projects = match projects_dir {
-        Some(dir) => std::path::absolute(dir).context("resolve the projects directory")?,
-        None => paths::data_dir()
-            .context("resolve data directory")?
-            .join(PROJECTS_DIR),
-    };
-    let mut signals = Signals::new(shutdown_signals()).context("listen for shutdown signals")?;
-    let (stop, stopped) = channel::bounded::<()>(1);
-    let watching = async move {
-        signals.next().await;
-        let asked = Instant::now();
-        say(STOPPING_MSG);
-        stop.close();
-        while let Some(signal) = signals.next().await {
-            if signal.is_ok_and(|signal| insists(signal, asked.elapsed())) {
-                process::exit(EXIT_CUT_SHORT);
-            }
-        }
-    };
-    // Of its own: a folder that does not answer may hold up every other one.
-    thread::Builder::new()
-        .name(SIGNAL_THREAD.to_owned())
-        .spawn(move || smol::block_on(watching))
-        .context("watch for shutdown signals")?;
-    let config = paths::config_dir().context("resolve the config directory")?;
-    let folders = Folders { projects, config };
-    run_daemon(state, listen, advertise, reach, folders, async move {
-        let _ = stopped.recv().await;
-    })?;
-    say(DAEMON_STOPPED_MSG);
-    Ok(())
-}
-
-/// Whether a signal is a second request, `since` the first one. A closing terminal sends SIGHUP
-/// from the kernel and from the shell, and some supervisors signal a process and then its group.
-fn insists(signal: Signal, since: Duration) -> bool {
-    signal != Signal::Hup && since >= REPEAT_AFTER
-}
-
-/// The terminal may be gone already.
-fn say(text: &str) {
-    let _ = writeln!(io::stderr(), "{text}");
-}
-
-/// Closing its terminal ends it in order too, unless `nohup` had it ignore that.
-#[cfg(unix)]
-fn shutdown_signals() -> Vec<Signal> {
-    // SAFETY: nothing else in this process has set how SIGHUP is taken
-    let before = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
-    if before == libc::SIG_IGN {
-        return SHUTDOWN_SIGNALS.to_vec();
-    }
-    [&SHUTDOWN_SIGNALS[..], &[Signal::Hup]].concat()
-}
-
-#[cfg(not(unix))]
-fn shutdown_signals() -> Vec<Signal> {
-    SHUTDOWN_SIGNALS.to_vec()
-}
-
-struct Folders {
-    projects: PathBuf,
-    /// Where `ukai.luau` is.
-    config: PathBuf,
-}
-
-/// Workers run this very program, also after an update replaced its file, and also behind a
-/// launcher.
-fn worker_options(state: &StateDir, serving: &Serving) -> Result<WorkerOptions> {
-    let binary = env::current_exe().context("find the makima program")?;
-    let running = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
-    let runs_on = match binary.starts_with(NIX_STORE) {
-        true => PathBuf::from(NIX_STORE),
-        false => binary.clone(),
-    };
-    let mut mounts = vec![
-        Mount::new(runs_on, Access::Read),
-        // The tokens of the daemon and the store, and every session.
-        Mount::new(state.path(), Access::None),
-        Mount::new(ukai_dir(state), Access::None),
-    ];
-    let of_the_user = [
-        (paths::config_dir(), Access::Read),
-        (paths::cache_dir(), Access::Write),
-        (paths::logs_dir(), Access::Write),
-    ];
-    let of_the_user = of_the_user.into_iter();
-    mounts.extend(of_the_user.filter_map(|(path, access)| Some(Mount::new(path.ok()?, access))));
-    for name in [AUTH_DIR, PLANS_DIR, PROJECT_STATE_DIR] {
-        mounts.push(Mount::new(state.ensure_subdir(name)?, Access::Write));
-    }
-    Ok(WorkerOptions {
-        program: match running.exists() {
-            true => running,
-            false => binary.clone(),
-        },
-        program_file: binary,
-        store: serving.endpoint(),
-        state: state.path().to_owned(),
-        mounts,
-        env: BTreeMap::new(),
-        spawner: Arc::new(NativeSpawner),
-        idle_poll: IDLE_POLL,
-        patience: PATIENCE,
-    })
-}
-
-fn run_daemon(
-    state: &StateDir,
-    listen: SocketAddr,
-    advertise: Option<String>,
-    reach: Reach,
-    folders: Folders,
-    shutdown: impl Future<Output = ()>,
-) -> Result<()> {
-    let serving = prepare_serve(state, listen, advertise, &mut io::stderr())?;
-    let without_page = reach.web.listen.and_then(|_| ukai_web::check_page().err());
-    let daemon = Daemon::start(Options {
-        state: state.clone(),
-        ukai: ukai_dir(state),
-        scratch: folders.projects.with_file_name(SCRATCH_DIR),
-        projects: folders.projects,
-        makima_version: env!("CARGO_PKG_VERSION").to_owned(),
-        store: serving.store() as Arc<_>,
-        migration_poll: MIGRATION_POLL,
-        network: reach.network,
-        web: reach.web,
-        workers: worker_options(state, &serving)?,
-        plugins: PluginOptions::new(folders.config),
-        now: Arc::new(now_millis),
-    })?;
-    eprintln!("{DAEMON_READY_MSG} {}", daemon.node());
-    if let Some(why) = without_page {
-        eprintln!("{why}");
-    }
-    let (stop, stopped) = channel::bounded::<()>(1);
-    thread::scope(|scope| {
-        let store = scope.spawn(move || {
-            serving.run(async move {
-                let _ = stopped.recv().await;
-            })
-        });
-        let served = daemon.run(shutdown);
-        stop.close();
-        match store.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => error!(%error, "store server failed"),
-            Err(_) => error!("store server panicked"),
-        }
-        Ok(served?)
-    })
-}
-
 pub fn run(
-    action: UkaiAction,
+    action: Command,
     state: &StateDir,
     input: &mut dyn BufRead,
     mut out: &mut dyn Write,
 ) -> Result<()> {
     match action {
-        UkaiAction::Check => return check(&paths::config_dir()?, out),
-        UkaiAction::Web {
+        Command::Check => return check(&paths::config_dir()?, out),
+        Command::Web {
             export: Some(folder),
             ..
         } => return export_web(&folder, out),
@@ -320,37 +78,37 @@ pub fn run(
     }
     let mut client = Client::connect(state, CLIENT_NAME)?;
     match action {
-        UkaiAction::Check => {}
-        UkaiAction::Web { log_out: true, .. } => {
+        Command::Check | Command::Daemon(_) => {}
+        Command::Web { log_out: true, .. } => {
             client.request(ask::LogOutBrowsers {})?;
             writeln!(out, "{LOGGED_OUT_MSG}")?;
         }
-        UkaiAction::Web { .. } => {
+        Command::Web { .. } => {
             let address = client.request(ask::LogInBrowser {})?;
             writeln!(out, "{address}")?;
         }
-        UkaiAction::Invite => {
+        Command::Invite => {
             let invitation = client.request(ask::Invite {})?;
             print_lines(&mut out, qr_lines(&invitation.qr))?;
             let text = invitation.url.as_ref().unwrap_or(&invitation.ticket);
             writeln!(out, "{text}")?;
             print_lines(&mut out, invitation_help(&invitation))?;
         }
-        UkaiAction::Thread { action } => threads(&mut client, action, input, out)?,
-        UkaiAction::Models { on, refresh } => {
+        Command::Thread { action } => threads(&mut client, action, input, out)?,
+        Command::Models { on, refresh } => {
             let models = client.request(ask::ListModels {
                 machine: on,
                 refresh,
             })?;
             print_lines(&mut out, models.iter().map(|model| model.id.clone()))?;
         }
-        UkaiAction::Plugins => plugins(&mut client, out)?,
-        UkaiAction::Command { name: None, .. } => {
+        Command::Plugins => plugins(&mut client, out)?,
+        Command::Command { name: None, .. } => {
             let commands = client.request(ask::ListCommands {})?;
             let line = |CommandInfo { name, description }| format!("{name}  {description}");
             print_lines(&mut out, commands.into_iter().map(line))?;
         }
-        UkaiAction::Command {
+        Command::Command {
             name: Some(name),
             arguments,
         } => {
@@ -358,19 +116,19 @@ pub fn run(
             let shown = client.request(ask::RunCommand { name, arguments })?;
             print_lines(&mut out, shown)?;
         }
-        UkaiAction::ForceRelease { entry } => {
+        Command::ForceRelease { entry } => {
             client.request(ask::ForceRelease { entry })?;
             writeln!(out, "{RELEASED_MSG}")?;
             plugins(&mut client, out)?;
         }
-        UkaiAction::ReloadPlugins {
+        Command::ReloadPlugins {
             use_defaults: true, ..
         } => {
             client.request(ask::UseDefaultPlugins {})?;
             writeln!(out, "{DEFAULTS_MSG}")?;
             plugins(&mut client, out)?;
         }
-        UkaiAction::ReloadPlugins { watch, .. } => {
+        Command::ReloadPlugins { watch, .. } => {
             if !watch {
                 return reload(&mut client, out);
             }
@@ -380,12 +138,61 @@ pub fn run(
             reload(&mut client, out).or_else(|error| writeln!(out, "{error}"))?;
             watch_plugins(&mut client, &config, known, out)?;
         }
-        UkaiAction::Nodes => {
+        Command::Nodes => {
             let nodes = client.request(ask::ListNodes {})?;
             print_lines(&mut out, nodes.iter().map(node_line))?;
         }
-        UkaiAction::Project { action } => project(&mut client, action, input, out)?,
+        Command::Project { action } => project(&mut client, action, input, out)?,
+        Command::Enroll { ticket: None, .. } => {
+            let invitation = client.request(ask::Invite {})?;
+            writeln!(out, "{}", invitation.ticket)?;
+        }
+        Command::Enroll {
+            ticket: Some(ticket),
+            ..
+        } => {
+            client.request(ask::Enroll { ticket })?;
+            writeln!(out, "{ENROLLED_MSG}")?;
+        }
+        Command::Revoke {
+            node,
+            keep,
+            decline,
+            yes,
+        } => {
+            let choices = [keep, decline];
+            revoke(&mut client, node, choices, yes, input, out)?;
+        }
     }
+    Ok(())
+}
+
+fn revoke(
+    client: &mut Client,
+    node: String,
+    [keep, decline]: [Vec<String>; 2],
+    yes: bool,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let impact = client.request(ask::RevocationImpactOf {
+        node: node.clone(),
+        keep_nodes: keep.clone(),
+        decline_revocations: decline.clone(),
+    })?;
+    let nodes = client.request(ask::ListNodes {})?;
+    for line in impact_lines(&node, &impact, &keep, &decline, &nodes) {
+        writeln!(out, "{line}")?;
+    }
+    if !yes && !confirm(REVOKE_PROMPT, input, out)? {
+        bail!(NOT_REVOKED_ERR);
+    }
+    client.request(ask::RevokeNode {
+        node,
+        keep_nodes: keep,
+        decline_revocations: decline,
+    })?;
+    writeln!(out, "{REVOKED_MSG}")?;
     Ok(())
 }
 
@@ -713,55 +520,6 @@ pub fn on_stdio(
     })
 }
 
-/// `makima daemon enroll` and `makima daemon revoke`.
-pub fn membership(
-    action: DaemonAction,
-    state: &StateDir,
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-) -> Result<()> {
-    let mut client = Client::connect(state, CLIENT_NAME)?;
-    match action {
-        DaemonAction::Enroll { ticket: None, .. } => {
-            let invitation = client.request(ask::Invite {})?;
-            writeln!(out, "{}", invitation.ticket)?;
-        }
-        DaemonAction::Enroll {
-            ticket: Some(ticket),
-            ..
-        } => {
-            client.request(ask::Enroll { ticket })?;
-            writeln!(out, "{ENROLLED_MSG}")?;
-        }
-        DaemonAction::Revoke {
-            node,
-            keep,
-            decline,
-            yes,
-        } => {
-            let impact = client.request(ask::RevocationImpactOf {
-                node: node.clone(),
-                keep_nodes: keep.clone(),
-                decline_revocations: decline.clone(),
-            })?;
-            let nodes = client.request(ask::ListNodes {})?;
-            for line in impact_lines(&node, &impact, &keep, &decline, &nodes) {
-                writeln!(out, "{line}")?;
-            }
-            if !yes && !confirm(REVOKE_PROMPT, input, out)? {
-                bail!(NOT_REVOKED_ERR);
-            }
-            client.request(ask::RevokeNode {
-                node,
-                keep_nodes: keep,
-                decline_revocations: decline,
-            })?;
-            writeln!(out, "{REVOKED_MSG}")?;
-        }
-    }
-    Ok(())
-}
-
 fn confirm(prompt: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<bool> {
     write!(out, "{prompt}")?;
     out.flush()?;
@@ -1038,14 +796,18 @@ fn copy_line(copy: &CopyInfo, nodes: &[NodeInfo]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::thread;
     use std::time::Instant;
 
+    use makima_cli::{ALREADY_SERVING_ERR, prepare_serve};
     use makima_store_remote::{RemoteStore, discovery};
-    use ukai_daemon::find;
+    use smol::channel;
+    use ukai_client::find;
+    use ukai_daemon::{Network, Web};
 
     use super::*;
-    use crate::cmd::storage::ALREADY_SERVING_ERR;
+    use crate::daemon::{Folders, PROJECTS_DIR, RELAY_OFF, Reach, network, run_daemon};
 
     const LOOPBACK: &str = "127.0.0.1:0";
     const CONFIG_DIR: &str = "config";
@@ -1058,7 +820,7 @@ mod tests {
         }
     }
 
-    fn output(action: UkaiAction, state: &StateDir) -> Result<String> {
+    fn output(action: Command, state: &StateDir) -> Result<String> {
         let mut out = Vec::new();
         run(action, state, &mut io::empty(), &mut out)?;
         Ok(String::from_utf8(out)?)
@@ -1116,8 +878,8 @@ mod tests {
         assert!(node_line(&node).contains(PROBLEM));
     }
 
-    fn on_project(action: ProjectAction) -> UkaiAction {
-        UkaiAction::Project { action }
+    fn on_project(action: ProjectAction) -> Command {
+        Command::Project { action }
     }
 
     fn state_in(root: &Path) -> StateDir {
@@ -1179,22 +941,22 @@ mod tests {
         });
     }
 
-    fn member(action: DaemonAction, state: &StateDir, answer: &str) -> Result<String> {
+    fn member(action: Command, state: &StateDir, answer: &str) -> Result<String> {
         let mut out = Vec::new();
-        membership(action, state, &mut answer.as_bytes(), &mut out)?;
+        run(action, state, &mut answer.as_bytes(), &mut out)?;
         Ok(String::from_utf8(out)?)
     }
 
     fn print_ticket(state: &StateDir) -> String {
-        let print = DaemonAction::Enroll {
+        let print = Command::Enroll {
             ticket: None,
             print_ticket: true,
         };
         member(print, state, "").unwrap()
     }
 
-    fn enroll_with(ticket: String) -> DaemonAction {
-        DaemonAction::Enroll {
+    fn enroll_with(ticket: String) -> Command {
+        Command::Enroll {
             ticket: Some(ticket),
             print_ticket: false,
         }
@@ -1215,7 +977,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("app");
         let state = state_in(root.path());
-        assert!(output(UkaiAction::Nodes, &state).is_err(), "no daemon yet");
+        assert!(output(Command::Nodes, &state).is_err(), "no daemon yet");
         with_daemon(root.path(), |state| {
             let server = discovery::read(state).unwrap().unwrap();
             RemoteStore::connect_once(&server.url, &server.token).unwrap();
@@ -1223,7 +985,7 @@ mod tests {
             let refused = second.err().unwrap().to_string();
             assert!(refused.starts_with(ALREADY_SERVING_ERR), "{refused}");
 
-            let nodes = output(UkaiAction::Nodes, state).unwrap();
+            let nodes = output(Command::Nodes, state).unwrap();
             assert!(nodes.contains("this machine"));
             let list = || output(on_project(ProjectAction::List), state).unwrap();
             assert!(list().contains(NO_PROJECTS_MSG));
@@ -1236,10 +998,10 @@ mod tests {
             let ticket = print_ticket(state);
             assert!(ticket.starts_with("ukai1") && ticket.split_whitespace().count() == 1);
             assert!(member(enroll_with(ticket), state, "").is_err());
-            let invitation = output(UkaiAction::Invite, state).unwrap();
-            assert!(invitation.contains("makima daemon enroll ukai1"));
+            let invitation = output(Command::Invite, state).unwrap();
+            assert!(invitation.contains("makima ukai enroll ukai1"));
             assert!(invitation.contains("██"), "{invitation}");
-            let revoke = DaemonAction::Revoke {
+            let revoke = Command::Revoke {
                 node: "0a".repeat(32),
                 keep: Vec::new(),
                 decline: Vec::new(),
@@ -1262,7 +1024,7 @@ mod tests {
                 member(enroll_with(print_ticket(at_desk)), at_laptop, "").unwrap();
                 let list = || output(on_project(ProjectAction::List), at_laptop).unwrap();
                 eventually(|| list().contains(&project).then_some(()));
-                let nodes = output(UkaiAction::Nodes, at_laptop).unwrap();
+                let nodes = output(Command::Nodes, at_laptop).unwrap();
                 let this = nodes.lines().find(|line| line.contains("this machine"));
                 let on = first_word(this.unwrap());
 
@@ -1325,10 +1087,10 @@ mod tests {
         let (desk, laptop) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         write(laptop.path().join("config/ukai.luau"), POLICY);
         with_daemon(laptop.path(), |state| {
-            let shown = output(UkaiAction::Plugins, state).unwrap();
+            let shown = output(Command::Plugins, state).unwrap();
             assert!(shown.contains("spawner  active  native spawner"), "{shown}");
             let reload = || {
-                let action = UkaiAction::ReloadPlugins {
+                let action = Command::ReloadPlugins {
                     watch: false,
                     use_defaults: false,
                 };
@@ -1341,10 +1103,10 @@ mod tests {
             );
             let refused = reload().unwrap_err().to_string();
             assert!(refused.contains("nonsense"), "{refused}");
-            let shown = output(UkaiAction::Plugins, state).unwrap();
+            let shown = output(Command::Plugins, state).unwrap();
             assert!(shown.starts_with(NOT_APPLIED), "{shown}");
             let entry = "nobody".to_owned();
-            assert!(output(UkaiAction::ForceRelease { entry }, state).is_err());
+            assert!(output(Command::ForceRelease { entry }, state).is_err());
             write(laptop.path().join("config/ukai.luau"), POLICY);
             reload().unwrap();
 
@@ -1360,12 +1122,12 @@ mod tests {
                     from: None,
                     yes: false,
                 };
-                let refused = output(UkaiAction::Thread { action: start }, at_desk);
+                let refused = output(Command::Thread { action: start }, at_desk);
                 assert_eq!(refused.unwrap_err().to_string(), OTHER_PROJECT_ERR);
                 member(enroll_with(print_ticket(at_desk)), state, "").unwrap();
                 let list = || output(on_project(ProjectAction::List), state).unwrap();
                 eventually(|| list().contains(&project).then_some(()));
-                let nodes = output(UkaiAction::Nodes, state).unwrap();
+                let nodes = output(Command::Nodes, state).unwrap();
                 let this = nodes.lines().find(|line| line.contains("this machine"));
                 let copy = ProjectAction::Copy {
                     project,

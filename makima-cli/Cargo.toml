@@ -1,0 +1,27 @@
+[package]
+name = "makima-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "What every command line on makima's state needs: the store, a server for it, the log and signals"
+license.workspace = true
+
+[dependencies]
+async-signal = { workspace = true }
+color-eyre = { workspace = true }
+futures-lite = { workspace = true }
+libc = { workspace = true }
+makima-config = { workspace = true }
+makima-domain = { workspace = true }
+makima-storage = { workspace = true }
+makima-store-remote = { workspace = true }
+makima-ui = { workspace = true }
+smol = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+makima-lua = { workspace = true }
+makima-storage = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
+test-case = { workspace = true }

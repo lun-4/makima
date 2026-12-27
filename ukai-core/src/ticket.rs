@@ -46,7 +46,7 @@ impl fmt::Display for TicketError {
             }
             Self::NoRelay => {
                 "This code names no relay, and a browser can reach your machine through nothing \
-                 else. Start `makima daemon` there without `--relay off`, check that it is online, \
+                 else. Start `makima ukai daemon` there without `--relay off`, check that it is online, \
                  and make a new code."
             }
         })
@@ -111,7 +111,7 @@ mod tests {
     #[test_case(&[RELAY, DIRECT] ; "with_everything")]
     #[test_case(&[DIRECT] ; "without_a_relay")]
     fn a_ticket_is_found_in_a_command(places: &[&str]) {
-        let text = format!("makima daemon enroll {}\n", code(&places.join(",")));
+        let text = format!("makima ukai enroll {}\n", code(&places.join(",")));
         let ticket = Ticket::find(&text, false).unwrap();
         let found: Vec<&str> = ticket
             .relay

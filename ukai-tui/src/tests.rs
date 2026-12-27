@@ -1384,7 +1384,7 @@ fn lost(reason: &str) -> Contact {
     lost("no ukai daemon runs; start one"), false,
     &[NO_DAEMON, "No ukai daemon runs; start one"] ; "none"
 )]
-#[test_case(lost("closed"), true, &[DAEMON_LOST, "closed", "makima daemon"] ; "gone")]
+#[test_case(lost("closed"), true, &[DAEMON_LOST, "closed", "makima ukai daemon"] ; "gone")]
 fn without_a_daemon_there_is_one_page(contact: Contact, was_connected: bool, expected: &[&str]) {
     let mut screen = Screen::of(World {
         contact,
@@ -1502,7 +1502,7 @@ fn a_device_is_added_with_a_code_or_with_its_text(size: (u16, u16), has_room: bo
     });
     assert_eq!(drawn, has_room, "{shown}");
     assert_eq!(shown.contains("make this window larger"), !has_room);
-    assert!(shown.contains(&format!("makima daemon enroll {TICKET}")));
+    assert!(shown.contains(&format!("makima ukai enroll {TICKET}")));
     assert!(shown.contains("copy the command"), "{shown}");
 }
 
