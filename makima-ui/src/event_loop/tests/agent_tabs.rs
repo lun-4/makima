@@ -606,7 +606,9 @@ fn a_second_enter_in_a_list_above_a_question_does_not_answer() {
             let question = ask_while_idle(event_loop);
             assert!(!event_loop.sessions[0].app.question_active());
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
-            turn_until(event_loop, |event_loop| !lists_sessions(event_loop, 0));
+            turn_until(event_loop, |event_loop| {
+                !lists_sessions(event_loop, 0) && event_loop.sessions[0].app.question_active()
+            });
             only_an_enter_after_the_pause_answers(event_loop, &question);
         },
     );
