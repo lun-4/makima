@@ -13,11 +13,16 @@ env:
   # Backtraces keep file:line; full debug info only slows the link and grows the cache.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
-# Only push runs save rust-cache. Their pull_request twins would store a second
+# Only push runs save rust-cache. The pull requests of forks would store a second
 # copy of every cache and push the repo past its 10 GB cache budget.
 jobs:
+  # A push to a branch of this repository runs everything already, so its pull
+  # request does not once more. A fork has no push run here.
   changes:
     name: Detect changes
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
@@ -298,7 +303,11 @@ jobs:
 
   ci-pass:
     name: CI
-    if: always()
+    # Without the condition of `changes` it would be green where nothing ran.
+    if: >-
+      always() && (
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository)
     needs: [fmt, fmt-lua, lint, plain, web, test, android, machete, windows, macos]
     runs-on: ubuntu-latest
     steps:

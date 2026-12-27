@@ -7,8 +7,13 @@ on:
     branches: ["**"]
 
 jobs:
+  # A push to a branch of this repository runs everything already, so its pull
+  # request does not once more. A fork has no push run here.
   changes:
     name: Detect changes
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
@@ -51,7 +56,7 @@ jobs:
         uses: nix-community/cache-nix-action@v7
         with:
           primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.*', '**/*.nix', 'Cargo.lock', 'ukai-core-wasm/Cargo.lock', 'ukai-web/net/Cargo.lock', 'ukai-web/app/package-lock.json') }}
-          # The push run saves; its pull_request twin would store a second 2.4 GB copy.
+          # Only push runs save; the pull request of a fork would store a second 2.4 GB copy.
           save: ${{ github.event_name == 'push' }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
           gc-max-store-size-linux: 4G
