@@ -243,7 +243,7 @@ export type Agent = { id: string; name: string };
 
 export type Item =
   | { user: { text: string; pictures: number } }
-  | { agent: { text: string; writer: string | null } }
+  | { agent: { text: string; writer: string | null; pictures: number } }
   | { thinking: { text: string; writer: string | null } }
   | { note: { text: string; is_error: boolean } }
   | { tool: { call: string; name: string; header: string; state: ToolState; lines: Array<string>; duration_ms: number | null; annotation: string | null; output_lines: number; made: Array<MadeCall>; shows_made: boolean; spent: Spent | null } }
