@@ -6,7 +6,8 @@ Agreed by luna and philpax on 2026-12-27, after [the review of PR #515](https://
 
 - makima owns everything about one session. ukai adds machines, projects and threads on top. ukai is a superset of makima that can be left out.
 - No crate of makima depends on a crate of ukai or contains its code. What both need exists once, in makima, and makes sense with ukai deleted.
-- The glue in makima (`/rc`, a tab on a session of the daemon) sits in few modules behind the Cargo feature `ukai`, which is on by default. makima builds, passes its tests and works without it.
+- The Cargo feature `ukai`, which is on by default, decides whether anything of ukai is in the binary: `ukai-cli`, `src/ukai.rs`, the plugin `/rc` and `makima.session.hand_over`. makima builds, passes its tests and works without it.
+- The rest of the glue is always compiled: a tab on a session that runs elsewhere and the handoff in `makima-ui`, and `makima-lua/src/session_host/give.rs`. It asks the traits in `makima-lua/src/elsewhere.rs` and knows no daemon. Only the binary passes somebody in who implements them, so without the feature nothing gets there.
 - One binary. `makima ukai ...` has all commands of ukai, and a binary started as `ukai` behaves like `makima ukai`.
 - One implementation of what a client does with a session. Two that drift apart are what the shared core was made to end.
 
