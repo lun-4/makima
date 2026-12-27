@@ -6,8 +6,8 @@ use makima_config::ToolOutputLines;
 use ratatui::style::{Color, Modifier, Style};
 use serde_json::{Value, json};
 
-use crate::highlight::syntax_theme;
-use crate::theme::Theme;
+use makima_ui::highlight::syntax_theme;
+use makima_ui::theme::Theme;
 
 /// Names that workers use for the style of a span, and some that only the web client uses.
 const STYLES: &[&str] = &[

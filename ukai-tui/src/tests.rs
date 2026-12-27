@@ -26,8 +26,8 @@ use ukai_core_host::{
 };
 use ukai_protocol::{CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo};
 
-use crate::components::keybindings::key;
-use crate::theme::InMemoryThemesProvider;
+use makima_ui::components::keybindings::key;
+use makima_ui::theme::InMemoryThemesProvider;
 
 use super::compose::NO_PROJECT;
 use super::home::{ALSO_IN, ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};

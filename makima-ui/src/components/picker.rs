@@ -9,7 +9,7 @@ use crate::components::Overlay;
 
 /// The scrolling, clickable list inside a picker. A closed list has no hits
 /// and no content, and takes no input.
-pub(crate) trait PickerList {
+pub trait PickerList {
     fn hits(&self) -> Vec<HitTarget>;
     fn select(&mut self, index: usize) -> bool;
     fn click_input(&mut self, pos: Position) -> bool;
@@ -19,7 +19,7 @@ pub(crate) trait PickerList {
     fn scroll_to_line(&mut self, line: u32);
 }
 
-pub(crate) trait Picker: Overlay {
+pub trait Picker: Overlay {
     /// `None` while the picker shows no list.
     fn list(&self) -> Option<&dyn PickerList>;
     fn list_mut(&mut self) -> Option<&mut dyn PickerList>;

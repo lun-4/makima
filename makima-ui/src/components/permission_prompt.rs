@@ -86,7 +86,7 @@ const CONFIRM_DENY_ALL_HINTS: &[(&str, &str)] = &[
 const DENY_GUIDANCE_HINTS: &[(&str, &str)] = &[("Enter", "Deny"), ("Esc", "Cancel")];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum PromptState {
+pub enum PromptState {
     #[default]
     Normal,
     ConfirmAllowAlwaysLocal,
@@ -139,7 +139,7 @@ fn confirm_row(hints: &[(&'static str, &'static str)], action: HintAction) -> Ve
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct GuidanceHit {
+pub struct GuidanceHit {
     rect: Rect,
 }
 
@@ -176,9 +176,9 @@ impl Overlay for PermissionPrompt {
 }
 
 /// The agent behind a prompt whose chat is not on screen.
-pub(crate) struct Asker {
-    pub(crate) name: String,
-    pub(crate) named_by_model: bool,
+pub struct Asker {
+    pub name: String,
+    pub named_by_model: bool,
 }
 
 impl Asker {
@@ -217,8 +217,8 @@ impl PermissionPrompt {
         self.open_request(ask, tool, scopes);
     }
 
-    /// For a thread of ukai, whose core knows the ask by a name of its own.
-    pub(crate) fn of_ukai(tool: ToolKey, scopes: Vec<String>) -> Self {
+    /// For a client that knows the ask by a name of its own.
+    pub fn of_ask(tool: ToolKey, scopes: Vec<String>) -> Self {
         let ask = AnswerKey {
             agent_id: AgentId::generate(),
             ask_id: MakimaId::generate(),
@@ -263,7 +263,7 @@ impl PermissionPrompt {
     }
 
     /// Scrolls the request {delta} rows up; the next frame stops at its ends.
-    pub(crate) fn scroll(&mut self, delta: i32) {
+    pub fn scroll(&mut self, delta: i32) {
         if let Self::Open { scroll, .. } = self {
             *scroll = scroll.saturating_add_signed(delta.saturating_neg());
         }
@@ -499,12 +499,7 @@ impl PermissionPrompt {
         }
     }
 
-    pub(crate) fn view(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        asker: Option<&Asker>,
-    ) -> Vec<HitTarget> {
+    pub fn view(&mut self, frame: &mut Frame, area: Rect, asker: Option<&Asker>) -> Vec<HitTarget> {
         if !self.is_open() {
             return Vec::new();
         }
@@ -656,7 +651,7 @@ impl PermissionPrompt {
         buffer.set_cursor_byte_offset(index);
     }
 
-    pub(crate) fn height(&self, width: u16, asker: Option<&Asker>) -> u16 {
+    pub fn height(&self, width: u16, asker: Option<&Asker>) -> u16 {
         let inner_width = width.saturating_sub(2);
         let body_rows = total_rows(&self.body_lines(inner_width, asker), inner_width);
         let hints = place_hints(&self.hint_rows(), inner_width);

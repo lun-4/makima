@@ -7,11 +7,12 @@ use ratatui::text::Line;
 use ukai_core_host::view::{Copying, Project, ProjectCopy, Thread, ThreadState};
 use ukai_protocol::{EntryInfo, EntryState, PluginsInfo, jobs_running};
 
-use crate::animation::{animation_elapsed_ms, spinner_str};
-use crate::theme;
+use makima_ui::animation::{animation_elapsed_ms, spinner_str};
+use makima_ui::theme;
 
-use super::parts::{Cell, date, format_size, percent, row};
+use super::parts::{Cell, date, percent, row};
 use super::world::World;
+use makima_ui::format_size;
 
 const SECOND_MS: u64 = 1_000;
 const MINUTE: u64 = 60;

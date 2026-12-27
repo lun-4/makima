@@ -108,8 +108,8 @@ pub use splash::{
 pub use tool_calls::{SessionEnding, SessionServices, SessionSource, ToolBodyRequest};
 #[cfg(debug_assertions)]
 pub use wire::Loopback;
+pub use wire::as_json;
 pub use wire::files::{FileFeed, WalkStatus};
-pub use wire::passed_on;
 pub use wire::{
     ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
     DroppedPrompt, EditorCopy, Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk,

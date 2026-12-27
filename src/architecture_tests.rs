@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Parser, Tree};
 
-const FRONTEND_ROOTS: &[&str] = &["makima-ui/src", "makima-acp/src", "src"];
+/// The screens of makima, and those of ukai around them.
+const TUI_ROOTS: &[&str] = &["makima-ui/src", "ukai-tui/src"];
+const FRONTEND_ROOTS: &[&str] = &["makima-ui/src", "ukai-tui/src", "makima-acp/src", "src"];
 const SOURCE_SCAN_ERROR: &str = "failed to scan production Rust sources";
 const MODEL_LIST_CRATES: &[&str] = &["makima-lua/src", "makima-agent/src"];
 /// What reads models or picks one without asking whether the provider is
@@ -299,17 +301,17 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "before there is a screen",
     ),
     (
-        "makima-ui/src/ukai/mod.rs",
+        "ukai-tui/src/lib.rs",
         "block_on",
         "the wait for the next event",
     ),
     (
-        "makima-ui/src/ukai/shell.rs",
+        "ukai-tui/src/shell.rs",
         "block_on",
         "for a task that was told to end",
     ),
     (
-        "makima-ui/src/ukai/shell.rs",
+        "ukai-tui/src/shell.rs",
         "block_on",
         "for the last save, after the screen is gone",
     ),
@@ -673,7 +675,7 @@ fn rust_frontends_do_not_own_bar_presentation() {
         Path::new(BARS_PLUGIN).is_file(),
         "bundled bars plugin is missing"
     );
-    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+    for source in production_sources(TUI_ROOTS).expect(SOURCE_SCAN_ERROR) {
         let path = source.path.to_string_lossy();
         for identifier in FORBIDDEN_RUST_BAR_IDENTIFIERS {
             assert!(
@@ -695,7 +697,7 @@ fn rust_frontends_do_not_own_bar_presentation() {
 
 #[test]
 fn makima_ui_reaches_the_plugin_host_only_through_its_port() {
-    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+    for source in production_sources(TUI_ROOTS).expect(SOURCE_SCAN_ERROR) {
         assert!(
             !source
                 .identifiers
@@ -711,7 +713,9 @@ fn makima_ui_reaches_the_plugin_host_only_through_its_port() {
 /// over the worker protocol, as it does a worker of the daemon.
 #[test]
 fn one_module_starts_what_runs_sessions() {
-    for source in production_sources(&["makima-ui/src", "src"]).expect(SOURCE_SCAN_ERROR) {
+    for source in
+        production_sources(&["makima-ui/src", "ukai-tui/src", "src"]).expect(SOURCE_SCAN_ERROR)
+    {
         if source.path == Path::new(HOST_SOURCE) {
             continue;
         }
@@ -729,7 +733,7 @@ fn one_module_starts_what_runs_sessions() {
 #[test]
 fn makima_ui_holds_no_live_session() {
     let mut found = Vec::new();
-    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+    for source in production_sources(TUI_ROOTS).expect(SOURCE_SCAN_ERROR) {
         let live = |name: &&&str| source.identifiers.iter().any(|used| used == **name);
         for name in LIVE_SESSION_TYPES.iter().filter(live) {
             found.push(format!("{}: {name}", source.path.display()));
@@ -748,7 +752,7 @@ fn makima_ui_holds_no_live_session() {
 #[test]
 fn makima_ui_waits_for_no_worker_without_a_limit() {
     let mut waits = Vec::new();
-    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+    for source in production_sources(TUI_ROOTS).expect(SOURCE_SCAN_ERROR) {
         let text = fs::read_to_string(&source.path).unwrap();
         let tree = parse_tree(&source.path, &text).unwrap();
         let mut called = Vec::new();
@@ -793,7 +797,7 @@ fn collect_callees(node: Node<'_>, text: &[u8], called: &mut Vec<String>) {
 /// The project is on the worker's disk, which may be another machine's.
 #[test]
 fn makima_ui_walks_no_project_files() {
-    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+    for source in production_sources(TUI_ROOTS).expect(SOURCE_SCAN_ERROR) {
         let walks = |name: &&String| PROJECT_FILE_TYPES.contains(&name.as_str());
         assert_eq!(
             source.identifiers.iter().find(walks),

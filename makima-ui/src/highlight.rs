@@ -19,7 +19,7 @@ pub(crate) fn refresh_syntax_theme() {
     makima_highlight::set_theme(syntax_theme(&theme::current()));
 }
 
-pub(crate) fn syntax_theme(theme: &Theme) -> HighlightTheme {
+pub fn syntax_theme(theme: &Theme) -> HighlightTheme {
     let rgb = |name: &str, color: Option<Color>| -> Option<(String, (u8, u8, u8))> {
         match color {
             Some(Color::Rgb(r, g, b)) => Some((name.to_owned(), (r, g, b))),

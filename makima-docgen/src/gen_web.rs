@@ -172,7 +172,7 @@ fn samples<T: DeserializeOwned + Serialize>(declared: &str) -> Result<String> {
 }
 
 pub fn look() -> Result<String> {
-    let look = makima_ui::web_look().map_err(|error| eyre!(error))?;
+    let look = ukai_tui::web_look().map_err(|error| eyre!(error))?;
     Ok(format!(
         "{NOTE}
 import type {{ Appearance, InlineStyle }} from \"./makima.ts\";

@@ -6,6 +6,7 @@
 //! [`Frontend::inside`] has both in one process and passes the lines through
 //! memory. For tests, [`Loopback`] does so with a port that knows the host.
 
+pub mod as_json;
 #[cfg(test)]
 mod ask_tests;
 mod asks;
@@ -27,7 +28,6 @@ mod input;
 #[cfg(test)]
 mod input_tests;
 mod link;
-pub mod passed_on;
 mod patience;
 mod port;
 #[cfg(test)]

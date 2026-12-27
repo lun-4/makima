@@ -342,7 +342,7 @@ impl MessagesPanel {
 
     /// Puts {msgs} in place of everything from {from} on. What the user
     /// unfolded stays so, and calls that are among them keep their bodies.
-    pub(crate) fn rewrite(&mut self, from: usize, msgs: Vec<DisplayMessage>) {
+    pub fn rewrite(&mut self, from: usize, msgs: Vec<DisplayMessage>) {
         let mut before = HashMap::new();
         if from < self.messages.len() {
             let replaced = self.messages.split_off(from).into_iter();
@@ -364,7 +364,7 @@ impl MessagesPanel {
     }
 
     /// {text} has the header, and below it what there is without a body.
-    pub(crate) fn update_call(&mut self, tool_id: &str, status: ToolStatus, text: String) {
+    pub fn update_call(&mut self, tool_id: &str, status: ToolStatus, text: String) {
         self.update_tool(tool_id, |msg| {
             if let DisplayRole::Tool(tool) = &mut msg.role {
                 tool.status = status;
@@ -377,7 +377,7 @@ impl MessagesPanel {
     }
 
     /// What the call says, for one that has nothing drawn.
-    pub(crate) fn set_output(&mut self, tool_id: &str, text: Option<String>) {
+    pub fn set_output(&mut self, tool_id: &str, text: Option<String>) {
         let output = text.map(|text| Arc::new(ToolOutput::Plain(text.into())));
         self.update_tool(tool_id, |msg| {
             if output.is_some() {
@@ -387,7 +387,7 @@ impl MessagesPanel {
         });
     }
 
-    pub(crate) fn set_images(&mut self, index: usize, images: Vec<ImageSource>) {
+    pub fn set_images(&mut self, index: usize, images: Vec<ImageSource>) {
         if let Some(msg) = self.messages.get_mut(index) {
             msg.images = images;
             self.cache.clear();
@@ -395,7 +395,7 @@ impl MessagesPanel {
     }
 
     /// The calls that the last frame drew.
-    pub(crate) fn drawn_calls(&self) -> impl Iterator<Item = &str> {
+    pub fn drawn_calls(&self) -> impl Iterator<Item = &str> {
         let segments = self.cache.segments().get(self.drawn.clone());
         let segments = segments.unwrap_or_default().iter();
         segments.filter_map(|segment| match segment.name.as_ref()? {
@@ -405,7 +405,7 @@ impl MessagesPanel {
     }
 
     /// The call at {row}, and the line of its body, which counts from 1.
-    pub(crate) fn call_at(&self, row: u16, area: Rect) -> Option<(&str, Option<usize>)> {
+    pub fn call_at(&self, row: u16, area: Rect) -> Option<(&str, Option<usize>)> {
         let (_, segment, start) = self.segment_at(row, area)?;
         let RowName::Call(call) = segment.name.as_ref()? else {
             return None;
@@ -1368,13 +1368,13 @@ impl MessagesPanel {
 
     /// For whoever has the panel without a worker, and gets the splash in another way: how large it
     /// is, and since when it is up.
-    pub(crate) fn wanted_splash(&self) -> Option<(u16, u16, f32)> {
+    pub fn wanted_splash(&self) -> Option<(u16, u16, f32)> {
         let area = self.last_splash_area;
         let is_drawn = self.show_idle_splash() && area.width > 0;
         is_drawn.then(|| (area.width, area.height, self.idle_splash.elapsed_secs()))
     }
 
-    pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
+    pub fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
         self.idle_splash.set_frame(frame);
     }
 
@@ -1783,7 +1783,7 @@ impl MessagesPanel {
         true
     }
 
-    pub(crate) fn has_snapshot(&self, tool_id: &str) -> bool {
+    pub fn has_snapshot(&self, tool_id: &str) -> bool {
         self.find_call(tool_id)
             .is_some_and(|msg| msg.render_snapshot.is_some())
     }

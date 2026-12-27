@@ -26,8 +26,8 @@ use makima_config::{
 };
 use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
-use makima_ui::UkaiParams;
 use tracing::warn;
+use ukai_tui::UkaiParams;
 
 use ukai_daemon::Web;
 
@@ -306,7 +306,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 *deferral = Some(stop.defer());
                 let stop = stop.clone();
                 let params = UkaiParams { state, cwd, stop };
-                makima_ui::run_ukai(params).context("run the ukai TUI")
+                ukai_tui::run_ukai(params).context("run the ukai TUI")
             })?;
         }
         Some(Command::Ukai {

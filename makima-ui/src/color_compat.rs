@@ -44,11 +44,11 @@ static TRUECOLOR: OnceLock<bool> = OnceLock::new();
 /// Call in raw mode and before the input reader thread spawns: the DECRQSS
 /// probe reads replies straight from the tty, and a running reader thread
 /// would eat them.
-pub(crate) fn init(env: &ClientEnv) {
+pub fn init(env: &ClientEnv) {
     TRUECOLOR.get_or_init(|| detect(env));
 }
 
-pub(crate) fn downgrade_if_needed(buf: &mut Buffer) {
+pub fn downgrade_if_needed(buf: &mut Buffer) {
     if *TRUECOLOR.get_or_init(|| detect(&ClientEnv::default())) {
         return;
     }

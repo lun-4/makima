@@ -263,6 +263,11 @@ enum Reload {
     Refused,
 }
 
+/// Before the first frame of whatever shows sessions.
+pub fn prepare_theme() {
+    startup::apply_config_theme(None, &mut Vec::new());
+}
+
 impl<'t> EventLoop<'t> {
     pub(crate) fn new(terminal: &'t mut DefaultTerminal, params: EventLoopParams) -> Result<Self> {
         Self::new_with(terminal, params.try_into()?, InputReader::spawn)
@@ -362,11 +367,6 @@ impl<'t> EventLoop<'t> {
             starting: None,
             leaving_by: None,
         }
-    }
-
-    /// Before the first frame of whatever shows sessions.
-    pub(crate) fn prepare_theme() {
-        startup::apply_config_theme(None, &mut Vec::new());
     }
 
     fn show_tabs(&mut self) {

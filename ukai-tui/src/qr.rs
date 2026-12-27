@@ -8,10 +8,10 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ukai_protocol::{DARK_MODULE, Invitation};
 use unicode_width::UnicodeWidthStr;
 
-use crate::components::hint_line;
-use crate::components::modal::{CHROME_LINES, panel_block};
-use crate::components::scrollbar::saturating_u16;
-use crate::theme;
+use makima_ui::components::hint_line;
+use makima_ui::components::modal::{CHROME_LINES, panel_block};
+use makima_ui::components::scrollbar::saturating_u16;
+use makima_ui::theme;
 
 use super::parts::COPY_HINT;
 

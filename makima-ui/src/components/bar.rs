@@ -32,14 +32,14 @@ const SHORT_CAPACITY: usize = 32;
 /// Who is looking: the focused session (its id as plugins write it) and the
 /// agent whose chat is on screen, and whether provider-scoped items wait for
 /// plugins to catch up.
-pub(crate) struct Viewer<'a> {
-    pub(crate) session: &'a str,
-    pub(crate) agent: Option<AgentId>,
-    pub(crate) suppress_provider: bool,
+pub struct Viewer<'a> {
+    pub session: &'a str,
+    pub agent: Option<AgentId>,
+    pub suppress_provider: bool,
 }
 
 /// The items {viewer} sees, in either bar.
-pub(crate) fn visible<'a>(
+pub fn visible<'a>(
     items: &'a [Arc<BarEntry>],
     viewer: &Viewer,
 ) -> impl Iterator<Item = &'a BarEntry> {
@@ -57,9 +57,9 @@ pub(crate) fn visible<'a>(
 
 /// Which bars take a row.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct BarRows {
-    pub(crate) top: bool,
-    pub(crate) bottom: bool,
+pub struct BarRows {
+    pub top: bool,
+    pub bottom: bool,
 }
 
 /// The rows the bars take in a frame with {room} rows left for them and the
@@ -67,7 +67,7 @@ pub(crate) struct BarRows {
 /// switching chats or suppressing provider items never moves the chat. The
 /// top bar yields to [`MIN_CHAT_ROWS`], and then its pinned items need the
 /// bottom row.
-pub(crate) fn rows(items: &[Arc<BarEntry>], room: u16) -> BarRows {
+pub fn rows(items: &[Arc<BarEntry>], room: u16) -> BarRows {
     let in_bar = |bar| items.iter().any(|entry| entry.item.bar == bar);
     let bottom = in_bar(BarRow::Bottom);
     let top = in_bar(BarRow::Top) && room.saturating_sub(u16::from(bottom)) > MIN_CHAT_ROWS;
@@ -81,13 +81,13 @@ pub(crate) fn rows(items: &[Arc<BarEntry>], room: u16) -> BarRows {
 }
 
 /// What the clock shows this frame, so a line measures and draws the same.
-pub(crate) struct Clock {
+pub struct Clock {
     pub(crate) unix_ms: u64,
     pub(crate) spinner: char,
 }
 
 impl Clock {
-    pub(crate) fn now() -> Self {
+    pub fn now() -> Self {
         Self {
             unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -106,7 +106,7 @@ enum Shrunk {
 }
 
 /// One item the line shows, `x` columns from the bar's left edge.
-pub(crate) struct Placed<'a> {
+pub struct Placed<'a> {
     pub(crate) entry: &'a BarEntry,
     x: u16,
     width: usize,
@@ -129,7 +129,7 @@ impl Placed<'_> {
 
     /// Hands {emit} where a click on the item lands: on each span with an id,
     /// or anywhere on contents without one.
-    pub(crate) fn hits(&self, area: Rect, clock: &Clock, mut emit: impl FnMut(Rect, ClickTarget)) {
+    pub fn hits(&self, area: Rect, clock: &Clock, mut emit: impl FnMut(Rect, ClickTarget)) {
         let (rect, handle) = (self.rect(area), self.entry.handle);
         if !self.entry.clickable {
             return;
@@ -205,7 +205,7 @@ impl Drawn {
 /// nearest the gap: a `truncate` item shrinks toward its `min_width`, one
 /// with `shorter` contents takes the first that fits, and any item that still
 /// leaves the line too wide hides.
-pub(crate) fn layout_bar<'a>(
+pub fn layout_bar<'a>(
     items: impl IntoIterator<Item = &'a BarEntry>,
     row: BarRow,
     top_row: bool,
@@ -309,7 +309,7 @@ fn place_from(slots: &mut [Placed], mut x: usize) {
     }
 }
 
-pub(crate) fn render(
+pub fn render(
     buf: &mut Buffer,
     area: Rect,
     placed: &[Placed],

@@ -75,7 +75,7 @@ pub(crate) fn hold(held: Held) -> bool {
     HELD.swap(held as u8, Ordering::AcqRel) == Held::Screen as u8
 }
 
-pub(crate) struct TerminalGuard;
+pub struct TerminalGuard;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalMux {
@@ -263,7 +263,7 @@ fn window_title_sequence(mux: TerminalMux, title: &str) -> String {
     mux.wrap_for_mux(format!("\u{1b}]2;{}\u{7}", visible_text(title)))
 }
 
-pub(crate) fn set_window_title(title: &str) -> std::io::Result<()> {
+pub fn set_window_title(title: &str) -> std::io::Result<()> {
     write_sequence(&window_title_sequence(TerminalMux::detect(), title))
 }
 
@@ -354,7 +354,7 @@ impl TerminalMux {
 }
 
 impl TerminalGuard {
-    pub(crate) fn init() -> Result<(Self, ratatui::DefaultTerminal)> {
+    pub fn init() -> Result<(Self, ratatui::DefaultTerminal)> {
         hold(Held::Screen);
         let guard = Self;
         let terminal = ratatui::try_init()?;
@@ -472,7 +472,7 @@ impl Release {
     }
 }
 
-pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal, stop: &StopRequest) {
+pub fn suspend(terminal: &mut ratatui::DefaultTerminal, stop: &StopRequest) {
     teardown();
     #[cfg(unix)]
     loop {
@@ -592,7 +592,7 @@ pub(crate) fn edit_temp_content(
 
 /// Gives what is in the copy when the editor returns, and the copy. {name} is
 /// at the end of the name that the user sees.
-pub(crate) fn edit_copy(
+pub fn edit_copy(
     name: &str,
     content: &str,
     env: &ClientEnv,

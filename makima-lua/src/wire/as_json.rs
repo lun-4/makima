@@ -1,5 +1,5 @@
-//! What `ukai-core` passes on of a worker as JSON, in the types that a frontend draws, and back.
-//! The names of the surfaces are in `ukai-core/src/thread/surfaces.rs`.
+//! What a worker shows, as JSON, in the types that a frontend draws, and back: for a client that got
+//! it from somebody else than the worker.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -44,9 +44,6 @@ termini = { workspace = true }
 tempfile = { workspace = true }
 shell-words = { workspace = true }
 open = { workspace = true }
-ukai-client = { workspace = true }
-ukai-core-host = { workspace = true }
-ukai-protocol = { workspace = true }
 
 
 [target.'cfg(unix)'.dependencies]
@@ -54,6 +51,9 @@ signal-hook-registry = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+[features]
+test-support = []
 
 [dev-dependencies]
 fastrand = { workspace = true }

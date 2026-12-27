@@ -13,24 +13,22 @@ use ukai_core_host::view::{Fate, Revocation};
 use ukai_protocol::{Invitation, Request};
 use unicode_width::UnicodeWidthStr;
 
-use crate::components::keybindings::key;
-use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
-use crate::components::list_view::{ListViewport, SearchLine};
-use crate::components::modal::{CHROME_LINES, Modal};
-use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16, saturating_u32};
-use crate::components::truncate::{ELLIPSIS, ellipsize_end};
-use crate::components::{hint_line, is_ctrl};
-use crate::text_buffer::TextBuffer;
-use crate::theme;
-use crate::wrap::total_rows;
 use makima_lua::{WindowKind, WindowSize};
+use makima_ui::components::keybindings::key;
+use makima_ui::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use makima_ui::components::list_view::{ListViewport, SearchLine};
+use makima_ui::components::modal::{CHROME_LINES, Modal};
+use makima_ui::components::scrollbar::{render_vertical_scrollbar, saturating_u16, saturating_u32};
+use makima_ui::components::truncate::{ELLIPSIS, ellipsize_end};
+use makima_ui::components::{hint_line, is_ctrl};
+use makima_ui::text_buffer::TextBuffer;
+use makima_ui::theme;
+use makima_ui::wrap::total_rows;
 
 use super::compose::Field;
 use super::qr;
 
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M";
-const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-const UNIT: f64 = 1024.0;
 const GAP: &str = "  ";
 /// The chevron before the text and the caret after it.
 const CARET_ROOM: usize = 3;
@@ -51,19 +49,6 @@ const REVOKE_ASKING: &str = "  Asking what that changes...";
 const REVOKE_TITLE: &str = " Revoke this machine? ";
 const REVOKE_ALONE_HELP: &str = "It is shut out of all your machines for good, for example because it was stolen. What it has open ends at once. It can only come back as a new machine, with a new ticket.";
 pub(super) const COPY_HINT: &[(&str, &str)] = &[("c", "copy the command"), ("Esc", "close")];
-
-pub fn format_size(bytes: u64) -> String {
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= UNIT && unit + 1 < UNITS.len() {
-        value /= UNIT;
-        unit += 1;
-    }
-    match unit {
-        0 => format!("{bytes} {}", UNITS[0]),
-        _ => format!("{value:.1} {}", UNITS[unit]),
-    }
-}
 
 pub(super) fn percent(bytes: u64, total: u64) -> u64 {
     (bytes * 100).checked_div(total).unwrap_or(0).min(100)
@@ -296,23 +281,30 @@ impl PickerItem for Choice {
     }
 }
 
-impl PickerItem for Fate {
+/// One that comes or goes with the machine.
+struct FateRow(Fate);
+
+fn fate_rows(shown: &Revocation) -> Vec<FateRow> {
+    shown.fates.iter().cloned().map(FateRow).collect()
+}
+
+impl PickerItem for FateRow {
     fn label(&self) -> &str {
-        &self.label
+        &self.0.label
     }
 }
 
 /// The question before a machine is shut out, as the core shows it.
 pub(super) struct Revoking {
     shown: Revocation,
-    picker: Box<ListPicker<Fate>>,
+    picker: Box<ListPicker<FateRow>>,
 }
 
 impl Revoking {
     pub(super) fn new(shown: Revocation) -> Self {
         let mut picker = ListPicker::new();
         let title = format!(" Revoke {}? ", shown.name);
-        picker.open_toggleable(shown.fates.clone(), kept(&shown), title);
+        picker.open_toggleable(fate_rows(&shown), kept(&shown), title);
         Self {
             shown,
             picker: Box::new(picker),
@@ -322,8 +314,8 @@ impl Revoking {
     pub(super) fn update(&mut self, shown: &Revocation) {
         if self.shown != *shown {
             self.shown.clone_from(shown);
-            let fates = shown.fates.clone();
-            self.picker.replace_toggleable(fates, kept(shown));
+            self.picker
+                .replace_toggleable(fate_rows(shown), kept(shown));
         }
     }
 
@@ -504,15 +496,6 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-
-    #[test_case(0 => "0 B")]
-    #[test_case(1023 => "1023 B")]
-    #[test_case(1536 => "1.5 KiB")]
-    #[test_case(3 << 30 => "3.0 GiB")]
-    #[test_case(5 << 30 => "5.0 GiB")]
-    fn sizes_are_short(bytes: u64) -> String {
-        format_size(bytes)
-    }
 
     #[test_case(20 ; "narrow")]
     #[test_case(60 ; "wide")]

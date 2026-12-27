@@ -194,7 +194,7 @@ const NOTIFICATION_PREVIEW_CHARS: usize = 120;
 
 /// A tool-call demand that needs the user's input is held this long after the
 /// last keystroke before it steals focus, so it does not interrupt mid-typing.
-pub(crate) const INPUT_DEFER: Duration = Duration::from_secs(2);
+pub const INPUT_DEFER: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Notification {
@@ -550,7 +550,7 @@ struct SavedPlan {
 }
 
 /// Many terminals paste the end of a line as a carriage return.
-pub(crate) fn pasted_lines(text: &str) -> String {
+pub fn pasted_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 

@@ -4189,6 +4189,7 @@ dependencies = [
  "ukai-plugins",
  "ukai-protocol",
  "ukai-store",
+ "ukai-tui",
  "ukai-web",
  "uuid",
 ]
@@ -4331,6 +4332,7 @@ dependencies = [
  "tree-sitter-lua",
  "ukai-core",
  "ukai-plugins",
+ "ukai-tui",
 ]
 
 [[package]]
@@ -4638,9 +4640,6 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
- "ukai-client",
- "ukai-core-host",
- "ukai-protocol",
  "unicode-segmentation",
  "unicode-width",
  "wait-timeout",
@@ -9398,6 +9397,38 @@ dependencies = [
  "test-case",
  "thiserror 2.0.20",
  "zstd",
+]
+
+[[package]]
+name = "ukai-tui"
+version = "0.7.0"
+dependencies = [
+ "base64 0.22.1",
+ "color-eyre",
+ "crossterm",
+ "flume 0.11.1",
+ "futures-lite",
+ "jiff 0.2.35",
+ "makima-agent",
+ "makima-config",
+ "makima-domain",
+ "makima-highlight",
+ "makima-lua",
+ "makima-providers",
+ "makima-storage",
+ "makima-ui",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+ "test-case",
+ "tracing",
+ "ukai-client",
+ "ukai-core-host",
+ "ukai-protocol",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

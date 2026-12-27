@@ -33,11 +33,11 @@ impl StopRequest {
         (signal != NO_SIGNAL).then_some(SIGNAL_EXIT_BASE + signal)
     }
 
-    pub(crate) fn is_requested(&self) -> bool {
+    pub fn is_requested(&self) -> bool {
         self.exit_code().is_some()
     }
 
-    pub(crate) async fn requested(&self) {
+    pub async fn requested(&self) {
         self.0.requested.wait().await;
     }
 
@@ -244,7 +244,7 @@ mod unix {
 
         /// Turns a terminal that is gone into a request now. Output can fail
         /// before the watching thread sees why.
-        pub(crate) fn check_terminal(&self) {
+        pub fn check_terminal(&self) {
             if self.terminal().is_some_and(|fd| !is_terminal(fd)) {
                 self.lose_terminal();
             }

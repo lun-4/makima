@@ -24,26 +24,26 @@ use ukai_core_host::view::{
 };
 use ukai_core_host::{ComposeAction, PermissionChoice, ThreadAction};
 
-use crate::animation::{animation_elapsed_ms, spinner_str};
-use crate::click::{ClickTarget, HitRegistry, HitTarget, Surface};
-use crate::components::bar;
-use crate::components::input::{InputAction, Placeholder};
-use crate::components::keybindings::{KEYBINDS, ResolvedLabel, key, key_display};
-use crate::components::list_picker::{ListPicker, PickerAction};
-use crate::components::lua_picker::delete_question;
-use crate::components::menu::{Menu, MenuAction};
-use crate::components::model_picker::tier_for_shortcut;
-use crate::components::permission_prompt::{Asker, PermissionPrompt};
-use crate::components::picker::Picker;
-use crate::components::question_form::{QuestionAction, QuestionForm};
-use crate::components::queue_panel::{self, QueueEntry};
-use crate::components::search_modal::{SearchAction, SearchModal};
-use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, SplitReq, carve};
-use crate::components::theme_picker::ThemePicker;
-use crate::components::{hint_line, toasts};
-use crate::image::listed_images;
-use crate::selection::{Selection, SelectionZone, apply_highlight};
-use crate::theme::{self, ThemesProvider};
+use makima_ui::animation::{animation_elapsed_ms, spinner_str};
+use makima_ui::click::{ClickTarget, HitRegistry, HitTarget, Surface};
+use makima_ui::components::bar;
+use makima_ui::components::input::{InputAction, Placeholder};
+use makima_ui::components::keybindings::{KEYBINDS, ResolvedLabel, key, key_display};
+use makima_ui::components::list_picker::{ListPicker, PickerAction};
+use makima_ui::components::lua_picker::delete_question;
+use makima_ui::components::menu::{Menu, MenuAction};
+use makima_ui::components::model_picker::tier_for_shortcut;
+use makima_ui::components::permission_prompt::{Asker, PermissionPrompt};
+use makima_ui::components::picker::Picker;
+use makima_ui::components::question_form::{QuestionAction, QuestionForm};
+use makima_ui::components::queue_panel::{self, QueueEntry};
+use makima_ui::components::search_modal::{SearchAction, SearchModal};
+use makima_ui::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, SplitReq, carve};
+use makima_ui::components::theme_picker::ThemePicker;
+use makima_ui::components::{hint_line, toasts};
+use makima_ui::image::listed_images;
+use makima_ui::selection::{Selection, SelectionZone, apply_highlight};
+use makima_ui::theme::{self, ThemesProvider};
 
 use super::dialog::Shown;
 use super::field::{Picked, TextField};
@@ -240,7 +240,7 @@ fn asking(ask: &Ask) -> Asking {
             let tool =
                 ToolKey::parse(tool).unwrap_or_else(|_| ToolKey::Native(tool.as_str().into()));
             Asking::Permission {
-                prompt: PermissionPrompt::of_ukai(tool, scopes.clone()),
+                prompt: PermissionPrompt::of_ask(tool, scopes.clone()),
                 asker: from.clone().map(|name| Asker {
                     name,
                     named_by_model: true,
@@ -1268,7 +1268,7 @@ impl Open {
                 let act = last.map(|id| ThreadAction::Compose(ComposeAction::Detach { id }));
                 self.wants.extend(act.map(Want::Act));
             }
-            KeyCode::Char('v') if crate::components::is_ctrl(&key) => self.paste_clipboard(),
+            KeyCode::Char('v') if makima_ui::components::is_ctrl(&key) => self.paste_clipboard(),
             _ => match self.field.input.handle_key(key) {
                 InputAction::Submit(_) => self.send(),
                 _ => self.typed(),

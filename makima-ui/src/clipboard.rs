@@ -3,23 +3,23 @@ use arboard::Clipboard;
 #[cfg(target_os = "linux")]
 use arboard::{LinuxClipboardKind, SetExtLinux};
 
-pub(crate) enum CopyResult {
+pub enum CopyResult {
     Copied,
     Noop,
 }
 
-pub(crate) struct ClipboardState {
+pub struct ClipboardState {
     native: Option<Clipboard>,
 }
 
 impl ClipboardState {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             native: Clipboard::new().ok(),
         }
     }
 
-    pub(crate) fn copy_text(&mut self, text: &str) -> Result<CopyResult, String> {
+    pub fn copy_text(&mut self, text: &str) -> Result<CopyResult, String> {
         Self::copy_text_impl(
             text,
             terminal::supports_osc52(),

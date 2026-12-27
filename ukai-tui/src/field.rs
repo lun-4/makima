@@ -9,9 +9,9 @@ use ratatui::widgets::Paragraph;
 use ukai_core_host::Written;
 use ukai_core_host::view::{self, Choice};
 
-use crate::components::input::InputBox;
-use crate::text_buffer::TextBuffer;
-use crate::theme;
+use makima_ui::components::input::InputBox;
+use makima_ui::text_buffer::TextBuffer;
+use makima_ui::theme;
 
 const INPUT_ROWS: u32 = 12;
 const MAX_CHOICES: usize = 6;

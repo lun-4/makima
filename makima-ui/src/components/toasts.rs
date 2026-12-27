@@ -39,16 +39,16 @@ struct Piece<'a> {
     style: Style,
 }
 
-pub(crate) struct PlacedToast<'a> {
-    pub(crate) entry: &'a ToastEntry,
-    pub(crate) rect: Rect,
+pub struct PlacedToast<'a> {
+    pub entry: &'a ToastEntry,
+    pub rect: Rect,
     body: Vec<Piece<'a>>,
 }
 
 impl PlacedToast<'_> {
     /// The top-right border cell, which holds `×` when the toast can be
     /// dismissed.
-    pub(crate) fn close_rect(&self) -> Option<Rect> {
+    pub fn close_rect(&self) -> Option<Rect> {
         self.entry
             .spec
             .dismissible
@@ -58,7 +58,7 @@ impl PlacedToast<'_> {
 
 /// The toasts {session} (its id as plugins write it) shows: global ones and
 /// its own, in opening order.
-pub(crate) fn visible<'a>(
+pub fn visible<'a>(
     snapshot: &'a ToastSnapshot,
     session: &str,
 ) -> impl DoubleEndedIterator<Item = &'a ToastEntry> {
@@ -74,7 +74,7 @@ pub(crate) fn visible<'a>(
 
 /// Stacks {toasts} (in opening order) down the right edge of {area}, newest
 /// on top, until the next one no longer fits.
-pub(crate) fn layout<'a>(
+pub fn layout<'a>(
     toasts: impl DoubleEndedIterator<Item = &'a ToastEntry>,
     area: Rect,
 ) -> Vec<PlacedToast<'a>> {
@@ -108,7 +108,7 @@ pub(crate) fn layout<'a>(
     placed
 }
 
-pub(crate) fn render(frame: &mut Frame, toasts: &[PlacedToast]) {
+pub fn render(frame: &mut Frame, toasts: &[PlacedToast]) {
     let t = theme::current();
     let body_style = Style::new().fg(t.foreground);
     for toast in toasts {

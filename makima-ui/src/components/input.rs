@@ -180,7 +180,7 @@ impl ParkedInput {
 }
 
 pub struct InputBox {
-    pub(crate) buffer: TextBuffer,
+    pub buffer: TextBuffer,
     /// How the buffer's lines break into rows at the last width drawn. Every
     /// reader goes through it, so a frame wraps only the rows on screen.
     layout: RefCell<Layout>,
@@ -692,7 +692,7 @@ impl InputBox {
     }
 
     /// Moves the caret a drawn row up or down, or gives `false` when there is none.
-    pub(crate) fn move_row(&mut self, down: bool) -> bool {
+    pub fn move_row(&mut self, down: bool) -> bool {
         self.follow_cursor = true;
         let has_moved = self.move_visual(down, false);
         if !has_moved {

@@ -80,7 +80,7 @@ impl StreamingCache {
 
 type TailCache = Option<((CacheKey, usize), Option<Vec<Line<'static>>>)>;
 
-pub(crate) struct StreamingContent {
+pub struct StreamingContent {
     typewriter: Typewriter,
     cache: StreamingCache,
     tail: TailCache,

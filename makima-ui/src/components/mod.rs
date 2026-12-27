@@ -1,5 +1,5 @@
 pub(crate) mod arg_completion;
-pub(crate) mod bar;
+pub mod bar;
 pub(crate) mod code_view;
 mod coherent_completion;
 pub mod command;
@@ -9,31 +9,31 @@ mod file_walker;
 pub(crate) mod help_modal;
 pub mod input;
 pub mod keybindings;
-pub(crate) mod list_picker;
-pub(crate) mod list_view;
-pub(crate) mod login_picker;
-pub(crate) mod lua_float;
-pub(crate) mod lua_picker;
+pub mod list_picker;
+pub mod list_view;
+pub mod login_picker;
+pub mod lua_float;
+pub mod lua_picker;
 pub(crate) mod mcp_picker;
-pub(crate) mod menu;
+pub mod menu;
 pub mod messages;
-pub(crate) mod modal;
-pub(crate) mod model_picker;
-pub(crate) mod permission_prompt;
-pub(crate) mod picker;
+pub mod modal;
+pub mod model_picker;
+pub mod permission_prompt;
+pub mod picker;
 pub(crate) mod plan_form;
 pub(crate) mod progress_bar;
-pub(crate) mod question_form;
+pub mod question_form;
 pub mod queue_panel;
-pub(crate) mod scrollbar;
-pub(crate) mod search_modal;
-pub(crate) mod split_layout;
-pub(crate) mod streaming_content;
-pub(crate) mod theme_picker;
+pub mod scrollbar;
+pub mod search_modal;
+pub mod split_layout;
+pub mod streaming_content;
+pub mod theme_picker;
 pub(crate) mod thinking;
-pub(crate) mod toasts;
-pub(crate) mod tool_display;
-pub(crate) mod truncate;
+pub mod toasts;
+pub mod tool_display;
+pub mod truncate;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,8 +51,8 @@ use ratatui::text::{Line, Span};
 
 use self::input::Submission;
 
-pub(crate) use list_view::{ModalScroll, apply_scroll_delta};
-pub(crate) use makima_providers::IMAGE_PLACEHOLDER;
+pub use list_view::{ModalScroll, apply_scroll_delta};
+pub use makima_providers::IMAGE_PLACEHOLDER;
 
 pub(crate) const CHEVRON: &str = "❯ ";
 /// Marks a row that opens an agent's chat: any row of a post, a tool's header.
@@ -62,7 +62,7 @@ pub(crate) fn chevron_span() -> Span<'static> {
     Span::styled(CHEVRON, crate::theme::current().tool_dim)
 }
 
-pub(crate) trait Overlay {
+pub trait Overlay {
     fn is_open(&self) -> bool;
     fn close(&mut self);
     /// Modal overlays block mouse interaction behind them.
@@ -77,7 +77,7 @@ pub(crate) trait Overlay {
     }
 }
 
-pub(crate) fn hint_line<K: AsRef<str>, V: AsRef<str>>(pairs: &[(K, V)]) -> Line<'static> {
+pub fn hint_line<K: AsRef<str>, V: AsRef<str>>(pairs: &[(K, V)]) -> Line<'static> {
     let t = crate::theme::current();
     let mut spans = Vec::with_capacity(pairs.len() * 3);
     for (key, desc) in pairs {

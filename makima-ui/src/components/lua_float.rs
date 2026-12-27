@@ -223,7 +223,7 @@ impl FloatWindow {
     }
 }
 
-pub(crate) struct FloatManager {
+pub struct FloatManager {
     windows: Vec<FloatWindow>,
     focused_id: Option<u32>,
     focused_rect: Option<Rect>,

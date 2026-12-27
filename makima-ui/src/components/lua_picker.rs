@@ -51,7 +51,7 @@ impl From<PickerItemSpec> for PickerEntry {
 }
 
 /// The dialog as {config} wants it, open.
-pub(crate) fn dialog(items: Vec<PickerItemSpec>, config: &PickerConfig) -> ListPicker<PickerEntry> {
+pub fn dialog(items: Vec<PickerItemSpec>, config: &PickerConfig) -> ListPicker<PickerEntry> {
     let mut picker = ListPicker::new()
         .with_picker(PickerId::Lua)
         .with_submit_keys(config.submit_keys.clone())
@@ -68,7 +68,7 @@ pub(crate) fn dialog(items: Vec<PickerItemSpec>, config: &PickerConfig) -> ListP
 }
 
 /// What to say while the delete key waits for its second press.
-pub(crate) fn delete_question(picker: &ListPicker<PickerEntry>) -> Option<String> {
+pub fn delete_question(picker: &ListPicker<PickerEntry>) -> Option<String> {
     let key = picker.delete_key().filter(|_| picker.delete_confirming())?;
     Some(format!("Press {} again to delete", key_display(key)))
 }

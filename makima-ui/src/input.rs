@@ -39,7 +39,7 @@ enum Ctl {
 /// not for ever: crossterm does not return while a terminal that is gone reports
 /// its end.
 #[derive(Clone)]
-pub(crate) struct InputReader {
+pub struct InputReader {
     rx: flume::Receiver<Event>,
     ctl_tx: flume::Sender<Ctl>,
     _thread: Option<Arc<ReaderThread>>,
@@ -66,7 +66,7 @@ impl InputReader {
         }
     }
 
-    pub(crate) fn spawn() -> Self {
+    pub fn spawn() -> Self {
         let (tx, rx) = flume::unbounded::<Event>();
         let (ctl_tx, ctl_rx) = flume::unbounded::<Ctl>();
         let (running, ended) = flume::bounded::<()>(0);
@@ -88,14 +88,14 @@ impl InputReader {
         }
     }
 
-    pub(crate) fn receiver(&self) -> &flume::Receiver<Event> {
+    pub fn receiver(&self) -> &flume::Receiver<Event> {
         &self.rx
     }
 
     /// Park the reader so another process (editor, suspended shell) can own
     /// the tty. Blocks until the reader acknowledges it is out of
     /// `event::read`; the guard resumes reading on drop.
-    pub(crate) fn pause(&self) -> PauseGuard<'_> {
+    pub fn pause(&self) -> PauseGuard<'_> {
         let (ack_tx, ack_rx) = flume::bounded::<()>(1);
         let _ = self.ctl_tx.send(Ctl::Pause(ack_tx));
         if ack_rx.recv_timeout(CTL_TIMEOUT).is_err() {
@@ -119,7 +119,7 @@ impl Drop for ReaderThread {
     }
 }
 
-pub(crate) struct PauseGuard<'a>(&'a InputReader);
+pub struct PauseGuard<'a>(&'a InputReader);
 
 impl Drop for PauseGuard<'_> {
     fn drop(&mut self) {

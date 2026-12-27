@@ -26,7 +26,7 @@ pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaTyp
 }
 
 /// The images whose paths `text` lists. `None` if it says anything else.
-pub(crate) fn listed_images(text: &str) -> Option<Vec<(PathBuf, ImageMediaType)>> {
+pub fn listed_images(text: &str) -> Option<Vec<(PathBuf, ImageMediaType)>> {
     let lines = text.lines().filter(|line| !line.trim().is_empty());
     let images: Vec<_> = lines.map(try_parse_image_path).collect::<Option<_>>()?;
     (!images.is_empty()).then_some(images)
@@ -64,7 +64,7 @@ fn image_path(text: &str) -> Option<(PathBuf, ImageMediaType)> {
     Some((path, media_type))
 }
 
-pub(crate) fn load_clipboard_image() -> Result<ImageSource, String> {
+pub fn load_clipboard_image() -> Result<ImageSource, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     let img = cb.get_image().map_err(|e| e.to_string())?;
     let pixels = img

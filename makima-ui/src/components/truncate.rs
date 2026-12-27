@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub(crate) const ELLIPSIS: &str = "…";
+pub const ELLIPSIS: &str = "…";
 
 /// `s` on one line, each run of whitespace a single space.
 pub(crate) fn one_line(s: &str) -> String {
@@ -49,7 +49,7 @@ pub(crate) fn tail(s: &str, max_width: usize) -> &str {
 
 /// `s` cut at the end to `max_width` columns, `ellipsis` marking the cut.
 /// When even the ellipsis does not fit, the plain head is returned.
-pub(crate) fn ellipsize_end<'a>(s: &'a str, max_width: usize, ellipsis: &str) -> Cow<'a, str> {
+pub fn ellipsize_end<'a>(s: &'a str, max_width: usize, ellipsis: &str) -> Cow<'a, str> {
     if drawn_width(s) <= max_width {
         return Cow::Borrowed(s);
     }

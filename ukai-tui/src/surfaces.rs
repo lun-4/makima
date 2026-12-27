@@ -9,7 +9,7 @@ use crossterm::event::KeyEvent;
 use makima_agent::SharedBuf;
 use makima_lua::{
     BarSnapshot, HintSnapshot, KeymapSnapshot, SplashLines, ToastSnapshot, WinCommand, WinEvent,
-    WinView, normalize_key, passed_on,
+    WinView, as_json, normalize_key,
 };
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
@@ -17,10 +17,10 @@ use serde_json::{Value, json};
 use ukai_core_host::ThreadAction;
 use ukai_core_host::view::{Field, Surface};
 
-use crate::components::list_picker::{ListPicker, PickerAction};
-use crate::components::lua_float::FloatManager;
-use crate::components::lua_picker::{PickerEntry, dialog};
-use crate::theme;
+use makima_ui::components::list_picker::{ListPicker, PickerAction};
+use makima_ui::components::lua_float::FloatManager;
+use makima_ui::components::lua_picker::{PickerEntry, dialog};
+use makima_ui::theme;
 
 pub(super) const WINDOW: &str = "window";
 pub(super) const PICKER: &str = "picker";
@@ -180,7 +180,7 @@ impl Surfaces {
             }
             (PICKER, Some(state)) => {
                 if self.pickers.iter().all(|picker| picker.id != *id) {
-                    let (items, config) = passed_on::picker(state)?;
+                    let (items, config) = as_json::picker(state)?;
                     let mut list = dialog(items, &config);
                     if let Some(closed) = &self.closed {
                         list = list.after(&closed.list);
@@ -209,23 +209,20 @@ impl Surfaces {
                 self.wishes.remove(id);
             }
             (TOASTS, state) => {
-                self.toasts = state
-                    .map(passed_on::toasts)
-                    .transpose()?
-                    .unwrap_or_default();
+                self.toasts = state.map(as_json::toasts).transpose()?.unwrap_or_default();
             }
             (BARS, state) => {
-                self.bars = state.map(passed_on::bars).transpose()?.unwrap_or_default();
+                self.bars = state.map(as_json::bars).transpose()?.unwrap_or_default();
             }
             (HINTS, state) => {
-                self.hints = state.map(passed_on::hints).transpose()?.unwrap_or_default();
+                self.hints = state.map(as_json::hints).transpose()?.unwrap_or_default();
             }
             (KEYMAPS, state) => {
-                let keymaps = state.map(passed_on::keymaps).transpose()?;
+                let keymaps = state.map(as_json::keymaps).transpose()?;
                 self.keymaps = keymaps.unwrap_or_default();
             }
             (SPLASH, state) => {
-                let lines = state.map(passed_on::splash).transpose()?;
+                let lines = state.map(as_json::splash).transpose()?;
                 return Ok(Some(News::Splash(lines)));
             }
             (TITLE, Some(state)) => {
@@ -237,14 +234,14 @@ impl Surfaces {
     }
 
     fn window(&mut self, id: u64, state: &str) -> serde_json::Result<()> {
-        let passed_on::Window {
+        let as_json::Window {
             config,
             patch,
             has_focus,
             lines,
             cursors,
             moves,
-        } = passed_on::window(state)?;
+        } = as_json::window(state)?;
         let mut told: Value = serde_json::from_str(state)?;
         let told = told["config"].take();
         if let Some(window) = self.windows.get_mut(&id) {
@@ -292,7 +289,7 @@ impl Surfaces {
                 if matches!(event, WinEvent::Scroll { .. }) {
                     let _ = window.commands.send(WinCommand::ScrollHeard(None));
                 }
-                Some((*id, passed_on::window_event(event)?))
+                Some((*id, as_json::window_event(event)?))
             })
         });
         let acts = events.map(|(id, event)| ThreadAction::Surface {
@@ -330,7 +327,7 @@ pub(super) fn run_keymap(id: u64) -> ThreadAction {
 
 /// The answer to a [`Wish`].
 pub(super) fn seen(id: u64, view: WinView) -> ThreadAction {
-    let event = passed_on::view(view).ok();
+    let event = as_json::view(view).ok();
     ThreadAction::Surface {
         name: VIEW.to_owned(),
         id,

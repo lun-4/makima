@@ -12,12 +12,13 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ukai_core_host::NewThreadAction;
 use ukai_core_host::view::{NewThread, Placement};
 
-use crate::components::input::{InputAction, Placeholder};
-use crate::theme;
+use makima_ui::components::input::{InputAction, Placeholder};
+use makima_ui::theme;
 
 use super::field::{Picked, TextField};
-use super::parts::{Choice, format_size};
+use super::parts::Choice;
 use super::world::World;
+use makima_ui::format_size;
 
 const LABEL_WIDTH: usize = 10;
 pub(super) const NO_PROJECT: &str = "no project, an empty folder";

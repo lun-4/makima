@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use makima_config::UiConfig;
-use makima_lua::{WinView, passed_on};
+use makima_lua::{WinView, as_json};
 use makima_providers::ImageSource;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -13,11 +13,11 @@ use serde_json::json;
 use ukai_core_host::ThreadAction;
 use ukai_core_host::view::{Item, Live, ToolState};
 
-use crate::components::messages::MessagesPanel;
-use crate::components::tool_display::{assistant_prefix, label_prefix, thinking_prefix};
-use crate::components::{DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus};
-use crate::selection::Selection;
-use crate::theme::ThemesProvider;
+use makima_ui::components::messages::MessagesPanel;
+use makima_ui::components::tool_display::{assistant_prefix, label_prefix, thinking_prefix};
+use makima_ui::components::{DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus};
+use makima_ui::selection::Selection;
+use makima_ui::theme::ThemesProvider;
 
 use super::surfaces::{ONLY, SPLASH, touch};
 
@@ -175,7 +175,7 @@ impl Talk {
 
     /// All that a call shows, once it is known. What no plugin draws is folded here.
     pub(super) fn body(&mut self, call: &str, text: String, styled: Option<&str>) {
-        match styled.map(passed_on::body) {
+        match styled.map(as_json::body) {
             Some(Ok(body)) => {
                 self.panel.set_output(call, None);
                 self.panel.tool_snapshot(call, body, None);
@@ -322,7 +322,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::theme::InMemoryThemesProvider;
+    use makima_ui::theme::InMemoryThemesProvider;
 
     fn user(text: &str) -> Item {
         Item::User {

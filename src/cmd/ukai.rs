@@ -21,7 +21,7 @@ use makima_lua::SessionsElsewhere;
 use makima_storage::auth::AUTH_DIR;
 use makima_storage::plans::PLANS_DIR;
 use makima_storage::{StateDir, now_millis, paths};
-use makima_ui::{Said, format_size, invitation_help, qr_lines, transcript};
+use makima_ui::format_size;
 use smol::channel;
 use tracing::error;
 use ukai_cli::{LocalDaemon, RunFlags};
@@ -36,6 +36,7 @@ use ukai_protocol::{
     NodeInfo, Place, ProjectInfo, Remedy, RevocationImpact, StartedThread, ThreadInfo, ThreadState,
     TransferState, ask,
 };
+use ukai_tui::{Said, invitation_help, qr_lines, transcript};
 
 use super::storage::{SHUTDOWN_SIGNALS, Serving, is_yes, prepare_serve};
 use super::subcmd::print_lines;

@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use futures_lite::future::{or, pending};
 use makima_config::env::ClientEnv;
-use makima_lua::passed_on;
+use makima_lua::as_json;
 use makima_providers::{ImageMediaType, ImageSource};
 use makima_storage::now_millis;
 use ratatui::Frame;
@@ -33,28 +33,29 @@ use ukai_protocol::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::animation::SPINNER_FRAME;
-use crate::app::{INPUT_DEFER, pasted_lines};
-use crate::clipboard::{ClipboardState, CopyResult};
-use crate::components::keybindings::key;
-use crate::components::list_picker::PickerAction;
-use crate::components::login_picker::browse;
-use crate::components::scrollbar::saturating_u16;
-use crate::components::truncate::{ELLIPSIS, ellipsize_end};
-use crate::components::{hint_line, is_alt, is_ctrl};
-use crate::image::load_clipboard_image;
-use crate::theme::{self, ThemesProvider};
-use crate::workers::ui_config_elsewhere;
-use crate::wrap::total_rows;
+use makima_ui::animation::SPINNER_FRAME;
+use makima_ui::app::{INPUT_DEFER, pasted_lines};
+use makima_ui::clipboard::{ClipboardState, CopyResult};
+use makima_ui::components::keybindings::key;
+use makima_ui::components::list_picker::PickerAction;
+use makima_ui::components::login_picker::browse;
+use makima_ui::components::scrollbar::saturating_u16;
+use makima_ui::components::truncate::{ELLIPSIS, ellipsize_end};
+use makima_ui::components::{hint_line, is_alt, is_ctrl};
+use makima_ui::image::load_clipboard_image;
+use makima_ui::theme::{self, ThemesProvider};
+use makima_ui::ui_config_elsewhere;
+use makima_ui::wrap::total_rows;
 
 use super::compose::{Compose, Field, Wish};
 use super::late::{LateCopies, LateNews, ReturnedCopy};
-use super::parts::{Above, Choice, Deed, Purpose, Revoking, Rows, Wanted, date, format_size};
+use super::parts::{Above, Choice, Deed, Purpose, Revoking, Rows, Wanted, date};
 use super::shell::{Away, Happened, News, Shell};
 use super::surfaces::{EDITOR, touch};
 use super::thread::{Edited, Open, Want};
 use super::views::{self, Spot, Tab};
 use super::world::{Remedy, World};
+use makima_ui::format_size;
 
 const TITLE: &str = " ukai ";
 /// Of the terminal.
@@ -426,7 +427,7 @@ impl Home {
                 }
             }
             Want::Appear => {
-                let appearance = passed_on::appearance(ui_config_elsewhere().tool_output_lines);
+                let appearance = as_json::appearance(ui_config_elsewhere().tool_output_lines);
                 let appearance = appearance.and_then(|text| serde_json::from_str(&text));
                 match appearance {
                     Ok(appearance) => self.act(Action::Appear { appearance }),

@@ -633,7 +633,7 @@ impl<T: PickerItem> ListPicker<T> {
         self.handle_key_at(key, Instant::now())
     }
 
-    pub(crate) fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> PickerAction<T> {
+    pub fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> PickerAction<T> {
         if self.state.is_none() {
             return PickerAction::Close;
         }

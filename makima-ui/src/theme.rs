@@ -180,7 +180,7 @@ pub(crate) fn cursor_focused() -> bool {
 /// generation. Tests inject an in-memory provider, so the test binary never
 /// touches the real config/state dirs. The installed palette itself stays in
 /// the `THEME` global, read hot every frame.
-pub(crate) trait ThemesProvider: Send + Sync {
+pub trait ThemesProvider: Send + Sync {
     /// Bundled plus user theme names, sorted, deduped.
     fn names(&self) -> Vec<String>;
     /// User-theme-first: an override of a bundled name wins.
@@ -228,13 +228,13 @@ fn load_bundled(name: &str) -> Result<Theme, String> {
 static DEFAULT_PROVIDER: LazyLock<Arc<DiskThemesProvider>> =
     LazyLock::new(|| Arc::new(DiskThemesProvider::default()));
 
-pub(crate) fn default_provider() -> &'static Arc<DiskThemesProvider> {
+pub fn default_provider() -> &'static Arc<DiskThemesProvider> {
     &DEFAULT_PROVIDER
 }
 
 /// The theme files are this client's, because they describe its terminal. So
 /// is the store that keeps the picked name.
-pub(crate) struct DiskThemesProvider {
+pub struct DiskThemesProvider {
     storage: Option<StateDir>,
     themes_root: PathBuf,
     current: Mutex<Option<String>>,
@@ -348,21 +348,21 @@ impl ThemesProvider for DiskThemesProvider {
 
 /// No filesystem: the bundled catalog plus an explicit name→toml map. The
 /// provider tests inject, so theme state never touches real user state.
-#[cfg(test)]
-pub(crate) struct InMemoryThemesProvider {
+#[cfg(any(test, feature = "test-support"))]
+pub struct InMemoryThemesProvider {
     extra: Vec<(String, String)>,
     current: Mutex<Option<String>>,
     persisted: Mutex<Option<String>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryThemesProvider {
     /// Bundled catalog only.
-    pub(crate) fn bundled() -> Self {
+    pub fn bundled() -> Self {
         Self::new(Vec::new())
     }
 
-    pub(crate) fn new(extra: Vec<(String, String)>) -> Self {
+    pub fn new(extra: Vec<(String, String)>) -> Self {
         Self {
             extra,
             current: Mutex::new(None),
@@ -371,7 +371,7 @@ impl InMemoryThemesProvider {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl ThemesProvider for InMemoryThemesProvider {
     fn names(&self) -> Vec<String> {
         merge_theme_names(self.extra.iter().map(|(name, _)| name.clone()))
@@ -447,11 +447,11 @@ pub fn style_by_name(name: &str) -> Style {
 
 impl Theme {
     /// The theme that makima comes with.
-    pub(crate) fn bundled_default() -> Result<Self, String> {
+    pub fn bundled_default() -> Result<Self, String> {
         load_bundled(DEFAULT_THEME)
     }
 
-    pub(crate) fn style(&self, name: &str) -> Style {
+    pub fn style(&self, name: &str) -> Style {
         let t = self;
         match name {
             "dim" | "tool_dim" => t.tool_dim,
