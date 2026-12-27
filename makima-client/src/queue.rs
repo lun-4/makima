@@ -22,10 +22,10 @@ use makima_protocol::queue::{
 };
 
 use crate::{
-    thread::composer::{Message, Picture},
+    composer::{Message, Picture},
     time::Time,
     values::Raw,
-    view::{MOMENT, Queued, ThreadPart, Waiting},
+    view::{MOMENT, Queued, SessionPart, Waiting},
     wire::{Queueing, Standing},
 };
 
@@ -431,14 +431,14 @@ impl Queue {
     }
 
     /// What changed of `agent`, which is on screen.
-    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
+    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<SessionPart>) {
         let waiting = Waiting {
             is_moving: self.moves_until.is_some(),
             ..self.rows_of(agent)
         };
         if waiting != self.told {
             self.told.clone_from(&waiting);
-            parts.push(ThreadPart::Waiting(waiting));
+            parts.push(SessionPart::Waiting(waiting));
         }
     }
 
@@ -671,7 +671,7 @@ mod tests {
         queue.sends(1, "child".to_owned(), message(SECOND), Way::Sent);
         let mut parts = Vec::new();
         queue.show(ROOT, &mut parts);
-        let Some(ThreadPart::Waiting(waiting)) = parts.pop() else {
+        let Some(SessionPart::Waiting(waiting)) = parts.pop() else {
             panic!("nothing waits");
         };
         let texts: Vec<&str> = waiting.queued.iter().map(|it| it.text.as_str()).collect();

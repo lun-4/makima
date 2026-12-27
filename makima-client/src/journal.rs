@@ -1,5 +1,5 @@
 //! The conversation of every agent, put together from the records of the journal, and where a replay
-//! goes on after a lost link. Worker and daemon send the same records, so a thread reads the same
+//! goes on after a lost link. Worker and daemon send the same records, so a session reads the same
 //! with a worker and without one.
 //!
 //! In: a record. Out: which items are not as they were, and which agents said something, so that
@@ -235,7 +235,7 @@ impl Journal {
         self.root.as_deref()
     }
 
-    /// Absent until the thread has one of its own.
+    /// Absent until the session has one of its own.
     pub(crate) fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
@@ -407,7 +407,7 @@ impl Journal {
     }
 
     /// A command that the user runs beside the agent. It is in no record, and only here for as long
-    /// as the thread is open.
+    /// as the session is open.
     pub(crate) fn run_shell(&mut self, agent: &str, id: String, said: String, input: Raw) {
         let said = Piece::User {
             text: said,

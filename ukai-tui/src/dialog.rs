@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ukai_core_host::view::{Dialog, DialogKind, DialogOption};
-use ukai_core_host::{DialogAction, ThreadAction};
+use ukai_core_host::{DialogAction, SessionAction};
 
 use makima_lua::{WindowKind, WindowSize};
 use makima_ui::click::{ClickTarget, HitTarget};
@@ -149,17 +149,17 @@ impl Shown {
         self.dialog.url.as_deref()
     }
 
-    fn act(&self, act: DialogAction) -> Option<ThreadAction> {
+    fn act(&self, act: DialogAction) -> Option<SessionAction> {
         let id = self.dialog.id;
-        Some(ThreadAction::Dialog { id, act })
+        Some(SessionAction::Dialog { id, act })
     }
 
-    fn choose(&self, option: usize) -> Option<ThreadAction> {
+    fn choose(&self, option: usize) -> Option<SessionAction> {
         let option = option as u32;
         self.act(DialogAction::Choose { option })
     }
 
-    pub(super) fn handle_key(&mut self, pressed: KeyEvent) -> Option<ThreadAction> {
+    pub(super) fn handle_key(&mut self, pressed: KeyEvent) -> Option<SessionAction> {
         if self.is_plan() {
             return self.plan_key(pressed);
         }
@@ -192,14 +192,14 @@ impl Shown {
         None
     }
 
-    fn plan_key(&mut self, pressed: KeyEvent) -> Option<ThreadAction> {
+    fn plan_key(&mut self, pressed: KeyEvent) -> Option<SessionAction> {
         let last = self.dialog.options.len().saturating_sub(1);
         let is_closed = pressed.code == KeyCode::Esc
             || key::QUIT.matches(pressed)
             || key::PLAN_TOGGLE.matches(pressed);
         match pressed.code {
             _ if is_closed => return self.act(DialogAction::Close),
-            _ if key::OPEN_EDITOR.matches(pressed) => return Some(ThreadAction::EditPlan),
+            _ if key::OPEN_EDITOR.matches(pressed) => return Some(SessionAction::EditPlan),
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = (self.selected + 1).min(last),
             KeyCode::PageUp => self.scroll.scroll(i32::from(PLAN_ROWS / 2)),
@@ -230,7 +230,7 @@ impl Shown {
     }
 
     /// The user clicked an option of the plan.
-    pub(super) fn click(&mut self, option: usize) -> Option<ThreadAction> {
+    pub(super) fn click(&mut self, option: usize) -> Option<SessionAction> {
         self.selected = option;
         self.choose(option)
     }

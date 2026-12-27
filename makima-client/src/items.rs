@@ -1,20 +1,18 @@
 //! Which items of the agent on screen the screen has.
 //!
 //! In: which agent is on screen, which items are not as they were. Out:
-//! [`ThreadPart::Items`](crate::view::ThreadPart::Items). The screen always has the items from
+//! [`SessionPart::Items`](crate::view::SessionPart::Items). The screen always has the items from
 //! `first` to `told` without a gap. It gets the newest ones first, the ones before when the user
 //! wants them, and what changed or is new in steps that it can draw.
 
 use std::{collections::BTreeSet, mem};
 
 use crate::{
+    calls::Calls,
     connection::Call,
-    thread::{
-        calls::Calls,
-        journal::{Change, Journal, Piece},
-        writers::{Writer, Writers},
-    },
-    view::{Item, ThreadPart},
+    journal::{Change, Journal, Piece},
+    view::{Item, SessionPart},
+    writers::{Writer, Writers},
 };
 
 /// Of one step.
@@ -188,7 +186,7 @@ impl Items {
         &mut self,
         journal: &Journal,
         calls: &mut Calls,
-        parts: &mut Vec<ThreadPart>,
+        parts: &mut Vec<SessionPart>,
     ) {
         let agent = self.agent(journal).to_owned();
         let total = journal.len(&agent);
@@ -216,7 +214,7 @@ impl Items {
         }
         let is_call = |item: &Item| matches!(item, Item::Tool { .. });
         self.has_new_calls |= parts[from..].iter().any(|part| match part {
-            ThreadPart::Items { items, .. } => items.iter().any(is_call),
+            SessionPart::Items { items, .. } => items.iter().any(is_call),
             _ => false,
         });
     }
@@ -227,7 +225,7 @@ impl Items {
         calls: &Calls,
         agent: &str,
         room: &mut Room,
-        parts: &mut Vec<ThreadPart>,
+        parts: &mut Vec<SessionPart>,
     ) {
         let after = journal.len(agent) - self.first;
         let before = journal.pieces(agent, 0).rev().skip(after);
@@ -247,7 +245,7 @@ impl Items {
         agent: &str,
         changed: &BTreeSet<String>,
         room: &mut Room,
-        parts: &mut Vec<ThreadPart>,
+        parts: &mut Vec<SessionPart>,
     ) {
         let renamed = mem::take(&mut self.renamed);
         if changed.is_empty() && renamed.is_empty() {
@@ -287,7 +285,7 @@ impl Items {
         calls: &Calls,
         agent: &str,
         room: &mut Room,
-        parts: &mut Vec<ThreadPart>,
+        parts: &mut Vec<SessionPart>,
     ) {
         let new = journal.pieces(agent, self.told);
         let new = new.map(|piece| self.item(journal, calls, agent, piece));
@@ -315,9 +313,9 @@ fn writer_of(agent: &str, piece: &Piece) -> Option<Writer> {
     }
 }
 
-fn part(total: usize, at: usize, items: Vec<Item>) -> ThreadPart {
+fn part(total: usize, at: usize, items: Vec<Item>) -> SessionPart {
     let number = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
-    ThreadPart::Items {
+    SessionPart::Items {
         total: number(total),
         at: number(at),
         items,
@@ -355,16 +353,16 @@ pub(crate) mod tests {
     const CHILD: &str = "child";
     const GAP: &str = "?";
 
-    /// A screen as `ThreadPart::Items` says that one works.
+    /// A screen as `SessionPart::Items` says that one works.
     #[derive(Default)]
     pub(crate) struct Screen(pub(crate) Vec<Option<Item>>);
 
     impl Screen {
         /// Gives how many items came.
-        pub(crate) fn draw(&mut self, parts: Vec<ThreadPart>) -> usize {
+        pub(crate) fn draw(&mut self, parts: Vec<SessionPart>) -> usize {
             let mut came = 0;
             for part in parts {
-                let ThreadPart::Items { total, at, items } = part else {
+                let SessionPart::Items { total, at, items } = part else {
                     panic!("{part:?}");
                 };
                 came += items.len();
@@ -377,23 +375,23 @@ pub(crate) mod tests {
         }
     }
 
-    struct Thread {
+    struct Session {
         journal: Journal,
         calls: Calls,
         items: Items,
         screen: Screen,
     }
 
-    impl Thread {
+    impl Session {
         fn new(records: impl IntoIterator<Item = Value>) -> Self {
-            let mut thread = Self {
+            let mut session = Self {
                 journal: Journal::default(),
                 calls: Calls::new(false),
                 items: Items::default(),
                 screen: Screen::default(),
             };
-            thread.record(records);
-            thread
+            session.record(records);
+            session
         }
 
         fn record(&mut self, records: impl IntoIterator<Item = Value>) {
@@ -449,83 +447,83 @@ pub(crate) mod tests {
     fn the_newest_items_come_first_and_the_others_when_they_are_wanted() {
         const BEFORE: usize = 30;
         let total = MOST_ITEMS + BEFORE;
-        let mut thread = Thread::new(many(0..total));
-        assert_eq!(thread.step(), MOST_ITEMS);
-        assert_eq!(thread.texts()[BEFORE - 1..=BEFORE], [GAP, "30"]);
-        assert_eq!(thread.step(), 0);
-        thread.items.earlier();
-        assert_eq!(thread.step(), BEFORE);
+        let mut session = Session::new(many(0..total));
+        assert_eq!(session.step(), MOST_ITEMS);
+        assert_eq!(session.texts()[BEFORE - 1..=BEFORE], [GAP, "30"]);
+        assert_eq!(session.step(), 0);
+        session.items.earlier();
+        assert_eq!(session.step(), BEFORE);
         let all: Vec<String> = (0..total).map(|number| number.to_string()).collect();
-        assert_eq!(thread.texts(), all);
-        thread.items.earlier();
-        assert_eq!(thread.step(), 0);
+        assert_eq!(session.texts(), all);
+        session.items.earlier();
+        assert_eq!(session.step(), 0);
     }
 
     #[test]
     fn what_is_new_comes_in_steps_without_a_gap() {
-        let mut thread = Thread::new(many(0..1));
-        thread.step();
-        thread.record(many(1..MOST_ITEMS + 2));
-        assert_eq!(thread.step(), MOST_ITEMS);
-        assert_eq!(thread.texts().len(), MOST_ITEMS + 1);
-        assert_eq!(thread.step(), 1);
-        assert!(!thread.texts().contains(&GAP));
+        let mut session = Session::new(many(0..1));
+        session.step();
+        session.record(many(1..MOST_ITEMS + 2));
+        assert_eq!(session.step(), MOST_ITEMS);
+        assert_eq!(session.texts().len(), MOST_ITEMS + 1);
+        assert_eq!(session.step(), 1);
+        assert!(!session.texts().contains(&GAP));
     }
 
     #[test]
     fn an_item_that_is_too_large_comes_alone() {
         let large = "x".repeat(MOST_BYTES + 1);
-        let mut thread = Thread::new([of(ROOT, "a"), of(ROOT, &large), of(ROOT, "b")]);
-        assert_eq!(thread.step(), 1);
+        let mut session = Session::new([of(ROOT, "a"), of(ROOT, &large), of(ROOT, "b")]);
+        assert_eq!(session.step(), 1);
         for expected in [1, 1, 0] {
-            thread.items.earlier();
-            assert_eq!(thread.step(), expected);
+            session.items.earlier();
+            assert_eq!(session.step(), expected);
         }
-        assert_eq!(thread.texts(), ["a", &large, "b"]);
+        assert_eq!(session.texts(), ["a", &large, "b"]);
     }
 
     #[test]
     fn only_the_calls_that_changed_come_again() {
-        let mut thread = Thread::new([call("c1"), of(ROOT, "a"), call("c2"), call("c3")]);
-        thread.step();
-        thread.record([result("c1"), result("c3")]);
-        assert_eq!(thread.step(), 2);
-        assert_eq!(thread.texts(), ["c1", "a", "", "c3"]);
+        let mut session = Session::new([call("c1"), of(ROOT, "a"), call("c2"), call("c3")]);
+        session.step();
+        session.record([result("c1"), result("c3")]);
+        assert_eq!(session.step(), 2);
+        assert_eq!(session.texts(), ["c1", "a", "", "c3"]);
     }
 
     #[test_case(Some("1"), &["0", "1", "new"], 1 ; "keeps_what_is_before")]
     #[test_case(None, &["new"], 1 ; "leaves_nothing")]
     fn a_fork_takes_items_away(target: Option<&str>, expected: &[&str], came: usize) {
-        let mut thread = Thread::new(many(0..5));
-        thread.step();
-        thread.record([fork(target)]);
-        assert_eq!(thread.step(), 0);
-        assert_eq!(thread.texts(), expected[..expected.len() - 1]);
-        thread.record([of(ROOT, "new")]);
-        assert_eq!(thread.step(), came);
-        assert_eq!(thread.texts(), expected);
+        let mut session = Session::new(many(0..5));
+        session.step();
+        session.record([fork(target)]);
+        assert_eq!(session.step(), 0);
+        assert_eq!(session.texts(), expected[..expected.len() - 1]);
+        session.record([of(ROOT, "new")]);
+        assert_eq!(session.step(), came);
+        assert_eq!(session.texts(), expected);
     }
 
     #[test]
     fn a_fork_to_before_the_screen_shows_what_is_there() {
-        let mut thread = Thread::new(many(0..MOST_ITEMS * 2));
-        thread.step();
-        thread.record([fork(Some("9"))]);
-        assert_eq!(thread.step(), 10);
-        assert_eq!(thread.texts().last(), Some(&"9"));
+        let mut session = Session::new(many(0..MOST_ITEMS * 2));
+        session.step();
+        session.record([fork(Some("9"))]);
+        assert_eq!(session.step(), 10);
+        assert_eq!(session.texts().last(), Some(&"9"));
     }
 
     #[test]
     fn another_agent_takes_the_place_of_the_one_before() {
-        let mut thread = Thread::new([of(ROOT, "a"), of(ROOT, "b"), of(CHILD, "c")]);
-        thread.step();
-        thread.items.turn_to(Some(CHILD.to_owned()));
-        thread.step();
-        assert_eq!(thread.texts(), ["c"]);
-        thread.items.turn_to(None);
-        thread.record([of(CHILD, "d")]);
-        thread.step();
-        assert_eq!(thread.texts(), ["a", "b"]);
+        let mut session = Session::new([of(ROOT, "a"), of(ROOT, "b"), of(CHILD, "c")]);
+        session.step();
+        session.items.turn_to(Some(CHILD.to_owned()));
+        session.step();
+        assert_eq!(session.texts(), ["c"]);
+        session.items.turn_to(None);
+        session.record([of(CHILD, "d")]);
+        session.step();
+        assert_eq!(session.texts(), ["a", "b"]);
     }
 
     #[test]
@@ -535,18 +533,18 @@ pub(crate) mod tests {
             "thinking": { "kind": "effort", "level": "high" }, "fast": false, "mode": { "id": "build" } });
         let config =
             json!({ "t": "state", "d": { "agent": AGENT, "generation": 1, "change": config } });
-        let mut thread = Thread::new([config, of(AGENT, "a"), of(AGENT, "b")]);
-        let writers = |thread: &Thread| {
-            let writers = thread.screen.0.iter().map(|item| match item {
+        let mut session = Session::new([config, of(AGENT, "a"), of(AGENT, "b")]);
+        let writers = |session: &Session| {
+            let writers = session.screen.0.iter().map(|item| match item {
                 Some(Item::Agent { writer, .. }) => writer.clone(),
                 other => panic!("{other:?}"),
             });
             writers.collect::<Vec<_>>()
         };
-        assert!(thread.items.ask_writers(&thread.journal).is_empty());
-        thread.step();
-        assert_eq!(writers(&thread), [None, None]);
-        let (writer, call) = thread.items.ask_writers(&thread.journal).remove(0);
+        assert!(session.items.ask_writers(&session.journal).is_empty());
+        session.step();
+        assert_eq!(writers(&session), [None, None]);
+        let (writer, call) = session.items.ask_writers(&session.journal).remove(0);
         let params = LabelParams {
             label: MessageLabel::Assistant,
             agent: LabelAgent {
@@ -565,35 +563,35 @@ pub(crate) mod tests {
             generation: 1,
         };
         assert_eq!(call, Call::new(MESSAGE_LABEL, &params));
-        assert!(thread.items.ask_writers(&thread.journal).is_empty());
-        thread.items.named(writer, Some(NAME.to_owned()));
-        assert_eq!(thread.step(), 2);
+        assert!(session.items.ask_writers(&session.journal).is_empty());
+        session.items.named(writer, Some(NAME.to_owned()));
+        assert_eq!(session.step(), 2);
         let name = Some(NAME.to_owned());
-        assert_eq!(writers(&thread), [name.clone(), name.clone()]);
-        assert_eq!(thread.items.live_writer(&thread.journal), name);
-        thread.items.names_changed(false);
-        assert_eq!(thread.items.ask_writers(&thread.journal).len(), 1);
-        thread.items.lost();
-        assert_eq!(thread.items.ask_writers(&thread.journal).len(), 1);
+        assert_eq!(writers(&session), [name.clone(), name.clone()]);
+        assert_eq!(session.items.live_writer(&session.journal), name);
+        session.items.names_changed(false);
+        assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
+        session.items.lost();
+        assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
     }
 
     #[test]
     fn calls_that_come_on_screen_are_asked_for_their_headers() {
-        let mut thread = Thread::new([call("c1")]);
-        let ask = |thread: &mut Thread| {
-            let Thread {
+        let mut session = Session::new([call("c1")]);
+        let ask = |session: &mut Session| {
+            let Session {
                 journal,
                 calls,
                 items,
                 ..
-            } = thread;
+            } = session;
             items.ask_headers("", journal, calls).is_some()
         };
-        assert!(!ask(&mut thread));
-        thread.step();
-        assert!(ask(&mut thread) && !ask(&mut thread));
-        thread.calls.lost();
-        thread.items.lost();
-        assert!(ask(&mut thread));
+        assert!(!ask(&mut session));
+        session.step();
+        assert!(ask(&mut session) && !ask(&mut session));
+        session.calls.lost();
+        session.items.lost();
+        assert!(ask(&mut session));
     }
 }

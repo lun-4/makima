@@ -17,12 +17,12 @@ use test_case::test_case;
 use ukai_core_host::view::{
     self, Answers, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft,
     Fate, Item, Machine, MachineChoice, Model, NewThread, Notice, Place, Placement, Project,
-    ProjectCopy, Queued, Revocation, Setup, StartQuestion, Status, ThinkingChoice, Thread,
-    ThreadLink, ThreadPart, ThreadState, Waiting,
+    ProjectCopy, Queued, Revocation, SessionLink, SessionPart, Setup, StartQuestion, Status,
+    ThinkingChoice, Thread, ThreadState, Waiting,
 };
 use ukai_core_host::{
     Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, QuestionId,
-    RevokeAction, SourceAnswer, ThreadAction, Time, View, Written,
+    RevokeAction, SessionAction, SourceAnswer, Time, View, Written,
 };
 use ukai_protocol::{CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo};
 
@@ -298,18 +298,18 @@ fn opened() -> Screen {
     screen.key(KeyCode::Enter);
     let thread = "one".to_owned();
     assert_eq!(screen.acted(), [Action::Open { thread }]);
-    screen.part(ThreadPart::Link(ThreadLink::Ready));
+    screen.part(SessionPart::Link(SessionLink::Ready));
     screen
 }
 
 impl Screen {
-    fn part(&mut self, part: ThreadPart) {
+    fn part(&mut self, part: SessionPart) {
         let thread = "one".to_owned();
         self.show(View::Thread { thread, part });
     }
 
     /// What the thread was told since the last look.
-    fn told(&mut self) -> Vec<ThreadAction> {
+    fn told(&mut self) -> Vec<SessionAction> {
         let acted = self.acted().into_iter();
         let acts = acted.filter_map(|action| match action {
             Action::Thread { thread, act } if thread == "one" => Some(act),
@@ -333,14 +333,14 @@ fn a_thread_shows_what_was_said_and_where_it_is() {
         },
     ];
     let (total, at) = (2, 0);
-    screen.part(ThreadPart::Items { total, at, items });
+    screen.part(SessionPart::Items { total, at, items });
     let shown = screen.text();
     for text in ["shop on desk", "Alt+Q", "a question", "an answer"] {
         assert!(shown.contains(text), "{text}: {shown}");
     }
     let since = Time(now_millis());
     let reason = "desk is offline".to_owned();
-    screen.part(ThreadPart::Link(ThreadLink::Lost { since, reason }));
+    screen.part(SessionPart::Link(SessionLink::Lost { since, reason }));
     let shown = screen.text();
     assert!(shown.contains("not connected") && shown.contains("desk is offline"));
     assert!(shown.contains("an answer"), "{shown}");
@@ -352,7 +352,7 @@ fn a_message_is_written_and_sent() {
     screen.part(field(1, ""));
     screen.keys("hi");
     let written = |text: &str| {
-        ThreadAction::Compose(ComposeAction::Write(Written {
+        SessionAction::Compose(ComposeAction::Write(Written {
             revision: 1,
             text: text.to_owned(),
             caret: text.len() as u32,
@@ -360,15 +360,15 @@ fn a_message_is_written_and_sent() {
     };
     assert_eq!(screen.told(), [written("h"), written("hi")]);
     screen.key(KeyCode::Enter);
-    assert_eq!(screen.told(), [ThreadAction::Compose(ComposeAction::Send)]);
+    assert_eq!(screen.told(), [SessionAction::Compose(ComposeAction::Send)]);
     screen.part(field(2, ""));
     screen.key(KeyCode::Up);
     let recall = ComposeAction::Recall { is_older: true };
-    assert_eq!(screen.told(), [ThreadAction::Compose(recall)]);
+    assert_eq!(screen.told(), [SessionAction::Compose(recall)]);
 }
 
-fn field(revision: u32, text: &str) -> ThreadPart {
-    ThreadPart::Draft(Draft {
+fn field(revision: u32, text: &str) -> SessionPart {
+    SessionPart::Draft(Draft {
         field: view::Field {
             revision,
             text: text.to_owned(),
@@ -384,11 +384,11 @@ fn the_arrows_go_through_the_rows_of_a_long_message_first() {
     let text = "word ".repeat(30);
     screen.part(field(1, &text));
     screen.text();
-    let recall = |is_older| ThreadAction::Compose(ComposeAction::Recall { is_older });
+    let recall = |is_older| SessionAction::Compose(ComposeAction::Recall { is_older });
     for (key, is_older) in [(KeyCode::Up, true), (KeyCode::Down, false)] {
         screen.key(key);
         let told = screen.told();
-        let [ThreadAction::Compose(ComposeAction::Write(written))] = told.as_slice() else {
+        let [SessionAction::Compose(ComposeAction::Write(written))] = told.as_slice() else {
             panic!("the caret did not move: {told:?}");
         };
         assert_eq!(written.text, text);
@@ -397,20 +397,20 @@ fn the_arrows_go_through_the_rows_of_a_long_message_first() {
     }
 }
 
-fn file(is_refused: bool, text: &str, problem: Option<&str>) -> ThreadPart {
+fn file(is_refused: bool, text: &str, problem: Option<&str>) -> SessionPart {
     editor(Some(json!({ "path": "/note.txt", "file_name": "note.txt",
         "field": { "revision": 1, "text": text, "caret": 0 }, "is_saving": false,
         "is_unsaved": is_refused, "is_refused": is_refused, "problem": problem, "earlier": [] })))
 }
 
-fn file_on_its_way() -> ThreadPart {
+fn file_on_its_way() -> SessionPart {
     editor(Some(json!({ "path": "/note.txt", "file_name": "note.txt",
         "field": { "revision": 1, "text": WRITTEN, "caret": 0 }, "is_saving": true,
         "is_unsaved": true, "is_refused": false, "problem": null, "earlier": [] })))
 }
 
-fn editor(state: Option<Value>) -> ThreadPart {
-    ThreadPart::Surface(view::Surface {
+fn editor(state: Option<Value>) -> SessionPart {
+    SessionPart::Surface(view::Surface {
         name: EDITOR.to_owned(),
         id: 1,
         state: state.map(|state| serde_json::from_str(&state.to_string()).unwrap()),
@@ -419,7 +419,7 @@ fn editor(state: Option<Value>) -> ThreadPart {
 
 impl Screen {
     /// The user makes `text` of what is in `$EDITOR`, while the core shows `meanwhile`.
-    fn edit(&mut self, go: Option<Go>, meanwhile: ThreadPart, text: &str) {
+    fn edit(&mut self, go: Option<Go>, meanwhile: SessionPart, text: &str) {
         let Some(Go::Edit { what, .. }) = go else {
             panic!("nothing is edited");
         };
@@ -537,7 +537,7 @@ fn a_message_from_an_editor_stays_beside_what_came_meanwhile(
     let go = go.or_else(|| screen.home.catch_up());
     screen.edit(go, field(2, now), "new\n");
     let told = screen.told();
-    let Some(ThreadAction::Compose(ComposeAction::Write(written))) = told.last() else {
+    let Some(SessionAction::Compose(ComposeAction::Write(written))) = told.last() else {
         panic!("nothing was written: {told:?}");
     };
     assert_eq!((written.revision, written.text.as_str()), (2, expected));
@@ -547,26 +547,26 @@ fn a_message_from_an_editor_stays_beside_what_came_meanwhile(
 fn an_ask_of_another_agent_stops_that_one() {
     let mut screen = opened();
     let id = "child a".to_owned();
-    screen.part(ThreadPart::Asks(vec![Ask::Other {
+    screen.part(SessionPart::Asks(vec![Ask::Other {
         id: id.clone(),
         from: Some("a look".to_owned()),
         text: REASON.to_owned(),
     }]));
     screen.key(KeyCode::Esc);
-    assert_eq!(screen.told(), [ThreadAction::StopAsker { ask: id }]);
+    assert_eq!(screen.told(), [SessionAction::StopAsker { ask: id }]);
 }
 
 /// Nothing can be stopped there, and the key would do nothing.
-#[test_case(ThreadLink::Ready, false)]
-#[test_case(ThreadLink::Opening, true)]
-fn ctrl_c_leaves_a_thread_that_cannot_be_stopped(link: ThreadLink, leaves: bool) {
+#[test_case(SessionLink::Ready, false)]
+#[test_case(SessionLink::Opening, true)]
+fn ctrl_c_leaves_a_thread_that_cannot_be_stopped(link: SessionLink, leaves: bool) {
     let mut screen = opened();
     let is_working = true;
-    screen.part(ThreadPart::Status(Status {
+    screen.part(SessionPart::Status(Status {
         is_working,
         failure: None,
     }));
-    screen.part(ThreadPart::Link(link));
+    screen.part(SessionPart::Link(link));
     screen.told();
     screen.home.handle(Event::Key(key::QUIT.to_key_event()));
     let left = screen.acted().contains(&Action::Leave {
@@ -582,7 +582,7 @@ fn ctrl_c_clears_the_message_then_stops_the_turn_and_then_leaves() {
         screen.home.handle(Event::Key(key::QUIT.to_key_event()));
     };
     let working = |is_working| {
-        ThreadPart::Status(Status {
+        SessionPart::Status(Status {
             is_working,
             failure: None,
         })
@@ -598,7 +598,7 @@ fn ctrl_c_clears_the_message_then_stops_the_turn_and_then_leaves() {
         text: MESSAGE.to_owned(),
         caret: 0,
     };
-    screen.part(ThreadPart::Draft(Draft {
+    screen.part(SessionPart::Draft(Draft {
         field: typed,
         pictures: vec![picture],
         ..Draft::default()
@@ -611,10 +611,10 @@ fn ctrl_c_clears_the_message_then_stops_the_turn_and_then_leaves() {
         caret: 0,
     });
     let gone = ComposeAction::Detach { id: 7 };
-    assert_eq!(screen.told(), [cleared, gone].map(ThreadAction::Compose));
+    assert_eq!(screen.told(), [cleared, gone].map(SessionAction::Compose));
     screen.part(field(1, ""));
     quit(&mut screen);
-    assert_eq!(screen.told(), [ThreadAction::Stop]);
+    assert_eq!(screen.told(), [SessionAction::Stop]);
     screen.part(working(false));
     quit(&mut screen);
     let thread = "one".to_owned();
@@ -627,7 +627,7 @@ fn ctrl_c_clears_the_message_then_stops_the_turn_and_then_leaves() {
 fn shift_tab_switches_the_mode(code: KeyCode, text: &str, expected: Option<&str>) {
     let mut screen = opened();
     let raw = |value: Value| serde_json::from_value(value).unwrap();
-    screen.part(ThreadPart::Setup(Setup {
+    screen.part(SessionPart::Setup(Setup {
         modes: raw(json!([{ "id": "build", "label": "" }, { "id": "plan", "label": "" }])),
         config: Some(raw(json!({ "mode": { "id": "build" } }))),
         ..Setup::default()
@@ -637,7 +637,7 @@ fn shift_tab_switches_the_mode(code: KeyCode, text: &str, expected: Option<&str>
     screen.key(code);
     let expected = expected.map(|id| json!({ "type": "mode", "id": id }));
     let told = screen.told().into_iter().map(|act| match act {
-        ThreadAction::Configure(change) => serde_json::to_value(change).unwrap(),
+        SessionAction::Configure(change) => serde_json::to_value(change).unwrap(),
         act => panic!("{act:?}"),
     });
     assert_eq!(told.collect::<Vec<_>>(), Vec::from_iter(expected));
@@ -648,7 +648,7 @@ fn a_picker_of_a_plugin_asks_before_it_deletes() {
     const AGAIN: &str = "Press Ctrl+D again to delete";
     let mut screen = opened();
     let state = json!({ "picker": 1, "items": [{ "label": "a memory" }] });
-    screen.part(ThreadPart::Surface(view::Surface {
+    screen.part(SessionPart::Surface(view::Surface {
         name: PICKER.to_owned(),
         id: 1,
         state: Some(serde_json::from_value(state).unwrap()),
@@ -674,7 +674,7 @@ fn nothing_stays_on_screen_of_a_core_that_ended() {
     const LIVE: &str = "half an answer";
     const SCOPE: &str = "rm -r *";
     let mut screen = opened();
-    screen.part(ThreadPart::Live(view::Live {
+    screen.part(SessionPart::Live(view::Live {
         text: LIVE.to_owned(),
         ..view::Live::default()
     }));
@@ -684,7 +684,7 @@ fn nothing_stays_on_screen_of_a_core_that_ended() {
         assert!(begun.elapsed() < PATIENCE, "the answer never came");
         thread::yield_now();
     }
-    screen.part(ThreadPart::Asks(vec![Ask::Permission {
+    screen.part(SessionPart::Asks(vec![Ask::Permission {
         id: "ask".to_owned(),
         from: None,
         tool: "bash".to_owned(),
@@ -716,19 +716,19 @@ fn permission_for(scopes: &[&str]) -> Ask {
 }
 
 #[test_case("y", PermissionChoice::AllowOnce)]
-#[test_case("sy", PermissionChoice::AllowThread)]
+#[test_case("sy", PermissionChoice::AllowSession)]
 #[test_case("ay", PermissionChoice::AllowProject)]
 #[test_case("Ay", PermissionChoice::AllowAlways)]
 #[test_case("dy", PermissionChoice::DenyProject)]
 #[test_case("Dy", PermissionChoice::DenyAlways)]
 fn a_permission_is_given(keys: &str, choice: PermissionChoice) {
     let mut screen = opened();
-    screen.part(ThreadPart::Asks(vec![permission()]));
+    screen.part(SessionPart::Asks(vec![permission()]));
     let shown = screen.text();
     assert!(shown.contains("Permission Required") && shown.contains("rm -r *"));
     screen.keys(keys);
     let ask = "ask".to_owned();
-    assert_eq!(screen.told(), [ThreadAction::Permit { ask, choice }]);
+    assert_eq!(screen.told(), [SessionAction::Permit { ask, choice }]);
 }
 
 /// A command that could pass for two would be allowed for the first alone.
@@ -736,7 +736,7 @@ fn a_permission_is_given(keys: &str, choice: PermissionChoice) {
 fn a_command_of_several_lines_is_one_command() {
     let mut screen = opened();
     let asked = permission_for(&["if true\nrm -r build\nfi", "ls"]);
-    screen.part(ThreadPart::Asks(vec![asked]));
+    screen.part(SessionPart::Asks(vec![asked]));
     let shown = screen.text();
     assert!(shown.contains("rm -r build"), "{shown}");
     assert!(
@@ -754,21 +754,21 @@ fn an_ask_that_comes_up_takes_no_letter(answers: Answers, is_on_screen: bool) {
     let mut screen = opened();
     screen.keys("hell");
     screen.told();
-    screen.part(ThreadPart::Asks(vec![permission()]));
-    screen.part(ThreadPart::Answers(answers));
+    screen.part(SessionPart::Asks(vec![permission()]));
+    screen.part(SessionPart::Answers(answers));
     let shown = screen.text();
     assert_eq!(shown.contains(TITLE), is_on_screen, "{shown}");
     assert_eq!(shown.contains("Pause, and you can answer"), !is_on_screen);
     screen.keys("y");
     let told = screen.told();
-    let [ThreadAction::Compose(ComposeAction::Write(written))] = told.as_slice() else {
+    let [SessionAction::Compose(ComposeAction::Write(written))] = told.as_slice() else {
         panic!("{told:?}");
     };
     assert_eq!(written.text, "helly");
-    screen.part(ThreadPart::Answers(Answers::Taken));
+    screen.part(SessionPart::Answers(Answers::Taken));
     screen.keys("y");
     let (ask, choice) = ("ask".to_owned(), PermissionChoice::AllowOnce);
-    assert_eq!(screen.told(), [ThreadAction::Permit { ask, choice }]);
+    assert_eq!(screen.told(), [SessionAction::Permit { ask, choice }]);
 }
 
 fn dialog(kind: DialogKind, options: &[&str]) -> Dialog {
@@ -799,7 +799,7 @@ fn enter_on_an_untouched_thinking_menu_keeps_the_setting() {
         label: label.to_owned(),
         is_chosen,
     };
-    screen.part(ThreadPart::Setup(Setup {
+    screen.part(SessionPart::Setup(Setup {
         thinking: vec![
             choice(json!("off"), "off", false),
             choice(json!(8192), "8192 (sent as high)", true),
@@ -807,7 +807,7 @@ fn enter_on_an_untouched_thinking_menu_keeps_the_setting() {
         ..Setup::default()
     }));
     let menu = json!({ "action": "thinking_menu", "anchor": null });
-    screen.part(ThreadPart::Surface(view::Surface {
+    screen.part(SessionPart::Surface(view::Surface {
         name: "menu".to_owned(),
         id: 0,
         state: Some(serde_json::from_value(menu).unwrap()),
@@ -817,21 +817,21 @@ fn enter_on_an_untouched_thinking_menu_keeps_the_setting() {
     screen.key(KeyCode::Enter);
     let change = json!({ "type": "model", "selection": { "thinking": 8192 }, "save": "nothing" });
     let configured = screen.told().into_iter().find_map(|act| match act {
-        ThreadAction::Configure(change) => Some(serde_json::to_value(change).unwrap()),
+        SessionAction::Configure(change) => Some(serde_json::to_value(change).unwrap()),
         _ => None,
     });
     assert_eq!(configured, Some(change));
 }
 
-fn in_dialog(act: DialogAction) -> ThreadAction {
-    ThreadAction::Dialog { id: DIALOG, act }
+fn in_dialog(act: DialogAction) -> SessionAction {
+    SessionAction::Dialog { id: DIALOG, act }
 }
 
 #[test_case(DialogKind::Rewind ; "above_everything")]
 #[test_case(DialogKind::Plan ; "below_the_conversation")]
 fn a_dialog_is_read_and_chosen_from(kind: DialogKind) {
     let mut screen = opened();
-    screen.part(ThreadPart::Dialog(Some(dialog(kind, &["one", "other"]))));
+    screen.part(SessionPart::Dialog(Some(dialog(kind, &["one", "other"]))));
     let shown = screen.draw(BIG).join("\n");
     for text in ["What now?", "read this", "one", "other"] {
         assert!(shown.contains(text), "{text}: {shown}");
@@ -843,7 +843,7 @@ fn a_dialog_is_read_and_chosen_from(kind: DialogKind) {
     assert_eq!(screen.told(), [choose]);
     screen.key(KeyCode::Esc);
     assert_eq!(screen.told(), [in_dialog(DialogAction::Close)]);
-    screen.part(ThreadPart::Dialog(None));
+    screen.part(SessionPart::Dialog(None));
     assert!(!screen.text().contains("What now?"));
 }
 
@@ -855,7 +855,7 @@ fn a_secret_is_not_seen_while_it_is_typed() {
         text: String::new(),
         is_secret: true,
     });
-    screen.part(ThreadPart::Dialog(Some(Dialog {
+    screen.part(SessionPart::Dialog(Some(Dialog {
         field,
         ..dialog(DialogKind::Login, &[])
     })));
@@ -869,12 +869,12 @@ fn a_secret_is_not_seen_while_it_is_typed() {
     assert_eq!(screen.told(), [in_dialog(DialogAction::Write { text })]);
 }
 
-fn said(texts: &[&str]) -> ThreadPart {
+fn said(texts: &[&str]) -> SessionPart {
     let items = texts.iter().map(|text| Item::User {
         text: (*text).to_owned(),
         pictures: 0,
     });
-    ThreadPart::Items {
+    SessionPart::Items {
         total: texts.len() as u32,
         at: 0,
         items: items.collect(),
@@ -889,7 +889,7 @@ fn the_second_escape_goes_back() {
     assert!(screen.told().is_empty());
     assert!(screen.text().contains("again to rewind"));
     screen.key(KeyCode::Esc);
-    assert_eq!(screen.told(), [ThreadAction::Rewind]);
+    assert_eq!(screen.told(), [SessionAction::Rewind]);
 }
 
 #[test]
@@ -922,7 +922,7 @@ fn an_empty_thread_has_a_splash() {
     screen.home.drawn();
     let events = |screen: &mut Screen| {
         let acts = screen.told().into_iter().filter_map(|act| match act {
-            ThreadAction::Surface { name, event, .. } if name == "splash" => {
+            SessionAction::Surface { name, event, .. } if name == "splash" => {
                 let event: Value = serde_json::from_str(event.text()).unwrap();
                 event["type"].as_str().map(str::to_owned)
             }
@@ -932,7 +932,7 @@ fn an_empty_thread_has_a_splash() {
     };
     assert_eq!(events(&mut screen), ["show"]);
     let state = json!({ "version": 1, "lines": [{ "spans": [{ "text": "welcome" }] }] });
-    screen.part(ThreadPart::Surface(view::Surface {
+    screen.part(SessionPart::Surface(view::Surface {
         name: "splash".to_owned(),
         id: 0,
         state: serde_json::from_str(&state.to_string()).ok(),
@@ -960,8 +960,8 @@ fn question() -> Ask {
     }
 }
 
-fn answer(label: &str) -> ThreadAction {
-    ThreadAction::Answer {
+fn answer(label: &str) -> SessionAction {
+    SessionAction::Answer {
         ask: "ask".to_owned(),
         answers: Some(vec![vec![label.to_owned()]]),
     }
@@ -970,7 +970,7 @@ fn answer(label: &str) -> ThreadAction {
 #[test]
 fn a_question_is_answered() {
     let mut screen = opened();
-    screen.part(ThreadPart::Asks(vec![question()]));
+    screen.part(SessionPart::Asks(vec![question()]));
     assert!(screen.text().contains("Which way?"));
     screen.key(KeyCode::Down);
     screen.key(KeyCode::Enter);
@@ -997,23 +997,23 @@ impl Screen {
 #[test]
 fn an_enter_held_since_before_a_question_does_not_answer_it() {
     let mut screen = opened();
-    screen.part(ThreadPart::Asks(vec![question()]));
-    screen.part(ThreadPart::Answers(Answers::Early));
+    screen.part(SessionPart::Asks(vec![question()]));
+    screen.part(SessionPart::Answers(Answers::Early));
     screen.key(KeyCode::Enter);
-    assert_eq!(screen.told(), [ThreadAction::Compose(ComposeAction::Send)]);
-    screen.part(ThreadPart::Answers(Answers::Taken));
+    assert_eq!(screen.told(), [SessionAction::Compose(ComposeAction::Send)]);
+    screen.part(SessionPart::Answers(Answers::Taken));
     assert!(screen.home.is_enter_early(), "it may be held");
     screen.early_enter();
     screen.enter_after_a_moment();
     assert_eq!(screen.told(), [answer("left")]);
 }
 
-fn plan_on_screen() -> ThreadPart {
-    ThreadPart::Dialog(Some(dialog(DialogKind::Plan, &["Refine", "Implement"])))
+fn plan_on_screen() -> SessionPart {
+    SessionPart::Dialog(Some(dialog(DialogKind::Plan, &["Refine", "Implement"])))
 }
 
-fn window(state: Option<Value>) -> ThreadPart {
-    ThreadPart::Surface(view::Surface {
+fn window(state: Option<Value>) -> SessionPart {
+    SessionPart::Surface(view::Surface {
         name: "window".to_owned(),
         id: 7,
         state: state.map(|state| serde_json::from_value(state).unwrap()),
@@ -1043,7 +1043,7 @@ impl Screen {
     /// What windows of plugins heard, and nothing else was told.
     fn window_heard(&mut self) -> Vec<Value> {
         let heard = self.told().into_iter().map(|act| match act {
-            ThreadAction::Surface { name, event, .. } if name == "window" => {
+            SessionAction::Surface { name, event, .. } if name == "window" => {
                 let event: Value = serde_json::from_str(event.text()).unwrap();
                 match event["type"].as_str().unwrap() {
                     "key" => event["key"]["code"].clone(),
@@ -1075,9 +1075,9 @@ impl Screen {
     }
 }
 
-#[test_case(ThreadPart::Asks(vec![question()]) ; "a_question")]
+#[test_case(SessionPart::Asks(vec![question()]) ; "a_question")]
 #[test_case(plan_on_screen() ; "a_plan")]
-fn a_window_goes_before_what_is_asked(asked: ThreadPart) {
+fn a_window_goes_before_what_is_asked(asked: SessionPart) {
     for is_first in [true, false] {
         let mut screen = opened();
         screen.part(window(Some(answer_window())));
@@ -1103,10 +1103,10 @@ fn a_window_goes_before_what_is_asked(asked: ThreadPart) {
     }
 }
 
-#[test_case(ThreadPart::Asks(vec![question()]) ; "a_question")]
-#[test_case(ThreadPart::Asks(vec![permission()]) ; "a_permission")]
+#[test_case(SessionPart::Asks(vec![question()]) ; "a_question")]
+#[test_case(SessionPart::Asks(vec![permission()]) ; "a_permission")]
 #[test_case(plan_on_screen() ; "a_plan")]
-fn what_is_above_an_ask_has_the_keys(asked: ThreadPart) {
+fn what_is_above_an_ask_has_the_keys(asked: SessionPart) {
     let mut screen = opened();
     let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
     screen.home.handle(Event::Key(search));
@@ -1127,7 +1127,7 @@ fn what_is_above_an_ask_has_the_keys(asked: ThreadPart) {
 fn a_login_goes_before_a_list() {
     let mut screen = opened();
     let menu = json!({ "action": "model_picker", "anchor": null });
-    screen.part(ThreadPart::Surface(view::Surface {
+    screen.part(SessionPart::Surface(view::Surface {
         name: "menu".to_owned(),
         id: 0,
         state: Some(serde_json::from_value(menu).unwrap()),
@@ -1137,7 +1137,7 @@ fn a_login_goes_before_a_list() {
         text: String::new(),
         is_secret: true,
     });
-    screen.part(ThreadPart::Dialog(Some(Dialog {
+    screen.part(SessionPart::Dialog(Some(Dialog {
         field,
         ..dialog(DialogKind::Login, &[])
     })));
@@ -1154,13 +1154,13 @@ fn a_login_goes_before_a_list() {
 #[test]
 fn an_enter_right_after_what_was_above_a_question_does_not_answer_it() {
     let mut screen = opened();
-    screen.part(ThreadPart::Asks(vec![question()]));
-    screen.part(ThreadPart::Dialog(Some(dialog(
+    screen.part(SessionPart::Asks(vec![question()]));
+    screen.part(SessionPart::Dialog(Some(dialog(
         DialogKind::Rewind,
         &["one"],
     ))));
     screen.key(KeyCode::Down);
-    screen.part(ThreadPart::Dialog(None));
+    screen.part(SessionPart::Dialog(None));
     screen.told();
     assert!(screen.home.is_enter_early(), "the core closed it");
     screen.early_enter();
@@ -1177,7 +1177,7 @@ fn what_waits_can_be_deleted_and_edited() {
         pictures: 0,
         goes_in: Some("goes in later".to_owned()),
     });
-    screen.part(ThreadPart::Waiting(Waiting {
+    screen.part(SessionPart::Waiting(Waiting {
         sending: Vec::new(),
         is_moving: false,
         queued: queued.into(),
@@ -1190,18 +1190,18 @@ fn what_waits_can_be_deleted_and_edited() {
     screen.key(KeyCode::Down);
     screen.keys("e");
     let id = "second".to_owned();
-    assert_eq!(screen.told(), [ThreadAction::EditQueued { id }]);
+    assert_eq!(screen.told(), [SessionAction::EditQueued { id }]);
     assert!(!screen.text().contains("e to edit"));
 }
 
-fn waiting(texts: &[&str]) -> ThreadPart {
+fn waiting(texts: &[&str]) -> SessionPart {
     let queued = texts.iter().map(|text| Queued {
         id: (*text).to_owned(),
         text: (*text).to_owned(),
         pictures: 0,
         goes_in: None,
     });
-    ThreadPart::Waiting(Waiting {
+    SessionPart::Waiting(Waiting {
         sending: Vec::new(),
         is_moving: false,
         queued: queued.collect(),
@@ -1222,7 +1222,7 @@ fn a_key_is_for_the_message_that_was_selected(left: &[&str]) {
     screen.part(waiting(left));
     screen.key(KeyCode::Enter);
     let id = "second".to_owned();
-    assert_eq!(screen.told(), [ThreadAction::DeleteQueued { id }]);
+    assert_eq!(screen.told(), [SessionAction::DeleteQueued { id }]);
 }
 
 #[test]
@@ -1240,14 +1240,14 @@ fn deleting_goes_on_with_the_next_message() {
     ] {
         screen.key(KeyCode::Enter);
         let id = deleted.to_owned();
-        assert_eq!(screen.told(), [ThreadAction::DeleteQueued { id }]);
+        assert_eq!(screen.told(), [SessionAction::DeleteQueued { id }]);
         screen.part(waiting(left));
     }
     screen.keys("x");
     assert!(screen.text().contains("x"));
     assert!(matches!(
         screen.told()[..],
-        [ThreadAction::Compose(ComposeAction::Write(_))]
+        [SessionAction::Compose(ComposeAction::Write(_))]
     ));
 }
 
@@ -1256,7 +1256,7 @@ fn deleting_goes_on_with_the_next_message() {
 fn an_escape_that_closes_something_else_does_not_stop_the_agent() {
     let mut screen = opened();
     let is_working = true;
-    screen.part(ThreadPart::Status(Status {
+    screen.part(SessionPart::Status(Status {
         is_working,
         failure: None,
     }));
@@ -1267,18 +1267,18 @@ fn an_escape_that_closes_something_else_does_not_stop_the_agent() {
     let not_yet = Instant::now() + Duration::from_secs(3_600);
     screen.home.set_escaped(Some(not_yet));
     screen.key(KeyCode::Esc);
-    assert!(!screen.told().contains(&ThreadAction::Escape));
+    assert!(!screen.told().contains(&SessionAction::Escape));
     screen.home.set_escaped(Some(long_ago));
     screen.key(KeyCode::Esc);
-    assert_eq!(screen.told(), [ThreadAction::Escape]);
+    assert_eq!(screen.told(), [SessionAction::Escape]);
 }
 
 /// The first key would otherwise leave a thread that works.
-#[test_case(true, ThreadAction::Stop, 1 ; "that works")]
-#[test_case(false, ThreadAction::Stop, 0 ; "that rests")]
-fn an_interrupt_stops_a_thread_first(is_working: bool, act: ThreadAction, stops: usize) {
+#[test_case(true, SessionAction::Stop, 1 ; "that works")]
+#[test_case(false, SessionAction::Stop, 0 ; "that rests")]
+fn an_interrupt_stops_a_thread_first(is_working: bool, act: SessionAction, stops: usize) {
     let mut screen = opened();
-    screen.part(ThreadPart::Status(Status {
+    screen.part(SessionPart::Status(Status {
         is_working,
         failure: None,
     }));
@@ -1297,7 +1297,7 @@ fn a_thread_without_its_folder_says_what_brings_it_back() {
     world.threads[0].is_read_only = true;
     let mut screen = Screen::of(world);
     screen.key(KeyCode::Enter);
-    screen.part(ThreadPart::Link(ThreadLink::ReadOnly));
+    screen.part(SessionPart::Link(SessionLink::ReadOnly));
     let shown = screen.draw(BIG).join("\n");
     assert!(shown.contains("Press l to say where it is now"), "{shown}");
     screen.keys("l");
@@ -1315,7 +1315,7 @@ fn only_a_plain_key_brings_a_folder_back() {
     let read_only = |screen: &mut Screen| {
         screen.key(KeyCode::Down);
         screen.key(KeyCode::Enter);
-        let (thread, part) = ("two".to_owned(), ThreadPart::Link(ThreadLink::ReadOnly));
+        let (thread, part) = ("two".to_owned(), SessionPart::Link(SessionLink::ReadOnly));
         screen.show(View::Thread { thread, part });
         screen.acted();
     };
@@ -1363,7 +1363,7 @@ fn pasted_lines_stay_lines(in_the_form: bool) {
         .handle(Event::Paste("one\rtwo\r\nthree".to_owned()));
     let written = screen.acted().into_iter().find_map(|action| match action {
         Action::Thread {
-            act: ThreadAction::Compose(ComposeAction::Write(written)),
+            act: SessionAction::Compose(ComposeAction::Write(written)),
             ..
         }
         | Action::NewThread(NewThreadAction::Write(written)) => Some(written.text),
@@ -1563,7 +1563,7 @@ fn a_picture_gets_a_number_that_no_other_one_has() {
         name: "before.png".to_owned(),
         is_read: true,
     };
-    screen.part(ThreadPart::Draft(Draft {
+    screen.part(SessionPart::Draft(Draft {
         pictures: vec![picture],
         ..Draft::default()
     }));
@@ -1575,7 +1575,7 @@ fn a_picture_gets_a_number_that_no_other_one_has() {
     screen.home.handle(Event::Paste(format!("look at\n{path}")));
     let attached = |screen: &mut Screen| {
         let ids = screen.told().into_iter().filter_map(|act| match act {
-            ThreadAction::Compose(ComposeAction::Attach { id, .. }) => Some(id),
+            SessionAction::Compose(ComposeAction::Attach { id, .. }) => Some(id),
             _ => None,
         });
         ids.collect::<Vec<_>>()
@@ -1950,7 +1950,7 @@ fn an_enter_that_closes_a_box_does_not_reach_the_field(boxes: usize) {
     }
     screen.home.pass_a_moment();
     screen.key(KeyCode::Enter);
-    assert_eq!(screen.told(), [ThreadAction::Compose(ComposeAction::Send)]);
+    assert_eq!(screen.told(), [SessionAction::Compose(ComposeAction::Send)]);
 }
 
 /// The copy to the laptop is gone, and made again.
@@ -1986,7 +1986,7 @@ fn a_late_question_does_not_take_a_letter_from_a_thread(writes: bool) {
     let (question, _) = screen.asked(PLAN_COPY);
     screen.keys("1");
     screen.key(KeyCode::Enter);
-    screen.part(ThreadPart::Link(ThreadLink::Ready));
+    screen.part(SessionPart::Link(SessionLink::Ready));
     if writes {
         screen.keys("hell");
     }
@@ -1996,7 +1996,7 @@ fn a_late_question_does_not_take_a_letter_from_a_thread(writes: bool) {
     screen.keys("y");
     assert!(!screen.text().contains(QUESTION));
     let told = screen.told();
-    let Some(ThreadAction::Compose(ComposeAction::Write(written))) = told.last() else {
+    let Some(SessionAction::Compose(ComposeAction::Write(written))) = told.last() else {
         panic!("{told:?}");
     };
     assert_eq!(written.text, if writes { "helly" } else { "y" });

@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
+use makima_client::{Call, Failure, QuestionId, Raw, Time};
+
 use crate::{
-    connection::{Call, Connection, Heard, Pushes},
+    connection::{Connection, Heard, Pushes},
     known::Known,
     part::{Part, Turn},
-    time::Time,
-    values::{AskId, QuestionId, Raw, StreamId},
+    values::{AskId, StreamId},
     view::View,
-    wire::Failure,
 };
 
 pub(crate) const BROKEN: &str = "the connection broke";
@@ -180,13 +180,13 @@ impl Part for Questions {
 
 #[cfg(test)]
 mod tests {
+    use makima_client::NOT_CONNECTED;
     use serde_json::json;
     use test_case::test_case;
 
     use super::*;
     use crate::{
         effect::{Effect, Via},
-        known::NOT_CONNECTED,
         out::Out,
         replay::Replay,
         stored::Stored,

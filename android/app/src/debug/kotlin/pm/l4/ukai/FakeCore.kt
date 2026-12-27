@@ -240,7 +240,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
                     delay(ANSWER_MS)
                     if (asks.isNotEmpty()) return
                     when (action.choice) {
-                        PermissionChoice.AllowOnce, PermissionChoice.AllowThread,
+                        PermissionChoice.AllowOnce, PermissionChoice.AllowSession,
                         PermissionChoice.AllowProject, PermissionChoice.AllowAlways -> runCall()
                         else -> Unit
                     }

@@ -17,9 +17,9 @@ use std::{
 };
 
 use crate::{
+    journal::{Change, Journal},
     out::Out,
-    thread::journal::{Change, Journal},
-    view::{Live, Status, ThreadPart},
+    view::{Live, SessionPart, Status},
     wire::{Happened, Happening, TurnOutcome},
 };
 
@@ -54,7 +54,7 @@ struct Told {
 
 const NOT_SAVED: &str = "This thread is not saved";
 
-/// All agents of a thread.
+/// All agents of a session.
 #[derive(Default)]
 pub(crate) struct Lives {
     writing: BTreeMap<String, Writing>,
@@ -62,7 +62,7 @@ pub(crate) struct Lives {
     /// They may have written something while the link was gone.
     missed: BTreeSet<String>,
     failures: BTreeMap<String, String>,
-    /// Of the whole thread, for as long as it is so.
+    /// Of the whole session, for as long as it is so.
     not_saved: Option<String>,
     /// How the last turn of each agent ended.
     outcomes: BTreeMap<String, TurnOutcome>,
@@ -253,7 +253,7 @@ impl Lives {
     }
 
     /// What changed of `agent`, which is on screen.
-    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
+    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<SessionPart>) {
         let nothing = Writing::default();
         let writing = self.writing.get(agent).unwrap_or(&nothing);
         let told = &mut self.told;
@@ -274,7 +274,7 @@ impl Lives {
         let writer = self.writer.clone().filter(|_| is_written);
         let is_other = coming != told.coming || writing.retry != told.retry;
         if is_anew || is_longer || is_other || writer != told.writer {
-            parts.push(ThreadPart::Live(Live {
+            parts.push(SessionPart::Live(Live {
                 is_anew,
                 text: writing.text[told.text..].to_owned(),
                 thinking: writing.thinking[told.thinking..].to_owned(),
@@ -299,7 +299,7 @@ impl Lives {
         };
         if status != told.status {
             told.status = status.clone();
-            parts.push(ThreadPart::Status(status));
+            parts.push(SessionPart::Status(status));
         }
     }
 }
@@ -397,8 +397,8 @@ mod tests {
         let mut shown = (None, None);
         for part in parts {
             match part {
-                ThreadPart::Live(live) => shown.0 = Some(live),
-                ThreadPart::Status(status) => shown.1 = Some(status),
+                SessionPart::Live(live) => shown.0 = Some(live),
+                SessionPart::Status(status) => shown.1 = Some(status),
                 other => panic!("{other:?}"),
             }
         }

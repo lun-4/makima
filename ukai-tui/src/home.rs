@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 use smol::Timer;
 use ukai_core_host::view::{Contact, MOMENT, Project, ProjectCopy, StartQuestion, ThreadState};
 use ukai_core_host::{
-    Action, ComposeAction, NewThreadAction, QuestionId, Raw, RevokeAction, SourceAnswer,
-    ThreadAction,
+    Action, ComposeAction, NewThreadAction, QuestionId, Raw, RevokeAction, SessionAction,
+    SourceAnswer,
 };
 use ukai_protocol::{
     Asks, CommandInfo, CopyPlan, EntryState, Invitation, PluginsInfo, Request, ask,
@@ -457,7 +457,7 @@ impl Home {
                 self.question(
                     |question| Action::Thread {
                         thread,
-                        act: ThreadAction::Picture {
+                        act: SessionAction::Picture {
                             question,
                             item,
                             picture,
@@ -888,7 +888,7 @@ impl Home {
                 }
             }
             Answer::Attached { thread, id, data } => {
-                let act = ThreadAction::Compose(match data {
+                let act = SessionAction::Compose(match data {
                     Ok(data) => ComposeAction::Attached { id, data },
                     Err(reason) => ComposeAction::Unreadable { id, reason },
                 });

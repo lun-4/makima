@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use makima_domain::id::RANDOM_BYTES;
 use serde::{Deserialize, Serialize};
 
+use makima_client::{self as client, Raw};
+
 use crate::{
     action::Action,
-    values::{LinkId, Raw, SaveId, StreamId},
+    values::{LinkId, SaveId, StreamId},
 };
 
 /// Of [`Start::seed`].
@@ -42,10 +44,22 @@ pub struct Screen {
     /// The names of its themes, if the user can choose one.
     #[serde(default)]
     pub themes: Vec<String>,
-    /// What it can do besides, by the names in `ukai-core/src/thread/surfaces.rs`. What is not in
+    /// What it can do besides, by the names in `makima-client/src/surfaces.rs`. What is not in
     /// here is refused for it.
     #[serde(default)]
     pub own_menus: Vec<String>,
+}
+
+impl Screen {
+    /// What a session has to know of it.
+    pub(crate) fn of_session(&self) -> client::Screen {
+        client::Screen {
+            is_rich: self.is_rich,
+            appearance: self.appearance.clone(),
+            themes: self.themes.clone(),
+            own_menus: self.own_menus.clone(),
+        }
+    }
 }
 
 /// Something that happened outside. Each comes with the [`Time`](crate::Time) it happened at.

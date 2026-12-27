@@ -14,10 +14,10 @@ use serde::Serialize;
 
 use crate::{
     connection::Call,
-    part::json,
-    thread::journal::Journal,
+    journal::Journal,
+    out::json,
     values::Raw,
-    view::{Agent, Setup, ThinkingChoice, ThreadPart},
+    view::{Agent, SessionPart, Setup, ThinkingChoice},
     wire::{AgentSetup, ConfigNews, Happening, ModelName, Models, Modes, SessionNews, Thinking},
 };
 
@@ -32,7 +32,7 @@ pub(crate) struct Setups {
     /// Of agents that run.
     configs: BTreeMap<String, Raw>,
     allows_everything: bool,
-    /// Why the machine cannot save the thread.
+    /// Why the machine cannot save the session.
     save_error: Option<String>,
     modes: Raw,
     models: Models,
@@ -256,7 +256,7 @@ impl Setups {
     }
 
     /// The link is gone, and the next worker knows nothing of this client.
-    /// Tells the plugins of the thread that it is in front, once per opening, as the makima TUI does.
+    /// Tells the plugins of the session that it is in front, once per opening, as the makima TUI does.
     pub(crate) fn front(&self, session: &str) -> Option<Call> {
         let focused = Autocmd {
             event: FOCUS_CHANGED,
@@ -269,7 +269,7 @@ impl Setups {
             .then(|| Call::new(AUTOCMD, &focused))
     }
 
-    /// On a new screen, which has nothing yet. The thread is in front again.
+    /// On a new screen, which has nothing yet. The session is in front again.
     pub(crate) fn opens(&mut self) {
         self.told_views.clear();
         self.is_changed = true;
@@ -412,7 +412,7 @@ impl Setups {
     }
 
     /// How `agent`, which is on screen, is set up, if that is not what the screen has.
-    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
+    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<SessionPart>) {
         if self.told_agent == agent && !mem::take(&mut self.is_changed) {
             return;
         }
@@ -444,7 +444,7 @@ impl Setups {
                 .or_else(|| from_str(NOTHING_LISTED).ok())
                 .unwrap_or_default(),
         };
-        parts.push(ThreadPart::Setup(setup));
+        parts.push(SessionPart::Setup(setup));
     }
 }
 
@@ -519,7 +519,7 @@ mod tests {
         let mut parts = Vec::new();
         setups.show(agent, &mut parts);
         parts.pop().map(|part| match part {
-            ThreadPart::Setup(setup) => setup,
+            SessionPart::Setup(setup) => setup,
             other => panic!("{other:?}"),
         })
     }
@@ -581,7 +581,7 @@ mod tests {
 
     /// No event says again what was before.
     #[test]
-    fn a_thread_that_is_opened_again_has_what_it_cost() {
+    fn a_session_that_is_opened_again_has_what_it_cost() {
         let (mut setups, mut journal) = (setups(true, &json!("off")), journal());
         let mut reads = |record: &Value| {
             journal.read(&mut Out::default(), &record.to_string());

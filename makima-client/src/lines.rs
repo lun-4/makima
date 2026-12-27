@@ -4,13 +4,14 @@ const LINE_END: u8 = b'\n';
 
 /// Puts lines together that come in pieces, which may cut a letter in two.
 #[derive(Default)]
-pub(crate) struct Lines {
+pub struct Lines {
     begun: Vec<u8>,
 }
 
 impl Lines {
     /// The lines that are whole now, without their ends.
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+    #[must_use]
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         let mut parts = bytes.split(|byte| *byte == LINE_END);
         self.begun.extend(parts.next().unwrap_or_default());
         parts

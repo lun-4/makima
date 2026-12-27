@@ -1,8 +1,10 @@
 # The shared core of ukai
 
-The web client, the Android app and the TUI of `makima ukai` do the same thing when a link breaks while you send a message. That is decided once, in `ukai-core`. The TUI and the Android app have it compiled in, and the web client runs it as `ukai-core.wasm`.
+The web client, the Android app and the TUI of `makima ukai` do the same thing when a link breaks while you send a message. That is decided once, in `ukai-core`, and what it does with one open thread in `makima-client`, which knows nothing of machines and threads. The TUI and the Android app have it compiled in, and the web client runs it as `ukai-core.wasm`.
 
 ```text
+        makima-client          one open session
+              |
           ukai-core            decides. No I/O, no clock, no random bytes
          /         \
  ukai-core-wasm   ukai-core-host                   a panic ends only the core
@@ -38,7 +40,7 @@ This is a message on its way:
 
 If the link breaks before `admitted`, the shell only says `LinkLost`. The core puts the text back into the field, before what was written since, and shows a notice. No shell knows that this rule exists.
 
-The rules between core and shell are in `ukai-core/src/lib.rs`, and all inputs and effects in `input.rs`, `action.rs`, `effect.rs` and `view.rs` beside it. Two of them surprise people:
+The rules between core and shell are in `ukai-core/src/lib.rs`, and all inputs and effects in `input.rs`, `action.rs`, `effect.rs` and `view.rs` beside it. What a thread takes and shows is in `action.rs` and `view.rs` of `makima-client`. Two of them surprise people:
 
 - After a `Show`, nothing more is shown until the shell says `Drawn`. A shell that forgets it stands still.
 - A panic ends the core. The shell begins a new one with what was saved, and opens the same threads again. Whatever the user would miss has to be saved.
@@ -47,18 +49,19 @@ The rules between core and shell are in `ukai-core/src/lib.rs`, and all inputs a
 
 | You want to change | Go to |
 |---|---|
-| What a client does: sending, the queue, drafts, asks, reconnecting, what a notice says | `ukai-core/`. Every client that runs the core has it after the next build |
+| What a client does in a thread: sending, the queue, asks, dialogs, what a notice says | `makima-client/`. Every client has it after the next build |
+| What it does around threads: links, reconnecting, lists, starting one, drafts on disk | `ukai-core/` |
 | How something looks, or which key does it | `ukai-web/app/src/ui/`, `android/`, `ukai-tui/src/` |
 | How an effect is carried out | `ukai-web/app/src/shell.ts`, `ukai-phone/src/shell.rs`, `ukai-tui/src/shell.rs` |
-| An input, action, effect or view | `ukai-core/`, then `just gen-docs` for the types of the page, and `ukai-phone/src/api.rs`, which does not compile until it says the same |
-| What a message on the wire has | The protocol crate, and the small type in `ukai-core/src/wire.rs` that reads it |
+| An input, action, effect or view | `ukai-core/`, or `makima-client/` for one of a thread, then `just gen-docs` for the types of the page, and `ukai-phone/src/api.rs`, which does not compile until it says the same |
+| What a message on the wire has | The protocol crate, and the small type in `src/wire.rs` of `makima-client` or `ukai-core` that reads it |
 
 If you are about to write an `if` about a thread or a message into a shell, it most likely belongs into the core.
 
 ## How it is tested
 
 - `ukai-core/scenarios/` has whole sessions as JSON, recorded from real daemons and workers. They play twice: against the source, and against `ukai-core.wasm` in node, through the `core.ts` of the page. So a client gets no scenarios of its own.
-- `ukai-core/tests/architecture.rs` keeps I/O, clocks and hash maps out, since the same inputs have to give the same effects. `ukai-core-host/tests/architecture.rs` keeps clients from running the core without what catches its panics.
+- `tests/architecture.rs` of `makima-client` and of `ukai-core` keep I/O, clocks and hash maps out, since the same inputs have to give the same effects. `ukai-core-host/tests/architecture.rs` keeps clients from running the core without what catches its panics.
 - `just web-test` runs the shell of the page without a browser. `ukai-tests/tests/daemon_workers/web.rs` and `phone.rs` run both shells against real daemons.
 
 To fix a rule, write the scenario first and play it alone:

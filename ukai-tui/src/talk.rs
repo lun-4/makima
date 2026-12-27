@@ -10,7 +10,7 @@ use makima_providers::ImageSource;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use serde_json::json;
-use ukai_core_host::ThreadAction;
+use ukai_core_host::SessionAction;
 use ukai_core_host::view::{Item, Live, ToolState};
 
 use makima_ui::components::messages::MessagesPanel;
@@ -189,7 +189,7 @@ impl Talk {
     }
 
     /// Has the worker draw the splash for as long as it is on screen.
-    pub(super) fn follow_splash(&mut self) -> Option<ThreadAction> {
+    pub(super) fn follow_splash(&mut self) -> Option<SessionAction> {
         let wanted = self.panel.wanted_splash();
         let size = wanted.map(|(width, height, _)| (width, height));
         if size == self.splash {
@@ -214,19 +214,19 @@ impl Talk {
     }
 
     /// What the core has to hear of the last frame.
-    pub(super) fn drawn(&mut self) -> Vec<ThreadAction> {
+    pub(super) fn drawn(&mut self) -> Vec<SessionAction> {
         let drawn = self.panel.drawn_calls();
         let new = drawn.filter(|call| !self.looked.contains(*call));
         let new: Vec<String> = new.map(str::to_owned).collect();
         self.looked.extend(new.iter().cloned());
-        let looks = new.into_iter().map(|call| ThreadAction::Look {
+        let looks = new.into_iter().map(|call| SessionAction::Look {
             call,
             is_seen: true,
         });
-        let mut acts: Vec<ThreadAction> = looks.collect();
+        let mut acts: Vec<SessionAction> = looks.collect();
         if self.first > 0 && self.panel.scroll_top() == 0 && !self.wants_earlier {
             self.wants_earlier = true;
-            acts.push(ThreadAction::Earlier);
+            acts.push(SessionAction::Earlier);
         }
         acts
     }
@@ -247,13 +247,13 @@ impl Talk {
         }
     }
 
-    pub(super) fn click(&mut self, row: u16, area: Rect) -> Option<ThreadAction> {
+    pub(super) fn click(&mut self, row: u16, area: Rect) -> Option<SessionAction> {
         if let Some((call, line)) = self.panel.call_at(row, area)
             && self.panel.has_snapshot(call)
         {
             let line = line.and_then(|line| u32::try_from(line).ok());
             let call = call.to_owned();
-            return Some(ThreadAction::Click { call, line });
+            return Some(SessionAction::Click { call, line });
         }
         self.panel.handle_click(row, area);
         None

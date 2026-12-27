@@ -3,7 +3,7 @@
 
 import { type Bytes, Core, type Told } from "./core.ts";
 import look from "./generated/look.ts";
-import type { Action, Effect, Input, Key, LinkId, QuestionId, StreamId, ThreadAction } from "./generated/core.ts";
+import type { Action, Effect, Input, Key, LinkId, QuestionId, StreamId, SessionAction } from "./generated/core.ts";
 import type { Answers, Requests } from "./generated/ukai.ts";
 import type { Link, Node } from "./net.d.ts";
 import { Pictures } from "./pictures.ts";
@@ -142,7 +142,7 @@ export class Shell {
     this.give({ act: action });
   }
 
-  tell(thread: string, act: ThreadAction): void {
+  tell(thread: string, act: SessionAction): void {
     this.act({ thread: { thread, act } });
   }
 

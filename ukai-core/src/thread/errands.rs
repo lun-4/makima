@@ -1,22 +1,21 @@
 //! What a worker asks its client about threads, for plugins and commands: list, start, open, rename
 //! read or delete them. Some of it only the daemon can do.
 
+use makima_client::{
+    self as client, Call, Effect, Failure, NOT_HERE, Raw, Reply, SessionsAsk, Transcript,
+};
 use makima_json::from_str;
 use makima_protocol::session::SESSION_REFUSED_CODE;
 use serde::Serialize;
 use ukai_protocol::NewThread;
 
 use crate::{
-    connection::{Call, NOT_HERE},
     known::Known,
     out::Out,
     part::json,
-    thread::transcript::Transcript,
-    values::Raw,
     view::{Place, Thread, ThreadState},
     wire::{
-        DELETE_THREAD, Failure, Page, RENAME_THREAD, RenameOf, START, StartOf, Started, ThreadOf,
-        ThreadRow, ThreadsAsk,
+        DELETE_THREAD, Page, RENAME_THREAD, RenameOf, START, StartOf, Started, ThreadOf, ThreadRow,
     },
 };
 
@@ -24,14 +23,6 @@ const SECOND_MS: u64 = 1_000;
 const DONE: &str = "true";
 const NO_THREAD: &str = "there is no such thread";
 const ITSELF: &str = "the thread on screen cannot be deleted from within it";
-
-/// What the worker hears.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Reply {
-    /// In JSON.
-    Answer(String),
-    Refusal(i64, String),
-}
 
 /// Waits for the daemon.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,8 +72,14 @@ struct Snapshot<'a> {
 impl Reading {
     /// Gives where the next page begins, if there is one.
     pub(crate) fn read(&mut self, out: &mut Out, page: &Page) -> Option<u64> {
+        let mut read = client::Out::default();
         for (_, record) in &page.records {
-            self.transcript.read(out, record);
+            self.transcript.read(&mut read, record);
+        }
+        for effect in read.take() {
+            if let Effect::Log(text) = effect {
+                out.log(text);
+            }
         }
         let last = page.records.last().map(|(ord, _)| *ord);
         last.filter(|_| page.has_more)
@@ -116,13 +113,13 @@ pub(crate) fn refusal(reason: &str) -> Reply {
 }
 
 /// `here` is the thread of the worker.
-pub(crate) fn begin(known: &Known, here: &Thread, ask: ThreadsAsk) -> Step {
+pub(crate) fn begin(known: &Known, here: &Thread, ask: SessionsAsk) -> Step {
     let find = |id: &str| known.thread(id).ok_or_else(|| refusal(NO_THREAD));
     let is_near = |it: &&Thread| it.machine == here.machine && it.project == here.project;
     match ask {
-        ThreadsAsk::List => Step::Reply(rows(known, here, known.threads.iter().filter(is_near))),
+        SessionsAsk::List => Step::Reply(rows(known, here, known.threads.iter().filter(is_near))),
         // A plugin may well delete all of these but its own.
-        ThreadsAsk::Live => {
+        SessionsAsk::Live => {
             let runs = |it: &&Thread| {
                 let rests = matches!(it.state, ThreadState::Resting | ThreadState::Failed { .. });
                 it.id == here.id || !rests
@@ -133,8 +130,8 @@ pub(crate) fn begin(known: &Known, here: &Thread, ask: ThreadsAsk) -> Step {
                 known.threads.iter().filter(is_near).filter(runs),
             ))
         }
-        ThreadsAsk::ListAll => Step::Reply(rows(known, here, known.threads.iter())),
-        ThreadsAsk::New { prompt, is_focused } => {
+        SessionsAsk::ListAll => Step::Reply(rows(known, here, known.threads.iter())),
+        SessionsAsk::New { prompt, is_focused } => {
             let thread = &NewThread {
                 machine: Some(here.machine.clone()),
                 project: here.project.clone(),
@@ -145,9 +142,9 @@ pub(crate) fn begin(known: &Known, here: &Thread, ask: ThreadsAsk) -> Step {
             let call = Call::new(START, &StartOf { thread });
             Step::Ask(call, Errand::Start { is_focused })
         }
-        ThreadsAsk::Focus { id } => Step::Go(Place::Thread { thread: id }, answer(DONE)),
-        ThreadsAsk::Delete { id } if id == here.id => Step::Reply(refusal(ITSELF)),
-        ThreadsAsk::Delete { id } => match find(&id) {
+        SessionsAsk::Focus { id } => Step::Go(Place::Thread { thread: id }, answer(DONE)),
+        SessionsAsk::Delete { id } if id == here.id => Step::Reply(refusal(ITSELF)),
+        SessionsAsk::Delete { id } => match find(&id) {
             Ok(thread) => {
                 let of = ThreadOf {
                     machine: &thread.machine,
@@ -157,7 +154,7 @@ pub(crate) fn begin(known: &Known, here: &Thread, ask: ThreadsAsk) -> Step {
             }
             Err(refusal) => Step::Reply(refusal),
         },
-        ThreadsAsk::Rename { id, title } => match find(&id) {
+        SessionsAsk::Rename { id, title } => match find(&id) {
             Ok(thread) => {
                 let of = RenameOf {
                     machine: &thread.machine,
@@ -168,9 +165,9 @@ pub(crate) fn begin(known: &Known, here: &Thread, ask: ThreadsAsk) -> Step {
             }
             Err(refusal) => Step::Reply(refusal),
         },
-        ThreadsAsk::Read { id } => read(known, id, Wanted::Snapshot),
-        ThreadsAsk::Messages { id, last } => read(known, id, Wanted::Messages(last)),
-        ThreadsAsk::Unknown => Step::Reply(refusal(NOT_HERE)),
+        SessionsAsk::Read { id } => read(known, id, Wanted::Snapshot),
+        SessionsAsk::Messages { id, last } => read(known, id, Wanted::Messages(last)),
+        SessionsAsk::Unknown => Step::Reply(refusal(NOT_HERE)),
     }
 }
 

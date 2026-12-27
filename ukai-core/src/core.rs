@@ -1,8 +1,9 @@
 use std::time::Duration;
 
+use makima_client::{Call, Cells, Time};
+
 use crate::{
     action::Action,
-    connection::Call,
     daemon::Daemon,
     effect::{Effect, Via},
     input::{Input, Start},
@@ -14,8 +15,7 @@ use crate::{
     questions::{Answered, Asker, Questions},
     revocation::Revoking,
     stored::{DRAFTS_SLOT, Drafts, SLOT, Stored},
-    thread::{Cells, Threads},
-    time::Time,
+    thread::Threads,
     values::SaveId,
     view::View,
 };
@@ -422,6 +422,7 @@ fn turn_of<'a>(now: Time, known: &'a mut Known, out: &'a mut Out) -> Turn<'a> {
 
 #[cfg(test)]
 mod tests {
+    use makima_client::NOT_CONNECTED;
     use makima_protocol::rpc::METHOD_NOT_FOUND;
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -429,13 +430,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        known::NOT_CONNECTED,
         questions::BROKEN,
         replay::Replay,
-        values::{LinkId, QuestionId, StreamId},
+        values::{LinkId, StreamId},
         view::Contact,
         wire::{LIST_NODES, LIST_PROJECTS, LIST_THREADS},
     };
+    use makima_client::QuestionId;
 
     const MAIN: StreamId = StreamId(1);
     const SECOND: StreamId = StreamId(2);

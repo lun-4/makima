@@ -1,5 +1,5 @@
 //! What plugins show in a thread, drawn with the components that every session of makima has. The
-//! names and shapes are those of the table in `ukai-core/src/thread/surfaces.rs`.
+//! names and shapes are those of the table in `makima-client/src/surfaces.rs`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use makima_lua::{
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ukai_core_host::ThreadAction;
+use ukai_core_host::SessionAction;
 use ukai_core_host::view::{Field, Surface};
 
 use makima_ui::components::list_picker::{ListPicker, PickerAction};
@@ -38,20 +38,20 @@ pub(super) const ONLY: u64 = 0;
 /// Between two frames a user does no more than that in a window.
 const QUEUED_EVENTS: usize = 256;
 
-pub(super) fn touch(name: &str, id: u64, event: &Value) -> ThreadAction {
-    ThreadAction::Surface {
+pub(super) fn touch(name: &str, id: u64, event: &Value) -> SessionAction {
+    SessionAction::Surface {
         name: name.to_owned(),
         id,
         event: serde_json::from_str(&event.to_string()).unwrap_or_default(),
     }
 }
 
-pub(super) fn close(name: &str, id: u64) -> ThreadAction {
+pub(super) fn close(name: &str, id: u64) -> SessionAction {
     touch(name, id, &json!({ "type": "close" }))
 }
 
 /// The user is done with the editor, and nothing of it is only here.
-pub(super) fn discard(id: u64) -> ThreadAction {
+pub(super) fn discard(id: u64) -> SessionAction {
     touch(EDITOR, id, &json!({ "type": "discard" }))
 }
 
@@ -71,11 +71,11 @@ pub(super) struct PluginPicker {
 }
 
 impl PluginPicker {
-    pub(super) fn handle_key(&mut self, key: KeyEvent) -> Option<ThreadAction> {
+    pub(super) fn handle_key(&mut self, key: KeyEvent) -> Option<SessionAction> {
         self.handle_key_at(key, Instant::now())
     }
 
-    fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<ThreadAction> {
+    fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<SessionAction> {
         let before = self.list.selected_index();
         let event = match self.list.handle_key_at(key, now) {
             PickerAction::Select(_) => json!({ "type": "choice", "index": before? }),
@@ -280,7 +280,7 @@ impl Surfaces {
     }
 
     /// What the user did in windows, and the sizes that they were drawn with.
-    pub(super) fn window_events(&self) -> Vec<ThreadAction> {
+    pub(super) fn window_events(&self) -> Vec<SessionAction> {
         let windows = self.windows.iter();
         let events = windows.flat_map(|(id, window)| {
             let events = window.events.try_iter();
@@ -292,7 +292,7 @@ impl Surfaces {
                 Some((*id, as_json::window_event(event)?))
             })
         });
-        let acts = events.map(|(id, event)| ThreadAction::Surface {
+        let acts = events.map(|(id, event)| SessionAction::Surface {
             name: WINDOW.to_owned(),
             id,
             event: serde_json::from_str(&event).unwrap_or_default(),
@@ -305,7 +305,7 @@ impl Surfaces {
     }
 
     /// The key of a plugin.
-    pub(super) fn keymap(&self, key: KeyEvent) -> Option<ThreadAction> {
+    pub(super) fn keymap(&self, key: KeyEvent) -> Option<SessionAction> {
         let pressed = normalize_key(key.code, key.modifiers);
         let mut entries = self.keymaps.entries.iter();
         let found = entries.find(|entry| (entry.key, entry.modifiers) == pressed)?;
@@ -321,14 +321,14 @@ impl Surfaces {
     }
 }
 
-pub(super) fn run_keymap(id: u64) -> ThreadAction {
+pub(super) fn run_keymap(id: u64) -> SessionAction {
     touch(KEYMAPS, ONLY, &json!({ "type": "run", "id": id }))
 }
 
 /// The answer to a [`Wish`].
-pub(super) fn seen(id: u64, view: WinView) -> ThreadAction {
+pub(super) fn seen(id: u64, view: WinView) -> SessionAction {
     let event = as_json::view(view).ok();
-    ThreadAction::Surface {
+    SessionAction::Surface {
         name: VIEW.to_owned(),
         id,
         event: event
@@ -396,8 +396,8 @@ mod tests {
             ID,
             &json!({ "type": "key", "key": { "code": { "char": "k" } } }),
         );
-        let event = |act: &ThreadAction| match act {
-            ThreadAction::Surface { id, event, .. } => {
+        let event = |act: &SessionAction| match act {
+            SessionAction::Surface { id, event, .. } => {
                 let event: Value = serde_json::from_str(event.text()).unwrap();
                 (*id, event["type"].clone(), event["key"]["code"].clone())
             }
@@ -444,7 +444,7 @@ mod tests {
 
         surfaces.floats.scroll_window(FLOAT, 5);
         let acts = surfaces.window_events();
-        let [ThreadAction::Surface { event, .. }] = acts.as_slice() else {
+        let [SessionAction::Surface { event, .. }] = acts.as_slice() else {
             panic!("{acts:?}");
         };
         let event: Value = serde_json::from_str(event.text()).unwrap();

@@ -3,14 +3,14 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Item, Live, ThreadPart } from "../src/generated/core.ts";
+import type { Item, Live, SessionPart } from "../src/generated/core.ts";
 import { type Followed, OPENED, Store, followed } from "../src/store.ts";
 import { surface, surfaces } from "../src/surfaces.ts";
 
 const note = (text: string): Item => ({ note: { text, is_error: false } });
 const texts = ({ items }: Followed) => items.map((item) => ("note" in item ? item.note.text : ""));
-const after = (parts: ThreadPart[], from = OPENED) => parts.reduce(followed, from);
-const items = (total: number, at: number, ...news: string[]): ThreadPart => ({
+const after = (parts: SessionPart[], from = OPENED) => parts.reduce(followed, from);
+const items = (total: number, at: number, ...news: string[]): SessionPart => ({
   items: { total, at, items: news.map(note) },
 });
 
@@ -33,7 +33,7 @@ test("a fork cuts items off, and another conversation takes the place of all", (
 });
 
 test("live text goes on until it is void", () => {
-  const live = (text: string, is_anew = false): ThreadPart => {
+  const live = (text: string, is_anew = false): SessionPart => {
     const news: Live = { is_anew, text, thinking: text, writer: null, coming: ["bash"], retry: null };
     return { live: news };
   };
@@ -43,7 +43,7 @@ test("live text goes on until it is void", () => {
 });
 
 test("a surface is there until its state is gone", () => {
-  const title = (id: number, state: unknown): ThreadPart => ({ surface: { name: "title", id, state } });
+  const title = (id: number, state: unknown): SessionPart => ({ surface: { name: "title", id, state } });
   const both = after([title(1, "one"), title(2, "two"), title(1, "ONE")]);
   assert.deepEqual(surfaces(both, "title"), [[1, "ONE"], [2, "two"]]);
   assert.equal(surface(after([title(1, null), title(2, null)], both), "title"), undefined);

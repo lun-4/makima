@@ -2,7 +2,7 @@
 //! that run.
 //!
 //! In: tool events, buffer updates, and which calls somebody looks at. Out: which calls look
-//! different, and [`ThreadPart::Body`](crate::view::ThreadPart::Body). A diff that does not fit asks
+//! different, and [`SessionPart::Body`](crate::view::SessionPart::Body). A diff that does not fit asks
 //! for a snapshot. A body is asked for once somebody looks, and again after a lost link.
 
 use std::{
@@ -16,13 +16,11 @@ use makima_protocol::method::{TOOL_BODY, TOOL_BUF_RESYNC, TOOL_CLICK, TOOL_HEADE
 use serde::Serialize;
 
 use crate::{
+    buffer::Followed,
     connection::Call,
-    thread::{
-        buffer::Followed,
-        journal::{Change, Journal, Piece, ToolCall},
-    },
+    journal::{Change, Journal, Piece, ToolCall},
     values::Raw,
-    view::{Item, ThreadPart, ToolState},
+    view::{Item, SessionPart, ToolState},
     wire::{Body, Buffer, BufferNews, Happening, Headers, Maybe, ToolRun},
 };
 
@@ -425,7 +423,7 @@ impl Calls {
     }
 
     /// The bodies that changed and are on screen.
-    pub(crate) fn show(&mut self, journal: &Journal, parts: &mut Vec<ThreadPart>) {
+    pub(crate) fn show(&mut self, journal: &Journal, parts: &mut Vec<SessionPart>) {
         let mut looked = mem::take(&mut self.looked);
         for (call, looked) in &mut looked {
             if mem::take(&mut looked.is_changed) {
@@ -435,9 +433,9 @@ impl Calls {
         self.looked = looked;
     }
 
-    fn body(&self, journal: &Journal, call: &str, looked: &Looked) -> ThreadPart {
+    fn body(&self, journal: &Journal, call: &str, looked: &Looked) -> SessionPart {
         let is_over = self.is_over(journal, call);
-        // Of a job that began before the thread was opened, the worker may have drawn only that.
+        // Of a job that began before the session was opened, the worker may have drawn only that.
         let is_drawn = !is_over && self.buffer(call).is_some();
         let buffer = looked.body.as_ref().filter(|_| !is_drawn);
         let outcome = journal.outcome(call).filter(|_| buffer.is_none());
@@ -446,7 +444,7 @@ impl Calls {
         let printed = || printed(journal, call, self.seen.get(call));
         let text = buffer.map(Buffer::plain);
         let text = text.or_else(|| journal.outcome(call).map(|outcome| outcome.content.clone()));
-        ThreadPart::Body {
+        SessionPart::Body {
             call: call.to_owned(),
             text: text.unwrap_or_else(printed),
             styled: buffer.filter(|_| self.is_rich).and_then(Buffer::styled),
@@ -608,7 +606,7 @@ mod tests {
         let mut parts = Vec::new();
         calls.show(journal, &mut parts);
         parts.pop().map(|part| match part {
-            ThreadPart::Body { text, styled, .. } => (text, styled),
+            SessionPart::Body { text, styled, .. } => (text, styled),
             other => panic!("{other:?}"),
         })
     }

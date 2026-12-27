@@ -14,10 +14,11 @@ use makima_json::record;
 use serde::{Deserialize, Serialize};
 use ukai_protocol::NewThread;
 
+use makima_client::{BETWEEN, Time};
+
 use crate::{
     out::Out,
     part::json,
-    time::Time,
     values::{KEY_BYTES, Key},
 };
 
@@ -28,8 +29,6 @@ const DRAFTS_VERSION: u32 = 2;
 const DRAFTS_PAUSE: Duration = Duration::from_secs(1);
 /// How long it is known that a draft was sent or deleted. A tab that slept for longer brings it back.
 const EMPTY_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-/// Between a message that came back and what was written since.
-pub(crate) const BETWEEN: &str = "\n\n";
 /// Behind the id of a thread, before that of the core which sends something there. No id has it.
 const SENT_BY: char = '/';
 /// The first phones wrote none, and count as 0.

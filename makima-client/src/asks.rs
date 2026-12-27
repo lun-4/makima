@@ -26,10 +26,9 @@ use serde::Serialize;
 
 use crate::{
     action::PermissionChoice,
-    out::Out,
-    part::{json, read},
+    out::{Out, json, read},
     values::Raw,
-    view::{Ask, Question, QuestionOption, ThreadPart},
+    view::{Ask, Question, QuestionOption, SessionPart},
     wire::{
         AnswerKey, AskOver, Asked, AskedOption, LoginAsk, Maybe, PermissionAsk, QuestionAsk,
         Subagent,
@@ -38,7 +37,7 @@ use crate::{
 
 const CHOICES: [PermissionChoice; 7] = [
     PermissionChoice::AllowOnce,
-    PermissionChoice::AllowThread,
+    PermissionChoice::AllowSession,
     PermissionChoice::AllowProject,
     PermissionChoice::AllowAlways,
     PermissionChoice::Deny,
@@ -204,7 +203,7 @@ fn permitted(choice: PermissionChoice) -> PermissionResult {
     use PermissionOptionKind as Kind;
     let (option_id, answer) = match choice {
         PermissionChoice::AllowOnce => (Kind::AllowOnce, Answer::AllowOnce),
-        PermissionChoice::AllowThread => (Kind::AllowAlways, Answer::AllowSession),
+        PermissionChoice::AllowSession => (Kind::AllowAlways, Answer::AllowSession),
         PermissionChoice::AllowProject => (Kind::AllowAlways, Answer::AllowAlwaysProject),
         PermissionChoice::AllowAlways => (Kind::AllowAlways, Answer::AllowAlwaysGlobal),
         PermissionChoice::Deny => (Kind::RejectOnce, Answer::Deny),
@@ -343,11 +342,11 @@ impl Asks {
         self.is_changed = true;
     }
 
-    pub(crate) fn show(&mut self, parts: &mut Vec<ThreadPart>) {
+    pub(crate) fn show(&mut self, parts: &mut Vec<SessionPart>) {
         if mem::take(&mut self.is_changed) {
             let open = self.waiting.iter().filter(|it| it.answer.is_none());
             let open = open.map(|waiting| waiting.ask.clone());
-            parts.push(ThreadPart::Asks(open.collect()));
+            parts.push(SessionPart::Asks(open.collect()));
         }
     }
 }
@@ -404,7 +403,7 @@ mod tests {
         let mut parts = Vec::new();
         asks.show(&mut parts);
         parts.pop().map(|part| match part {
-            ThreadPart::Asks(asks) => asks.iter().map(|ask| id(ask).to_owned()).collect(),
+            SessionPart::Asks(asks) => asks.iter().map(|ask| id(ask).to_owned()).collect(),
             other => panic!("{other:?}"),
         })
     }
@@ -486,7 +485,7 @@ mod tests {
         assert_eq!(asked, None);
     }
 
-    #[test_case(PermissionChoice::AllowThread, json!({ "type": "allow_session" }) ; "for_the_thread")]
+    #[test_case(PermissionChoice::AllowSession, json!({ "type": "allow_session" }) ; "for_the_session")]
     #[test_case(PermissionChoice::AllowProject, json!({ "type": "allow_always_project" }) ; "for_the_project")]
     #[test_case(PermissionChoice::AllowAlways, json!({ "type": "allow_always_global" }) ; "always")]
     #[test_case(PermissionChoice::Deny, json!({ "type": "deny" }) ; "no")]

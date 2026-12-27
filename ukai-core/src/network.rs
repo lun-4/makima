@@ -24,15 +24,17 @@ use std::{
     time::Duration,
 };
 
+use makima_client::{NOT_CONNECTED, Time};
+
 use crate::{
     effect::{Effect, Via},
     input::Start,
-    known::{Known, NOT_CONNECTED},
+    known::Known,
     part::{Part, Turn},
     peer::{Met, Peer},
     stored::{Device, Enrolling, Stored},
     ticket::Ticket,
-    time::{Pauses, Time},
+    time::Pauses,
     values::{Key, LinkId, StreamId},
     view::{Contact, View},
 };

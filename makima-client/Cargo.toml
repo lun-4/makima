@@ -5,3 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 description = "What a client does with one open session, without any I/O"
 license.workspace = true
+
+[dependencies]
+makima-domain = { workspace = true }
+makima-json = { workspace = true }
+makima-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+makima-storage = { workspace = true }
+proptest = { workspace = true }
+test-case = { workspace = true }

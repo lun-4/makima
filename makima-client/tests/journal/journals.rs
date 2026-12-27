@@ -46,10 +46,7 @@ const SCENARIOS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ukai-core/scena
 /// How many kinds of records the core reads.
 const KINDS: usize = 13;
 const ID: &str = "CiM7WjYTqWDzhkpJRaNin";
-const SCRIPT: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../makima-client/tests/journals.ts"
-);
+const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/journal/journals.ts");
 const NEEDS_NODE: &str = "this test reads journals with TypeScript, and needs node 22.18 or newer";
 
 #[derive(Clone, Debug)]

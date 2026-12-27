@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
 use ukai_core::view::{
     Agent, Answers, Choice, Contact, Dialog, Field, Item, Machine, NewThread, Notice, Place,
-    Project, StartQuestion, Status, Surface, Thread, ThreadLink, ThreadPart, View, Waiting,
+    Project, SessionLink, SessionPart, StartQuestion, Status, Surface, Thread, View, Waiting,
 };
 
 /// What the user has typed. The core only knows it once it was told.
@@ -28,7 +28,7 @@ impl Typed {
 
 pub struct SeenThread {
     pub id: String,
-    link: ThreadLink,
+    link: SessionLink,
     title: String,
     agents: Vec<Agent>,
     items: Vec<Option<Item>>,
@@ -50,7 +50,7 @@ impl SeenThread {
     pub fn new(id: &str) -> Self {
         Self {
             id: id.to_owned(),
-            link: ThreadLink::Opening,
+            link: SessionLink::Opening,
             title: String::new(),
             agents: Vec::new(),
             items: Vec::new(),
@@ -74,18 +74,18 @@ impl SeenThread {
         self.asks.first()?["id"].as_str()
     }
 
-    fn show(&mut self, part: ThreadPart) {
+    fn show(&mut self, part: SessionPart) {
         match part {
-            ThreadPart::Link(link) => self.link = link,
-            ThreadPart::Title(title) => self.title = title,
-            ThreadPart::Agents { agents, .. } => self.agents = agents,
-            ThreadPart::Items { total, at, items } => {
+            SessionPart::Link(link) => self.link = link,
+            SessionPart::Title(title) => self.title = title,
+            SessionPart::Agents { agents, .. } => self.agents = agents,
+            SessionPart::Items { total, at, items } => {
                 self.items.resize(total as usize, None);
                 for (place, item) in self.items.iter_mut().skip(at as usize).zip(items) {
                     *place = Some(item);
                 }
             }
-            ThreadPart::Live(live) => {
+            SessionPart::Live(live) => {
                 if live.is_anew {
                     self.live.clear();
                 }
@@ -98,23 +98,23 @@ impl SeenThread {
                 put(&mut self.live, "coming", coming);
                 put(&mut self.live, "retry", live.retry);
             }
-            ThreadPart::Body { call, text, .. } => {
+            SessionPart::Body { call, text, .. } => {
                 self.bodies.insert(call, text);
             }
-            ThreadPart::Asks(asks) => {
+            SessionPart::Asks(asks) => {
                 self.asks = asks.iter().map(|ask| named("kind", ask)).collect();
             }
-            ThreadPart::Answers(answers) => self.answers = answers,
-            ThreadPart::Status(status) => self.status = status,
-            ThreadPart::Waiting(waiting) => self.waiting = waiting,
-            ThreadPart::Draft(draft) => {
+            SessionPart::Answers(answers) => self.answers = answers,
+            SessionPart::Status(status) => self.status = status,
+            SessionPart::Waiting(waiting) => self.waiting = waiting,
+            SessionPart::Draft(draft) => {
                 self.pictures = draft.pictures.len();
                 self.typed.show(draft.field);
                 self.choices = draft.choices;
             }
-            ThreadPart::Dialog(dialog) => self.dialog = dialog,
-            ThreadPart::Setup(setup) => self.setup = json!(setup),
-            ThreadPart::Surface(Surface { name, state, .. }) => {
+            SessionPart::Dialog(dialog) => self.dialog = dialog,
+            SessionPart::Setup(setup) => self.setup = json!(setup),
+            SessionPart::Surface(Surface { name, state, .. }) => {
                 match state {
                     Some(state) => self.surfaces.insert(name, json!(state)),
                     None => self.surfaces.remove(&name),

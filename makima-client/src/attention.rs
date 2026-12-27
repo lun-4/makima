@@ -15,7 +15,7 @@ use std::{mem, time::Duration};
 
 use crate::{
     time::Time,
-    view::{Answers, MOMENT, ThreadPart},
+    view::{Answers, MOMENT, SessionPart},
 };
 
 /// As the sessions of makima wait for the user.
@@ -116,9 +116,9 @@ impl Attention {
         }
     }
 
-    pub(crate) fn show(&mut self, parts: &mut Vec<ThreadPart>) {
+    pub(crate) fn show(&mut self, parts: &mut Vec<SessionPart>) {
         if mem::replace(&mut self.told, self.answers) != self.answers {
-            parts.push(ThreadPart::Answers(self.answers));
+            parts.push(SessionPart::Answers(self.answers));
         }
     }
 }

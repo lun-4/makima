@@ -10,7 +10,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_str, from_value, json, to_string};
 use ukai_core::{
     Action, ComposeAction, DialogAction, Effect, Input, Key, LinkId, NewThreadAction,
-    PermissionChoice, Raw, SourceAnswer, Start, StreamId, ThreadAction, Time, Via, Written,
+    PermissionChoice, Raw, SessionAction, SourceAnswer, Start, StreamId, Time, Via, Written,
     replay::Replay,
     view::{Answers, MOMENT},
 };
@@ -301,28 +301,28 @@ impl Client {
         self.give(Action::NewThread(act))
     }
 
-    fn in_thread(&mut self, act: ThreadAction) -> Played {
+    fn in_thread(&mut self, act: SessionAction) -> Played {
         let thread = self.seen.thread.as_ref().ok_or("no thread is open")?;
         let thread = thread.id.clone();
         self.give(Action::Thread { thread, act })
     }
 
     pub fn look_at(&mut self, call: &str) -> Played {
-        self.in_thread(ThreadAction::Look {
+        self.in_thread(SessionAction::Look {
             call: call.to_owned(),
             is_seen: true,
         })
     }
 
     fn compose(&mut self, act: ComposeAction) -> Played {
-        self.in_thread(ThreadAction::Compose(act))
+        self.in_thread(SessionAction::Compose(act))
     }
 
     fn in_dialog(&mut self, act: DialogAction) -> Played {
         let thread = self.seen.thread.as_ref();
         let dialog = thread.and_then(|thread| thread.dialog.as_ref());
         let id = dialog.ok_or("no dialog is open")?.id;
-        self.in_thread(ThreadAction::Dialog { id, act })
+        self.in_thread(SessionAction::Dialog { id, act })
     }
 
     fn choose(&mut self, label: &str) -> Played {
@@ -409,23 +409,23 @@ impl Client {
                 self.compose(ComposeAction::Send)
             }
             "attach" => self.attach(&step["image"]),
-            "stop" => self.in_thread(ThreadAction::Stop),
-            "escape" => self.in_thread(ThreadAction::Escape),
+            "stop" => self.in_thread(SessionAction::Stop),
+            "escape" => self.in_thread(SessionAction::Escape),
             "edit_queued" => {
                 let id = step["entry"].to_string();
-                self.in_thread(ThreadAction::EditQueued { id })
+                self.in_thread(SessionAction::EditQueued { id })
             }
             "delete_queued" => {
                 let id = step["entry"].to_string();
-                self.in_thread(ThreadAction::DeleteQueued { id })
+                self.in_thread(SessionAction::DeleteQueued { id })
             }
             "agent" => {
                 let agent = step["agent"].as_str().map(str::to_owned);
-                self.in_thread(ThreadAction::Agent { agent })
+                self.in_thread(SessionAction::Agent { agent })
             }
             "look" => self.look_at(text(&step["call"])),
             "answer" => self.answer(step),
-            "rewind" => self.in_thread(ThreadAction::Rewind),
+            "rewind" => self.in_thread(SessionAction::Rewind),
             "choose" => self.choose(text(&step["option"])),
             "close_dialog" => self.in_dialog(DialogAction::Close),
             "write_new" => {
@@ -455,7 +455,7 @@ impl Client {
 
     /// Something that a plugin shows. Of what there is only one, it needs no `id`.
     fn touch(&mut self, step: &Value) -> Played {
-        self.in_thread(ThreadAction::Surface {
+        self.in_thread(SessionAction::Surface {
             name: text(&step["surface"]).to_owned(),
             id: step["id"].as_u64().unwrap_or_default(),
             event: raw(step["event"].clone()),
@@ -518,12 +518,12 @@ impl Client {
                 },
                 None => from_value(choice.clone()).map_err(|error| error.to_string())?,
             };
-            ThreadAction::Permit { ask, choice }
+            SessionAction::Permit { ask, choice }
         } else if let Some(answers) = step.get("answers") {
             let answers = from_value(answers.clone()).map_err(|error| error.to_string())?;
-            ThreadAction::Answer { ask, answers }
+            SessionAction::Answer { ask, answers }
         } else {
-            ThreadAction::Done { ask }
+            SessionAction::Done { ask }
         };
         self.in_thread(act)
     }

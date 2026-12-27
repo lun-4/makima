@@ -11,11 +11,12 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+makima-client = { workspace = true }
 makima-domain = { workspace = true }
+makima-json = { workspace = true }
 makima-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-makima-json = { workspace = true }
 ukai-protocol = { workspace = true }
 
 [dev-dependencies]

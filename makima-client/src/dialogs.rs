@@ -25,10 +25,9 @@ use serde::Serialize;
 use crate::{
     action::DialogAction,
     connection::Call,
-    out::Out,
-    part::{json, read},
+    out::{Go, Notice, Out, json, read},
     values::Raw,
-    view::{Dialog, DialogField, DialogKind, DialogOption, Notice, Place, ThreadPart},
+    view::{Dialog, DialogField, DialogKind, DialogOption, SessionPart},
     wire::{
         Approval, Failure, GoBack, LoginNews, LoginNotice, LoginPrompt, LoginReport, ModelName,
         Offer, PlanEntry, PlanText, Rewound, Server, ServerStatus, Servers,
@@ -61,7 +60,7 @@ pub(crate) enum Do {
     Tell(Call),
     /// Goes back into the field.
     Draft(String),
-    Go(Place),
+    Go(Go),
 }
 
 /// What an answer of the worker is about.
@@ -248,7 +247,7 @@ impl Server {
 }
 
 impl Offer {
-    /// The newest prompt first, and the thread of the plan last. Each with its place in the offer.
+    /// The newest prompt first, and the session of the plan last. Each with its place in the offer.
     fn targets(&self) -> Vec<(usize, DialogOption)> {
         let targets = self.targets.iter().enumerate();
         let (prompts, others): (Vec<_>, Vec<_>) =
@@ -628,7 +627,7 @@ impl Dialogs {
         self.ask_agent(PLAN_EDIT, Asked::Edited(agent));
     }
 
-    /// The daemon runs a worker for each thread, so the main agent cannot go on in a new one.
+    /// The daemon runs a worker for each session, so the main agent cannot go on in a new one.
     fn plan_options(&self, plan: &Plan) -> Vec<(PlanChoice, DialogOption)> {
         let staged = staged(&self.scene.plan);
         let mut choices = vec![
@@ -742,7 +741,7 @@ impl Dialogs {
         let failed = |failure: Failure| Notice {
             text: failure.message,
             is_error: true,
-            thread: None,
+            is_from_behind: false,
             is_kept: false,
         };
         let answer = match answer {
@@ -784,7 +783,7 @@ impl Dialogs {
                         self.todos.push(Do::Draft(draft));
                     }
                     Some(Rewound::Planning { session }) => {
-                        self.todos.push(Do::Go(Place::Thread { thread: session }));
+                        self.todos.push(Do::Go(Go::Session(session)));
                     }
                     _ => {}
                 }
@@ -805,7 +804,7 @@ impl Dialogs {
                 match read(out, PLAN_APPROVE, &answer) {
                     Some(Approval::Linked { session }) => {
                         plan.is_shown = false;
-                        self.todos.push(Do::Go(Place::Thread { thread: session }));
+                        self.todos.push(Do::Go(Go::Session(session)));
                     }
                     Some(Approval::Implementing) => plan.is_shown = false,
                     Some(Approval::Cancelled | Approval::Unknown) | None => {}
@@ -1067,11 +1066,11 @@ impl Dialogs {
         self.told = None;
     }
 
-    pub(crate) fn show(&mut self, parts: &mut Vec<ThreadPart>) {
+    pub(crate) fn show(&mut self, parts: &mut Vec<SessionPart>) {
         let now = self.view();
         if now != self.told {
             self.told.clone_from(&now);
-            parts.push(ThreadPart::Dialog(now));
+            parts.push(SessionPart::Dialog(now));
         }
     }
 }

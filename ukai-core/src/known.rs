@@ -2,16 +2,16 @@ use std::collections::BTreeSet;
 
 use makima_domain::id::MakimaId;
 
+use makima_client::{NOT_CONNECTED, Time};
+
 use crate::{
     effect::Via,
     input::{SEED_BYTES, Start},
     stored::{Drafts, Stored},
-    time::Time,
     view::{Contact, Project, Thread},
     wire::Node,
 };
 
-pub(crate) const NOT_CONNECTED: &str = "not connected";
 const NO_ANSWER: &str = "Your machine does not answer";
 const LOGIN: &str = "login=";
 

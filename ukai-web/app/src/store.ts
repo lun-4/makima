@@ -13,12 +13,12 @@ import type {
   Project,
   Revocation,
   Thread,
-  ThreadPart,
+  SessionPart,
   View,
 } from "./generated/core.ts";
 
 /** The value that a part of a thread has in its view. */
-type Part<Name extends string> = Extract<ThreadPart, Record<Name, unknown>>[Name];
+type Part<Name extends string> = Extract<SessionPart, Record<Name, unknown>>[Name];
 type Body = Part<"body">;
 
 /** A thread that is open, as the agent on screen has it. */
@@ -155,7 +155,7 @@ export class Store {
   }
 }
 
-export function followed(before: Followed, part: ThreadPart): Followed {
+export function followed(before: Followed, part: SessionPart): Followed {
   if ("items" in part) return { ...before, ...placed(before, part.items) };
   if ("agents" in part) return { ...before, ...part.agents };
   if ("live" in part) {

@@ -20,9 +20,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use ukai_core_host::view::{
-    Agent, Answers, Ask, Draft, Field, MOMENT, Setup, Status, ThreadLink, ThreadPart, Waiting,
+    Agent, Answers, Ask, Draft, Field, MOMENT, SessionLink, SessionPart, Setup, Status, Waiting,
 };
-use ukai_core_host::{ComposeAction, PermissionChoice, ThreadAction};
+use ukai_core_host::{ComposeAction, PermissionChoice, SessionAction};
 
 use makima_ui::animation::{animation_elapsed_ms, spinner_str};
 use makima_ui::click::{ClickTarget, HitRegistry, HitTarget, Surface};
@@ -93,7 +93,7 @@ const MAIN: &str = "Main";
 /// Something for whoever has the thread.
 #[derive(Debug, PartialEq)]
 pub(super) enum Want {
-    Act(ThreadAction),
+    Act(SessionAction),
     /// One of the pictures of an item.
     Picture(u32, u32),
     /// Read it for the message, in which it has this name.
@@ -172,7 +172,7 @@ struct List {
 
 pub(super) struct Open {
     pub(super) id: String,
-    link: ThreadLink,
+    link: SessionLink,
     pub(super) title: String,
     agents: Vec<Agent>,
     shown: Option<String>,
@@ -273,7 +273,7 @@ fn asking(ask: &Ask) -> Asking {
 fn permitted(answer: PermissionAnswer) -> PermissionChoice {
     match answer {
         PermissionAnswer::AllowOnce => PermissionChoice::AllowOnce,
-        PermissionAnswer::AllowSession => PermissionChoice::AllowThread,
+        PermissionAnswer::AllowSession => PermissionChoice::AllowSession,
         PermissionAnswer::AllowAlwaysLocal | PermissionAnswer::AllowAlwaysProject => {
             PermissionChoice::AllowProject
         }
@@ -293,7 +293,7 @@ impl Open {
     pub(super) fn new(id: String, config: UiConfig, themes: Arc<dyn ThemesProvider>) -> Self {
         Self {
             id,
-            link: ThreadLink::Opening,
+            link: SessionLink::Opening,
             title: String::new(),
             agents: Vec::new(),
             shown: None,
@@ -341,11 +341,11 @@ impl Open {
     }
 
     pub(super) fn is_read_only(&self) -> bool {
-        self.link == ThreadLink::ReadOnly
+        self.link == SessionLink::ReadOnly
     }
 
     pub(super) fn is_ready(&self) -> bool {
-        self.link == ThreadLink::Ready
+        self.link == SessionLink::Ready
     }
 
     /// Something on screen moves by itself.
@@ -355,51 +355,51 @@ impl Open {
             || self.surfaces.floats.is_open()
     }
 
-    fn act(&mut self, act: ThreadAction) {
+    fn act(&mut self, act: SessionAction) {
         self.wants.push(Want::Act(act));
     }
 
     fn compose(&mut self, act: ComposeAction) {
-        self.act(ThreadAction::Compose(act));
+        self.act(SessionAction::Compose(act));
     }
 
     fn configure(&mut self, change: &Value) {
         let change = serde_json::from_str(&change.to_string()).unwrap_or_default();
-        self.act(ThreadAction::Configure(change));
+        self.act(SessionAction::Configure(change));
     }
 
     // What the core shows
 
-    pub(super) fn take(&mut self, part: ThreadPart) {
+    pub(super) fn take(&mut self, part: SessionPart) {
         self.uncovering(|open| open.show(part));
     }
 
-    fn show(&mut self, part: ThreadPart) {
+    fn show(&mut self, part: SessionPart) {
         match part {
-            ThreadPart::Link(link) => {
+            SessionPart::Link(link) => {
                 self.link = link;
                 self.talk.forget_splash();
             }
-            ThreadPart::Title(title) => self.title = title,
-            ThreadPart::Agents { agents, shown } => {
+            SessionPart::Title(title) => self.title = title,
+            SessionPart::Agents { agents, shown } => {
                 if self.shown.is_some() && self.shown != shown {
                     self.talk.clear();
                 }
                 self.agents = agents;
                 self.shown = shown;
             }
-            ThreadPart::Items { total, at, items } => {
+            SessionPart::Items { total, at, items } => {
                 self.talk.show(total, at, items);
                 let wanted = self.talk.take_wanted().into_iter();
                 let wanted = wanted.map(|(item, picture)| Want::Picture(item, picture));
                 self.wants.extend(wanted);
             }
-            ThreadPart::Live(live) => self.talk.live(&live),
-            ThreadPart::Body { call, text, styled } => {
+            SessionPart::Live(live) => self.talk.live(&live),
+            SessionPart::Body { call, text, styled } => {
                 let styled = styled.as_ref().map(|styled| styled.text());
                 self.talk.body(&call, text, styled);
             }
-            ThreadPart::Asks(asks) => {
+            SessionPart::Asks(asks) => {
                 let is_same = asks.first() == self.asks.first();
                 if !is_same {
                     self.asking = asks.first().map(asking);
@@ -407,18 +407,18 @@ impl Open {
                 }
                 self.asks = asks;
             }
-            ThreadPart::Answers(answers) => self.answers = answers,
-            ThreadPart::Status(status) => self.status = status,
-            ThreadPart::Waiting(waiting) => self.waiting = waiting,
-            ThreadPart::Draft(draft) => {
+            SessionPart::Answers(answers) => self.answers = answers,
+            SessionPart::Status(status) => self.status = status,
+            SessionPart::Waiting(waiting) => self.waiting = waiting,
+            SessionPart::Draft(draft) => {
                 self.field.show(&draft.field, &draft.choices);
                 self.draft = draft;
             }
-            ThreadPart::Setup(setup) => {
+            SessionPart::Setup(setup) => {
                 self.setup = setup;
                 self.refresh_list();
             }
-            ThreadPart::Dialog(dialog) => {
+            SessionPart::Dialog(dialog) => {
                 match (&mut self.dialog, dialog) {
                     (Some(shown), Some(dialog)) => shown.update(dialog),
                     (shown, dialog) => *shown = dialog.map(Shown::new),
@@ -429,7 +429,7 @@ impl Open {
                     self.wants.extend(url.map(Want::Browse));
                 }
             }
-            ThreadPart::Surface(surface) => match self.surfaces.show(&surface) {
+            SessionPart::Surface(surface) => match self.surfaces.show(&surface) {
                 Some(News::Menu(menu)) => self.plugins_menu(menu),
                 Some(News::Editor(id, state)) => self.edit(id, state),
                 Some(News::EditorOver(id)) => self.wants.push(Want::EditorOver(id)),
@@ -748,7 +748,7 @@ impl Open {
         };
         let tier = tier.to_string();
         let is_assigned = !self.tiers().contains(&(model.clone(), tier.clone()));
-        self.act(ThreadAction::Tier {
+        self.act(SessionAction::Tier {
             model,
             tier,
             is_assigned,
@@ -782,7 +782,7 @@ impl Open {
                     &json!({ "type": "model", "selection": selection, "save": "nothing" }),
                 );
             }
-            TASKS => self.act(ThreadAction::Agent { agent: Some(value) }),
+            TASKS => self.act(SessionAction::Agent { agent: Some(value) }),
             _ => {
                 if let Ok(id) = value.parse() {
                     self.act(run_keymap(id));
@@ -1060,12 +1060,12 @@ impl Open {
         let act = match self.answers_now() {
             Some(Asking::Permission { prompt, .. }) => prompt.handle_key(key).map(|answer| {
                 let choice = permitted(answer);
-                ThreadAction::Permit { ask, choice }
+                SessionAction::Permit { ask, choice }
             }),
             Some(Asking::Question(form)) => answered(ask, form.handle_key(key)),
             Some(Asking::Other(_)) => match key.code {
-                KeyCode::Enter => Some(ThreadAction::Done { ask }),
-                KeyCode::Esc => Some(ThreadAction::StopAsker { ask }),
+                KeyCode::Enter => Some(SessionAction::Done { ask }),
+                KeyCode::Esc => Some(SessionAction::StopAsker { ask }),
                 _ => None,
             },
             None => None,
@@ -1138,11 +1138,11 @@ impl Open {
                     Some(row) if row > 0 => self.focus_queued(row - 1),
                     _ => self.queue_focus = None,
                 }
-                self.act(ThreadAction::DeleteQueued { id });
+                self.act(SessionAction::DeleteQueued { id });
             }
             KeyCode::Char('e') => {
                 self.queue_focus = None;
-                self.act(ThreadAction::EditQueued { id });
+                self.act(SessionAction::EditQueued { id });
             }
             _ => {
                 self.queue_focus = None;
@@ -1199,24 +1199,24 @@ impl Open {
                 self.wants.push(Want::Copy(text));
             } else if !self.field.text().trim().is_empty() || !self.draft.pictures.is_empty() {
                 self.clear_message();
-            } else if is_working && self.link == ThreadLink::Ready {
-                self.act(ThreadAction::Stop);
+            } else if is_working && self.link == SessionLink::Ready {
+                self.act(SessionAction::Stop);
             } else {
                 self.wants.push(Want::Leave);
             };
         }
         if key::PLAN_TOGGLE.matches(key) {
-            return self.act(ThreadAction::Plan);
+            return self.act(SessionAction::Plan);
         }
         if key::OPEN_EDITOR.matches(key) {
-            return self.act(ThreadAction::EditPlan);
+            return self.act(SessionAction::EditPlan);
         }
         if key::BACKGROUND.matches(key) {
-            return self.act(ThreadAction::Background);
+            return self.act(SessionAction::Background);
         }
         if key::POP_QUEUE.matches(key) {
             let newest = self.waiting.queued.last().map(|entry| entry.id.clone());
-            let act = newest.map(|id| ThreadAction::DeleteQueued { id });
+            let act = newest.map(|id| SessionAction::DeleteQueued { id });
             return self.wants.extend(act.map(Want::Act));
         }
         let menus = [
@@ -1253,7 +1253,7 @@ impl Open {
         }
         match key.code {
             KeyCode::BackTab if !self.is_shell_command() => self.next_mode(),
-            KeyCode::Esc if is_working => self.act(ThreadAction::Escape),
+            KeyCode::Esc if is_working => self.act(SessionAction::Escape),
             KeyCode::Esc => self.go_back(),
             KeyCode::Up | KeyCode::Down if key.modifiers.is_empty() => {
                 let is_older = key.code == KeyCode::Up;
@@ -1265,7 +1265,7 @@ impl Open {
             }
             KeyCode::Backspace if self.field.text().is_empty() => {
                 let last = self.draft.pictures.last().map(|picture| picture.id);
-                let act = last.map(|id| ThreadAction::Compose(ComposeAction::Detach { id }));
+                let act = last.map(|id| SessionAction::Compose(ComposeAction::Detach { id }));
                 self.wants.extend(act.map(Want::Act));
             }
             KeyCode::Char('v') if makima_ui::components::is_ctrl(&key) => self.paste_clipboard(),
@@ -1280,7 +1280,7 @@ impl Open {
     fn go_back(&mut self) {
         let last = self.last_esc.take();
         if last.is_some_and(|at| at.elapsed() < self.flash) {
-            return self.act(ThreadAction::Rewind);
+            return self.act(SessionAction::Rewind);
         }
         self.last_esc = Some(Instant::now());
         self.wants.push(Want::Say(AGAIN_TO_REWIND.to_owned()));
@@ -1563,7 +1563,7 @@ impl Open {
                     && let Some(answer) = prompt.click_hint(row, cell)
                 {
                     let choice = permitted(answer);
-                    self.act(ThreadAction::Permit { ask, choice });
+                    self.act(SessionAction::Permit { ask, choice });
                 }
             }
             ClickTarget::Question => {
@@ -1602,7 +1602,7 @@ impl Open {
         for act in self.talk.drawn() {
             self.act(act);
         }
-        if self.link == ThreadLink::Ready
+        if self.link == SessionLink::Ready
             && let Some(act) = self.talk.follow_splash()
         {
             self.act(act);
@@ -1622,15 +1622,15 @@ impl Open {
         let t = theme::current();
         let mut spans = vec![Span::styled(format!(" {place} "), t.accent)];
         match &self.link {
-            ThreadLink::Lost { since, reason } => {
+            SessionLink::Lost { since, reason } => {
                 let seconds = now_millis().saturating_sub(since.0) / 1_000;
                 spans.extend([
                     Span::styled(format!(" {NOT_CONNECTED} {seconds}s: {reason}. "), t.error),
                     Span::styled(GOES_ON, t.tool_dim),
                 ]);
             }
-            ThreadLink::Opening => spans.push(Span::styled(format!("  {OPENING}"), t.tool_dim)),
-            ThreadLink::Ready | ThreadLink::ReadOnly => spans.extend([
+            SessionLink::Opening => spans.push(Span::styled(format!("  {OPENING}"), t.tool_dim)),
+            SessionLink::Ready | SessionLink::ReadOnly => spans.extend([
                 Span::styled(format!("  {}", key::LEAVE_THREAD.label), t.keybind_key),
                 Span::styled(format!(" {BACK_HINT}"), t.tool_dim),
             ]),
@@ -1958,7 +1958,7 @@ impl Open {
     }
 }
 
-fn answered(ask: String, action: QuestionAction) -> Option<ThreadAction> {
+fn answered(ask: String, action: QuestionAction) -> Option<SessionAction> {
     let answers = match action {
         QuestionAction::Answered(answer) => {
             Some(serde_json::from_value(answer["answers"].clone()).unwrap_or_default())
@@ -1966,5 +1966,5 @@ fn answered(ask: String, action: QuestionAction) -> Option<ThreadAction> {
         QuestionAction::Dismissed => None,
         QuestionAction::Consumed | QuestionAction::Ignored => return None,
     };
-    Some(ThreadAction::Answer { ask, answers })
+    Some(SessionAction::Answer { ask, answers })
 }

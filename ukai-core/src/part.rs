@@ -1,13 +1,12 @@
+use makima_client::{Failure, Raw, Time, decode};
 use makima_json::FromJson;
 
 use crate::{
     known::Known,
     out::Out,
     questions::Asker,
-    time::Time,
-    values::{AskId, Raw, StreamId},
+    values::{AskId, StreamId},
     view::View,
-    wire::Failure,
 };
 
 /// What a part has at hand while it handles something.
@@ -66,11 +65,5 @@ pub(crate) fn read<T: for<'json> FromJson<'json>>(
     what: &str,
     raw: &Raw,
 ) -> Option<T> {
-    match makima_json::from_str(raw.text()) {
-        Ok(value) => Some(value),
-        Err(error) => {
-            out.log(format!("{what} is unknown: {error}"));
-            None
-        }
-    }
+    decode(what, raw).map_err(|problem| out.log(problem)).ok()
 }

@@ -4278,6 +4278,16 @@ dependencies = [
 [[package]]
 name = "makima-client"
 version = "0.7.0"
+dependencies = [
+ "makima-domain",
+ "makima-json",
+ "makima-protocol",
+ "makima-storage",
+ "proptest",
+ "serde",
+ "serde_json",
+ "test-case",
+]
 
 [[package]]
 name = "makima-commands"
@@ -9249,6 +9259,7 @@ dependencies = [
 name = "ukai-core"
 version = "0.7.0"
 dependencies = [
+ "makima-client",
  "makima-domain",
  "makima-json",
  "makima-protocol",
@@ -9329,7 +9340,6 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "tempfile",
- "test-case",
  "ukai-core",
  "ukai-plugins",
  "ukai-tui",

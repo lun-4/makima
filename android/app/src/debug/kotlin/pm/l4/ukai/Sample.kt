@@ -106,7 +106,7 @@ object Sample {
                     "git commit -m \"Keep the basket while the network is away\"",
                 ),
                 listOf(
-                    PermissionChoice.AllowOnce, PermissionChoice.AllowThread, PermissionChoice.AllowProject,
+                    PermissionChoice.AllowOnce, PermissionChoice.AllowSession, PermissionChoice.AllowProject,
                     PermissionChoice.AllowAlways, PermissionChoice.Deny,
                 ),
             ),

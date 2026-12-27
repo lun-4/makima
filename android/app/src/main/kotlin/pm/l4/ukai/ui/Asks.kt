@@ -53,7 +53,7 @@ import pm.l4.ukai.key
 private const val WIDER = "These also count for what is alike: after \"git log\", for every git command."
 
 private val LONGER = listOf(
-    PermissionChoice.AllowThread to "Allow in this thread",
+    PermissionChoice.AllowSession to "Allow in this thread",
     PermissionChoice.AllowProject to "Always allow in this project",
     PermissionChoice.AllowAlways to "Always allow",
     PermissionChoice.DenyProject to "Never allow in this project",

@@ -22,9 +22,10 @@ use std::{cmp::Ordering, collections::BTreeMap, mem};
 use makima_json::{Read, from_slice, from_str};
 use makima_protocol::rpc::LINE_END;
 
+use makima_client::Lines;
+
 use crate::{
     effect::Via,
-    lines::Lines,
     part::{Turn, json},
     stored::SignedEntry,
     values::{LinkId, StreamId},

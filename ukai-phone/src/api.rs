@@ -12,13 +12,13 @@ use serde_json::{from_str, json};
 use thiserror::Error;
 pub use ukai_core_host::{
     Action, ComposeAction, DialogAction, Key, NewThreadAction, PermissionChoice, QuestionId, Raw,
-    RevokeAction, SourceAnswer, ThreadAction, Time, View, Written,
+    RevokeAction, SessionAction as ThreadAction, SourceAnswer, Time, View, Written,
     view::{
         Agent, Answers, Ask, Attached, Choice, Contact, Copying, Dialog, DialogField, DialogKind,
         DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, Model, NewThread,
         Notice, Place, Placement, Project, ProjectCopy, Question, QuestionOption, Queued,
-        Revocation, Setup, StartQuestion, Status, Surface, ThinkingChoice, Thread, ThreadLink,
-        ThreadPart, ThreadState, ToolState, Waiting,
+        Revocation, SessionLink as ThreadLink, SessionPart as ThreadPart, Setup, StartQuestion,
+        Status, Surface, ThinkingChoice, Thread, ThreadState, ToolState, Waiting,
     },
 };
 use ukai_core_host::{Input, Screen, Start, fresh_seed};
@@ -395,7 +395,7 @@ pub enum ComposeAction {
 #[uniffi::remote(Enum)]
 pub enum PermissionChoice {
     AllowOnce,
-    AllowThread,
+    AllowSession,
     AllowProject,
     AllowAlways,
     Deny,

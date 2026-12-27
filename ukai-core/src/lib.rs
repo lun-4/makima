@@ -1,4 +1,5 @@
-//! What every client of ukai does, on the web and on a phone, without any I/O. A shell feeds
+//! What every client of ukai does, on the web and on a phone, without any I/O. What it does with one
+//! open thread is in `makima-client`. A shell feeds
 //! [`Core::handle`] with [`Input`]s and carries out the [`Effect`]s that come back. The same inputs
 //! at the same times always give the same effects.
 //!
@@ -21,12 +22,8 @@ mod connection;
 mod core;
 mod daemon;
 mod effect;
-#[path = "../../makima-client/src/field.rs"]
-mod field;
 mod input;
 mod known;
-#[path = "../../makima-client/src/lines.rs"]
-mod lines;
 mod network;
 mod new_thread;
 mod out;
@@ -37,7 +34,6 @@ mod questions;
 pub mod replay;
 mod revocation;
 mod stored;
-#[path = "../../makima-client/src/session.rs"]
 mod thread;
 mod ticket;
 mod time;
@@ -48,13 +44,13 @@ mod wire;
 pub use self::{
     action::{
         Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, RevokeAction,
-        SourceAnswer, ThreadAction, Written,
+        SessionAction, SourceAnswer, Written,
     },
     core::Core,
     effect::{Effect, Via},
     input::{Input, SEED_BYTES, Screen, Start},
     ticket::{Ticket, TicketError},
-    time::{Clock, Time},
-    values::{Key, LinkId, QuestionId, Raw, SaveId, StreamId},
+    values::{Key, LinkId, SaveId, StreamId},
     view::View,
 };
+pub use makima_client::{Clock, QuestionId, Raw, Time};

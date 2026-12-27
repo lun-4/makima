@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use makima_protocol::method::MESSAGE_LABEL;
 use serde::Serialize;
 
-use crate::{connection::Call, thread::journal::Journal, wire::Setting};
+use crate::{connection::Call, journal::Journal, wire::Setting};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Writer {

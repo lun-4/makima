@@ -7,16 +7,16 @@
 
 use std::collections::BTreeSet;
 
+use makima_client::{Call, Failure, Raw, Time};
+
 use crate::{
     action::RevokeAction,
-    connection::Call,
     known::Known,
     part::{Part, Turn, read},
     questions::Asker,
-    time::Time,
-    values::{AskId, Raw, StreamId},
+    values::{AskId, StreamId},
     view::{Fate, Revocation, View},
-    wire::{Failure, IMPACT_OF, Impact, REVOKE, RevocationOf},
+    wire::{IMPACT_OF, Impact, REVOKE, RevocationOf},
 };
 
 /// Before the id of a machine that came in through one that leaves.

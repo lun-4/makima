@@ -48,7 +48,7 @@ What is lost: plugin memory that is not in `makima.state`.
 
 ```
 makima-domain <- makima-protocol <- makima-client <- makima-ui <- ukai-tui
-json reader   <-------------------- makima-client <- ukai-core <- ukai-tui, page, phone
+makima-json    <-------------------- makima-client <- ukai-core <- ukai-tui, page, phone
 makima-storage  <- ukai-store    <- ukai-daemon
 ukai-tui, ukai-daemon <- ukai-cli <- the binary, which also has makima's commands
 ```
@@ -69,7 +69,7 @@ Each leaves everything green, and each is a commit or more.
 4. The interfaces between makima and ukai (`SessionsElsewhere`, the request of `/rc`), the feature `ukai` and its checks in CI. Done: `makima-lua/src/elsewhere.rs`, `src/ukai.rs`, `just plain`.
 5. `ukai-store`, `ukai-tui`, `ukai-cli` with the name `ukai`, and ukai's own directories. Done. `makima daemon` is `makima ukai daemon` now. The daemon does not start while `ukai.luau`, its plugins or the slots of the TUI are still in makima's directories, and says what to move.
 6. Everything that makes machines enrol again, in one update: the directories of step 5, a prefix in front of signed entries, and no `kept` in a revocation. Done, as version 3 of the peer protocol. A daemon with a directory from before writes its projects and own copies anew, with the stamps that they had, and forgets the other nodes.
-7. `makima-client`.
+7. `makima-client`. Done. A `Session` begins where a worker answers, and `ukai-core/src/thread/mod.rs` finds the way there. `ukai-json` is `makima-json` now, and the types of an open session say "session".
 8. Tests that play one session through both TUIs, then one screen, then makima's tabs on `makima-client`.
 
 A crate for starting workers (`makima-worker` in the review) is not needed once only the daemon starts them.

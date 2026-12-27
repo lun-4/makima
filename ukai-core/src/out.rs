@@ -1,10 +1,11 @@
 use std::mem;
 
+use makima_client::{Call, QuestionId, Raw};
+
 use crate::{
-    connection::Call,
     effect::{Effect, Via},
     questions::{Answered, Asked, Asker},
-    values::{AskId, LinkId, QuestionId, Raw, SaveId, StreamId},
+    values::{AskId, LinkId, SaveId, StreamId},
     view::Notice,
 };
 
@@ -105,16 +106,6 @@ impl Out {
             is_error,
             thread: None,
             is_kept: false,
-        });
-    }
-
-    /// Gives a text back that is nowhere else.
-    pub(crate) fn keep(&mut self, text: String) {
-        self.notices.push(Notice {
-            text,
-            is_error: true,
-            thread: None,
-            is_kept: true,
         });
     }
 

@@ -1,7 +1,7 @@
 //! What plugins show: windows, pickers, toasts, bars, hints, keymaps, the editor, and what they want
-//! of the screen around a thread. Each is a [`Surface`](crate::view::Surface) with a name of its
+//! of the screen around a session. Each is a [`Surface`](crate::view::Surface) with a name of its
 //! own, and what the user does with it comes as
-//! [`ThreadAction::Surface`](crate::ThreadAction::Surface).
+//! [`SessionAction::Surface`](crate::SessionAction::Surface).
 //!
 //! What only passes through stays [`Raw`](crate::Raw). For a screen that is not
 //! [rich](crate::Screen::is_rich), requests are refused and the rest is dropped.
@@ -59,18 +59,18 @@ use serde::Serialize;
 
 use crate::{
     action::Written,
+    asks::Reply,
+    buffer::Followed,
     connection::{Call, NOT_HERE},
     field::Writing,
-    input::Screen,
-    out::Out,
-    part::{json, read},
-    thread::{asks::Reply, buffer::Followed},
+    out::{Out, json, read},
+    session::Screen,
     time::Time,
     values::Raw,
-    view::{Field, Surface, ThreadPart},
+    view::{Field, SessionPart, Surface},
     wire::{
         Asker, Bars, CommandWants, CommandWish, Entries, Failure, HistoryEntry, Key, Keymap, Maybe,
-        Scope, Scoped, ScreenAct, SplashFrame, ThreadsAsk, Toast, Toasts, WindowChanged,
+        Scope, Scoped, ScreenAct, SessionsAsk, SplashFrame, Toast, Toasts, WindowChanged,
         WindowCommand, WindowOpened, WindowTold,
     },
 };
@@ -137,13 +137,13 @@ pub(crate) enum Todo {
         code: i64,
         message: String,
     },
-    /// A plugin wants something of threads.
+    /// A plugin wants something of sessions.
     Session {
         request: Raw,
-        asked: ThreadsAsk,
+        asked: SessionsAsk,
     },
-    /// Show the form for a new thread.
-    NewThread,
+    /// Show the form for a new session.
+    NewSession,
     /// Show the agent after or before the one on screen.
     Turn {
         is_next: bool,
@@ -995,7 +995,7 @@ impl Surfaces {
         let mut show = |wanted| self.todos.push(Todo::Dialog(wanted));
         match (kind.as_str(), menu.filter(|_| self.is_rich)) {
             (_, Some(menu)) => self.open_menu(menu, None, name.as_deref()),
-            ("reset_session", ..) => self.todos.push(Todo::NewThread),
+            ("reset_session", ..) => self.todos.push(Todo::NewSession),
             ("open_login_picker", ..) => show(Wanted::Login),
             ("open_mcp_picker", ..) => show(Wanted::Servers),
             ("theme_names", ..) => {
@@ -1022,7 +1022,7 @@ impl Surfaces {
 
     // What the user does
 
-    /// [`ThreadAction::Surface`](crate::ThreadAction::Surface), while `agent` is on screen.
+    /// [`SessionAction::Surface`](crate::SessionAction::Surface), while `agent` is on screen.
     pub(crate) fn event(
         &mut self,
         out: &mut Out,
@@ -1366,7 +1366,7 @@ impl Surfaces {
             || self.done.values().any(|done| done.late.is_some())
     }
 
-    /// The user leaves the thread. What was not saved is told, since nobody else has it.
+    /// The user leaves the session. What was not saved is told, since nobody else has it.
     pub(crate) fn left(&mut self, out: &mut Out) {
         if let Some(editor) = self.editor.take() {
             let mut unsaved = editor.earlier.clone();
@@ -1459,7 +1459,7 @@ impl Surfaces {
     }
 
     /// What changed, while `agent` is on screen.
-    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
+    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<SessionPart>) {
         if self.told_agent != agent {
             agent.clone_into(&mut self.told_agent);
             self.is_changed = true;
@@ -1479,7 +1479,7 @@ impl Surfaces {
             id: *id,
             state,
         });
-        parts.extend(changed.map(ThreadPart::Surface));
+        parts.extend(changed.map(SessionPart::Surface));
     }
 
     fn states(&self, agent: &str) -> BTreeMap<(String, u64), String> {
@@ -1590,7 +1590,6 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::replay::Replay;
 
     const SESSION: &str = "session";
     const AGENT: &str = "CiM7WjYTqWDzhkpJRaNin";
@@ -1623,7 +1622,7 @@ mod tests {
                 is_rich,
                 themes: vec![THEME.to_owned()],
                 own_menus: vec!["set_theme".to_owned(), "search".to_owned()],
-                ..Replay::start("").screen
+                appearance: Raw::default(),
             };
             let mut surfaces = Surfaces::new(SESSION, &screen);
             surfaces.ready();
@@ -1673,7 +1672,7 @@ mod tests {
             let mut parts = Vec::new();
             self.surfaces.show(&self.agent, &mut parts);
             for part in parts {
-                let ThreadPart::Surface(Surface { name, id, state }) = part else {
+                let SessionPart::Surface(Surface { name, id, state }) = part else {
                     panic!("{part:?}");
                 };
                 match state {
@@ -2289,7 +2288,7 @@ mod tests {
     }
 
     #[test]
-    fn bars_show_what_is_for_this_thread_and_its_agent() {
+    fn bars_show_what_is_for_this_session_and_its_agent() {
         let entry = |handle, scope| BarEntry {
             handle,
             plugin: "mine".to_owned(),
@@ -2522,7 +2521,7 @@ mod tests {
     }
 
     #[test_case(FrontendRequest::OpenTasks, Some(json!({})), Some(TASKS) ; "a_menu")]
-    #[test_case(FrontendRequest::ResetSession, Some(json!({})), None ; "a_new_thread")]
+    #[test_case(FrontendRequest::ResetSession, Some(json!({})), None ; "a_new_session")]
     #[test_case(FrontendRequest::ThemeNames, Some(json!({ "names": [THEME] })), None ; "themes")]
     #[test_case(FrontendRequest::SetTheme { name: THEME.to_owned() }, Some(json!({})), Some("set_theme") ; "a_menu_of_the_screen")]
     #[test_case(FrontendRequest::Reload, None, None ; "something_else")]
@@ -2532,14 +2531,14 @@ mod tests {
         menu: Option<&str>,
     ) {
         let mut worker = Worker::new(true);
-        let is_new_thread = request == FrontendRequest::ResetSession;
+        let is_new_session = request == FrontendRequest::ResetSession;
         let params = FrontendParams {
             session_id: SESSION.to_owned(),
             request,
         };
         let request = worker.asks(COMMANDS_FRONTEND, &params);
         let todos = worker.todos();
-        assert_eq!(todos.contains(&Todo::NewThread), is_new_thread);
+        assert_eq!(todos.contains(&Todo::NewSession), is_new_session);
         let is_answered = match (todos.last(), &answer) {
             (Some(Todo::Reply(reply)), Some(answer)) => {
                 reply.request == request && reply.result == json(answer)

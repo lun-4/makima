@@ -84,7 +84,10 @@ const CORE_SOURCES: &[&str] = &[
     "ukai-core/src/effect.rs",
     "ukai-core/src/view.rs",
     "ukai-core/src/values.rs",
-    "ukai-core/src/time.rs",
+    "makima-client/src/action.rs",
+    "makima-client/src/view.rs",
+    "makima-client/src/values.rs",
+    "makima-client/src/time.rs",
 ];
 const CORE: &[&str] = &["Start", "Input", "Effect"];
 const RAW_BY_HAND: &str = r#"/** JSON in the shape of the protocol that it comes from. */

@@ -10,7 +10,7 @@ type Of<Kind extends string> = Extract<Ask, Record<Kind, unknown>>[Kind];
 
 const CHOICES: Record<Extract<PermissionChoice, string>, [label: string, look: string]> = {
   allow_once: ["Allow", "good"],
-  allow_thread: ["For this thread", ""],
+  allow_session: ["For this thread", ""],
   allow_project: ["Always in this project", ""],
   allow_always: ["Always", ""],
   deny: ["Deny", "bad"],

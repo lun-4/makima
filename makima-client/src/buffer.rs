@@ -5,7 +5,7 @@ use makima_json::from_str;
 use serde::Serialize;
 
 use crate::{
-    part::json,
+    out::json,
     values::Raw,
     wire::{Buffer, BufferUpdate, Splice},
 };

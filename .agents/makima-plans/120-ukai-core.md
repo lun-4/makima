@@ -160,7 +160,7 @@ Other rules from there: read a message once, from its bytes, into the type it ha
 
 ## 4. What plugins show
 
-Windows, pickers, toasts, bars, hints, keymaps, the editor and requests like "where is the view scrolled to" are one concept: `Surface { name, id, state }`, and back `ThreadAction::Surface { name, id, event }`. State and event are JSON in the shape of `makima-protocol`. The core does what is logic in them: it applies diffs to windows, keeps the order of edits and the text that was not saved, matches a pressed key, and answers the worker once. A new kind of surface is a new name. No type changes, no line of Kotlin, and a client that does not know a name leaves it out.
+Windows, pickers, toasts, bars, hints, keymaps, the editor and requests like "where is the view scrolled to" are one concept: `Surface { name, id, state }`, and back `SessionAction::Surface { name, id, event }`. State and event are JSON in the shape of `makima-protocol`. The core does what is logic in them: it applies diffs to windows, keeps the order of edits and the text that was not saved, matches a pressed key, and answers the worker once. A new kind of surface is a new name. No type changes, no line of Kotlin, and a client that does not know a name leaves it out.
 
 A screen with `is_rich: false` gets none. The core refuses pickers and editors for it, so that plugins hear of it. When Android learns to draw one, it says `is_rich`, or that flag becomes a list of names.
 

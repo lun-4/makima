@@ -12,14 +12,14 @@ use crate::{
 const BLANK: char = ' ';
 
 /// What may be meant by what is typed.
-pub(crate) struct Candidate {
-    pub(crate) shown: Choice,
+pub struct Candidate {
+    pub shown: Choice,
     /// Takes the place of what is typed. A blank at its end takes the place of one that follows.
-    pub(crate) insert: String,
+    pub insert: String,
 }
 
 #[derive(Default)]
-pub(crate) struct Writing {
+pub struct Writing {
     field: Field,
     /// The byte where what the candidates are for begins. It ends at the caret.
     from: usize,
@@ -27,24 +27,27 @@ pub(crate) struct Writing {
 }
 
 impl Writing {
-    pub(crate) fn field(&self) -> &Field {
+    #[must_use]
+    pub fn field(&self) -> &Field {
         &self.field
     }
 
     /// In bytes.
-    pub(crate) fn caret(&self) -> usize {
+    #[must_use]
+    pub fn caret(&self) -> usize {
         let Field { text, caret, .. } = &self.field;
         let letter = text.char_indices().nth(*caret as usize);
         letter.map_or(text.len(), |(at, _)| at)
     }
 
     /// What is before the caret.
-    pub(crate) fn before(&self) -> &str {
+    #[must_use]
+    pub fn before(&self) -> &str {
         &self.field.text[..self.caret()]
     }
 
     /// Whether it counts.
-    pub(crate) fn write(&mut self, written: Written) -> bool {
+    pub fn write(&mut self, written: Written) -> bool {
         let Written {
             revision,
             text,
@@ -63,7 +66,7 @@ impl Writing {
     }
 
     /// The core writes. `caret` is in bytes.
-    pub(crate) fn change(&mut self, text: String, caret: usize) {
+    pub fn change(&mut self, text: String, caret: usize) {
         let before = text[..caret].chars().count();
         self.candidates.clear();
         self.field = Field {
@@ -74,18 +77,19 @@ impl Writing {
     }
 
     /// Until the text changes.
-    pub(crate) fn offer(&mut self, from: usize, candidates: Vec<Candidate>) {
+    pub fn offer(&mut self, from: usize, candidates: Vec<Candidate>) {
         self.from = from;
         self.candidates = candidates;
     }
 
-    pub(crate) fn choices(&self) -> Vec<Choice> {
+    #[must_use]
+    pub fn choices(&self) -> Vec<Choice> {
         let candidates = self.candidates.iter();
         candidates.map(|it| it.shown.clone()).collect()
     }
 
     /// Whether there was such a choice.
-    pub(crate) fn take(&mut self, choice: u32) -> bool {
+    pub fn take(&mut self, choice: u32) -> bool {
         let Some(Candidate { insert, .. }) = self.candidates.get(choice as usize) else {
             return false;
         };

@@ -1,0 +1,414 @@
+//! What there is to see of a session. It has only plain types, so that every shell can translate them:
+//! numbers, texts, lists, and enums with named fields. What comes from the protocol and only a rich
+//! [`Screen`](crate::Screen) draws is [`Raw`].
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{action::PermissionChoice, time::Time, values::Raw};
+
+/// How long something has to be on screen before the user can mean an answer to it.
+pub const MOMENT: Duration = Duration::from_millis(450);
+
+/// A field that the core may write into. The screen replaces what it has only when `revision` is
+/// another one.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Field {
+    pub revision: u32,
+    pub text: String,
+    /// As in [`Written::caret`](crate::Written::caret).
+    pub caret: u32,
+}
+
+/// Something that may be meant by what is typed: a command, a file, a project or a machine.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Choice {
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answers {
+    #[default]
+    Taken,
+    /// It came up just now. The next key or tap may have been meant for something else.
+    Early,
+    /// The user writes a message. A screen on which both need the keys shows the message.
+    Writing,
+}
+
+/// A part of a session that is open. All of them are of the agent on screen.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPart {
+    Link(SessionLink),
+    Title(String),
+    /// Every agent that said something, the main one first.
+    Agents {
+        agents: Vec<Agent>,
+        shown: Option<String>,
+    },
+    /// The conversation has `total` items, and these are the ones from `at` on. All others stay as
+    /// they are, except those past the end. At first only the newest are told, and the ones before
+    /// after [`SessionAction::Earlier`](crate::SessionAction::Earlier).
+    Items {
+        total: u32,
+        at: u32,
+        items: Vec<Item>,
+    },
+    Live(Live),
+    /// Everything that a call shows. Only while somebody
+    /// [looks](crate::SessionAction::Look).
+    Body {
+        call: String,
+        text: String,
+        /// The same in the shape of `makima_protocol::buffer::BufferSnapshot`, for a rich screen.
+        styled: Option<Raw>,
+    },
+    /// Everything that waits for an answer, the oldest first.
+    Asks(Vec<Ask>),
+    /// Whether an answer to the first of them, or to a plan that came up by itself, counts by now.
+    Answers(Answers),
+    Status(Status),
+    Waiting(Waiting),
+    Draft(Draft),
+    Setup(Setup),
+    /// What the core itself has open, if anything.
+    Dialog(Option<Dialog>),
+    /// Something that a plugin shows. Only for a rich screen.
+    Surface(Surface),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLink {
+    Opening,
+    Ready,
+    /// Its folder is gone, so nothing can be sent.
+    ReadOnly,
+    /// It is tried again without the user. What was shown stays.
+    Lost {
+        since: Time,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Item {
+    User {
+        text: String,
+        /// How many. [`SessionAction::Picture`](crate::SessionAction::Picture) gets one.
+        pictures: u32,
+    },
+    Agent {
+        text: String,
+        /// What a plugin calls who wrote it.
+        writer: Option<String>,
+    },
+    Thinking {
+        text: String,
+        writer: Option<String>,
+    },
+    Note {
+        text: String,
+        is_error: bool,
+    },
+    Tool {
+        call: String,
+        name: String,
+        header: String,
+        state: ToolState,
+        /// The last lines of what it printed so far, and the first ones once it is done.
+        lines: Vec<String>,
+        /// Only of calls that ended while the session was open.
+        duration_ms: Option<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolState {
+    Running,
+    Done,
+    Failed,
+}
+
+/// What the agent writes now.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Live {
+    /// What was there is void. Otherwise `text` and `thinking` go behind it.
+    pub is_anew: bool,
+    pub text: String,
+    pub thinking: String,
+    pub writer: Option<String>,
+    /// The names of calls that it writes.
+    pub coming: Vec<String>,
+    /// The provider failed, and is asked again.
+    pub retry: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ask {
+    Permission {
+        id: String,
+        /// The agent that asks, unless it is the main one.
+        from: Option<String>,
+        tool: String,
+        /// What it wants to run, each command or path by itself. One can have
+        /// several lines.
+        scopes: Vec<String>,
+        choices: Vec<PermissionChoice>,
+    },
+    Question {
+        id: String,
+        from: Option<String>,
+        questions: Vec<Question>,
+    },
+    /// The user has to do something elsewhere, and then says so with
+    /// [`SessionAction::Done`](crate::SessionAction::Done), or gives up with
+    /// [`SessionAction::StopAsker`](crate::SessionAction::StopAsker).
+    Other {
+        id: String,
+        from: Option<String>,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Question {
+    /// In Markdown.
+    pub text: String,
+    pub takes_many: bool,
+    pub options: Vec<QuestionOption>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Status {
+    pub is_working: bool,
+    /// Why the last turn came to nothing.
+    pub failure: Option<String>,
+}
+
+/// What the agent does not have yet.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Waiting {
+    /// Messages on their way to the machine.
+    pub sending: Vec<String>,
+    /// In the order they go in.
+    pub queued: Vec<Queued>,
+    /// The rows moved just now, so a click may be meant for the one that was there before. What is
+    /// done with a pointer counts again once this is over.
+    pub is_moving: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Queued {
+    /// As the worker writes it, in JSON.
+    pub id: String,
+    pub text: String,
+    pub pictures: u32,
+    /// When it goes in, if the machine says so.
+    pub goes_in: Option<String>,
+}
+
+/// What is written and not sent.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Draft {
+    pub field: Field,
+    pub choices: Vec<Choice>,
+    pub pictures: Vec<Attached>,
+    /// It goes out once every picture is read.
+    pub is_held: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Attached {
+    /// From [`ComposeAction::Attach`](crate::ComposeAction::Attach), or a new one above all of
+    /// those for a picture that came back with its message.
+    /// [`SessionAction::Attachment`](crate::SessionAction::Attachment) gets it.
+    pub id: u32,
+    pub name: String,
+    pub is_read: bool,
+}
+
+/// How the agent is set up, and what else it can be. The shapes are those of `makima_protocol`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Setup {
+    /// An `AgentConfig`.
+    pub config: Option<Raw>,
+    pub allows_everything: bool,
+    /// Of the model that it has, and the one that is chosen.
+    pub thinking: Vec<ThinkingChoice>,
+    /// A list of `ModeInfo`.
+    pub modes: Raw,
+    /// A list of `ModelEntry`.
+    pub models: Raw,
+    /// What the user chose for a tier, as a list of `TierAssignment`.
+    pub tiers: Raw,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ThinkingChoice {
+    /// For a `ModelSelection`: a word, or a budget in tokens.
+    pub setting: Raw,
+    /// Says too what the model gets, if that is something else.
+    pub label: String,
+    pub is_chosen: bool,
+}
+
+/// Something that the user reads, writes or chooses, one step after the other: a prompt to go back
+/// to, a plan, a login. A client that draws all fields that are there can show each of them, also
+/// those of a kind that is new to it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Dialog {
+    /// Another one for each step, so that nothing is done in a step that the user did not see.
+    /// [`DialogAction`](crate::DialogAction) is for this one.
+    pub id: u32,
+    pub kind: DialogKind,
+    pub title: String,
+    /// In Markdown. It may still grow while the dialog [waits](Self::is_waiting).
+    pub text: String,
+    /// To be opened in a browser, once.
+    pub url: Option<String>,
+    pub field: Option<DialogField>,
+    pub options: Vec<DialogOption>,
+    /// For the machine. It can be closed meanwhile.
+    pub is_waiting: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogKind {
+    Rewind,
+    Plan,
+    /// The model that implements the plan.
+    Model,
+    Login,
+    /// MCP servers, which are switched on and off.
+    Servers,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DialogField {
+    pub prompt: String,
+    /// What is in it at first.
+    pub text: String,
+    /// Not to be seen while it is typed.
+    pub is_secret: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DialogOption {
+    pub label: String,
+    pub detail: Option<String>,
+    /// Options of the same one follow each other.
+    pub section: Option<String>,
+    /// For what is switched on and off. The dialog stays open then.
+    pub is_on: Option<bool>,
+}
+
+/// Something that a plugin shows. A client that does not know its name leaves it out.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Surface {
+    pub name: String,
+    /// Tells it from others of the same name.
+    pub id: u64,
+    /// Absent once it is gone.
+    pub state: Option<Raw>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{from_str, to_string};
+
+    use super::*;
+
+    #[test]
+    fn what_a_session_shows_comes_out_of_json_as_it_went_in() {
+        let raw = |text: &str| from_str::<Raw>(text).unwrap();
+        let styled = || Some(raw(r#"{"version":1,"lines":[{"spans":[]}]}"#));
+        let text = String::new;
+        let parts = [
+            SessionPart::Link(SessionLink::Lost {
+                since: Time(1),
+                reason: text(),
+            }),
+            SessionPart::Items {
+                total: 2,
+                at: 1,
+                items: vec![Item::Tool {
+                    call: text(),
+                    name: text(),
+                    header: text(),
+                    state: ToolState::Failed,
+                    lines: vec![text()],
+                    duration_ms: None,
+                }],
+            },
+            SessionPart::Live(Live::default()),
+            SessionPart::Body {
+                call: text(),
+                text: text(),
+                styled: styled(),
+            },
+            SessionPart::Asks(vec![Ask::Permission {
+                id: text(),
+                from: None,
+                tool: text(),
+                scopes: vec![text()],
+                choices: vec![PermissionChoice::DenyWithGuidance { guidance: text() }],
+            }]),
+            SessionPart::Answers(Answers::Early),
+            SessionPart::Status(Status::default()),
+            SessionPart::Waiting(Waiting::default()),
+            SessionPart::Draft(Draft::default()),
+            SessionPart::Setup(Setup {
+                config: styled(),
+                ..Setup::default()
+            }),
+            SessionPart::Dialog(Some(Dialog {
+                id: 1,
+                kind: DialogKind::Login,
+                title: text(),
+                text: text(),
+                url: None,
+                field: Some(DialogField {
+                    prompt: text(),
+                    text: text(),
+                    is_secret: true,
+                }),
+                options: vec![DialogOption {
+                    label: text(),
+                    detail: None,
+                    section: None,
+                    is_on: Some(false),
+                }],
+                is_waiting: false,
+            })),
+            SessionPart::Surface(Surface {
+                name: text(),
+                id: 1,
+                state: None,
+            }),
+        ];
+        for part in parts {
+            assert_eq!(from_str(&to_string(&part).unwrap()).ok(), Some(part));
+        }
+    }
+}

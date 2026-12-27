@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+use makima_client::{QuestionId, Raw, Time};
+
 use crate::{
-    time::Time,
-    values::{Key, LinkId, QuestionId, Raw, SaveId, StreamId},
+    values::{Key, LinkId, SaveId, StreamId},
     view::View,
 };
 

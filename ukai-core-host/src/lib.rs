@@ -15,8 +15,8 @@ use std::{
 use thiserror::Error;
 pub use ukai_core::{
     Action, ComposeAction, DialogAction, Effect, Input, Key, LinkId, NewThreadAction,
-    PermissionChoice, QuestionId, Raw, RevokeAction, SEED_BYTES, SaveId, Screen, SourceAnswer,
-    Start, StreamId, ThreadAction, Time, Via, View, Written, view,
+    PermissionChoice, QuestionId, Raw, RevokeAction, SEED_BYTES, SaveId, Screen, SessionAction,
+    SourceAnswer, Start, StreamId, Time, Via, View, Written, view,
 };
 use ukai_core::{Clock, Core, Ticket};
 

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Item, Project, Queued, ThreadAction } from "../generated/core.ts";
+import type { Item, Project, Queued, SessionAction } from "../generated/core.ts";
 import type { BufferSnapshot, BuiltinAction, ConfigureChange, KeyEvent, ListPicker } from "../generated/makima.ts";
 import { pictureOf } from "../pictures.ts";
 import type { Shell } from "../shell.ts";
@@ -20,7 +20,7 @@ const NEAR_END = 80;
 const SHOWN_LINES = 12;
 const SHOWN_CHARS = 4000;
 
-type Tell = (act: ThreadAction) => void;
+type Tell = (act: SessionAction) => void;
 /** The thread on screen, and how to do something in it. */
 export type Here = { id: string; thread: Followed; tell: Tell };
 type Of<Kind extends string> = Extract<Item, Record<Kind, unknown>>[Kind];
@@ -634,7 +634,7 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
   const info = useView(({ threads }) => threads.find((other) => other.id === id));
   const project = useView(({ projects }) => projects.find((other) => other.id === info?.project)?.name);
   const [own, setOwn] = useState<BuiltinAction>();
-  const tell = useCallback((act: ThreadAction) => shell.tell(id, act), [shell, id]);
+  const tell = useCallback((act: SessionAction) => shell.tell(id, act), [shell, id]);
   const here = { id, thread, tell };
   useEffect(() => {
     shell.act({ open: { thread: id } });

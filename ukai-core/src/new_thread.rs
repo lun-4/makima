@@ -24,22 +24,21 @@ use std::{collections::BTreeMap, mem};
 
 use ukai_protocol::{CONFIRM_CODE, Message, NewThread as Wanted, PRIMARY_OFFLINE_CODE, mentions};
 
+use makima_client::{Call, Candidate, Failure, Raw, Time, Writing};
+
 use crate::{
     action::{NewThreadAction, SourceAnswer},
-    connection::Call,
-    field::{Candidate, Writing},
     known::Known,
     part::{Part, Turn, read},
     questions::{Asker, Topic},
     stored::Drafts,
-    time::Time,
-    values::{AskId, Raw, StreamId},
+    values::{AskId, StreamId},
     view::{
         Choice, MachineChoice, Model, NewThread, Place, Placement, ProjectCopy, StartQuestion, View,
     },
     wire::{
-        CopyInfo, CopyPlan, Failure, LIST_MODELS, ModelInfo, ModelsOf, PLAN_COPY, PlanOf, ROUTE,
-        Route, RouteOf, START, StartOf, Started, WILL_COPY,
+        CopyInfo, CopyPlan, LIST_MODELS, ModelInfo, ModelsOf, PLAN_COPY, PlanOf, ROUTE, Route,
+        RouteOf, START, StartOf, Started, WILL_COPY,
     },
 };
 

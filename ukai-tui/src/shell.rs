@@ -23,7 +23,7 @@ use makima_storage::{StateDir, StorageError, atomic_write_owner_only, now_millis
 use smol::net::TcpStream;
 use smol::{Task, Timer, block_on};
 use ukai_client::{ClientError, dirs, find};
-use ukai_core_host::view::{Notice, ThreadPart};
+use ukai_core_host::view::{Notice, SessionPart};
 use ukai_core_host::{
     Action, Effect, Ended, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId, Time,
     Via, fresh_seed,
@@ -87,7 +87,7 @@ pub(super) enum Happened {
     /// Of a thread that is open.
     Part {
         thread: String,
-        part: Box<ThreadPart>,
+        part: Box<SessionPart>,
     },
     Answer {
         question: QuestionId,
@@ -773,7 +773,7 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
     use ukai_core_host::view::Contact;
-    use ukai_core_host::{ComposeAction, NewThreadAction, ThreadAction, Written};
+    use ukai_core_host::{ComposeAction, NewThreadAction, SessionAction, Written};
 
     use super::*;
 
@@ -849,7 +849,7 @@ mod tests {
             text: THREAD.to_owned(),
             caret: 0,
         });
-        let act = ThreadAction::Compose(write);
+        let act = SessionAction::Compose(write);
         other.act(Action::Thread { thread, act });
         one.close();
         other.close();
@@ -873,7 +873,7 @@ mod tests {
             text: text.to_owned(),
             caret: 0,
         });
-        let act = ThreadAction::Compose(write);
+        let act = SessionAction::Compose(write);
         shell.act(Action::Thread { thread, act });
     }
 

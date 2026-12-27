@@ -1,5 +1,5 @@
-//! What plugins read of any thread: the messages as the model gets them, and what all of it cost. It
-//! is put together from the records that the daemon reads out, since the [`Journal`] of a thread on
+//! What plugins read of any session: the messages as the model gets them, and what all of it cost. It
+//! is put together from the records that the daemon reads out, since the [`Journal`] of a session on
 //! screen keeps only what is shown.
 //!
 //! [`Journal`]: super::journal::Journal
@@ -10,8 +10,7 @@ use makima_json::from_str;
 use serde::Serialize;
 
 use crate::{
-    out::Out,
-    part::json,
+    out::{Out, json},
     values::Raw,
     wire::{Maybe, ModelSpent, TokensUsed, Told, cost_of},
 };
@@ -66,7 +65,7 @@ impl Messages {
 }
 
 #[derive(Default)]
-pub(crate) struct Transcript {
+pub struct Transcript {
     root: Option<String>,
     is_root_sure: bool,
     title: Option<String>,
@@ -121,17 +120,17 @@ impl Spent {
 
 impl Transcript {
     /// A record as the daemon reads it out, in their order.
-    pub(crate) fn read(&mut self, out: &mut Out, record: &str) {
+    pub fn read(&mut self, out: &mut Out, record: &str) {
         self.take(out, Maybe(from_str(record).ok()));
     }
 
-    /// Absent until the thread has one of its own.
-    pub(crate) fn title(&self) -> Option<&str> {
+    /// Absent until the session has one of its own.
+    pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
 
     /// The newest `last` messages of the main agent, or all, the oldest first. In JSON.
-    pub(crate) fn messages(&self, last: Option<u64>) -> String {
+    pub fn messages(&self, last: Option<u64>) -> String {
         let most = last.map_or(usize::MAX, |last| {
             usize::try_from(last).unwrap_or(usize::MAX)
         });
@@ -140,7 +139,7 @@ impl Transcript {
     }
 
     /// Of all agents, in JSON, in the shape of `usage` in `makima.session.read`.
-    pub(crate) fn usage(&self) -> String {
+    pub fn usage(&self) -> String {
         let models = self.models.iter().map(|spent| ModelUsage {
             provider: spent.provider.clone(),
             id: spent.id.clone(),

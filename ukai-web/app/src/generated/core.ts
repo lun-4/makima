@@ -34,15 +34,13 @@ export type Action =
   | { resize: { width: number; height: number } }
   | { open: { thread: string } }
   | { leave: { thread: string } }
-  | { thread: { thread: string; act: ThreadAction } };
+  | { thread: { thread: string; act: SessionAction } };
 
 export type RevokeAction =
   | { open: { machine: string } }
   | { choose: { key: string; is_kept: boolean } }
   | "confirm"
   | "close";
-
-export type Written = { revision: number; text: string; caret: number };
 
 export type NewThreadAction =
   | { open: { project: string | null } }
@@ -60,58 +58,6 @@ export type SourceAnswer =
   | "no"
   | "copy"
   | { from: { machine: string } };
-
-export type ThreadAction =
-  | "earlier"
-  | { agent: { agent: string | null } }
-  | { look: { call: string; is_seen: boolean } }
-  | { click: { call: string; line: number | null } }
-  | { picture: { question: QuestionId; item: number; picture: number } }
-  | { attachment: { question: QuestionId; id: number } }
-  | { compose: ComposeAction }
-  | "stop"
-  | "escape"
-  | { stop_asker: { ask: string } }
-  | "background"
-  | { delete_queued: { id: string } }
-  | { edit_queued: { id: string } }
-  | { permit: { ask: string; choice: PermissionChoice } }
-  | { answer: { ask: string; answers: Array<Array<string>> | null } }
-  | { done: { ask: string } }
-  | { configure: Raw }
-  | "rewind"
-  | "plan"
-  | "edit_plan"
-  | { dialog: { id: number; act: DialogAction } }
-  | { tier: { model: string; tier: string; is_assigned: boolean } }
-  | { surface: { name: string; id: number; event: Raw } };
-
-export type DialogAction =
-  | { choose: { option: number } }
-  | { write: { text: string } }
-  | "close";
-
-export type PermissionChoice =
-  | "allow_once"
-  | "allow_thread"
-  | "allow_project"
-  | "allow_always"
-  | "deny"
-  | { deny_with_guidance: { guidance: string } }
-  | "deny_project"
-  | "deny_always";
-
-export type ComposeAction =
-  | { write: Written }
-  | { take: { choice: number } }
-  | { highlight: { choice: number } }
-  | { recall: { is_older: boolean } }
-  | { attach: { id: number; name: string; media_type: string; bytes: number } }
-  | { attached: { id: number; data: string } }
-  | { unreadable: { id: number; reason: string } }
-  | { detach: { id: number } }
-  | "send"
-  | "unhold";
 
 export type Via =
   | "daemon"
@@ -140,7 +86,7 @@ export type View =
   | { warning: string | null }
   | { revocation: Revocation | null }
   | { new_thread: NewThread | null }
-  | { thread: { thread: string; part: ThreadPart } }
+  | { thread: { thread: string; part: SessionPart } }
   | { notice: Notice }
   | { go: Place };
 
@@ -181,10 +127,6 @@ export type ThreadState =
   | "waits_for_answer"
   | { failed: { reason: string } };
 
-export type Field = { revision: number; text: string; caret: number };
-
-export type Choice = { label: string; detail: string };
-
 export type NewThread = { field: Field; choices: Array<Choice>; project: string | null; machine: string | null; is_machine_chosen: boolean; machines: Array<MachineChoice>; model: string | null; models: Array<Model> | null; warnings: Array<string>; problem: string | null; is_starting: boolean; question: StartQuestion | null };
 
 export type MachineChoice = { machine: string; name: string; placement: Placement };
@@ -202,13 +144,79 @@ export type StartQuestion =
   | { copy: { from: string; files: number; bytes: number; warnings: Array<string>; question: string | null } }
   | { choose_source: { reason: string; copies: Array<ProjectCopy> } };
 
+export type LinkId = number;
+
+export type StreamId = number;
+
+export type SaveId = number;
+
+export type Key = Array<number>;
+
+export type Written = { revision: number; text: string; caret: number };
+
+export type SessionAction =
+  | "earlier"
+  | { agent: { agent: string | null } }
+  | { look: { call: string; is_seen: boolean } }
+  | { click: { call: string; line: number | null } }
+  | { picture: { question: QuestionId; item: number; picture: number } }
+  | { attachment: { question: QuestionId; id: number } }
+  | { compose: ComposeAction }
+  | "stop"
+  | "escape"
+  | { stop_asker: { ask: string } }
+  | "background"
+  | { delete_queued: { id: string } }
+  | { edit_queued: { id: string } }
+  | { permit: { ask: string; choice: PermissionChoice } }
+  | { answer: { ask: string; answers: Array<Array<string>> | null } }
+  | { done: { ask: string } }
+  | { configure: Raw }
+  | "rewind"
+  | "plan"
+  | "edit_plan"
+  | { dialog: { id: number; act: DialogAction } }
+  | { tier: { model: string; tier: string; is_assigned: boolean } }
+  | { surface: { name: string; id: number; event: Raw } };
+
+export type DialogAction =
+  | { choose: { option: number } }
+  | { write: { text: string } }
+  | "close";
+
+export type PermissionChoice =
+  | "allow_once"
+  | "allow_session"
+  | "allow_project"
+  | "allow_always"
+  | "deny"
+  | { deny_with_guidance: { guidance: string } }
+  | "deny_project"
+  | "deny_always";
+
+export type ComposeAction =
+  | { write: Written }
+  | { take: { choice: number } }
+  | { highlight: { choice: number } }
+  | { recall: { is_older: boolean } }
+  | { attach: { id: number; name: string; media_type: string; bytes: number } }
+  | { attached: { id: number; data: string } }
+  | { unreadable: { id: number; reason: string } }
+  | { detach: { id: number } }
+  | "send"
+  | "unhold";
+
+export type Field = { revision: number; text: string; caret: number };
+
+export type Choice = { label: string; detail: string };
+
 export type Answers =
   | "taken"
   | "early"
   | "writing";
 
-export type ThreadPart =
-  | { link: ThreadLink }
+export type SessionPart =
+  | { link: SessionLink }
   | { title: string }
   | { agents: { agents: Array<Agent>; shown: string | null } }
   | { items: { total: number; at: number; items: Array<Item> } }
@@ -223,7 +231,7 @@ export type ThreadPart =
   | { dialog: Dialog | null }
   | { surface: Surface };
 
-export type ThreadLink =
+export type SessionLink =
   | "opening"
   | "ready"
   | "read_only"
@@ -283,14 +291,6 @@ export type DialogOption = { label: string; detail: string | null; section: stri
 
 export type Surface = { name: string; id: number; state: Raw | null };
 
-export type LinkId = number;
-
-export type StreamId = number;
-
-export type SaveId = number;
-
 export type QuestionId = number;
-
-export type Key = Array<number>;
 
 export type Time = number;

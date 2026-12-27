@@ -1,2 +1,56 @@
-//! What a client does with one open session, without any I/O. The files beside this one are still
-//! compiled into `ukai-core`, which had them before.
+//! What a client does with one open session: following its journal, live text, calls, asks, dialogs,
+//! sending, the queue, drafts, and what plugins show. Without any I/O, and the same calls at the
+//! same times always give the same result.
+//!
+//! A [`Session`] begins where a worker answers. Whoever holds it brings the bytes there and back, and
+//! after each call carries out the [`Effect`]s that [`Out`] has, in their order.
+//!
+//! - [`Session::connected`] once lines reach a worker, [`Session::hear`] with each line of it, and
+//!   [`Session::lost`] when the connection is gone. How to get another one is not known here.
+//! - [`Session::look_up`] after everything that happened, [`Session::late`] once
+//!   [`Session::deadline`] is there, and [`Session::show`] for what is to be drawn.
+//! - Where drafts are kept is up to the holder: [`Composer::take_draft`] says what changed.
+
+mod action;
+mod asks;
+mod attention;
+mod buffer;
+mod calls;
+mod commands;
+mod composer;
+mod connection;
+mod dialogs;
+mod field;
+mod items;
+mod journal;
+mod lines;
+mod live;
+mod out;
+mod queue;
+mod session;
+mod setup;
+mod surfaces;
+mod time;
+mod transcript;
+mod values;
+pub mod view;
+mod wire;
+mod writers;
+
+#[cfg(test)]
+#[path = "../tests/journal/journals.rs"]
+mod journals;
+
+pub use self::{
+    action::{ComposeAction, DialogAction, PermissionChoice, SessionAction, Written},
+    composer::{BETWEEN, Composer, MAY_HAVE_ARRIVED},
+    connection::{Call, Connection, Heard, NOT_HERE, Question, refusal_of_unknown},
+    field::{Candidate, Writing},
+    lines::Lines,
+    out::{Effect, Go, Notice, Out, Reply, decode},
+    session::{Around, Cells, NOT_CONNECTED, Screen, Session, Turn},
+    time::{Clock, Time},
+    transcript::Transcript,
+    values::{QuestionId, Raw},
+    wire::{Failure, SessionsAsk},
+};

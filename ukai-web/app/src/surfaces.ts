@@ -1,8 +1,8 @@
 // What the core passes on in the shape of the worker's protocol: what plugins show in a thread, what
 // the user does with it, and the setup of an agent. The names are those of the table at the top of
-// `ukai-core/src/thread/surfaces.rs`. Every cast is here.
+// `makima-client/src/surfaces.rs`. Every cast is here.
 
-import type { Field, ThreadAction, Written } from "./generated/core.ts";
+import type { Field, SessionAction, Written } from "./generated/core.ts";
 import type {
   AgentConfig,
   BarEntry,
@@ -93,6 +93,6 @@ export function setupOf({ setup }: Followed) {
   };
 }
 
-export function touch<Name extends keyof Events>(name: Name, id: number, event: Events[Name]): ThreadAction {
+export function touch<Name extends keyof Events>(name: Name, id: number, event: Events[Name]): SessionAction {
   return { surface: { name, id, event } };
 }
