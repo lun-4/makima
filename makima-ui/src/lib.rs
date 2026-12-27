@@ -34,13 +34,13 @@ mod trust_card;
 mod ukai;
 pub use trust_card::ask_trust;
 pub use ukai::{
-    DaemonThread, LocalDaemon, Said, UkaiParams, format_size, invitation_help, qr_lines, run_ukai,
-    transcript, web_look,
+    DaemonThread, LocalDaemon, RunFlags, Said, UkaiParams, format_size, invitation_help, qr_lines,
+    run_ukai, transcript, web_look,
 };
 mod update;
 mod workers;
 pub mod wrap;
-pub use workers::{Launcher, TabWorker, WorkerProcess, WorkerSetup};
+pub use workers::{Launcher, TabWorker, WorkerSetup};
 
 mod agent;
 mod event_loop;
@@ -83,7 +83,7 @@ pub enum RunOutcome {
         session: Option<(MakimaId, String)>,
         code: i32,
     },
-    /// Every tab goes on in a worker that started anew.
+    /// Every tab goes on in a session host that started anew.
     Reload(Reloaded),
 }
 

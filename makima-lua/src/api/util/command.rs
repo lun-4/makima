@@ -8,7 +8,7 @@ use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArg
 use makima_domain::id::MakimaId;
 use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::hello::ClientId;
-use makima_protocol::session::{Handover, SessionNotify, StorageState};
+use makima_protocol::session::{SessionNotify, StorageState};
 use makima_protocol::ui::Asker;
 use makima_storage::store::HistoryEntry;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
@@ -516,6 +516,11 @@ pub enum SessionRequest {
         id: String,
         title: String,
     },
+    /// Without a daemon that has the session yet: hands it over, or calls that
+    /// off.
+    HandOver {
+        stops_jobs: bool,
+    },
     Notify(SessionNotify),
 }
 
@@ -656,13 +661,6 @@ pub enum UiAction {
     },
     /// From the worker's session host to its client.
     Storage(StorageState),
-    /// From the worker's session host to its client.
-    Handover(Handover),
-    /// Hands the worker's session to the daemon, or calls that off. The worker
-    /// does this by itself.
-    ToggleHandover {
-        reply_tx: flume::Sender<Result<(), String>>,
-    },
     /// From the worker's session host to its client.
     WorkerNotice(WorkerNotice),
     /// What a frontend gets for an [`Self::OpenEditor`]: a local copy of the

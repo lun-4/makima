@@ -57,7 +57,7 @@ use crate::{
     projects::{self, ProjectError},
     starting::Starter,
     state::{Now, State, StateError},
-    threads::{AdoptionError, ThreadError, Threads, WorkerOptions},
+    threads::{NotTaken, ThreadError, Threads, WorkerOptions},
     web::{self, Logins},
 };
 
@@ -153,7 +153,7 @@ enum RequestError {
     #[error(transparent)]
     Thread(#[from] ThreadError),
     #[error(transparent)]
-    Adoption(#[from] AdoptionError),
+    NotTaken(#[from] NotTaken),
     #[error(transparent)]
     State(#[from] StateError),
     #[error("{0}")]
@@ -173,9 +173,7 @@ impl From<RequestError> for RpcError {
         match error {
             RequestError::Copy(error) => error.into(),
             RequestError::Fleet(error) => error,
-            RequestError::Adoption(AdoptionError::Refused(error)) => {
-                Failure::NotAdopted.into_error(error.to_string())
-            }
+            RequestError::NotTaken(error) => Failure::NotTaken.into_error(error.to_string()),
             error => Self::new(FAILED_CODE, error.to_string()),
         }
     }
@@ -1055,8 +1053,10 @@ async fn perform(
             let models = Errand::Models { refresh };
             ask::ListModels::written(fleet.ask(&machine, models).await?)
         }
-        Request::OfferThread { session } => ask::OfferThread::written(threads.offer(&session)?),
-        Request::AdoptThread { thread } => ask::AdoptThread::written(threads.adopt(*thread).await?),
+        Request::MayTakeThread { session } => {
+            ask::MayTakeThread::written(threads.may_take(&session)?)
+        }
+        Request::TakeThread { thread } => ask::TakeThread::written(threads.take(*thread).await?),
         Request::LogInBrowser {} => {
             let address = shared.web.as_ref();
             let address = address.map_err(|error| RequestError::Web(Arc::clone(error)))?;
@@ -1115,8 +1115,7 @@ mod tests {
     use ukai_protocol::{Hello, StartedThread};
 
     use super::{
-        AdoptionError, Clients, KEPT_PUSHES, Push, RequestError, RpcError, ThreadError,
-        let_device_in,
+        Clients, KEPT_PUSHES, NotTaken, Push, RequestError, RpcError, ThreadError, let_device_in,
     };
 
     fn push(title: &str, thread: &str) -> Push {
@@ -1189,11 +1188,11 @@ mod tests {
         assert!(events[0].contains("thread 1\""));
     }
 
-    /// Only this code gives a worker its session back.
+    /// Only this code says for sure that the daemon does not have the session.
     #[test]
-    fn a_refused_adoption_is_written_as_it_always_was() {
-        let refused = AdoptionError::Refused(ThreadError::Unknown("s".to_owned()));
-        let error = RpcError::from(RequestError::Adoption(refused));
+    fn a_session_that_was_not_taken_is_told_by_its_code() {
+        let refused = NotTaken::from(ThreadError::Unknown("s".to_owned()));
+        let error = RpcError::from(RequestError::NotTaken(refused));
         assert_eq!(
             serde_json::to_string(&error).unwrap(),
             r#"{"code":-32003,"message":"no thread s"}"#

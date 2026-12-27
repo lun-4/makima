@@ -48,8 +48,8 @@ pub(super) fn apply_config_theme(theme: Option<&str>, warnings: &mut Vec<String>
     });
 }
 
-/// The notices of the workers so far. Each worker reads the same configuration,
-/// so what one said the others say too.
+/// The notices of the workers so far. One that starts later reads the same
+/// configuration, so it says the same again.
 #[derive(Default)]
 pub(super) struct ShownNotices(HashSet<String>);
 
@@ -76,12 +76,13 @@ impl ShownNotices {
     }
 }
 
-/// Opens the sessions this client starts with, all at once, each in its worker.
-/// When one fails, the workers release the others once this client is gone. A
+/// Opens the sessions this client starts with, all at once. When one fails, the
+/// others are released once this client is gone. A
 /// reload goes on with those that it can open, for each of which there was a
 /// tab, and fails only without any.
 pub(super) fn open_runtimes(
-    tabs: Vec<(OpenSession, TabCtx)>,
+    ctx: &TabCtx,
+    tabs: Vec<OpenSession>,
     reloads: bool,
 ) -> Result<Vec<Result<SessionRuntime, String>>> {
     let reason = if reloads {
@@ -91,7 +92,7 @@ pub(super) fn open_runtimes(
     };
     let opening: Vec<_> = tabs
         .into_iter()
-        .map(|(session, ctx)| {
+        .map(|session| {
             smol::spawn(ctx.open(OpenParams {
                 session,
                 reason,

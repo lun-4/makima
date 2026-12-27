@@ -4,14 +4,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
-use color_eyre::eyre::eyre;
+use color_eyre::eyre::{Report, bail, eyre};
 
 use futures::future::join_all;
 use futures_lite::future::or;
 use makima_agent::AgentEvent;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_config::env::ClientEnv;
-use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, reopen};
 use makima_lua::{AskNews, OpenSession, ToastEvent};
@@ -38,6 +37,7 @@ mod actions;
 mod approval;
 mod commands;
 mod config;
+mod handoff;
 mod input;
 mod lifecycle;
 mod lock;
@@ -55,11 +55,12 @@ mod wake;
 use actions::WakeOperation;
 use approval::PendingPlanApproval;
 use config::{SessionOpKind, dispatch_configure, dispatch_yolo};
+use handoff::{Handoff, TOO_LATE};
 use input::{assign_session_focus, prepare_terminal_handoff};
 use lifecycle::{NewTab, Opening};
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
 use runtime::{Place, RuntimeTarget, SessionRuntime, tick_session};
-use spawn::{Greeting, StartWorker, TabCtx};
+use spawn::{Greeting, OwnWorker, StartWorker, TabCtx};
 use startup::ShownNotices;
 use toast_timers::ToastTimers;
 use views::PublishedViews;
@@ -81,8 +82,9 @@ const NO_TABS_ERR: &str = "event loop needs at least one session";
 const DAEMON_KEEPS_WORKER: &str =
     "the ukai daemon runs a session of this makima; close that tab before you reload";
 const RELOAD_FAILED: &str = "Reload failed, so everything goes on as it was";
-const RELOADING: &str = "Reloading: the new session workers start";
-const LAUNCH_PANICKED: &str = "starting the session worker failed unexpectedly";
+const RELOADING: &str = "Reloading: the plugins start anew";
+const LAUNCH_PANICKED: &str = "starting the plugins failed unexpectedly";
+const NO_HOST_ERR: &str = "a reload needs a new session host";
 
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
@@ -125,19 +127,20 @@ impl StartupSessions {
     pub(crate) fn env(&self) -> ClientEnv {
         match self {
             Self::New(worker) | Self::Resume(worker, _) => worker.setup.env.clone(),
-            Self::Reload(Reloaded { tabs, .. }) => tabs
-                .first()
-                .map(|(_, ctx, _)| ctx.env.clone())
+            Self::Reload(Reloaded { host, .. }) => host
+                .as_ref()
+                .map(|host| host.0.env.clone())
                 .unwrap_or_default(),
         }
     }
 }
 
-/// The tabs of a loop that ended to reload, each with what it showed last and
-/// its new worker.
+/// What the tabs of a loop that ended to reload showed last, and the new host
+/// for them.
 #[derive(Default)]
 pub struct Reloaded {
-    tabs: Vec<(Arc<SessionJournalSnapshot>, TabCtx, Greeting)>,
+    host: Option<Box<(TabCtx, Greeting)>>,
+    tabs: Vec<Arc<SessionJournalSnapshot>>,
     focused: usize,
 }
 
@@ -154,9 +157,12 @@ pub struct EventLoopParams {
     pub stop: StopRequest,
 }
 
-/// What the loop starts with, once its workers are connected.
+/// What the loop starts with.
 struct Start {
-    tabs: Vec<(OpenSession, TabCtx, Greeting)>,
+    /// For all of {tabs}.
+    ctx: TabCtx,
+    greeting: Greeting,
+    tabs: Vec<OpenSession>,
     focused: usize,
     reloads: bool,
     start_worker: StartWorker,
@@ -167,8 +173,10 @@ struct Start {
     stop: StopRequest,
 }
 
-impl From<EventLoopParams> for Start {
-    fn from(params: EventLoopParams) -> Self {
+impl TryFrom<EventLoopParams> for Start {
+    type Error = Report;
+
+    fn try_from(params: EventLoopParams) -> Result<Self> {
         let EventLoopParams {
             sessions,
             launcher,
@@ -179,26 +187,27 @@ impl From<EventLoopParams> for Start {
             stop,
         } = params;
         let reloads = matches!(sessions, StartupSessions::Reload(_));
-        let one = |session, worker| {
-            let (ctx, greeting) = TabCtx::new(worker);
-            (vec![(session, ctx, greeting)], 0)
-        };
-        let (tabs, focused) = match sessions {
-            StartupSessions::New(worker) => one(
-                OpenSession::New {
+        let ((ctx, greeting), tabs, focused) = match sessions {
+            StartupSessions::New(worker) => {
+                let session = OpenSession::New {
                     model: None,
                     id: None,
-                },
-                worker,
-            ),
-            StartupSessions::Resume(worker, session) => one(session, worker),
-            StartupSessions::Reload(Reloaded { tabs, focused }) => {
-                let tabs = tabs.into_iter();
-                let tabs = tabs.map(|(shown, ctx, greeting)| (reopen(&shown), ctx, greeting));
-                (tabs.collect(), focused)
+                };
+                (TabCtx::new(worker), vec![session], 0)
+            }
+            StartupSessions::Resume(worker, session) => (TabCtx::new(worker), vec![session], 0),
+            StartupSessions::Reload(Reloaded {
+                host,
+                tabs,
+                focused,
+            }) => {
+                let tabs = tabs.iter().map(|shown| reopen(shown)).collect();
+                (*host.ok_or_else(|| eyre!(NO_HOST_ERR))?, tabs, focused)
             }
         };
-        Self {
+        Ok(Self {
+            ctx,
+            greeting,
             tabs,
             focused,
             reloads,
@@ -208,7 +217,7 @@ impl From<EventLoopParams> for Start {
             exit_on_done,
             session_picker,
             stop,
-        }
+        })
     }
 }
 
@@ -224,7 +233,7 @@ pub(crate) struct EventLoop<'t> {
     drawn_question: Option<((MakimaId, QuestionId), Instant)>,
     terminal_focused: bool,
     notifier: Option<terminal::TerminalNotifier>,
-    start_worker: StartWorker,
+    own: OwnWorker,
     /// See [`EventLoopParams::daemon`].
     daemon: Option<LocalDaemon>,
     /// Of the one worker that a test gives all its tabs.
@@ -240,16 +249,10 @@ pub(crate) struct EventLoop<'t> {
     views: PublishedViews,
     shown_notices: ShownNotices,
     reloaded: Reloaded,
-    /// The workers that a reload waits for.
-    starting: Option<Starting>,
+    /// The host that a reload waits for.
+    starting: Option<flume::Receiver<Result<(TabCtx, Greeting), String>>>,
     /// When the user, who wants to leave, waits no longer for what was sent.
     leaving_by: Option<Instant>,
-}
-
-/// New workers for a reload, in the order of the tabs they are for.
-struct Starting {
-    ids: Vec<MakimaId>,
-    started: flume::Receiver<Result<Vec<(TabCtx, Greeting)>, String>>,
 }
 
 /// How a reload stands.
@@ -260,29 +263,9 @@ enum Reload {
     Refused,
 }
 
-/// Starts a worker for each of {models}, all at once and off the calling
-/// thread, which draws.
-fn start_workers(
-    start: StartWorker,
-    models: Vec<ModelId>,
-) -> flume::Receiver<Result<Vec<(TabCtx, Greeting)>, String>> {
-    let (reply, started) = flume::bounded(1);
-    let starting = models.into_iter().map(move |model| {
-        let start = Arc::clone(&start);
-        smol::unblock(move || start(Some(model)))
-    });
-    let starting = join_all(starting);
-    smol::spawn(async move {
-        let started = starting.await;
-        let _ = reply.send(started.into_iter().collect());
-    })
-    .detach();
-    started
-}
-
 impl<'t> EventLoop<'t> {
     pub(crate) fn new(terminal: &'t mut DefaultTerminal, params: EventLoopParams) -> Result<Self> {
-        Self::new_with(terminal, params.into(), InputReader::spawn)
+        Self::new_with(terminal, params.try_into()?, InputReader::spawn)
     }
 
     fn new_with(
@@ -291,6 +274,8 @@ impl<'t> EventLoop<'t> {
         input: impl FnOnce() -> InputReader,
     ) -> Result<Self> {
         let Start {
+            ctx,
+            mut greeting,
             tabs,
             focused,
             reloads,
@@ -302,38 +287,28 @@ impl<'t> EventLoop<'t> {
             stop,
         } = start;
         let focused = focused.min(tabs.len().saturating_sub(1));
-        let (_, ctx, _) = tabs.get(focused).ok_or_else(|| eyre!(NO_TABS_ERR))?;
+        if tabs.is_empty() {
+            bail!(NO_TABS_ERR);
+        }
         startup::apply_config_theme(ctx.ui_config.theme.as_deref(), &mut warnings);
         let notifier = terminal::TerminalNotifier::new(ctx.ui_config.notifications);
 
-        let (tabs, greetings): (Vec<_>, Vec<_>) = tabs
-            .into_iter()
-            .map(|(session, ctx, greeting)| ((session, ctx), greeting))
-            .unzip();
-        let opened = startup::open_runtimes(tabs, reloads)?;
+        let own = (!ctx.worker.state().is_daemons).then(|| ctx.clone());
+        let opened = startup::open_runtimes(&ctx, tabs, reloads)?;
         let lost_before = opened.iter().take(focused).filter(|tab| tab.is_err());
         let focused = focused - lost_before.count();
         let mut runtimes = Vec::with_capacity(opened.len());
-        let mut kept_greetings = Vec::with_capacity(opened.len());
-        for (opened, greeting) in opened.into_iter().zip(greetings) {
+        for opened in opened {
             match opened {
-                Ok(runtime) => {
-                    runtimes.push(runtime);
-                    kept_greetings.push(greeting);
-                }
+                Ok(runtime) => runtimes.push(runtime),
                 Err(refusal) => warnings.push(format!("{TAB_LOST}: {refusal}")),
             }
         }
         let focused = focused.min(runtimes.len().saturating_sub(1));
         let mut shown_notices = ShownNotices::default();
         runtimes[focused].app.exit_on_done = exit_on_done;
-        for (index, (runtime, mut greeting)) in runtimes.iter_mut().zip(kept_greetings).enumerate()
-        {
-            if index == focused {
-                greeting.warnings.append(&mut warnings);
-            }
-            shown_notices.greet(runtime, greeting);
-        }
+        greeting.warnings.append(&mut warnings);
+        shown_notices.greet(&mut runtimes[focused], greeting);
 
         let mut event_loop = Self {
             stop,
@@ -344,7 +319,7 @@ impl<'t> EventLoop<'t> {
                 terminal,
                 runtimes,
                 notifier,
-                start_worker,
+                OwnWorker::new(start_worker, own),
                 input(),
                 shown_notices,
             )
@@ -357,7 +332,7 @@ impl<'t> EventLoop<'t> {
         terminal: &'t mut DefaultTerminal,
         sessions: Vec<SessionRuntime>,
         notifier: Option<terminal::TerminalNotifier>,
-        start_worker: StartWorker,
+        own: OwnWorker,
         input: InputReader,
         shown_notices: ShownNotices,
     ) -> Self {
@@ -371,7 +346,7 @@ impl<'t> EventLoop<'t> {
             drawn_question: None,
             terminal_focused: false,
             notifier,
-            start_worker,
+            own,
             daemon: None,
             #[cfg(test)]
             ctx: sessions[0].ctx.clone(),
@@ -550,28 +525,29 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Goes on with a reload that {asked} wants: starts a new worker for every
-    /// tab, off the loop, and tells once they are there. A config or plugin that
-    /// does not load leaves the running ones alone, and the user hears why.
+    /// Goes on with a reload that {asked} wants: starts a new host for the tabs,
+    /// off the loop, and tells once it is there. A config or plugin that does not
+    /// load leaves the running one alone, and the user hears why.
     fn follow_reload(&mut self, asked: usize) -> Reload {
         if self.sessions.iter().any(SessionRuntime::is_kept_by_daemon) {
             return self.refuse_reload(asked, DAEMON_KEEPS_WORKER.to_owned());
         }
-        let ids: Vec<_> = self.sessions.iter().map(SessionRuntime::id).collect();
-        // A tab may have come or gone meanwhile.
-        let starting = self.starting.take().filter(|starting| starting.ids == ids);
-        let Some(starting) = starting else {
-            let models: Vec<_> = self
-                .sessions
-                .iter()
-                .map(|runtime| runtime.app.root_config().model.id.clone())
-                .collect();
-            let started = start_workers(Arc::clone(&self.start_worker), models);
-            self.starting = Some(Starting { ids, started });
+        let mut handoffs = self.sessions.iter().filter_map(|tab| tab.handoff.as_ref());
+        if handoffs.any(Handoff::is_going) {
+            return self.refuse_reload(asked, TOO_LATE.to_owned());
+        }
+        let Some(starting) = self.starting.take() else {
+            let (start, fallback) = (Arc::clone(&self.own.start), self.focused_model());
+            let (reply, started) = flume::bounded(1);
+            smol::unblock(move || {
+                let _ = reply.send(start(Some(fallback)));
+            })
+            .detach();
+            self.starting = Some(started);
             self.sessions[asked].app.notify(Notice::info(RELOADING));
             return Reload::Starting;
         };
-        let started = match starting.started.try_recv() {
+        let started = match starting.try_recv() {
             Err(flume::TryRecvError::Empty) => {
                 self.starting = Some(starting);
                 return Reload::Starting;
@@ -580,14 +556,11 @@ impl<'t> EventLoop<'t> {
             Ok(started) => started,
         };
         match started {
-            Ok(workers) => {
+            Ok(host) => {
+                // The tabs follow once the sessions are over.
                 self.reloaded = Reloaded {
-                    tabs: self
-                        .sessions
-                        .iter()
-                        .zip(workers)
-                        .map(|(tab, (ctx, greeting))| (tab.app.session_projection(), ctx, greeting))
-                        .collect(),
+                    host: Some(Box::new(host)),
+                    tabs: Vec::new(),
                     focused: self.focused,
                 };
                 Reload::Ready
@@ -597,7 +570,7 @@ impl<'t> EventLoop<'t> {
     }
 
     /// The tab that wants to leave. A quit goes before a reload, which may wait
-    /// a long time for its workers.
+    /// a long time for its host.
     fn leaving(&self) -> Option<usize> {
         let wants = |reloads: bool| {
             self.sessions.iter().position(|rt| {
@@ -610,7 +583,7 @@ impl<'t> EventLoop<'t> {
         wants(false).or_else(|| wants(true))
     }
 
-    /// Lets the new workers go when nobody waits for them any more, as when a turn
+    /// Lets the new host go when nobody waits for it any more, as when a turn
     /// began meanwhile: the next reload is for what the config says then.
     fn forget_reload(&mut self) {
         let mut tabs = self.sessions.iter();
@@ -641,10 +614,13 @@ impl<'t> EventLoop<'t> {
     /// What a plugin in any tab says to everybody shows in the focused one.
     fn share_toasts(&mut self) -> Dirty {
         let mut others = Vec::new();
-        for (index, runtime) in self.sessions.iter().enumerate() {
-            if index == self.focused {
+        let mut heard = vec![&self.sessions[self.focused].ctx.worker];
+        for runtime in &self.sessions {
+            let worker = &runtime.ctx.worker;
+            if heard.iter().any(|heard| heard.is_same(worker)) {
                 continue;
             }
+            heard.push(worker);
             for entry in runtime.app.global_toasts() {
                 others.push(OtherToast {
                     tab: runtime.id().to_string(),
@@ -734,6 +710,7 @@ impl<'t> EventLoop<'t> {
                 kind,
                 result,
             } => self.handle_session_op(runtime, kind, result),
+            InternalEvent::Handoff(news) => self.go_on_handing_over(news),
             InternalEvent::StorageFlash(message) => {
                 self.focused_app().notify(Notice::error(message))
             }
@@ -921,8 +898,6 @@ impl<'t> EventLoop<'t> {
             );
             ended.await.map_err(|error| {
                 warn!(title, %error, "a session may not be saved");
-                // One that is stuck gets no further time.
-                ctx.worker.end_by(Instant::now());
                 format!("{title:?} may not be saved: {error}")
             })
         })));
@@ -944,7 +919,6 @@ impl<'t> EventLoop<'t> {
             unsaved.extend(result.unsaved);
             deleted.extend(result.deleted);
             if result.kept {
-                ctx.worker.release();
                 focused_kept |= ctx.worker.is_same(focused);
                 kept.push(title.clone());
             }
@@ -956,9 +930,7 @@ impl<'t> EventLoop<'t> {
             rt.app.refresh_session_projection();
             tabs.push(rt.app.session_projection());
         }
-        for (reloaded, shown) in self.reloaded.tabs.iter_mut().zip(&tabs) {
-            reloaded.0 = Arc::clone(shown);
-        }
+        self.reloaded.tabs.clone_from(&tabs);
         for (title, ctx) in &workers {
             if !ctx.lua_event_handle.settle_saves(deadline) {
                 warn!(title, "recent models and input history may not be saved");

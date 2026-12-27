@@ -6,7 +6,7 @@
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs, io,
+    fs, io, mem,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -19,8 +19,6 @@ use event_listener::{Event, EventListener};
 use futures_lite::FutureExt;
 use makima_domain::{LockExt, ModelId, id::MakimaId};
 use makima_protocol::{
-    hello::WorkerToken,
-    launch::Listening,
     method::MODELS_CATALOG,
     model::ModelEntry,
     session::{
@@ -40,7 +38,7 @@ use smol::{
 };
 use thiserror::Error;
 use ukai_plugins::contracts::Happening;
-use ukai_protocol::{Ask, OfferedThread, Takeover};
+use ukai_protocol::{Ask, FirstRun, GivenThread};
 
 use crate::{
     activity::{Activity, Attached, CutOff},
@@ -61,11 +59,8 @@ pub const MODELS_LIFETIME: Duration = Duration::from_secs(60);
 const LONGEST_RETRY: Duration = Duration::from_secs(10 * 60);
 /// A turn that a crash cut off goes on by itself, unless another crash was less than this ago.
 pub const RECOVERY_PAUSE: Duration = Duration::from_secs(60 * 60);
-/// How long an adoption waits for whoever starts or stops a worker of the thread. With the look at
-/// the projects (`projects::LOOK_LIMIT`) and the time to
-/// connect, that is shorter than the worker waits for the answer: it leaves then, and a refusal
-/// would leave the session to nobody.
-const ADOPTION_GATE_LIMIT: Duration = Duration::from_secs(3);
+/// How long whoever gives a session waits for the end or start of a worker that the thread has.
+const TAKING_GATE_LIMIT: Duration = Duration::from_secs(3);
 /// On top of [`WorkerOptions::patience`], for workers that stop.
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(10);
 /// For those that are killed. A folder that does not answer may hold up whoever would do it.
@@ -131,15 +126,10 @@ impl ThreadError {
     }
 }
 
-/// Why the daemon did not take a session over.
+/// Why the daemon does not have a session that somebody gave it.
 #[derive(Debug, Error)]
-pub(crate) enum AdoptionError {
-    /// It knows nothing of the session.
-    #[error(transparent)]
-    Refused(ThreadError),
-    #[error("the session may be the daemon's, but that was not recorded: {0}")]
-    Unrecorded(StateError),
-}
+#[error(transparent)]
+pub(crate) struct NotTaken(#[from] ThreadError);
 
 /// How the daemon starts its workers.
 pub struct WorkerOptions {
@@ -422,6 +412,7 @@ impl Threads {
                 Some(&id.to_string()),
                 project.as_deref(),
                 &[],
+                None,
                 Arc::clone(&activity),
             )
             .await?;
@@ -567,42 +558,31 @@ impl Threads {
         Ok((socket, attached))
     }
 
-    /// Where a worker that the daemon would take over saves from then on.
-    pub(crate) fn offer(&self, session_id: &str) -> Result<Takeover, ThreadError> {
-        let running = self
-            .find(session_id)
-            .is_ok_and(|thread| thread.running().is_some());
-        if running {
+    /// Whether [`Self::take`] would try.
+    pub(crate) fn may_take(&self, session_id: &str) -> Result<(), ThreadError> {
+        let is_running = |thread: Arc<Thread>| thread.running().is_some();
+        if self.find(session_id).is_ok_and(is_running) {
             return Err(ThreadError::RunsAlready);
         }
         if self.0.closing.load(Ordering::Acquire) {
             return Err(ThreadError::ShuttingDown);
         }
-        let Endpoint { url, token } = &self.0.workers.store;
-        Ok(Takeover {
-            store_url: url.clone(),
-            store_token: token.clone(),
-        })
+        Ok(())
     }
 
-    /// Takes a session over with the worker that a makima runs it in. After
-    /// [`AdoptionError::Refused`] it never was ours. After any other end the worker leaves, unless
-    /// it hears that this went well.
-    pub(crate) async fn adopt(&self, offered: OfferedThread) -> Result<(), AdoptionError> {
-        halt_at("adopting");
-        let OfferedThread {
+    /// Opens a session that whoever had it released. After an error it is not ours, and nothing of
+    /// it is on record that was not before.
+    pub(crate) async fn take(&self, given: GivenThread) -> Result<(), NotTaken> {
+        halt_at("taking");
+        let GivenThread {
             session,
             cwd,
-            pid,
-            port,
-            token,
-            lease_token,
-            lease_pid,
             flags,
-        } = offered;
+            first,
+        } = given;
         let project = projects::around(&self.0.state, Path::new(&cwd))
             .await
-            .map_err(|error| AdoptionError::Refused(error.into()))?;
+            .map_err(ThreadError::from)?;
         let owned = OwnedSession {
             session_id: session.clone(),
             project,
@@ -624,78 +604,54 @@ impl Threads {
                 }
             }
         };
-        let forget = || {
+        let gate = async { Some(thread.hold().await) }.or(async {
+            Timer::after(TAKING_GATE_LIMIT).await;
+            None
+        });
+        // `shut_down` waits for the gate of every thread that is known when it begins.
+        let gate = gate.await;
+        let refusal = match (&gate, thread.running()) {
+            (None, _) => Some(ThreadError::Busy),
+            (_, Some(_)) => Some(ThreadError::RunsAlready),
+            _ if self.0.closing.load(Ordering::Acquire) => Some(ThreadError::ShuttingDown),
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
             if is_new {
                 self.0.threads.lock_unpoisoned().remove(&session);
             }
-        };
-        let gate = async { Some(thread.gate.lock_arc().await) }.or(async {
-            Timer::after(ADOPTION_GATE_LIMIT).await;
-            None
-        });
-        let Some(gate) = gate.await else {
-            forget();
-            return Err(AdoptionError::Refused(ThreadError::Busy));
-        };
-        // `shut_down` waits for the gate of every thread that is known when it begins.
-        if self.0.closing.load(Ordering::Acquire) {
-            forget();
-            return Err(AdoptionError::Refused(ThreadError::ShuttingDown));
-        }
-        if thread.running().is_some() {
-            return Err(AdoptionError::Refused(ThreadError::RunsAlready));
+            return Err(refusal.into());
         }
         // Of an earlier worker.
         thread.activity.take_cut_off();
-        let listening = Listening {
-            port,
-            token: WorkerToken(token),
-            needs_login: false,
+        let before = mem::replace(&mut *thread.owned.lock_unpoisoned(), owned.clone());
+        let started = async {
+            // On record first, so that a daemon that dies knows of what its worker did.
+            self.store(owned).await?;
+            halt_at("recorded");
+            self.start_worker(&thread, Wish::GoOn, Some(&first)).await
         };
-        let activity = Arc::clone(&thread.activity);
-        let worker = match Worker::adopt(pid, listening, self.0.workers.patience, activity).await {
-            Ok(worker) => Arc::new(worker),
-            Err(error) => {
-                forget();
-                return Err(AdoptionError::Refused(error.into()));
+        let Err(error) = started.await else {
+            halt_at("opened");
+            return Ok(());
+        };
+        tracing::warn!(%error, session, "a session was not taken");
+        if is_new {
+            self.0.threads.lock_unpoisoned().remove(&session);
+            let state = Arc::clone(&self.0.state);
+            let disowned = smol::unblock(move || state.disown_session(&session)).await;
+            if let Err(error) = disowned {
+                tracing::error!(%error, "a session that was not taken stays on record");
             }
-        };
-        halt_at("connected");
-        let owned = OwnedSession {
-            lease: Some(LeaseToken {
-                session_id: session.clone(),
-                token: lease_token,
-                pid: lease_pid,
-            }),
-            ..owned
-        };
-        // On disk before the worker hears that it is ours, so that a daemon that dies finds it.
-        if let Err(error) = self.store(owned.clone()).await {
-            worker.hang_up();
-            forget();
-            return Err(AdoptionError::Unrecorded(error));
+        } else {
+            *thread.owned.lock_unpoisoned() = before.clone();
+            *thread.failure.lock_unpoisoned() = None;
+            if let Err(error) = self.store(before).await {
+                tracing::error!(%error, "a session that was not taken stays on record");
+            }
         }
-        halt_at("stored");
-        *thread.owned.lock_unpoisoned() = owned;
-        *thread.failure.lock_unpoisoned() = None;
-        *thread.worker.lock_unpoisoned() = Some(Arc::clone(&worker));
-        thread.activity.touch();
         self.0.changed.notify(usize::MAX);
-        let threads = self.clone();
-        // The worker answers nothing about the session before it hears of this, so the rest comes
-        // after the answer. Nobody stops or uses the thread meanwhile.
-        smol::spawn(async move {
-            let Err(error) = worker.follow(&session).await else {
-                return;
-            };
-            tracing::warn!(%error, session, "an adopted worker left, continuing in another one");
-            // Also one that hangs, or it would be taken for the one that goes on.
-            worker.stop().await;
-            drop(gate);
-            threads.go_on(&thread).await;
-        })
-        .detach();
-        Ok(())
+        Err(error.into())
     }
 
     /// The models of this machine's providers, listed again when `refresh` asks for it, somebody
@@ -743,7 +699,9 @@ impl Threads {
     /// Asks a worker that is there for nothing else.
     async fn list_models(&self) -> Result<Vec<ModelEntry>, ThreadError> {
         let cwd = &self.0.workers.state;
-        let worker = self.launch(cwd, None, None, &[], self.activity()).await?;
+        let worker = self
+            .launch(cwd, None, None, &[], None, self.activity())
+            .await?;
         let listed = if worker.needs_login {
             Err(ThreadError::NoProvider(self.machine()))
         } else {
@@ -854,6 +812,7 @@ impl Threads {
         session_id: Option<&str>,
         project: Option<&str>,
         flags: &[String],
+        first: Option<&FirstRun>,
         activity: Arc<Activity>,
     ) -> Result<Worker, ThreadError> {
         if self.0.closing.load(Ordering::Acquire) {
@@ -864,14 +823,23 @@ impl Threads {
         }
         let workers = &self.0.workers;
         let plugins = &self.0.plugins;
-        let request = launch_request(workers, cwd, session_id, project, flags)?;
+        let once = first.map_or(&[][..], |first| &first.flags);
+        let flags = [flags, once].concat();
+        let request = launch_request(workers, cwd, session_id, project, &flags)?;
         let Served { entry, value: spec } = plugins
             .launch_spec(&request)
             .await
             .map_err(ThreadError::Spawner)?;
         check(&spec, &request, &plugins.allowed_launchers())
             .map_err(|error| ThreadError::Spec { entry, error })?;
-        Ok(Worker::launch(&spec, &workers.store.token, workers.patience, activity).await?)
+        Ok(Worker::launch(
+            &spec,
+            first.map(|first| &first.env),
+            &workers.store.token,
+            workers.patience,
+            activity,
+        )
+        .await?)
     }
 
     /// The thread's worker, started if there is none. The start keeps the gate and goes on to its
@@ -891,7 +859,7 @@ impl Threads {
         let (threads, thread, gate) = (self.clone(), Arc::clone(thread), Arc::clone(gate));
         smol::spawn(async move {
             let _gate = gate;
-            let _ = done.send(threads.start_worker(&thread, wish).await);
+            let _ = done.send(threads.start_worker(&thread, wish, None).await);
         })
         .detach();
         started
@@ -900,20 +868,30 @@ impl Threads {
             .unwrap_or(Err(WorkerError::Gone.into()))
     }
 
-    async fn start_worker(&self, thread: &Thread, wish: Wish) -> Result<Arc<Worker>, ThreadError> {
+    async fn start_worker(
+        &self,
+        thread: &Thread,
+        wish: Wish,
+        first: Option<&FirstRun>,
+    ) -> Result<Arc<Worker>, ThreadError> {
         // One that lost its connection may still be on its way out.
         let last = thread.worker.lock_unpoisoned().take();
         if let Some(last) = last {
             last.stop().await;
         }
         self.count_crash(thread, wish == Wish::Look).await;
-        let resumed = self.resume(thread, wish).await;
+        let resumed = self.resume(thread, wish, first).await;
         *thread.failure.lock_unpoisoned() = resumed.as_ref().err().map(ToString::to_string);
         self.0.changed.notify(usize::MAX);
         resumed
     }
 
-    async fn resume(&self, thread: &Thread, wish: Wish) -> Result<Arc<Worker>, ThreadError> {
+    async fn resume(
+        &self,
+        thread: &Thread,
+        wish: Wish,
+        first: Option<&FirstRun>,
+    ) -> Result<Arc<Worker>, ThreadError> {
         let mut owned = thread.owned.lock_unpoisoned().clone();
         let is_over = owned.is_stopped || owned.is_given_up;
         let rests = owned.is_given_up && wish == Wish::Look;
@@ -933,6 +911,7 @@ impl Threads {
                 Some(&session_id),
                 owned.project.as_deref(),
                 &owned.flags,
+                first,
                 activity,
             )
             .await?;
@@ -1275,7 +1254,7 @@ fn launch_request(
     let argv = [workers.program.as_os_str(), store.as_ref()]
         .into_iter()
         .chain(flags.iter().map(OsStr::new))
-        .chain(["worker", "--owned"].map(OsStr::new))
+        .chain([OsStr::new("worker")])
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
     let mut mounts = workers.mounts.clone();

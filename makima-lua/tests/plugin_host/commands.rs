@@ -196,7 +196,7 @@ fn bundled_commands_project_complete_metadata() {
             (
                 "/rc".into(),
                 "Hand this session to the ukai daemon, or call that off while it waits".into(),
-                None,
+                Some("[stop]".into()),
                 true
             ),
             (

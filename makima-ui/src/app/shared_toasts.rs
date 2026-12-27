@@ -1,5 +1,6 @@
-//! Global toasts of the other tabs. Each tab has a worker of its own, and a plugin
-//! that says something to everybody means the tab on screen.
+//! Global toasts of the other workers: makima's own sessions have one together, and
+//! a session of the daemon has its own. A plugin that says something to everybody
+//! means the tab on screen.
 
 use std::collections::HashMap;
 use std::sync::Arc;

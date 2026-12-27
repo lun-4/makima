@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use futures_lite::future::{or, pending};
 use makima_agent::EventSender;
 use makima_agent::{AgentEvent, AgentId, AgentRef, CallFeed, SessionMailbox};
 use makima_domain::LockExt;
@@ -24,7 +23,7 @@ use makima_protocol::method::{
 use makima_protocol::plan::PlanEditParams;
 use makima_protocol::reference::{EXPANSION_REFUSED_CODE, Expansion, ReferenceList};
 use makima_protocol::rpc::{CodecError, INTERNAL_ERROR, INVALID_PARAMS, Notification, RpcError};
-use makima_protocol::session::{Handover, SessionNotify};
+use makima_protocol::session::SessionNotify;
 use makima_protocol::status::{BarClick, ToastEventParams};
 use makima_protocol::subscribe::SessionParams;
 use makima_protocol::tool::{Appearance, ToolBodyParams, ToolRedrawn};
@@ -35,7 +34,6 @@ use serde_json::{Value, from_value, to_value};
 use super::branches::Branches;
 use super::convert::{appearance, click_rows, clicked, clock_format, host_notice, label_request};
 use super::host::value;
-use super::surface::changed_since;
 use super::views::{OwnFacts, ViewPublisher, decode_views};
 use crate::EventHandle;
 use crate::agent_autocmd::ToolEvents;
@@ -170,18 +168,11 @@ impl HostRequest {
     }
 }
 
-fn handover_of(sessions: &SessionHost) -> Option<Arc<Handover>> {
-    let custody = sessions.custody()?;
-    Some(custody.shown().load_full())
-}
-
 /// The worker's end of the calls: performs them on the live host.
 pub(super) struct HostBridge {
     pub(super) host: EventHandle,
     views: ViewPublisher,
     branches: Branches,
-    /// What the views say of the daemon, `None` until something does.
-    handover: Option<Arc<Handover>>,
     pub(super) calls: ToolCalls,
     pub(super) sessions: SessionHost,
     /// The sessions that Lua was told of.
@@ -204,7 +195,6 @@ impl HostBridge {
             host,
             views: ViewPublisher::default(),
             branches: Branches::default(),
-            handover: None,
             calls: ToolCalls::default(),
             sessions,
             known: KnownSessions::default(),
@@ -344,20 +334,13 @@ impl HostBridge {
 
     /// Resolves once [`Self::show_facts`] has something to do. Cancel-safe.
     pub(super) async fn facts_changed(&mut self) {
-        or(self.branches.next(), async {
-            match self.sessions.custody() {
-                Some(custody) => changed_since(custody.shown(), self.handover.as_ref()).await,
-                None => pending().await,
-            }
-        })
-        .await;
+        self.branches.next().await;
     }
 
     pub(super) fn show_facts(&mut self) {
-        self.handover = handover_of(&self.sessions);
         let facts = OwnFacts {
             branches: &self.branches,
-            handover: self.handover.clone(),
+            is_daemons: self.sessions.is_daemons(),
         };
         self.views.update_facts(&self.host, &facts);
     }
@@ -441,10 +424,9 @@ impl HostBridge {
                     .map(|session| session.view.cwd.as_str())
                     .collect();
                 self.branches.follow(&dirs);
-                self.handover = handover_of(&self.sessions);
                 let facts = OwnFacts {
                     branches: &self.branches,
-                    handover: self.handover.clone(),
+                    is_daemons: self.sessions.is_daemons(),
                 };
                 for session in &sessions {
                     if !session.view.restoring {

@@ -262,8 +262,7 @@ fn agent_view(lua: &Lua, agent: UserDataRef<LuaAgentRef>) -> LuaResult<Pair<Agen
     )
 }
 
-/// Every chat's view, as `makima.ui.agent_view` returns it. In the TUI each
-/// session runs plugins of its own, which see the chats of that session. A plugin that
+/// Every chat's view, as `makima.ui.agent_view` returns it. A plugin that
 /// loads after the views were published seeds itself from this instead of
 /// waiting for `AgentViewChanged`.
 ///

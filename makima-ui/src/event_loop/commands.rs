@@ -187,6 +187,9 @@ impl EventLoop<'_> {
                 runtime.app.set_title(title);
                 Some(Ok(json!(true)))
             }
+            SessionRequest::HandOver { stops_jobs } => {
+                Some(self.hand_over(idx, stops_jobs).map(|()| json!(true)))
+            }
             SessionRequest::Notify(notify) => Some(
                 self.position(notify.id)
                     .map(|i| {

@@ -1737,7 +1737,7 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
     assert_eq!(forwarded.subagent.unwrap().agent_id, grandchild_id);
 }
 
-/// Every tab and thread is a process that loaded the tiers on its own.
+/// Every makima and thread is a process that loaded the tiers on its own.
 #[test]
 fn a_subagent_follows_a_tier_that_another_process_assigned() {
     let tmp = tempfile::tempdir().unwrap();

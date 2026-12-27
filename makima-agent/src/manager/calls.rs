@@ -7,6 +7,10 @@ use super::AgentManagerHandle;
 use crate::calls::{CallScope, MoveError, MovedBy, ToolGate, ToolHold};
 use crate::{AgentActorHandle, AgentId};
 
+const ROOT_TURN: &str = "the turn";
+const SUBAGENT_TURN: &str = "a subagent";
+const CANCELLED_CALL: &str = "a cancelled call";
+
 impl AgentManagerHandle {
     /// Moves the call that started last to the background, and returns its id.
     /// {agent} narrows it to the calls of one agent.
@@ -70,6 +74,26 @@ impl AgentManagerHandle {
         }
     }
 
+    /// What runs in any agent, for the user: the calls under way, those in the
+    /// background included, and the turns. Input that is held for the user
+    /// does not run.
+    pub fn unfinished(&self) -> Vec<String> {
+        let mut running = self.tool_gate().under_way();
+        let root = self.root_id().ok();
+        let turns = self
+            .actors()
+            .into_iter()
+            .filter(|actor| !actor.is_settled());
+        running.extend(turns.map(|actor| {
+            let is_root = Some(actor.agent_id()) == root;
+            if is_root { ROOT_TURN } else { SUBAGENT_TURN }.to_owned()
+        }));
+        if running.is_empty() && !self.tool_completions_finished(None) {
+            running.push(CANCELLED_CALL.to_owned());
+        }
+        running
+    }
+
     /// Ends the output hooks that still filter what cancelled calls did, for who
     /// does not want to wait for them, nor for the Lua thread that they can hold.
     pub fn end_cancelled_calls(&self) {
@@ -77,6 +101,15 @@ impl AgentManagerHandle {
         calls
             .filter(|call| call.cancel().is_cancelled())
             .for_each(|call| call.end_now());
+    }
+
+    /// Ends every background call as a user who stops each. Their agents hear of
+    /// it.
+    pub fn stop_background_calls(&self) {
+        let calls = self.running_calls().into_iter().map(|(_, call)| call);
+        calls
+            .filter(|call| call.runs_in_background())
+            .for_each(|call| call.end());
     }
 
     /// The background calls that did not end yet, in the order they started.

@@ -1,0 +1,96 @@
+//! What `/rc` does here before and after the daemon has the session. The daemon
+//! itself is in `tests/daemon_workers/rc.rs`.
+
+use makima_lua::session_host::DAEMONS_ALREADY;
+use makima_storage::session_lock;
+use tempfile::TempDir;
+
+use super::*;
+use crate::app::Phase;
+use crate::event_loop::handoff::{CALLED_OFF, NO_DAEMON, NOT_HANDED_OVER};
+use crate::ukai::{LocalDaemon, RunFlags};
+
+const DRAFT: &str = "typed before";
+const TYPED: &str = "typed before, and while it was closed";
+
+/// Runs {test} with the way to a daemon that does not run.
+fn with_no_daemon(test: impl FnOnce(&mut EventLoop<'_>)) {
+    let dir = TempDir::new().unwrap();
+    let state = StateDir::from_path(dir.path().to_path_buf());
+    with_event_loop(|event_loop| {
+        event_loop.daemon = Some(LocalDaemon::new(state, RunFlags::default()));
+        test(event_loop);
+    });
+}
+
+fn told(event_loop: &EventLoop<'_>, tab: usize, text: &str) -> bool {
+    let notices = event_loop.sessions[tab].app.notices();
+    notices.iter().any(|notice| notice.text.contains(text))
+}
+
+#[test]
+fn nothing_closes_before_a_daemon_was_found() {
+    with_no_daemon(|event_loop| {
+        let before = event_loop.sessions[0].generation;
+        event_loop.hand_over(0, false).unwrap();
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].handoff.is_none()
+        });
+        assert!(told(event_loop, 0, NOT_HANDED_OVER));
+        assert_eq!(event_loop.sessions[0].generation, before);
+        assert_eq!(event_loop.sessions[0].app.phase, Phase::Live);
+    });
+}
+
+#[test]
+fn a_session_goes_nowhere_without_a_daemon_or_from_one() {
+    with_event_loop(|event_loop| {
+        assert_eq!(event_loop.hand_over(0, false), Err(NO_DAEMON.to_owned()));
+    });
+    with_no_daemon(|event_loop| {
+        event_loop.sessions[0].ctx.worker.state().is_daemons = true;
+        assert_eq!(
+            event_loop.hand_over(0, false),
+            Err(DAEMONS_ALREADY.to_owned())
+        );
+    });
+}
+
+#[test]
+fn asking_again_calls_it_off() {
+    with_no_daemon(|event_loop| {
+        event_loop.hand_over(0, false).unwrap();
+        event_loop.hand_over(0, false).unwrap();
+        assert!(event_loop.sessions[0].handoff.is_none());
+        assert!(event_loop.sessions[0].app.goes_to_daemon.is_none());
+        assert!(told(event_loop, 0, CALLED_OFF));
+    });
+}
+
+/// The daemon is gone after it said that it would take the session.
+#[test]
+fn a_closed_session_that_nobody_takes_opens_here_again_with_what_was_typed() {
+    with_no_daemon(|event_loop| {
+        let runtime = &mut event_loop.sessions[0];
+        let (before, id) = (runtime.generation, runtime.id());
+        runtime.app.input_box.set_input(DRAFT.into());
+        let other = push_blank(event_loop);
+        event_loop.hand_over_as_if_asked(0);
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].app.phase.refusal().is_some()
+        });
+        event_loop.sessions[0].app.input_box.set_input(TYPED.into());
+
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].generation != before
+        });
+
+        let runtime = &event_loop.sessions[0];
+        assert_eq!(runtime.id(), id);
+        assert_eq!(runtime.app.phase, Phase::Live);
+        assert_eq!(runtime.app.input_box.buffer.value(), TYPED);
+        assert!(told(event_loop, 0, NOT_HANDED_OVER));
+        assert!(session_lock::held(&event_loop.ctx.storage, &id).is_some());
+        assert_eq!(event_loop.sessions[other].app.phase, Phase::Live);
+    });
+}

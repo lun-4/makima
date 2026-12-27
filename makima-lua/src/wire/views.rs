@@ -5,7 +5,6 @@ use std::mem;
 use std::sync::Arc;
 
 use makima_agent::{AgentId, AgentManagerHandle, AgentRef};
-use makima_protocol::session::Handover;
 use makima_protocol::view;
 use serde::Serialize;
 use serde_json::Value;
@@ -61,29 +60,21 @@ pub(super) fn decode_views(views: view::ViewSnapshot) -> Vec<FrontendSession> {
 /// What the worker knows by itself, whichever client the views are from.
 pub(super) struct OwnFacts<'a> {
     pub(super) branches: &'a Branches,
-    /// Of the worker's own sessions. The others are as the client says.
-    pub(super) handover: Option<Arc<Handover>>,
+    /// A daemon runs the worker for its own sessions. Any others are as the
+    /// client says.
+    pub(super) is_daemons: bool,
 }
 
 impl OwnFacts<'_> {
     fn fill(&self, view: &mut SessionView, is_own: bool) {
         view.branch = self.branches.of(&view.cwd).map(str::to_owned);
-        if let Some(handover) = self.handover.as_deref().filter(|_| is_own) {
-            view.daemon = daemon_view(handover);
+        if self.is_daemons && is_own {
+            view.daemon = Some(DaemonView {
+                status: DaemonStatus::Attached,
+                waiting_for: Vec::new(),
+            });
         }
     }
-}
-
-fn daemon_view(handover: &Handover) -> Option<DaemonView> {
-    let (status, waiting_for) = match handover {
-        Handover::None => return None,
-        Handover::Pending { waiting_for } => (DaemonStatus::Pending, waiting_for.clone()),
-        Handover::Done => (DaemonStatus::Attached, Vec::new()),
-    };
-    Some(DaemonView {
-        status,
-        waiting_for,
-    })
 }
 
 /// The views plugins see now, to tell which of the next ones changed.

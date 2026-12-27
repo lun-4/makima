@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(read_overrides(&dir), Some(overrides));
     }
 
-    /// Every tab has a process of its own, which loaded the tiers on its own.
+    /// Every makima and every thread is a process that loaded the tiers on its own.
     #[test]
     fn assignments_of_two_processes_are_both_kept() {
         let tmp = TempDir::new().unwrap();

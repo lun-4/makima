@@ -1,10 +1,8 @@
-use std::sync::Arc;
-
 use makima_config::UiConfig;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{Refusal, reopen};
 use makima_lua::{
-    CloseReason, Closed, OpenParams, OpenReason, OpenSession, SessionRequest, SessionRow, UiReply,
+    CloseReason, OpenParams, OpenReason, OpenSession, SessionRequest, SessionRow, UiReply,
 };
 use makima_providers::ModelId;
 use serde_json::json;
@@ -29,14 +27,6 @@ pub(super) enum Opening {
         session: Option<MakimaId>,
         target: RuntimeTarget,
     },
-}
-
-enum OpenIn {
-    /// That of the tab whose place the session takes.
-    Tab(Box<TabCtx>),
-    /// One of its own, for a tab of its own. It starts a blank session on this
-    /// model when the user saved none.
-    NewWorker(ModelId),
 }
 
 /// Why a blank tab is being opened.
@@ -102,7 +92,7 @@ impl SessionReplacementKind {
 }
 
 /// Opens a tab on a session that the daemon runs, drawn like the other tabs.
-async fn show_thread(
+pub(super) async fn show_thread(
     thread: DaemonThread,
     id: MakimaId,
     ui_config: UiConfig,
@@ -145,13 +135,12 @@ impl EventLoop<'_> {
         if runtime.ctx.worker.state().is_lost {
             return;
         }
-        // The worker ends once it has answered.
+        // A worker of the daemon hears of it before the connection ends.
         let (id, worker) = (runtime.id(), runtime.ctx.worker.clone());
         let closed = runtime.app.lua_event_handle.close_session(id, reason);
         smol::spawn(async move {
             match closed.await {
-                Ok(Closed { kept: true }) => worker.release(),
-                Ok(Closed { kept: false }) => {}
+                Ok(_) => {}
                 Err(error) => {
                     warn!(%id, ?reason, error = error.message, "a session did not close cleanly");
                 }
@@ -193,8 +182,7 @@ impl EventLoop<'_> {
             beside: Some(self.sessions[self.focused].id()),
             previous: None,
         };
-        let worker = OpenIn::NewWorker(self.focused_model());
-        self.open_off_loop(worker, params, Opening::NewTab(tab));
+        self.open_off_loop(params, Opening::NewTab(tab));
     }
 
     fn finish_new_tab(&mut self, mut runtime: SessionRuntime, tab: NewTab) {
@@ -236,10 +224,10 @@ impl EventLoop<'_> {
 
     /// Opens a session and hands its runtime to [`Self::complete_open`]; the
     /// loop keeps rendering meanwhile. A stored session that the daemon has is
-    /// shown there, and {worker} opens any other one.
-    fn open_off_loop(&self, worker: OpenIn, params: OpenParams, opening: Opening) {
+    /// shown there, and any other one opens in the host of this process.
+    fn open_off_loop(&self, params: OpenParams, opening: Opening) {
         let internal_tx = self.internal_tx.clone();
-        let start = Arc::clone(&self.start_worker);
+        let (own, fallback) = (self.own.clone(), self.focused_model());
         let stored = match params.session {
             OpenSession::Stored { id }
             | OpenSession::Latest { id }
@@ -253,15 +241,10 @@ impl EventLoop<'_> {
             {
                 return show_thread(thread, id, ui_config).await;
             }
-            match worker {
-                OpenIn::Tab(ctx) => ctx.open(params).await,
-                OpenIn::NewWorker(model) => {
-                    let (ctx, greeting) = smol::unblock(move || start(Some(model))).await?;
-                    let mut runtime = ctx.open(params).await?;
-                    runtime.greeting = Some(greeting);
-                    Ok(runtime)
-                }
-            }
+            let (ctx, greeting) = smol::unblock(move || own.get(fallback)).await?;
+            let mut runtime = ctx.open(params).await?;
+            runtime.greeting = greeting;
+            Ok(runtime)
         };
         smol::spawn(async move {
             let result = opened.await;
@@ -270,7 +253,7 @@ impl EventLoop<'_> {
         .detach();
     }
 
-    fn focused_model(&self) -> ModelId {
+    pub(super) fn focused_model(&self) -> ModelId {
         let app = &self.sessions[self.focused].app;
         app.root_config().model.id.clone()
     }
@@ -306,17 +289,12 @@ impl EventLoop<'_> {
             }
             _ => None,
         };
-        // A daemon runs its worker for one session alone. Another one starts
-        // from nothing that is only there.
-        let in_place = in_place.filter(|idx| !self.sessions[*idx].ctx.worker.state().is_daemons());
+        // Another host cannot start from what only the daemon's worker has.
+        let in_place = in_place.filter(|idx| !self.sessions[*idx].ctx.worker.state().is_daemons);
         if in_place.is_none() && !restarts && params.in_place_of.take().is_some() {
             params.reason = OpenReason::Tab;
         }
-        let worker = match in_place {
-            Some(idx) => OpenIn::Tab(Box::new(self.sessions[idx].ctx.clone())),
-            None => OpenIn::NewWorker(self.focused_model()),
-        };
-        self.open_off_loop(worker, params, Opening::Placed { session, target });
+        self.open_off_loop(params, Opening::Placed { session, target });
     }
 
     pub(super) fn complete_open(
@@ -520,8 +498,9 @@ impl EventLoop<'_> {
 
     pub(super) fn set_focused(&mut self, next: usize) {
         self.sessions[self.focused].app.persist_input();
-        if next != self.focused
-            && let Some(title) = &self.sessions[next].window_title
+        let worker = &self.sessions[next].ctx.worker;
+        if !worker.is_same(&self.sessions[self.focused].ctx.worker)
+            && let Some(title) = &worker.state().window_title
         {
             name_window(title);
         }

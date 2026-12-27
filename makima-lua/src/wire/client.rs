@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use makima_agent::journal::Cursor;
 use makima_domain::id::MakimaId;
 use makima_protocol::method::{
-    self, BAR, COMMANDS_LIST, EDITOR_SAVE, HANDOVER, HINTS, JOURNAL_START, KEYMAPS, MCP_LIST,
-    MODES_LIST, Mark, Route, SESSION_ACTIVATE, SESSION_SYNC, SPLASH_UPDATE, STORAGE, SUBSCRIBE,
-    SYNC, TOAST, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND,
-    WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, notice, read,
+    self, BAR, COMMANDS_LIST, EDITOR_SAVE, HINTS, JOURNAL_START, KEYMAPS, MCP_LIST, MODES_LIST,
+    Mark, Route, SESSION_ACTIVATE, SESSION_SYNC, SPLASH_UPDATE, STORAGE, SUBSCRIBE, SYNC, TOAST,
+    TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT,
+    WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, notice, read,
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
@@ -861,7 +861,6 @@ impl Client {
             MODES_LIST => self.modes.store(read::<MODES_LIST>(params)?),
             MCP_LIST => self.surfaces.mcp.0.store(read::<MCP_LIST>(params)?),
             STORAGE => self.show(UiAction::Storage(read::<STORAGE>(params)?)),
-            HANDOVER => self.show(UiAction::Handover(read::<HANDOVER>(params)?)),
             WORKER_NOTICE => self.show(UiAction::WorkerNotice(read::<WORKER_NOTICE>(params)?)),
             COMMANDS_LIST => {
                 if let MenuSource::Sent(commands) = &self.surfaces.commands.0 {

@@ -29,16 +29,16 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
-    ADOPTION_TIMEOUT, Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile,
-    LaunchRequest, LaunchSpec, NOT_ENROLLED, NOT_FROM_A_PHONE, NativeSpawner, Network, NoDaemon,
-    OWNER_ONLY, Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner,
-    StartError, TICKET_LIFETIME, Web, WorkerOptions, find,
+    Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
+    NOT_ENROLLED, NOT_FROM_A_PHONE, NativeSpawner, Network, NoDaemon, OWNER_ONLY, Options,
+    PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME,
+    Web, WorkerOptions, find,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
 use ukai_protocol::{
-    Event, HELLO, Hello, Invitation, NOT_ADOPTED_CODE, NodeInfo, OfferedThread, PROTOCOL_VERSION,
-    ProjectInfo, Refusal, Request, RevocationImpact, Takeover, ThreadInfo,
+    Event, FirstRun, GivenThread, HELLO, Hello, Invitation, NOT_TAKEN_CODE, NodeInfo,
+    PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact, ThreadInfo,
 };
 
 const ELSEWHERE: &str = "elsewhere";
@@ -789,9 +789,9 @@ fn leave_a_message(machine: &Machine) {
         .unwrap();
 }
 
-/// Later the worker would have given up on the answer and left, and nobody had the session.
+/// Whoever gave the session opens it again then.
 #[test]
-fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
+fn a_session_is_not_taken_while_a_worker_of_it_starts() {
     let mut desk = Machine::new();
     let (asked, starting) = flume::unbounded();
     let (end, over) = flume::bounded(0);
@@ -811,25 +811,20 @@ fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
     at_desk.send_request(&prompt).unwrap();
     starting.recv_timeout(Duration::from_secs(20)).unwrap();
 
-    let adopt = Request::AdoptThread {
-        thread: Box::new(OfferedThread {
+    let take = Request::TakeThread {
+        thread: Box::new(GivenThread {
             session: SESSION.to_owned(),
             cwd,
-            pid: std::process::id(),
-            port: 1,
-            token: String::new(),
-            lease_token: String::new(),
-            lease_pid: 1,
             flags: Vec::new(),
+            first: FirstRun::default(),
         }),
     };
     let mut worker = desk.client();
-    worker.wait_at_most(ADOPTION_TIMEOUT).unwrap();
-    let refused = worker.request::<Value>(&adopt).unwrap_err();
+    let refused = worker.request::<Value>(&take).unwrap_err();
     let ClientError::Daemon(refused) = refused else {
         panic!("{refused}");
     };
-    assert_eq!(refused.code, NOT_ADOPTED_CODE);
+    assert_eq!(refused.code, NOT_TAKEN_CODE);
     assert_eq!(refused.message, BUSY);
     drop((end, worker, at_desk));
     desk_up.stop();
@@ -953,7 +948,7 @@ fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
     laptop_up.stop();
 }
 
-/// An offer is answered with the token of the store, and an adoption has that of a worker.
+/// A session comes with the environment of a shell, which a phone must not choose.
 #[test]
 fn only_the_owner_hands_a_session_over() {
     let desk = Machine::new();
@@ -968,19 +963,15 @@ fn only_the_owner_hands_a_session_over() {
     let device_token = hear(&link)["device_token"].as_str().unwrap().to_owned();
     say(&link, &json!({ "type": "welcome" }));
 
-    let offer = Request::OfferThread {
+    let may_take = Request::MayTakeThread {
         session: "s".to_owned(),
     };
-    let adoption = Request::AdoptThread {
-        thread: Box::new(OfferedThread {
+    let take = Request::TakeThread {
+        thread: Box::new(GivenThread {
             session: "s".to_owned(),
             cwd: desk.folder("app"),
-            pid: 0,
-            port: 0,
-            token: String::new(),
-            lease_token: String::new(),
-            lease_pid: 0,
             flags: Vec::new(),
+            first: FirstRun::default(),
         }),
     };
     let hello = |token: String| Hello {
@@ -993,7 +984,7 @@ fn only_the_owner_hands_a_session_over() {
     let mut with_device_token = Client::connect_with(port, &hello(device_token)).unwrap();
     let mut stream = link.streams.open().recv().unwrap().unwrap();
     let hello = json!({ "method": HELLO, "params": hello(String::new()) });
-    let asked = [&offer, &adoption].map(|request| json!(request));
+    let asked = [&may_take, &take].map(|request| json!(request));
     writeln!(stream.writer, "{}", json!({ "type": "client" })).unwrap();
     for (id, mut request) in [hello].into_iter().chain(asked).enumerate() {
         request["jsonrpc"] = json!("2.0");
@@ -1005,15 +996,14 @@ fn only_the_owner_hands_a_session_over() {
         .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
         .filter(|message| message.get("id").is_some());
     assert!(answers.next().unwrap()["result"].is_object());
-    for request in [&offer, &adoption] {
+    for request in [&may_take, &take] {
         let over_iroh = answers.next().unwrap();
         assert_eq!(over_iroh["error"]["message"], OWNER_ONLY, "{over_iroh}");
         let refused = with_device_token.request::<Value>(request).unwrap_err();
         assert_eq!(refused.to_string(), OWNER_ONLY);
     }
 
-    let takeover: Takeover = at_desk.request(&offer).unwrap();
-    assert_eq!(takeover.store_token, STORE_TOKEN);
+    at_desk.request::<Value>(&may_take).unwrap();
     drop((answers, with_device_token, link, phone, at_desk));
     desk_up.stop();
 }

@@ -1,4 +1,4 @@
-//! `/rc`: a session that a makima runs goes over to the daemon.
+//! `/rc`: a session of a makima closes there, and the daemon opens it.
 //!
 //! Where a test kills one side, that side or the other one waits at a named step
 //! of the handover (`makima_storage::halt`), so no case depends on timing.
@@ -6,19 +6,11 @@
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::thread;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use makima_lua::session_host::{CALLED_OFF, DAEMONS_ALREADY, HANDED_OVER, NOT_HANDED_OVER};
-use makima_protocol::acp::SESSION_PROMPT;
 use makima_protocol::hello::PROTOCOL_VERSION;
-use makima_protocol::method::{
-    COMMANDS_RUN, HANDOVER, HELLO, SESSION_ACTIVATE, SESSION_CLOSE, SESSION_DELETE, SESSION_OPEN,
-    SHUTDOWN, SUBSCRIBE, WORKER_NOTICE,
-};
 use makima_storage::halt::HALT_ENV;
 use makima_storage::session_lock::OPEN_ELSEWHERE_MSG;
 use makima_storage::store::{SqliteStore, Store};
@@ -26,19 +18,19 @@ use makima_store_remote::discovery::HostId;
 use makima_ui::KEPT_BY_DAEMON;
 use serde_json::{Value, json};
 use test_case::test_case;
-use ukai_daemon::{DaemonFile, IDLE_LIMIT, NoDaemon, ThreadState};
+use ukai_daemon::{DaemonFile, IDLE_LIMIT, ThreadState};
 use ukai_protocol::{ProjectInfo, Request};
 
 use super::plugins;
 use super::terminal::Tui;
 use super::{
-    ANSWER, Client, HOME_ENV, Home, Host, PERMISSION, PORT_ENV, PROMPT, Place, READY, Turn, WAITS,
-    YOLO, has_database_open, is_running, poll_until, signal, until_there,
+    ANSWER, BROKEN_INIT, HOME_ENV, Home, Host, PORT_ENV, PROMPT, Place, READY, Turn, WAITS, YOLO,
+    has_database_open, is_running, poll_until, signal, until_there,
 };
 
 pub(super) const MODEL_ARG: &str = "--model=mock/slow";
-const TUI_CLIENT: &str = "tui";
 const RC: &str = "/rc";
+const RC_STOP: &str = "/rc stop";
 const DAEMON_FILE: &str = "daemon.json";
 const ELSEWHERE: &str = "elsewhere";
 const NEWER_PROTOCOL: u32 = 99;
@@ -48,14 +40,27 @@ pub(super) const INTERRUPT: &[u8] = b"\x03";
 const PROMPT_MARK: &str = "❯";
 const ON_DAEMON: &str = "[daemon]";
 const TO_DAEMON: &str = "[to daemon, after";
+const HERE_AGAIN: &str = "stays here";
+const DRAFT: &str = "half-a-thought";
 const SUBTASK: &str = "look into it";
 const FOUND: &str = "nothing was found";
 /// In the notice of turns that go on after a restart.
 const INTERRUPTED: &str = "interrupted turns";
 const DAEMON_LOST: &str = "The ukai daemon stopped";
+/// Makima names the thread so that serves its own sessions.
+const HOST_THREAD: &str = "worker";
 const LIVE: &str = "still-counting";
 /// By then a command that was entered has reached the provider.
 const ENTER_LOST: Duration = Duration::from_secs(10);
+/// Opens another tab beside the one in front.
+const TAB_COMMAND: &str = "makima.api.register_command({
+    name = '/tab', description = 'another tab', tui_only = true,
+    handler = function() makima.session.new({ focus = true }) end,
+})
+makima.api.register_command({
+    name = '/first', description = 'the first tab', tui_only = true,
+    handler = function() makima.session.focus(makima.session.live()[1].id) end,
+})";
 
 /// One process that stops at a named step until the test lets it go on.
 pub(super) struct Halt {
@@ -116,172 +121,6 @@ impl Drop for DaemonProcess {
     }
 }
 
-/// A tab of a makima: a plain worker with the only client it has. The test
-/// stands in for the TUI.
-struct Tab {
-    worker: Child,
-    stdin: Option<ChildStdin>,
-    client: Client,
-    session: String,
-}
-
-impl Tab {
-    fn open(home: &Home, halt: Option<&Halt>) -> Self {
-        let new = json!({ "session": { "type": "new" }, "reason": "startup" });
-        Self::start(home.command(), halt, &new)
-    }
-
-    fn open_with(home: &Home, folder: &Path, flags: &[&str]) -> Self {
-        let mut command = home.command();
-        command.current_dir(folder).args(flags);
-        let new = json!({ "session": { "type": "new" }, "reason": "startup" });
-        Self::start(command, None, &new)
-    }
-
-    fn resume(home: &Home, session: &str) -> Self {
-        let stored = json!({ "session": { "type": "stored", "id": session }, "reason": "reload" });
-        Self::start(home.command(), None, &stored)
-    }
-
-    fn start(mut command: Command, halt: Option<&Halt>, open: &Value) -> Self {
-        let mut worker = command
-            .args([MODEL_ARG, "worker"])
-            .envs(halt.map(Halt::env))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let ready = super::first_line(&mut worker);
-        let client = connect(&ready);
-        client.send(json!({ "id": 1, "method": SESSION_OPEN, "params": open }));
-        let opened = client.answer_to(1);
-        let session = opened["result"]["session_id"].as_str();
-        let session = session.unwrap_or_else(|| panic!("{opened}")).to_owned();
-        let named = json!({ "session_id": session });
-        client.send(json!({ "id": 2, "method": SUBSCRIBE, "params": named }));
-        client.answer_to(2);
-        client.send(json!({ "method": SESSION_ACTIVATE, "params": named }));
-        Self {
-            stdin: worker.stdin.take(),
-            worker,
-            client,
-            session,
-        }
-    }
-
-    /// One that asked the provider something.
-    fn asking(home: &Home, halt: Option<&Halt>) -> (Self, Turn) {
-        let tab = Self::open(home, halt);
-        tab.prompt(PROMPT);
-        (tab, home.provider.next_turn())
-    }
-
-    fn prompt(&self, text: &str) {
-        self.client
-            .send(json!({ "id": 3, "method": SESSION_PROMPT, "params": {
-            "sessionId": self.session,
-            "prompt": [{ "type": "text", "text": text }],
-        } }));
-    }
-
-    fn rc(&self) {
-        self.client
-            .send(json!({ "id": 4, "method": COMMANDS_RUN, "params": {
-            "session_id": self.session,
-            "input": [{ "type": "text", "text": RC }],
-        } }));
-    }
-
-    fn wait_handover(&self, state: &str) -> Value {
-        self.client.wait_for(state, |message| {
-            message["method"] == HANDOVER && message["params"]["state"] == state
-        })
-    }
-
-    /// The state and the notice come in any order.
-    fn wait_told(&self, state: &str, notice: &str) {
-        let (mut shown, mut told) = (false, false);
-        self.client.wait_for(notice, |message| {
-            shown |= message["method"] == HANDOVER && message["params"]["state"] == state;
-            told |= message["method"] == WORKER_NOTICE && message["params"]["text"] == notice;
-            shown && told
-        });
-    }
-
-    /// Waits until the handover waits for something that has {what} in it.
-    fn wait_pending(&self, what: &str) {
-        self.client.wait_for(what, |message| {
-            message["method"] == HANDOVER
-                && message["params"]["waiting_for"].to_string().contains(what)
-        });
-    }
-
-    fn wait_notice(&self, text: &str) -> String {
-        let notice = self.client.wait_for(text, |message| {
-            message["method"] == WORKER_NOTICE
-                && message["params"]["text"].as_str().unwrap().contains(text)
-        });
-        notice["params"]["text"].as_str().unwrap().to_owned()
-    }
-
-    fn pid(&self) -> u32 {
-        self.worker.id()
-    }
-
-    /// The makima that had the tab is gone. The worker may live on.
-    fn leave(mut self) {
-        self.stdin.take();
-        let (none, _) = flume::unbounded();
-        self.client.to_worker = none;
-    }
-}
-
-impl Drop for Tab {
-    fn drop(&mut self) {
-        // One that the daemon runs is a child of this process still.
-        if self.stdin.is_some() {
-            let _ = self.worker.kill();
-            let _ = self.worker.wait();
-        }
-    }
-}
-
-/// Connects like the TUI does, to a worker that said where it listens.
-fn connect(ready: &Value) -> Client {
-    let port = ready["port"].as_u64().unwrap() as u16;
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    let (to_worker, lines) = flume::unbounded::<String>();
-    let (read, from_worker) = flume::unbounded();
-    let reader = BufReader::new(stream.try_clone().unwrap());
-    thread::spawn(move || {
-        for line in reader.lines().map_while(Result::ok) {
-            let _ = read.send(line);
-        }
-    });
-    thread::spawn(move || {
-        for line in lines {
-            if stream.write_all(line.as_bytes()).is_err() {
-                break;
-            }
-        }
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-    });
-    let client = Client {
-        to_worker,
-        from_worker,
-        _attachment: None,
-    };
-    let hello = json!({
-        "protocol_version": PROTOCOL_VERSION,
-        "token": ready["token"],
-        "client": TUI_CLIENT,
-    });
-    client.send(json!({ "id": 0, "method": HELLO, "params": hello }));
-    assert!(client.answer_to(0)["error"].is_null());
-    client
-}
-
 fn store(home: &Home) -> SqliteStore {
     SqliteStore::open(home.place.state().path()).unwrap()
 }
@@ -318,36 +157,101 @@ fn daemon_file(home: &Home) -> PathBuf {
     home.place.state().path().join(DAEMON_FILE)
 }
 
-#[test_case(None, &NoDaemon::None ; "never_ran")]
-#[test_case(Some(false), &NoDaemon::Stale ; "left_its_file")]
-#[test_case(Some(true), &NoDaemon::OtherHost(ELSEWHERE.to_owned()) ; "on_another_machine")]
-fn rc_no_daemon(foreign: Option<bool>, reason: &NoDaemon) {
-    let home = Home::new();
-    if let Some(foreign) = foreign {
-        let mut host_id = HostId::current().unwrap();
-        if foreign {
-            host_id = HostId {
-                hostname: ELSEWHERE.to_owned(),
-                boot_id: ELSEWHERE.to_owned(),
-            };
+/// A makima with a session that has an answer.
+fn answered(home: &Home, args: &[&str]) -> Tui {
+    answered_by(home.command(), home, args)
+}
+
+fn answered_by(command: Command, home: &Home, args: &[&str]) -> Tui {
+    let tui = open_by(command, &[&["--prompt", PROMPT], args].concat());
+    home.provider.next_turn().finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    tui
+}
+
+/// The one session that the daemon has.
+fn only_thread(host: &Host) -> String {
+    let threads = host.threads.list();
+    let [thread] = threads.as_slice() else {
+        panic!("{threads:?}");
+    };
+    thread.session_id.clone()
+}
+
+/// The one session that there is.
+fn only_session(home: &Home) -> String {
+    let sessions = store(home).list(&Default::default()).unwrap();
+    let [session] = sessions.as_slice() else {
+        panic!("not one session");
+    };
+    session.id.to_string()
+}
+
+fn arguments(pid: u32) -> String {
+    let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    String::from_utf8(argv).unwrap()
+}
+
+fn environment(pid: u32) -> String {
+    let env = fs::read(format!("/proc/{pid}/environ")).unwrap();
+    String::from_utf8_lossy(&env).into_owned()
+}
+
+fn rest(host: &Host, session: &str) {
+    poll_until("the worker to rest", || {
+        host.pass(IDLE_LIMIT);
+        host.info(session).state == ThreadState::Resting
+    });
+}
+
+/// Every file below {folder} that has {text} in it.
+fn files_with(folder: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap().flatten() {
+            let (path, kind) = (entry.path(), entry.file_type().unwrap());
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file()
+                && fs::read(&path)
+                    .unwrap_or_default()
+                    .windows(text.len())
+                    .any(|part| part == text.as_bytes())
+            {
+                found.push(path);
+            }
         }
+    }
+    found
+}
+
+#[test_case(false ; "it_never_ran")]
+#[test_case(true ; "it_runs_on_another_machine")]
+fn rc_without_a_daemon_changes_nothing(elsewhere: bool) {
+    let home = Home::new();
+    if elsewhere {
         let file = DaemonFile {
             port: 1,
             pid: 1,
             makima_version: String::new(),
             protocol_version: 1,
             worker_protocol_version: PROTOCOL_VERSION,
-            host_id,
+            host_id: HostId {
+                hostname: ELSEWHERE.to_owned(),
+                boot_id: ELSEWHERE.to_owned(),
+            },
             token: String::new(),
         };
         fs::write(daemon_file(&home), serde_json::to_vec(&file).unwrap()).unwrap();
     }
-    let (tab, turn) = Tab::asking(&home, None);
-    tab.rc();
-    let told = tab.wait_notice(NOT_HANDED_OVER);
-    assert!(told.contains(&reason.to_string()), "{told}");
+    let mut tui = open_tui(&home, &["--prompt", PROMPT]);
+    let turn = home.provider.next_turn();
+    command_line(&mut tui, RC);
+    tui.wait_for_text(HERE_AGAIN);
     turn.finish(ANSWER);
-    tab.client.wait_for_record(ANSWER);
+    tui.wait_for_text(ANSWER);
+    tui.wait_for_frame(TO_DAEMON, false);
 }
 
 #[test]
@@ -357,158 +261,183 @@ fn rc_refuses_a_daemon_that_speaks_another_worker_protocol() {
     let text = fs::read(daemon_file(&home)).unwrap();
     let mut file: DaemonFile = serde_json::from_slice(&text).unwrap();
     file.worker_protocol_version = NEWER_PROTOCOL;
+    let mut tui = answered(&home, &[]);
     fs::write(daemon_file(&home), serde_json::to_vec(&file).unwrap()).unwrap();
-    let tab = Tab::open(&home, None);
-    tab.rc();
-    let told = tab.wait_notice(NOT_HANDED_OVER);
-    assert!(told.contains(&NEWER_PROTOCOL.to_string()), "{told}");
-    host.stop();
-}
-
-/// The provider of the turns that the handover waits through.
-fn finish_and_check(home: &Home, turn: Turn, session: &str) {
-    turn.finish(ANSWER);
-    wait_stored(home, session, ANSWER);
-    let store = store(home);
-    assert_eq!(stored(&store, session, PROMPT), 1);
-    assert_eq!(stored(&store, session, ANSWER), 1);
-}
-
-#[test]
-fn rc_waits_on_prompt() {
-    let home = Home::new();
-    let host = Host::start(&home.place);
-    let (tab, turn) = Tab::asking(&home, None);
-    turn.call("bash", &json!({ "command": "true" }));
-    let request = tab.client.wait_for_request(PERMISSION);
-
-    tab.rc();
-
-    tab.wait_pending("bash");
+    command_line(&mut tui, RC);
+    tui.wait_for_text(HERE_AGAIN);
     assert!(host.threads.list().is_empty());
-    let allowed = &request["params"]["options"][0]["optionId"];
-    let selected = json!({ "outcome": { "outcome": "selected", "optionId": allowed } });
-    tab.client.answer(&request, selected);
-    tab.wait_handover("done");
-    finish_and_check(&home, home.provider.next_turn(), &tab.session);
-    assert_eq!(host.pid(&tab.session), tab.pid());
+    drop(tui);
     host.stop();
 }
 
-/// Its agent has the answer that it runs, but not what comes of it.
+/// Its agent has the answer that the job runs, but not what comes of it. What
+/// the user writes meanwhile goes along.
 #[test]
-fn rc_waits_for_a_call_in_the_background() {
+fn rc_waits_for_the_turn_and_then_for_the_job_in_the_background() {
     let home = Home::new();
     home.set_init(YOLO);
     let host = Host::start(&home.place);
-    let (tab, turn) = Tab::asking(&home, None);
-    turn.call("bash", &json!({ "command": WAITS, "background": true }));
-    home.provider.next_turn().finish(ANSWER);
-    tab.client.wait_for_record(ANSWER);
+    let mut tui = open_tui(&home, &["--prompt", PROMPT]);
+    let job = json!({ "command": WAITS, "background": true });
+    home.provider.next_turn().call("bash", &job);
+    let turn = home.provider.next_turn();
+    let started = home.place.project().join("started");
+    poll_until("the job to run", || started.exists());
 
-    tab.rc();
+    command_line(&mut tui, RC);
 
-    tab.wait_pending("bash");
-    assert!(host.threads.list().is_empty());
+    tui.wait_for_text(TO_DAEMON);
+    turn.finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    tui.type_keys(DRAFT.as_bytes());
+    tui.wait_for_text(DRAFT);
+    tui.wait_for_text(TO_DAEMON);
+    assert!(host.threads.list().is_empty(), "the job runs still");
     fs::write(home.place.project().join("go"), "").unwrap();
     let told = home.provider.next_turn();
     assert!(told.request.contains("went"));
-    tab.wait_handover("done");
     told.finish("thanks");
-    wait_stored(&home, &tab.session, "thanks");
+    tui.wait_for_text(ON_DAEMON);
+    tui.wait_for_text(DRAFT);
+    tui.wait_for_text(ANSWER);
+    let session = only_thread(&host);
+    assert_eq!(stored(&store(&home), &session, PROMPT), 1);
+    assert_eq!(stored(&store(&home), &session, "thanks"), 1);
+    assert!(tui.children().is_empty());
+    // The first one is for the draft.
+    tui.type_keys(INTERRUPT);
+    tui.wait_for_frame(DRAFT, false);
+    leave_to_daemon(tui);
     host.stop();
 }
 
 #[test]
-fn rc_cancel() {
+fn rc_stop_ends_the_job_that_it_waits_for() {
     let home = Home::new();
     home.set_init(YOLO);
     let host = Host::start(&home.place);
-    let (tab, turn) = Tab::asking(&home, None);
+    let mut tui = open_tui(&home, &["--prompt", PROMPT]);
+    let job = json!({ "command": WAITS, "background": true });
+    home.provider.next_turn().call("bash", &job);
+    home.provider.next_turn().finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    command_line(&mut tui, RC);
+    tui.wait_for_text(TO_DAEMON);
+
+    // Its agent hears of it.
+    let told = command_until_turn(&home, &mut tui, RC_STOP, "stop");
+    told.finish("then not");
+    tui.wait_for_text(ON_DAEMON);
+    tui.wait_for_text("then not");
+    leave_to_daemon(tui);
+    host.stop();
+}
+
+#[test]
+fn rc_again_calls_it_off() {
+    let home = Home::new();
+    home.set_init(YOLO);
+    let host = Host::start(&home.place);
+    let mut tui = open_tui(&home, &["--prompt", PROMPT]);
+    let turn = home.provider.next_turn();
     turn.call("bash", &json!({ "command": WAITS }));
     let started = home.place.project().join("started");
     poll_until("bash to run", || started.exists());
-    tab.rc();
-    tab.wait_pending("bash");
+    command_line(&mut tui, RC);
+    tui.wait_for_text(TO_DAEMON);
 
-    tab.rc();
+    command_line(&mut tui, RC);
 
-    tab.wait_told("none", CALLED_OFF);
+    tui.wait_for_frame(TO_DAEMON, false);
     fs::write(home.place.project().join("go"), "").unwrap();
-    finish_and_check(&home, home.provider.next_turn(), &tab.session);
+    home.provider.next_turn().finish(ANSWER);
+    tui.wait_for_text(ANSWER);
     assert!(host.threads.list().is_empty());
-    assert_eq!(home.place.lease(&tab.session), None);
-    assert!(has_database_open(tab.pid()));
-    let (session, pid) = (tab.session.clone(), tab.pid());
-    tab.leave();
-    poll_until("the worker to go with its makima", || !is_running(pid));
-    assert!(home.place.is_free(&session));
+    assert!(has_database_open(tui.child.id()));
+    drop(tui);
+    host.stop();
+}
+
+/// The other tab has nothing to do with it.
+#[test]
+fn another_tab_goes_on_while_one_goes_to_the_daemon() {
+    let home = Home::new();
+    home.set_init(TAB_COMMAND);
+    let host = Host::start(&home.place);
+    let mut tui = answered(&home, &[]);
+    command_line(&mut tui, "/tab");
+    tui.wait_for_frame(ANSWER, false);
+    command_line(&mut tui, "beside it");
+    let beside = home.provider.next_turn();
+    assert!(beside.request.contains("beside it"));
+    command_line(&mut tui, "/first");
+    tui.wait_for_text(ANSWER);
+
+    command_line(&mut tui, RC);
+
+    tui.wait_for_text(ON_DAEMON);
+    beside.finish("not disturbed");
+    command_line(&mut tui, "are you there?");
+    let turn = home.provider.next_turn();
+    assert!(turn.request.contains(ANSWER) && turn.request.contains("are you there?"));
+    turn.finish("on the daemon");
+    tui.wait_for_text("on the daemon");
+    let there = only_thread(&host);
+    let sessions = store(&home).list(&Default::default()).unwrap();
+    let other = sessions
+        .iter()
+        .find(|session| session.id.to_string() != there)
+        .unwrap();
+    wait_stored(&home, &other.id.to_string(), "not disturbed");
+    drop(tui);
     host.stop();
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Side {
-    Worker,
+    Makima,
     Daemon,
 }
 
 /// Whose the session is once one side is gone.
 #[derive(Clone, Copy, PartialEq)]
 enum Then {
-    /// The worker's, which goes on for its makima.
+    /// The makima's, which opens it again.
     Makimas,
-    /// The daemon's, which continues it, now or when it starts again.
     Daemons,
     /// Nobody's: any makima can open it.
     Nobodys,
 }
 
-use Side::{Daemon, Worker};
+use Side::{Daemon, Makima};
 use Then::{Daemons, Makimas, Nobodys};
 
 /// {halted} stands still at {step} when {killed} dies.
-#[test_case(Worker, "asked", Worker, Nobodys ; "worker_dies_when_it_asked")]
-#[test_case(Worker, "asked", Daemon, Makimas ; "daemon_dies_when_it_was_asked")]
-#[test_case(Worker, "quiet", Worker, Nobodys ; "worker_dies_at_the_quiet_point")]
-#[test_case(Worker, "quiet", Daemon, Makimas ; "daemon_dies_at_the_quiet_point")]
-#[test_case(Worker, "saved", Worker, Nobodys ; "worker_dies_when_all_is_saved")]
-#[test_case(Worker, "saved", Daemon, Makimas ; "daemon_dies_when_all_is_saved")]
-#[test_case(Worker, "held", Worker, Nobodys ; "worker_dies_with_the_store_held")]
-#[test_case(Worker, "held", Daemon, Makimas ; "daemon_dies_with_the_store_held")]
-#[test_case(Worker, "claimed", Worker, Nobodys ; "worker_dies_when_the_lease_moved")]
-#[test_case(Worker, "claimed", Daemon, Makimas ; "daemon_dies_when_the_lease_moved")]
-#[test_case(Worker, "sent", Worker, Daemons ; "worker_dies_when_the_token_is_sent")]
-#[test_case(Worker, "sent", Daemon, Daemons ; "daemon_dies_when_it_has_the_token")]
-#[test_case(Worker, "adopted", Worker, Daemons ; "worker_dies_before_it_lets_go")]
-#[test_case(Worker, "adopted", Daemon, Daemons ; "daemon_dies_before_the_worker_lets_go")]
-#[test_case(Worker, "released", Worker, Daemons ; "worker_dies_right_after")]
-#[test_case(Worker, "released", Daemon, Daemons ; "daemon_dies_right_after")]
-#[test_case(Daemon, "adopting", Worker, Nobodys ; "worker_dies_before_the_daemon_connects")]
-#[test_case(Daemon, "adopting", Daemon, Nobodys ; "daemon_dies_before_it_connects")]
-#[test_case(Daemon, "connected", Worker, Daemons ; "worker_dies_before_the_token_is_stored")]
-#[test_case(Daemon, "connected", Daemon, Nobodys ; "daemon_dies_before_it_stored_the_token")]
-#[test_case(Daemon, "stored", Worker, Daemons ; "worker_dies_when_the_token_is_stored")]
-#[test_case(Daemon, "stored", Daemon, Daemons ; "daemon_dies_when_it_stored_the_token")]
+#[test_case(Makima, "given", Makima, Nobodys ; "makima_dies_when_it_closed_the_session")]
+#[test_case(Makima, "given", Daemon, Makimas ; "daemon_dies_before_it_hears_of_it")]
+#[test_case(Daemon, "taking", Makima, Daemons ; "makima_dies_before_the_daemon_recorded_it")]
+#[test_case(Daemon, "taking", Daemon, Makimas ; "daemon_dies_before_it_recorded_it")]
+#[test_case(Daemon, "recorded", Makima, Daemons ; "makima_dies_when_the_daemon_recorded_it")]
+#[test_case(Daemon, "recorded", Daemon, Makimas ; "daemon_dies_when_it_recorded_it")]
+#[test_case(Daemon, "opened", Makima, Daemons ; "makima_dies_before_the_daemon_said_so")]
+#[test_case(Daemon, "opened", Daemon, Makimas ; "daemon_dies_before_it_said_so")]
 fn rc_handoff_failure(halted: Side, step: &'static str, killed: Side, then: Then) {
     let home = Home::new();
     let halt = Halt::at(&home, step);
     let halt_of = |side| (halted == side).then_some(&halt);
     let mut daemon = DaemonProcess::start(&home.place, halt_of(Daemon));
-    let (mut tab, turn) = Tab::asking(&home, halt_of(Worker));
-    let session = tab.session.clone();
-    tab.rc();
+    let mut command = home.command();
+    command.envs(halt_of(Makima).map(Halt::env));
+    let mut tui = answered_by(command, &home, &[]);
+    let session = only_session(&home);
+    tui.type_keys(b"/rc");
+    tui.type_keys(ENTER);
     halt.wait();
-    if step == "sent" {
-        // The daemon goes on by itself here.
-        poll_until("the token to be stored", || {
-            home.place.lease(&session).is_some()
-        });
-    }
 
     match killed {
-        Worker => {
-            tab.worker.kill().unwrap();
-            tab.worker.wait().unwrap();
+        Makima => {
+            tui.child.kill().unwrap();
+            tui.child.wait().unwrap();
         }
         Daemon => daemon.kill(),
     }
@@ -517,120 +446,109 @@ fn rc_handoff_failure(halted: Side, step: &'static str, killed: Side, then: Then
     }
 
     let mut next_daemon = None;
-    let goes_on = match then {
+    match then {
         Makimas => {
-            tab.wait_notice(NOT_HANDED_OVER);
-            assert!(has_database_open(tab.pid()));
-            assert!(!home.place.is_free(&session), "nobody has the lease");
-            assert_eq!(home.place.lease(&session), None);
-            turn
+            tui.wait_for_text(HERE_AGAIN);
+            // The next one does not get in the way.
+            next_daemon = Some(Host::start(&home.place));
         }
         Daemons => {
-            turn.assert_cancelled();
-            poll_until("the first worker to leave", || !is_running(tab.pid()));
-            if killed == Daemon {
-                next_daemon = Some(Host::start(&home.place));
-            }
-            home.provider.next_turn()
+            poll_until("a worker of the daemon", || {
+                home.place.lease(&session).is_some()
+            });
+            tui = open_attached(&home, &["-c", &session]);
         }
         Nobodys => {
-            turn.assert_cancelled();
-            poll_until("the first worker to leave", || !is_running(tab.pid()));
-            poll_until("the lease to lapse", || home.place.is_free(&session));
+            poll_until("the session to be free", || home.place.is_free(&session));
             assert_eq!(home.place.lease(&session), None);
-            tab = Tab::resume(&home, &session);
-            home.provider.next_turn()
+            tui = open_tui(&home, &["-c", &session]);
         }
-    };
-    assert!(goes_on.request.contains(PROMPT));
-    if let Some(host) = &next_daemon {
-        host.wait_working(&session);
     }
-    finish_and_check(&home, goes_on, &session);
-    assert_eq!(tab.session, session);
+    tui.wait_for_text(ANSWER);
+    command_line(&mut tui, "go on");
+    let turn = home.provider.next_turn();
+    assert!(turn.request.contains(PROMPT) && turn.request.contains("go on"));
+    turn.finish("here I am");
+    tui.wait_for_text("here I am");
+    let store = store(&home);
+    for text in [PROMPT, ANSWER, "go on"] {
+        assert_eq!(stored(&store, &session, text), 1, "{text}");
+    }
+    drop(tui);
     if let Some(host) = next_daemon {
-        host.wait_idle(&session);
         host.stop();
     }
 }
 
-/// The model asks for a tool while nobody knows whose the session is. The tool
-/// would run in a worker that has to go, beside the one that goes on.
-#[test_case("sent" ; "before_the_answer")]
-#[test_case("adopted" ; "after_the_daemon_said_yes")]
-fn a_lost_handover_starts_no_tool(step: &'static str) {
+/// The plugins of its folder do not load any more, so no worker starts.
+#[test]
+fn a_session_that_the_daemon_cannot_open_opens_here_again() {
     let home = Home::new();
-    home.set_init(YOLO);
-    let halt = Halt::at(&home, step);
-    let mut daemon = DaemonProcess::start(&home.place, None);
-    let (tab, turn) = Tab::asking(&home, Some(&halt));
-    tab.rc();
-    halt.wait();
-    poll_until("the token to be stored", || {
-        home.place.lease(&tab.session).is_some()
-    });
-    turn.call("bash", &json!({ "command": "touch too-late" }));
-    tab.client
-        .wait_for("the call to reach the worker", |message| {
-            message.to_string().contains("too-late")
-        });
-    daemon.kill();
-    halt.go_on();
-    poll_until("the worker to leave", || !is_running(tab.pid()));
-
     let host = Host::start(&home.place);
-    let next = home.provider.next_turn();
-    assert!(!home.place.project().join("too-late").exists());
-    finish_and_check(&home, next, &tab.session);
+    let mut tui = answered(&home, &[]);
+    tui.type_keys(DRAFT.as_bytes());
+    tui.wait_for_text(DRAFT);
+    home.set_init(BROKEN_INIT);
+    // In front of the draft, which is no part of the command.
+    tui.type_keys(b"\x01\x0b");
+    command_line(&mut tui, RC);
+    tui.wait_for_text(HERE_AGAIN);
+    tui.wait_for_frame(ON_DAEMON, false);
+    assert!(host.threads.list().is_empty(), "it is on record nowhere");
+    let session = only_session(&home);
+    assert!(!home.place.is_free(&session));
+    command_line(&mut tui, "still here?");
+    let turn = home.provider.next_turn();
+    assert!(turn.request.contains(ANSWER));
+    turn.finish("yes");
+    tui.wait_for_text("yes");
+    drop(tui);
     host.stop();
 }
 
-/// The worker of the makima keeps what it was started with. Those after it, which the daemon starts,
-/// have to be held to the same.
+/// What the makima was started with. What restricts the session holds in every
+/// worker, and what allows more ends with the first one, as the environment of
+/// the shell, which is nowhere to be found.
 #[test]
-fn a_handed_over_session_keeps_its_restrictions_in_every_later_worker() {
+fn flags_and_environment_go_along_as_far_as_they_hold() {
     const RULE: &str = "only ever, read";
+    const SHELL_ONLY: &str = "SHELL_ONLY";
+    const SECRET: &str = "a-secret-of-the-shell";
     let home = Home::new();
-    let mut host = Host::start(&home.place);
+    let host = Host::start(&home.place);
     let added = format!("--append-system-prompt={RULE}");
     let flags = ["--disallowed-tools=bash,write", added.as_str(), "--yolo"];
-    let tab = Tab::open_with(&home, &home.place.project(), &flags);
-    let session = tab.session.clone();
-    tab.rc();
-    tab.wait_told("done", HANDED_OVER);
-    tab.leave();
-    let rests = |host: &Host| {
-        poll_until("the worker to rest", || {
-            host.pass(IDLE_LIMIT);
-            host.info(&session).state == ThreadState::Resting
-        });
-    };
-    rests(&host);
-    for _ in 0..2 {
-        host.prompt(&session, PROMPT);
-        let turn = home.provider.next_turn();
-        let asked: Value = serde_json::from_str(&turn.request).unwrap();
-        let tools = asked["tools"].as_array().unwrap().iter();
-        let tools: Vec<_> = tools
-            .filter_map(|tool| tool["function"]["name"].as_str())
-            .collect();
-        assert!(tools.contains(&"read"), "{tools:?}");
-        for forbidden in ["bash", "write"] {
-            assert!(
-                !tools.contains(&forbidden),
-                "{forbidden} is back: {tools:?}"
-            );
-        }
-        assert!(turn.request.contains(RULE), "the added prompt is gone");
-        let argv = fs::read(format!("/proc/{}/cmdline", host.pid(&session))).unwrap();
-        let argv = String::from_utf8(argv).unwrap();
-        assert!(!argv.contains("--yolo"), "it counts for one run: {argv}");
-        turn.finish(ANSWER);
-        host.wait_idle(&session);
-        host.stop();
-        host = Host::start(&home.place);
+    let mut command = home.command();
+    command.env(SHELL_ONLY, SECRET);
+    let mut tui = answered_by(command, &home, &flags);
+    command_line(&mut tui, RC);
+    tui.wait_for_text(ON_DAEMON);
+    let session = only_thread(&host);
+    let first = host.pid(&session);
+    assert!(arguments(first).contains("--yolo"));
+    assert!(environment(first).contains(SECRET));
+    leave_to_daemon(tui);
+    rest(&host, &session);
+
+    host.prompt(&session, PROMPT);
+    let turn = home.provider.next_turn();
+    let asked: Value = serde_json::from_str(&turn.request).unwrap();
+    let tools = asked["tools"].as_array().unwrap().iter();
+    let tools: Vec<_> = tools
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(tools.contains(&"read"), "{tools:?}");
+    for forbidden in ["bash", "write"] {
+        assert!(!tools.contains(&forbidden), "{forbidden}: {tools:?}");
     }
+    assert!(turn.request.contains(RULE), "the added prompt is gone");
+    let second = host.pid(&session);
+    assert!(!arguments(second).contains("--yolo"));
+    assert!(!environment(second).contains(SHELL_ONLY));
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
     host.stop();
+    assert_eq!(files_with(&home.place.0, SECRET), Vec::<PathBuf>::new());
 }
 
 /// Its project may have a sandbox of its own.
@@ -649,103 +567,27 @@ fn a_session_from_below_a_project_belongs_to_it() {
     cli.reload().unwrap();
     let below = home.place.project().join("crates/one");
     fs::create_dir_all(&below).unwrap();
-    let tab = Tab::open_with(&home, &below, &[]);
-    let session = tab.session.clone();
-    tab.rc();
-    tab.wait_told("done", HANDED_OVER);
+    let mut command = home.command();
+    command.current_dir(&below);
+    let mut tui = answered_by(command, &home, &[]);
+    command_line(&mut tui, RC);
+    tui.wait_for_text(ON_DAEMON);
+    let session = only_thread(&host);
     assert_eq!(host.info(&session).project, Some(project.id));
-    tab.leave();
-    poll_until("the worker to rest", || {
-        host.pass(IDLE_LIMIT);
-        host.info(&session).state == ThreadState::Resting
-    });
-
-    host.prompt(&session, PROMPT);
-    home.provider.next_turn().finish(ANSWER);
-    host.wait_idle(&session);
+    // The first worker too starts through the spawner of the project.
     assert_eq!(
         plugins::mark(&host, &session).as_deref(),
         Some(plugins::SANDBOX)
     );
-    host.stop();
-}
-
-/// `daemon_recovery` for a session that was handed over a moment ago.
-#[test]
-fn daemon_recovery_keeps_the_lease_of_a_handed_over_session() {
-    let home = Home::new();
-    let mut daemon = DaemonProcess::start(&home.place, None);
-    let (tab, turn) = Tab::asking(&home, None);
-    tab.rc();
-    tab.wait_handover("done");
-    let lease = home.place.lease(&tab.session).unwrap();
-    daemon.kill();
-    turn.assert_cancelled();
-    let host = Host::start(&home.place);
-    let again = home.provider.next_turn();
-    assert_eq!(home.place.lease(&tab.session).unwrap().token, lease.token);
-    finish_and_check(&home, again, &tab.session);
-    host.stop();
-}
-
-/// The daemon tells what runs, and lets go of what nobody needs. A makima that
-/// is still there counts, although it does not come through the daemon.
-#[test]
-fn an_adopted_worker_is_a_worker_of_the_daemon() {
-    let home = Home::new();
-    home.set_init(YOLO);
-    let host = Host::start(&home.place);
-    let (tab, turn) = Tab::asking(&home, None);
-    let (session, pid) = (tab.session.clone(), tab.pid());
-    tab.rc();
-    tab.wait_told("done", HANDED_OVER);
-    assert_eq!(host.pid(&session), pid);
-    assert!(!has_database_open(pid));
-
-    // Its tools and its provider work as before.
-    let written = home.place.project().join("written");
-    turn.call("write", &json!({ "path": written, "content": FOUND }));
-    let next = home.provider.next_turn();
-    assert_eq!(fs::read_to_string(written).unwrap(), FOUND);
-    finish_and_check(&home, next, &session);
-    host.wait_idle(&session);
-
-    tab.rc();
-    tab.client.wait_for(DAEMONS_ALREADY, |message| {
-        message["id"] == 4 && message.to_string().contains(DAEMONS_ALREADY)
-    });
-    for (id, method) in [(5, SHUTDOWN), (6, SESSION_CLOSE)] {
-        let params = json!({ "session_id": session, "reason": "parked" });
-        tab.client
-            .send(json!({ "id": id, "method": method, "params": params }));
-        assert_eq!(tab.client.answer_to(id)["result"]["kept"], true);
-    }
-    let named = json!({ "session_id": session });
-    tab.client
-        .send(json!({ "id": 7, "method": SESSION_DELETE, "params": named }));
-    assert!(tab.client.answer_to(7)["error"].is_object());
-
-    let other = host.thread(&home);
-    host.pass(IDLE_LIMIT);
-    host.wait_resting(&other);
-    assert_eq!(host.pid(&session), pid, "the makima looks at it");
-    tab.leave();
-    poll_until("the makima to be gone for the daemon", || {
-        host.pass(IDLE_LIMIT);
-        host.info(&session).state == ThreadState::Resting
-    });
-    assert!(!is_running(pid));
-
-    host.prompt(&session, "and then?");
-    let resumed = home.provider.next_turn();
-    assert!(resumed.request.contains(ANSWER));
-    resumed.finish("that is all");
-    host.wait_idle(&session);
+    leave_to_daemon(tui);
     host.stop();
 }
 
 fn open_tui(home: &Home, args: &[&str]) -> Tui {
-    let mut command = home.command();
+    open_by(home.command(), args)
+}
+
+fn open_by(mut command: Command, args: &[&str]) -> Tui {
     command.env("TERM", "xterm-256color");
     command.arg(MODEL_ARG).args(args);
     Tui::open(command)
@@ -755,8 +597,17 @@ fn open_tui(home: &Home, args: &[&str]) -> Tui {
 pub(super) fn open_attached(home: &Home, args: &[&str]) -> Tui {
     let tui = open_tui(home, args);
     tui.wait_for_text(ON_DAEMON);
-    assert!(tui.workers().is_empty(), "nothing of the project runs here");
+    assert!(!has_plugins(&tui), "nothing of the project runs here");
     tui
+}
+
+/// Whether this makima runs a session host of its own.
+fn has_plugins(tui: &Tui) -> bool {
+    let tasks = fs::read_dir(format!("/proc/{}/task", tui.child.id())).unwrap();
+    let mut names = tasks
+        .flatten()
+        .filter_map(|task| fs::read_to_string(task.path().join("comm")).ok());
+    names.any(|name| name.trim_end() == HOST_THREAD)
 }
 
 fn leave_to_daemon(mut tui: Tui) {
@@ -773,6 +624,20 @@ fn assert_refused(tui: Tui) {
 fn command_line(tui: &mut Tui, command: &str) {
     tui.type_keys(command.as_bytes());
     tui.type_keys(ENTER);
+}
+
+/// Gives a {command} with an argument, of which {shown} is on screen then, and
+/// waits for the turn that comes of it. The list of commands takes no Enter while
+/// it asks the worker how the text could go on.
+fn command_until_turn(home: &Home, tui: &mut Tui, command: &str, shown: &str) -> Turn {
+    tui.type_keys(command.as_bytes());
+    tui.wait_for_text(shown);
+    loop {
+        tui.type_keys(ENTER);
+        if let Ok(turn) = home.provider.turns.recv_timeout(ENTER_LOST) {
+            return turn;
+        }
+    }
 }
 
 /// The one task that `task_spawn` answered with. The tools of the request talk
@@ -816,7 +681,6 @@ fn rc_mid_turn() {
     parent.call_all(&[("bash", &bash), ("task_wait", &wait)]);
     let project = home.place.project();
     poll_until("bash to run", || project.join("started").exists());
-    let worker = tui.worker();
 
     command_line(&mut tui, RC);
 
@@ -828,21 +692,23 @@ fn rc_mid_turn() {
     fs::write(project.join("go"), "").unwrap();
     let last = home.provider.next_turn();
     assert!(last.request.contains(FOUND) && last.request.contains("went"));
+    assert!(host.threads.list().is_empty(), "the turn runs still");
+    last.finish(ANSWER);
     tui.wait_for_text(ON_DAEMON);
+    tui.wait_for_text(ANSWER);
 
     // The terminal closes, with the makima in it.
+    let session = only_thread(&host);
+    let worker = host.pid(&session);
+    command_line(&mut tui, "and then?");
+    let turn = home.provider.next_turn();
     tui.terminal.take();
     signal(tui.child.id(), libc::SIGHUP);
     tui.wait();
-    let threads = host.threads.list();
-    let [thread] = threads.as_slice() else {
-        panic!("{threads:?}");
-    };
-    let session = thread.session_id.clone();
-    assert_eq!(host.pid(&session), worker);
     assert!(!has_database_open(worker));
-    finish_and_check(&home, last, &session);
+    turn.finish("it goes on");
     host.wait_idle(&session);
+    assert_eq!(stored(&store(&home), &session, "it goes on"), 1);
     host.stop();
     assert!(!is_running(worker));
 }
@@ -857,19 +723,7 @@ fn a_plugin_answers_in_its_window_after_rc() {
     command_line(&mut tui, RC);
     tui.wait_for_text(ON_DAEMON);
 
-    // The list of commands takes no Enter while it asks the worker how the text
-    // could go on.
-    let ask = |tui: &mut Tui, command: &str| {
-        tui.type_keys(command.as_bytes());
-        tui.wait_for_text(" why");
-        loop {
-            tui.type_keys(ENTER);
-            if let Ok(turn) = home.provider.turns.recv_timeout(ENTER_LOST) {
-                return turn;
-            }
-        }
-    };
-    let question = ask(&mut tui, "/btw why is that?");
+    let question = command_until_turn(&home, &mut tui, "/btw why is that?", " why");
     assert!(question.request.contains(ANSWER));
     tui.wait_for_text("Q: why is that?");
     question.say("because of");
@@ -879,7 +733,7 @@ fn a_plugin_answers_in_its_window_after_rc() {
     tui.type_keys(ESCAPE);
     tui.wait_for_frame("because of the milk", false);
 
-    let question = ask(&mut tui, "/btw why now?");
+    let question = command_until_turn(&home, &mut tui, "/btw why now?", " why");
     tui.wait_for_text("Q: why now?");
     tui.type_keys(ESCAPE);
     tui.wait_for_frame("Q: why now?", false);
@@ -893,10 +747,11 @@ fn a_makima_that_quits_leaves_the_daemon_its_session() {
     let home = Home::new();
     let host = Host::start(&home.place);
     let mut tui = open_tui(&home, &[]);
-    let worker = tui.worker();
     tui.wait_for_word(PROMPT_MARK);
+    // Also one in which nothing was said.
     command_line(&mut tui, RC);
     tui.wait_for_text(ON_DAEMON);
+    let worker = host.pid(&only_thread(&host));
     tui.type_keys(INTERRUPT);
     tui.wait_for_word(KEPT_BY_DAEMON);
     assert!(tui.wait().success());
@@ -909,14 +764,13 @@ fn a_makima_that_quits_leaves_the_daemon_its_session() {
 fn daemon_death_shows_in_the_makima_that_handed_over() {
     let home = Home::new();
     let mut daemon = DaemonProcess::start(&home.place, None);
-    let mut tui = open_tui(&home, &["--prompt", PROMPT]);
-    let turn = home.provider.next_turn();
-    let worker = tui.worker();
+    let mut tui = answered(&home, &[]);
     command_line(&mut tui, RC);
     tui.wait_for_text(ON_DAEMON);
+    command_line(&mut tui, "and then?");
+    let turn = home.provider.next_turn();
     daemon.kill();
     turn.assert_cancelled();
-    poll_until("the worker to leave", || !is_running(worker));
     tui.wait_for_text(DAEMON_LOST);
 }
 
@@ -968,9 +822,7 @@ fn a_new_session_in_an_attached_tab_leaves_the_thread_alone() {
     command_line(&mut tui, "/new");
 
     tui.wait_for_frame(ON_DAEMON, false);
-    let own = tui.worker();
-    let folder = fs::read_link(format!("/proc/{own}/cwd")).unwrap();
-    assert_eq!(folder, home.place.project());
+    assert!(has_plugins(&tui), "it is one of this makima");
     assert_eq!(host.pid(&session), worker);
     drop(tui);
     host.stop();
@@ -1074,12 +926,10 @@ fn an_attached_tab_goes_on_here_when_its_daemon_died() {
 fn a_session_of_another_makima_is_refused_beside_a_daemon() {
     let home = Home::new();
     let host = Host::start(&home.place);
-    let (tab, turn) = Tab::asking(&home, None);
-    wait_stored(&home, &tab.session, PROMPT);
-    assert_refused(open_tui(&home, &["-c", &tab.session]));
-    turn.finish(ANSWER);
-    tab.client.wait_for_record(ANSWER);
-    tab.leave();
+    let tui = answered(&home, &[]);
+    let session = only_session(&home);
+    assert_refused(open_tui(&home, &["-c", &session]));
+    drop(tui);
     host.stop();
 }
 
@@ -1136,25 +986,4 @@ fn keys_that_come_with_a_resize_arrive() {
         typed.push(key);
         tui.wait_for_text(&typed);
     }
-}
-
-/// Another makima took the session while the daemon was away, so it is not the daemon's to go on.
-#[test]
-fn a_session_that_a_makima_took_meanwhile_is_given_up() {
-    let home = Home::new();
-    let host = Host::start(&home.place);
-    let (session, turn) = host.asking(&home);
-    host.stop();
-    turn.assert_cancelled();
-    let tab = Tab::resume(&home, &session);
-    let turn = home.provider.next_turn();
-
-    let host = Host::start(&home.place);
-    poll_until("the daemon to give it up", || {
-        home.place.lease(&session).is_none()
-    });
-    turn.finish(ANSWER);
-    tab.client.wait_for_record(ANSWER);
-    tab.leave();
-    host.stop();
 }

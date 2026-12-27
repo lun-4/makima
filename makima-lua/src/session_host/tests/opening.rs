@@ -36,7 +36,6 @@ use test_case::test_case;
 use super::super::lock::claim_lock;
 use super::super::open::{LOAD_SESSION_FAILED, OPEN_PANICKED, Refusal, load_failure, reopen};
 use super::super::runtime::{ProviderSource, SessionRuntime, publish_claimed};
-use super::handover::{NoDaemon, link};
 use super::{
     Fixture, PROVIDER, STARTUP_MODEL, claim_as_another_process, prepared, push_root_config,
     release, root_config,
@@ -840,14 +839,10 @@ fn last_session_that_is_refused_starts_no_other(refused: Refused) {
 #[test_case(true; "in_the_daemon")]
 #[test_case(false; "in_a_terminal")]
 fn a_worker_of_the_daemon_gives_load_memory_back_at_once(is_daemons: bool) {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with(|ctx| ctx.is_daemons = is_daemons);
     let mut session = fixture.blank();
     session.push_message(Message::user("x".repeat(LONG_SESSION_BYTES)));
     session.save(&fixture.storage).unwrap();
-    let custody = link(&fixture, Arc::new(NoDaemon), |_| {});
-    if is_daemons {
-        custody.owner_came();
-    }
     let opened = open_as(
         &fixture,
         OpenSession::Stored { id: session.id },

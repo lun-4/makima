@@ -1,6 +1,5 @@
 mod acp;
-mod handshake;
-mod launcher;
+mod host;
 mod stack;
 pub mod stats;
 mod storage;
@@ -352,19 +351,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 trust_mode,
             )?;
         }
-        Some(Command::Worker {
-            beside_model,
-            ask_trust,
-            owned,
-        }) => {
-            let launch = worker::Launch {
-                cwd: startup_cwd()?,
-                beside: beside_model,
-                asks_trust: ask_trust,
-                owned,
-            };
-            worker::run(&cli, launch)?;
-        }
+        Some(Command::Worker) => worker::run(&cli, &startup_cwd()?)?,
         None => {
             tui::run(cli, startup_cwd()?)?;
         }

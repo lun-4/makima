@@ -17,7 +17,7 @@ use serde::Deserialize;
 use crate::agent_errors::AgentApiError;
 use crate::api::env::host_state_dir;
 use crate::api::ui::view::FrontendViewStore;
-use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip, ui_roundtrip};
+use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::lua_serde::{error_text, from_lua, from_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -92,7 +92,13 @@ struct SetTitleOpts {
     title: String,
 }
 
-from_lua_serde!(ReadOpts, MessagesOpts, SetTitleOpts);
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct HandOverOpts {
+    stops_jobs: bool,
+}
+
+from_lua_serde!(HandOverOpts, ReadOpts, MessagesOpts, SetTitleOpts);
 
 /// The session id an options table must name: missing or malformed is an error.
 fn required_session(raw: Option<String>) -> Result<MakimaId, String> {
@@ -444,26 +450,29 @@ async fn confirm_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<V
     Ok((Some(settings_value(&lua, thinking)?), None))
 }
 
-/// Hands the session to the ukai daemon of this machine, so that it goes on
-/// when makima exits. That happens at the first moment without a tool call
-/// under way, background calls included, and the session's `daemon` view is
-/// "pending" until then. Called again meanwhile, it calls the handover off. A
-/// notice tells how it went.
+/// Closes the session here and has the ukai daemon of this machine open it, so
+/// that it goes on when makima exits. The tab shows it there. That happens once
+/// nothing runs in it: no turn, tool call, background job, open question or
+/// subagent. Until then the session's `daemon` view is "pending". Called again
+/// meanwhile, it calls the handover off. A notice tells how it went.
 ///
+/// @param opts table? `stops_jobs` (boolean?) ends the background jobs instead of waiting for them, and calls nothing off.
 /// @return (boolean|nil, string|nil) `true` once it is under way or called off, or nil and an error, for example when the daemon has the session already.
 /// @example
 /// local ok, err = makima.session.hand_over()
+/// local ok, err = makima.session.hand_over({ stops_jobs = true })
 #[lua_fn]
-async fn hand_over(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaResult<Pair<bool>> {
+async fn hand_over(
+    lua: Lua,
+    #[ctx] tx: Option<flume::Sender<UiAction>>,
+    opts: Option<HandOverOpts>,
+) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
         return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
     }
     try_pair!(crate::runtime::validate_plugin_effect(&lua));
-    let toggled = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::ToggleHandover {
-        reply_tx,
-    });
-    try_pair!(try_pair!(toggled.await));
-    Ok((Some(true), None))
+    let HandOverOpts { stops_jobs } = opts.unwrap_or_default();
+    roundtrip(lua, tx, SessionRequest::HandOver { stops_jobs }).await
 }
 
 fn thinking_setting(settings: Value) -> Result<ThinkingConfig, String> {

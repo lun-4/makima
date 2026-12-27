@@ -1,6 +1,6 @@
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{
-    Asker, BuiltinAction, Handover, NoticeLevel, StorageState, UiAction, WinEvent, WorkerNotice,
+    Asker, BuiltinAction, NoticeLevel, StorageState, UiAction, WinEvent, WorkerNotice,
 };
 use makima_storage::store::StoreStatus;
 
@@ -50,11 +50,9 @@ impl UiSink for Tab<'_, '_> {
             | UiAction::ListInputHistory { .. }
             | UiAction::RecallInputHistory { .. }
             | UiAction::RemoveInputHistory { .. }
-            | UiAction::ToggleHandover { .. }
             | UiAction::ProviderUsageAck(_) => tracing::error!("{WORKER_ACTION}"),
             UiAction::Notice { text, level } => self.notify(text, level),
             UiAction::Storage(state) => event_loop.follow_storage(idx, state),
-            UiAction::Handover(state) => event_loop.follow_handover(idx, state),
             UiAction::WorkerNotice(WorkerNotice {
                 session_id,
                 level,
@@ -69,16 +67,18 @@ impl UiSink for Tab<'_, '_> {
                 event_loop.sessions[named.unwrap_or(idx)].app.notify(notice);
             }
             UiAction::MessageLabelChanged(label) => {
-                event_loop.sessions[idx]
-                    .app
-                    .message_labels
-                    .invalidate(label);
+                let worker = event_loop.sessions[idx].ctx.worker.clone();
+                let tabs = event_loop.sessions.iter_mut();
+                for tab in tabs.filter(|tab| tab.ctx.worker.is_same(&worker)) {
+                    tab.app.message_labels.invalidate(label);
+                }
             }
             UiAction::SetWindowTitle(title) => {
                 if idx == event_loop.focused {
                     name_window(&title);
                 }
-                event_loop.sessions[idx].window_title = Some(title);
+                let worker = &event_loop.sessions[idx].ctx.worker;
+                worker.state().window_title = Some(title);
             }
             UiAction::EditCopy {
                 session_id,
@@ -187,8 +187,8 @@ impl UiSink for Tab<'_, '_> {
 }
 
 impl EventLoop<'_> {
-    /// Performs {action} of the worker behind the tab at {idx}. When several
-    /// tabs share it, that is the one the user looks at.
+    /// Performs {action} of the worker behind the tab at {idx}. Of the tabs that
+    /// share it, that is the one the user looks at, if it is one of them.
     pub(super) fn render_in(&mut self, idx: usize, action: UiAction) {
         let focused = &self.sessions[self.focused].ctx.worker;
         let idx = if self.sessions[idx].ctx.worker.is_same(focused) {
@@ -206,14 +206,6 @@ impl EventLoop<'_> {
             idx,
         }
         .render(action);
-    }
-
-    fn follow_handover(&self, idx: usize, state: Handover) {
-        let worker = &self.sessions[idx].ctx.worker;
-        if state == Handover::Done {
-            worker.release();
-        }
-        worker.state().handover = state;
     }
 
     /// The store of a tab's worker went away or came back, or turns the worker

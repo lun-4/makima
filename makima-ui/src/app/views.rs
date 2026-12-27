@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering;
 
 use makima_domain::LockExt;
 use makima_lua::{
-    AgentLifecycle, AgentStatus, AgentView, DaemonStatus, DaemonView, Handover, InputPrefix,
-    ModeView, RetryView, SessionClient, SessionView, ShownConfig, StorageView, TurnStatus,
+    AgentLifecycle, AgentStatus, AgentView, DaemonStatus, DaemonView, InputPrefix, ModeView,
+    RetryView, SessionClient, SessionView, ShownConfig, StorageView, TurnStatus,
 };
 use makima_storage::store::StoreStatus;
 
@@ -119,16 +119,16 @@ impl App {
             StoreStatus::Disconnected { since_ms } => (false, Some(since_ms)),
         };
         set_opt_text(refusal, worker.refusal.as_deref());
-        view.daemon = match &worker.handover {
-            Handover::None => None,
-            Handover::Pending { waiting_for } => Some(DaemonView {
-                status: DaemonStatus::Pending,
-                waiting_for: waiting_for.clone(),
-            }),
-            Handover::Done => Some(DaemonView {
+        view.daemon = match &self.goes_to_daemon {
+            _ if worker.is_daemons => Some(DaemonView {
                 status: DaemonStatus::Attached,
                 waiting_for: Vec::new(),
             }),
+            Some(waiting_for) => Some(DaemonView {
+                status: DaemonStatus::Pending,
+                waiting_for: waiting_for.clone(),
+            }),
+            None => None,
         };
         set_opt_text(
             &mut view.save_error,

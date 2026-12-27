@@ -6,7 +6,6 @@ mod asks;
 mod channel;
 mod copies;
 mod fleet;
-mod handover;
 mod launch;
 mod mesh;
 mod plugins;
@@ -22,13 +21,11 @@ mod worker;
 
 pub use self::{
     copies::{CopyError, LOST_CONTACT},
-    handover::{ADOPTION_TIMEOUT, AdoptError, HandoverError, Offer, Offered},
     launch::{
         Access, LaunchRequest, LaunchSpec, Mount, NativeSpawner, NetworkAccess, Spawner, SpecError,
     },
     mesh::{BAD_SECRET, MeshError, NOT_ENROLLED, REVOKED, TICKET_LIFETIME},
     plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
-    process::detach,
     projects::{NoAnswer, ProjectError},
     server::{Daemon, NOT_FROM_A_PHONE, Network, OWNER_ONLY, Options, StartError, Web},
     state::Now,

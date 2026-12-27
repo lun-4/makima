@@ -166,17 +166,28 @@ pub struct Closed {
     pub kept: bool,
 }
 
-/// Whether a daemon runs the worker, or is about to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GiveParams {
+    pub session_id: MakimaId,
+    /// Ends what runs in the background first. Its agent hears so, and may go
+    /// on with a turn.
+    #[serde(default)]
+    pub stops_jobs: bool,
+    /// Without it, the answer only says what runs.
+    pub now: bool,
+}
+
+/// What came of a [`GiveParams`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum Handover {
-    /// The worker goes with whoever launched it.
-    #[default]
-    None,
-    /// The daemon takes over once nothing here is under way any more.
-    Pending { waiting_for: Vec<String> },
-    /// The worker goes with the daemon.
-    Done,
+pub struct Given {
+    /// The session is saved, closed and released.
+    pub is_given: bool,
+    /// What still runs otherwise, for the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_for: Vec<String>,
+    /// How many of those run in the background, where they can be stopped.
+    #[serde(default)]
+    pub jobs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +294,12 @@ pub enum SessionRequest {
     SetTitle {
         id: String,
         title: String,
+    },
+    /// Hands the session that the user looks at to the daemon of this machine,
+    /// or calls that off.
+    HandOver {
+        /// Ends what runs in the background instead of waiting for it.
+        stops_jobs: bool,
     },
     Notify(SessionNotify),
 }

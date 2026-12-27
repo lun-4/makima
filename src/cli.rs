@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
@@ -17,6 +16,7 @@ use crate::print::OutputFormat;
 use crate::storage_setup::{StorageServer, parse_storage_server, select_from_env};
 
 const STORE_FLAG: &str = "--storage-server";
+const ONE_RUN_FLAGS: [&str; 2] = ["--yolo", "--trust"];
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7744";
 pub const DEFAULT_WEB: &str = "127.0.0.1:7745";
 
@@ -219,13 +219,13 @@ impl Cli {
         }
     }
 
-    /// The flags that every worker of this TUI runs with. Names every flag, so
-    /// that a new one has to say whether it is the worker's.
-    pub fn is_owned_worker(&self) -> bool {
-        matches!(self.command, Some(Command::Worker { owned: true, .. }))
+    pub fn is_worker(&self) -> bool {
+        matches!(self.command, Some(Command::Worker))
     }
 
-    pub fn worker_args(&self) -> Vec<OsString> {
+    /// The flags that say how a session runs, as a worker takes them. Names
+    /// every flag, so that a new one has to say whether it is one of them.
+    fn worker_args(&self) -> Vec<String> {
         let Self {
             no_commands,
             no_plugins,
@@ -240,7 +240,7 @@ impl Cli {
             system_prompt,
             append_system_prompt,
             storage_server,
-            // See `first_worker_args`.
+            // Of the first session alone.
             model: _,
             last_session: _,
             continue_session: _,
@@ -248,7 +248,7 @@ impl Cli {
             command: _,
             prompt: _,
             exit_on_done: _,
-            // Without a TUI there is no worker.
+            // Of the modes without a TUI.
             print: _,
             images: _,
             verbose: _,
@@ -286,12 +286,12 @@ impl Cli {
             ("--trust", trust),
             ("--no-project", no_project),
         ];
-        let mut args: Vec<OsString> = switches
+        let mut args: Vec<String> = switches
             .into_iter()
             .filter(|(_, set)| **set)
-            .map(|(flag, _)| flag.into())
+            .map(|(flag, _)| flag.to_owned())
             .collect();
-        let mut value = |flag: &str, value: &str| args.push(format!("{flag}={value}").into());
+        let mut value = |flag: &str, value: &str| args.push(format!("{flag}={value}"));
         for tool in allowed_tools {
             value("--allowed-tools", tool);
         }
@@ -313,28 +313,18 @@ impl Cli {
         args
     }
 
-    /// Of [`Self::worker_args`], those that also hold for later workers of a session that a daemon
-    /// has by then. What allows more counts for one run, and the daemon has a store of its own.
+    /// Of [`Self::worker_args`], those that hold for every worker of a session that goes to a
+    /// daemon, which has a store of its own.
     pub fn lasting_args(&self) -> Vec<String> {
-        const NOT_LASTING: [&str; 3] = ["--yolo", "--trust", STORE_FLAG];
-        let args = self.worker_args().into_iter();
-        args.map(|arg| arg.to_string_lossy().into_owned())
-            .filter(|arg| !NOT_LASTING.contains(&flag_name(arg)))
-            .collect()
+        let mut args = self.worker_args();
+        args.retain(|arg| !ONE_RUN_FLAGS.contains(&arg.as_str()) && flag_name(arg) != STORE_FLAG);
+        args
     }
 
-    /// The flags for the worker of the first tab alone: later tabs start on
-    /// the saved model, with a session of their own.
-    pub fn first_worker_args(&self) -> Vec<OsString> {
-        let mut args = Vec::new();
-        if let Some(model) = &self.model {
-            args.push(format!("--model={model}").into());
-        }
-        if let Some(Some(id)) = &self.continue_session {
-            args.push(format!("--continue={id}").into());
-        } else if self.last_session {
-            args.push("--last".into());
-        }
+    /// Those that allow more, which count for one run: there for the first worker alone.
+    pub fn first_run_args(&self) -> Vec<String> {
+        let mut args = self.worker_args();
+        args.retain(|arg| ONE_RUN_FLAGS.contains(&arg.as_str()));
         args
     }
 
@@ -342,10 +332,8 @@ impl Cli {
     /// runs already does not hear of them.
     pub fn session_flags(&self) -> Vec<String> {
         let model = self.model.as_ref().map(|_| "--model".to_owned());
-        let others = self.worker_args().into_iter().map(|arg| {
-            let arg = arg.to_string_lossy();
-            flag_name(&arg).to_owned()
-        });
+        let others = self.worker_args();
+        let others = others.iter().map(|arg| flag_name(arg).to_owned());
         let mut flags: Vec<String> = model.into_iter().chain(others).collect();
         flags.retain(|flag| flag != STORE_FLAG);
         // Those of one tool each come in a row.
@@ -523,20 +511,10 @@ pub enum Command {
         #[command(subcommand)]
         action: StorageAction,
     },
-    /// Run the sessions of one tab for the process that started this one, which
-    /// learns on stdout where to connect
+    /// Run one thread for the daemon that started this process, which learns on
+    /// stdout where to connect
     #[command(hide = true)]
-    Worker {
-        /// What a blank session starts on without a saved model that can be used
-        #[arg(long)]
-        beside_model: Option<ModelId>,
-        /// Whoever started this can answer the folder trust question
-        #[arg(long)]
-        ask_trust: bool,
-        /// A daemon runs this worker, on the store that it serves
-        #[arg(long)]
-        owned: bool,
-    },
+    Worker,
 }
 
 #[derive(Subcommand)]
@@ -998,9 +976,8 @@ mod tests {
             "--exit-on-done",
             "--prompt=hello",
         ]);
-        let program = [OsString::from("makima")];
-        let args = program.into_iter().chain(cli.worker_args());
-        let worker = Cli::parse_from(args.chain(["worker".into()]));
+        let args = ["makima".to_owned()].into_iter().chain(cli.worker_args());
+        let worker = Cli::parse_from(args.chain(["worker".to_owned()]));
 
         assert!(worker.no_commands && worker.no_plugins && worker.no_jit);
         assert!(worker.yolo && worker.automode && worker.trust);
@@ -1010,7 +987,7 @@ mod tests {
         assert_eq!(worker.system_prompt.as_deref(), Some(PROMPT_TEXT));
         assert_eq!(worker.append_system_prompt.as_deref(), Some(PROMPT_TEXT));
         assert_eq!(worker.storage_server, Some(StorageServer::Off));
-        assert_eq!(worker.model, None, "a later tab starts on the saved model");
+        assert_eq!(worker.model, None, "the session has one");
         assert_eq!(worker.prompt, None);
         assert!(!worker.exit_on_done);
     }
@@ -1024,12 +1001,11 @@ mod tests {
         assert_eq!(cli.lasting_args(), expected);
     }
 
-    #[test_case(&["--model=openai/gpt-5"], &["--model=openai/gpt-5"]; "model")]
-    #[test_case(&["-c", SESSION_ID], &["--continue=abc"]; "session")]
-    #[test_case(&["-l"], &["--last"]; "last session")]
-    #[test_case(&["-c"], &[]; "the picker is the tui's")]
-    fn first_worker_opens_what_the_user_named(given: &[&str], expected: &[&str]) {
+    #[test_case(&["--yolo", "--no-jit"], &["--yolo"] ; "yolo")]
+    #[test_case(&["--trust", "--yolo"], &["--yolo", "--trust"] ; "both")]
+    #[test_case(&["--storage-server=off", "--no-project"], &[] ; "nothing_that_lasts")]
+    fn what_allows_more_counts_for_one_run(given: &[&str], expected: &[&str]) {
         let cli = Cli::parse_from(["makima"].iter().chain(given));
-        assert_eq!(cli.first_worker_args(), expected);
+        assert_eq!(cli.first_run_args(), expected);
     }
 }

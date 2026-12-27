@@ -41,9 +41,9 @@ use crate::reference::{ExpandParams, Expansion, ReferenceList, ReferenceListPara
 use crate::rewind::{RewindCancel, RewindCommit, RewindOffer, RewindParams, RewindResult};
 use crate::rpc::{CodecError, encode_notification};
 use crate::session::{
-    CloseParams, Closed, DeleteParams, Handover, HoldParams, Interrupted, ListParams, OpenParams,
-    OpenedSession, RetitleParams, SessionNotify, SessionRow, SessionState, ShutdownResult,
-    StorageState,
+    CloseParams, Closed, DeleteParams, GiveParams, Given, HoldParams, Interrupted, ListParams,
+    OpenParams, OpenedSession, RetitleParams, SessionNotify, SessionRow, SessionState,
+    ShutdownResult, StorageState,
 };
 use crate::splash::{SplashHide, SplashShow, SplashTaken, SplashUpdate};
 use crate::state::{StateGetParams, StateSetParams, StateStored, StateValue};
@@ -174,6 +174,8 @@ methods! {
     "_makima/session/activate" => SESSION_ACTIVATE: ToWorker(SessionParams);
     /// Answered once the session is saved and released.
     "_makima/session/close" => SESSION_CLOSE: ToWorker(CloseParams) -> Closed;
+    /// Gives a session up for another process, once nothing runs in it any more.
+    "_makima/session/give" => SESSION_GIVE: ToWorker(GiveParams) -> Given;
     /// Answered once the session is gone, open or not.
     "_makima/session/delete" => SESSION_DELETE: ToWorker(DeleteParams) -> ();
     /// Newest first.
@@ -185,8 +187,6 @@ methods! {
     "_makima/shutdown" => SHUTDOWN: ToWorker(()) -> ShutdownResult;
     /// For a new client and on every change.
     "_makima/storage" => STORAGE: FromWorker(StorageState);
-    /// For a new client and on every change.
-    "_makima/handover" => HANDOVER: FromWorker(Handover);
     /// To the worker's owner, on every change.
     "_makima/clients" => CLIENTS: FromWorker(ClientsParams);
     "_makima/notice" => WORKER_NOTICE: FromWorker(WorkerNotice);

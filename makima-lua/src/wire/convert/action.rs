@@ -205,6 +205,7 @@ impl From<SessionRequest> for session::SessionRequest {
             SessionRequest::Focus { id } => Self::Focus { id },
             SessionRequest::Delete { id } => Self::Delete { id },
             SessionRequest::SetTitle { id, title } => Self::SetTitle { id, title },
+            SessionRequest::HandOver { stops_jobs } => Self::HandOver { stops_jobs },
             SessionRequest::Notify(notify) => Self::Notify(notify),
         }
     }
@@ -222,6 +223,7 @@ impl From<session::SessionRequest> for SessionRequest {
             session::SessionRequest::Focus { id } => Self::Focus { id },
             session::SessionRequest::Delete { id } => Self::Delete { id },
             session::SessionRequest::SetTitle { id, title } => Self::SetTitle { id, title },
+            session::SessionRequest::HandOver { stops_jobs } => Self::HandOver { stops_jobs },
             session::SessionRequest::Notify(notify) => Self::Notify(notify),
         }
     }

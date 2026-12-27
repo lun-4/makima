@@ -40,9 +40,9 @@ impl SessionRuntime {
         if matches!(self.app.phase, Phase::WorkerLost { .. }) {
             return false;
         }
-        let Some(reason) = self.ctx.worker.lost(&self.app.lua_event_handle) else {
+        if !self.ctx.worker.is_gone(&self.app.lua_event_handle) {
             return false;
-        };
+        }
         self.ctx.worker.state().is_lost = true;
         self.pending_approval = None;
         self.notifications.reset();
@@ -50,8 +50,8 @@ impl SessionRuntime {
         if self.app.phase == Phase::Ended {
             return false;
         }
-        error!(id = %self.id(), reason, "the session worker is gone");
-        self.app.worker_lost(&reason);
+        error!(id = %self.id(), "the session worker is gone");
+        self.app.worker_lost();
         if self.app.exit_on_done {
             self.app.exit_request = ExitRequest::Error;
         }

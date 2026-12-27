@@ -90,8 +90,8 @@ pub use makima_protocol::queue::{
 };
 pub use makima_protocol::rewind::{RewindResult, RewindTarget};
 pub use makima_protocol::session::{
-    CloseReason, Closed, Handover, Interrupted, OpenParams, OpenReason, OpenSession, OpenedSession,
-    SessionEnd, SessionRow, SessionState, ShutdownResult, StorageState,
+    CloseReason, Closed, GiveParams, Given, Interrupted, OpenParams, OpenReason, OpenSession,
+    OpenedSession, SessionEnd, SessionRow, SessionState, ShutdownResult, StorageState,
 };
 pub use makima_protocol::splash::FIELD_STYLE as SPLASH_FIELD_STYLE;
 pub use makima_protocol::state::StateSetParams;

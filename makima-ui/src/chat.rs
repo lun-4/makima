@@ -359,6 +359,10 @@ impl Chat {
         self.messages_panel.set_scroll_top(top);
     }
 
+    pub fn return_to_line(&mut self, top: u32) {
+        self.messages_panel.return_to_line(top);
+    }
+
     pub fn half_page(&self) -> i32 {
         self.messages_panel.half_page()
     }

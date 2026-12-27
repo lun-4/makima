@@ -83,7 +83,7 @@ impl SessionRuntime {
         }
         // That one would start in this worker, which the daemon runs for this
         // session alone.
-        if clear_context && target == self.handles.root && self.ctx.worker.state().is_daemons() {
+        if clear_context && target == self.handles.root && self.ctx.worker.state().is_daemons {
             return self.refuse_plan_approval(Some(target), DAEMON_IMPLEMENTS_HERE.into());
         }
         self.app.plan_approval_pending = true;

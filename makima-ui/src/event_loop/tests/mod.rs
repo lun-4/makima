@@ -84,6 +84,7 @@ mod commands;
 mod config;
 mod discovery;
 mod focus;
+mod handoff;
 mod input;
 mod input_history;
 mod lock;
@@ -212,6 +213,7 @@ impl EventLoop<'_> {
         };
         self.ctx.set_host(SessionHost::for_test(ctx));
         self.ctx.lua_event_handle = port_on(&self.ctx, events);
+        self.own = same_worker(&self.ctx);
     }
 
     pub(in crate::event_loop) fn submit_text(&mut self, idx: usize, text: String) -> UiReply {
@@ -678,6 +680,11 @@ pub(super) fn start_same_worker(ctx: &TabCtx) -> StartWorker {
     Arc::new(move |_| Ok((ctx.lock().unwrap().clone(), no_greeting())))
 }
 
+/// The host that every tab of makima's own gets.
+pub(super) fn same_worker(ctx: &TabCtx) -> OwnWorker {
+    OwnWorker::new(start_same_worker(ctx), Some(ctx.clone()))
+}
+
 pub(super) fn no_greeting() -> Greeting {
     Greeting {
         needs_login: false,
@@ -704,7 +711,7 @@ fn event_loop_on<'t>(
         drawn_question: None,
         terminal_focused: true,
         notifier: None,
-        start_worker: start_same_worker(&ctx),
+        own: same_worker(&ctx),
         daemon: None,
         ctx,
         input: InputReader::disconnected(),

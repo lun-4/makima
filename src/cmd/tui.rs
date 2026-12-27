@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::mem;
@@ -11,18 +12,21 @@ use crossterm::style::Stylize;
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::StorageConfig;
-use makima_config::project::TrustQuestion;
+use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
 use makima_lua::OpenSession;
 use makima_storage::StateDir;
 use makima_storage::store::CwdKey;
 use makima_ui::{
-    DaemonThread, Deferral, EventLoopParams, Launcher, LocalDaemon, RunOutcome, StartupSessions,
-    StopRequest,
+    DaemonThread, Deferral, EventLoopParams, Launcher, LocalDaemon, RunFlags, RunOutcome,
+    StartupSessions, StopRequest,
 };
+use ukai_protocol::FirstRun;
 
-use super::launcher::{FirstWorker, ProcessLauncher, own_program};
-use super::stack::{Build, Startup, build_startup_stack, session_picker_requested};
+use super::host::InProcess;
+use super::stack::{
+    Build, Startup, build_startup_stack, initial_workspace, session_picker_requested,
+};
 use crate::cli::Cli;
 use crate::headless::HeadlessParams;
 use crate::logging;
@@ -134,7 +138,7 @@ fn run_headless(
 }
 
 /// The session that the flags name. `None` also for one that nobody can find:
-/// the worker, which looks for it too, says why.
+/// whoever opens it says why.
 fn wanted_session(cli: &Cli, cwd: &Path, storage: &StateDir) -> Option<MakimaId> {
     let id = match &cli.continue_session {
         Some(id) => id.clone(),
@@ -148,27 +152,32 @@ fn wanted_session(cli: &Cli, cwd: &Path, storage: &StateDir) -> Option<MakimaId>
 }
 
 /// The session that the flags name, if the daemon of this machine has it. No
-/// worker starts here for it, so nothing of its project runs here either.
+/// host starts here for it, so nothing of its project runs here either.
 fn attach_first(
     cli: &Cli,
     launch_cwd: &Path,
     storage: &StateDir,
     daemon: &LocalDaemon,
-) -> Result<Option<FirstWorker>> {
+) -> Result<Option<(StartupSessions, PathBuf)>> {
     let Some(id) = wanted_session(cli, launch_cwd, storage) else {
         return Ok(None);
     };
     let attached = daemon.attach(id).map_err(|error| eyre!(error))?;
-    Ok(attached.map(|DaemonThread { worker, cwd }| FirstWorker {
-        env: worker.setup.env.clone(),
-        worker,
-        resumed: Some(OpenSession::Stored { id }),
+    Ok(attached.map(|DaemonThread { worker, cwd }| {
         // The folder of a project may have moved since.
-        cwd: Some(cwd)
-            .filter(|cwd| cwd.is_dir())
-            .unwrap_or_else(|| launch_cwd.to_owned()),
-        storage: StorageConfig::default(),
+        let cwd = Some(cwd).filter(|cwd| cwd.is_dir());
+        (
+            StartupSessions::Resume(worker, OpenSession::Stored { id }),
+            cwd.unwrap_or_else(|| launch_cwd.to_owned()),
+        )
     }))
+}
+
+/// The environment of this process, without what is no text.
+fn shell_env() -> BTreeMap<String, String> {
+    env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
 }
 
 /// Runs {ui}, which a signal or a closed terminal ends as the user does. While
@@ -221,49 +230,58 @@ fn run_tui(
     stop: &StopRequest,
     deferral: &mut Option<Deferral>,
 ) -> Result<()> {
+    // Before anything of a `.env` file is in it.
+    let run = RunFlags {
+        lasting: cli.lasting_args(),
+        first: FirstRun {
+            flags: cli.first_run_args(),
+            env: shell_env(),
+        },
+    };
     let (storage, mut warnings) = open_state(&cli)?;
     let can_ask = io::stdin().is_terminal() && io::stderr().is_terminal();
-    let daemon = LocalDaemon::new(storage.clone());
+    let prompt = cli.prompt.take();
+    let cli = Arc::new(cli);
+    let daemon = LocalDaemon::new(storage.clone(), run);
     let attached = attach_first(&cli, &launch_cwd, &storage, &daemon)?;
-    let start_in = attached
-        .as_ref()
-        .map_or(launch_cwd, |first| first.cwd.clone());
-    let launcher = Arc::new(ProcessLauncher::new(own_program()?, &cli, start_in));
-    let flags = cli.session_flags();
-    if attached.is_some() && !flags.is_empty() {
-        warnings.push(format!("{FLAGS_TOO_LATE}: {}", flags.join(", ")));
-    }
-    let FirstWorker {
-        worker,
-        resumed,
-        cwd,
-        storage: log_limits,
-        env,
-    } = match attached {
-        Some(first) => first,
+    let (attached, cwd, resumed) = match attached {
+        Some((sessions, cwd)) => (Some(sessions), cwd, None),
         None => {
-            let ask = |question: &TrustQuestion| makima_ui::ask_trust(question, stop);
-            launcher.launch_first(&cli, can_ask.then_some(&ask))?
+            let (cwd, resumed) = initial_workspace(&cli, launch_cwd, &storage)?;
+            (None, cwd, resumed)
         }
     };
-    logging::init(&log_limits, &env);
     env::set_current_dir(&cwd).with_context(|| format!("enter {}", cwd.display()))?;
-    let mut initial_prompt =
-        read_initial_prompt(cli.prompt.take(), io::stdin(), !io::stdin().is_terminal())?;
+    let host = Arc::new(InProcess::new(Arc::clone(&cli), storage, cwd));
+    let mut sessions = match attached {
+        Some(sessions) => {
+            let flags = cli.session_flags();
+            if !flags.is_empty() {
+                warnings.push(format!("{FLAGS_TOO_LATE}: {}", flags.join(", ")));
+            }
+            logging::init(&StorageConfig::default(), &ClientEnv::of_global_file());
+            sessions
+        }
+        None => {
+            let worker =
+                host.start_first(|question| can_ask.then(|| makima_ui::ask_trust(question, stop)))?;
+            match resumed {
+                Some(session) => StartupSessions::Resume(worker, session),
+                None => StartupSessions::New(worker),
+            }
+        }
+    };
+    let mut initial_prompt = read_initial_prompt(prompt, io::stdin(), !io::stdin().is_terminal())?;
 
     let mut session_picker = session_picker_requested(&cli);
-    let mut sessions = match resumed {
-        Some(session) => StartupSessions::Resume(worker, session),
-        None => StartupSessions::New(worker),
-    };
-    // A reload has the old workers until the new ones are there, so from here on
+    // A reload has the old host until the new one is there, so from here on
     // there is always a session to save.
     *deferral = Some(stop.defer());
     loop {
         let outcome = makima_ui::run(
             EventLoopParams {
                 sessions,
-                launcher: Arc::clone(&launcher) as Arc<dyn Launcher>,
+                launcher: Arc::clone(&host) as Arc<dyn Launcher>,
                 daemon: daemon.clone(),
                 startup_warnings: std::mem::take(&mut warnings),
                 exit_on_done: cli.exit_on_done,
@@ -280,7 +298,7 @@ fn run_tui(
                     let colored = io::stderr().is_terminal();
                     eprintln!("{}", exit_resume_hint(&session_id.to_string(), colored));
                 }
-                launcher.finish();
+                host.finish();
                 if code != 0 {
                     crate::flush_defaults();
                     std::process::exit(code);

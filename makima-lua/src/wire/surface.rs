@@ -9,12 +9,11 @@ use makima_agent::{McpHandle, McpServerStatus, ModeRegistry};
 use makima_commands::{CommandMenu, CommandRegistry, RegistrySubscription};
 use makima_protocol::mcp::{McpList, McpServer, McpStatus};
 use makima_protocol::method::{
-    BAR, COMMANDS_LIST, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, Method, STORAGE, TOAST,
-    notice,
+    BAR, COMMANDS_LIST, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, Method, STORAGE, TOAST, notice,
 };
 use makima_protocol::mode::{ModeInfo, ModeList};
 use makima_protocol::rpc::CodecError;
-use makima_protocol::session::{Handover, StorageState};
+use makima_protocol::session::StorageState;
 use makima_protocol::status;
 
 use super::convert::command::wire_menu;
@@ -325,18 +324,6 @@ impl Snapshot for StorageState {
     }
 }
 
-impl Snapshot for Handover {
-    type Message = HANDOVER;
-
-    fn covers(&self, next: &Self) -> bool {
-        self == next
-    }
-
-    fn wire(&self) -> Self {
-        self.clone()
-    }
-}
-
 struct McpPush {
     /// `None` without a configured server.
     servers: Option<McpHandle>,
@@ -412,20 +399,14 @@ pub(super) fn pushed_by_host(sessions: &SessionHost) -> Vec<Box<dyn Pushed>> {
     let Some((servers, config_error)) = sessions.mcp() else {
         return Vec::new();
     };
-    let mut pushed = vec![
+    vec![
         push(Arc::clone(sessions.storage())),
         Box::new(McpPush {
             servers,
             config_error,
             seen: None,
         }),
-    ];
-    pushed.extend(
-        sessions
-            .custody()
-            .map(|custody| push(Arc::clone(custody.shown()))),
-    );
-    pushed
+    ]
 }
 
 /// Resolves once {published} holds another value than {seen}.

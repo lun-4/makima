@@ -41,8 +41,8 @@ use event_listener::Listener;
 use flume::RecvTimeoutError;
 use makima_agent::RESTART_TOOL_INTERRUPTION;
 use makima_domain::id::MakimaId;
-use makima_protocol::hello::{PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION, WRONG_TOKEN};
-use makima_protocol::method::{HELLO, JOURNAL, QUESTION, SUBSCRIBE};
+use makima_protocol::hello::PROTOCOL_VERSION;
+use makima_protocol::method::{JOURNAL, QUESTION, SUBSCRIBE};
 use makima_storage::auth::AUTH_DIR;
 use makima_storage::session_lock::{self, STALE_AFTER};
 use makima_storage::store::sqlite::DB_FILE;
@@ -1024,74 +1024,16 @@ fn daemon_process() {
     std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
 }
 
-/// What a worker says to whoever does not have its token, or speaks another
-/// version. The daemon's half is in `ukai-daemon/tests/daemon.rs`.
-#[test_case("guess", PROTOCOL_VERSION, WRONG_TOKEN ; "wrong token")]
-#[test_case("", PROTOCOL_VERSION + 1, UNSUPPORTED_PROTOCOL_VERSION ; "other protocol")]
-fn hello(token: &str, version: u32, refusal: &str) {
-    let home = Home::new();
-    let mut worker = home
-        .command()
-        .arg("worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let ready = first_line(&mut worker);
-    let token = match token {
-        "" => ready["token"].as_str().unwrap(),
-        token => token,
-    };
-    let port = ready["port"].as_u64().unwrap() as u16;
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    let hello = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": HELLO,
-        "params": { "protocol_version": version, "token": token, "client": PHONE },
-    });
-    stream.write_all(format!("{hello}\n").as_bytes()).unwrap();
-    let mut heard = String::new();
-    stream.read_to_string(&mut heard).unwrap();
-    let answer: Value = serde_json::from_str(heard.trim()).unwrap();
-    assert_eq!(answer["error"]["message"], refusal);
-    drop(worker.stdin.take());
-    assert!(worker.wait().unwrap().success());
-}
-
-fn first_line(worker: &mut Child) -> Value {
-    let mut line = String::new();
-    let mut lines = BufReader::new(worker.stdout.take().unwrap());
-    lines.read_line(&mut line).unwrap();
-    serde_json::from_str(&line).unwrap()
-}
-
 #[test]
 fn db_modes() {
     let home = Home::new();
     let host = Host::start(&home.place);
     let (session, turn) = host.asking(&home);
     let owned = host.pid(&session);
-    let mut plain = home
-        .command()
-        .arg("worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    assert_eq!(first_line(&mut plain)["type"], "ready");
-    assert!(
-        has_database_open(plain.id()),
-        "a plain worker is on its own"
-    );
-    assert!(!has_database_open(owned), "an owned one asks the daemon");
+    assert!(!has_database_open(owned), "it asks the daemon");
     turn.finish(ANSWER);
     host.wait_idle(&session);
     assert!(!has_database_open(owned));
-    drop(plain.stdin.take());
-    assert!(plain.wait().unwrap().success());
     host.stop();
 
     let serving = |arguments: &[&str]| {

@@ -69,7 +69,7 @@ fn main() {
     makima_storage::paths::init().expect("storage paths must be initialized exactly once");
     color_eyre::install().ok();
     let cli = Cli::parse();
-    if cli.is_owned_worker()
+    if cli.is_worker()
         && let Err(error) = storage_setup::take_owned_token()
     {
         print_error(&error.into());

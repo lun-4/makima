@@ -58,6 +58,7 @@ impl HostCtx {
             orchestration,
             linked: LinkedSessions::default(),
             explicit_model: false,
+            is_daemons: false,
             workspace_cwd: dir.to_string_lossy().into_owned(),
             file_write_locks: Arc::new(FileWriteLocks::new()),
             prepare_provider: default_model_preparer(Arc::clone(&providers)),

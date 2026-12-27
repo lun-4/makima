@@ -10,12 +10,13 @@ use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelId};
 use makima_protocol::method::{
     FILES_COMPLETE, FILES_EXIST, MODELS_CATALOG, RequestMethod, SESSION_CLOSE, SESSION_DELETE,
-    SESSION_LIST, SESSION_OPEN, SESSION_RETITLE, SHUTDOWN, STATE_GET, STATE_SET, read,
+    SESSION_GIVE, SESSION_LIST, SESSION_OPEN, SESSION_RETITLE, SHUTDOWN, STATE_GET, STATE_SET,
+    read,
 };
 use makima_protocol::rpc::{CodecError, RpcError};
 use makima_protocol::session::{
-    CloseParams, CloseReason, Closed, DeleteParams, ListParams, OpenParams, OpenSession,
-    OpenedSession, RetitleParams, SESSION_REFUSED_CODE, SessionRow, ShutdownResult,
+    CloseParams, CloseReason, Closed, DeleteParams, GiveParams, Given, ListParams, OpenParams,
+    OpenSession, OpenedSession, RetitleParams, SESSION_REFUSED_CODE, SessionRow, ShutdownResult,
 };
 use makima_protocol::state::{StateGetParams, StateSetParams, StateStored, StateValue};
 use makima_storage::input_history::Prompt;
@@ -26,7 +27,7 @@ use serde_json::{Value, from_value, to_value};
 
 use super::convert::model::wire_models;
 use super::{LuaPort, files};
-use crate::session_host::{Refusal, SessionHost};
+use crate::session_host::{DAEMONS_ALREADY, Refusal, SessionHost};
 
 const WORKER_GONE: &str = "the session worker is gone";
 const DAEMONS_SESSION: &str = "the ukai daemon runs this session, so it is not deleted";
@@ -67,6 +68,10 @@ pub(super) fn answer_host(
                 closed.await.map_err(refused)?;
                 value::<SESSION_CLOSE>(Closed::default())
             })
+        }
+        SESSION_GIVE => {
+            let given = host.give(read::<SESSION_GIVE>(params)?, settled);
+            Box::pin(async move { value::<SESSION_GIVE>(given.await?) })
         }
         SESSION_DELETE => {
             let DeleteParams { session_id } = read::<SESSION_DELETE>(params)?;
@@ -126,6 +131,7 @@ pub(super) fn answer_guest(
             kept: true,
             ..ShutdownResult::default()
         })),
+        SESSION_GIVE => Some(Err(refused(DAEMONS_ALREADY))),
         SESSION_DELETE => Some(Err(refused(DAEMONS_SESSION))),
         SESSION_OPEN => {
             let params = from_value::<OpenParams>(params.clone()).ok()?;
@@ -171,6 +177,14 @@ impl LuaPort {
         reason: CloseReason,
     ) -> impl Future<Output = Result<Closed, Refusal>> + Send + 'static + use<> {
         self.ask_host::<SESSION_CLOSE>(&CloseParams { session_id, reason })
+    }
+
+    /// Gives a session up for another process, or tells what still runs in it.
+    pub fn give_session(
+        &self,
+        params: GiveParams,
+    ) -> impl Future<Output = Result<Given, Refusal>> + Send + 'static + use<> {
+        self.ask_host::<SESSION_GIVE>(&params)
     }
 
     pub fn delete_session(

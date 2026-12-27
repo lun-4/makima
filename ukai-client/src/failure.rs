@@ -2,7 +2,7 @@
 
 use makima_protocol::rpc::RpcError;
 use serde_json::{from_value, json};
-use ukai_protocol::{CONFIRM_CODE, CopyInfo, CopyPlan, NOT_ADOPTED_CODE, PRIMARY_OFFLINE_CODE};
+use ukai_protocol::{CONFIRM_CODE, CopyInfo, CopyPlan, NOT_TAKEN_CODE, PRIMARY_OFFLINE_CODE};
 
 /// What the code and the data of an [`RpcError`] say.
 #[derive(Clone, Debug, PartialEq)]
@@ -12,7 +12,7 @@ pub enum Failure {
     /// The user has to agree to this copy first.
     Confirm(Box<CopyPlan>),
     /// The daemon does not have the session.
-    NotAdopted,
+    NotTaken,
 }
 
 impl Failure {
@@ -23,7 +23,7 @@ impl Failure {
         match error.code {
             PRIMARY_OFFLINE_CODE => Some(Self::PrimaryOffline(from_value(data()).ok())),
             CONFIRM_CODE => from_value(data()).ok().map(Self::Confirm),
-            NOT_ADOPTED_CODE => Some(Self::NotAdopted),
+            NOT_TAKEN_CODE => Some(Self::NotTaken),
             _ => None,
         }
     }
@@ -35,7 +35,7 @@ impl Failure {
                 (PRIMARY_OFFLINE_CODE, copies.map(|copies| json!(copies)))
             }
             Self::Confirm(plan) => (CONFIRM_CODE, Some(json!(plan))),
-            Self::NotAdopted => (NOT_ADOPTED_CODE, None),
+            Self::NotTaken => (NOT_TAKEN_CODE, None),
         };
         RpcError {
             data,
@@ -65,7 +65,7 @@ mod tests {
     #[test_case(Failure::PrimaryOffline(None) ; "of a copy")]
     #[test_case(Failure::PrimaryOffline(Some(Vec::new())) ; "of a thread")]
     #[test_case(Failure::Confirm(plan()))]
-    #[test_case(Failure::NotAdopted)]
+    #[test_case(Failure::NotTaken)]
     fn a_client_reads_what_the_daemon_wrote(failure: Failure) {
         assert_eq!(Failure::of(&failure.clone().into_error("")), Some(failure));
     }

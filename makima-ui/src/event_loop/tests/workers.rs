@@ -1,35 +1,40 @@
-//! Which worker a tab gets, what a lost one costs, and what a tab draws after
-//! it missed events.
+//! Which host a tab gets, what a lost one costs, and what a tab draws after it
+//! missed events.
 
 use std::convert::Infallible;
 
-use makima_lua::session_host::Custody;
-use makima_lua::{CloseReason, Frontend, Handover, Leaving, ServedWorker, Unanswered};
+use makima_lua::{CloseReason, Frontend, Leaving, ServedWorker, Unanswered};
 use test_case::test_case;
 
 use super::views::spawn_child_chat;
 use super::*;
 use crate::app::late::Sent;
 use crate::components::{Action, DisplayRole};
-use crate::workers::WorkerProcess;
 use crossterm::event::{KeyCode, KeyEvent};
 
 const DRAFT: &str = "not sent yet";
 const SENT: &str = "sent, and nobody has it";
-const KILLED: &str = "killed by signal 9";
+const FAULT: &str = "stopped unexpectedly";
 const NO_WORKER: &str = "init.lua is broken";
 const MISSED: &str = "posted while the client was away";
 
-/// Counts the workers that are started, with the model each is to fall back
-/// on.
+/// Counts the hosts that are started, with the model each is to fall back on.
+/// None runs yet.
 fn count_workers(event_loop: &mut EventLoop<'_>) -> flume::Receiver<Option<ModelId>> {
     let (started, workers) = flume::unbounded();
     let start = start_same_worker(&event_loop.ctx);
-    event_loop.start_worker = Arc::new(move |beside| {
+    start_with(event_loop, move |beside| {
         started.send(beside.clone()).unwrap();
         start(beside)
     });
     workers
+}
+
+fn start_with(
+    event_loop: &mut EventLoop<'_>,
+    start: impl Fn(Option<ModelId>) -> Result<(TabCtx, Greeting), String> + Send + Sync + 'static,
+) {
+    event_loop.own = OwnWorker::new(Arc::new(start), None);
 }
 
 fn ask(event_loop: &mut EventLoop<'_>, request: SessionRequest) -> UiReply {
@@ -105,37 +110,28 @@ fn a_closed_tab_tells_what_it_did_not_send() {
     });
 }
 
+/// One set of plugins and MCP servers, however many tabs there are. It starts
+/// with the first that needs it: a makima that shows a thread of the daemon runs
+/// nothing before.
 #[test]
-fn each_new_tab_has_a_worker_of_its_own() {
+fn own_tabs_share_one_host_that_starts_with_the_first() {
     with_event_loop(|event_loop| {
         let workers = count_workers(event_loop);
         let beside = event_loop.sessions[0].app.root_config().model.id.clone();
-
-        let request = SessionRequest::New {
-            prompt: None,
-            focus: true,
-        };
-        ask(event_loop, request).unwrap();
-
-        assert_eq!(event_loop.sessions.len(), 2);
-        assert_eq!(workers.try_iter().collect::<Vec<_>>(), [Some(beside)]);
-    });
-}
-
-/// What takes the place of a tab's session is opened by the worker that the
-/// tab has.
-#[test]
-fn a_replaced_session_stays_in_its_worker() {
-    with_event_loop(|event_loop| {
-        let workers = count_workers(event_loop);
+        for tabs in 2..=3 {
+            let request = SessionRequest::New {
+                prompt: None,
+                focus: true,
+            };
+            ask(event_loop, request).unwrap();
+            assert_eq!(event_loop.sessions.len(), tabs);
+        }
         let before = event_loop.sessions[0].id();
-
         event_loop.request_replacement(0, SessionReplacementKind::Reset);
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].id() != before
         });
-
-        assert!(workers.is_empty());
+        assert_eq!(workers.try_iter().collect::<Vec<_>>(), [Some(beside)]);
     });
 }
 
@@ -144,7 +140,7 @@ fn a_replaced_session_stays_in_its_worker() {
 fn a_daemon_keeps_the_worker_of_a_replaced_session() {
     with_event_loop(|event_loop| {
         let workers = count_workers(event_loop);
-        event_loop.sessions[0].ctx.worker.state().handover = Handover::Done;
+        event_loop.sessions[0].ctx.worker.state().is_daemons = true;
         let before = event_loop.sessions[0].id();
 
         event_loop.request_replacement(0, SessionReplacementKind::Reset);
@@ -160,7 +156,7 @@ fn a_daemon_keeps_the_worker_of_a_replaced_session() {
 fn a_session_of_a_daemon_is_neither_reloaded_nor_deleted() {
     with_event_loop(|event_loop| {
         let workers = count_workers(event_loop);
-        event_loop.sessions[0].ctx.worker.state().handover = Handover::Done;
+        event_loop.sessions[0].ctx.worker.state().is_daemons = true;
         event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
         let id = event_loop.sessions[0].id().to_string();
 
@@ -176,7 +172,7 @@ fn a_session_of_a_daemon_is_neither_reloaded_nor_deleted() {
 #[test]
 fn a_tab_whose_worker_does_not_start_is_refused() {
     with_event_loop(|event_loop| {
-        event_loop.start_worker = Arc::new(|_| Err(NO_WORKER.into()));
+        start_with(event_loop, |_| Err(NO_WORKER.into()));
         let request = SessionRequest::New {
             prompt: None,
             focus: true,
@@ -200,20 +196,18 @@ fn a_reload_does_not_hold_up_the_loop() {
     with_event_loop(|event_loop| {
         let start = start_same_worker(&event_loop.ctx);
         let (go, gate) = flume::bounded::<()>(0);
-        event_loop.start_worker = Arc::new(move |beside| {
+        start_with(event_loop, move |beside| {
             let _ = gate.recv();
             start(beside)
         });
 
         assert_eq!(event_loop.follow_reload(0), Reload::Starting);
-        assert_eq!(event_loop.follow_reload(0), Reload::Starting);
-        // Another tab needs a worker too, so it starts over.
+        // The new host is for this tab too.
         push_blank(event_loop);
         assert_eq!(event_loop.follow_reload(0), Reload::Starting);
         drop(go);
 
         assert_eq!(finish_reload(event_loop, 0), Reload::Ready);
-        assert_eq!(event_loop.reloaded.tabs.len(), 2);
     });
 }
 
@@ -240,7 +234,7 @@ fn a_reload_that_was_called_off_starts_over() {
 #[test]
 fn a_reload_without_new_workers_keeps_the_old_ones() {
     with_event_loop(|event_loop| {
-        event_loop.start_worker = Arc::new(|_| Err(NO_WORKER.into()));
+        start_with(event_loop, |_| Err(NO_WORKER.into()));
         event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
 
         assert_eq!(finish_reload(event_loop, 0), Reload::Refused);
@@ -253,35 +247,27 @@ fn a_reload_without_new_workers_keeps_the_old_ones() {
 }
 
 #[test]
-fn a_reload_starts_a_worker_for_every_tab() {
-    with_event_loop(|event_loop| {
-        push_blank(event_loop);
-        event_loop.focused = 1;
-        let workers = count_workers(event_loop);
+fn a_reload_starts_one_host_for_all_tabs() {
+    let mut harness = RuntimeHarness::new();
+    let runtime = harness.runtime(harness.session());
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    push_blank(&mut event_loop);
+    event_loop.focused = 1;
+    let workers = count_workers(&mut event_loop);
 
-        assert_eq!(finish_reload(event_loop, 1), Reload::Ready);
+    assert_eq!(finish_reload(&mut event_loop, 1), Reload::Ready);
 
-        assert_eq!(workers.len(), 2);
-        let ids: Vec<_> = event_loop.sessions.iter().map(SessionRuntime::id).collect();
-        let Reloaded { tabs, focused } = &event_loop.reloaded;
-        assert!(tabs.iter().map(|(shown, ..)| shown.id).eq(ids));
-        assert_eq!(*focused, 1);
-    });
-}
-
-/// A process that is over as soon as its worker let go of its clients.
-struct Killed;
-
-impl WorkerProcess for Killed {
-    fn ended(&self) -> Option<String> {
-        Some(KILLED.to_owned())
-    }
-
-    fn end(&self, _: Instant) -> bool {
-        true
-    }
-
-    fn release(&self) {}
+    assert_eq!(workers.len(), 1);
+    let ids: Vec<_> = event_loop.sessions.iter().map(SessionRuntime::id).collect();
+    let Reloaded {
+        host,
+        tabs,
+        focused,
+    } = event_loop.shutdown().reloaded;
+    assert!(host.is_some());
+    assert!(tabs.iter().map(|shown| shown.id).eq(ids));
+    assert_eq!(focused, 1);
 }
 
 fn post(manager: &makima_agent::AgentManagerHandle, root: AgentId) {
@@ -310,7 +296,6 @@ fn a_worker_that_goes_after_its_session_ended_is_no_news() {
 /// closes. {gone} tells its client that the process is over.
 fn serve(
     harness: &mut RuntimeHarness,
-    custody: Arc<Custody>,
     now: flume::Receiver<Infallible>,
     gone: Option<flume::Receiver<Infallible>>,
 ) -> ServedWorker {
@@ -319,23 +304,21 @@ fn serve(
     let leaving = Leaving {
         alone_for: HANG_GUARD,
         now,
-        custody,
     };
     let served = ServedWorker::start_until(end, leaving).unwrap();
     let frontend = Frontend::connect(served.address().clone(), "test", gone).unwrap();
     let port = frontend.port();
     ctx.lua_event_handle = port.knowing(harness._host.event_handle(), ctx.host().clone());
-    ctx.worker = WorkerLink::new(frontend, Arc::new(Killed));
+    ctx.worker = WorkerLink::new(frontend);
     served
 }
 
 #[test]
 fn a_tab_is_resumable_although_a_daemon_keeps_one_of_the_same_title() {
     let mut daemons = RuntimeHarness::new();
-    let custody = Arc::<Custody>::default();
-    custody.owner_came();
+    daemons.change_host(|ctx| ctx.is_daemons = true);
     let (alive, now) = flume::bounded(0);
-    let _served = serve(&mut daemons, custody, now, None);
+    let _served = serve(&mut daemons, now, None);
     let kept = daemons.runtime(daemons.session());
     let title = kept.app.title();
 
@@ -362,7 +345,7 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
     let mut harness = RuntimeHarness::new();
     let (alive, now) = flume::bounded(0);
     let (running, gone) = flume::bounded(0);
-    let _served = serve(&mut harness, Arc::default(), now, Some(gone));
+    let _served = serve(&mut harness, now, Some(gone));
     let runtime = *smol::block_on(harness.ctx().open(OpenParams {
         session: OpenSession::New {
             model: None,
@@ -403,7 +386,7 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
 fn a_lost_worker_is_told_and_replaced_only_on_request(typed: &str) {
     with_lost_worker(false, |event_loop| {
         let app = &mut event_loop.sessions[0].app;
-        assert!(app.chats[0].last_message_text().contains(KILLED));
+        assert!(app.chats[0].last_message_text().contains(FAULT));
         assert_eq!(app.chats[0].last_message_role(), Some(&DisplayRole::Error));
         assert_eq!(app.exit_request, ExitRequest::None);
         let workers = count_workers(event_loop);
@@ -428,7 +411,7 @@ fn a_hint_is_not_written_down_when_the_worker_is_gone() {
     with_lost_worker(false, |event_loop| {
         let app = &mut event_loop.sessions[0].app;
         app.update(Msg::Key(KeyEvent::from(KeyCode::Esc)));
-        assert!(app.chats[0].last_message_text().contains(KILLED));
+        assert!(app.chats[0].last_message_text().contains(FAULT));
         app.notify(Notice::error(PROBLEM));
         assert!(app.chats[0].last_message_text().contains(PROBLEM));
     });
@@ -438,7 +421,7 @@ fn a_hint_is_not_written_down_when_the_worker_is_gone() {
 #[test]
 fn a_restart_that_fails_says_so_in_the_transcript() {
     with_lost_worker(false, |event_loop| {
-        event_loop.start_worker = Arc::new(|_| Err(NO_WORKER.into()));
+        start_with(event_loop, |_| Err(NO_WORKER.into()));
         let app = &mut event_loop.sessions[0].app;
         let actions = app.update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
         event_loop.dispatch(0, actions);

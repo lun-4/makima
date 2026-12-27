@@ -21,10 +21,10 @@ use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::hello::{ClientId, ClientsParams};
 use makima_protocol::method::{
     self, CLIENTS, EDITOR_SAVE, FILES_CANCEL, FILES_LIST, Mark, Method, PLAN_EDIT, Route, SCREEN,
-    SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHUTDOWN,
-    SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION,
-    UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
-    WORKER_NOTICE, notice, read,
+    SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_SYNC, SHUTDOWN, SPLASH_HIDE,
+    SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE,
+    UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, notice,
+    read,
 };
 use makima_protocol::plan::PlanEditParams;
 use makima_protocol::rpc::{
@@ -70,11 +70,11 @@ use super::{
 use super::{LOOPBACK_CLIENT, LOOPBACK_NAME};
 use crate::api::ui::Screens;
 use crate::provider_usage::{UsageNews, UsageService};
-use crate::session_host::AGENT_SHUTDOWN_TIMEOUT;
+use crate::session_host::{AGENT_SHUTDOWN_TIMEOUT, DAEMONS_ALREADY};
 use crate::tool_wake::admit_tool_wake;
 use crate::{
-    FloatConfig, HostNotice, NoticeLevel, PickerResult, ToastReader, UiAction, UiReply, WinCommand,
-    WinEvent, WinView,
+    FloatConfig, HostNotice, NoticeLevel, PickerResult, SessionRequest, ToastReader, UiAction,
+    UiReply, WinCommand, WinEvent, WinView,
 };
 
 /// Changes within one interval travel as one diff, so a plugin that appends
@@ -453,7 +453,7 @@ impl Worker {
                     self.clients.push(client);
                     if !self.on_client(id, wake) {
                         let streams = self.detach(id);
-                        let leaves = owner && self.goes_with_owner();
+                        let leaves = owner;
                         // Otherwise they end here.
                         if leaves || self.is_over() {
                             last = streams;
@@ -605,9 +605,6 @@ impl Worker {
     /// Shows a new client everything that is not about one session.
     fn attach(&mut self, connection: Connection) {
         if connection.owner {
-            if let Some(leaving) = &self.leaving {
-                leaving.custody.owner_came();
-            }
             self.clients.push(Attached::new(connection, &[]));
             return self.tell_owner();
         }
@@ -644,12 +641,6 @@ impl Worker {
             let told = owner.out.notify::<CLIENTS>(&clients);
             logged(told, "the clients did not encode");
         }
-    }
-
-    /// Whether the worker goes with the owner that just left.
-    fn goes_with_owner(&self) -> bool {
-        let leaving = self.leaving.as_ref();
-        leaving.is_none_or(|leaving| leaving.custody.owner_left())
     }
 
     /// {id} is gone, or broke the protocol. Whatever only it could answer
@@ -802,10 +793,12 @@ impl Worker {
             | UiAction::RecallPrompt { .. }
             | UiAction::PromptRemoved(_)
             | UiAction::Storage(_)
-            | UiAction::Handover(_)
             | UiAction::WorkerNotice(_) => Ok(()),
-            UiAction::ToggleHandover { reply_tx } => {
-                let _ = reply_tx.send(self.bridge.sessions.toggle_handover());
+            UiAction::Session {
+                req: SessionRequest::HandOver { .. },
+                reply_tx,
+            } if self.bridge.sessions.is_daemons() => {
+                let _ = reply_tx.send(Err(DAEMONS_ALREADY.to_owned()));
                 Ok(())
             }
             UiAction::ListInputHistory { reply_tx } => {
@@ -1371,35 +1364,16 @@ impl Worker {
         } else {
             Vec::new()
         };
-        // Set when the worker is a daemon's, or may be one's in a moment.
-        let guest_of = self
-            .leaving
-            .as_ref()
-            .map(|leaving| &leaving.custody)
-            .filter(|custody| match method.as_str() {
-                SHUTDOWN | SESSION_CLOSE | SESSION_DELETE => !custody.call_off(),
-                SESSION_OPEN => custody.is_daemons(),
-                _ => false,
-            })
-            .map(Arc::clone);
+        let is_daemons = host.is_daemons();
         let Some(client) = self.client(by) else {
             return Ok(());
         };
         let out = client.out.clone();
-        if let Some(custody) = guest_of.filter(|_| !client.owner) {
+        let refused = (is_daemons && !client.owner)
+            .then(|| answer_guest(&host, &method, &request.params))
+            .flatten();
+        if let Some(answer) = refused {
             self.feeds.push(Box::pin(async move {
-                let refused = match custody.stays().await {
-                    true => answer_guest(&host, &method, &request.params),
-                    false => None,
-                };
-                let answer = match refused {
-                    Some(answer) => answer,
-                    None => match answer_host(&host, &method, request.params, settled) {
-                        Ok(Some(answer)) => answer.await,
-                        Ok(None) => Err(unknown_method(&method)),
-                        Err(error) => Err(RpcError::new(INVALID_PARAMS, error.to_string())),
-                    },
-                };
                 settle(last).await;
                 send_answer(&out, id, &method, answer);
                 Fed::Done

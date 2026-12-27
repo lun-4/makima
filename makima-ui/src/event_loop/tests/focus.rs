@@ -65,7 +65,7 @@ fn install_expanders(event_loop: &mut EventLoop<'_>) -> makima_lua::PluginHost {
     .unwrap();
     let port = port_on(&event_loop.ctx, host.event_handle());
     event_loop.ctx.lua_event_handle = port.clone();
-    event_loop.start_worker = super::start_same_worker(&event_loop.ctx);
+    event_loop.own = super::same_worker(&event_loop.ctx);
     event_loop.sessions[0].app.lua_event_handle = port;
     host
 }

@@ -150,8 +150,9 @@ use shared_toasts::SharedToasts;
 
 const IMAGE_NOT_READ: &str = "The image is still being read. Send the message once it is attached";
 const EXIT_COMMAND: &str = "exit";
-const WORKER_LOST_MSG: &str = "The worker of this session is gone";
-const RESTART_HINT: &str = "Press Enter to go on with the session in a new one";
+const WORKER_LOST_MSG: &str =
+    "What runs the sessions of this makima stopped unexpectedly, and the log says why.";
+const RESTART_HINT: &str = "Press Enter to go on with the session here.";
 pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima daemon` runs again. Without the daemon:";
 pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
 const FLASH_COPIED: &str = "Copied selection";
@@ -498,6 +499,8 @@ pub struct App {
     pub(crate) pending_dirty: Dirty,
 
     pub(crate) trust_question: Option<TrustQuestion>,
+    /// What still runs in a session that goes to the daemon after that.
+    pub(crate) goes_to_daemon: Option<Vec<String>>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
     pub(crate) models: ModelFacts,
     /// Feeds the projection; a fixture without one reads its own journal.
@@ -696,6 +699,7 @@ impl App {
             pending_bell: false,
             submit_released: false,
             trust_question: None,
+            goes_to_daemon: None,
             theme_provider,
             models,
             session_client: None,
@@ -2897,15 +2901,39 @@ impl App {
 
     /// Tells the user in the transcript that the session goes on only in a new
     /// worker: nothing that a worker draws, such as a toast, shows any more.
-    pub(crate) fn worker_lost(&mut self, reason: &str) {
+    pub(crate) fn worker_lost(&mut self) {
         self.phase = Phase::WorkerLost { restarts: false };
         self.plan_approval_pending = false;
         self.status = Status::Idle;
-        let text = match self.worker.lock_unpoisoned().is_daemons() {
+        let text = match self.worker.lock_unpoisoned().is_daemons {
             true => format!("{DAEMON_LOST_MSG} {RESTART_HINT}"),
-            false => format!("{WORKER_LOST_MSG}: {reason}. {RESTART_HINT}"),
+            false => format!("{WORKER_LOST_MSG} {RESTART_HINT}"),
         };
         self.say_without_worker(&text);
+    }
+
+    /// The session is saved and open nowhere, for the reason that {text} says.
+    pub(crate) fn stay_closed(&mut self, text: &str) {
+        self.phase = Phase::WorkerLost { restarts: false };
+        self.say_without_worker(&format!("{text} {RESTART_HINT}"));
+    }
+
+    /// Where in the session the user is: the agent whose chat is in front, and
+    /// how far down unless it follows.
+    pub(crate) fn place(&self) -> (Option<AgentId>, Option<u32>) {
+        let chat = &self.chats[self.active_chat];
+        let top = (!chat.auto_scroll()).then(|| chat.win_view().scroll_top);
+        (chat.agent_id, top)
+    }
+
+    /// Goes to a [`Self::place`] of the same session, as far as it is there.
+    pub(crate) fn return_to(&mut self, (agent, top): (Option<AgentId>, Option<u32>)) {
+        if let Some(agent) = agent.filter(|agent| self.chat_of(*agent).is_some()) {
+            self.open_agent_chat(agent);
+        }
+        if let Some(top) = top {
+            self.active_chat().return_to_line(top);
+        }
     }
 
     /// In the transcript, which nobody else has to draw.

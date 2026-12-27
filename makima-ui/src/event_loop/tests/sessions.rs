@@ -1220,13 +1220,12 @@ fn reload(harness: &mut RuntimeHarness, mut event_loop: EventLoop<'_>) -> Sessio
         (event_loop.follow_reload(0) == Reload::Ready).then_some(())
     });
     assert!(smol::block_on(ready).is_some());
-    let (shown, ..) = event_loop.shutdown().reloaded.tabs.pop().unwrap();
+    let shown = event_loop.shutdown().reloaded.tabs.pop().unwrap();
 
     let temp_dir = mem::replace(&mut harness._temp_dir, tempfile::tempdir().unwrap());
     *harness = RuntimeHarness::in_dir(temp_dir, PermissionsConfig::default());
     let session = makima_lua::session_host::reopen(&shown);
-    let tabs = vec![(session, harness.ctx().clone())];
-    let mut runtime = startup::open_runtimes(tabs, true)
+    let mut runtime = startup::open_runtimes(harness.ctx(), vec![session], true)
         .unwrap()
         .pop()
         .unwrap()
@@ -1242,12 +1241,12 @@ fn a_reload_goes_on_without_a_tab_that_cannot_be_opened() {
     let mut kept = harness.session();
     kept.save(&harness.ctx().storage).unwrap();
     let tabs = [MakimaId::generate(), kept.id];
-    let tabs = tabs.map(|id| (OpenSession::Stored { id }, harness.ctx().clone()));
-    let opened = startup::open_runtimes(tabs.clone().into(), true).unwrap();
+    let tabs = tabs.map(|id| OpenSession::Stored { id });
+    let opened = startup::open_runtimes(harness.ctx(), tabs.clone().into(), true).unwrap();
     assert!(matches!(&opened[..], [Err(_), Ok(runtime)] if runtime.id() == kept.id));
     drop(opened);
     let [lost, _] = tabs;
-    assert!(startup::open_runtimes(vec![lost], true).is_err());
+    assert!(startup::open_runtimes(harness.ctx(), vec![lost], true).is_err());
 }
 
 #[derive(Clone, Copy, PartialEq)]

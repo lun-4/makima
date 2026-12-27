@@ -71,7 +71,7 @@ const TERMINAL_GONE_LOG: &str = "terminal is gone, shutting down";
 const SIGNAL_LOG: &str = "signal received, shutting down";
 const FORCED_LOG: &str = "exiting without a shutdown";
 const LATE_LOG: &str = "shutdown did not end in time";
-/// A worker that has a session gets 27 s to end.
+/// Plugins get a time of their own to end, which this is below.
 const LESS_THAN_A_WORKER_GETS: Duration = Duration::from_secs(20);
 const STUCK_LOG: &str = "a session worker was stuck";
 const LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
@@ -287,8 +287,8 @@ fn the_folder_trust_question_ends(start: Start, end: End, signal: i32) {
     }
 }
 
-/// The tabs have their old workers until the new ones are there, so this is a
-/// normal exit. The new worker that hangs gets no time for it.
+/// The tabs have the old plugins until the new ones are there, so this is a
+/// normal exit. The new ones that hang get no time for it.
 #[test]
 fn a_reload_that_hangs_ends_at_once() {
     let world = World::new();
@@ -632,19 +632,9 @@ impl Drop for Running {
 struct Stray(libc::pid_t);
 
 impl Stray {
-    /// The worker runs the command, and the TUI started the worker.
+    /// The TUI runs the commands of its agents itself.
     fn tui_of(command: &Running) -> Self {
-        let parent = Command::new("ps")
-            .args(["-o", "ppid=", "-p", &command.parent.to_string()])
-            .output()
-            .unwrap();
-        Self(
-            String::from_utf8(parent.stdout)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap(),
-        )
+        Self(command.parent)
     }
 
     fn signal(&self, signal: i32) {

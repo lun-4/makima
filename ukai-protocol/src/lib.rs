@@ -7,6 +7,7 @@
 
 pub mod mentions;
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
 pub const CONFIRM_CODE: i64 = -32004;
 /// The daemon does not have the session, and never will from this request. After
 /// any other failure of an adoption it may.
-pub const NOT_ADOPTED_CODE: i64 = -32003;
+pub const NOT_TAKEN_CODE: i64 = -32003;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Hello {
@@ -90,9 +91,9 @@ macro_rules! requests {
         /// Every [`Request`] as a type of its own, which knows its answer.
         pub mod ask {
             use super::{
-                Asks, CommandInfo, CopyPlan, Enrolled, Invitation, Message, ModelInfo, NewThread,
-                NodeInfo, OfferedThread, PluginsInfo, ProjectInfo, Records, Request,
-                RevocationImpact, Route, StartedThread, Takeover, ThreadInfo,
+                Asks, CommandInfo, CopyPlan, GivenThread, Enrolled, Invitation, Message, ModelInfo, NewThread,
+                NodeInfo, PluginsInfo, ProjectInfo, Records, Request,
+                RevocationImpact, Route, StartedThread, ThreadInfo,
             };
 
             $(
@@ -204,9 +205,10 @@ requests! {
     // Of this machine without `machine`.
     "_ukai/models/list" => ListModels { machine: Option<String>, refresh: bool }
         -> Vec<ModelInfo>, Slow;
-    // Whether the daemon would take a session over.
-    "_ukai/threads/offer" => OfferThread { session: String } -> Takeover, OwnerOnly;
-    "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> } -> (), OwnerOnly;
+    // Fails when the daemon would not take the session, which whoever has it closes only then.
+    "_ukai/threads/may_take" => MayTakeThread { session: String } -> (), OwnerOnly;
+    // Answered once a worker of the daemon has the session open.
+    "_ukai/threads/take" => TakeThread { thread: Box<GivenThread> } -> (), OwnerOnly;
     // Answered with an address that opens the web client in a browser of this machine. It works
     // once, and not for long.
     "_ukai/web/login" => LogInBrowser {} -> String;
@@ -224,49 +226,31 @@ requests! {
     "_ukai/commands/run" => RunCommand { name: String, arguments: String } -> Option<String>, Slow;
 }
 
-/// Where a worker that the daemon takes over saves from then on.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Takeover {
-    pub store_url: String,
-    pub store_token: String,
-}
-
-/// A session with the worker that runs it.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-pub struct OfferedThread {
+/// A session that whoever had it saved, closed and released.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GivenThread {
     pub session: String,
     pub cwd: String,
-    /// The worker's process.
-    pub pid: u32,
-    /// Where it takes clients that know the token.
-    pub port: u16,
-    pub token: String,
-    /// The right to write the session, which the store has under the daemon's
-    /// connection by now.
-    pub lease_token: String,
-    pub lease_pid: u32,
-    /// What later workers of the session are started with too.
+    /// What every worker of the session is started with.
     pub flags: Vec<String>,
+    pub first: FirstRun,
 }
 
-/// Leaves the secrets out.
-impl fmt::Debug for Takeover {
+/// What only the first worker of a session is started with. It is kept nowhere.
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FirstRun {
+    pub flags: Vec<String>,
+    /// In place of the environment of the daemon.
+    pub env: BTreeMap<String, String>,
+}
+
+/// Leaves the environment out, which has secrets in it.
+impl fmt::Debug for FirstRun {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut shown = formatter.debug_struct("Takeover");
-        shown
-            .field("store_url", &self.store_url)
+        formatter
+            .debug_struct("FirstRun")
+            .field("flags", &self.flags)
             .finish_non_exhaustive()
-    }
-}
-
-/// Leaves the secrets out.
-impl fmt::Debug for OfferedThread {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut shown = formatter.debug_struct("OfferedThread");
-        shown
-            .field("session", &self.session)
-            .field("pid", &self.pid);
-        shown.finish_non_exhaustive()
     }
 }
 

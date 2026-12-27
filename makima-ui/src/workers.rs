@@ -1,47 +1,31 @@
-//! The worker processes behind the tabs. Each tab has one of its own, which
-//! ends with the last thing that holds it.
+//! What runs the sessions behind the tabs: one host in this process for
+//! makima's own, and a worker of the daemon for each of its threads.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use makima_agent::AgentConfig;
 use makima_config::UiConfig;
 use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
 use makima_domain::{LockExt, ModelPolicy};
-use makima_lua::session_host::SHUTDOWN_LIMIT;
-use makima_lua::{Frontend, Handover, LuaPort, UiAction, tty_size};
+use makima_lua::{Frontend, LuaPort, UiAction, tty_size};
 use makima_providers::ModelId;
 use makima_storage::store::StoreStatus;
-use tracing::warn;
 
-/// How long a worker that was let go gets to save, release and exit.
-const EXIT_TIMEOUT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration::from_secs(3));
-
-/// Starts a worker process for each tab.
+/// Starts what runs the sessions of this process.
 pub trait Launcher: Send + Sync {
-    /// Blocks until the worker can be asked for a session. It starts blank
-    /// ones on {fallback} when the user saved no model that can be used.
+    /// Blocks until it can be asked for a session. It starts blank ones on
+    /// {fallback} when the user saved no model that can be used.
     fn launch(&self, fallback: Option<ModelId>) -> Result<TabWorker, String>;
 }
 
-pub trait WorkerProcess: Send + Sync {
-    /// Why the process is over, once it is.
-    fn ended(&self) -> Option<String>;
-    /// Lets go of the worker, which saves and exits. Blocks until it did, or
-    /// until {deadline} had it killed. False when it was killed.
-    fn end(&self, deadline: Instant) -> bool;
-    /// The worker goes with a daemon now, so {end} leaves it alone.
-    fn release(&self);
-}
-
-/// A worker that a client is connected to.
+/// A worker that a client is connected to. The sessions of this process end
+/// with the frontend, and those of a daemon go on.
 pub struct TabWorker {
     pub frontend: Frontend,
     pub setup: WorkerSetup,
-    pub process: Arc<dyn WorkerProcess>,
 }
 
 /// What the worker read from the configuration for its client.
@@ -55,8 +39,8 @@ pub struct WorkerSetup {
     pub needs_login: bool,
     pub notice: Option<String>,
     pub warnings: Vec<String>,
-    /// `Done` for a worker that a daemon had before this client came.
-    pub handover: Handover,
+    /// A daemon runs it for one thread, which goes on without this client.
+    pub is_daemons: bool,
 }
 
 /// A tab's end of its worker. Clones share it.
@@ -80,9 +64,12 @@ pub(crate) struct WorkerState {
     pub(crate) storage: StoreStatus,
     /// Why the store turns the worker away.
     pub(crate) refusal: Option<String>,
-    pub(crate) handover: Handover,
+    /// See [`WorkerSetup::is_daemons`].
+    pub(crate) is_daemons: bool,
     /// It is gone for good, and the client noticed.
     pub(crate) is_lost: bool,
+    /// What its plugins named the terminal window.
+    pub(crate) window_title: Option<String>,
 }
 
 impl Default for WorkerState {
@@ -90,39 +77,26 @@ impl Default for WorkerState {
         Self {
             storage: StoreStatus::Connected,
             refusal: None,
-            handover: Handover::None,
+            is_daemons: false,
             is_lost: false,
+            window_title: None,
         }
     }
 }
 
-impl WorkerState {
-    /// The daemon runs it for the one session that it has.
-    pub(crate) fn is_daemons(&self) -> bool {
-        self.handover == Handover::Done
-    }
-}
-
-struct Attached {
-    /// Taken on drop.
-    frontend: Mutex<Option<Frontend>>,
-    process: Arc<dyn WorkerProcess>,
-}
+/// `None` once it was let go.
+struct Attached(Mutex<Option<Frontend>>);
 
 impl WorkerLink {
-    pub(crate) fn new(frontend: Frontend, process: Arc<dyn WorkerProcess>) -> Self {
+    pub(crate) fn new(frontend: Frontend) -> Self {
         let actions = frontend.actions();
-        let attached = Attached {
-            frontend: Mutex::new(Some(frontend)),
-            process,
-        };
         Self {
-            attached: Some(Arc::new(attached)),
+            attached: Some(Arc::new(Attached(Mutex::new(Some(frontend))))),
             ..Self::unattached(actions)
         }
     }
 
-    /// Without a process behind it, as in most tests.
+    /// Without a worker behind it, as in most tests.
     pub(crate) fn unattached(actions: flume::Receiver<UiAction>) -> Self {
         static NEXT_LINK: AtomicU64 = AtomicU64::new(1);
         Self {
@@ -143,13 +117,18 @@ impl WorkerLink {
         self.state.lock_unpoisoned()
     }
 
-    /// Why nobody answers on {port} any more, once that is so for good.
-    pub(crate) fn lost(&self, port: &LuaPort) -> Option<String> {
-        const CONNECTION_LOST: &str = "the connection to it was lost";
-        let attached = self.attached.as_ref()?;
-        port.is_disconnected()
-            .then(|| attached.process.ended())
-            .map(|ended| ended.unwrap_or_else(|| CONNECTION_LOST.to_owned()))
+    /// Whether nobody answers on {port} any more, for good.
+    pub(crate) fn is_gone(&self, port: &LuaPort) -> bool {
+        self.attached.is_some() && port.is_disconnected()
+    }
+
+    /// Lets go of the worker. Blocks until one of this process saved and
+    /// released its sessions and unloaded its plugins.
+    pub(crate) fn end(&self) {
+        if let Some(attached) = &self.attached {
+            let frontend = attached.0.lock_unpoisoned().take();
+            drop(frontend);
+        }
     }
 
     /// The worker draws finished tool bodies in our colours, so it hears of a
@@ -170,33 +149,13 @@ impl WorkerLink {
             port.set_screen(size);
         }
     }
-
-    /// See [`WorkerProcess::release`].
-    pub(crate) fn release(&self) {
-        if let Some(attached) = &self.attached {
-            attached.process.release();
-        }
-    }
-
-    /// Has the process killed at {deadline} unless it is over by then.
-    pub(crate) fn end_by(&self, deadline: Instant) -> bool {
-        self.attached
-            .as_ref()
-            .is_none_or(|attached| attached.process.end(deadline))
-    }
 }
 
-/// Off the calling thread, which may be the UI loop: a worker takes a while to
-/// save.
+/// Off the calling thread, which may be the UI loop: saving takes a while.
 impl Drop for Attached {
     fn drop(&mut self) {
-        let frontend = self.frontend.lock_unpoisoned().take();
-        let process = Arc::clone(&self.process);
-        thread::spawn(move || {
-            drop(frontend);
-            if !process.end(Instant::now() + EXIT_TIMEOUT) {
-                warn!("a session worker did not exit in time and was killed");
-            }
-        });
+        if let Some(frontend) = self.0.lock_unpoisoned().take() {
+            thread::spawn(move || drop(frontend));
+        }
     }
 }

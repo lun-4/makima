@@ -1,4 +1,4 @@
-mod handover;
+mod give;
 mod lease;
 mod leaving;
 mod opening;
@@ -94,7 +94,7 @@ impl Fixture {
         Self::with(|_| {})
     }
 
-    fn with(change: impl FnOnce(&mut HostCtx)) -> Self {
+    pub(crate) fn with(change: impl FnOnce(&mut HostCtx)) -> Self {
         let providers = Arc::new(test_util::offline_ids(&[PROVIDER, OTHER_PROVIDER]));
         let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
         let startup = prepared(ModelId::new(PROVIDER, STARTUP_MODEL), 1);

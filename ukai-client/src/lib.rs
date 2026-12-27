@@ -12,6 +12,6 @@ pub use self::{
         DAEMON_FILE, DaemonFile, LOCK_FILE, NO_DAEMON, NoDaemon, OtherVersion, Versions, find,
     },
     failure::Failure,
-    sessions::{has_worker, held_by_daemon, threads_here},
+    sessions::{Given, give, has_worker, held_by_daemon, may_give, threads_here},
 };
 pub use ukai_protocol::mentions;

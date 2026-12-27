@@ -5,7 +5,7 @@
 //! waits for a client.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     convert::Infallible,
     future::{Future, pending},
     io,
@@ -19,7 +19,6 @@ use std::{
     time::Duration,
 };
 
-use event_listener::Event;
 use futures_lite::{
     AsyncBufReadExt, AsyncWriteExt, FutureExt, StreamExt,
     io::{AsyncRead, BufReader},
@@ -55,7 +54,7 @@ use ukai_protocol::Ask;
 use crate::{
     activity::{Activity, Work},
     launch::LaunchSpec,
-    process::{Stranger, detach, end_group, was_killed},
+    process::{detach, end_group, was_killed},
 };
 
 /// For [`WorkerOptions::patience`](crate::WorkerOptions::patience). A worker gives its own agents,
@@ -64,10 +63,7 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 /// Opening a session and following it reads all of it.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
-/// Shorter than an adopted worker waits for the daemon's answer.
-const ADOPT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const STUCK: &str = "the session worker does not answer";
-const ENDED: &str = "it ended";
 /// How long agents may take to end their turns when the user stops a thread.
 const TURNS_LIMIT: Duration = Duration::from_secs(10);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -104,8 +100,7 @@ pub(crate) struct Worker {
     listening: Listening,
     /// As [`WorkerOptions::patience`](crate::WorkerOptions::patience).
     patience: Duration,
-    /// The worker takes its end for ours, until it knows its owner. `None` for one that a makima
-    /// started.
+    /// The worker takes its end for ours, until it knows its owner.
     _stdin: Option<ChildStdin>,
     kill: flume::Sender<()>,
     /// Closes once the process is over and `status` is there.
@@ -131,21 +126,22 @@ struct Waiting {
     /// Dropping it ends the connection.
     lines: Mutex<Option<flume::Sender<String>>>,
     over: AtomicBool,
-    ended: Event,
     answers: Mutex<HashMap<RequestId, flume::Sender<Answer>>>,
     admissions: Mutex<HashMap<RequestId, flume::Sender<AdmissionOutcome>>>,
 }
 
 impl Worker {
-    /// Starts a process and connects to it. What it is doing goes to `activity`.
+    /// Starts a process and connects to it. What it is doing goes to `activity`. `env` is in place
+    /// of the environment of this process, which the spec adds to.
     pub(crate) async fn launch(
         spec: &LaunchSpec,
+        env: Option<&BTreeMap<String, String>>,
         store_token: &str,
         patience: Duration,
         activity: Arc<Activity>,
     ) -> Result<Self, WorkerError> {
         let not_started = |error: String| WorkerError::NotStarted(error);
-        let mut child = command(spec)
+        let mut child = command(spec, env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -195,35 +191,8 @@ impl Worker {
         })
     }
 
-    /// Connects to a worker that a makima started, as its owner from now on.
-    pub(crate) async fn adopt(
-        pid: u32,
-        listening: Listening,
-        patience: Duration,
-        activity: Arc<Activity>,
-    ) -> Result<Self, WorkerError> {
-        let process = Stranger::find(pid)?;
-        let (stream, _) = within(ADOPT_TIMEOUT, dial(&listening, DAEMON_NAME, true)).await?;
-        let control = Control::over(stream, Arc::clone(&activity));
-        let waiting = Arc::clone(&control.waiting);
-        let (kill, gone, status) = watch_stranger(process, pid, waiting, activity);
-        Ok(Self {
-            pid,
-            needs_login: listening.needs_login,
-            warnings: Vec::new(),
-            listening,
-            patience,
-            _stdin: None,
-            kill,
-            gone,
-            status,
-            stopping: AtomicBool::new(false),
-            control,
-        })
-    }
-
-    /// Ends the daemon's connection. A worker that is ours leaves then.
-    pub(crate) fn hang_up(&self) {
+    /// Ends the daemon's connection. The worker leaves then.
+    fn hang_up(&self) {
         self.control.waiting.hang_up();
     }
 
@@ -489,8 +458,11 @@ fn named(session_id: &str) -> SessionParams {
     }
 }
 
-fn command(spec: &LaunchSpec) -> Command {
+fn command(spec: &LaunchSpec, env: Option<&BTreeMap<String, String>>) -> Command {
     let mut command = std::process::Command::new(&spec.argv[0]);
+    if let Some(env) = env {
+        command.env_clear().envs(env);
+    }
     command
         .args(&spec.argv[1..])
         .envs(&spec.env)
@@ -563,42 +535,6 @@ fn watch(mut child: Child, pid: u32, activity: Arc<Activity>) -> Watched {
         };
         tracing::info!(pid, status = ended, "session worker exited");
         *known.lock_unpoisoned() = Some(ended);
-        activity.worker_ended();
-        drop(going);
-    })
-    .detach();
-    (kill, gone, status)
-}
-
-/// The same for a process that is no child of ours. How it ended is not known.
-fn watch_stranger(
-    process: Stranger,
-    pid: u32,
-    connection: Arc<Waiting>,
-    activity: Arc<Activity>,
-) -> Watched {
-    let (kill, killed) = flume::bounded(1);
-    let (going, gone) = flume::bounded(0);
-    let status = Arc::new(Mutex::new(None));
-    let known = Arc::clone(&status);
-    smol::spawn(async move {
-        let over = async {
-            if cfg!(not(unix)) {
-                connection.ended().await;
-            }
-            process.ended().await;
-        };
-        let killing = async {
-            if killed.recv_async().await.is_ok()
-                && let Err(error) = process.kill()
-            {
-                tracing::warn!(pid, %error, "a session worker was not killed");
-            }
-            pending().await
-        };
-        over.or(killing).await;
-        tracing::info!(pid, "adopted session worker exited");
-        *known.lock_unpoisoned() = Some(ENDED.to_owned());
         activity.worker_ended();
         drop(going);
     })
@@ -787,23 +723,12 @@ impl Waiting {
         Ok(answer)
     }
 
-    async fn ended(&self) {
-        loop {
-            let ended = self.ended.listen();
-            if self.over.load(Ordering::Acquire) {
-                return;
-            }
-            ended.await;
-        }
-    }
-
     fn hang_up(&self) {
         self.lines.lock_unpoisoned().take();
     }
 
     fn end(&self) {
         self.over.store(true, Ordering::Release);
-        self.ended.notify(usize::MAX);
         self.answers.lock_unpoisoned().clear();
         self.admissions.lock_unpoisoned().clear();
     }

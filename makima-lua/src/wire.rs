@@ -57,11 +57,13 @@ use std::convert::Infallible;
 #[cfg(debug_assertions)]
 use std::env;
 use std::future::pending;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::{io, thread};
 
+use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use makima_protocol::hello::ClientId;
@@ -70,7 +72,7 @@ use makima_protocol::rpc::{
 };
 use serde::Serialize;
 
-use crate::session_host::{Custody, SHUTDOWN_LIMIT, SessionHost};
+use crate::session_host::{SHUTDOWN_LIMIT, SessionHost};
 use crate::{CommandMenuReader, EventHandle, PluginHost, ToastReader, UiAction};
 pub use asks::{AskAnswer, AskNews, Asked, AskedFor};
 pub use call::{BodySink, RestoreBatch, ToolClickRequest};
@@ -166,8 +168,6 @@ pub struct Leaving {
     pub alone_for: Duration,
     /// Closes when it is to go at once.
     pub now: flume::Receiver<Infallible>,
-    /// Whether it goes with a daemon instead, once one connected as its owner.
-    pub custody: Arc<Custody>,
 }
 
 impl From<&PluginHost> for HostEnd {
@@ -450,10 +450,13 @@ async fn serve(
     leaving: Option<Leaving>,
     serving: flume::Sender<Infallible>,
 ) {
-    let alone = Worker::new(host, connections)
-        .leaving(leaving)
-        .converse()
-        .await;
+    let sessions = host.sessions.clone();
+    let work = Worker::new(host, connections).leaving(leaving).converse();
+    let Ok(alone) = AssertUnwindSafe(work).catch_unwind().await else {
+        // The panic is logged. The process may go on, so its leases do not end by themselves.
+        sessions.shutdown(async {}).await;
+        return;
+    };
     drop(serving);
     alone.serve().await;
 }

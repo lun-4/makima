@@ -172,7 +172,7 @@ fn with_agents(
 fn next_action(actions: &flume::Receiver<UiAction>) -> UiAction {
     loop {
         match actions.recv_timeout(PUMP_TIMEOUT).unwrap() {
-            UiAction::Storage(_) | UiAction::Handover(_) => {}
+            UiAction::Storage(_) => {}
             action => return action,
         }
     }
@@ -1220,7 +1220,7 @@ fn a_call_opens_in_the_tab_of_its_agent_wherever_it_runs(
             let gate = loop {
                 pump_until(event_loop, |_| !actions.is_empty());
                 match actions.recv().unwrap() {
-                    UiAction::Storage(_) | UiAction::Handover(_) => {}
+                    UiAction::Storage(_) => {}
                     action => break action,
                 }
             };

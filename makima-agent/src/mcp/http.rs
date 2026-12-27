@@ -742,7 +742,7 @@ mod tests {
         assert_eq!(tokens.refresh, "r1");
     }
 
-    /// Every tab and thread is a process with a transport of its own, and the
+    /// Every makima and thread is a process with a transport of its own, and the
     /// server takes a refresh token once.
     #[test]
     fn processes_do_not_spend_the_same_refresh_token() {

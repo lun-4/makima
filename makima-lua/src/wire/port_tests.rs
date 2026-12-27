@@ -27,7 +27,7 @@ use super::call::HostBridge;
 use super::*;
 use crate::bundle::BUNDLE;
 use crate::runtime::Request;
-use crate::session_host::{Custody, DaemonDoor, DaemonLink, Successor};
+use crate::session_host::tests::Fixture as HostFixture;
 use crate::test_support::{HANG_GUARD, hostless_handle, poll_until};
 use crate::{
     AGENT_VIEW_CHANGED, AgentView, CompletionCtx, HostNotice, ItemSpec, KeymapTarget, MessageLabel,
@@ -638,27 +638,11 @@ fn a_session_view_follows_its_branch() {
     assert_eq!(fixture.next_session_view(), on_branch(&moved.view, BRANCH));
 }
 
-struct NoDaemon;
-
-impl DaemonDoor for NoDaemon {
-    fn knock(&self, _: &str) -> Result<Box<dyn Successor>, String> {
-        Err(REFUSAL.into())
-    }
-}
-
-/// Only a makima whose own tab this is knows of the daemon, and another client
-/// may be the last one that did something.
+/// Another client than makima's own tab does not say it.
 #[test]
 fn the_daemon_shows_whichever_client_the_views_are_from() {
-    let custody = Arc::<Custody>::default();
-    let sessions = SessionHost::default();
-    sessions.link_daemon(DaemonLink {
-        custody: Arc::clone(&custody),
-        door: Arc::new(NoDaemon),
-        leave: Box::new(|_| {}),
-        leave_with: Box::new(|_| {}),
-    });
-    let fixture = Fixture::with(sessions);
+    let host = HostFixture::with(|ctx| ctx.is_daemons = true);
+    let fixture = Fixture::with(host.host.clone());
     let (_manager, root) = root();
     fixture.open(&root);
     let another = FrontendSession {
@@ -671,28 +655,14 @@ fn the_daemon_shows_whichever_client_the_views_are_from() {
     };
     fixture
         .port
-        .publish_views(vec![session(TITLE, &[]), another.clone()]);
-    for _ in 0..2 {
-        assert_eq!(fixture.next_session_view()["daemon"], Value::Null);
-    }
-
-    custody.owner_came();
-    let shown = fixture.next_session_view();
-    assert_eq!(shown["session_id"], json!(SESSION));
-    assert_eq!(shown["daemon"]["status"], json!("attached"));
-
-    fixture
-        .port
-        .publish_views(vec![session(EXPANDED, &[]), another]);
-    let shown = fixture.next_session_view();
-    assert_eq!(shown["title"], json!(EXPANDED));
-    assert_eq!(shown["daemon"]["status"], json!("attached"));
-    fixture.port.fire_autocmd(LAST_EVENT, Value::Null);
-    assert_eq!(
-        fixture.next_autocmd().0,
-        LAST_EVENT,
-        "the other one is of another worker"
-    );
+        .publish_views(vec![session(TITLE, &[]), another]);
+    let shown: Vec<_> = (0..2).map(|_| fixture.next_session_view()).collect();
+    let daemon_of = |id: &str| {
+        let view = shown.iter().find(|view| view["session_id"] == json!(id));
+        view.unwrap()["daemon"].clone()
+    };
+    assert_eq!(daemon_of(SESSION)["status"], json!("attached"));
+    assert_eq!(daemon_of(ELSEWHERE), Value::Null);
 }
 
 /// A repository whose `HEAD` is a pipe, so that reading it hangs.

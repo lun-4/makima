@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
@@ -7,7 +7,7 @@ use makima_agent::AgentConfig;
 use makima_config::UiConfig;
 use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
-use makima_domain::{ModelId, ModelPolicy};
+use makima_domain::{LockExt, ModelId, ModelPolicy};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
     BarReader, CloseReason, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
@@ -29,7 +29,7 @@ use super::tests::WorkerFixture;
 
 const NO_CONFIG_ERR: &str = "the worker did not describe the session it opened";
 
-/// What a tab is made with: its worker, and what that read for the tab.
+/// What a tab is made with: its worker, and what that read for its tabs.
 #[derive(Clone)]
 pub(super) struct TabCtx {
     pub(super) config: AgentConfig,
@@ -64,18 +64,48 @@ pub(super) struct Greeting {
     pub(super) warnings: Vec<String>,
 }
 
-/// Starts a worker for another tab, which starts blank sessions on the given
-/// model when the user saved none. Blocks until it is there.
+/// Starts a host for the sessions of this process, which starts blank ones on
+/// the given model when the user saved none. Blocks until it is there.
 pub(super) type StartWorker =
     Arc<dyn Fn(Option<ModelId>) -> Result<(TabCtx, Greeting), String> + Send + Sync>;
 
+/// The host that all of makima's own sessions share. It starts with the first
+/// of them: a makima that only shows threads of the daemon runs nothing of its
+/// folder.
+#[derive(Clone)]
+pub(super) struct OwnWorker {
+    pub(super) start: StartWorker,
+    running: Arc<Mutex<Option<TabCtx>>>,
+}
+
+impl OwnWorker {
+    pub(super) fn new(start: StartWorker, running: Option<TabCtx>) -> Self {
+        Self {
+            start,
+            running: Arc::new(Mutex::new(running)),
+        }
+    }
+
+    /// The one that runs, or else a new one with what it has to tell. Blocks.
+    pub(super) fn get(&self, fallback: ModelId) -> Result<(TabCtx, Option<Greeting>), String> {
+        let mut running = self.running.lock_unpoisoned();
+        if let Some(ctx) = &*running {
+            if !ctx.worker.is_gone(&ctx.lua_event_handle) {
+                return Ok((ctx.clone(), None));
+            }
+            // Its sessions are free only then.
+            ctx.worker.end();
+        }
+        *running = None;
+        let (ctx, greeting) = (self.start)(Some(fallback))?;
+        *running = Some(ctx.clone());
+        Ok((ctx, Some(greeting)))
+    }
+}
+
 impl TabCtx {
     pub(super) fn new(worker: TabWorker) -> (Self, Greeting) {
-        let TabWorker {
-            frontend,
-            setup,
-            process,
-        } = worker;
+        let TabWorker { frontend, setup } = worker;
         let WorkerSetup {
             config,
             ui_config,
@@ -86,7 +116,7 @@ impl TabCtx {
             needs_login,
             notice,
             warnings,
-            handover,
+            is_daemons,
         } = setup;
         let surfaces = frontend.surfaces();
         let port = frontend.port();
@@ -94,8 +124,8 @@ impl TabCtx {
         let themes = Arc::new(ThemeCompletion::new(
             crate::theme::default_provider().clone(),
         ));
-        let worker = WorkerLink::new(frontend, process);
-        worker.state().handover = handover;
+        let worker = WorkerLink::new(frontend);
+        worker.state().is_daemons = is_daemons;
         let ctx = Self {
             config,
             ui_config,

@@ -5,8 +5,7 @@
 //! task of its own, so whoever serves the clients never waits for it.
 
 mod close;
-mod custody;
-mod handover;
+mod give;
 mod lock;
 mod open;
 mod pending;
@@ -22,6 +21,7 @@ pub(crate) mod tests;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(debug_assertions)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -61,11 +61,7 @@ use crate::plan_approval::LinkedSessions;
 use crate::provider_usage::ProviderSlot;
 use crate::published::Published;
 use crate::tool_calls::SessionSource;
-pub use custody::Custody;
-pub use handover::{
-    Adoption, CALLED_OFF, DAEMON_LEFT, DAEMONS_ALREADY, DaemonDoor, DaemonLink, HANDED_OVER,
-    NOT_HANDED_OVER, NOT_HERE, NotAdopted, SHARED_WORKER, Successor, TOO_LATE,
-};
+pub use give::DAEMONS_ALREADY;
 #[cfg(debug_assertions)]
 pub use lock::release_lock_state;
 pub use lock::{LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR};
@@ -103,6 +99,8 @@ pub struct HostParams {
     /// The user named {model}, which goes before what a session had saved when
     /// the client starts with it.
     pub explicit_model: bool,
+    /// A daemon runs this process for one thread.
+    pub is_daemons: bool,
     pub storage: StateDir,
     pub config: AgentConfig,
     pub tool_output_lines: ToolOutputLines,
@@ -131,6 +129,7 @@ pub struct HostCtx {
     pub orchestration: Arc<AgentOrchestration>,
     pub linked: LinkedSessions,
     pub explicit_model: bool,
+    pub is_daemons: bool,
     pub workspace_cwd: String,
     pub file_write_locks: Arc<FileWriteLocks>,
     pub prepare_provider: ModelPreparer,
@@ -197,8 +196,6 @@ struct Shared {
     startup: Mutex<Option<Vec<Seeded>>>,
     /// What clients read and write of the worker's state, in order.
     state_work: OrderedSaves,
-    /// `None` for a worker that no daemon can take over.
-    daemon: OnceLock<DaemonLink>,
     #[cfg(debug_assertions)]
     fixture_state: OnceLock<StateDir>,
 }
@@ -280,6 +277,7 @@ impl SessionHost {
             model,
             needs_login,
             explicit_model,
+            is_daemons,
             storage,
             config,
             tool_output_lines,
@@ -312,6 +310,7 @@ impl SessionHost {
             orchestration,
             linked: LinkedSessions::default(),
             explicit_model,
+            is_daemons,
             workspace_cwd: cwd.to_string_lossy().into_owned(),
             file_write_locks: Arc::new(FileWriteLocks::across(storage.path())),
             prepare_provider,
@@ -372,7 +371,6 @@ impl SessionHost {
             shutting_down: Mutex::default(),
             startup: Mutex::default(),
             state_work: OrderedSaves::default(),
-            daemon: OnceLock::new(),
             #[cfg(debug_assertions)]
             fixture_state: OnceLock::new(),
         }))
@@ -385,6 +383,10 @@ impl SessionHost {
 
     fn downgrade(&self) -> WeakSessionHost {
         WeakSessionHost(Arc::downgrade(&self.0))
+    }
+
+    pub(crate) fn is_daemons(&self) -> bool {
+        self.0.ctx.as_ref().is_some_and(|ctx| ctx.is_daemons)
     }
 
     fn ctx(&self) -> Result<&HostCtx, Refusal> {
@@ -488,7 +490,7 @@ impl SessionHost {
             session.activate();
             // The clients of a daemon draw a call when they need it, so no
             // restore ends.
-            if self.custody().is_some_and(|custody| custody.is_daemons()) {
+            if self.is_daemons() {
                 session.release_load_memory();
             }
         }

@@ -19,6 +19,7 @@ use crate::app::{App, EMPTY_PROMPT_ERR, Msg, Notice, Phase, SubmitOutcome};
 use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
 
+use super::handoff::Handoff;
 use super::{
     Greeting, NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState, SessionStatus, TabCtx,
     ToastTimers,
@@ -45,6 +46,8 @@ pub(super) struct SessionRuntime {
     /// No agent of the session tells anything any more.
     pub(super) stream_closed: bool,
     pub(super) pending_approval: Option<PendingPlanApproval>,
+    /// While `/rc` has the session on its way to the daemon.
+    pub(super) handoff: Option<Handoff>,
     /// An update or tick may have changed what this session shows, so its
     /// views are compared again before the next publish.
     pub(super) view_dirty: bool,
@@ -54,9 +57,7 @@ pub(super) struct SessionRuntime {
     /// What the worker was told last; see [`Self::sync_hold`].
     pub(super) held: bool,
     pub(super) toast_timers: ToastTimers,
-    /// What plugins of this tab named the terminal window.
-    pub(super) window_title: Option<String>,
-    /// What its new worker has to tell, until the tab is placed.
+    /// What a worker that started for it has to tell, until the tab is placed.
     pub(super) greeting: Option<Greeting>,
     #[cfg(test)]
     pub(super) test_storage: Option<tempfile::TempDir>,
@@ -88,9 +89,6 @@ pub(super) fn install_runtime(
     mut runtime: SessionRuntime,
 ) -> SessionRuntime {
     runtime.app.exit_on_done = current.app.exit_on_done;
-    if runtime.ctx.worker.is_same(&current.ctx.worker) {
-        runtime.window_title.clone_from(&current.window_title);
-    }
     runtime
         .app
         .input_box
@@ -125,11 +123,11 @@ impl SessionRuntime {
             notifications: RunNotificationState::default(),
             stream_closed: false,
             pending_approval: None,
+            handoff: None,
             view_dirty: true,
             restoring: false,
             held: false,
             toast_timers: ToastTimers::default(),
-            window_title: None,
             greeting: None,
             #[cfg(test)]
             test_storage: None,
@@ -238,7 +236,7 @@ impl SessionRuntime {
         if restores {
             // The worker counts before it lets them run, also when it is busy.
             // A daemon let them run before this client came.
-            let runs_already = self.ctx.worker.state().is_daemons();
+            let runs_already = self.ctx.worker.state().is_daemons;
             let interrupted = self.handles.events.interrupted();
             self.app
                 .once_answered(interrupted, move |app, interrupted| {
@@ -280,7 +278,7 @@ impl SessionRuntime {
     /// Whether a ukai daemon goes on with the worker when this client ends.
     pub(super) fn is_kept_by_daemon(&self) -> bool {
         let worker = self.ctx.worker.state();
-        worker.is_daemons() && !worker.is_lost
+        worker.is_daemons && !worker.is_lost
     }
 
     /// The root as the worker described it last.

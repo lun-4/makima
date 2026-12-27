@@ -129,7 +129,7 @@ impl SessionRuntime {
 
     /// Stops a session whose work carries on in another one (a planning
     /// switch): agents suspended and writer drained before the lease goes.
-    async fn park(mut self) {
+    pub(super) async fn park(mut self) {
         self.detach().await;
         suspend(Arc::clone(&self.session)).await;
         self.drain_writer().await;
@@ -325,7 +325,7 @@ impl SessionHost {
         })
     }
 
-    fn take(&self, id: MakimaId) -> Option<SessionRuntime> {
+    pub(super) fn take(&self, id: MakimaId) -> Option<SessionRuntime> {
         let runtime = self.0.runtimes.lock_unpoisoned().remove(&id)?;
         self.forget_served(id);
         Some(runtime)

@@ -886,6 +886,12 @@ impl MessagesPanel {
         self.auto_scroll = false;
     }
 
+    /// Goes to line {top}, as far as there is one when it is drawn next.
+    pub fn return_to_line(&mut self, top: u32) {
+        self.scroll_top = top;
+        self.auto_scroll = false;
+    }
+
     pub fn auto_scroll(&self) -> bool {
         self.auto_scroll
     }

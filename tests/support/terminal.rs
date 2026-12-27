@@ -83,7 +83,7 @@ impl Tui {
     }
 
     /// The processes that this one started and that still run.
-    pub fn workers(&self) -> Vec<u32> {
+    pub fn children(&self) -> Vec<u32> {
         let tasks = format!("/proc/{}/task", self.child.id());
         let tasks = fs::read_dir(tasks).into_iter().flatten().flatten();
         tasks
@@ -92,15 +92,7 @@ impl Tui {
                 let pids = children.split_whitespace().map(|pid| pid.parse().unwrap());
                 pids.collect::<Vec<_>>()
             })
-            .filter(|pid| is_worker(*pid))
             .collect()
-    }
-
-    pub fn worker(&self) -> u32 {
-        wait_for("one worker", || match *self.workers() {
-            [worker] => Some(worker),
-            _ => None,
-        })
     }
 
     pub fn type_keys(&mut self, keys: &[u8]) {
@@ -228,9 +220,4 @@ fn open_terminal() -> (File, File) {
             OwnedFd::from_raw_fd(inside).into(),
         )
     }
-}
-
-pub fn is_worker(pid: u32) -> bool {
-    let command = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    command.split(|byte| *byte == 0).any(|arg| arg == b"worker")
 }

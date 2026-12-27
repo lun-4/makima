@@ -501,6 +501,8 @@ export const SESSION_ACTIVATE = "_makima/session/activate";
 
 export const SESSION_CLOSE = "_makima/session/close";
 
+export const SESSION_GIVE = "_makima/session/give";
+
 export const SESSION_DELETE = "_makima/session/delete";
 
 export const SESSION_LIST = "_makima/session/list";
@@ -510,8 +512,6 @@ export const SESSION_RETITLE = "_makima/session/retitle";
 export const SHUTDOWN = "_makima/shutdown";
 
 export const STORAGE = "_makima/storage";
-
-export const HANDOVER = "_makima/handover";
 
 export const CLIENTS = "_makima/clients";
 
@@ -910,10 +910,9 @@ export type CloseParams = { session_id: MakimaId; reason: CloseReason };
 
 export type Closed = { kept?: boolean };
 
-export type Handover =
-  | { state: "none" }
-  | { state: "pending"; waiting_for: Array<string> }
-  | { state: "done" };
+export type GiveParams = { session_id: MakimaId; stops_jobs: boolean; now: boolean };
+
+export type Given = { is_given: boolean; waiting_for?: Array<string>; jobs: number };
 
 export type DeleteParams = { session_id: MakimaId };
 
@@ -945,6 +944,7 @@ export type SessionRequest =
   | { type: "focus"; id: string }
   | { type: "delete"; id: string }
   | { type: "set_title"; id: string; title: string }
+  | { type: "hand_over"; stops_jobs: boolean }
   | ({ type: "notify" } & SessionNotify);
 
 export type SessionNotify = { id: MakimaId; text: string; wake: boolean };
@@ -1118,6 +1118,7 @@ export type UiAction =
   | { type: "win_save_view" }
   | ({ type: "open_list_picker" } & ListPicker)
   | ({ type: "open_editor" } & OpenEditor)
+  | { type: "edit_in_place"; session_id?: MakimaId; path: string }
   | { type: "recall_prompt"; session_id?: MakimaId; agent?: AgentId; id: number; listed: Array<HistoryEntry> }
   | { type: "prompt_removed"; id: number }
   | { type: "session"; request: SessionRequest };
@@ -1335,6 +1336,7 @@ export type Requests = {
   "_makima/subscribe": SubscribeParams;
   "_makima/session/open": OpenParams;
   "_makima/session/close": CloseParams;
+  "_makima/session/give": GiveParams;
   "_makima/session/delete": DeleteParams;
   "_makima/session/list": ListParams;
   "_makima/session/retitle": RetitleParams;
@@ -1379,6 +1381,7 @@ export type Answers = {
   "_makima/subscribe": SubscribeResult;
   "_makima/session/open": OpenedSession;
   "_makima/session/close": Closed;
+  "_makima/session/give": Given;
   "_makima/session/delete": null;
   "_makima/session/list": Array<SessionRow>;
   "_makima/session/retitle": null;
@@ -1466,7 +1469,6 @@ export type Notices = {
 export type News = {
   "_makima/unsubscribed": SessionParams;
   "_makima/storage": StorageState;
-  "_makima/handover": Handover;
   "_makima/clients": ClientsParams;
   "_makima/notice": WorkerNotice;
   "_makima/mcp/list": McpList;

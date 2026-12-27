@@ -46,7 +46,7 @@ use crate::theme::{self, ThemesProvider};
 
 use home::{Go, Home, WINDOW_TITLE, Wake};
 use late::ReturnedCopy;
-pub use local::{DaemonThread, LocalDaemon};
+pub use local::{DaemonThread, LocalDaemon, RunFlags};
 pub use look::web_look;
 pub use parts::format_size;
 pub use qr::{invitation_help, qr_lines};

@@ -17,7 +17,7 @@ export const PRIMARY_OFFLINE_CODE = -32002;
 
 export const CONFIRM_CODE = -32004;
 
-export const NOT_ADOPTED_CODE = -32003;
+export const NOT_TAKEN_CODE = -32003;
 
 export type Hello = { protocol_version: number; token: string; client: string; ignores_pushes: boolean };
 
@@ -47,8 +47,8 @@ export type Requests = {
   "_ukai/threads/route": { message: Message };
   "_ukai/thread/open": { machine: string; thread: string; worker_protocol: number };
   "_ukai/models/list": { machine: string | null; refresh: boolean };
-  "_ukai/threads/offer": { session: string };
-  "_ukai/threads/adopt": { thread: OfferedThread };
+  "_ukai/threads/may_take": { session: string };
+  "_ukai/threads/take": { thread: GivenThread };
   "_ukai/web/login": Record<string, never>;
   "_ukai/web/logout": Record<string, never>;
   "_ukai/plugins/list": Record<string, never>;
@@ -83,8 +83,8 @@ export type Answers = {
   "_ukai/threads/route": Route;
   "_ukai/thread/open": null;
   "_ukai/models/list": Array<ModelInfo>;
-  "_ukai/threads/offer": Takeover;
-  "_ukai/threads/adopt": null;
+  "_ukai/threads/may_take": null;
+  "_ukai/threads/take": null;
   "_ukai/web/login": string;
   "_ukai/web/logout": null;
   "_ukai/plugins/list": PluginsInfo;
@@ -95,9 +95,9 @@ export type Answers = {
   "_ukai/commands/run": string | null;
 };
 
-export type Takeover = { store_url: string; store_token: string };
+export type GivenThread = { session: string; cwd: string; flags: Array<string>; first: FirstRun };
 
-export type OfferedThread = { session: string; cwd: string; pid: number; port: number; token: string; lease_token: string; lease_pid: number; flags: Array<string> };
+export type FirstRun = { flags: Array<string>; env: Record<string, string> };
 
 export type NodeInfo = { id: string; name: string; online: boolean; this: boolean; client_only: boolean; problem?: string };
 
