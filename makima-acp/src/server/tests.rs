@@ -2025,8 +2025,10 @@ fn registration_error_preserves_open_elsewhere_message() {
     );
 }
 
-#[test]
-fn a_new_session_that_fails_keeps_the_active_one() {
+/// Its turn does not go on beside the session that is to replace it.
+#[test_case(false ; "idle")]
+#[test_case(true ; "in_a_turn")]
+fn a_new_session_that_fails_keeps_the_active_one(in_turn: bool) {
     smol::block_on(async {
         let cwd = TempDir::new().unwrap();
         let state_path = cwd.path().join("not-a-directory");
@@ -2037,6 +2039,14 @@ fn a_new_session_that_fails_keeps_the_active_one() {
         );
         let (mut srv, _, _, turns) = server_awaiting_answer();
         let active = srv.session.as_ref().unwrap().handle.root().clone();
+        if in_turn {
+            let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+            let prompt = prompt_request(&session_id, "first", false);
+            handle_prompt(&mut srv, &prompt, &RequestId::Number(41))
+                .await
+                .unwrap();
+            turns.next().await;
+        }
         let request = serde_json::json!({
             "params": { "cwd": cwd.path(), "mcpServers": [] }
         });
@@ -2046,7 +2056,11 @@ fn a_new_session_that_fails_keeps_the_active_one() {
         let kept = srv.session.as_ref().unwrap().handle.root();
         assert_eq!(kept.id(), active.id());
         assert!(active.is_live());
-        turns.assert_untouched();
+        if in_turn {
+            turns.assert_cancelled(&turns.latest()).await;
+        } else {
+            turns.assert_untouched();
+        }
         close_session(&mut srv).await;
     });
 }

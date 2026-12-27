@@ -698,6 +698,11 @@ async fn new_session(
     )
     .await;
     let permissions = load_permissions(&project_config)?;
+    // The old session closes only once the new one is there, and does nothing
+    // more until then.
+    if let Some(session) = &srv.session {
+        cancel_work(session);
+    }
     let seed = new_seed(params, &req.cwd).await;
     let id = seed.id;
     let (snapshot, mode) = open_acp_session(
@@ -1649,60 +1654,66 @@ fn handle_notification(srv: &Server, method: &str, raw: &Value) {
                 return;
             };
             if let Ok(session) = validate_session(srv, requested) {
-                let (cancellations, permission_answers) = {
-                    let mut pending = session.pending.lock_unpoisoned();
-                    let pending = &mut *pending;
-                    pending.cancels += 1;
-                    if pending.cancellation_in_progress() {
-                        return;
-                    }
-                    let mut cancellations: Vec<_> = pending
-                        .operation
-                        .iter_mut()
-                        .chain(&mut pending.queued)
-                        .chain(&mut pending.background)
-                        .filter_map(PendingOperation::start_cancelling)
-                        .collect();
-                    pending.cancelling_continuations.clear();
-                    if !pending.continuing_root.is_empty()
-                        && let Ok(actor) = session.command_root.target.actor()
-                    {
-                        for turn_id in std::mem::take(&mut pending.continuing_root) {
-                            if let Some(ticket) = actor.turn_ticket(turn_id)
-                                && ticket.peek().is_none()
-                            {
-                                if !cancellations
-                                    .iter()
-                                    .any(|cancel| cancel.turn_id() == Some(turn_id))
-                                {
-                                    cancellations.push(WorkCancel::Scope(
-                                        CancelScope::Turn(ticket.clone()),
-                                        session.cancellation().clone(),
-                                    ));
-                                }
-                                pending.cancelling_continuations.push(ticket);
-                            }
-                        }
-                    }
-                    if cancellations.is_empty()
-                        && pending.operation.is_none()
-                        && pending.cancelling_continuations.is_empty()
-                    {
-                        return;
-                    }
-                    let permission_answers = std::mem::take(&mut pending.permissions);
-                    pending.elicitations.clear();
-                    (cancellations, permission_answers)
-                };
-                session
-                    .answers()
-                    .refuse_permissions(permission_answers.into_values());
-                for cancellation in cancellations {
-                    cancellation.cancel();
-                }
+                cancel_work(session);
             }
         }
         _ => debug!(method, "unknown notification"),
+    }
+}
+
+/// Cancels what the client waits for and what goes on by itself. The session
+/// stays open.
+fn cancel_work(session: &SessionState) {
+    let (cancellations, permission_answers) = {
+        let mut pending = session.pending.lock_unpoisoned();
+        let pending = &mut *pending;
+        pending.cancels += 1;
+        if pending.cancellation_in_progress() {
+            return;
+        }
+        let mut cancellations: Vec<_> = pending
+            .operation
+            .iter_mut()
+            .chain(&mut pending.queued)
+            .chain(&mut pending.background)
+            .filter_map(PendingOperation::start_cancelling)
+            .collect();
+        pending.cancelling_continuations.clear();
+        if !pending.continuing_root.is_empty()
+            && let Ok(actor) = session.command_root.target.actor()
+        {
+            for turn_id in std::mem::take(&mut pending.continuing_root) {
+                if let Some(ticket) = actor.turn_ticket(turn_id)
+                    && ticket.peek().is_none()
+                {
+                    if !cancellations
+                        .iter()
+                        .any(|cancel| cancel.turn_id() == Some(turn_id))
+                    {
+                        cancellations.push(WorkCancel::Scope(
+                            CancelScope::Turn(ticket.clone()),
+                            session.cancellation().clone(),
+                        ));
+                    }
+                    pending.cancelling_continuations.push(ticket);
+                }
+            }
+        }
+        if cancellations.is_empty()
+            && pending.operation.is_none()
+            && pending.cancelling_continuations.is_empty()
+        {
+            return;
+        }
+        let permission_answers = std::mem::take(&mut pending.permissions);
+        pending.elicitations.clear();
+        (cancellations, permission_answers)
+    };
+    session
+        .answers()
+        .refuse_permissions(permission_answers.into_values());
+    for cancellation in cancellations {
+        cancellation.cancel();
     }
 }
 
