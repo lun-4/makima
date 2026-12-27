@@ -26,6 +26,7 @@ mod calls;
 mod commands;
 mod composer;
 mod dialogs;
+#[path = "../../ukai-core/src/thread/errands.rs"]
 mod errands;
 mod items;
 mod journal;
@@ -37,7 +38,7 @@ mod transcript;
 mod writers;
 
 #[cfg(test)]
-#[path = "../../tests/thread/journals.rs"]
+#[path = "../tests/journals.rs"]
 mod journals;
 
 use std::{

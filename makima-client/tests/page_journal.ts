@@ -11,7 +11,7 @@ import type {
   StoredStateRecord,
   StoredTokenUsage,
   TokenUsage,
-} from "../../../ukai-web/app/src/generated/records.ts";
+} from "../../ukai-web/app/src/generated/records.ts";
 
 export type StoredMessage = Message;
 export type JournalRecord = SessionRecord<StoredMessage, TokenUsage, unknown>;

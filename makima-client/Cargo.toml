@@ -1,0 +1,7 @@
+[package]
+name = "makima-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "What a client does with one open session, without any I/O"
+license.workspace = true

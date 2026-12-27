@@ -144,10 +144,11 @@
                       (crate + "/src")
                     ])
                     [
+                      ./makima-client
                       ./makima-domain
+                      ./makima-json
                       ./makima-protocol
                       ./ukai-core
-                      ./makima-json
                       ./ukai-protocol
                     ]
               );

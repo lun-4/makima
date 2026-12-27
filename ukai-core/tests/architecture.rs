@@ -2,7 +2,10 @@
 
 use std::{fs, path::Path};
 
-const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+const SOURCES: [&str; 2] = [
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src"),
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../makima-client/src"),
+];
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 /// Types and methods, and nothing that does I/O.
 const DEPENDENCIES: &[&str] = &[
@@ -65,7 +68,9 @@ fn sources(dir: &Path, found: &mut Vec<(String, String)>) {
 #[test]
 fn the_core_does_no_io() {
     let mut files = Vec::new();
-    sources(Path::new(SOURCE), &mut files);
+    for dir in SOURCES {
+        sources(Path::new(dir), &mut files);
+    }
     assert!(!files.is_empty());
     for (path, text) in files {
         for (index, line) in text.lines().enumerate() {
@@ -87,7 +92,9 @@ fn the_core_does_no_io() {
 #[test]
 fn the_core_leaves_the_large_types_of_the_protocols_alone() {
     let mut files = Vec::new();
-    sources(Path::new(SOURCE), &mut files);
+    for dir in SOURCES {
+        sources(Path::new(dir), &mut files);
+    }
     for (path, text) in files {
         let code = text.lines().take_while(|line| *line != TESTS);
         for line in code.filter(|line| !line.trim_start().starts_with("//")) {
@@ -101,7 +108,9 @@ fn the_core_leaves_the_large_types_of_the_protocols_alone() {
 #[test]
 fn the_wire_is_read_without_serde() {
     let mut files = Vec::new();
-    sources(Path::new(SOURCE), &mut files);
+    for dir in SOURCES {
+        sources(Path::new(dir), &mut files);
+    }
     for (path, text) in files {
         if SERDE_READERS.iter().any(|name| path.ends_with(name)) {
             continue;

@@ -28,6 +28,7 @@ pub const CORE: Part = Part {
     name: "core",
     files: &["ukai-core.wasm"],
     sources: &[
+        "../makima-client/src",
         "../makima-domain/src",
         "../makima-protocol/src",
         "../ukai-core-wasm/src",

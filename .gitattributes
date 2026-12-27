@@ -6,6 +6,7 @@ site/docs/content/** text eol=lf
 # ukai-web/build.rs compares their checksums with those of a build elsewhere.
 ukai-web/** text eol=lf
 Cargo.toml text eol=lf
+makima-client/** text eol=lf
 makima-domain/** text eol=lf
 makima-protocol/** text eol=lf
 ukai-core/** text eol=lf

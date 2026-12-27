@@ -72,6 +72,7 @@ members = [
   "makima-domain",
   "makima-agent",
   "makima-cli",
+  "makima-client",
   "makima-config",
   "makima-commands",
   "makima-docgen",
@@ -130,6 +131,7 @@ makima-agent = { path = "makima-agent" }
 makima-domain = { path = "makima-domain" }
 makima-acp = { path = "makima-acp" }
 makima-cli = { path = "makima-cli" }
+makima-client = { path = "makima-client" }
 makima-docgen = { path = "makima-docgen" }
 makima-config = { path = "makima-config" }
 makima-commands = { path = "makima-commands" }

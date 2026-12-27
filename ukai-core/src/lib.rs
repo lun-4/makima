@@ -21,9 +21,11 @@ mod connection;
 mod core;
 mod daemon;
 mod effect;
+#[path = "../../makima-client/src/field.rs"]
 mod field;
 mod input;
 mod known;
+#[path = "../../makima-client/src/lines.rs"]
 mod lines;
 mod network;
 mod new_thread;
@@ -35,6 +37,7 @@ mod questions;
 pub mod replay;
 mod revocation;
 mod stored;
+#[path = "../../makima-client/src/session.rs"]
 mod thread;
 mod ticket;
 mod time;

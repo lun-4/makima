@@ -4276,6 +4276,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "makima-client"
+version = "0.7.0"
+
+[[package]]
 name = "makima-commands"
 version = "0.7.0"
 dependencies = [
