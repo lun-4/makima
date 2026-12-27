@@ -2014,6 +2014,8 @@ pub(crate) struct Fixture {
     pub(crate) notices: Vec<Notice>,
     /// What came of the commands that this client ran.
     pub(crate) ran: VecDeque<Result<CommandOutcome, String>>,
+    /// News of commands that no test looked at yet.
+    pub(crate) told: VecDeque<CommandEvent>,
 }
 
 impl Fixture {
@@ -2031,6 +2033,7 @@ impl Fixture {
             asks: None,
             notices: Vec::new(),
             ran: VecDeque::new(),
+            told: VecDeque::new(),
         }
     }
 }
@@ -2705,6 +2708,11 @@ impl App {
     /// What came of the next of the commands that this client ran.
     pub(crate) fn next_ran(&mut self) -> Option<Result<CommandOutcome, String>> {
         self.fixture.ran.pop_front()
+    }
+
+    /// See [`Fixture::told`].
+    pub(crate) fn told_later(&mut self) -> &mut VecDeque<CommandEvent> {
+        &mut self.fixture.told
     }
 
     fn execute_command(&mut self, command: ParsedCommand) -> Vec<Action> {

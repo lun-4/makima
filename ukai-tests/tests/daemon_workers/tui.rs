@@ -687,6 +687,11 @@ fn ui_bridge_in_makima() {
         &home.provider,
         "m-in-there",
     );
+    // While the turn still ends, the key would only cancel that.
+    tui.wait_until("the agent to rest", |frame| {
+        let top = rows(frame).into_iter().find(|row| row.starts_with("Main"));
+        top.is_some_and(|row| !row.contains(|letter| ('\u{2801}'..='\u{28ff}').contains(&letter)))
+    });
     tui.type_keys(INTERRUPT);
     tui.type_keys(INTERRUPT);
     assert!(tui.wait().success());

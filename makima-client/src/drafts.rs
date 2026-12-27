@@ -173,11 +173,16 @@ impl<P: Clone + PartialEq> Drafts<P> {
 
     /// What is to be written, if the session was not given it yet. `field` has the lines in the
     /// field.
+    ///
+    /// The session keeps every draft that it ever had, and pictures are large. So one that was only
+    /// added to the field is written when `gives_added` says so, as when its client leaves, or else
+    /// with the first draft and with whatever has to write them all again.
     pub fn keep<'a>(
         &mut self,
         chat: Chat,
         field: impl Iterator<Item = &'a str> + Clone,
         pictures: impl Iterator<Item = &'a P> + Clone,
+        gives_added: bool,
         fresh_id: impl FnOnce() -> MakimaId,
     ) -> Option<NewDraft<P>>
     where
@@ -191,19 +196,27 @@ impl<P: Clone + PartialEq> Drafts<P> {
         let lines = self.lines(chat, field);
         let unsent = self.unsent(chat).flat_map(|departed| &departed.pictures);
         let pictures = unsent.chain(pictures.map(|picture| -> &P { picture }));
-        let has_pictures = pictures.clone().eq(&kept.pictures);
-        if has_pictures && !kept.may_be_lost && kept.text.split(LINE_BREAK).eq(lines.clone()) {
+        let mut left_field = self.unsent(chat).flat_map(|departed| &departed.pictures);
+        let has_new_departed = left_field.any(|picture| !kept.pictures.contains(picture));
+        drop(left_field);
+        // One that was sent or taken out must not be sent with the draft.
+        let is_gone = |known: &P| !pictures.clone().any(|picture| picture == known);
+        let changes_pictures = !pictures.clone().eq(&kept.pictures)
+            && (gives_added || has_new_departed || kept.pictures.iter().any(is_gone));
+        let has_text = kept.text.split(LINE_BREAK).eq(lines.clone());
+        if !changes_pictures && !kept.may_be_lost && has_text {
             return None;
         }
         // Another client may have put its draft there since this one looked.
-        let gives_pictures = !has_pictures || kept.may_be_lost || !kept.has_given_pictures;
+        let gives_pictures = changes_pictures || kept.may_be_lost || !kept.has_given_pictures;
         let text = lines.collect::<Vec<_>>().join("\n");
-        let pictures: Vec<P> = pictures.cloned().collect();
+        let given: Option<Vec<P>> = gives_pictures.then(move || pictures.cloned().collect());
+        let pictures = given.clone().unwrap_or_else(|| kept.pictures.clone());
         let id = kept.own.unwrap_or_else(fresh_id);
         let new = NewDraft {
             id,
             text: text.clone(),
-            pictures: gives_pictures.then(|| pictures.clone()),
+            pictures: given,
         };
         let kept = Kept {
             text,
@@ -552,6 +565,7 @@ mod tests {
                     chat(at),
                     field.text.split(LINE_BREAK),
                     field.pictures.iter(),
+                    true,
                     || id(self.named),
                 );
                 // Without a link it goes nowhere.
@@ -633,7 +647,41 @@ mod tests {
         text: &str,
         pictures: &[String],
     ) -> Option<NewDraft<String>> {
-        drafts.keep(None, text.split(LINE_BREAK), pictures.iter(), || id(1))
+        drafts.keep(None, text.split(LINE_BREAK), pictures.iter(), true, || {
+            id(1)
+        })
+    }
+
+    /// Else each picture would write all the others once more.
+    #[test]
+    fn a_picture_that_is_only_added_waits() {
+        let mut drafts = Drafts::default();
+        let all = [1, 2, 3].map(|number| format!("{PICTURE} {number}"));
+        let mut keep = |text: &str, pictures: &[String], gives_added| {
+            let lines = text.split(LINE_BREAK);
+            let new = drafts.keep(None, lines, pictures.iter(), gives_added, || id(1));
+            new.map(|new| new.pictures.map(|pictures| pictures.len()))
+        };
+        assert_eq!(keep("", &all[..1], false), None);
+        assert_eq!(keep(TEXT, &all[..1], false), Some(Some(1)));
+        assert_eq!(keep(TEXT, &all[..2], false), None);
+        assert_eq!(keep(LATER, &all, false), Some(None));
+        assert_eq!(keep(LATER, &all, true), Some(Some(3)));
+        assert_eq!(keep(LATER, &all[1..], false), Some(Some(2)));
+    }
+
+    /// Only this client knows of it.
+    #[test]
+    fn a_picture_that_left_the_field_is_written_at_once() {
+        let mut drafts = Drafts::default();
+        drafts.depart(vec![Departed {
+            chat: None,
+            text: TEXT.to_owned(),
+            pictures: vec![PICTURE.to_owned()],
+            whereabouts: Here,
+        }]);
+        let new = drafts.keep(None, iter::once(""), iter::empty(), false, || id(1));
+        assert_eq!(new.unwrap().pictures, Some(vec![PICTURE.to_owned()]));
     }
 
     #[test]

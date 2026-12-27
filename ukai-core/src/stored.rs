@@ -26,6 +26,8 @@ const DRAFTS_VERSION: u32 = 2;
 const DRAFTS_PAUSE: Duration = Duration::from_secs(1);
 /// How long it is known that a draft was sent or deleted. A tab that slept for longer brings it back.
 const EMPTY_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// The same for what a core sent. Each core has a name of its own, so there are many of them.
+const ARRIVED_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Between the id of a thread and that of a subagent. No id has it.
 const AGENT: char = '#';
 /// Behind the name of a draft, before that of the core which sends something there. No id has it.
@@ -480,7 +482,13 @@ fn agent_in<'a>(draft: &'a str, thread: &str) -> Option<&'a str> {
 }
 
 fn drop_old(drafts: &mut BTreeMap<String, Draft>, now: Time) {
-    drafts.retain(|_, draft| !draft.text.is_empty() || draft.written.after(EMPTY_KEPT) > now);
+    drafts.retain(|name, draft| {
+        let kept = match name.contains(SENT_BY) {
+            true => ARRIVED_KEPT,
+            false => EMPTY_KEPT,
+        };
+        !draft.text.is_empty() || draft.written.after(kept) > now
+    });
 }
 
 #[cfg(test)]

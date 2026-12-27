@@ -869,12 +869,15 @@ pub(super) fn command_outcome(
 ) -> Result<CommandOutcome, String> {
     let deadline = Instant::now() + PUMP_TIMEOUT;
     loop {
-        // What the command changed is told after it.
+        // What the command changed is told before or after it, and is for [`next_command_event`].
         event_loop.sessions[idx].app.hear_lines();
         if let Some(outcome) = event_loop.sessions[idx].app.next_ran() {
             return outcome;
         }
-        if let Some(event) = pump_command(event_loop, idx) {
+        let event = pump_command(event_loop, idx);
+        if let Some(event @ CommandEvent::News(_)) = event {
+            event_loop.sessions[idx].app.told_later().push_back(event);
+        } else if let Some(event) = event {
             event_loop.handle_command(idx, event);
         } else {
             std::thread::yield_now();
@@ -883,9 +886,14 @@ pub(super) fn command_outcome(
     }
 }
 
+/// What came while [`command_outcome`] waited.
+fn parked_news(event_loop: &mut EventLoop<'_>, idx: usize) -> Option<CommandEvent> {
+    event_loop.sessions[idx].app.told_later().pop_front()
+}
+
 /// Shows what session {idx} was told of its commands by now.
 pub(super) fn show_command_news(event_loop: &mut EventLoop<'_>, idx: usize) {
-    while let Some(event) = pump_command(event_loop, idx) {
+    while let Some(event) = parked_news(event_loop, idx).or_else(|| pump_command(event_loop, idx)) {
         event_loop.handle_command(idx, event);
     }
 }
@@ -910,7 +918,8 @@ fn pump_command(event_loop: &mut EventLoop<'_>, idx: usize) -> Option<CommandEve
 pub(super) fn next_command_event(event_loop: &mut EventLoop<'_>, idx: usize) -> CommandEvent {
     let deadline = Instant::now() + PUMP_TIMEOUT;
     loop {
-        if let Some(event) = pump_command(event_loop, idx) {
+        let parked = parked_news(event_loop, idx);
+        if let Some(event) = parked.or_else(|| pump_command(event_loop, idx)) {
             return event;
         }
         assert!(Instant::now() < deadline, "nothing came of the command");

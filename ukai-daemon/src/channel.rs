@@ -6,7 +6,7 @@
 
 use std::io;
 
-use futures_lite::{AsyncBufReadExt, AsyncWriteExt, FutureExt, io::BufReader};
+use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt, io::BufReader};
 use smol::net::TcpStream;
 use ukai_net::{ByteReader, ByteWriter};
 
@@ -16,6 +16,7 @@ use crate::{
 };
 
 const LINE_END: u8 = b'\n';
+const CHUNK_BYTES: usize = 8 * 1024;
 
 enum Source {
     Socket(BufReader<TcpStream>),
@@ -68,8 +69,10 @@ impl Incoming {
     async fn receive(&mut self) -> io::Result<Option<Vec<u8>>> {
         match &mut self.source {
             Source::Socket(reader) => {
-                let chunk = reader.fill_buf().await?.to_vec();
-                reader.consume(chunk.len());
+                // `fill_buf` would panic when the connection is reset right after its end.
+                let mut chunk = vec![0; CHUNK_BYTES];
+                let count = reader.read(&mut chunk).await?;
+                chunk.truncate(count);
                 Ok((!chunk.is_empty()).then_some(chunk))
             }
             Source::Node(reader) => reader.next_chunk().await,

@@ -598,6 +598,14 @@ mod tests {
         commands
     }
 
+    #[test_case("/usr", true, "/usr"; "a command")]
+    #[test_case("//usr/bin is full", false, "/usr/bin is full"; "escaped")]
+    #[test_case("a //comment", false, "a //comment"; "not in front")]
+    fn two_slashes_in_front_are_no_command(typed: &str, is_command: bool, read: &str) {
+        assert_eq!(Commands::is_command(typed), is_command);
+        assert_eq!(unescaped(typed), read);
+    }
+
     fn typed(text: &str) -> Writing {
         let mut writing = Writing::default();
         let caret = u32::MAX;

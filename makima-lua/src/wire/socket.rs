@@ -3,8 +3,10 @@
 //! the client's a [`Dialer`].
 
 use std::convert::Infallible;
+use std::future::poll_fn;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener as StdListener, TcpStream as StdStream};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -482,6 +484,16 @@ async fn read_lines(
     }
 }
 
+/// Waits until there is something to read, or nothing comes any more. Without this at the end,
+/// `fill_buf` asks the connection once more, and panics when that was reset meanwhile.
+async fn is_at_end(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<bool> {
+    poll_fn(|cx| {
+        let read = Pin::new(&mut *reader).poll_fill_buf(cx);
+        read.map_ok(<[u8]>::is_empty)
+    })
+    .await
+}
+
 /// The next line without its end, or `None` when no whole one comes any more.
 /// No more than {limit} bytes are kept, whatever the peer sends.
 async fn read_frame(
@@ -491,10 +503,10 @@ async fn read_frame(
 ) -> Result<Option<String>, FrameError> {
     let mut line = Vec::new();
     loop {
-        let read = reader.fill_buf().await?;
-        if read.is_empty() {
+        if is_at_end(reader).await? {
             return Ok(None);
         }
+        let read = reader.fill_buf().await?;
         let end = read.iter().position(|byte| *byte == LINE_END as u8);
         let part = &read[..end.unwrap_or(read.len())];
         if line.len() + part.len() > limit {
@@ -557,4 +569,46 @@ async fn timed<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) ->
         Err(io::ErrorKind::TimedOut.into())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// The peer said that it was done, and then its end was reset.
+    #[derive(Default)]
+    struct ResetAfterItsEnd {
+        has_ended: bool,
+    }
+
+    impl AsyncRead for ResetAfterItsEnd {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    impl AsyncBufRead for ResetAfterItsEnd {
+        fn poll_fill_buf(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+            Poll::Ready(match std::mem::replace(&mut self.has_ended, true) {
+                false => Ok(&[]),
+                true => Err(io::ErrorKind::ConnectionReset.into()),
+            })
+        }
+
+        fn consume(self: Pin<&mut Self>, _: usize) {}
+    }
+
+    #[test]
+    fn a_reset_right_after_the_end_is_the_end() {
+        let mut reader = ResetAfterItsEnd::default();
+        let received = AtomicU64::default();
+        let read = smol::block_on(read_frame(&mut reader, MAX_HELLO_BYTES, &received));
+        assert!(matches!(read, Ok(None)));
+    }
 }

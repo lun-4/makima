@@ -587,7 +587,11 @@ impl Calls {
             header: annotated(header, annotation.as_deref()),
             annotation,
             output_lines: output_lines(journal, &call.id),
-            made: self.made(journal, &call.id),
+            // Hundreds of rows, for whoever draws them.
+            made: match self.has_milestones {
+                true => self.made(journal, &call.id),
+                false => Vec::new(),
+            },
             shows_made: journal.shows_made(&call.id),
             state: match has_failed {
                 _ if !self.is_over(journal, &call.id) => ToolState::Running,
