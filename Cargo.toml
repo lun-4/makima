@@ -67,6 +67,7 @@ base64 = { workspace = true }
 qrcode = { workspace = true }
 ukai-net = { workspace = true, features = ["test-support"] }
 ukai-phone = { workspace = true }
+ukai-store = { workspace = true, features = ["test-support"] }
 
 [workspace]
 members = [
@@ -105,6 +106,7 @@ members = [
   "ukai-phone",
   "ukai-plugins",
   "ukai-protocol",
+  "ukai-store",
   "ukai-transfer",
   "ukai-web",
 ]
@@ -157,6 +159,7 @@ ukai-net = { path = "ukai-net" }
 ukai-phone = { path = "ukai-phone" }
 ukai-plugins = { path = "ukai-plugins" }
 ukai-protocol = { path = "ukai-protocol" }
+ukai-store = { path = "ukai-store" }
 ukai-transfer = { path = "ukai-transfer" }
 ukai-web = { path = "ukai-web" }
 serde = { version = "1", features = ["derive", "rc"] }

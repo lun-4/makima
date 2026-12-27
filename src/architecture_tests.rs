@@ -371,6 +371,8 @@ const RAW_STORE_OWNERS: &[&str] = &[
     "src/cmd/storage.rs",
 ];
 const STORE_DB_FILE: &str = "makima.db";
+const UKAI_STORE_CRATE: &str = "ukai-store";
+const UKAI_STORE_SOURCE: &str = "ukai-store/src";
 const TABLE_SCAN_ROOTS: &[&str] = &["makima-lua/src", "makima-lua-macro/src"];
 const TABLE_TYPES: &[&str] = &["Table", "LuaTable"];
 const MLUA_CRATE: &str = "mlua";
@@ -1207,8 +1209,8 @@ fn assert_only_owners_depend_on(owners: &[&str], dependencies: &[&str]) {
 }
 
 #[test]
-fn only_makima_storage_depends_on_rusqlite() {
-    assert_only_owners_depend_on(&[STORAGE_CRATE], &[SQLITE_CRATE]);
+fn only_the_stores_depend_on_rusqlite() {
+    assert_only_owners_depend_on(&[STORAGE_CRATE, UKAI_STORE_CRATE], &[SQLITE_CRATE]);
 }
 
 #[test]
@@ -1255,7 +1257,8 @@ fn makima_db_opened_only_by_storage() {
         if source.strings.iter().any(|value| value == STORE_DB_FILE) {
             found.push(format!("{}: names {STORE_DB_FILE:?}", path.display()));
         }
-        if source.identifiers.iter().any(|name| name == SQLITE_CRATE) {
+        let uses_sqlite = source.identifiers.iter().any(|name| name == SQLITE_CRATE);
+        if uses_sqlite && !path.starts_with(UKAI_STORE_SOURCE) {
             found.push(format!("{}: uses {SQLITE_CRATE}", path.display()));
         }
     }

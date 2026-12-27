@@ -956,9 +956,9 @@ mod tests {
     use std::sync::Arc;
     use std::{fs, slice};
 
-    use makima_storage::store::UkaiStore;
     use test_case::test_case;
     use ukai_protocol::Ask::{Permission, Question};
+    use ukai_store::UkaiStore;
 
     use super::{
         Folders, Happening, Snapshot, State, ThreadInfo, ThreadState, missed, missing_here,

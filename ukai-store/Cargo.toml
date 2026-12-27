@@ -1,0 +1,21 @@
+[package]
+name = "ukai-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "ukai.db: what a ukai daemon keeps apart from the sessions"
+license.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+getrandom = { workspace = true }
+makima-domain = { workspace = true }
+makima-storage = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

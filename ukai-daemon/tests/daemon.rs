@@ -22,7 +22,7 @@ use ed25519_dalek::SigningKey;
 use makima_protocol::hello::PROTOCOL_VERSION as WORKER_PROTOCOL_VERSION;
 use makima_storage::{
     StateDir,
-    store::{OwnedSession, SqliteStore, Store, UkaiStore},
+    store::{SqliteStore, Store},
 };
 use makima_store_remote::{Endpoint, discovery::HostId};
 use serde_json::{Value, json};
@@ -40,6 +40,7 @@ use ukai_protocol::{
     Event, FirstRun, GivenThread, HELLO, Hello, Invitation, NOT_TAKEN_CODE, NodeInfo,
     PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact, ThreadInfo,
 };
+use ukai_store::{OwnedSession, UkaiStore};
 
 const ELSEWHERE: &str = "elsewhere";
 const CLIENT: &str = "test";

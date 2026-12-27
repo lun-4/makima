@@ -402,8 +402,8 @@ pub(crate) fn relocate(state: &State, id: &str, path: &Path) -> Result<ProjectIn
 
 #[cfg(test)]
 mod tests {
-    use makima_storage::store::UkaiStore;
     use test_case::test_case;
+    use ukai_store::UkaiStore;
 
     use super::*;
 

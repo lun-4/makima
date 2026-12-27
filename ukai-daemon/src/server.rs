@@ -23,7 +23,7 @@ use makima_protocol::{
 use makima_storage::{
     StateDir, StorageError,
     lock::LockError,
-    store::{Store, StoreError, UkaiStore, sqlite::supported_schema},
+    store::{Store, StoreError, sqlite::supported_schema},
 };
 use makima_store_remote::{
     announce::{Announcement, kept_token},
@@ -46,6 +46,7 @@ use ukai_protocol::{
     Asks, EVENT, Event, FAILED_CODE, HELLO, Hello, Mark, PROTOCOL_VERSION, Push, REFUSED_CODE,
     Refusal, Request, Welcome, ask,
 };
+use ukai_store::UkaiStore;
 
 use crate::{
     asks::{Errand, Opening},

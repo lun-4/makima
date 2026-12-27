@@ -7,10 +7,11 @@ use std::{
 
 use ed25519_dalek::SigningKey;
 use makima_domain::LockExt;
-use makima_storage::store::{OwnedSession, StoreError, UkaiStore};
+use makima_storage::store::StoreError;
 use serde_json::Value as Json;
 use thiserror::Error;
 use ukai_directory::{Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry};
+use ukai_store::{OwnedSession, UkaiStore};
 
 #[derive(Debug, Error)]
 pub enum StateError {

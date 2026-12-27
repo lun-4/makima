@@ -1,25 +1,18 @@
 //! `ukai.db`: what a ukai daemon keeps apart from the sessions, in a directory of its own. Every
 //! write is on disk before it returns, because peers and workers act on the answer.
 
-use std::fs::{self, Metadata, OpenOptions};
-use std::io::{self, ErrorKind};
 use std::path::Path;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use makima_domain::LockExt;
+use makima_storage::store::sqlite::{Migration, commit, open_private};
+use makima_storage::store::{LeaseToken, StoreError};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use tracing::warn;
-
-use super::commit;
-use super::connection::{Role, open, set_durable};
-use super::migrations::{Migration, migrate};
-use crate::store::{LeaseToken, StoreError};
 
 pub const UKAI_DB_FILE: &str = "ukai.db";
 const MIGRATIONS: &[Migration] = &[
@@ -154,16 +147,8 @@ pub struct UkaiStore {
 impl UkaiStore {
     /// Opens or creates `ukai.db` under `root`, readable by its owner only.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
-        create_private_dir(root)?;
-        let path = root.join(UKAI_DB_FILE);
-        create_private_file(&path)?;
-        // Before SQLite opens its other files, which get the mode of the database.
-        keep_private(root)?;
-        let mut conn = open(&path, Role::Read)?;
-        migrate(&mut conn, MIGRATIONS)?;
-        set_durable(&conn, true)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(open_private(root, UKAI_DB_FILE, MIGRATIONS)?),
             #[cfg(any(test, feature = "test-support"))]
             before_write: Arc::default(),
         })
@@ -511,95 +496,11 @@ fn token_hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-#[cfg(unix)]
-fn create_private_dir(root: &Path) -> Result<(), StoreError> {
-    use std::os::unix::fs::DirBuilderExt;
-    const OWNER_ONLY: u32 = 0o700;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(OWNER_ONLY)
-        .create(root)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(root: &Path) -> Result<(), StoreError> {
-    Ok(fs::create_dir_all(root)?)
-}
-
-/// SQLite gives its WAL files the mode of the database.
-pub(super) fn create_private_file(path: &Path) -> Result<(), StoreError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        const OWNER_ONLY: u32 = 0o600;
-        options.mode(OWNER_ONLY);
-    }
-    match options.open(path) {
-        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error.into()),
-        _ => Ok(()),
-    }
-}
-
-/// Takes away what others may do with the folder and the files of the database. A restored backup
-/// may have come back readable for everybody, and the node's key is in there.
-fn keep_private(root: &Path) -> Result<(), StoreError> {
-    // The folder may be elsewhere.
-    close_to_others(root, fs::metadata(root))?;
-    keep_files_private(&root.join(UKAI_DB_FILE))
-}
-
-pub(super) fn keep_files_private(database: &Path) -> Result<(), StoreError> {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut path = database.as_os_str().to_owned();
-        path.push(suffix);
-        let path = Path::new(&path);
-        close_to_others(path, fs::symlink_metadata(path))?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(super) fn close_to_others(
-    path: &Path,
-    metadata: io::Result<Metadata>,
-) -> Result<(), StoreError> {
-    use std::os::unix::fs::PermissionsExt;
-    const OTHERS: u32 = 0o077;
-    let mode = match metadata {
-        // It leads to something that is not ours to change.
-        Ok(metadata) if metadata.is_symlink() => {
-            warn!(path = %path.display(), "this is a link, and who may read what it leads to stays as it is");
-            return Ok(());
-        }
-        Ok(metadata) => metadata.permissions().mode(),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    if mode & OTHERS == 0 {
-        return Ok(());
-    }
-    warn!(path = %path.display(), "others could read what only you may, closing it");
-    fs::set_permissions(path, fs::Permissions::from_mode(mode & !OTHERS)).map_err(|error| {
-        StoreError::Io(format!(
-            "{} is open to other users, and that cannot be changed: {error}",
-            path.display()
-        ))
-    })
-}
-
-#[cfg(not(unix))]
-pub(super) fn close_to_others(
-    _path: &Path,
-    _metadata: io::Result<Metadata>,
-) -> Result<(), StoreError> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use makima_storage::store::sqlite::migrate;
     use tempfile::TempDir;
 
     use super::*;
@@ -771,21 +672,6 @@ mod tests {
         for file in fs::read_dir(&copy).unwrap().map(Result::unwrap) {
             assert_eq!(open(&file.path()), 0, "{:?}", file.path());
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_link_does_not_change_what_it_leads_to() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let dir = tempfile::tempdir().unwrap();
-        let (root, other) = (dir.path().join("ukai"), dir.path().join("other"));
-        fs::create_dir(&root).unwrap();
-        fs::write(&other, "").unwrap();
-        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
-        symlink(&other, root.join(UKAI_DB_FILE)).unwrap();
-        keep_private(&root).unwrap();
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&root), mode(&other)), (0o700, 0o644));
     }
 
     #[cfg(unix)]

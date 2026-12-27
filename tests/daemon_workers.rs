@@ -46,7 +46,7 @@ use makima_protocol::method::{JOURNAL, QUESTION, SUBSCRIBE};
 use makima_storage::auth::AUTH_DIR;
 use makima_storage::session_lock::{self, STALE_AFTER};
 use makima_storage::store::sqlite::DB_FILE;
-use makima_storage::store::{LeaseToken, SqliteStore, Store, StoreError, UkaiStore};
+use makima_storage::store::{LeaseToken, SqliteStore, Store, StoreError};
 use makima_storage::{StateDir, now_millis};
 use makima_store_remote::protocol::STORE_PATH;
 use makima_store_remote::{Endpoint, serve_blocking};
@@ -59,6 +59,7 @@ use ukai_daemon::{
     PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web,
     WorkerOptions,
 };
+use ukai_store::UkaiStore;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_makima");
 const APP_DIR: &str = makima_storage::paths::APP_NAME;

@@ -1,5 +1,5 @@
-//! The local [`Store`] on `<state>/makima.db`, and the only code that touches
-//! SQLite. One write connection, one heartbeat connection and the
+//! The local [`Store`] on `<state>/makima.db`, and how a SQLite database is
+//! opened. One write connection, one heartbeat connection and the
 //! checkpointer live as long as the store; every read opens its own
 //! short-lived connection.
 
@@ -8,9 +8,9 @@ mod checkpointer;
 mod connection;
 mod journal;
 mod migrations;
+mod private;
 mod spending;
 mod state;
-mod ukai;
 mod upgrade;
 
 use std::fs;
@@ -31,9 +31,10 @@ use self::connection::{Role, incremental_vacuum_step};
 use self::journal::{
     ChunkLimits, DELETING, IMPORTING, LIVE, REWRITING, RewriteExpectation, RewriteStep,
 };
+pub use self::migrations::{Migration, migrate};
+pub use self::private::open_private;
 pub use self::spending::read_spending;
 pub(crate) use self::state::StateTx;
-pub use self::ukai::{OwnedSession, UkaiStore};
 use crate::lock::Lock;
 use crate::offload_cleanup::Root;
 use crate::plugin_session::PLUGIN_STATE_DIR;
@@ -70,7 +71,8 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
-fn commit<T, E: From<StoreError>>(
+/// Runs {f} in a transaction that has the write lock from the start.
+pub fn commit<T, E: From<StoreError>>(
     conn: &mut Connection,
     f: impl FnOnce(&Transaction) -> Result<T, E>,
 ) -> Result<T, E> {
@@ -193,12 +195,12 @@ pub struct SqliteStore {
 
 /// The database, what it was before an upgrade, and what was imported into it.
 fn keep_sessions_private(root: &Path, database: &Path) -> Result<(), StoreError> {
-    ukai::keep_files_private(database)?;
+    private::keep_files_private(database)?;
     let archive = root.join(SESSIONS_DIR).join(ARCHIVE_DIR);
     let paths = upgrade::snapshots(database).into_iter().chain([archive]);
     paths.into_iter().try_for_each(|path| {
         let metadata = fs::symlink_metadata(&path);
-        ukai::close_to_others(&path, metadata)
+        private::close_to_others(&path, metadata)
     })
 }
 
@@ -219,7 +221,7 @@ impl SqliteStore {
     pub fn open_with_clock(root: &Path, clock: Clock) -> Result<Self, StoreError> {
         fs::create_dir_all(root)?;
         let path = root.join(DB_FILE);
-        ukai::create_private_file(&path)?;
+        private::create_private_file(&path)?;
         // Everything that was ever said is in there, and what tools printed.
         if let Err(error) = keep_sessions_private(root, &path) {
             warn!(%error, "other users may read the sessions");

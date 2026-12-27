@@ -29,7 +29,7 @@ use makima_storage::{
     auth::AUTH_DIR,
     halt::halt_at,
     sessions::{OFFLOAD_DIR, SESSIONS_DIR},
-    store::{LeaseToken, OwnedSession},
+    store::LeaseToken,
 };
 use makima_store_remote::Endpoint;
 use smol::{
@@ -39,6 +39,7 @@ use smol::{
 use thiserror::Error;
 use ukai_plugins::contracts::Happening;
 use ukai_protocol::{Ask, FirstRun, GivenThread};
+use ukai_store::OwnedSession;
 
 use crate::{
     activity::{Activity, Attached, CutOff},

@@ -4188,6 +4188,7 @@ dependencies = [
  "ukai-phone",
  "ukai-plugins",
  "ukai-protocol",
+ "ukai-store",
  "ukai-web",
  "uuid",
 ]
@@ -9268,6 +9269,7 @@ dependencies = [
  "ukai-net",
  "ukai-plugins",
  "ukai-protocol",
+ "ukai-store",
  "ukai-transfer",
  "ukai-web",
 ]
@@ -9368,6 +9370,19 @@ dependencies = [
  "serde",
  "test-case",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ukai-store"
+version = "0.7.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "makima-domain",
+ "makima-storage",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

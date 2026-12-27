@@ -6,21 +6,22 @@ use crate::store::StoreError;
 
 type Change = fn(&Transaction) -> rusqlite::Result<()>;
 
-pub(super) struct Migration {
+/// One step of a schema. `user_version` counts those that a database had.
+pub struct Migration {
     pub(super) run: Change,
     /// The table that is written anew, which can take as much disk space again.
     pub(super) rewrites: Option<&'static str>,
 }
 
 impl Migration {
-    pub(super) const fn new(run: Change) -> Self {
+    pub const fn new(run: Change) -> Self {
         Self {
             run,
             rewrites: None,
         }
     }
 
-    pub(super) const fn rewriting(table: &'static str, run: Change) -> Self {
+    pub const fn rewriting(table: &'static str, run: Change) -> Self {
         Self {
             run,
             rewrites: Some(table),
@@ -209,7 +210,7 @@ pub(super) fn refuse_newer(found: u32, supported: u32) -> Result<(), StoreError>
 
 /// Brings the file to this build's schema. A file from a newer makima is
 /// refused before anything in it changes.
-pub(super) fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
+pub fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
     migrate_on(conn, migrations, &Disk::REAL)
 }
 
