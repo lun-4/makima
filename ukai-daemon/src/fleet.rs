@@ -190,9 +190,9 @@ impl Fleet {
             }
         };
         let follow = async {
-            self.starter.resume().await;
+            self.starter.resume();
             while let Ok(node) = self.mesh.joined().recv_async().await {
-                executor.spawn(self.starter.resume()).detach();
+                self.starter.resume();
                 if self.followed.lock_unpoisoned().insert(node) {
                     executor.spawn(self.follow(node)).detach();
                 }

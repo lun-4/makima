@@ -20,7 +20,7 @@ use makima_domain::{
 use makima_protocol::rpc::RpcError;
 use makima_storage::store::{LeaseToken, StoreError};
 use serde::{Deserialize, Serialize};
-use smol::Timer;
+use smol::{Timer, lock::Mutex as AsyncMutex};
 use thiserror::Error;
 use ukai_client::Failure;
 use ukai_plugins::contracts::Happening;
@@ -111,6 +111,8 @@ struct Pending {
     /// Without a message, the copy is tried again once its source is there: this daemon or that of the
     /// source stopped meanwhile.
     resumes: AtomicBool,
+    /// Held during a try that nobody asked for.
+    resuming: AsyncMutex<()>,
     /// How often it broke off.
     breaks: AtomicU32,
 }
@@ -189,6 +191,7 @@ fn restored(state: &State) -> Result<BTreeMap<String, Arc<Pending>>, StateError>
             }),
             prompts: Mutex::new(Some(prompts.into_iter().map(Arc::from).collect())),
             resumes: AtomicBool::new(true),
+            resuming: AsyncMutex::default(),
             breaks: AtomicU32::new(0),
         };
         all.insert(id, Arc::new(pending));
@@ -242,15 +245,19 @@ impl Starter {
         })
     }
 
-    /// Goes on with what an earlier daemon left, as far as the other machines are there.
-    pub(crate) async fn resume(self: &Arc<Self>) {
+    /// Goes on with what an earlier daemon left, as far as the other machines are there. Each
+    /// thread by itself, since its messages may take as long as the disk is full.
+    pub(crate) fn resume(self: &Arc<Self>) {
         let all = self.pending.lock_unpoisoned().clone();
         for (id, pending) in all {
-            self.resume_one(&id, &pending).await;
+            let starter = Arc::clone(self);
+            smol::spawn(async move { starter.resume_one(&id, &pending).await }).detach();
         }
     }
 
     async fn resume_one(self: &Arc<Self>, id: &str, pending: &Arc<Pending>) {
+        // A machine that comes during a try may be what that one misses.
+        let _resuming = pending.resuming.lock().await;
         let reason = match &*pending.state.lock_unpoisoned() {
             ThreadState::Failed { reason } => reason.clone(),
             _ => return,
@@ -398,6 +405,7 @@ impl Starter {
             }),
             prompts: Mutex::new(Some(prompt.into_iter().map(Arc::from).collect())),
             resumes: AtomicBool::new(false),
+            resuming: AsyncMutex::default(),
             breaks: AtomicU32::new(0),
         });
         match folder {
@@ -825,8 +833,8 @@ mod tests {
     use ukai_protocol::Place;
 
     use super::{
-        Arc, AtomicBool, CopyError, CopyInfo, CopyPlan, Mutex, Pending, RpcError, StartError,
-        ThreadState, VecDeque,
+        Arc, AsyncMutex, AtomicBool, CopyError, CopyInfo, CopyPlan, Mutex, Pending, RpcError,
+        StartError, ThreadState, VecDeque,
     };
 
     fn plan() -> Box<CopyPlan> {
@@ -873,6 +881,7 @@ mod tests {
             state: Mutex::new(ThreadState::Working),
             prompts: Mutex::new(Some(VecDeque::new())),
             resumes: AtomicBool::new(false),
+            resuming: AsyncMutex::default(),
             breaks: Default::default(),
         };
         let queued = texts
