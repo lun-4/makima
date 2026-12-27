@@ -5,10 +5,7 @@
 //! Two tabs of a browser are two cores with the same slots. Each writes a whole slot at once, so it
 //! takes in what the other one saved first: see [`Drafts::merge`] and [`Stored::follow`].
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 use makima_json::record;
 use serde::{Deserialize, Serialize};
@@ -232,12 +229,23 @@ fn unhex(text: &str) -> Result<Key, String> {
     Ok(Key(key))
 }
 
+/// What was sent and may not arrive.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub(crate) struct Sent {
+    pub(crate) text: String,
+    /// They are too large to be kept, so the user has to hear that they are gone.
+    pub(crate) has_pictures: bool,
+}
+
 /// The later one is the greater one.
 #[derive(Clone, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Draft {
     written: Time,
     /// Empty once it was sent or deleted, so that nobody brings it back.
     text: String,
+    /// As in [`Sent`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_pictures: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -256,8 +264,11 @@ fn read_drafts(text: &str) -> Result<BTreeMap<String, Draft>, String> {
         return Err(NEWER.to_owned());
     }
     let old = stored.texts.into_iter().map(|(thread, text)| {
-        let written = Time::default();
-        (thread, Draft { written, text })
+        let draft = Draft {
+            text,
+            ..Draft::default()
+        };
+        (thread, draft)
     });
     Ok(old.chain(stored.drafts).collect())
 }
@@ -275,8 +286,8 @@ pub(crate) struct Drafts {
     /// Of this core, when it sends something.
     pub(crate) sender: String,
     drafts: BTreeMap<String, Draft>,
-    /// The threads with a draft that an earlier core had sent.
-    returned: BTreeSet<String>,
+    /// The threads with a draft that an earlier core had sent, and whether it lacks its pictures.
+    returned: BTreeMap<String, bool>,
     is_changed: bool,
     save_after: Time,
 }
@@ -303,22 +314,26 @@ impl Drafts {
     fn take_back(&mut self) {
         let sent = self.drafts.iter().filter_map(|(key, draft)| {
             let (thread, _) = key.split_once(SENT_BY)?;
-            let has_any = !draft.text.is_empty();
-            has_any.then(|| (key.clone(), thread.to_owned(), draft.text.clone()))
+            let has_any = !draft.text.is_empty() || draft.has_pictures;
+            has_any.then(|| (key.clone(), thread.to_owned(), draft.clone()))
         });
-        for (key, thread, mut text) in sent.collect::<Vec<_>>() {
+        for (key, thread, draft) in sent.collect::<Vec<_>>() {
+            let mut text = draft.text;
             let since = self.get(&thread);
-            if !since.is_empty() {
+            if text.is_empty() {
+                since.clone_into(&mut text);
+            } else if !since.is_empty() {
                 text = text + BETWEEN + since;
             }
             self.set(&thread, &text);
             self.set(&key, "");
-            self.returned.insert(thread);
+            *self.returned.entry(thread).or_default() |= draft.has_pictures;
         }
     }
 
-    /// Whether the draft may have arrived already, which is said once.
-    pub(crate) fn has_returned(&mut self, thread: &str) -> bool {
+    /// Something if the draft may have arrived already, which is said once: whether pictures were
+    /// with it, which are gone.
+    pub(crate) fn has_returned(&mut self, thread: &str) -> Option<bool> {
         self.returned.remove(thread)
     }
 
@@ -327,29 +342,30 @@ impl Drafts {
     }
 
     /// Keeps what this core sent to a thread and no worker confirmed yet.
-    pub(crate) fn sends(&mut self, thread: &str, text: &str) {
-        self.set(&self.key_of(thread), text);
+    pub(crate) fn sends(&mut self, thread: &str, sent: &Sent) {
+        self.put(&self.key_of(thread), &sent.text, sent.has_pictures);
     }
 
     /// A core that began meanwhile made a draft of what is still on its way here.
-    pub(crate) fn claim(&mut self, thread: &str, text: &str) {
+    pub(crate) fn claim(&mut self, thread: &str, sent: &Sent) {
+        let Sent { text, has_pictures } = sent;
         let key = self.key_of(thread);
         let ours = self.drafts.get(&key);
         // Without any, the user forgot everything.
-        if ours.is_none_or(|ours| ours.text == text) {
+        if ours.is_none_or(|ours| ours.text == *text && ours.has_pictures == *has_pictures) {
             return;
         }
         let draft = self.get(thread);
         let since = if draft == text {
             Some("")
         } else {
-            let since = draft.strip_prefix(text);
+            let since = draft.strip_prefix(text.as_str());
             since.and_then(|since| since.strip_prefix(BETWEEN))
         };
         if let Some(since) = since.map(str::to_owned) {
             self.set(thread, &since);
         }
-        self.set(&key, text);
+        self.put(&key, text, *has_pictures);
     }
 
     pub(crate) fn get(&self, thread: &str) -> &str {
@@ -358,11 +374,17 @@ impl Drafts {
     }
 
     pub(crate) fn set(&mut self, thread: &str, text: &str) {
-        if self.get(thread) == text {
+        self.put(thread, text, false);
+    }
+
+    fn put(&mut self, key: &str, text: &str, has_pictures: bool) {
+        let had_pictures = self.drafts.get(key).is_some_and(|had| had.has_pictures);
+        if self.get(key) == text && had_pictures == has_pictures {
             return;
         }
         self.is_changed = true;
-        let draft = self.drafts.entry(thread.to_owned()).or_default();
+        let draft = self.drafts.entry(key.to_owned()).or_default();
+        draft.has_pictures = has_pictures;
         // It follows what is there, also if that was written by a clock that is ahead.
         draft.written = self.now.max(Time(draft.written.0 + 1));
         text.clone_into(&mut draft.text);
@@ -600,34 +622,66 @@ mod tests {
         drafts
     }
 
+    fn sent(text: &str) -> Sent {
+        Sent {
+            text: text.to_owned(),
+            has_pictures: false,
+        }
+    }
+
+    #[test_case(TEXT, "" ; "with_a_text")]
+    #[test_case("", "" ; "alone")]
+    #[test_case("", LATER ; "and_more_is_written")]
+    fn the_next_core_knows_that_pictures_are_gone(text: &str, since: &str) {
+        let mut drafts = begins(None, OTHER);
+        let has_pictures = true;
+        drafts.sends(
+            THREAD,
+            &Sent {
+                has_pictures,
+                ..sent(text)
+            },
+        );
+        drafts.set(THREAD, since);
+        let mut next = begins(saved_again(&mut drafts), "next");
+        assert_eq!(next.get(THREAD), format!("{text}{since}"));
+        assert_eq!(next.has_returned(THREAD), Some(true));
+        let mut after = begins(saved_again(&mut next), "after");
+        assert_eq!(after.has_returned(THREAD), None);
+        // It arrived after all, or is on its way again.
+        drafts.sends(THREAD, &sent(""));
+        let mut next = begins(saved_again(&mut drafts), "next");
+        assert_eq!(next.has_returned(THREAD), None);
+    }
+
     #[test_case("", TEXT ; "alone")]
     #[test_case(LATER, "half a thought\n\na whole one" ; "before_what_was_written_since")]
     fn what_was_not_confirmed_is_a_draft_of_the_next_core(since: &str, expected: &str) {
         let mut drafts = begins(None, OTHER);
-        drafts.sends(THREAD, TEXT);
+        drafts.sends(THREAD, &sent(TEXT));
         drafts.set(THREAD, since);
         assert_eq!(drafts.get(THREAD), since);
         for is_new in [true, false] {
             drafts = begins(saved_again(&mut drafts), OTHER);
             assert_eq!(drafts.get(THREAD), expected);
-            assert_eq!(drafts.has_returned(THREAD), is_new);
-            assert!(!drafts.has_returned(THREAD), "it is said once");
+            assert_eq!(drafts.has_returned(THREAD), is_new.then_some(false));
+            assert_eq!(drafts.has_returned(THREAD), None, "it is said once");
         }
     }
 
     #[test]
     fn what_another_tab_sends_is_not_shown_and_not_lost() {
         let (mut one, mut other) = (begins(None, "one"), begins(None, "other"));
-        one.sends(THREAD, TEXT);
+        one.sends(THREAD, &sent(TEXT));
         talk(&mut one, &mut other);
         assert_eq!(other.get(THREAD), "");
         other.set(THREAD, LATER);
         talk(&mut one, &mut other);
         let mut next = begins(saved_again(&mut other), "next");
         assert_eq!(next.get(THREAD), format!("{TEXT}{BETWEEN}{LATER}"));
-        assert!(next.has_returned(THREAD));
+        assert_eq!(next.has_returned(THREAD), Some(false));
         // It arrived, so nobody has it any more.
-        one.sends(THREAD, "");
+        one.sends(THREAD, &sent(""));
         talk(&mut one, &mut other);
         let next = begins(saved_again(&mut other), "next");
         assert_eq!(next.get(THREAD), LATER);
@@ -638,7 +692,7 @@ mod tests {
     #[test_case(LATER, true ; "and_more_is_written_meanwhile")]
     fn what_a_new_tab_took_for_lost_is_claimed_again(since: &str, is_late: bool) {
         let mut one = begins(None, "one");
-        one.sends(THREAD, TEXT);
+        one.sends(THREAD, &sent(TEXT));
         if !is_late {
             one.set(THREAD, since);
         }
@@ -647,12 +701,12 @@ mod tests {
         one.now = Time(9);
         one.set(THREAD, since);
         one.merge(saved(&mut other).as_deref()).unwrap();
-        one.claim(THREAD, TEXT);
+        one.claim(THREAD, &sent(TEXT));
         talk(&mut one, &mut other);
         assert_eq!((one.get(THREAD), other.get(THREAD)), (since, since));
         let next = begins(saved_again(&mut other), "next");
         assert!(next.get(THREAD).starts_with(TEXT));
-        one.sends(THREAD, "");
+        one.sends(THREAD, &sent(""));
         talk(&mut one, &mut other);
         let next = begins(saved_again(&mut other), "next");
         assert_eq!(next.get(THREAD), since);
@@ -661,9 +715,9 @@ mod tests {
     #[test]
     fn what_the_user_forgot_is_not_claimed() {
         let mut drafts = begins(None, "one");
-        drafts.sends(THREAD, TEXT);
+        drafts.sends(THREAD, &sent(TEXT));
         drafts.merge(None).unwrap();
-        drafts.claim(THREAD, TEXT);
+        drafts.claim(THREAD, &sent(TEXT));
         assert_eq!(saved(&mut drafts), None);
     }
 

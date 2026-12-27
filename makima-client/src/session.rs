@@ -399,8 +399,8 @@ impl Session {
         self.dialogs.is_logging_in()
     }
 
-    /// The texts that no worker confirmed yet.
-    pub fn unsettled(&self) -> impl Iterator<Item = &str> {
+    /// The texts that no worker confirmed yet, each with whether its message has pictures.
+    pub fn unsettled(&self) -> impl Iterator<Item = (&str, bool)> {
         self.queue.unsettled()
     }
 

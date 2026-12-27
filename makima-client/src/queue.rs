@@ -380,16 +380,19 @@ impl Queue {
         }
     }
 
-    /// The texts that [`Self::lost`] would give back now.
-    pub(crate) fn unsettled(&self) -> impl Iterator<Item = &str> {
+    /// What [`Self::lost`] would give back now: each text, and whether the message has pictures.
+    pub(crate) fn unsettled(&self) -> impl Iterator<Item = (&str, bool)> {
+        fn of(message: &Message) -> (&str, bool) {
+            (&message.text, !message.pictures.is_empty())
+        }
         let removing = self.removing.iter().flatten();
         let removing = removing.filter_map(|removing| match removing {
-            Removing::Asked { waiting, .. } => Some(waiting.text.as_str()),
-            Removing::Removed(message) => Some(message.text.as_str()),
+            Removing::Asked { waiting, .. } => Some((waiting.text.as_str(), waiting.pictures > 0)),
+            Removing::Removed(message) => Some(of(message)),
             Removing::Gone => None,
         });
         let sent = self.sent.values().filter(|sent| !sent.is_confirmed);
-        removing.chain(sent.map(|sent| sent.message.text.as_str()))
+        removing.chain(sent.map(|sent| of(&sent.message)))
     }
 
     /// Whether nothing would be missed if the link ended now.
@@ -564,7 +567,8 @@ mod tests {
     fn a_lost_link_gives_back_all_but_what_went_in(gone: i64, text: &str, lacks_pictures: bool) {
         let mut queue = removing();
         queue.removed(gone, None);
-        assert_eq!(queue.unsettled().collect::<Vec<_>>(), [text]);
+        let unsettled: Vec<_> = queue.unsettled().collect();
+        assert_eq!(unsettled, [(text, lacks_pictures)]);
         let expected = Returned {
             messages: vec![message(text)],
             // The worker did not say whether the other one is out of the queue.
@@ -590,7 +594,8 @@ mod tests {
             queue.confirmed(1);
         }
         assert_eq!(queue.is_settled(), is_confirmed);
-        assert_eq!(queue.unsettled().collect::<Vec<_>>(), expected);
+        let unsettled: Vec<&str> = queue.unsettled().map(|(text, _)| text).collect();
+        assert_eq!(unsettled, expected);
         let expected = Returned {
             messages: expected.iter().map(|text| message(text)).collect(),
             may_have_arrived,
