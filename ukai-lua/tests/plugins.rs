@@ -12,13 +12,15 @@ use luau_check::{Definitions, Diagnostic, ModuleResolver, check};
 use serde_json::{Value, json};
 use test_case::test_case;
 use ukai_lua::{
-    CallError, ComposeError, FACADE, Guard, Host, NARROWING_UNKNOWN, NOT_DECLARED, NOT_GRANTED,
-    NativeEntry, NativeMethod, Options, Package, Plan, SCHEMA, SourceTree, host_modules, resolve,
+    CallError, ComposeError, FACADE, Guard, Host, NARROWING_UNKNOWN, NOT_A_DEFINITION,
+    NOT_DECLARED, NOT_GRANTED, NativeEntry, NativeMethod, Options, Package, Plan, SCHEMA,
+    SourceTree, host_modules, resolve,
 };
 
 type Plugin = Entry<Package, Value>;
 
 const WATCHERS: &str = "watchers";
+const JUDGES: &str = "judges";
 const NO_LUCK: &str = "no luck";
 /// Code that never ends takes all of it.
 const LUA_SLICE: Duration = Duration::from_millis(200);
@@ -138,6 +140,12 @@ impl Fixture {
         let watch = NativeMethod::Register {
             registry: WATCHERS,
             fields: &["name"],
+            hooks: &[],
+        };
+        let judge = NativeMethod::Register {
+            registry: JUDGES,
+            fields: &[],
+            hooks: &["send", "receive"],
         };
         let natives = BTreeMap::from([(
             "journal".to_owned(),
@@ -148,6 +156,7 @@ impl Fixture {
                     ("echo".to_owned(), echo),
                     ("wait".to_owned(), wait),
                     ("watch".to_owned(), watch),
+                    ("judge".to_owned(), judge),
                 ]),
                 dimensions: &["lines"],
                 validate: Arc::new(|_| Ok(())),
@@ -457,6 +466,7 @@ fn a_plugin_may_do_harmless_things() {
 #[test_case("setfenv((require '@ukai-plugin').define, {})", "nil value" ; "the_environment_of_another_module")]
 #[test_case("debug.info(1, 'f')", "nil value" ; "functions_on_the_stack")]
 #[test_case("require '../../etc/passwd'", "cannot require" ; "a_path_above_the_root")]
+#[test_case("do return { name = 'x', requires = {}, provides = {}, exclusive = false, parse = print, start = print } end", NOT_A_DEFINITION ; "a_definition_of_its_own_making")]
 #[test_case("os.execute('true')", "nil value" ; "processes")]
 #[test_case("string.format = nil", "readonly" ; "shared_globals")]
 #[test_case("leaked = 1", "readonly" ; "globals_of_its_own")]
@@ -483,6 +493,27 @@ fn a_plugin_cannot_take_a_host_function_from_the_stack() {
         end";
     let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
     fixture.compose(&[journal(), plugin("subject")]);
+    assert!(fixture.lines().is_empty());
+}
+
+/// Activations have small numbers, so one that started for whoever asks would give away the context
+/// of a running entry.
+#[test]
+fn a_plugin_cannot_start_a_definition_itself() {
+    let body = "
+        local taken: any = plugin.consumer {
+          name = 'taken', requires = { journal },
+          init = function(inner) inner:require(journal):note('reached') end,
+        }
+        for _, value in taken do
+          if type(value) == 'function' then
+            for raw = 0, 9 do pcall(value, raw, {}) end
+          end
+        end
+        assert(taken.start == nil)";
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    assert_eq!(diagnostic(&fixture, "subject"), None);
     assert!(fixture.lines().is_empty());
 }
 
@@ -792,6 +823,40 @@ fn a_child_gets_no_more_than_its_entry_was_granted() {
     assert_eq!(lines, ["begun", "begun", "connected", "connected"]);
 }
 
+/// Only the child uses the contract, so the entry may start without the grant, and then fails.
+#[test]
+fn a_grant_that_was_taken_away_ends_what_ran_with_it() {
+    let subject = noting(
+        "context:child(plugin.consumer {
+           name = 'inner', requires = { require '@test/other' },
+           init = function(inner)
+             log:note('connected')
+             inner:effect(function() return function() log:note('ended') end end)
+           end,
+         })",
+    );
+    let other = THING.replace("@test/guarded", "@test/other");
+    let mut fixture = Fixture::new(sources(&[
+        ("@test/other", OTHER),
+        ("@bundled/other", &other),
+        ("@test/subject", &subject),
+    ]));
+    let other = Entry::plugin("other", Package::luau("@bundled/other"), json!({}));
+    let entries = [journal(), other, plugin("subject")];
+    let allowed = granted(&entries, "subject", &["guarded/other"]);
+    fixture.host.compose(&allowed).unwrap();
+    fixture.settle();
+    assert_eq!(fixture.lines(), ["connected"]);
+
+    fixture.compose(&entries);
+
+    assert_eq!(fixture.lines(), ["ended"]);
+    let mut entries = fixture.host.entries().into_iter();
+    let status = entries.find(|entry| entry.path == "subject").unwrap();
+    assert_eq!(status.state, Some(LifecycleState::Failed));
+    assert!(status.diagnostic.unwrap().contains(NOT_GRANTED));
+}
+
 /// The composition names who decides, so a child that nobody sees there does not.
 #[test_case("plugin.provider { name = 'inner', contract = require '@test/guarded', build = function() return {} end }" ; "serving what decides")]
 #[test_case("plugin.provider { name = 'inner', contract = require '@test/other', build = function() return {} end }" ; "serving something guarded")]
@@ -872,6 +937,27 @@ fn a_handler_lives_as_long_as_its_owner() {
     fixture.compose(&[journal()]);
     assert!(fixture.host.handlers(WATCHERS, &[]).is_empty());
     assert!(handle(&fixture, "seen").is_err());
+}
+
+#[test_case("{ receive = function() end }", None ; "one hook")]
+#[test_case("{ note = 'x', send = function() end, receive = function() end }", None ; "both hooks and something else")]
+#[test_case("setmetatable({}, { __index = { send = function() end } })", None ; "a hook from a metatable")]
+#[test_case("{ send = function() end, recieve = function() end }", Some("a function 'recieve'") ; "a misspelled hook")]
+#[test_case("{}", Some("no function") ; "no hook")]
+#[test_case("{ send = 5 }", Some("'send' of the handler is no function") ; "a hook of another type")]
+#[test_case("function() end", Some("not a table") ; "a bare function")]
+fn a_handler_that_would_never_be_asked_is_refused(handler: &str, why: Option<&str>) {
+    let body = format!("log:judge(context.owner, {handler})");
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(&body))]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    let said = diagnostic(&fixture, "subject");
+    match why {
+        None => assert_eq!(said, None),
+        Some(why) => assert!(said.unwrap().contains(why)),
+    }
+    let registered = fixture.host.handlers(JUDGES, &[]).len();
+    assert_eq!(registered, usize::from(why.is_none()));
+    assert_eq!(fixture.host.has_handler(JUDGES, "subject"), why.is_none());
 }
 
 const HOOKS_CONTRACT: &str = "

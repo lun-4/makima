@@ -15,6 +15,8 @@ pub const AUTHORITY: &str = "ukai/";
 pub const MODULES: &str = "@ukai-contracts/";
 pub const PROJECTS: &str = "projects";
 pub const MACHINES: &str = "machines";
+/// What the ids of projects begin with.
+pub const PROJECT_PREFIX: &str = "prj_";
 const REGENERATE: &str = "Generated from ukai-plugins/src/contracts.rs by `just gen-contracts`.";
 
 shared! {
@@ -368,6 +370,8 @@ pub struct Registry<H> {
 /// What a plugin registers: a function, or a table with functions and `FIELDS`, which are strings.
 pub trait Handler: LuauType {
     const FIELDS: &'static [&'static str] = &[];
+    /// The only functions that the table may have, when it needs one of them.
+    const HOOKS: &'static [&'static str] = &[];
 }
 
 /// A function that hears of an event and answers nothing.
@@ -447,7 +451,9 @@ impl LuauType for Policy {
     }
 }
 
-impl Handler for Policy {}
+impl Handler for Policy {
+    const HOOKS: &'static [&'static str] = &[Self::SEND.name, Self::RECEIVE.name];
+}
 
 pub struct Command;
 
@@ -637,6 +643,7 @@ macro_rules! carried_out {
         NativeMethod::Register {
             registry: $marker::$name().name,
             fields: <$type as Handler>::FIELDS,
+            hooks: <$type as Handler>::HOOKS,
         }
     };
 }
@@ -743,7 +750,8 @@ contract! {
     across Transfer = "transfer" for TransferHost [PROJECTS] {
         /// Returns the id of the copy, which goes on by itself.
         async start(copy: NewCopy) -> String;
-        /// Asks `policy` about every copy until the owner's activation ends.
+        /// Asks `policy` about every copy until the owner's activation ends. Call it in `init`: until
+        /// then nobody knows that there is a policy.
         register govern(policy: Policy);
     }
 }

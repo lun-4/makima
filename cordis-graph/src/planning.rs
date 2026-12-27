@@ -164,7 +164,7 @@ impl Graph {
                     continue;
                 };
                 if self.moves(binding, binding.provider, new)
-                    && let Some((provider, generation)) = self.active_provider(&binding.slot)
+                    && let Some((provider, generation)) = self.published_provider(&binding.slot)
                 {
                     binding.provider = provider;
                     binding.generation = generation;
@@ -418,7 +418,7 @@ impl Graph {
                 .iter()
                 .filter(|(_, node)| node.provided.contains(required))
         };
-        if let Some((provider, _)) = self.active_provider(required) {
+        if let Some((provider, _)) = self.published_provider(required) {
             return Lookup::Claimant(provider);
         }
         if let Some((provider, _)) =

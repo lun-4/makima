@@ -40,6 +40,9 @@ const ACTIVATION_ENDED: &str = "the activation has ended";
 const HANDLER_GONE: &str = "the handler is gone";
 const NEEDS_OWNER: &str = "the first argument is the owner of a context";
 const OWNERS: &str = "ukai_owners";
+/// What starts each definition.
+const STARTS: &str = "ukai_starts";
+pub const NOT_A_DEFINITION: &str = "not a plugin definition, which is what `plugin.define`, `plugin.provider` and `plugin.consumer` return";
 /// Tells the handlers of a registry apart.
 const NAME_FIELD: &str = "name";
 pub const NOT_GRANTED: &str = "not granted";
@@ -569,7 +572,7 @@ impl Host {
             None => {
                 let _slice = Slice::begin(&self.lua, self.options.lua_slice);
                 let definition = load(&self.lua, &self.modules, module)
-                    .and_then(|value| read_definition(&value))
+                    .and_then(|value| read_definition(&self.lua, &value))
                     .map_err(|error| error.to_string())?;
                 evaluated.insert(key, definition.clone());
                 definition
@@ -1162,6 +1165,21 @@ impl Host {
         handlers
     }
 
+    /// Whether an entry, or a child of it, has a handler in `registry`.
+    #[must_use]
+    pub fn has_handler(&self, registry: &str, entry: &str) -> bool {
+        let state = lock(&self.state);
+        state.registrations.iter().any(|((owner, _), it)| {
+            it.registry == registry && it.entry == entry && state.runtime.check(*owner).is_ok()
+        })
+    }
+
+    /// What is wrong with a child or a task of an entry that runs.
+    #[must_use]
+    pub fn trouble(&self, entry: &str) -> Option<String> {
+        lock(&self.state).runtime.trouble(entry)
+    }
+
     /// Runs a handler: the function `field` of a table, or the handler itself. `None` when a table
     /// has no such field. Bounded by whoever polls it.
     pub fn handle(
@@ -1301,10 +1319,12 @@ fn stamp(entries: &mut [Entry<Package, Json>], revisions: &BTreeMap<String, u64>
     }
 }
 
-fn read_definition(value: &Value) -> mlua::Result<Definition> {
-    let table = value
-        .as_table()
-        .ok_or_else(|| mlua::Error::runtime("the module does not return a plugin definition"))?;
+fn read_definition(lua: &Lua, value: &Value) -> mlua::Result<Definition> {
+    let starts: Table = lua.named_registry_value(STARTS)?;
+    let start = starts.raw_get::<Option<Function>>(value)?;
+    let (Some(table), Some(start)) = (value.as_table(), start) else {
+        return Err(mlua::Error::runtime(NOT_A_DEFINITION));
+    };
     let contracts = |field: &str| -> mlua::Result<Vec<ContractKey>> {
         table
             .get::<Vec<Table>>(field)?
@@ -1325,22 +1345,35 @@ fn read_definition(value: &Value) -> mlua::Result<Definition> {
             ..Declaration::default()
         },
         parse: table.get("parse")?,
-        start: table.get("start")?,
+        start,
     })
+}
+
+/// Forgets a key that nothing else holds.
+fn weak_table(lua: &Lua) -> mlua::Result<Table> {
+    let (table, weak) = (lua.create_table()?, lua.create_table()?);
+    weak.raw_set("__mode", "k")?;
+    table.set_metatable(Some(weak))?;
+    Ok(table)
 }
 
 fn native_table(lua: &Lua, state: &Weak<Mutex<State>>, guard: Guard) -> mlua::Result<Table> {
     let table = lua.create_table()?;
-    let owners = lua.create_table()?;
-    let weak = lua.create_table()?;
-    weak.raw_set("__mode", "k")?;
-    owners.set_metatable(Some(weak))?;
-    lua.set_named_registry_value(OWNERS, owners)?;
+    for name in [OWNERS, STARTS] {
+        lua.set_named_registry_value(name, weak_table(lua)?)?;
+    }
     table.set(
         "own",
         lua.create_function(|lua, (raw, owner): (u64, Table)| {
             lua.named_registry_value::<Table>(OWNERS)?
                 .raw_set(owner, raw)
+        })?,
+    )?;
+    table.set(
+        "define",
+        lua.create_function(|lua, (definition, start): (Table, Function)| {
+            lua.named_registry_value::<Table>(STARTS)?
+                .raw_set(definition, start)
         })?,
     )?;
     let shared = Weak::clone(state);
@@ -1449,9 +1482,9 @@ fn native_table(lua: &Lua, state: &Weak<Mutex<State>>, guard: Guard) -> mlua::Re
     let shared = Weak::clone(state);
     table.set(
         "child",
-        lua.create_function(move |_, (raw, definition): (u64, Table)| {
-            let name: String = definition.get("name")?;
-            let definition = read_definition(&Value::Table(definition))?;
+        lua.create_function(move |lua, (raw, table): (u64, Table)| {
+            let name: String = table.get("name")?;
+            let definition = read_definition(lua, &Value::Table(table))?;
             let state = upgrade(&shared)?;
             let mut state = lock(&state);
             let (id, live) = state.activation(raw)?;
@@ -1570,13 +1603,18 @@ fn native_function(
                 async move { started?.await.map(Data).map_err(mlua::Error::runtime) }
             })
         }
-        NativeMethod::Register { registry, fields } => lua.create_function(
+        NativeMethod::Register {
+            registry,
+            fields,
+            hooks,
+        } => lua.create_function(
             move |lua, (_service, owner, value): (Value, Table, Value)| {
                 let owners: Table = lua.named_registry_value(OWNERS)?;
                 let owner = owners
                     .raw_get::<Option<u64>>(owner)?
                     .ok_or_else(|| mlua::Error::runtime(NEEDS_OWNER))?;
                 let fields = handler_fields(&value, fields)?;
+                check_hooks(&value, hooks)?;
                 register(
                     lua,
                     &shared,
@@ -1608,6 +1646,39 @@ fn handler_fields(handler: &Value, names: &[&str]) -> mlua::Result<BTreeMap<Stri
             handler.type_name()
         ))),
     }
+}
+
+/// A misspelled hook would never be asked, without anybody noticing.
+fn check_hooks(handler: &Value, hooks: &[&str]) -> mlua::Result<()> {
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    let refused = |what: String| {
+        let hooks = hooks.join("' and '");
+        mlua::Error::runtime(format!("{what}, and its functions can be '{hooks}'"))
+    };
+    let table = handler
+        .as_table()
+        .ok_or_else(|| refused("the handler is not a table".to_owned()))?;
+    for pair in table.pairs::<Value, Value>() {
+        let (name, value) = pair?;
+        let name = name.to_string()?;
+        if value.is_function() && !hooks.contains(&name.as_str()) {
+            return Err(refused(format!("the handler has a function '{name}'")));
+        }
+    }
+    let mut is_asked = false;
+    for hook in hooks {
+        match table.get::<Value>(*hook)? {
+            Value::Nil => {}
+            Value::Function(_) => is_asked = true,
+            _ => return Err(refused(format!("'{hook}' of the handler is no function"))),
+        }
+    }
+    if !is_asked {
+        return Err(refused("the handler has no function".to_owned()));
+    }
+    Ok(())
 }
 
 fn register(

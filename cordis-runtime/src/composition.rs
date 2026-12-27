@@ -227,9 +227,15 @@ impl<P: PartialEq, C: PartialEq> Resolved<P, C> {
             && self.realms == other.realms
     }
 
-    /// Whether `other` may run in its place.
+    /// Whether `other` may run in its place. One that was granted more may not: it would go on with
+    /// what was taken away.
     pub(crate) fn accepts(&self, other: &Self) -> bool {
-        self.lineage == other.lineage
+        let keeps_to_grants = match (&other.authority, &self.authority) {
+            (None, _) => true,
+            (Some(before), Some(now)) => before.is_subset(now),
+            (Some(before), None) => before.is_empty(),
+        };
+        self.lineage == other.lineage && keeps_to_grants
     }
 }
 

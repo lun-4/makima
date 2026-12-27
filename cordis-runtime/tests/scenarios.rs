@@ -890,6 +890,32 @@ fn another_lineage_never_serves_for_a_replacement_that_waits() {
     assert!(refusal(&host).contains("clock"), "{}", refusal(&host));
 }
 
+/// A thread that starts meanwhile would get the spawner that the user just replaced.
+#[test]
+fn a_replaced_provider_answers_nobody_while_its_consumers_stop() {
+    let mut host = guarded();
+    host.package("audit", &["spawner"], &[]);
+    host.drains.insert("audit");
+    let with_audit = |entries: Vec<Plugin>| [entries, vec![plugin("audit")]].concat();
+    let native = Entry::plugin("spawner", "native", 0);
+    host.compose(&with_audit(vec![plugin("clock"), native]));
+    assert_eq!(host.serving("spawner", None), Some("native"));
+
+    assert_eq!(
+        host.compose(&with_audit(displacing("docker"))),
+        ["drain audit"]
+    );
+    assert_eq!(host.serving("spawner", None), None);
+    assert!(host.runtime.is_moving(), "whoever asks waits");
+
+    let (activation, effect) = host.draining.pop().unwrap();
+    host.runtime
+        .finish_effect(activation, effect, Ok(()))
+        .unwrap();
+    host.settle();
+    assert_eq!(host.serving("spawner", None), Some("docker"));
+}
+
 #[test]
 fn a_released_replacement_brings_no_other_lineage_back() {
     let mut host = guarded();
@@ -941,6 +967,28 @@ fn the_same_lineage_goes_on_from_its_previous_source_and_says_so(exclusive: bool
         None,
         "another package is no way back"
     );
+}
+
+#[test_case(&["models"], None ; "one was taken away")]
+#[test_case(&["models", "notify", "threads"], Some("clock") ; "it got another one")]
+fn a_source_goes_on_for_a_new_one_only_with_grants_that_are_still_there(
+    now: &[&str],
+    serves: Option<&str>,
+) {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"]);
+    let grant = |host: &mut Host, granted: &[&str]| {
+        let granted = granted.iter().map(|name| (*name).to_owned()).collect();
+        host.declarations.get_mut("clock").unwrap().authority = Some(granted);
+    };
+    grant(&mut host, &["models", "threads"]);
+    host.compose(&[plugin("clock")]);
+    assert_eq!(host.serving("clock", None), Some("clock"));
+
+    grant(&mut host, now);
+    host.broken_init.insert("clock");
+    host.compose(&[plugin("clock")]);
+    assert_eq!(host.serving("clock", None), serves);
 }
 
 #[test]

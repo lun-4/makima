@@ -389,6 +389,7 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
 #[test_case(&replaced("wrong = 'mounts'", ""), "leaves out" ; "its answer lacks a folder")]
 #[test_case(&replaced("", "").replace("'marking'", "'torn'"), "could not be applied" ; "it does not parse")]
 #[test_case(&replaced("", "").replace("'marking'", "'unknown'"), "no plugin" ; "it does not exist")]
+#[test_case(&replaced("", "").replace("'marking'", "'spawner'"), "no plugin" ; "it does not exist and has the name of the one of ukai")]
 #[test_case("return {", "could not be applied" ; "the file does not parse")]
 #[test_case("error 'no composition'", "no composition" ; "the file does not evaluate")]
 fn no_worker_starts_without_the_spawner_of_the_user(text: &str, why: &str) {

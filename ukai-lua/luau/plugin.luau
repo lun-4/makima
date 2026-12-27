@@ -71,7 +71,6 @@ export type Definition<C = unknown> = {
   read provides: { AnyContract },
   read exclusive: boolean,
   read parse: (unknown) -> unknown,
-  read start: (activation: number, settings: unknown) -> (),
 }
 
 export type Spec<S, C = unknown> = {
@@ -101,7 +100,6 @@ export type ConsumerSpec<S, C = unknown> = {
 }
 
 local activations: { [Owner]: number } = setmetatable({}, { __mode = 'k' }) :: any
-local definitions: { [unknown]: boolean } = setmetatable({}, { __mode = 'k' }) :: any
 
 local function keyOf(contract: AnyContract): string
   return contract.name .. '@' .. contract.version
@@ -211,9 +209,6 @@ local function contextFor(activation: number, requires: { AnyContract }): Contex
       return effectHandle(activation, native.spawn(activation, task))
     end,
     child = function<C>(_self: Context, definition: Definition<C>): ()
-      if not definitions[definition] then
-        error('child: not a plugin definition', 2)
-      end
       native.child(activation, definition)
     end,
     active = function(_self: Context): boolean
@@ -243,14 +238,14 @@ function plugin.define<S, C>(spec: Spec<S, C>): Definition<C>
     provides = provides,
     exclusive = spec.exclusive == true,
     parse = if schema then schema.parse :: (unknown) -> unknown else identity,
-    start = function(activation: number, settings: unknown): ()
-      local publish = function<T>(contract: Contract<T>, service: T): ()
-        native.publish(activation, keyOf(contract), service)
-      end
-      spec.init(contextFor(activation, requires), settings :: any, publish)
-    end,
   }
-  definitions[definition] = true
+  -- Not in the definition, which other plugins can require: whoever has this gets the context of any activation.
+  native.define(definition, function(activation: number, settings: unknown): ()
+    local publish = function<T>(contract: Contract<T>, service: T): ()
+      native.publish(activation, keyOf(contract), service)
+    end
+    spec.init(contextFor(activation, requires), settings :: any, publish)
+  end)
   return definition
 end
 
@@ -284,7 +279,7 @@ export type Narrow = { [string]: { [string]: { string } } }
 -- An entry of the composition: a plugin, a group of entries, or a group from another file.
 export type Entry = {
   read id: string,
-  -- A file in the plugin folder without its ending, or the name of a bundled entry.
+  -- A file in the plugin folder without its ending. What ukai brings begins with `@ukai/`.
   read package: string?,
   read config: unknown,
   read entries: { Entry }?,

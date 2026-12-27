@@ -454,9 +454,19 @@ impl Graph {
         self.node(instance).map(|node| node.intent)
     }
 
-    /// Finds the active instance that serves a slot. During a handover this is the successor.
+    /// Finds the active instance that serves a slot. During a handover this is the successor. One
+    /// that is about to unload serves only whoever is bound to it.
     #[must_use]
     pub fn active_provider(&self, slot: &Slot) -> Option<(InstanceId, ProviderGeneration)> {
+        self.published_provider(slot)
+            .filter(|(id, _)| !self.must_unload(*id))
+    }
+
+    /// As [`Self::active_provider`], also when that instance is about to unload.
+    pub(super) fn published_provider(
+        &self,
+        slot: &Slot,
+    ) -> Option<(InstanceId, ProviderGeneration)> {
         self.instances
             .iter()
             .filter(|(_, node)| node.provided.contains(slot))

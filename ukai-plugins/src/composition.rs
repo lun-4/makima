@@ -13,7 +13,7 @@ use serde_json::{Map, Value as Json};
 use ukai_lua::{Package, Plan};
 
 use crate::{
-    contracts::{DAEMON_ENTRIES, Spawner},
+    contracts::{DAEMON_ENTRIES, PROJECT_PREFIX, Spawner},
     files::{BUNDLED, Sources},
     luau::List,
 };
@@ -21,7 +21,7 @@ use crate::{
 /// In the config directory. No other file can grant anything, and no project has one.
 pub const COMPOSITION_FILE: &str = "ukai.luau";
 pub const SPAWNER: &str = Spawner::NAME;
-const TRANSFER_POLICY: &str = "transfer-policy";
+pub const TRANSFER_POLICY: &str = "transfer-policy";
 const LUAU_ENTRIES: [&str; 3] = ["routing", TRANSFER_POLICY, "notifications"];
 pub const PROTECTED: &str = "belongs to the daemon: it can be configured, not replaced or disabled";
 pub const GRANTS_IN_INCLUDE: &str =
@@ -235,12 +235,20 @@ fn unprotected(entry: String) -> Result<String, String> {
 }
 
 fn package_named(name: &str, sources: &Sources) -> Result<Package, String> {
-    match sources.package(name) {
-        Some(module) => Ok(Package::luau(module)),
-        // The only native package that a realm of its own may want again.
-        None if name == SPAWNER => Ok(Package::Native(SPAWNER.to_owned())),
-        None => Err(format!("there is no plugin '{name}'")),
+    // The only native package that a realm of its own may want again.
+    if name.strip_prefix(BUNDLED) == Some(SPAWNER) {
+        return Ok(Package::Native(SPAWNER.to_owned()));
     }
+    if let Some(module) = sources.package(name) {
+        return Ok(Package::luau(module));
+    }
+    let bundled = format!("{BUNDLED}{name}");
+    if !name.starts_with('@') && package_named(&bundled, sources).is_ok() {
+        return Err(format!(
+            "there is no plugin '{name}' in your plugin folder. For the one that ukai brings, write '{bundled}'"
+        ));
+    }
+    Err(format!("there is no plugin '{name}'"))
 }
 
 fn layer(limits: BTreeMap<String, List<String>>) -> Layer {
@@ -273,6 +281,12 @@ fn entry(added: Added, folder: &Path, sources: &Sources) -> Result<Item, String>
         return wrong("only a plugin has a `config`");
     }
     let selectors = projects.unwrap_or_default().0;
+    // A group that selects nothing would leave its project without the sandbox in it.
+    if let Some(other) = selectors.iter().find(|id| !id.starts_with(PROJECT_PREFIX)) {
+        return wrong(&format!(
+            "`projects` takes ids that begin with '{PROJECT_PREFIX}', as `makima ukai project list` shows them, and not '{other}'"
+        ));
+    }
     let body = match (package, entries, include) {
         (Some(package), None, None) => Body::Plugin {
             package: package_named(&package, sources)?,

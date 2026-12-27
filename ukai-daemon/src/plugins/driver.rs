@@ -19,7 +19,7 @@ use serde_json::{Value as Json, json};
 use smol::Timer;
 use ukai_lua::{Handler, Host, Options, Package};
 use ukai_plugins::{
-    COMPOSITION_FILE, GUARD, Sources, allowed_launchers,
+    COMPOSITION_FILE, GUARD, Sources, TRANSFER_POLICY, allowed_launchers,
     contracts::{
         self, DAEMON_ENTRIES, Listens, MACHINES, NodeEvent, PROJECTS, Registry, ThreadEvent,
         Warning,
@@ -38,7 +38,9 @@ const GONE: &str = "it is gone, and it may have named a spawner or a transfer po
 pub(super) const STILL_THERE: &str =
     "ukai.luau is there, so it decides. Take the entry out of it instead";
 const LEFT_OVER: &str = "left the composition and could not be cleaned up; force-release it";
+const NOT_GOVERNING: &str = "it did not call `govern` in `init`";
 
+const GOVERN: &str = contracts::Transfer::govern().name;
 const COMMANDS: &str = contracts::Commands::register().name;
 const NAME: &str = contracts::Command::NAME;
 const DESCRIPTION: &str = contracts::Command::DESCRIPTION;
@@ -399,9 +401,7 @@ impl Driver {
             let _ = reply.send(Err(absent));
             return;
         }
-        let policies = self
-            .host
-            .handlers(contracts::Transfer::govern().name, &[(PROJECTS, project)]);
+        let policies = self.host.handlers(GOVERN, &[(PROJECTS, project)]);
         let asked: Vec<_> = policies
             .into_iter()
             .map(|policy| (self.host.handle(&policy, hook, argument), policy.entry))
@@ -424,15 +424,15 @@ impl Driver {
         );
     }
 
-    /// An entry that should have a say in copies and does not run. Copies wait for the user then,
-    /// since nobody knows what it would have refused.
+    /// An entry that should have a say in copies and has none. Copies wait for the user then, since
+    /// nobody knows what it would have refused.
     fn absent_policy(&self) -> Option<String> {
         let transfer = contracts::Transfer::key();
         self.host.entries().into_iter().find_map(|entry| {
             let governs = entry.requires.iter().any(|slot| slot.contract == transfer);
             let runs = entry.state == Some(LifecycleState::Active);
             if governs && runs {
-                return self.doubt(&entry);
+                return self.doubt(&entry).or_else(|| self.silence(&entry.path));
             }
             governs.then(|| {
                 let why = entry.diagnostic.unwrap_or_default();
@@ -442,6 +442,19 @@ impl Driver {
                 )
             })
         })
+    }
+
+    /// Why an entry that runs has no policy, though it should. One that only starts copies needs none.
+    fn silence(&self, path: &str) -> Option<String> {
+        if self.host.has_handler(GOVERN, path) {
+            return None;
+        }
+        let trouble = self.host.trouble(path);
+        let why =
+            trouble.or_else(|| (path == TRANSFER_POLICY).then(|| NOT_GOVERNING.to_owned()))?;
+        Some(format!(
+            "'{path}' may decide about copies and registered no policy: {why}"
+        ))
     }
 
     fn list(&self) -> PluginsInfo {

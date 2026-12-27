@@ -6,6 +6,8 @@ export type Native = {
   read active: (activation: number) -> boolean,
   -- Lets Rust tell whose an owner is.
   read own: (activation: number, owner: unknown) -> (),
+  -- Keeps what starts a definition where only Rust finds it.
+  read define: (definition: unknown, start: (activation: number, settings: unknown) -> ()) -> (),
   read effect: (activation: number, kind: 'inverse' | 'drain', run: () -> ()) -> number,
   read take: (activation: number, effect: number) -> (() -> ())?,
   read spawn: (activation: number, task: (call: any) -> ()) -> number,

@@ -112,7 +112,7 @@ ukai starts with a default composition, a list of entries. `ukai.luau` returns c
 | `narrow` | Limits what an entry may do with a contract |
 | `grants` | Lets an entry of yours use `ukai/` contracts |
 
-A package is a file in `~/.config/makima/ukai/` without its ending, or the name of a bundled entry. Entries in a group are named by path, as in `work/audit`. The [reference](/docs/ukai-contracts/) lists the bundled entries, their settings, and every contract.
+A package is a file in `~/.config/makima/ukai/` without its ending. What ukai brings has a name that begins with `@ukai/`, such as `@ukai/routing` or `@ukai/spawner`. So if a file of yours is missing, you get an error, and never the plugin of ukai with the same name. Entries in a group are named by path, as in `work/audit`. The [reference](/docs/ukai-contracts/) lists the bundled entries, their settings, and every contract.
 
 The daemon looks at `ukai.luau` and its includes every second and applies what changed. It only touches entries that differ. A file that does not parse, or a composition that cannot run, changes nothing: `makima ukai plugins` shows the problem, and the entries go on as before.
 
@@ -134,6 +134,8 @@ return plugin.compose {
 ```
 
 Only `~/.config/makima/ukai.luau` can grant. An included file cannot, and the daemon never reads a composition from a project. `narrow` goes one step further: here `audit` can watch threads, but not start or prompt one. It comes on top of the limits that the entry was added with. A misspelled contract or dimension in `narrow` is an error, because it would limit nothing.
+
+A grant that you take away is gone at once. An entry that had it stops and starts again without it, and if it cannot, it stays off.
 
 A child that a plugin starts with `context:child` or `plugin.connectOptional` gets what its entry has, and no more. If it needs `ukai/spawner` or `ukai/transfer`, or serves a `ukai/` contract, the entry has to declare that itself, so that you see in the composition who decides.
 
@@ -162,7 +164,7 @@ return plugin.compose {
 }
 ```
 
-`makima ukai project list` shows the ids. If `infra/sandbox` does not run, new threads of that project fail and say why. They never fall back to the spawner outside, because isolation means isolation.
+`makima ukai project list` shows the ids. A name in place of an id is an error. An id that no project has is not: a project that you removed and added again has a new id, and its threads use the spawner outside until you write the new one here. If `infra/sandbox` does not run, new threads of that project fail and say why. They never fall back to the spawner outside, because isolation means isolation.
 
 Two groups can name the same project only if one is inside the other, and then the inner one counts. Anywhere else it is an error that names both, whatever they isolate, because one of them could be the sandbox. The same goes for a group that an include brings.
 
@@ -259,7 +261,7 @@ return plugin.compose {
 makima ukai reload-plugins --watch
 ```
 
-This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on, and `makima ukai plugins` says that the previous source still runs. The same goes while the source before that could not clean up and still holds a contract: the new one starts after `force-release`.
+This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on, and `makima ukai plugins` says that the previous source still runs, unless you took one of its grants away meanwhile. The same goes while the source before that could not clean up and still holds a contract: the new one starts after `force-release`.
 
 A plugin that failed is tried again with the next change, with each `makima ukai reload-plugins`, and once a name that another plugin had is free.
 
@@ -290,6 +292,8 @@ makima ukai reload-plugins --use-defaults
 ```
 
 A transfer policy works the same way. Copies wait while an entry that requires `ukai/transfer` does not run, since nobody knows what it would have refused. Disable the entry to copy without it.
+
+Call `transfer:govern` in `init`, not in a task or in a child: until it is called, nobody knows that there is a policy, and copies go on without it. A policy has `send`, `receive` or both, and no other functions, so a misspelled one is an error. Copies also wait while the entry `transfer-policy` runs a plugin that requires `ukai/transfer` and registered no policy, and while any other entry like that has a child or a task that failed.
 
 ## Other machines
 
