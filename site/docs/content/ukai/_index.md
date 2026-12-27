@@ -225,6 +225,18 @@ systemctl --user restart ukai-daemon    # or as you run it
 
 Turns go on when the daemon is back. [Jobs in the background](#jobs-in-the-background) do not.
 
+## Where ukai keeps its files
+
+Beside the [directories of makima](/docs/configuration/#directory-layout), with `ukai` in place of `makima`:
+
+| Purpose | Linux / macOS | What is in it |
+|---------|---------------|---------------|
+| Config | `~/.config/ukai/` | `ukai.luau`, and your [plugins](/docs/ukai-plugins/) in `plugins/` |
+| State | `~/.local/state/ukai/` | `ukai.db` (machines, projects, which sessions are threads), how to find the daemon, and what you typed in the TUI and did not send (`tui/`) |
+| Data | `~/.local/share/ukai/` | Copies of projects (`projects/`), and the folders of threads without a project (`scratch/`) |
+
+On Windows all of it is in `%APPDATA%\ukai\`. The sessions of threads are in `makima.db` like all others.
+
 ## What it does not do
 
 - **Copies are not kept in sync.** A copy is made once. After that it is a folder of its own, so use git between them.

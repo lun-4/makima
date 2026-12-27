@@ -1,5 +1,5 @@
 // Runs with `node --test`, which needs nothing installed. What needs a page is tested in a browser,
-// in tests/daemon_workers/web.rs.
+// in ukai-tests/tests/daemon_workers/web.rs.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";

@@ -1,5 +1,5 @@
 //! When a session is given up for another process. What becomes of it there is
-//! tested in `tests/daemon_workers`.
+//! tested in `ukai-tests/tests/daemon_workers`.
 
 use std::sync::Arc;
 

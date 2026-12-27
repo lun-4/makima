@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::hello::{PROTOCOL_VERSION, WorkerToken};
 
+/// The command that runs a worker, and the flag right behind it with the [`program_version`] of whoever
+/// starts it.
+pub const WORKER_COMMAND: &str = "worker";
+pub const STARTED_BY_FLAG: &str = "--started-by";
+
 /// Of the program that this is a part of. A worker is told that of whoever starts it, and is to be the
 /// same: after an update the file may be another one, which would open the store in its own way.
 pub fn program_version() -> String {

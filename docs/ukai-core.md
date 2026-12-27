@@ -48,8 +48,8 @@ The rules between core and shell are in `ukai-core/src/lib.rs`, and all inputs a
 | You want to change | Go to |
 |---|---|
 | What a client does: sending, the queue, drafts, asks, reconnecting, what a notice says | `ukai-core/`. Every client that runs the core has it after the next build |
-| How something looks, or which key does it | `ukai-web/app/src/ui/`, `android/`, `makima-ui/src/ukai/` |
-| How an effect is carried out | `ukai-web/app/src/shell.ts`, `ukai-phone/src/shell.rs`, `makima-ui/src/ukai/shell.rs` |
+| How something looks, or which key does it | `ukai-web/app/src/ui/`, `android/`, `ukai-tui/src/` |
+| How an effect is carried out | `ukai-web/app/src/shell.ts`, `ukai-phone/src/shell.rs`, `ukai-tui/src/shell.rs` |
 | An input, action, effect or view | `ukai-core/`, then `just gen-docs` for the types of the page, and `ukai-phone/src/api.rs`, which does not compile until it says the same |
 | What a message on the wire has | The protocol crate, and the small type in `ukai-core/src/wire.rs` that reads it |
 

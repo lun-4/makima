@@ -24,9 +24,7 @@ makima-plugins = { workspace = true, features = ["ukai"] }
 makima-providers = { workspace = true }
 makima-ui = { workspace = true }
 regex = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
-syn = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-lua = { workspace = true }
 

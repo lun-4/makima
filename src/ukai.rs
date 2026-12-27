@@ -8,6 +8,7 @@ use clap::Subcommand;
 use color_eyre::Result;
 use color_eyre::eyre::bail;
 use makima_lua::SessionsElsewhere;
+use makima_protocol::launch::{STARTED_BY_FLAG, WORKER_COMMAND};
 use makima_storage::StateDir;
 use ukai_cli::{ConfigFlags, LocalDaemon, Program, RunFlags};
 
@@ -16,8 +17,6 @@ use crate::cmd::{startup_cwd, subcmd};
 
 const NAME: &str = "ukai";
 const BELOW_MAKIMA: &str = "makima ukai";
-/// A worker is makima's own, whatever the file is called that it was started from.
-const WORKER: &str = "worker";
 const ONE_RUN_FLAGS: [&str; 2] = ["--yolo", "--trust"];
 const DAEMON_MOVED: &str = "`makima daemon` is gone; run `makima ukai daemon`, and `makima ukai enroll` or `makima ukai revoke` for its other commands";
 
@@ -46,9 +45,17 @@ fn wanted(arguments: &[OsString]) -> Option<(&'static str, &[OsString])> {
         .is_some_and(|name| name.eq_ignore_ascii_case(NAME));
     match first {
         Some(NAME) if !is_ukai => Some((BELOW_MAKIMA, &rest[1..])),
-        Some(WORKER) => None,
-        _ => is_ukai.then_some((NAME, rest)),
+        _ => (is_ukai && !runs_a_worker(rest)).then_some((NAME, rest)),
     }
+}
+
+/// A worker is makima's own, and its daemon may have been started from a file that is called `ukai`. The
+/// flags of its session come first.
+fn runs_a_worker(arguments: &[OsString]) -> bool {
+    arguments.windows(2).any(|pair| {
+        let flag = pair[1].to_str().map(flag_name);
+        pair[0] == WORKER_COMMAND && flag == Some(STARTED_BY_FLAG)
+    })
 }
 
 /// Runs what the {arguments} of this process want of ukai, if they do.
@@ -120,7 +127,8 @@ mod tests {
     #[test_case(&["makima", "-c", "ukai"], None ; "a_word_that_is_no_command")]
     #[test_case(&["/usr/bin/ukai", "nodes"], Some((NAME, &["nodes"])) ; "by_its_name")]
     #[test_case(&["ukai.exe"], Some((NAME, &[])) ; "on_windows")]
-    #[test_case(&["/usr/bin/ukai", "worker"], None ; "a_worker_that_its_file_calls_ukai")]
+    #[test_case(&["ukai.exe", "--storage-server=ws://x", "--no-jit", "worker", "--started-by=1/1"], None ; "a_worker_that_its_file_calls_ukai")]
+    #[test_case(&["ukai", "thread", "send", "id", "worker"], Some((NAME, &["thread", "send", "id", "worker"])) ; "a_message_that_says_worker")]
     #[test_case(&["/opt/ukai/makima", "daemon"], None ; "a_folder_is_no_name")]
     fn the_name_or_the_first_word_leads_to_ukai(
         given: &[&str],

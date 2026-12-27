@@ -7,7 +7,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use makima_protocol::launch::program_version;
+use makima_protocol::launch::{STARTED_BY_FLAG, WORKER_COMMAND, program_version};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_tests::program;
@@ -65,10 +65,11 @@ fn a_worker_is_makimas_under_every_name() {
     let home = TempDir::new().unwrap();
     let copy = home.path().join("ukai");
     fs::copy(program(), &copy).unwrap();
+    let started_by = format!("{STARTED_BY_FLAG}={}", program_version());
     let told = said(&run(
         &copy,
         home.path(),
-        &["worker", &format!("--started-by={}", program_version())],
+        &["--no-jit", WORKER_COMMAND, &started_by],
     ));
     assert!(told.contains("--storage-server"), "{told}");
     assert!(!told.contains("Usage"), "{told}");

@@ -15,8 +15,6 @@ futures-lite = { workspace = true }
 jiff = { workspace = true }
 makima-agent = { workspace = true }
 makima-config = { workspace = true }
-makima-domain = { workspace = true }
-makima-highlight = { workspace = true }
 makima-lua = { workspace = true }
 makima-providers = { workspace = true }
 makima-storage = { workspace = true }
@@ -30,7 +28,6 @@ tracing = { workspace = true }
 ukai-client = { workspace = true }
 ukai-core-host = { workspace = true }
 ukai-protocol = { workspace = true }
-unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 
 [dev-dependencies]

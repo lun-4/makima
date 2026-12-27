@@ -1,5 +1,5 @@
 //! What `/rc` does here before and after the daemon has the session. The daemon
-//! itself is in `tests/daemon_workers/rc.rs`.
+//! itself is in `ukai-tests/tests/daemon_workers/rc.rs`.
 
 use std::collections::HashSet;
 

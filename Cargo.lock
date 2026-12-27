@@ -4175,7 +4175,6 @@ dependencies = [
  "test-case",
  "thiserror 2.0.20",
  "tracing",
- "tracing-subscriber",
  "tree-sitter",
  "tree-sitter-rust",
  "ukai-cli",
@@ -4262,7 +4261,6 @@ version = "0.7.0"
 dependencies = [
  "async-signal",
  "color-eyre",
- "futures-lite",
  "libc",
  "makima-config",
  "makima-domain",
@@ -4332,9 +4330,7 @@ dependencies = [
  "makima-providers",
  "makima-ui",
  "regex",
- "serde",
  "serde_json",
- "syn 2.0.119",
  "tempfile",
  "test-case",
  "tree-sitter",
@@ -9483,8 +9479,6 @@ dependencies = [
  "jiff 0.2.35",
  "makima-agent",
  "makima-config",
- "makima-domain",
- "makima-highlight",
  "makima-lua",
  "makima-providers",
  "makima-storage",
@@ -9499,7 +9493,6 @@ dependencies = [
  "ukai-client",
  "ukai-core-host",
  "ukai-protocol",
- "unicode-segmentation",
  "unicode-width",
 ]
 
