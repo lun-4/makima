@@ -437,7 +437,7 @@ impl AgentManagerHandle {
         }
         loop {
             let done = self.finished_nodes(&ids);
-            if (done.len() == ids.len() && self.cleanup_finished())
+            if (done.len() == ids.len() && self.is_all_over())
                 || std::time::Instant::now() >= deadline
             {
                 let mut joined: Vec<_> = done.into_iter().collect();
@@ -448,7 +448,7 @@ impl AgentManagerHandle {
                     .filter(|id| !joined.contains(id))
                     .collect();
                 timed_out.sort_by_key(ToString::to_string);
-                if timed_out.is_empty() && self.cleanup_finished() {
+                if timed_out.is_empty() && self.is_all_over() {
                     self.take_finished_tasks(&joined).await;
                     self.take_watcher_tasks().await;
                 } else {
@@ -467,6 +467,12 @@ impl AgentManagerHandle {
             }
             smol::Timer::after(SHUTDOWN_POLL_INTERVAL).await;
         }
+    }
+
+    /// Whether nothing is left that writes to the session. A call saves its end only after its tool is
+    /// done.
+    fn is_all_over(&self) -> bool {
+        self.cleanup_finished() && self.tool_gate().under_way().is_empty()
     }
 
     pub(super) async fn take_finished_tasks(&self, ids: &[AgentId]) {

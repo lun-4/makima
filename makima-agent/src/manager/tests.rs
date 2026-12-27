@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::Duration;
@@ -43,8 +43,8 @@ use serde_json::Value;
 
 use super::{
     AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, AgentResidency,
-    DURABLE_CHILD_OF_TEMPORARY, GraphLifecycle, ManagerError, SpawnPublication, SpawnRestoration,
-    UsageLedger,
+    DURABLE_CHILD_OF_TEMPORARY, GraphLifecycle, ManagerError, SHUTDOWN_POLL_INTERVAL,
+    SpawnPublication, SpawnRestoration, UsageLedger,
 };
 use crate::CompactionOutcome;
 use crate::actor::{
@@ -5682,6 +5682,32 @@ fn a_failed_try_to_hold_the_tools_does_not_wake_who_made_it() {
         yield_until(|| manager.hold_tools().is_ok()).await;
         gate.release(1);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// Whoever closes a session saves what is left right after this, and would miss the end of a call
+/// that comes later.
+#[test]
+fn a_shutdown_waits_until_the_end_of_a_call_is_saved() {
+    const TOOL: &str = "bash: make";
+    let (manager, _, current, gate) = active_root(AgentLimits::default());
+    smol::block_on(async {
+        let call = manager.tool_gate().pass(TOOL.to_owned()).await;
+        let is_saved = Arc::new(AtomicBool::new(false));
+        let saving = smol::spawn({
+            let (manager, is_saved) = (manager.clone(), Arc::clone(&is_saved));
+            let agent = current.agent_id();
+            async move {
+                yield_until(|| manager.runner_finished(agent).unwrap()).await;
+                smol::Timer::after(SHUTDOWN_POLL_INTERVAL * 5).await;
+                is_saved.store(true, Ordering::Release);
+                drop(call);
+            }
+        });
+        gate.release(1);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+        assert!(is_saved.load(Ordering::Acquire));
+        saving.await;
     });
 }
 

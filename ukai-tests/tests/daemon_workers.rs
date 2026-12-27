@@ -1228,7 +1228,8 @@ fn a_job_in_the_background_ends(on_request: bool) {
     if on_request {
         let mut stop = home.command();
         stop.args(["ukai", "thread", "stop", &session]);
-        assert!(stop.output().unwrap().status.success());
+        let stopped = stop.output().unwrap();
+        assert!(stopped.status.success(), "{stopped:?}");
     } else {
         host.stop();
         host = Host::start(&home.place);
