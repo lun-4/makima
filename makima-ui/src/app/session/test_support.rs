@@ -205,6 +205,7 @@ impl App {
         self.restoring = Arc::new(AtomicBool::new(false));
         self.plan_form.reset();
         self.plan_approval_pending = false;
+        self.stand_in_replays();
     }
 
     pub(crate) fn set_session_fixture(&mut self, session: &AppSession) {
@@ -212,6 +213,7 @@ impl App {
         self.state.projection = journal.projection();
         self.session_key = self.state.projection.id.to_string();
         self.fixture.journal = Some(journal);
+        self.stand_in_replays();
     }
 
     pub(crate) fn session_fixture(&self) -> AppSession {

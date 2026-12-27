@@ -1052,3 +1052,5 @@ impl EventHandleTestExt for LuaPort {
         self.host_for_test().wait_for_splash_frame(needle)
     }
 }
+
+pub use crate::wire::event_line;

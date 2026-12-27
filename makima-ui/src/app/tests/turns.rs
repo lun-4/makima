@@ -620,7 +620,7 @@ fn stale_events_ignored_after_run_id_increment() {
         },
         active_run,
     ));
-    app.chats[0].flush();
+    app.chats[0].settle();
     assert_eq!(app.chats[0].last_message_text(), "new text");
 }
 
@@ -936,7 +936,7 @@ fn text_that_streamed_in_before_a_redraw_does_not_come_again() {
     }));
     app.redraw_session();
     let chat = app.main_chat();
-    chat.flush();
+    chat.settle();
     let mut shown = (0..chat.message_count()).filter_map(|index| chat.message_at(index));
     assert!(!shown.any(|message| message.text.contains(BEGINNING)));
 }

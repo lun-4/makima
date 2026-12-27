@@ -276,6 +276,11 @@ impl Lives {
         self.replaced(journal);
     }
 
+    /// The agents that write now.
+    pub(crate) fn writing(&self) -> impl Iterator<Item = &str> {
+        self.writing.keys().map(String::as_str)
+    }
+
     pub(crate) fn is_working(&self, agent: &str) -> bool {
         self.working.contains(agent)
     }

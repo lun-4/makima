@@ -6,6 +6,7 @@
 //! It leaves out what is written right now, the names of calls that are still written, and the time of
 //! day beside a call.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -45,7 +46,7 @@ pub(super) struct Beside {
     file: Option<PathBuf>,
     waiting: Vec<SessionPart>,
     talk: Option<Talk>,
-    written: Option<Shown>,
+    written: BTreeMap<String, Shown>,
 }
 
 impl Default for Beside {
@@ -54,7 +55,7 @@ impl Default for Beside {
             file: env::var_os(FILE_ENV).map(PathBuf::from),
             waiting: Vec::new(),
             talk: None,
-            written: None,
+            written: BTreeMap::new(),
         }
     }
 }
@@ -89,18 +90,27 @@ impl App {
             return;
         }
         let Beside { talk, written, .. } = &mut outbox.beside;
-        let shown = Shown {
-            is_main: true,
-            chat: look.draw(main.messages()),
-            talk: talk
-                .as_ref()
-                .map_or_else(Vec::new, |talk| look.draw(talk.panel.messages())),
-        };
-        if written.as_ref() != Some(&shown) {
-            if let Err(error) = write(&file, &root, &shown) {
+        for (index, chat) in self.chats.iter().enumerate() {
+            let Some(agent) = chat.agent_id.map(|agent| agent.to_string()) else {
+                continue;
+            };
+            let drawn = look.draw(chat.messages());
+            let shown = Shown {
+                is_main: index == 0,
+                // The chat of an agent is one already.
+                talk: match talk.as_ref().filter(|_| index == 0) {
+                    Some(talk) => look.draw(talk.panel.messages()),
+                    None => drawn.clone(),
+                },
+                chat: drawn,
+            };
+            if written.get(&agent) == Some(&shown) {
+                continue;
+            }
+            if let Err(error) = write(&file, &agent, &shown) {
                 tracing::error!(%error, "conversations are not compared");
             }
-            *written = Some(shown);
+            written.insert(agent, shown);
         }
     }
 }

@@ -1,3 +1,4 @@
+use super::outbox::stand_in::StandIn;
 use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
@@ -706,6 +707,7 @@ pub(crate) fn bind_root(app: &mut App, root: AgentRef) {
     .unwrap();
     app.connect_session(client, root.id());
     app.hear_lines();
+    app.fixture.stand_in.is_on = true;
     app.fixture.root = Some(root.clone());
     app.fixture.asks = Some(AskFixture { router, stream });
     app.chats[0].agent_id = Some(root.id());
@@ -1081,7 +1083,7 @@ fn compaction_done(status: CompactionStatus, error: Option<&str>) -> AgentEvent 
 }
 
 fn show_old_conversation(chat: &mut Chat) {
-    chat.show_user_message(OLD_QUESTION, Vec::new());
+    chat.push_user_message(OLD_QUESTION);
     chat.push(DisplayMessage::new(
         DisplayRole::Assistant,
         OLD_ANSWER.into(),
@@ -2016,6 +2018,7 @@ pub(crate) struct Fixture {
     pub(crate) ran: VecDeque<Result<CommandOutcome, String>>,
     /// News of commands that no test looked at yet.
     pub(crate) told: VecDeque<CommandEvent>,
+    pub(crate) stand_in: StandIn,
 }
 
 impl Fixture {
@@ -2034,6 +2037,7 @@ impl Fixture {
             notices: Vec::new(),
             ran: VecDeque::new(),
             told: VecDeque::new(),
+            stand_in: StandIn::default(),
         }
     }
 }
@@ -2811,7 +2815,12 @@ impl App {
                 });
                 session.answer_frontend(request, answer);
             }
-            SessionNews::Agent(envelope) => actions.extend(self.update(Msg::Agent(envelope))),
+            SessionNews::Agent(envelope) => {
+                // Its line is here already.
+                let had_stand_in = mem::take(&mut self.fixture.stand_in.is_on);
+                actions.extend(self.update(Msg::Agent(envelope)));
+                self.fixture.stand_in.is_on = had_stand_in;
+            }
             SessionNews::Dropped(prompt) => panic!("nobody sends typed prompts: {prompt:?}"),
             SessionNews::Root(event) => self.handle_actor_event(*event),
             SessionNews::Resumed(running) => self.resume_session(*running),

@@ -91,7 +91,6 @@ const RESET_COMMAND: &str = "/approval-reset";
 const START_COMMAND_PREFIX: &str = "/approval-start-";
 const MODE_COMMAND_PREFIX: &str = "/approval-mode-";
 const CHILD_TOOL_PREFIX: &str = "approval_child";
-const CHILD_NAME: &str = "approval child";
 const CHILD_CALL_ID: &str = "approval-child-call";
 const OBSERVER_PLUGIN: &str = "approval-observer";
 const PLAN_FILE: &str = "approval-plan.md";
@@ -698,27 +697,19 @@ fn managed_child_approval(
             .find(|chat| chat.agent_id == Some(child_id))
             .unwrap();
         let child_key = child_chat.subagent_id.clone().unwrap();
-        let info = makima_agent::SubagentInfo {
-            agent_id: child_id,
-            parent_agent_id: Some(root),
-            parent_tool_use_id: child_key.clone(),
-            name: CHILD_NAME.into(),
-            prompt: None,
-            model: None,
-            opts: None,
-        };
-        event_loop.handle_agent(
-            index,
-            Box::new(makima_agent::Envelope {
-                event: makima_agent::AgentEvent::Post(makima_domain::Post {
-                    text: CHILD_PROMPT.into(),
-                    level: makima_domain::PostLevel::Info,
-                    agent: None,
-                }),
-                subagent: Some(info),
-                identity: None,
-            }),
+        manager.journal().record_post(
+            child_id,
+            makima_domain::Post {
+                text: CHILD_PROMPT.into(),
+                level: makima_domain::PostLevel::Info,
+                agent: None,
+            },
         );
+        pump_until(event_loop, |event_loop| {
+            let app = &event_loop.sessions[index].app;
+            let chat = &app.chats[app.agent_chat_index[&child_id]];
+            matches!(chat.last_message_role(), Some(DisplayRole::Post(_)))
+        });
         let app = &event_loop.sessions[index].app;
         let chat = &app.chats[app.agent_chat_index[&child_id]];
         assert_eq!(chat.last_message_text(), CHILD_PROMPT);
@@ -1110,10 +1101,12 @@ fn managed_child_approval(
             show(event_loop, index, retry);
         }
         {
-            assert_eq!(
-                event_loop.sessions[index].app.chats[child_chat].last_message_text(),
-                expected_prompt(&path, false),
-            );
+            let prompt = expected_prompt(&path, false);
+            pump_until(event_loop, |event_loop| {
+                let rows = event_loop.sessions[index].app.chats[child_chat].messages();
+                let place = rows.iter().rposition(|row| row.text == prompt);
+                place.is_some_and(|place| rows[place - 1].plan_path.is_some())
+            });
             pump_until(event_loop, |_| !requests.is_empty());
             let (model, options, messages, _) = requests.recv_timeout(WAIT).unwrap();
             assert_eq!(model, model_id(TARGET_MODEL));

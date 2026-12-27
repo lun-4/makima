@@ -2288,7 +2288,7 @@ fn subagent_view_does_not_leak_root_state(root_busy: bool, child_busy: bool) {
 #[test]
 fn viewed_agent_cancel_is_local() {
     let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
-    app.chats[1].flush();
+    app.chats[1].settle();
     let child_count = app.chats[1].message_count();
     let agent_id = app.chats[1].agent_id.unwrap();
     let root = register_root_answer(&mut app);
@@ -2333,26 +2333,23 @@ fn child_consumption_renders_user_bubble() {
 #[test]
 fn shell_output_renders_in_original_agent_after_focus_switch() {
     const OUTPUT: &str = "shell output after focus switch";
-    let mut app = app_with_active_subagent();
-    let target = app.selected_agent_id().unwrap();
-    let id = SHELL_ID.to_owned();
-    app.shell.begins(id.clone(), target);
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    app.update(Msg::Paste(format!("! echo {}", OUTPUT.replace(' ', "  "))));
+    app.update(Msg::Key(key(KeyCode::Enter)));
     app.active_chat = 0;
-    app.handle_shell_event(crate::app::shell::ShellEvent::Start {
-        id: id.clone(),
-        command: "true".into(),
-    });
-    assert_eq!(app.chats[1].in_progress_count(), 1);
-    app.handle_shell_event(crate::app::shell::ShellEvent::Done {
-        id,
-        output: OUTPUT.into(),
-        is_error: false,
-    });
-    assert_eq!(app.chats[1].in_progress_count(), 0);
-    assert!(app.shell.active_ids().is_empty());
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    while app.chats[1].in_progress_count() > 0 || !app.shell.active_ids().is_empty() {
+        assert!(Instant::now() < deadline, "the command goes on");
+        while let Some(news) = app.queue.session().and_then(SessionClient::try_next_shell) {
+            app.handle_shell_event(news.into());
+        }
+        app.hear_lines();
+        std::thread::yield_now();
+    }
     assert!(!rendered_rows(&mut app, 100, 30).join("\n").contains(OUTPUT));
     app.active_chat = 1;
-    assert!(rendered_rows(&mut app, 100, 30).join("\n").contains(OUTPUT));
+    let screen = rendered_rows(&mut app, 100, 30).join("\n");
+    assert!(screen.contains(OUTPUT), "{screen}");
 }
 
 #[test]

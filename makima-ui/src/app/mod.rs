@@ -1240,7 +1240,11 @@ impl App {
                 self.handle_scroll(column, row, delta);
                 vec![]
             }
-            Msg::Agent(envelope) => self.handle_agent_event(*envelope),
+            Msg::Agent(envelope) => {
+                #[cfg(test)]
+                self.stand_in_says(&envelope);
+                self.handle_agent_event(*envelope)
+            }
             Msg::Ask(news) => {
                 self.handle_ask(news);
                 vec![]

@@ -137,6 +137,23 @@ impl Talk {
         calls_in(&self.items)
     }
 
+    /// In front of the last prompt with this text, or behind everything if that is still to come.
+    pub fn push_own_before(&mut self, prompt: &str, message: DisplayMessage) {
+        let is_it = |item: &Item| matches!(item, Item::User { text, .. } if text == prompt);
+        let Some(place) = self.items.iter().rposition(is_it) else {
+            return self.push_own(message);
+        };
+        let before = self.first + place;
+        let row = OwnRow {
+            before: Some(before),
+            message,
+        };
+        self.panel.rewrite(self.place_of(place), Vec::new());
+        self.own.insert(self.own_before(before), row);
+        let items = self.items.split_off(place);
+        self.write(place, items);
+    }
+
     pub fn clear_own(&mut self) {
         if !self.own.is_empty() {
             self.own.clear();

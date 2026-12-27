@@ -74,6 +74,8 @@ use makima_protocol::rpc::{
 };
 use serde::Serialize;
 
+#[cfg(debug_assertions)]
+pub use self::session::event_line;
 use crate::session_host::{SHUTDOWN_LIMIT, SessionHost};
 use crate::{CommandMenuReader, EventHandle, PluginHost, ToastReader, UiAction};
 pub use asking::{Asking, RewindOffer, SessionCalls, Telling};

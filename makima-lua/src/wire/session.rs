@@ -2105,3 +2105,23 @@ impl SessionClient {
         self.0.link.replace_actor_events(actor);
     }
 }
+
+/// The line that a worker writes for {envelope}. What a tool draws into has none.
+#[cfg(debug_assertions)]
+pub fn event_line(session_id: &str, envelope: &Envelope) -> Option<String> {
+    let Envelope {
+        event,
+        subagent,
+        identity,
+    } = envelope.clone();
+    if matches!(event, AgentEvent::LiveToolBuf { .. }) {
+        return None;
+    }
+    let params = SessionEventParams {
+        session_id: session_id.to_owned(),
+        event: wire_event(event).ok()??,
+        work: identity.map(wire_work),
+        subagent: subagent.map(|it| SubagentEntry::New(Box::new(wire_subagent(it)))),
+    };
+    notice::<SESSION_EVENT>(&params).ok()
+}

@@ -35,6 +35,8 @@ use crate::components::input::Submission;
 mod beside;
 pub(crate) mod desk;
 #[cfg(test)]
+pub(crate) mod stand_in;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 /// What the user is told of something that nobody hears of any more.

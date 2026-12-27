@@ -235,7 +235,9 @@ impl Chat {
     fn know_calls(&mut self, calls: Vec<String>, known: &KnownCalls<'_>, was_saved: bool) {
         let panel = &mut self.talk.panel;
         for id in &calls {
-            panel.know_call(id, known.row_of(id));
+            if let Some(row) = known.row_of(id) {
+                panel.know_call(id, row);
+            }
         }
         if was_saved {
             let mut bodies = drawn_by_tools(panel.messages());
@@ -265,7 +267,7 @@ impl Chat {
 
     /// For a chat with [items](Self::has_items). Gives an event back that is no part of the
     /// conversation, or that has what a tool drew.
-    fn without_rows(&mut self, event: AgentEvent) -> Result<ChatEventResult, AgentEvent> {
+    fn without_rows(&mut self, event: AgentEvent) -> Result<ChatEventResult, Box<AgentEvent>> {
         let result = match event {
             AgentEvent::ToolStart(start) => {
                 self.talk.panel.started(*start);
@@ -293,7 +295,7 @@ impl Chat {
             | AgentEvent::TurnComplete(_)
             | AgentEvent::ToolResultsSubmitted { .. }
             | AgentEvent::CompactionStarted { .. } => ChatEventResult::Continue,
-            event => return Err(event),
+            event => return Err(Box::new(event)),
         };
         Ok(result)
     }
@@ -302,7 +304,7 @@ impl Chat {
         let event = match self.has_items {
             true => match self.without_rows(event) {
                 Ok(result) => return result,
-                Err(event) => event,
+                Err(event) => *event,
             },
             false => event,
         };
@@ -854,9 +856,23 @@ impl Chat {
 
     #[cfg(test)]
     pub fn push_user_message(&mut self, text: impl Into<String>) {
-        self.talk
-            .panel
-            .push(DisplayMessage::new(DisplayRole::User, text.into()));
+        self.push(DisplayMessage::new(DisplayRole::User, text.into()));
+    }
+
+    /// What streamed in so far becomes a message, as if its answer was over.
+    #[cfg(test)]
+    pub(crate) fn settle(&mut self) {
+        self.talk.panel.flush();
+    }
+
+    /// The agent goes on to implement the plan in {content}, with {prompt}.
+    pub(crate) fn show_implementation(&mut self, content: String, path: String, prompt: String) {
+        let plan = DisplayMessage::plan(content, path);
+        match self.has_items {
+            true => self.talk.push_own_before(&prompt, plan),
+            false => self.push(plan),
+        }
+        self.show_user_message(prompt, Vec::new());
     }
 
     /// Flush, push, and re-pin scroll in one shot to avoid
@@ -1004,11 +1020,14 @@ impl<'a> KnownCalls<'a> {
         }
     }
 
-    fn row_of(&self, id: &str) -> DisplayMessage {
-        match self.by_model.get(id) {
-            Some(call) => self.rows.of_history(*call),
-            None => self.rows.of_nested(id),
+    /// Nobody but the client knows of what the user ran.
+    fn row_of(&self, id: &str) -> Option<DisplayMessage> {
+        if let Some(call) = self.by_model.get(id) {
+            return Some(self.rows.of_history(*call));
         }
+        let CallRows { saved, running, .. } = self.rows;
+        let is_known = saved.contains(id) || running.get(id).is_some();
+        is_known.then(|| self.rows.of_nested(id))
     }
 }
 

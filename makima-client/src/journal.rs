@@ -347,6 +347,10 @@ impl Journal {
     }
 
     /// Every agent that said something, the main one first.
+    pub(crate) fn has_conversation(&self, agent: &str) -> bool {
+        self.conversation(agent).is_some()
+    }
+
     pub(crate) fn agents(&self) -> Vec<Agent> {
         let is_root = |it: &&Conversation| self.root.as_ref() == Some(&it.agent);
         let (root, others): (Vec<_>, Vec<_>) = self.conversations.iter().partition(is_root);
@@ -710,6 +714,13 @@ impl Journal {
                     }
                     change.spoke.retain(|spoke| *spoke != agent);
                     change.turned.push(agent);
+                    return;
+                }
+                // A history that was put there as a whole, as in a copy of a session.
+                if self.has_milestones && self.of(&agent).moments.is_empty() {
+                    for (id, message) in ids.into_iter().zip(messages) {
+                        self.say(&agent, Some(id), message, change);
+                    }
                     return;
                 }
                 let row = match self.has_milestones {
@@ -1382,6 +1393,16 @@ mod tests {
             agent: None,
         };
         assert_eq!(told, [Milestone::WentBack { turn }, post]);
+    }
+
+    #[test]
+    fn a_history_that_was_put_there_as_a_whole_is_no_compaction() {
+        let message = |role: &str, text: &str| json!({ "role": role, "content": [{ "type": "text", "text": text }] });
+        let messages = [message("user", "a"), message(ASSISTANT, "b")];
+        let history =
+            json!({ "t": "compaction", "agent": ROOT, "ids": ["1", "2"], "messages": messages });
+        let journal = with_milestones([history]);
+        assert_eq!(words(&journal, ROOT), ["user:a", "agent:b"]);
     }
 
     #[test]

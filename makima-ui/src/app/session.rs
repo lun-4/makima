@@ -119,6 +119,7 @@ impl App {
             return false;
         }
         self.state.projection = projection;
+        self.stand_in_replays();
         true
     }
 
@@ -422,12 +423,18 @@ impl App {
     }
 
     fn show_items(&mut self, index: usize, part: SessionPart, was_saved: bool) {
+        let agent = self.chats[index].agent_id;
+        if let SessionPart::Live(live) = &part
+            && !live.is_anew
+            && agent.is_some_and(|agent| self.agent_closed(agent))
+        {
+            return;
+        }
         if !self.chats[index].has_unknown_calls(&part) {
             return self.chats[index].show_items(part, None, was_saved);
         }
         self.refresh_session_projection();
         let projection = self.session_projection();
-        let agent = self.chats[index].agent_id;
         let history = agent.and_then(|agent| projection.histories.get(&agent));
         let headings = ToolHeadings::default();
         let rows = CallRows {
@@ -604,9 +611,15 @@ impl App {
             &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
             (ids, &HashMap::new()),
         );
-        self.chats[index].load_messages(display);
         self.chats[index].context_size = context_size;
-        self.request_bodies(index, bodies, None);
+        #[cfg(test)]
+        self.stand_in_rewrites(change.agent_id, &change.messages);
+        if self.chats[index].has_items() {
+            self.chats[index].clear_own_rows();
+        } else {
+            self.chats[index].load_messages(display);
+            self.request_bodies(index, bodies, None);
+        }
     }
 }
 
@@ -628,7 +641,7 @@ mod tests {
     use makima_agent::actor::{ConfigChange, ConfigPatch, HistoryChange};
     use makima_agent::journal::{Draft, SessionJournal};
     use makima_agent::permissions::PermissionSnapshot;
-    use makima_agent::{AgentId, HistorySnapshot, SubagentInfo, ToolOutput};
+    use makima_agent::{AgentEvent, AgentId, Envelope, HistorySnapshot, SubagentInfo, ToolOutput};
     use makima_domain::{Post, PostLevel};
     use makima_providers::{ContentBlock, Effort, Message, ModelSettings, Role, ThinkingConfig};
 
@@ -641,6 +654,7 @@ mod tests {
     use makima_storage::sessions::{StoredEffect, StoredRule};
 
     use super::{CLOSED_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT};
+    use crate::app::Msg;
 
     const TRANSCRIPT: &str = "configured-child";
     const STORED_CHILD_TEXT: &str = "stored child history";
@@ -961,14 +975,15 @@ mod tests {
             model: None,
             opts: None,
         };
-        app.display_post(
-            Some(&info),
-            &Post {
+        app.update(Msg::Agent(Box::new(Envelope {
+            event: AgentEvent::Post(Post {
                 text: STORED_CHILD_TEXT.into(),
                 level: Default::default(),
                 agent: None,
-            },
-        );
+            }),
+            subagent: Some(info),
+            identity: None,
+        })));
         assert!(app.chats[index].is_finished());
         assert_eq!(app.chats[index].last_message_text(), STORED_CHILD_TEXT);
         assert!(app.session_projection().posts.is_empty());

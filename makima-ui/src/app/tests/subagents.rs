@@ -215,7 +215,7 @@ fn a_result_of_a_child_stands_between_the_answers() {
         },
     }));
     app.update(agent_msg(AgentEvent::TextDelta { text: AFTER.into() }));
-    app.main_chat().flush();
+    app.main_chat().settle();
     let chat = app.main_chat();
     let shown: Vec<_> = (0..chat.message_count())
         .map(|index| chat.message_at(index).unwrap())
@@ -361,7 +361,7 @@ fn spawned_child_first_prompt_is_shown_once() {
         Some("research"),
         Some(CHILD_PROMPT),
     ));
-    app.chats[1].flush();
+    app.chats[1].settle();
     assert_eq!(app.chats[1].message_count(), 2);
     assert_eq!(app.chats[1].last_message_text(), CHILD_REPLY);
 }
@@ -461,7 +461,8 @@ fn nested_subagent_updates_the_header_in_its_parents_chat() {
         .filter_map(|index| parent.message_at(index))
         .find(|message| matches!(&message.role, DisplayRole::Tool(tool) if tool.id == NESTED_ID))
         .unwrap();
-    assert_eq!(header.text, NESTED_NAME);
+    // Its plugin heads it.
+    assert_eq!(header.text, NESTED_ID);
     assert!(header.annotation.as_ref().unwrap().contains(NESTED_MODEL));
     assert_eq!(
         parent.tool_turn_usage(NESTED_ID),
@@ -595,7 +596,7 @@ fn task_snippet_is_one_line(reply: &str, expected: String) {
         TASK_ID,
         None,
     ));
-    app.chats[1].flush();
+    app.chats[1].settle();
     assert_eq!(app.task_entries()[1].snippet, expected);
 }
 
@@ -872,6 +873,7 @@ fn tick_drains_live_bufs_of_background_chats() {
         None,
     ));
     assert_eq!(app.active_chat, 0, "the subagent's chat is the hidden one");
+    assert_eq!(app.tick(), Dirty::YES, "the calls are new");
 
     assert_owes_one_frame(&mut app, || {
         buf.append(makima_agent::SnapshotLine::plain(TOOL_OUTPUT_LINE.into()));
@@ -1659,6 +1661,7 @@ fn progress_after_subagent_closed_does_not_reopen_chat() {
     let agent_id = app.chats[chat_idx].agent_id.unwrap();
     let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
     app.chats[chat_idx].finish();
+    app.chats[chat_idx].settle();
     let last_text = app.chats[chat_idx].last_message_text().to_owned();
 
     close_input_child(&mut app, &info);
@@ -1675,7 +1678,7 @@ fn progress_after_subagent_closed_does_not_reopen_chat() {
         })));
     }
 
-    app.chats[chat_idx].flush();
+    app.chats[chat_idx].settle();
     assert!(app.chats[chat_idx].is_finished());
     assert_eq!(app.chats[chat_idx].last_message_text(), last_text);
 
@@ -1816,7 +1819,7 @@ fn task_picker_rows_show_snippet() {
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));
-    app.chats[1].flush();
+    app.chats[1].settle();
     app.open_tasks();
     let entry = app.task_picker.item(1).expect("subagent row");
     assert!(

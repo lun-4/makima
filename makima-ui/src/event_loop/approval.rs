@@ -9,7 +9,7 @@ use makima_providers::{Message, ModelSelectionPatch};
 use super::{EventLoop, InternalEvent, SessionRuntime};
 use crate::app::outbox::LOST_MEANWHILE;
 use crate::app::{Notice, Phase};
-use crate::components::{DisplayMessage, SessionReplacementKind};
+use crate::components::SessionReplacementKind;
 
 #[cfg(test)]
 mod tests;
@@ -140,8 +140,7 @@ impl SessionRuntime {
             .iter_mut()
             .find(|chat| chat.agent_id == Some(target))
         {
-            chat.push(DisplayMessage::plan(content, path));
-            chat.show_user_message(prompt, Vec::new());
+            chat.show_implementation(content, path, prompt);
         }
         self.app.finish_child_plan_approval(target);
     }

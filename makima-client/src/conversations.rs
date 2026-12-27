@@ -62,14 +62,16 @@ impl Conversations {
     ) -> Vec<(String, SessionPart)> {
         let changed = items::changed(journal, calls);
         let mut all = Vec::new();
-        for agent in journal.agents() {
-            let it = self
-                .0
-                .entry(agent.id)
-                .or_insert_with_key(|id| Conversation {
-                    items: Items::of(id.clone()),
-                    live: Told::default(),
-                });
+        let agents = journal.agents().into_iter().map(|agent| agent.id);
+        let mut agents: Vec<String> = agents.collect();
+        // One of which nothing is saved yet.
+        let writing = lives.writing().filter(|it| !journal.has_conversation(it));
+        agents.extend(writing.map(str::to_owned));
+        for agent in agents {
+            let it = self.0.entry(agent).or_insert_with_key(|id| Conversation {
+                items: Items::of(id.clone()),
+                live: Told::default(),
+            });
             let id = it.items.agent(journal).to_owned();
             let mut parts = Vec::new();
             it.items.show_all(journal, calls, &changed, &mut parts);

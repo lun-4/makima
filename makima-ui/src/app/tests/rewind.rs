@@ -203,7 +203,7 @@ fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>, front: usize
         app.update(Msg::Paste(DRAFTS[chat].into()));
     }
     for chat in &mut app.chats {
-        chat.flush();
+        chat.settle();
         chat.push_user_message(PROMPT);
         chat.push_user_message(OLD_ANSWER);
     }
@@ -219,7 +219,7 @@ fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>, front: usize
         text: NEW_ANSWER.into(),
     }));
     let redrawn = usize::from(child.is_some());
-    app.chats[redrawn].flush();
+    app.chats[redrawn].settle();
     assert_eq!(app.chats[redrawn].message_count(), 2);
     assert_eq!(app.chats[redrawn].message_at(0).unwrap().text, PROMPT);
     assert_eq!(app.chats[redrawn].last_message_text(), NEW_ANSWER);
@@ -260,7 +260,7 @@ fn a_failed_resend_shows_the_old_answer_again() {
         history: HistorySnapshot::new(vec![prompt, answer]),
         context_size: ANSWERED_TOKENS,
     }));
-    app.main_chat().flush();
+    app.main_chat().settle();
     assert_eq!(app.chats[0].message_count(), 2);
     assert_eq!(app.chats[0].last_message_text(), OLD_ANSWER);
     assert_eq!(app.chats[0].context_size, ANSWERED_TOKENS);
