@@ -1,0 +1,21 @@
+[package]
+name = "ukai-docgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Generates the reference of ukai's contracts, and the types of its web client"
+license.workspace = true
+
+[dependencies]
+color-eyre = { workspace = true }
+makima-docgen = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+syn = { workspace = true }
+ukai-core = { workspace = true }
+ukai-plugins = { workspace = true }
+ukai-tui = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+test-case = { workspace = true }

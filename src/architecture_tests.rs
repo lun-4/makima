@@ -336,7 +336,17 @@ const SHARED_CORDIS_CRATES: &[&str] =
     &["cordis-graph", "cordis-runtime", "luau-check", "luau-host"];
 const CORDIS_CRATES: &[&str] = &["cordis-graph", "cordis-runtime"];
 const LUA_CRATES: &[&str] = &["mlua", "luau-host", "luau-check", "makima-lua"];
-const MAKIMA_LUA_MANIFEST: &str = "makima-lua/Cargo.toml";
+const UKAI_CLI_CRATE: &str = "ukai-cli";
+const UKAI_FEATURE: &str = "feature = \"ukai\"";
+const THIS_FILE: &str = "src/architecture_tests.rs";
+const FILES_WITH_THE_UKAI_FEATURE: &[&str] = &[
+    "makima-lua/src/api/mod.rs",
+    "makima-lua/src/docs.rs",
+    "makima-plugins/src/lib.rs",
+    "src/cli.rs",
+    "src/cmd/mod.rs",
+    "src/main.rs",
+];
 const TOKIO_CRATES: &[&str] = &["tokio", "iroh"];
 const NET_CRATE: &str = "ukai-net";
 const UKAI_CRATE_PREFIX: &str = "ukai-";
@@ -1135,16 +1145,55 @@ fn cordis_knows_no_lua() {
     }
 }
 
-/// Workers run makima plugins and the daemon runs ukai plugins, never one VM for both.
+/// makima makes sense with ukai deleted. The binary puts the two together, behind its feature `ukai`.
 #[test]
-fn makima_lua_depends_on_no_ukai_crate() {
-    let manifest = fs::read_to_string(MAKIMA_LUA_MANIFEST).unwrap();
-    for dependency in production_dependencies(&manifest) {
-        assert!(
-            !dependency.starts_with(UKAI_CRATE_PREFIX),
-            "makima-lua depends on {dependency}"
-        );
+fn nothing_of_makima_depends_on_ukai() {
+    let mut checked = 0;
+    for (name, manifest) in workspace_manifests() {
+        if name == "." || name.starts_with(UKAI_CRATE_PREFIX) {
+            continue;
+        }
+        let named = all_dependencies(&manifest).into_iter();
+        let of_ukai: Vec<String> = named
+            .filter(|dependency| dependency.starts_with(UKAI_CRATE_PREFIX))
+            .collect();
+        assert!(of_ukai.is_empty(), "{name} depends on {of_ukai:?}");
+        checked += 1;
     }
+    assert!(checked > 0, "no manifests found");
+    let own = fs::read_to_string(ROOT_MANIFEST).unwrap();
+    let of_ukai: Vec<String> = all_dependencies(&own)
+        .into_iter()
+        .filter(|dependency| dependency.starts_with(UKAI_CRATE_PREFIX))
+        .collect();
+    assert_eq!(of_ukai, [UKAI_CLI_CRATE], "of the binary and its tests");
+}
+
+/// A build without ukai leaves whole modules out. Where that is asked everywhere, nobody can tell any
+/// more what makima does without it.
+#[test]
+fn few_files_ask_for_the_feature_of_ukai() {
+    let mut roots = workspace_source_roots();
+    roots.retain(|root| !root.trim_start_matches("./").starts_with(UKAI_CRATE_PREFIX));
+    let mut found = Vec::new();
+    for root in roots {
+        for path in rust_files(Path::new(&root)).unwrap() {
+            let text = fs::read_to_string(&path).unwrap();
+            if text.contains(UKAI_FEATURE) {
+                let path = path.strip_prefix(".").unwrap_or(&path);
+                found.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    found.sort();
+    found.retain(|path| path != THIS_FILE);
+    assert_eq!(found, FILES_WITH_THE_UKAI_FEATURE);
+}
+
+/// Of every kind, also those that are only for tests or optional.
+fn all_dependencies(manifest: &str) -> Vec<String> {
+    let shown = manifest.replace("dev-dependencies]", "dependencies]");
+    production_dependencies(&shown)
 }
 
 /// The crates a manifest depends on outside its dev-dependencies.

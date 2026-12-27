@@ -1,5 +1,6 @@
 //! The contracts and the default composition of ukai, as Rust and the bundled plugins declare them.
 
+use makima_docgen::doc_line;
 use ukai_plugins::{Package, bundled, contracts, defaults};
 
 const INTRO: &str = r#"+++

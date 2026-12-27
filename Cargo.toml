@@ -95,6 +95,7 @@ members = [
   "ukai-core-host",
   "ukai-daemon",
   "ukai-directory",
+  "ukai-docgen",
   "ukai-json",
   "ukai-lua",
   "ukai-net",
@@ -130,6 +131,7 @@ makima-agent = { path = "makima-agent" }
 makima-domain = { path = "makima-domain" }
 makima-acp = { path = "makima-acp" }
 makima-cli = { path = "makima-cli" }
+makima-docgen = { path = "makima-docgen" }
 makima-config = { path = "makima-config" }
 makima-commands = { path = "makima-commands" }
 makima-interpreter = { path = "makima-interpreter" }

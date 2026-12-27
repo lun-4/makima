@@ -4339,9 +4339,6 @@ dependencies = [
  "test-case",
  "tree-sitter",
  "tree-sitter-lua",
- "ukai-core",
- "ukai-plugins",
- "ukai-tui",
 ]
 
 [[package]]
@@ -9310,6 +9307,22 @@ dependencies = [
  "serde_json",
  "test-case",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ukai-docgen"
+version = "0.7.0"
+dependencies = [
+ "color-eyre",
+ "makima-docgen",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
+ "test-case",
+ "ukai-core",
+ "ukai-plugins",
+ "ukai-tui",
 ]
 
 [[package]]

@@ -1,3 +1,4 @@
+use makima_docgen::doc_line;
 use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;

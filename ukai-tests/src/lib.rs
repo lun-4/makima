@@ -13,16 +13,15 @@ const NAME: &str = "makima";
 #[must_use]
 pub fn program() -> String {
     let named = env::var_os(PROGRAM_ENV).map(PathBuf::from);
-    let program = named.unwrap_or_else(|| {
-        // `<target>/debug/deps/<test>`.
+    let program = named.or_else(|| {
+        // Cargo puts tests some folders below the programs, and how many depends on its version.
         let test = env::current_exe().expect("the path of this test");
-        let built = test.ancestors().nth(2).expect("a target folder");
-        built.join(format!("{NAME}{}", env::consts::EXE_SUFFIX))
+        let name = format!("{NAME}{}", env::consts::EXE_SUFFIX);
+        let mut around = test.ancestors().skip(1).map(|folder| folder.join(&name));
+        around.find(|program| program.is_file())
     });
-    assert!(
-        program.is_file(),
-        "{} is not there; `cargo build` makes it, or name one in {PROGRAM_ENV}",
-        program.display()
-    );
+    let program = program.unwrap_or_else(|| {
+        panic!("no {NAME} above this test; `cargo build` makes it, or name one in {PROGRAM_ENV}")
+    });
     program.to_str().expect("a path in UTF-8").to_owned()
 }

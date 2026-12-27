@@ -25,6 +25,24 @@ test-socket *ARGS:
 clippy:
     cargo clippy --all --tests --benches -- -D warnings
 
+# makima without ukai: its lints, that nothing of ukai is in it, and its tests. It needs neither node
+# nor wasm tools nor a browser, so it is enough for a change that has nothing to do with ukai.
+plain: plain-lint plain-test
+
+# Not with `--workspace`, which joins the features of everything: a crate of ukai would hide a break.
+plain-lint:
+    cargo clippy -p makima --tests -- -D warnings
+    cargo clippy -p makima --tests --no-default-features -- -D warnings
+    scripts/plain-tree.sh
+
+plain-test *ARGS:
+    cargo nextest run --workspace --exclude 'ukai-*' --exclude 'cordis-*' --exclude luau-check --exclude makima-docgen --no-default-features {{ARGS}}
+
+# The tests of the whole of ukai, with the makima that they need.
+test-ukai *ARGS: web-all
+    cargo build -p makima
+    cargo nextest run -p ukai-tests {{ARGS}}
+
 # clippy, then Luau's type checker over ukai's bundled plugins and the drift check of their contracts.
 lint: clippy
     cargo nextest run -p ukai-plugins -E 'test(bundled) | test(generated)'
@@ -73,9 +91,11 @@ web-test:
 
 gen-docs:
     cargo run -p makima-docgen
+    cargo run -p ukai-docgen
 
 gen-docs-check:
     cargo run -p makima-docgen -- --check
+    cargo run -p ukai-docgen -- --check
 
 machete:
     cargo-machete
@@ -85,8 +105,8 @@ machete:
 bench *ARGS:
     cargo bench -p makima-lua {{ARGS}}
 
-# Full CI check (`test` covers `gen-docs-check` through makima-docgen's `committed_docs_match_sources`,
+# Full CI check (`test` covers `gen-docs-check` through `committed_docs_match_sources`,
 # and what `lint` does after clippy)
 # `test` builds the web client and ukai-core.wasm first, and CONTRIBUTING.md says what that needs.
 # The tests of the web client need an installed Chromium or Chrome, and fail without one.
-ci: fmt-check clippy pylint web-test test test-socket machete
+ci: fmt-check clippy plain-lint pylint web-test test test-socket machete

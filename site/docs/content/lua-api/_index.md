@@ -6135,33 +6135,6 @@ local _, err = makima.session.set_title({ id = id, title = "refactor" })
 
 ---
 
-### `makima.session.hand_over()` {#makima-session-hand_over}
-
-```lua
-makima.session.hand_over({opts?})
-```
-
-Closes the session here and has the ukai daemon of this machine open it, so
-that it goes on when makima exits. The tab shows it there. That happens once
-nothing runs in it: no turn, tool call, background job, open question or
-subagent. Until then the session's `daemon` view is "pending". Called again
-meanwhile, it calls the handover off. A notice tells how it went.
-
-**Parameters:**
-
-- `{opts?}` (`table?`) `stops_jobs` (boolean?) ends the background jobs instead of waiting for them, and calls nothing off.
-
-**Returns:** (`boolean|nil`, `string|nil`) `true` once it is under way or called off, or nil and an error, for example when the daemon has the session already.
-
-**Example:**
-
-```lua
-local ok, err = makima.session.hand_over()
-local ok, err = makima.session.hand_over({ stops_jobs = true })
-```
-
----
-
 ### `makima.session.set_default_thinking()` {#makima-session-set_default_thinking}
 
 ```lua
@@ -6235,6 +6208,33 @@ skip announcing a save that will never happen.
 
 ```lua
 if makima.session.saves_defaults() then makima.notify("saving...") end
+```
+
+---
+
+### `makima.session.hand_over()` {#makima-session-hand_over}
+
+```lua
+makima.session.hand_over({opts?})
+```
+
+Closes the session here and has the ukai daemon of this machine open it, so
+that it goes on when makima exits. The tab shows it there. That happens once
+nothing runs in it: no turn, tool call, background job, open question or
+subagent. Until then the session's `daemon` view is "pending". Called again
+meanwhile, it calls the handover off. A notice tells how it went.
+
+**Parameters:**
+
+- `{opts?}` (`table?`) `stops_jobs` (boolean?) ends the background jobs instead of waiting for them, and calls nothing off.
+
+**Returns:** (`boolean|nil`, `string|nil`) `true` once it is under way or called off, or nil and an error, for example when the daemon has the session already.
+
+**Example:**
+
+```lua
+local ok, err = makima.session.hand_over()
+local ok, err = makima.session.hand_over({ stops_jobs = true })
 ```
 
 

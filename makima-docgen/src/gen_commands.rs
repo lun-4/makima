@@ -1,4 +1,5 @@
 use makima_commands::{BUILTIN_COMMANDS, CommandArguments, TargetCapabilities};
+use makima_docgen::doc_line;
 
 use crate::lua_util;
 
