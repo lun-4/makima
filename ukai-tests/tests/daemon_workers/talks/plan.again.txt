@@ -5,6 +5,6 @@ done    write  ~/.local/state/makima/plans/a-plan.md (17 bytes)
         1 # First the tests
         slow  it is written
         you  Implement the approved plan below, captured from
-        ~/.local/state/makima/plans/a-plan.md. Use this captured content
+        ~/.local/state/makima/plans/a-plan.md.
         First the tests
         slow  that is all of it

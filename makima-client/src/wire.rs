@@ -235,6 +235,16 @@ record! {
         pub(crate) content: Vec<Block>,
         pub(crate) display_text: Option<String>,
         pub(crate) kind: Option<String>,
+        /// Of an observation, the turn that it tells of.
+        pub(crate) source = "observation_source": Option<ToldTurn>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ToldTurn {
+        pub(crate) agent = "agent_id": String,
+        pub(crate) turn = "turn_id": String,
     }
 }
 
@@ -265,9 +275,26 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Posted {
         pub(crate) agent: Option<String>,
-        /// The last message when it came.
-        pub(crate) after_message: Option<String>,
+        pub(crate) after_message: Before,
         pub(crate) post: Post,
+    }
+}
+
+/// The last message when something else was saved.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Before {
+    Unknown,
+    Nothing,
+    Message(String),
+}
+
+impl<'json> FromJson<'json> for Before {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        Ok(Option::read(reader)?.map_or(Self::Nothing, Self::Message))
+    }
+
+    fn missing() -> Option<Self> {
+        Some(Self::Unknown)
     }
 }
 
@@ -1087,6 +1114,7 @@ record! {
     pub(crate) struct Delivery {
         pub(crate) kind: String,
         pub(crate) agent = "agent_id": String,
+        pub(crate) turn = "turn_id": Option<String>,
         pub(crate) label: Option<String>,
         pub(crate) text: String,
         /// A list of values.

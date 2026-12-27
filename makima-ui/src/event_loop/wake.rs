@@ -4,16 +4,14 @@ use std::time::Duration;
 
 use crossterm::event::Event;
 use futures_lite::future::or;
-use makima_agent::actor::ActorEvent;
 use makima_agent::calls::RunningCalls;
 use makima_agent::{AgentId, Envelope};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
-    CommandEvent, Configured, Passed, PlanContent, RewindResult, SessionNews, UiAction,
+    CommandEvent, Configured, Passed, PlanContent, RewindResult, SessionNews, ShellNewsParams,
+    UiAction,
 };
 use makima_providers::provider::BoxFuture;
-
-use crate::app::shell::ShellEvent;
 
 use super::handoff::HandoffNews;
 use super::{EventLoop, Opening, SessionOpKind, SessionRuntime, WakeOperation};
@@ -65,8 +63,7 @@ pub(super) enum Wake {
     Line(usize, Passed),
     /// See [`SessionNews::Resumed`].
     Resumed(usize, Box<RunningCalls>),
-    Actor(usize, Box<ActorEvent>),
-    Shell(usize, ShellEvent),
+    Shell(usize, ShellNewsParams),
     /// Something the session shows changed without an event.
     Changed(usize),
     Internal(InternalEvent),
@@ -76,10 +73,9 @@ impl Wake {
     /// The session that something happened in, if it did in one.
     pub(super) fn news_of(&self) -> Option<usize> {
         match self {
-            Self::Agent(index, _)
-            | Self::Command(index, _)
-            | Self::Resumed(index, _)
-            | Self::Actor(index, _) => Some(*index),
+            Self::Agent(index, _) | Self::Command(index, _) | Self::Resumed(index, _) => {
+                Some(*index)
+            }
             _ => None,
         }
     }
@@ -89,8 +85,9 @@ impl Wake {
             SessionNews::Agent(envelope) => Self::Agent(index, envelope),
             SessionNews::Command(event) => Self::Command(index, event),
             // TODO: these go with the typed calls, which only tests of the worker make now.
-            SessionNews::Dropped(_) | SessionNews::Ask(_) => Self::Changed(index),
-            SessionNews::Root(event) => Self::Actor(index, event),
+            SessionNews::Dropped(_) | SessionNews::Ask(_) | SessionNews::Root(_) => {
+                Self::Changed(index)
+            }
             SessionNews::Resumed(running) => Self::Resumed(index, running),
         }
     }
@@ -208,7 +205,7 @@ impl EventLoop<'_> {
                         .handles
                         .events
                         .try_next_shell()
-                        .map(|news| Wake::Shell(i, news.into())),
+                        .map(|news| Wake::Shell(i, news)),
                     TabSource::Changed => {
                         rt.handles.events.take_changed().then_some(Wake::Changed(i))
                     }
@@ -265,7 +262,7 @@ impl EventLoop<'_> {
                         let events = &self.sessions[i].handles.events;
                         Box::pin(async move {
                             match events.next_shell().await {
-                                Some(news) => Wake::Shell(i, news.into()),
+                                Some(news) => Wake::Shell(i, news),
                                 None => pending().await,
                             }
                         })

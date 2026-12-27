@@ -10,6 +10,6 @@ done    write  ~/.local/state/makima/plans/a-plan.md (17 bytes)  1↑ 1↓
         ~/.local/state/makima/plans/a-plan.md
         Ctrl+O to open in editor ($VISUAL / $EDITOR)
         you  Implement the approved plan below, captured from
-        ~/.local/state/makima/plans/a-plan.md. Use this captured content
+        ~/.local/state/makima/plans/a-plan.md.
         First the tests
         slow  that is all of it

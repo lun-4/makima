@@ -26,7 +26,7 @@ const PLANS: &str = "/plans/";
 /// How long something ran is behind that.
 const STOPPED: &str = "cancelled by user after ";
 /// Of the prompt that has a plan in it.
-const CAPTURED: &str = "Use this captured content";
+const CAPTURED: &str = ".md.";
 const CAPTURED_END: &str = " revision of the file.";
 const DOWN: &[u8] = b"\x1b[B";
 const CLEAR_FIELD: &[u8] = b"\x15";

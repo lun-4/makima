@@ -832,7 +832,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
             if consumed {
                 assert_eq!(envelope.subagent.as_ref().unwrap().agent_id, child);
             }
-            event_loop.handle_agent(0, envelope);
+            event_loop.handle_wake(Wake::Agent(0, envelope)).unwrap();
             if consumed {
                 break;
             }

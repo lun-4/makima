@@ -209,7 +209,7 @@ fn a_result_of_a_child_stands_between_the_answers() {
         duration_ms: 0,
         background_calls: Vec::new(),
     };
-    app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
+    app.stand_in_delivers(&ActorEvent::Delivery(DeliveryEvent {
         delivery: Arc::new(ChildDelivery {
             label: Some("a scout".into()),
             result,

@@ -212,6 +212,7 @@ fn test_splash_lifecycle_events() {
     let (handle, probe) = makima_lua::test_support::probed_port();
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle);
+    bind_root(&mut app, parked_root());
 
     let _ = app.tick();
     let ev = probe.try_recv_autocmd();

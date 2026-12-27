@@ -46,7 +46,9 @@ struct Seen {
     header: Option<String>,
     /// As a plugin drew it, for a rich screen.
     drawn_header: Option<Buffer>,
+    /// What it noted when it started, and when it ended.
     annotation: Option<String>,
+    noted: Option<String>,
     /// What it draws while it runs.
     buffer: Followed,
     /// What it prints, if it draws nothing.
@@ -305,7 +307,7 @@ impl Calls {
     ) {
         let seen = self.seen(id);
         seen.has_failed = Some(is_error);
-        seen.annotation = annotation.or(seen.annotation.take());
+        seen.noted = annotation.or(seen.noted.take());
         seen.duration_ms = run.map(|ToolRun { duration_us }| duration_us / US_PER_MS);
     }
 
@@ -725,7 +727,11 @@ fn micros(dollars: &str) -> Option<u64> {
 /// What a call said of itself when it started or was asked for, and when it ended.
 fn annotation(journal: &Journal, call: &str, seen: &Seen) -> Option<String> {
     let of_end = || journal.end(call).and_then(|end| end.annotation.clone());
-    seen.annotation.clone().or_else(of_end)
+    let noted = seen.noted.clone().or_else(of_end);
+    match (&seen.annotation, noted) {
+        (Some(first), Some(noted)) => Some(annotated(first.clone(), Some(&noted))),
+        (first, noted) => first.clone().or(noted),
+    }
 }
 
 fn annotated(header: String, annotation: Option<&str>) -> String {
@@ -920,6 +926,33 @@ mod tests {
         assert_eq!(header, "Run tests · exit 1");
         assert_eq!((state, duration), (ToolState::Failed, Some(1500)));
         assert_eq!(shown, ["a", "b"]);
+    }
+
+    /// Such as how many edits it has, and then of how many lines.
+    #[test_case(true ; "live")]
+    #[test_case(false ; "opened_again")]
+    fn a_call_has_its_notes_in_the_order_they_came(is_live: bool) {
+        let (mut calls, mut journal) = (Calls::new(false, true), journal(&json!({})));
+        let (first, last) = ("2 edits", "3 lines");
+        if is_live {
+            let started =
+                json!({ "type": "tool_start", "id": CALL, "summary": "Edit", "annotation": first });
+            hear(&mut calls, &mut journal, &started);
+            let done =
+                json!({ "type": "tool_done", "id": CALL, "is_error": false, "annotation": last });
+            hear(&mut calls, &mut journal, &done);
+        }
+        let ended = json!({ "op": "ended", "annotation": last });
+        apply(
+            &mut journal,
+            &json!({ "t": "call", "id": CALL, "d": ended }),
+        );
+        if !is_live {
+            let header = json!({ "id": CALL, "text": "Edit", "annotation": first });
+            let headers = json!({ "headers": [header] }).to_string();
+            calls.headed(from_str(&headers).unwrap());
+        }
+        assert_eq!(only(&calls, &journal).0, "Edit · 2 edits · 3 lines");
     }
 
     #[test_case(false ; "while_it_runs")]

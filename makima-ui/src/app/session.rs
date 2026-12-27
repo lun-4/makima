@@ -1,14 +1,13 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use std::{mem, slice};
 
 use crate::call_rows::CallRows;
-use crate::chat::{Chat, KnownCalls, ToolHeadings, history_to_display_with_notes};
+use crate::chat::{Chat, KnownCalls};
+use crate::components::DisplayRole;
 use crate::components::{Action, SessionReplacementKind};
-use crate::components::{DisplayMessage, DisplayRole};
 use crate::repaint::Dirty;
 use makima_agent::actor::HistoryChange;
 use makima_agent::calls::RunningCalls;
@@ -17,16 +16,13 @@ use makima_agent::journal::SessionJournal;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::{AgentId, HistorySnapshot};
 use makima_client::view::SessionPart;
-use makima_domain::id::MakimaId;
 use makima_lua::RestoreBatch;
-use makima_lua::{SessionCalls, ToolHeader, TurnStatus};
+use makima_lua::{SessionCalls, TurnStatus};
 use makima_providers::{Message, ModelId, ModelTier, estimate_message_tokens};
 use makima_storage::session_state::{StoredAgentLifecycle, StoredScopeState};
-use makima_storage::sessions::{ContextEntry, StoredPost};
 
 use makima_providers::ModelSettings;
 
-use super::shell::{is_shell_row, keep_shell_rows};
 use super::{App, Mode, Notice};
 
 #[cfg(test)]
@@ -68,12 +64,7 @@ impl App {
     pub(crate) fn refresh_session_projection(&mut self) -> bool {
         let known = self.state.projection.context_events().len();
         let changed = match &self.session_client {
-            Some(client) => {
-                self.message_labels.release();
-                let changed = client.refresh(&mut self.state.projection);
-                self.message_labels.hold(&self.state.projection);
-                changed
-            }
+            Some(client) => client.refresh(&mut self.state.projection),
             None => self.refresh_from_fixture(),
         };
         if changed {
@@ -93,13 +84,10 @@ impl App {
             .filter_map(|fork| fork["agent"].as_str()?.parse().ok())
             .collect();
         for agent in agents {
-            if self.root_id() == Some(agent) {
-                let history = projection.root_history().cloned().unwrap_or_default();
-                self.show_history(0, &history);
-            } else if let Some(index) = self.agent_chat_index.get(&agent)
-                && let Some(history) = projection.histories.get(&agent)
-            {
-                self.show_history(*index, history);
+            let is_main = self.root_id() == Some(agent);
+            let index = is_main.then_some(0);
+            if let Some(index) = index.or_else(|| self.agent_chat_index.get(&agent).copied()) {
+                self.cut(index);
             }
         }
     }
@@ -161,30 +149,6 @@ impl App {
         }
     }
 
-    fn call_rows<'a>(&'a self, headings: &'a ToolHeadings) -> CallRows<'a> {
-        CallRows {
-            saved: &self.state.projection.calls,
-            running: &self.running,
-            headings,
-        }
-    }
-
-    fn fork_notes(&self, agent: Option<AgentId>) -> HashMap<MakimaId, String> {
-        agent
-            .and_then(|agent| self.state.projection.context_events().entries(agent).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|entry| match entry {
-                ContextEntry::Note { id, note } => Some((id, note.to_owned())),
-                ContextEntry::Message { .. } => None,
-            })
-            .collect()
-    }
-
-    fn root_fork_notes(&self) -> HashMap<MakimaId, String> {
-        self.fork_notes(self.root_id())
-    }
-
     pub(super) fn root_id(&self) -> Option<AgentId> {
         let projection = &self.state.projection;
         let by_session = || projection.id.to_string().parse().ok();
@@ -194,60 +158,30 @@ impl App {
     pub(crate) fn finish_child_rewind(&mut self, id: AgentId, draft: String) {
         self.refresh_session_projection();
         self.show_rewound(self.chat_key(id), draft);
-        let history = self.state.projection.histories.get(&id).cloned();
-        if let (Some(&index), Some(history)) = (self.agent_chat_index.get(&id), history) {
-            self.show_history(index, &history);
+        if let Some(&index) = self.agent_chat_index.get(&id) {
+            self.cut(index);
         }
     }
 
     pub(crate) fn finish_root_rewind(&mut self, draft: String) {
         self.refresh_session_projection();
         self.queue.unfocus_root();
-        let history = self
-            .state
-            .projection
-            .root_history()
-            .cloned()
-            .unwrap_or_default();
-        self.show_history(0, &history);
+        self.cut(0);
         self.show_rewound(None, draft);
     }
 
-    /// Redraws the chat at {index} from {history} and the calls that run.
-    pub(super) fn show_history(&mut self, index: usize, history: &HistorySnapshot) {
+    /// The end of the chat at {index} goes. What only the chat knew of it goes too.
+    pub(super) fn cut(&mut self, index: usize) {
         self.chats[index].retry_info = None;
-        if self.chats[index].has_items() {
-            return self.chats[index].clear_own_rows();
-        }
-        let child = self.chats[index].agent_id.filter(|_| index != 0);
-        let notes = match child {
-            Some(_) => self.fork_notes(child),
-            None => self.root_fork_notes(),
-        };
-        let headers = self.headings(&history.messages);
-        let (display, bodies) = history_to_display_with_notes(
-            &history.messages,
-            self.call_rows(&headers),
-            &posts_for(&self.state.projection.posts, child),
-            (&history.ids, &notes),
-        );
-        let display = keep_shell_rows(self.chats[index].messages(), display);
-        self.chats[index].load_messages(display);
-        self.request_bodies(index, bodies, None);
+        self.chats[index].clear_own_rows();
     }
 
     pub(crate) fn restore_display(&mut self) {
-        self.draw_chats(&HashMap::new(), None, HashMap::new());
+        self.draw_chats(HashMap::new());
     }
 
-    /// Draws every chat from the projection. {shown} is what the chats of the
-    /// agents showed until now, and {unsaved} what the root agent said last.
-    fn draw_chats(
-        &mut self,
-        shown: &HashMap<AgentId, Vec<DisplayMessage>>,
-        unsaved: Option<&Message>,
-        mut followed: HashMap<AgentId, Chat>,
-    ) {
+    /// Makes a chat for every agent of the projection. {followed} are those that were there until now.
+    fn draw_chats(&mut self, mut followed: HashMap<AgentId, Chat>) {
         self.refresh_session_projection();
         self.restoring = Arc::new(AtomicBool::new(true));
         let batch = RestoreBatch::new(Arc::clone(&self.restoring));
@@ -338,50 +272,14 @@ impl App {
         }
 
         let projection = self.session_projection();
-        let posts = &projection.posts;
-        let rows_of = |chat: &Chat| chat.agent_id.and_then(|agent| shown.get(&agent));
-        let (saved, ids) = history_display_parts(projection.root_history());
-        if self.chats[0].has_items() {
-            self.chats[0].clear_own_rows();
-            self.know_all_calls(0, saved, &batch);
-        } else {
-            let notes = self.root_fork_notes();
-            let messages: Cow<'_, [Message]> = match unsaved {
-                Some(message) => [saved, slice::from_ref(message)].concat().into(),
-                None => saved.into(),
-            };
-            let headers = self.headings(&messages);
-            let (display, bodies) = history_to_display_with_notes(
-                &messages,
-                self.call_rows(&headers),
-                &posts_for(posts, None),
-                (ids, &notes),
-            );
-            let rows = rows_of(&self.chats[0]).map_or(&[][..], Vec::as_slice);
-            self.chats[0].load_messages(keep_shell_rows(rows, display));
-            self.request_bodies(0, bodies, Some(&batch));
-        }
+        self.chats[0].clear_own_rows();
+        self.know_all_calls(0, messages_of(projection.root_history()), &batch);
 
         for index in 1..self.chats.len() {
             let history = self.chats[index]
                 .agent_id
                 .and_then(|id| projection.histories.get(&id));
-            let (messages, ids) = history_display_parts(history);
-            if self.chats[index].has_items() {
-                self.know_all_calls(index, messages, &batch);
-            } else {
-                let notes = self.fork_notes(self.chats[index].agent_id);
-                let headers = self.headings(messages);
-                let (display, bodies) = history_to_display_with_notes(
-                    messages,
-                    self.call_rows(&headers),
-                    &posts_for(posts, self.chats[index].agent_id),
-                    (ids, &notes),
-                );
-                let rows = rows_of(&self.chats[index]).map_or(&[][..], Vec::as_slice);
-                self.chats[index].load_messages(keep_shell_rows(rows, display));
-                self.request_bodies(index, bodies, Some(&batch));
-            }
+            self.know_all_calls(index, messages_of(history), &batch);
             let agent = self.chats[index].agent_id;
             let runs = agent
                 .and_then(|agent| self.queue.input(agent))
@@ -407,22 +305,17 @@ impl App {
 
     fn know_all_calls(&mut self, index: usize, messages: &[Message], batch: &Arc<RestoreBatch>) {
         let projection = self.session_projection();
-        let headings = ToolHeadings::default();
         let rows = CallRows {
             saved: &projection.calls,
             running: &self.running,
-            headings: &headings,
         };
         self.chats[index].know_all_calls(&KnownCalls::of(rows, messages), batch);
     }
 
     /// The conversation of a new chat, as far as it is here already.
     pub(super) fn give_items_to(&mut self, index: usize) {
-        if self.queue.outbox.is_some() {
-            self.chats[index].follow_items();
-            let dirty = self.go_on_in(index);
-            self.pending_dirty |= dirty;
-        }
+        let dirty = self.go_on_in(index);
+        self.pending_dirty |= dirty;
     }
 
     /// Goes on with the conversations of the agents, as far as they have a chat.
@@ -442,7 +335,7 @@ impl App {
         let Some(outbox) = self.queue.outbox.as_mut() else {
             return Dirty::NO;
         };
-        if !chat.has_items() || is_nameless {
+        if is_nameless {
             return Dirty::NO;
         }
         let parts = outbox.items_for(agent);
@@ -478,48 +371,12 @@ impl App {
             Some(agent) => projection.histories.get(&agent),
             None => projection.root_history(),
         };
-        let headings = ToolHeadings::default();
         let rows = CallRows {
             saved: &projection.calls,
             running: &self.running,
-            headings: &headings,
         };
-        let known = KnownCalls::of(rows, history_display_parts(history).0);
+        let known = KnownCalls::of(rows, messages_of(history));
         self.chats[index].show_items(part, Some(&known), was_saved);
-    }
-
-    pub(crate) fn know_tool_headers(&mut self, headers: Vec<ToolHeader>) {
-        self.tool_headers.extend(headers);
-    }
-
-    /// How the calls in {messages} are headed. Calls the client has not seen
-    /// yet are asked for. When the worker is busy, they go by their names until
-    /// it answers.
-    fn headings(&mut self, messages: &[Message]) -> ToolHeadings {
-        let mut known = self.tool_headers.clone();
-        let unknown = known.missing(messages, &self.state.projection.calls);
-        if unknown.is_empty() || self.session_client.is_none() {
-            return known;
-        }
-        let headed = |app: &mut Self, headers: Result<Vec<ToolHeader>, String>| match headers {
-            Ok(headers) => {
-                app.know_tool_headers(headers);
-                app.redraw_session();
-            }
-            Err(error) => tracing::warn!(%error, "tool calls are headed by their names"),
-        };
-        match self.ask_soon(|calls| calls.tool_headers(Some(unknown)), headed) {
-            Some((Ok(headers), _)) => known.extend(headers),
-            Some((refused, headed)) => headed(self, refused),
-            None => {}
-        }
-        known
-    }
-
-    fn request_bodies(&self, chat: usize, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
-        if !self.lua_event_handle.is_disconnected() {
-            self.chats[chat].request_bodies(calls, batch);
-        }
     }
 
     pub(crate) fn restore_resumed_session(&mut self) {
@@ -550,35 +407,15 @@ impl App {
     /// Draws every chat again from the projection, after events were missed.
     /// What the user types and looks at stays.
     pub(crate) fn redraw_session(&mut self) {
-        self.redraw_session_with(None);
-    }
-
-    /// {unsaved} is what the root agent said last, if the projection does not have it.
-    pub(super) fn redraw_session_with(&mut self, unsaved: Option<&Message>) {
         let in_front = self.chats[self.active_chat].agent_id;
-        let shown = self
-            .chats
-            .iter_mut()
-            .filter_map(|chat| {
-                // What streamed in so far would come once more after what is drawn.
-                chat.flush();
-                let has_shell_rows = chat.messages().iter().any(is_shell_row);
-                Some((
-                    chat.agent_id.filter(|_| has_shell_rows)?,
-                    chat.messages().to_vec(),
-                ))
-            })
-            .collect();
-        let followed = self
-            .chats
-            .drain(1..)
-            .filter(Chat::has_items)
+        let followed = self.chats.drain(1..);
+        let followed = followed
             .filter_map(|chat| Some((chat.agent_id?, chat)))
             .collect();
         self.chat_index.clear();
         self.agent_chat_index.clear();
         self.active_chat = 0;
-        self.draw_chats(&shown, unsaved, followed);
+        self.draw_chats(followed);
         self.active_chat = in_front
             .and_then(|agent| self.agent_chat_index.get(&agent).copied())
             .unwrap_or_default();
@@ -610,46 +447,15 @@ impl App {
             .saturating_sub(previous_tokens)
             .saturating_add(estimate_message_tokens(&change.messages, limits));
         self.refresh_session_projection();
-        let projection = self.session_projection();
-        let ids = projection
-            .histories
-            .get(&change.agent_id)
-            .filter(|history| *history.messages == *change.messages)
-            .map_or(&[][..], |history| history.ids.as_slice());
-        let headers = self.headings(&change.messages);
-        let (display, bodies) = history_to_display_with_notes(
-            &change.messages,
-            CallRows {
-                saved: &projection.calls,
-                running: &self.running,
-                headings: &headers,
-            },
-            &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
-            (ids, &HashMap::new()),
-        );
         self.chats[index].context_size = context_size;
         #[cfg(test)]
         self.stand_in_rewrites(change.agent_id, &change.messages);
-        if self.chats[index].has_items() {
-            self.chats[index].clear_own_rows();
-        } else {
-            self.chats[index].load_messages(display);
-            self.request_bodies(index, bodies, None);
-        }
+        self.chats[index].clear_own_rows();
     }
 }
 
-fn history_display_parts(
-    history: Option<&HistorySnapshot>,
-) -> (&[makima_providers::Message], &[MakimaId]) {
-    history.map_or((&[], &[]), |history| (&history.messages, &history.ids))
-}
-
-fn posts_for(posts: &[StoredPost], agent: Option<AgentId>) -> Vec<&StoredPost> {
-    posts
-        .iter()
-        .filter(|stored| stored.agent == agent)
-        .collect()
+fn messages_of(history: Option<&HistorySnapshot>) -> &[Message] {
+    history.map_or(&[], |history| &history.messages)
 }
 
 #[cfg(test)]

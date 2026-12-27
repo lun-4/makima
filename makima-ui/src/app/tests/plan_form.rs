@@ -1215,14 +1215,9 @@ fn thinking_actions_affect_only_focused_chat(builtin: bool) {
         app.lua_event_handle.clone(),
         Arc::clone(&app.theme_provider),
     );
-    let messages = || {
-        vec![DisplayMessage::new(
-            DisplayRole::Thinking,
-            THINKING_TEXT.into(),
-        )]
-    };
-    app.main_chat().load_messages(messages());
-    other.load_messages(messages());
+    let thinking = || DisplayMessage::new(DisplayRole::Thinking, THINKING_TEXT.into());
+    app.main_chat().push(thinking());
+    other.push(thinking());
     app.chats.push(other);
     app.active_chat = 1;
 
@@ -2341,7 +2336,7 @@ fn shell_output_renders_in_original_agent_after_focus_switch() {
     while app.chats[1].in_progress_count() > 0 || !app.shell.active_ids().is_empty() {
         assert!(Instant::now() < deadline, "the command goes on");
         while let Some(news) = app.queue.session().and_then(SessionClient::try_next_shell) {
-            app.handle_shell_event(news.into());
+            app.shell.hears(&news);
         }
         app.hear_lines();
         std::thread::yield_now();

@@ -66,13 +66,8 @@ impl UiSink for Tab<'_, '_> {
                 };
                 event_loop.sessions[named.unwrap_or(idx)].app.notify(notice);
             }
-            UiAction::MessageLabelChanged(label) => {
-                let worker = event_loop.sessions[idx].ctx.worker.clone();
-                let tabs = event_loop.sessions.iter_mut();
-                for tab in tabs.filter(|tab| tab.ctx.worker.is_same(&worker)) {
-                    tab.app.message_labels.invalidate(label);
-                }
-            }
+            // The session hears of it itself.
+            UiAction::MessageLabelChanged(_) => {}
             UiAction::SetWindowTitle(title) => {
                 if idx == event_loop.focused {
                     name_window(&title);

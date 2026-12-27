@@ -35,7 +35,7 @@ pub use self::rewind::REWIND_WARNING;
 #[cfg(test)]
 use crate::AppSession;
 use crate::chat::Chat;
-use crate::chat::{CANCELLED_TEXT, ChatEventResult, ERROR_TEXT, ToolHeadings};
+use crate::chat::{CANCELLED_TEXT, ChatEventResult, ERROR_TEXT};
 use crate::click::{ClickTarget, CompletionGrid, HitRegistry, PickerId, ScrollOwner, Surface};
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::command_runtime::CommandRuntime;
@@ -56,7 +56,6 @@ use crate::components::lua_float::FloatManager;
 use crate::components::lua_picker::{LuaPicker, LuaPickerAction};
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::menu::{Menu, MenuAction, MenuItem, MenuKind};
-use crate::components::messages::labels::MessageLabels;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::permission_prompt::{Asker, PermissionPrompt};
 use crate::components::picker::Picker;
@@ -91,8 +90,7 @@ use makima_agent::plan_state;
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentMode, CompactionStatus, Envelope,
-    HistorySnapshot, ImageSource, Post, RetryInfo, SharedBuf, SubagentInfo, ToolDoneEvent,
-    TurnCancellationReason,
+    ImageSource, RetryInfo, SharedBuf, SubagentInfo, ToolDoneEvent, TurnCancellationReason,
 };
 use makima_client::Drafts;
 use makima_commands::{CommandError, SlashClass, classify_input};
@@ -418,8 +416,6 @@ pub struct App {
     pub(crate) run_id: u64,
     /// The root runs already, and its next event says which run that is.
     joining: bool,
-    /// The beginning of the message that streams in was missed. It comes behind this many others.
-    partly_seen: Option<usize>,
     /// The model the in-flight turn started on. A turn captures its provider
     /// when it starts, so a model changed part-way through applies to the next
     /// turn; this is what lets the chat's view say so instead of naming a
@@ -472,7 +468,6 @@ pub struct App {
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
     fixture: tests::Fixture,
-    pub(crate) message_labels: MessageLabels,
     pub(crate) phase: Phase,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
@@ -488,8 +483,6 @@ pub struct App {
     toasts: Watch<ToastSnapshot>,
     shared_toasts: SharedToasts,
     pub(crate) body_sink: Option<BodySink>,
-    /// How the finished calls of the transcripts are headed.
-    tool_headers: ToolHeadings,
     running: RunningCalls,
     pub(super) restoring: Arc<AtomicBool>,
     /// The first live event for a restored chat reopens it.
@@ -512,36 +505,6 @@ pub fn pasted_lines(text: &str) -> String {
 }
 
 impl App {
-    pub(crate) fn handle_actor_event(&mut self, event: makima_agent::actor::ActorEvent) {
-        #[cfg(test)]
-        self.stand_in_delivers(&event);
-        let makima_agent::actor::ActorEvent::Delivery(event) = event else {
-            return;
-        };
-        if !matches!(
-            event.status,
-            makima_agent::actor::DeliveryStatus::Executed { .. }
-        ) {
-            return;
-        }
-        let delivery = event.delivery;
-        let source = delivery.label.as_deref().map_or_else(
-            || delivery.result.outcome.agent_id().to_string(),
-            str::to_owned,
-        );
-        let notice = crate::chat::format_child_result_notice(
-            &source,
-            &delivery.result.text,
-            &delivery.result.output,
-            Some(delivery.result.outcome.agent_id()),
-        );
-        // The agent read the result after its last answer, which is complete.
-        if !self.chats[0].has_items() {
-            self.chats[0].flush();
-            self.chats[0].push(notice);
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         shown: Arc<ShownConfig>,
@@ -642,7 +605,6 @@ impl App {
             late: late::LateAnswers::default(),
             run_id: 0,
             joining: false,
-            partly_seen: None,
             run_model: None,
             run_context_window: None,
             zones: ZoneRegistry::new(),
@@ -673,7 +635,6 @@ impl App {
             trust_grant: None,
             #[cfg(test)]
             fixture: tests::Fixture::new(command_runtime),
-            message_labels: MessageLabels::new(lua_event_handle.clone()),
             phase: Phase::default(),
             shell: shell::ShellState::default(),
             ui_config,
@@ -688,7 +649,6 @@ impl App {
             shared_toasts: SharedToasts::default(),
             toast_reader,
             body_sink: None,
-            tool_headers: ToolHeadings::default(),
             running: RunningCalls::default(),
             restoring: Arc::new(AtomicBool::new(false)),
             observed_live_agents: HashSet::new(),
@@ -3049,7 +3009,6 @@ impl App {
 
     /// Shows that the work of the agent on screen was cut. {fence} is the last presentation of it.
     fn stopped(&mut self, fence: u64) {
-        self.active_chat().flush();
         self.active_chat().cancel_in_progress();
         self.active_chat().retry_info = None;
         self.queue.unfocus();
@@ -3067,13 +3026,11 @@ impl App {
         self.status = Status::Idle;
     }
 
-    /// Shows {history} once a turn dropped the end of what the chat shows, or
-    /// got it back.
-    fn rewind_chat(&mut self, index: usize, history: &HistorySnapshot, context_size: u32) {
+    /// A turn dropped the end of what the chat shows, or got it back.
+    fn rewind_chat(&mut self, index: usize, context_size: u32) {
         self.refresh_session_projection();
-        self.chats[index].drop_stream();
         self.chats[index].context_size = context_size;
-        self.show_history(index, history);
+        self.cut(index);
     }
 
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {
@@ -3105,40 +3062,11 @@ impl App {
         };
         let runs = input.status != TurnStatus::Idle;
         self.joining = runs;
-        let known = self.state.projection.root_history();
-        self.partly_seen = runs.then(|| known.map_or(0, |history| history.messages.len()));
         if runs {
             self.status = Status::Streaming;
         } else if self.status == Status::Streaming {
             self.status = Status::Idle;
         }
-    }
-
-    /// Draws all of {message}, which is complete now, if only a part of it was seen. The agent
-    /// tells that it is complete before it saves it, so the projection may not have it yet.
-    pub(crate) fn complete_partly_seen(&mut self, message: &Message) {
-        let Some(before) = self.partly_seen.take() else {
-            return;
-        };
-        // The session knows what it missed.
-        if self.chats[0].has_items() {
-            return;
-        }
-        self.refresh_session_projection();
-        let saved = self.state.projection.root_history();
-        let mut saved = saved.iter().flat_map(|history| &*history.messages);
-        // A compaction may have left fewer.
-        let is_saved = match saved.clone().count() < before {
-            true => saved.any(|saved| saved.content == message.content),
-            false => saved
-                .skip(before)
-                .any(|saved| saved.content == message.content),
-        };
-        self.redraw_session_with((!is_saved).then_some(message));
-    }
-
-    pub(crate) fn is_partly_seen(&self) -> bool {
-        self.partly_seen.is_some()
     }
 
     fn chat_for_event(&mut self, envelope: &Envelope) -> usize {
@@ -3206,8 +3134,12 @@ impl App {
             return vec![];
         }
         // Posts belong to no run, so the stale-run filter below must not see them.
-        if let AgentEvent::Post(post) = envelope.event {
-            self.display_post(envelope.subagent.as_ref(), &post);
+        if let AgentEvent::Post(_) = envelope.event {
+            let subagent = envelope.subagent.as_ref();
+            let is_known = |it: &&SubagentInfo| self.agent_chat_index.contains_key(&it.agent_id);
+            if let Some(subagent) = subagent.filter(|it| !is_known(it)) {
+                self.resolve_or_create_chat(subagent);
+            }
             return vec![];
         }
         if let AgentEvent::ToolMoved {
@@ -3252,13 +3184,10 @@ impl App {
                 add_cost(&mut self.chats[0].cost, *cost);
             }
             // The cancel came after the cut, so the saved session has it.
-            if let AgentEvent::HistoryRewound {
-                history,
-                context_size,
-            } = &envelope.event
+            if let AgentEvent::HistoryRewound { context_size, .. } = &envelope.event
                 && self.status == Status::Idle
             {
-                self.rewind_chat(0, history, *context_size);
+                self.rewind_chat(0, *context_size);
                 self.main_chat().show_cancel_notice(CANCELLED_TEXT);
             }
             // A snapshot dropped here degrades the tool body to llm_output.
@@ -3273,18 +3202,6 @@ impl App {
                     current_run_id = self.run_id,
                     "tool render event dropped: stale presentation"
                 );
-            }
-            // The history keeps the input a cancelled run had taken, so the
-            // chat shows it too.
-            if let AgentEvent::QueueItemConsumed {
-                text,
-                images,
-                already_displayed: false,
-                ..
-            } = envelope.event
-                && presentation.is_some_and(|run_id| self.queue.was_cancelled(run_id))
-            {
-                self.main_chat().show_cancelled_input(text, images);
             }
             return vec![];
         }
@@ -3349,13 +3266,12 @@ impl App {
             let chat_idx = self.resolve_or_create_chat(subagent);
             self.chats[chat_idx].retry_info = None;
             match outcome {
-                makima_agent::TurnOutcome::Completed { .. } => {
-                    self.chats[chat_idx].finish();
-                }
-                makima_agent::TurnOutcome::Cancelled {
+                // The conversation says that the user stopped it.
+                makima_agent::TurnOutcome::Completed { .. }
+                | makima_agent::TurnOutcome::Cancelled {
                     reason: TurnCancellationReason::User,
                     ..
-                } => self.chats[chat_idx].mark_stopped(),
+                } => self.chats[chat_idx].finish(),
                 makima_agent::TurnOutcome::Cancelled { .. } => {
                     self.chats[chat_idx].mark_finished(DisplayRole::Error, CANCELLED_TEXT);
                 }
@@ -3384,11 +3300,6 @@ impl App {
             self.sync_task_picker();
             return vec![];
         }
-
-        let subagent_id = envelope
-            .subagent
-            .as_ref()
-            .map(|s| s.parent_tool_use_id.clone());
 
         let chat_idx = match envelope.subagent {
             Some(ref subagent) => self.resolve_or_create_chat(subagent),
@@ -3443,7 +3354,6 @@ impl App {
             delay_ms,
         } = envelope.event
         {
-            self.chats[chat_idx].stream_reset();
             self.chats[chat_idx].retry_info = Some(RetryInfo::new(
                 attempt,
                 message,
@@ -3452,12 +3362,8 @@ impl App {
             return vec![];
         }
 
-        if let AgentEvent::HistoryRewound {
-            history,
-            context_size,
-        } = &envelope.event
-        {
-            self.rewind_chat(chat_idx, history, *context_size);
+        if let AgentEvent::HistoryRewound { context_size, .. } = &envelope.event {
+            self.rewind_chat(chat_idx, *context_size);
             return vec![];
         }
 
@@ -3467,13 +3373,6 @@ impl App {
             add_cost(&mut self.chats[chat_idx].cost, tc.cost);
             let ctx_size = tc.context_size.unwrap_or_else(|| tc.usage.context_tokens());
             self.chats[chat_idx].context_size = ctx_size;
-            self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
-            if let Some(tool_id) = &subagent_id {
-                let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
-                if let Some(chat) = self.chat_with_call(tool_id) {
-                    chat.set_tool_turn_usage(tool_id, formatted);
-                }
-            }
         }
 
         if let AgentEvent::CompactionDone {
@@ -3497,19 +3396,12 @@ impl App {
         let turn = envelope.identity.and_then(|work| work.turn_id());
         let result = self.chats[chat_idx].handle_event(envelope.event, plan_path);
 
-        if let ChatEventResult::QueueItemConsumed {
-            text,
-            images,
-            mcp_startup_notice,
-            already_displayed,
-        } = result
-        {
-            let notice = mcp_startup_notice.map(|count| format!("{count} {MCP_SERVERS_NOT_READY}"));
-            if !already_displayed {
-                self.chats[chat_idx].show_user_message_with_notice(text, images, notice);
-            } else if let Some(notice) = notice {
+        if let ChatEventResult::QueueItemConsumed { mcp_startup_notice } = result {
+            if let Some(count) = mcp_startup_notice {
+                let notice = format!("{count} {MCP_SERVERS_NOT_READY}");
                 self.chats[chat_idx].annotate_last_user_message(notice);
             }
+            self.chats[chat_idx].enable_auto_scroll();
             if chat_idx == 0 {
                 self.status = Status::Streaming;
             }
@@ -3701,16 +3593,6 @@ impl App {
         active
     }
 
-    fn display_post(&mut self, subagent: Option<&SubagentInfo>, post: &Post) {
-        let chat_idx = subagent.map_or(0, |subagent| {
-            self.agent_chat_index
-                .get(&subagent.agent_id)
-                .copied()
-                .unwrap_or_else(|| self.resolve_or_create_chat(subagent))
-        });
-        self.chats[chat_idx].push_post(post);
-    }
-
     /// The chat that draws the call {id}, which any agent can have made.
     fn chat_with_call(&mut self, id: &str) -> Option<&mut Chat> {
         self.chats.iter_mut().find(|chat| chat.has_tool(id))
@@ -3747,12 +3629,6 @@ impl App {
         self.chat_index.entry(id.clone()).or_insert(idx);
         self.agent_chat_index.insert(subagent.agent_id, idx);
         self.observed_live_agents.insert(subagent.agent_id);
-        if let Some(chat) = self.chat_with_call(id) {
-            chat.update_tool_summary(id, &name);
-            if let Some(model) = &subagent.model {
-                chat.update_tool_model(id, &model.to_string());
-            }
-        }
         let mut chat = Chat::new(
             name,
             self.ui_config.clone(),
@@ -4333,7 +4209,7 @@ impl App {
             | self.tick_file_completion()
             | self.command_palette.tick(self.model_picker.recents());
         dirty |= self.tick_chats();
-        dirty |= self.sync_message_labels();
+        dirty |= Dirty::from(self.refresh_session_projection());
         while let Some(shown) = self.chats[0].take_splash_event() {
             // The autocmd is fire-and-forget; repainting is the frame pull's
             // job (which already reports dirty), so the event itself owes none.
@@ -4371,20 +4247,6 @@ impl App {
             }
             chat.tick()
         }))
-    }
-
-    fn sync_message_labels(&mut self) -> Dirty {
-        let arrived = self.message_labels.poll();
-        let refreshed = self.refresh_session_projection();
-        self.message_labels.observe(&self.state.projection);
-        let root = self.state.projection.root_agent_id();
-        let labels = &mut self.message_labels;
-        Dirty::from(arrived || refreshed)
-            | Dirty::any(
-                self.chats
-                    .iter_mut()
-                    .map(|chat| chat.sync_labels(root, labels)),
-            )
     }
 
     fn tick_file_picker(&mut self) -> Dirty {
@@ -4439,7 +4301,6 @@ impl App {
             self.file_completion.cadence(),
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
-            Cadence::when(self.message_labels.is_pending(), Cadence::PENDING),
             Cadence::when(self.input_box.awaits_files(), Cadence::PENDING),
             // Wake precisely at the 2s idle mark to promote a queued demand,
             // unless its head waits for the user rather than the clock.
@@ -4617,7 +4478,6 @@ impl App {
 }
 
 fn say_in(chat: &mut Chat, text: &str) {
-    chat.flush();
     chat.push(DisplayMessage::new(DisplayRole::Error, text.to_owned()));
 }
 

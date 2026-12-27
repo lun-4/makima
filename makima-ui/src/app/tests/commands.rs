@@ -42,13 +42,13 @@ fn typed_completion_notices_render_once_and_skip_withdrawn(
             background_calls: Vec::new(),
         },
     });
-    app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
+    app.stand_in_delivers(&ActorEvent::Delivery(DeliveryEvent {
         delivery: Arc::clone(&delivery),
         status: DeliveryStatus::Discarded(makima_agent::TurnCancellationReason::User),
     }));
     assert_eq!(app.main_chat().message_count(), 0);
     let agent_id = delivery.result.outcome.agent_id();
-    app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
+    app.stand_in_delivers(&ActorEvent::Delivery(DeliveryEvent {
         delivery,
         status: DeliveryStatus::Executed {
             parent_turn_id: TurnId::generate(),
@@ -99,7 +99,7 @@ fn completion_notice_navigates_to_child(
         let index = app.resolve_or_create_chat(&info);
         let text = format!("{}{TAIL}", "界".repeat(COMPLETION_PREVIEW_CHARS + 1));
         app.chats[index].push(DisplayMessage::new(DisplayRole::Assistant, text.clone()));
-        app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
+        app.stand_in_delivers(&ActorEvent::Delivery(DeliveryEvent {
             delivery: Arc::new(ChildDelivery {
                 label: Some(LABEL.into()),
                 result: TurnResult {

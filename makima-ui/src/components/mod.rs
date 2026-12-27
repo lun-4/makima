@@ -45,7 +45,6 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::message_labels::ConfigSeq;
 use makima_agent::{AgentId, BufferSnapshot, PostLevel, SharedBuf, ToolInput, ToolOutput};
 use makima_domain::calls::ChildCalls;
 use makima_domain::id::MakimaId;
@@ -253,19 +252,6 @@ pub enum ToolStatus {
     Error,
 }
 
-/// Where an assistant or thinking message finds the config its label comes
-/// from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum LabelOrigin {
-    /// Not looked at yet: a reply that streamed in takes the live config.
-    #[default]
-    Unset,
-    /// The history message it renders.
-    Message(MakimaId),
-    /// Fixed when it streamed in; `None` keeps the default label.
-    Config(Option<ConfigSeq>),
-}
-
 #[derive(Debug, Clone)]
 pub struct DisplayMessage {
     pub role: DisplayRole,
@@ -288,8 +274,7 @@ pub struct DisplayMessage {
     pub render_header: Option<BufferSnapshot>,
     pub snapshot_theme_gen: u64,
     pub thinking_collapsed: bool,
-    pub label_origin: LabelOrigin,
-    /// The resolved label prefix; the role's default until it is resolved.
+    /// The prefix that a plugin gave it, or else its role has one.
     pub label: Option<Arc<str>>,
     /// The calls this one made, in the order it made them.
     pub calls: Vec<DisplayMessage>,
@@ -328,7 +313,6 @@ impl DisplayMessage {
             render_header: None,
             snapshot_theme_gen: 0,
             thinking_collapsed: false,
-            label_origin: LabelOrigin::Unset,
             label: None,
             calls: Vec::new(),
             children: None,

@@ -1,4 +1,3 @@
-pub(crate) mod labels;
 mod mark;
 mod render;
 mod rows;
@@ -13,7 +12,6 @@ use self::rows::Row;
 pub(crate) use self::segment::RowName;
 use self::segment::{Anchor, Segment, SegmentCache};
 
-use self::labels::MessageLabels;
 use super::tool_display::{
     RenderCtx, RoleStyle, ToolLines, append_annotation, append_background_hint, append_right_info,
     assistant_style, build_instructions_lines, build_steps_line, build_tool_lines, done_style,
@@ -21,7 +19,7 @@ use super::tool_display::{
     thinking_indicator, thinking_style, truncate_to_header, user_style,
 };
 use super::{
-    AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, LabelOrigin, ToolRole, ToolStatus,
+    AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus,
     code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
@@ -55,8 +53,8 @@ use makima_agent::{
 };
 use makima_lua::SplashLines;
 use makima_lua::{
-    BodySink, LuaPort, MessageLabel, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest,
-    WARM_TOOL_CAP, WinView,
+    BodySink, LuaPort, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest, WARM_TOOL_CAP,
+    WinView,
 };
 
 use ratatui::Frame;
@@ -171,7 +169,6 @@ pub struct MessagesPanel {
     prompt_progress: Option<PromptProgress>,
     /// The (agent, labels version, message count) the labels were last
     /// applied for.
-    label_sync: Option<(AgentId, u64, usize)>,
     /// The row of the latest cancel notice, for the input that the cancelled
     /// run reports only afterwards.
     cancel_notice: Option<usize>,
@@ -252,7 +249,6 @@ impl MessagesPanel {
             last_splash_area: Rect::default(),
             rebake_requested: HashMap::new(),
             prompt_progress: None,
-            label_sync: None,
             cancel_notice: None,
         }
     }
@@ -297,55 +293,6 @@ impl MessagesPanel {
             message.annotation = Some(annotation);
             self.cache.clear();
         }
-    }
-
-    /// Puts {agent}'s labels on its assistant and thinking messages and on
-    /// the streaming reply, asking {labels} for any it has not cached.
-    pub(crate) fn sync_labels(&mut self, agent: AgentId, labels: &mut MessageLabels) -> Dirty {
-        let state = (agent, labels.version(agent), self.messages.len());
-        if self.label_sync == Some(state) {
-            return Dirty::NO;
-        }
-        self.label_sync = Some(state);
-        let live = labels.configs().live(agent);
-        let mut dirty = Dirty::from(
-            self.streaming_thinking
-                .set_prefix(labels.prefix(MessageLabel::Thinking, agent, live))
-                | self.streaming_text.set_prefix(labels.prefix(
-                    MessageLabel::Assistant,
-                    agent,
-                    live,
-                )),
-        );
-        let mut changed = Vec::new();
-        for (index, msg) in self.messages.iter_mut().enumerate() {
-            let label = match msg.role {
-                DisplayRole::Assistant if msg.plan_path.is_none() => MessageLabel::Assistant,
-                DisplayRole::Thinking => MessageLabel::Thinking,
-                _ => continue,
-            };
-            let config = match msg.label_origin {
-                LabelOrigin::Message(id) => labels.configs().message(agent, id),
-                LabelOrigin::Config(config) => config,
-                LabelOrigin::Unset => {
-                    msg.label_origin = LabelOrigin::Config(live);
-                    live
-                }
-            };
-            let prefix = labels.prefix(label, agent, config);
-            let shown = msg
-                .label
-                .replace(Arc::clone(&prefix))
-                .unwrap_or_else(|| labels::default_prefix(label));
-            if shown != prefix {
-                changed.push(index);
-            }
-        }
-        for index in changed {
-            self.redraw(&RowName::Message(index));
-            dirty = Dirty::YES;
-        }
-        dirty
     }
 
     /// Puts {msgs} in place of everything from {from} on. What the user
@@ -460,7 +407,6 @@ impl MessagesPanel {
         self.rebake_requested.clear();
         self.highlight_row = None;
         self.thinking_collapsed = self.default_thinking_collapsed;
-        self.label_sync = None;
         self.cancel_notice = None;
         for msg in &mut self.messages {
             watch_running(msg, &mut self.live_bufs, &mut self.backgrounded_tools);

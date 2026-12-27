@@ -20,9 +20,9 @@ use crate::{
     values::Raw,
     view::{Agent, Milestone},
     wire::{
-        AgentRecord, Block, CallOp, Change as StateChange, Delivery, Happening, JobCall, JobResult,
-        Maybe, Message, ModeName, ModelName, OutputLines, Picture, PlanEntry, Post, Record,
-        Thinking, TurnOutcome, cost_of,
+        AgentRecord, Before, Block, CallOp, Change as StateChange, Delivery, Happening, JobCall,
+        JobResult, Maybe, Message, ModeName, ModelName, OutputLines, Picture, PlanEntry, Post,
+        Record, Thinking, TurnOutcome, cost_of,
     },
 };
 
@@ -209,6 +209,7 @@ struct Moment {
     is_begin: bool,
     /// Only this client has it: a command that the user ran.
     is_own: bool,
+    is_message: bool,
 }
 
 #[derive(Default)]
@@ -234,6 +235,7 @@ impl Conversation {
         let pieces = from..self.pieces.len();
         self.shown.extend(pieces.clone());
         let before = self.last.replace(self.moments.len());
+        let is_message = id.is_some();
         self.known.extend(id.map(|id| (id, self.moments.len())));
         self.moments.push(Moment {
             before,
@@ -241,6 +243,7 @@ impl Conversation {
             is_asked: false,
             is_begin: false,
             is_own: false,
+            is_message,
         });
         let at = self.moments.len() - 1;
         &mut self.moments[at]
@@ -258,15 +261,18 @@ impl Conversation {
         known.filter(|moment| moment.is_asked).count()
     }
 
-    /// As [`Self::add`], but behind the message `id`. A copy of a journal has everything that nobody
+    /// As [`Self::add`], but behind the message that was the last one then. A copy of a journal has everything that nobody
     /// said at its end. Gives how many items stay as they were, if not all.
-    fn add_behind(&mut self, id: Option<&str>, piece: Piece) -> Option<usize> {
-        let target = id.and_then(|id| self.known.get(id).copied());
-        let messages: BTreeSet<usize> = self.known.values().copied().collect();
+    fn add_behind(&mut self, before: &Before, piece: Piece) -> Option<usize> {
+        let target = match before {
+            Before::Unknown => self.last,
+            Before::Nothing => None,
+            Before::Message(id) => self.known.get(id).copied().or(self.last),
+        };
         let mut next = None;
         let mut at = self.last;
-        while let Some(place) = at.filter(|_| target.is_some() && at != target) {
-            if messages.contains(&place) {
+        while let Some(place) = at.filter(|_| at != target) {
+            if self.moments[place].is_message {
                 next = Some(place);
             }
             at = self.moments[place].before;
@@ -302,6 +308,7 @@ impl Conversation {
                 is_asked: false,
                 is_begin: false,
                 is_own: true,
+                is_message: false,
             });
             self.last = Some(self.moments.len() - 1);
         }
@@ -837,8 +844,7 @@ impl Journal {
                     }),
                     false => note(text, level == ERROR_LEVEL),
                 };
-                let after = posted.after_message;
-                let kept = self.of(&agent).add_behind(after.as_deref(), piece);
+                let kept = self.of(&agent).add_behind(&posted.after_message, piece);
                 change.kept.extend(kept.map(|kept| (agent, kept)));
             }
             Record::State { state } => match (state.agent, state.change) {
@@ -1105,7 +1111,11 @@ fn result_of(message: &Message) -> Option<Milestone> {
         return None;
     }
     let told: Delivery = from_str(first_text(message)?.strip_prefix(DELIVERY)?).ok()?;
-    (told.kind == CHILD_RESULT).then(|| Milestone::Result {
+    // One that says to be of another turn than it is saved for is broken.
+    let is_its_own = message.source.as_ref().is_none_or(|source| {
+        source.agent == told.agent && told.turn.as_ref().is_none_or(|turn| *turn == source.turn)
+    });
+    (told.kind == CHILD_RESULT && is_its_own).then(|| Milestone::Result {
         from: told.label.unwrap_or_else(|| told.agent.clone()),
         agent: told.agent,
         text: told.text,
@@ -1289,10 +1299,11 @@ mod tests {
         }
     }
 
-    #[test_case("1", &["user:a", "post", "agent:b", "user:c"] ; "between_messages")]
-    #[test_case("3", &["user:a", "agent:b", "user:c", "post"] ; "at_the_end")]
-    #[test_case("unknown", &["user:a", "agent:b", "user:c", "post"] ; "nobody_knows")]
-    fn a_post_stands_behind_its_message(after: &str, expected: &[&str]) {
+    #[test_case(json!("1"), &["user:a", "post", "agent:b", "user:c"], Some(1) ; "between_messages")]
+    #[test_case(json!("3"), &["user:a", "agent:b", "user:c", "post"], None ; "at_the_end")]
+    #[test_case(json!("unknown"), &["user:a", "agent:b", "user:c", "post"], None ; "nobody_knows")]
+    #[test_case(Value::Null, &["post", "user:a", "agent:b", "user:c"], Some(0) ; "before_all")]
+    fn a_post_stands_behind_its_message(after: Value, expected: &[&str], kept: Option<usize>) {
         let mut journal = with_milestones([
             text("1", "user", "a"),
             text("2", ASSISTANT, "b"),
@@ -1301,7 +1312,7 @@ mod tests {
         let post =
             json!({ "t": "post", "d": { "after_message": after, "post": { "text": "post" } } });
         // A second one for the same message is behind the first.
-        for (count, copies) in [(1, 1), (2, 2)] {
+        for copies in [1, 2] {
             let change = apply(&mut journal, &post);
             let words = words(&journal, ROOT);
             let words = words.iter().map(|word| match word.starts_with("Post") {
@@ -1313,7 +1324,7 @@ mod tests {
                 word => vec![word],
             });
             assert_eq!(words.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
-            let kept = (after == "1").then(|| (ROOT.to_owned(), count));
+            let kept = kept.map(|kept| (ROOT.to_owned(), kept + copies - 1));
             assert_eq!(change.kept, Vec::from_iter(kept));
         }
     }
@@ -1332,6 +1343,25 @@ mod tests {
         let change = apply(&mut journal, &cut);
         assert_eq!(words(&journal, ROOT), expected);
         assert!(change.kept.iter().all(|(_, kept)| *kept <= expected.len()));
+    }
+
+    /// The model read of it with a prompt that is gone. What it heard before of the same command, when
+    /// another client was open, is still there.
+    #[test]
+    fn a_command_stays_with_what_the_model_heard() {
+        const HEARD: &str = "I ran: $ ls\n\nOutput:\na";
+        let mut journal = journal([text("1", "user", HEARD), text("2", "user", "a")]);
+        let id = "shell-1".to_owned();
+        let message = Some(shell_message_start("ls"));
+        journal.run_shell(ROOT, id, "! ls".to_owned(), Raw::default(), message);
+        apply(&mut journal, &text("3", "user", HEARD));
+        apply(&mut journal, &text("4", "user", "b"));
+        let cut =
+            json!({ "t": "compaction", "agent": ROOT, "ids": ["1", "2", "3"], "messages": [] });
+        apply(&mut journal, &cut);
+        let heard = format!("user:{HEARD}");
+        let expected = [&heard, "user:a", "user:! ls", "call:shell-1"];
+        assert_eq!(words(&journal, ROOT), expected);
     }
 
     /// Such a command is in no record, but the message about it is.

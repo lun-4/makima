@@ -11,8 +11,6 @@ use makima_domain::calls::ChildCalls;
 use makima_storage::calls::{CallEnd, CallStart, SavedCall, SavedCalls};
 use serde_json::Value;
 
-use crate::chat::ToolHeadings;
-use crate::components::tool_display::append_annotation;
 use crate::components::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
 
 /// A call as the history has it.
@@ -30,7 +28,6 @@ pub(crate) struct CallRows<'a> {
     pub saved: &'a SavedCalls<ToolOutput>,
     /// They come before the saved ones, which do not know yet how they end.
     pub running: &'a RunningCalls,
-    pub headings: &'a ToolHeadings,
 }
 
 /// How far a call got.
@@ -40,17 +37,13 @@ enum Progress<'a> {
 }
 
 #[cfg(test)]
-static NOTHING_RUNS: LazyLock<(RunningCalls, ToolHeadings)> = LazyLock::new(Default::default);
+static NOTHING_RUNS: LazyLock<RunningCalls> = LazyLock::new(Default::default);
 
 #[cfg(test)]
 impl<'a> CallRows<'a> {
     pub fn finished(saved: &'a SavedCalls<ToolOutput>) -> Self {
-        let (running, headings) = &*NOTHING_RUNS;
-        Self {
-            saved,
-            running,
-            headings,
-        }
+        let running = &*NOTHING_RUNS;
+        Self { saved, running }
     }
 }
 
@@ -117,17 +110,11 @@ impl CallRows<'_> {
             Progress::Running(running) => return running_row(id, running),
             Progress::Ended(end) => end,
         };
-        let heading = self.headings.get(id);
-        let text = match (heading, summary) {
-            (Some(heading), _) => heading.text.clone(),
-            (None, Some(summary)) => summary.lines().next().unwrap_or_default().to_owned(),
-            (None, None) => tool.to_owned(),
+        let text = match summary {
+            Some(summary) => summary.lines().next().unwrap_or_default().to_owned(),
+            None => tool.to_owned(),
         };
-        let mut annotation = heading.and_then(|heading| heading.annotation.clone());
-        let ended = end.annotation.or_else(|| end.output.as_ref()?.annotation());
-        if let Some(ended) = ended {
-            append_annotation(&mut annotation, &ended);
-        }
+        let annotation = end.annotation.or_else(|| end.output.as_ref()?.annotation());
         let status = match end.is_error {
             true => ToolStatus::Error,
             false => ToolStatus::Success,
@@ -207,4 +194,37 @@ pub(crate) fn is_drawn_by_tool(msg: &DisplayMessage) -> bool {
     matches!(&msg.role, DisplayRole::Tool(role) if role.status != ToolStatus::InProgress)
         && msg.tool_raw_input.is_some()
         && msg.tool_output.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RESTORE_OUTPUT: &str = "rendered output";
+
+    fn tool_msg_with_input(tool: &str) -> DisplayMessage {
+        let mut msg = DisplayMessage::new(DisplayRole::User, String::new());
+        msg.role = DisplayRole::Tool(Box::new(ToolRole {
+            id: "t1".into(),
+            status: ToolStatus::Success,
+            name: tool.into(),
+        }));
+        msg.tool_raw_input = Some(Arc::new(serde_json::json!({ "q": tool })));
+        msg.tool_output = Some(Arc::new(ToolOutput::Plain(RESTORE_OUTPUT.into())));
+        msg
+    }
+
+    #[test]
+    fn restore_item_for_returns_none_when_data_missing() {
+        let plain = DisplayMessage::new(DisplayRole::Assistant, "hi".into());
+        assert!(!is_drawn_by_tool(&plain));
+
+        let mut no_input = tool_msg_with_input("bash");
+        no_input.tool_raw_input = None;
+        assert!(!is_drawn_by_tool(&no_input));
+
+        let mut no_output = tool_msg_with_input("bash");
+        no_output.tool_output = None;
+        assert!(!is_drawn_by_tool(&no_output));
+    }
 }

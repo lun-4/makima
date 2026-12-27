@@ -652,7 +652,6 @@ impl<'t> EventLoop<'t> {
             | Wake::Command(index, _)
             | Wake::Line(index, _)
             | Wake::Resumed(index, _)
-            | Wake::Actor(index, _)
             | Wake::Shell(index, _)
             | Wake::Changed(index)
             | Wake::Ui(index, _) => {
@@ -674,8 +673,7 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(i, action) => self.render_in(i, action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
-            Wake::Actor(i, event) => self.sessions[i].app.handle_actor_event(*event),
-            Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
+            Wake::Shell(i, news) => self.sessions[i].app.shell.hears(&news),
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}
             Wake::Command(i, event) => self.handle_command(i, event),
@@ -794,16 +792,7 @@ impl<'t> EventLoop<'t> {
             _ => {}
         }
         let app = &mut self.sessions[idx].app;
-        let completed = match &envelope.event {
-            AgentEvent::TurnComplete(turn) if current && app.is_partly_seen() => {
-                Some(turn.message.clone())
-            }
-            _ => None,
-        };
         let actions = app.update(Msg::Agent(envelope));
-        if let Some(message) = completed {
-            app.complete_partly_seen(&message);
-        }
         self.dispatch(idx, actions);
         if self.sessions[idx].app.take_pending_bell() {
             terminal::ring_bell();

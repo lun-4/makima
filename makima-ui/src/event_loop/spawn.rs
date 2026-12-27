@@ -11,9 +11,8 @@ use makima_domain::{LockExt, ModelId, ModelPolicy};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
     BarReader, CloseReason, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
-    OpenedSession, SessionClient, ToastReader, ToolHeader,
+    OpenedSession, SessionClient, ToastReader,
 };
-use tracing::warn;
 
 use crate::agent::RuntimeChannels;
 #[cfg(test)]
@@ -54,7 +53,6 @@ pub(super) struct TabCtx {
 struct Followed {
     opened: OpenedSession,
     client: SessionClient,
-    headers: Vec<ToolHeader>,
 }
 
 /// What a worker has to tell when it starts.
@@ -190,27 +188,11 @@ impl TabCtx {
     async fn follow(&self, opened: OpenedSession) -> Result<Followed, String> {
         let port = &self.lua_event_handle;
         let client = port.subscribe(opened.session_id.to_string()).await?;
-        let headers = if opened.resumed {
-            let headers = client.carry(client.calls().tool_headers(None)).await;
-            headers
-                .inspect_err(|error| warn!(%error, "tool calls are headed by their names"))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Ok(Followed {
-            opened,
-            client,
-            headers,
-        })
+        Ok(Followed { opened, client })
     }
 
     fn runtime(&self, followed: Followed) -> Result<SessionRuntime> {
-        let Followed {
-            opened,
-            client,
-            headers,
-        } = followed;
+        let Followed { opened, client } = followed;
         let OpenedSession {
             session_id,
             root,
@@ -240,7 +222,6 @@ impl TabCtx {
         )?;
         app.trust_question.clone_from(&self.trust_question);
         app.worker = Arc::clone(&self.worker.state);
-        app.know_tool_headers(headers);
         let handles = RuntimeChannels {
             events: client,
             root,

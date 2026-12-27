@@ -4,7 +4,7 @@ use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
 use super::*;
-use crate::chat::{CANCELLED_TEXT, COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED};
+use crate::chat::{CANCELLED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED};
 use crate::click::{ClickTarget, PickerId, ScrollOwner, Surface};
 use crate::components::file_picker::EMPTY_DIR_MSG;
 use crate::components::keybindings::{KeybindContext, key as kb};
@@ -1697,11 +1697,7 @@ fn end_shell(app: &mut App, far: &FarEnd, id: &str, output: &str) {
         &serde_json::json!({ "type": "done", "output": output, "is_error": false }),
     );
     app.hear_lines();
-    app.handle_shell_event(crate::app::shell::ShellEvent::Done {
-        id: id.to_owned(),
-        output: output.to_owned(),
-        is_error: false,
-    });
+    app.shell.ends(id);
 }
 
 fn assert_owes_one_frame(app: &mut App, arrival: impl FnOnce()) {
@@ -2851,7 +2847,7 @@ impl App {
                 self.fixture.stand_in.is_on = had_stand_in;
             }
             SessionNews::Dropped(prompt) => panic!("nobody sends typed prompts: {prompt:?}"),
-            SessionNews::Root(event) => self.handle_actor_event(*event),
+            SessionNews::Root(event) => self.stand_in_delivers(&event),
             SessionNews::Resumed(running) => self.resume_session(*running),
             SessionNews::Ask(_) => {}
         }
@@ -3082,6 +3078,7 @@ fn alt_m() -> KeyEvent {
 mod at_completion;
 mod bar;
 mod commands;
+mod history;
 mod image_paste;
 mod input_demand;
 mod input_history;

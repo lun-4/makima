@@ -26,7 +26,6 @@ use self::desk::{Desk, Errand, Talks};
 #[cfg(debug_assertions)]
 use self::drawn::Drawn;
 use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
-use super::shell::ShellEvent;
 use super::{App, Msg, Notice};
 use crate::components::Status;
 use crate::components::input::Submission;
@@ -641,7 +640,6 @@ impl App {
     /// Everything that is asked of the worker goes this way from now on.
     pub(crate) fn connect_session(&mut self, client: SessionClient, root: AgentId) {
         self.queue.set_session(client.clone(), root);
-        self.chats[0].follow_items();
         self.follow_lines();
         let dirty = self.follow_conversations();
         self.pending_dirty |= dirty;
@@ -790,18 +788,15 @@ impl App {
                 FieldNews::ShellRuns {
                     id,
                     agent,
-                    command,
-                    is_visible,
+                    command: _,
+                    is_visible: _,
                 } => {
-                    if let Some(agent) = agent_of(&agent) {
-                        self.show_shell_command(agent, id, command, is_visible);
+                    if let Some(chat) = agent_of(&agent).and_then(|agent| self.chat_of(agent)) {
+                        self.chats[chat].settle_sent();
                     }
+                    self.shell.begins(id);
                 }
-                FieldNews::ShellLost { id } => self.handle_shell_event(ShellEvent::Done {
-                    id,
-                    output: LOST_MEANWHILE.to_owned(),
-                    is_error: true,
-                }),
+                FieldNews::ShellLost { id } => self.shell.ends(&id),
             }
         }
     }

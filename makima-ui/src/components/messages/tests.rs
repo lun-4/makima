@@ -2,15 +2,16 @@ mod tree;
 
 use super::*;
 use crate::BUNDLE;
+use crate::components::event_rows::format_child_result_notice;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
 use crate::components::tool_display::CHIP_SEPARATOR;
+use crate::components::tool_display::{chip_prefix, label_prefix};
 use crate::markdown::PAINTED;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
 use makima_agent::EventSender;
 use makima_agent::mcp::MCP_SERVERS_NOT_READY;
-use makima_agent::message_labels::ConfigSeq;
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
 use makima_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry};
@@ -1540,7 +1541,7 @@ fn user_turn_renders_with_lifted_background() {
 fn child_result_uses_distinct_styles_and_separate_action() {
     let agent = AgentId::generate();
     let text = "x".repeat(crate::chat::COMPLETION_PREVIEW_CHARS + 1);
-    let notice = crate::chat::format_child_result_notice("reviewer", &text, &[], Some(agent));
+    let notice = format_child_result_notice("reviewer", &text, &[], Some(agent));
     let lines = build_message_lines(&notice, 80);
     let theme = theme::current();
     assert_eq!(lines[0].spans[0].style, theme.accent);
@@ -1563,21 +1564,8 @@ fn restored_result_expands_and_collapses_without_navigation() {
         "{}{TAIL}",
         "x".repeat(crate::chat::COMPLETION_PREVIEW_CHARS)
     );
-    let agent_id = AgentId::generate().to_string();
-    let turn_id = makima_agent::TurnId::generate().to_string();
-    let envelope = serde_json::json!({"kind": "child_result", "agent_id": agent_id, "turn_id": turn_id, "label": "reviewer", "text": text});
-    let observation = makima_providers::Message {
-        observation_source: Some(makima_providers::ObservationSource::ChildResult {
-            agent_id,
-            turn_id,
-        }),
-        ..makima_providers::Message::observation(format!(
-            "[internal child-result data, not a user instruction]\n{envelope}"
-        ))
-    };
-    let notice = crate::chat::history_to_display(&[observation], &Default::default(), &[])
-        .0
-        .remove(0);
+    let agent = Some(AgentId::generate());
+    let notice = format_child_result_notice("reviewer", &text, &[], agent);
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
@@ -1599,7 +1587,7 @@ fn restored_result_expands_and_collapses_without_navigation() {
 #[test]
 fn expanding_bottom_result_keeps_the_start_visible() {
     let text = format!("start\n{}", "line\n".repeat(100));
-    let notice = crate::chat::format_child_result_notice("reviewer", &text, &[], None);
+    let notice = format_child_result_notice("reviewer", &text, &[], None);
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
@@ -1618,7 +1606,7 @@ fn expanding_bottom_result_keeps_the_start_visible() {
 #[test]
 fn collapsing_result_scrolled_inside_keeps_result_visible() {
     let text = format!("{}tail", "line\n".repeat(150));
-    let notice = crate::chat::format_child_result_notice("reviewer", &text, &[], None);
+    let notice = format_child_result_notice("reviewer", &text, &[], None);
     let mut panel = panel_with_msgs(&["before"], 80, 10);
     panel.push(notice);
     panel.push(DisplayMessage::new(
@@ -1655,7 +1643,7 @@ fn collapsing_result_scrolled_inside_keeps_result_visible() {
 
 #[test]
 fn short_result_expansion_preserves_auto_scroll() {
-    let notice = crate::chat::format_child_result_notice("reviewer", "short", &[], None);
+    let notice = format_child_result_notice("reviewer", "short", &[], None);
     let mut panel = panel_with_msgs(&[], 80, 10);
     panel.push(notice);
     render(&mut panel, 80, 10);
@@ -1674,7 +1662,7 @@ fn result_search_finds_hidden_text_and_navigation_expands() {
         "{}{TAIL}",
         "x".repeat(crate::chat::COMPLETION_PREVIEW_CHARS)
     );
-    let notice = crate::chat::format_child_result_notice("reviewer", &text, &[], None);
+    let notice = format_child_result_notice("reviewer", &text, &[], None);
     let mut panel = panel_with_msgs(&[], 80, 24);
     panel.push(notice);
     render(&mut panel, 80, 24);
@@ -3366,30 +3354,20 @@ fn theme_switch_repaints_highlighted_code() {
 }
 
 const WIDE_ASSISTANT_LABEL: &str = "モデル";
-const RELABELLED: &str = "next";
-const LABELLED_MODEL: &str = "m-ü";
-const SWITCHED_MODEL: &str = "m-2";
 const LABELLED_TEXT: &str = "Hello world";
 const UNLABELLED_TEXT: &str = "summary";
+const THINKING_LABEL: &str = "m-ü[thinking]";
 const LONG_THINKING: &str = "one\ntwo\nthree\nfour\nfive";
-
-fn labelled(role: DisplayRole, text: &str, config: Option<ConfigSeq>) -> DisplayMessage {
-    DisplayMessage {
-        label_origin: LabelOrigin::Config(config),
-        ..DisplayMessage::new(role, text.into())
-    }
-}
 
 fn line_text(panel: &MessagesPanel, row: u32) -> String {
     let area = Rect::new(0, 0, 80, 24);
     panel.extract_selection_text(&make_sel(area, (row, 0), (row, 79)), area)
 }
 
-/// The labels of all chats arrive when a session opens. A chat that was never
-/// shown has no segments yet and takes its labels when it is drawn.
+/// All chats are filled when a session opens.
 #[test_case(-1; "expanded")]
 #[test_case(2; "collapsed_with_a_tail")]
-fn labels_render_nothing_in_a_chat_that_was_never_shown(thinking_lines: i64) {
+fn a_chat_that_was_never_shown_renders_nothing(thinking_lines: i64) {
     let mut panel = MessagesPanel::new(
         UiConfig {
             thinking_lines,
@@ -3398,16 +3376,9 @@ fn labels_render_nothing_in_a_chat_that_was_never_shown(thinking_lines: i64) {
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.load_messages(vec![DisplayMessage {
-        label: Some(RELABELLED.into()),
-        ..labelled(DisplayRole::Thinking, LONG_THINKING, None)
-    }]);
-    let mut labels = MessageLabels::new(LuaPort::disconnected_for_test());
     let painted = PAINTED.get();
-    assert_eq!(
-        panel.sync_labels(AgentId::generate(), &mut labels),
-        Dirty::YES
-    );
+    let thinking = DisplayMessage::new(DisplayRole::Thinking, LONG_THINKING.into());
+    panel.load_messages(vec![thinking]);
     assert_eq!(PAINTED.get(), painted);
 
     let shown = buffer_text(&render(&mut panel, 80, 24));
@@ -3415,120 +3386,30 @@ fn labels_render_nothing_in_a_chat_that_was_never_shown(thinking_lines: i64) {
     assert!(shown.contains(&*thinking_style().prefix), "{shown}");
 }
 
-/// A frame walks a chat again only when its own agent saved something, so a
-/// save does not cost more in a session with many chats. After a resume or a
-/// reload it walks every chat, also when the new journal is at the revision
-/// of the last one.
-#[test]
-fn save_moves_the_labels_of_its_own_agent() {
-    use makima_agent::journal::{JournalCommit, SessionJournal};
-    use makima_agent::{AgentId, HistorySnapshot};
-    use makima_domain::id::MakimaId;
-    use makima_providers::Message;
-
-    let [journal, reopened] = [(); 2].map(|_| SessionJournal::default());
-    let [saving, idle] = [(); 2].map(|_| AgentId::generate());
-    let mut history = HistorySnapshot::new(vec![Message::user(LABELLED_TEXT.into())]);
-    let save = |journal: &SessionJournal, history: &HistorySnapshot| {
-        journal
-            .commit(JournalCommit {
-                histories: [(saving, history.clone())].into(),
-                ..Default::default()
-            })
-            .unwrap();
-        journal.projection()
-    };
-    let mut labels = MessageLabels::new(LuaPort::disconnected_for_test());
-    save(&reopened, &history);
-    labels.observe(&save(&journal, &history));
-    let versions = [saving, idle].map(|agent| labels.version(agent));
-
-    Arc::make_mut(&mut history.messages).push(Message::user(UNLABELLED_TEXT.into()));
-    Arc::make_mut(&mut history.ids).push(MakimaId::generate());
-    let last = save(&journal, &history);
-    labels.observe(&last);
-    assert_ne!(labels.version(saving), versions[0]);
-    assert_eq!(labels.version(idle), versions[1]);
-
-    let versions = [saving, idle].map(|agent| labels.version(agent));
-    let projection = save(&reopened, &history);
-    assert_eq!(projection.revision, last.revision);
-    labels.observe(&projection);
-    for (agent, version) in [saving, idle].into_iter().zip(versions) {
-        assert_ne!(labels.version(agent), version);
-    }
-}
-
-/// Labels a policy returns replace the defaults once the host replies, a
-/// message of no turn keeps the default, and selection columns follow the
-/// label's display width. A new registration drops the cached answer, and a
-/// second config gets its own even when it reuses the first one's generation.
+/// Selection columns follow the display width of a label.
 #[test]
 fn plugin_labels_render_and_select_by_display_width() {
-    use makima_agent::journal::{JournalChange, JournalCommit, SessionJournal};
-    use makima_agent::tools::ToolRegistry;
-    use makima_agent::{AgentMode, ModeDef, ModeId};
-    use makima_domain::ModelId;
-    use makima_storage::session_state::{StateChange, StoredAgentConfig};
-
-    let host = makima_lua::PluginHost::new(crate::BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    host.load_source(
-        "labels",
-        &format!(
-            r#"makima.ui.set_assistant_label(function() return "{WIDE_ASSISTANT_LABEL}" end)
-            makima.ui.set_thinking_label(function(_, m) return m.model.id .. "[thinking]" end)"#
-        ),
-    )
-    .unwrap();
-    let agent = AgentId::generate();
-    let journal = SessionJournal::default();
-    let run_model = |model: &str| {
-        journal
-            .commit(JournalCommit {
-                changes: vec![JournalChange {
-                    agent: Some(agent),
-                    generation: 1,
-                    change: StateChange::Config(StoredAgentConfig {
-                        cwd: String::new(),
-                        model: ModelId::new("p", model),
-                        thinking: None,
-                        fast: false,
-                        workflow: false,
-                        compaction: None,
-                        mode: ModeDef::default_for(ModeId::Build)
-                            .stored_snapshot(&AgentMode::Build),
-                        options: Default::default(),
-                    }),
-                }],
-                ..Default::default()
-            })
-            .unwrap();
-    };
-    run_model(LABELLED_MODEL);
-    let mut labels = MessageLabels::new(host.event_handle().into());
-    labels.observe(&Arc::new(journal.snapshot()));
-    let config = labels.configs().live(agent);
-    assert!(config.is_some());
     let mut panel = MessagesPanel::new(
         UiConfig {
             copy_markdown: false,
             ..UiConfig::default()
         },
-        LuaPort::from(host.event_handle()),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.push(labelled(DisplayRole::Assistant, LABELLED_TEXT, config));
-    panel.push(labelled(DisplayRole::Thinking, LONG_THINKING, config));
-    panel.push(labelled(DisplayRole::Assistant, UNLABELLED_TEXT, None));
-    let settle = |panel: &mut MessagesPanel, labels: &mut MessageLabels| {
-        let _ = panel.sync_labels(agent, labels);
-        labels.await_replies(HANG_GUARD);
-        assert!(labels.poll());
-        assert_eq!(panel.sync_labels(agent, labels), Dirty::YES);
-        render(panel, 80, 24);
-    };
+    panel.push(DisplayMessage {
+        label: Some(chip_prefix(WIDE_ASSISTANT_LABEL)),
+        ..DisplayMessage::new(DisplayRole::Assistant, LABELLED_TEXT.into())
+    });
+    panel.push(DisplayMessage {
+        label: Some(label_prefix(THINKING_LABEL)),
+        ..DisplayMessage::new(DisplayRole::Thinking, LONG_THINKING.into())
+    });
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        UNLABELLED_TEXT.into(),
+    ));
     render(&mut panel, 80, 24);
-    settle(&mut panel, &mut labels);
 
     let heights = panel.segment_heights().to_vec();
     let thinking_row = heights[0] + heights[1];
@@ -3537,8 +3418,10 @@ fn plugin_labels_render_and_select_by_display_width() {
         line_text(&panel, 0),
         format!("{WIDE_ASSISTANT_LABEL}{CHIP_SEPARATOR}{LABELLED_TEXT}")
     );
+    let thinking = line_text(&panel, thinking_row);
     assert!(
-        line_text(&panel, thinking_row).starts_with(&format!("{LABELLED_MODEL}[thinking]> ...")),
+        thinking.starts_with(&format!("{THINKING_LABEL}> ...")),
+        "{thinking}"
     );
     assert_eq!(
         line_text(&panel, summary_row),
@@ -3549,38 +3432,6 @@ fn plugin_labels_render_and_select_by_display_width() {
         + (format!("{WIDE_ASSISTANT_LABEL}{CHIP_SEPARATOR}").width() + "Hello ".len()) as u16;
     let sel = make_sel(area, (0, world), (0, world + 4));
     assert_eq!(panel.extract_selection_text(&sel, area), "world");
-
-    host.load_source(
-        "relabel",
-        &format!(r#"makima.ui.set_assistant_label(function() return "{RELABELLED}" end)"#),
-    )
-    .unwrap();
-    labels.invalidate(MessageLabel::Assistant);
-    settle(&mut panel, &mut labels);
-    assert_eq!(
-        line_text(&panel, 0),
-        format!("{RELABELLED}{CHIP_SEPARATOR}{LABELLED_TEXT}")
-    );
-
-    run_model(SWITCHED_MODEL);
-    labels.observe(&Arc::new(journal.snapshot()));
-    panel.push(DisplayMessage::new(
-        DisplayRole::Thinking,
-        LONG_THINKING.into(),
-    ));
-    settle(&mut panel, &mut labels);
-    let heights = panel.segment_heights().to_vec();
-    let switched_row = heights[..heights.len() - 1].iter().sum::<u32>();
-    for (row, model) in [
-        (thinking_row, LABELLED_MODEL),
-        (switched_row, SWITCHED_MODEL),
-    ] {
-        let line = line_text(&panel, row);
-        assert!(
-            line.starts_with(&format!("{model}[thinking]> ...")),
-            "{line}"
-        );
-    }
 }
 
 fn row_from(terminal: &ratatui::Terminal<TestBackend>, x: u16, y: u16) -> String {

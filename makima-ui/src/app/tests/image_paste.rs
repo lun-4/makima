@@ -145,8 +145,7 @@ fn folded_tui_inputs_render_once_with_images(displayed: bool) {
     type_and_submit(&mut app, "initial");
     let images = vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE))];
     if displayed {
-        app.main_chat()
-            .show_user_message_with_notice(TEXT, images.clone(), None);
+        app.main_chat().show_sent(TEXT.into(), images.clone());
     }
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {

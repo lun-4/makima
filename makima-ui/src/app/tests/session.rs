@@ -167,6 +167,7 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
 
     let loaded = AppSession::load(id, &storage).unwrap();
     let mut app = build_app(storage, None);
+    bind_root(&mut app, parked_root());
     app.apply_loaded_session(loaded, &model);
     assert_eq!(app.title(), PROMPT);
     assert_eq!(app.session_cost(), Some(COST));
@@ -186,10 +187,9 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
     }
 }
 
-/// Resuming a compacted session shows the conversation from its checkpoint
-/// on, without the compaction row the live session showed.
+/// Its model only knows the checkpoint, but the user finds everything.
 #[test]
-fn resumed_compacted_session_shows_only_the_checkpoint() {
+fn resumed_compacted_session_shows_all_of_it() {
     const PROMPT: &str = "fix the parser";
     const REPLY: &str = "the parser is fixed";
     const CHECKPOINT_QUESTION: &str = "What happened so far?";
@@ -208,11 +208,11 @@ fn resumed_compacted_session_shows_only_the_checkpoint() {
     app.session_fixture().save(&app.storage()).unwrap();
     let loaded = AppSession::load(app.session_projection().id, &app.storage()).unwrap();
     let mut resumed = build_app(app.storage(), None);
+    bind_root(&mut resumed, parked_root());
     resumed.apply_loaded_session(loaded, &test_model());
     let screen = rendered(&mut resumed);
-    assert!(screen.contains(CHECKPOINT_SUMMARY), "{screen}");
-    for gone in [PROMPT, REPLY, COMPACTED_TEXT] {
-        assert!(!screen.contains(gone), "{gone:?} shown in:\n{screen}");
+    for text in [PROMPT, REPLY, CHECKPOINT_SUMMARY] {
+        assert!(screen.contains(text), "{text:?} is missing in:\n{screen}");
     }
 }
 
@@ -1033,10 +1033,9 @@ fn history_replacement_retains_posts_and_shows_inactive_anchors(child: bool) {
     assert!(shown.any(|row| is_inactive(&row.text)));
 }
 
-/// Who opens a session in the middle of an answer sees only its end, until all of it is known. The
-/// agent tells that before it saves the answer, so that may still be missing in the journal.
-#[test_case(false ; "that_is_not_saved_yet")]
-#[test_case(true ; "that_is_saved")]
+/// Who opens a session in the middle of an answer sees only its end, until all of it is saved.
+#[test_case(false ; "live")]
+#[test_case(true ; "opened_again")]
 fn an_answer_that_was_seen_in_part_is_drawn_whole(is_saved: bool) {
     const ANSWER: &str = "the beginning and the end";
     let mut app = test_app();
@@ -1046,7 +1045,6 @@ fn an_answer_that_was_seen_in_part_is_drawn_whole(is_saved: bool) {
     app.redraw_session();
     app.status = Status::Streaming;
     app.run_id = 1;
-    app.partly_seen = Some(1);
     app.update(agent_msg(AgentEvent::TextDelta {
         text: "the end".into(),
     }));
@@ -1058,17 +1056,14 @@ fn an_answer_that_was_seen_in_part_is_drawn_whole(is_saved: bool) {
         ..Message::default()
     };
     if is_saved {
-        session.push_message(answer.clone());
+        session.push_message(answer);
         app.set_session_fixture(&session);
-    }
-
-    app.complete_partly_seen(&answer);
-    if !is_saved {
+        app.redraw_session();
+    } else {
         app.stand_in_answers(&answer);
     }
 
     assert_eq!(app.chats[0].message_count(), 2);
     assert_eq!(app.chats[0].last_message_text(), ANSWER);
     assert!(app.chats[0].streaming_text_is_empty());
-    assert!(!app.is_partly_seen());
 }

@@ -1635,7 +1635,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
                     if matches!(delivery.status, makima_agent::actor::DeliveryStatus::Executed { .. })) {
                     consumed += 1;
                 }
-                app.handle_actor_event(event);
+                app.stand_in_delivers(&event);
             }
             assert_eq!(consumed, 1);
             manager.shutdown(TEST_TIMEOUT).await;
