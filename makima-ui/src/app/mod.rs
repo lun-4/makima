@@ -92,6 +92,7 @@ use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentMode, CompactionStatus, Envelope,
     HistorySnapshot, ImageSource, Post, RetryInfo, SharedBuf, SubagentInfo, ToolDoneEvent,
 };
+use makima_client::Drafts;
 use makima_commands::{CommandError, SlashClass, classify_input};
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
@@ -392,7 +393,6 @@ pub struct App {
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
     saved_plan: Option<SavedPlan>,
     parked_inputs: HashMap<Option<AgentId>, ParkedInput>,
-    parked_drafts: HashMap<Option<AgentId>, composer::KeptDraft>,
     unsaved_typing: Option<session::UnsavedTyping>,
     pub(crate) worker: Arc<Mutex<WorkerState>>,
     pub(super) menu: Menu,
@@ -456,8 +456,8 @@ pub struct App {
     pub(crate) models: ModelFacts,
     /// Feeds the projection; a fixture without one reads its own journal.
     pub(crate) session_client: Option<SessionClient>,
-    /// None until the session is on screen.
-    kept_draft: Option<composer::KeptDraft>,
+    /// What the session keeps of what is typed in each chat.
+    drafts: Drafts<ImageSource>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     /// The stored recent models while they load off the UI thread.
     stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
@@ -613,7 +613,6 @@ impl App {
             plan_forms: HashMap::new(),
             saved_plan: None,
             parked_inputs: HashMap::new(),
-            parked_drafts: HashMap::new(),
             unsaved_typing: None,
             worker: Arc::default(),
             menu: Menu::default(),
@@ -654,7 +653,7 @@ impl App {
             theme_provider,
             models,
             session_client: None,
-            kept_draft: Some(composer::KeptDraft::default()),
+            drafts: Drafts::default(),
             image_paste_rx: vec![],
             stored_recents: Some(stored_recents),
             trust_grant: None,
@@ -2849,7 +2848,7 @@ impl App {
         }
         self.input_box.accept_submission(sub);
         // Nobody else knows of one that is still on its way.
-        self.keep_draft(self.is_sending());
+        self.keep_draft();
     }
 
     /// Tells the user in the transcript that the session goes on only in a new

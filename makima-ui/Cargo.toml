@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 makima-domain = { workspace = true }
 makima-agent = { workspace = true }
+makima-client = { workspace = true }
 makima-config = { workspace = true }
 makima-commands = { workspace = true }
 makima-highlight = { workspace = true }

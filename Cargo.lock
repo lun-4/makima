@@ -4638,6 +4638,7 @@ dependencies = [
  "jiff 0.2.35",
  "libc",
  "makima-agent",
+ "makima-client",
  "makima-commands",
  "makima-config",
  "makima-domain",

@@ -177,6 +177,14 @@ impl ParkedInput {
     pub(crate) fn typed(&self) -> Submission {
         self.draft().typed()
     }
+
+    pub(crate) fn draft_lines(&self) -> &[String] {
+        self.draft().buffer.lines()
+    }
+
+    pub(crate) fn draft_images(&self) -> impl Iterator<Item = &ImageSource> + Clone {
+        self.draft().images()
+    }
 }
 
 pub struct InputBox {

@@ -491,7 +491,11 @@ fn back(removing: Vec<Removing>) -> impl Iterator<Item = Message> {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use makima_domain::id::TurnId;
     use makima_json::from_str;
+    use makima_protocol::queue::QueueEntry;
     use serde_json::json;
     use test_case::test_case;
 
@@ -500,6 +504,7 @@ mod tests {
     const ROOT: &str = "root";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
+    const TURN: &str = "CiM72dssrYGaSQSJso3ZU";
 
     fn message(text: &str) -> Message {
         Message {
@@ -713,5 +718,43 @@ mod tests {
         assert_eq!(queue.messages(ROOT).len(), 1);
         queue.show(ROOT, &mut parts);
         assert_eq!(parts, []);
+    }
+
+    /// makima lists what waits by the types of the protocol, and must not tell the user anything else.
+    #[test]
+    fn rows_say_what_the_protocol_says() {
+        let message = |more: serde_json::Value| {
+            let mut entry = json!({ "id": { "submission": 1 }, "type": "message", "text": FIRST,
+                "turn_id": TurnId::from_str(TURN).unwrap() });
+            let more = more.as_object().unwrap().clone();
+            entry.as_object_mut().unwrap().extend(more);
+            entry
+        };
+        let compact = json!({ "id": { "operation": 2 }, "type": "compact" });
+        let entries = [
+            message(json!({})),
+            message(json!({ "goes_in": "next_step", "images": 2 })),
+            message(json!({ "goes_in": "after_turn", "by_others": true })),
+            message(json!({ "goes_in": "after_turn", "already_displayed": true })),
+            compact,
+            json!({ "id": { "operation": 2 }, "type": "compact", "instructions": SECOND,
+                "goes_in": "after_turn" }),
+        ];
+        for (entry, is_held) in entries
+            .iter()
+            .flat_map(|entry| [(entry, false), (entry, true)])
+        {
+            let expected: QueueEntry = serde_json::from_value(entry.clone()).unwrap();
+            let expected = expected.is_listed().then(|| {
+                let waits = expected.waits(is_held).map(str::to_owned);
+                (expected.label().into_owned(), waits)
+            });
+            let standing = json!({ "agent": ROOT, "status": "running", "presentation": 3,
+                "held": is_held, "queue": [entry] });
+            let mut queue = Queue::default();
+            queue.stands(from_str(&standing.to_string()).unwrap());
+            let row = queue.rows_of(ROOT).queued.pop();
+            assert_eq!(row.map(|row| (row.text, row.goes_in)), expected, "{entry}");
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::mem;
 
+use makima_client::{Departed, Whereabouts};
 use makima_domain::id::AgentId;
 use makima_lua::{DroppedPrompt, Unanswered, WORKER_GONE};
 use makima_providers::ImageSource;
@@ -17,37 +18,18 @@ const DROPPED: &str =
     "The agent was stopped or went back, and did not get what is in the input again";
 const DROPPED_KEY: &str = "dropped_prompt";
 
-/// A message that left the input box, for which there is no answer yet.
-pub(crate) struct Sent {
-    pub(crate) text: String,
-    pub(crate) images: Vec<ImageSource>,
-    /// The worker has it, and may have taken it. Else only this client knows of
-    /// it.
-    pub(crate) is_delivered: bool,
-    /// Where it was typed, `None` for the main chat.
-    pub(crate) chat: Option<AgentId>,
-}
+/// A message that left the input box, or is on its way back, and for which there
+/// is no answer yet.
+pub(crate) type Sent = Departed<ImageSource>;
 
 struct Waiting {
     /// Tells whether it is over.
     go_on: Box<dyn FnMut(&mut App) -> bool + Send>,
-    sent: Option<Sent>,
+    is_sending: bool,
 }
 
 #[derive(Default)]
 pub(super) struct LateAnswers(Vec<Waiting>);
-
-impl LateAnswers {
-    /// What only this client knows of, of the chat {chat}.
-    pub(super) fn unsent(&self, chat: Option<AgentId>) -> impl Iterator<Item = &Sent> + Clone {
-        self.every_unsent().filter(move |sent| sent.chat == chat)
-    }
-
-    pub(super) fn every_unsent(&self) -> impl Iterator<Item = &Sent> + Clone {
-        let sent = self.0.iter().filter_map(|waiting| waiting.sent.as_ref());
-        sent.filter(|sent| !sent.is_delivered)
-    }
-}
 
 /// What is typed, behind a message that was not sent.
 fn before(text: String, mut images: Vec<ImageSource>, typed: Submission) -> Submission {
@@ -81,18 +63,54 @@ impl App {
         sent: Sent,
         then: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
     ) {
-        self.once(answer, Some(sent), then);
+        let is_late = matches!(answer, Err(Unanswered::Late(_)));
+        if is_late
+            && sent.whereabouts == Whereabouts::Here
+            && let Some(client) = &self.session_client
+        {
+            // The user sent it, so the session is no blank one to forget.
+            client.save();
+        }
+        let departed = is_late.then(|| self.drafts.depart(sent));
+        self.once(answer, departed, then);
+    }
+
+    /// As [`Self::once_taken`], for what {ask} is to bring back. It is kept as the
+    /// draft before that, as it is nowhere else once the worker let go of it.
+    pub(super) fn once_back<T: 'static>(
+        &mut self,
+        sent: Sent,
+        ask: impl FnOnce() -> Result<T, Unanswered<T>>,
+        then: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
+    ) {
+        let chat = sent.chat;
+        let departed = self.drafts.depart(sent);
+        self.keep_draft_of(chat);
+        self.once(ask(), Some(departed), then);
+    }
+
+    fn settle<T>(
+        &mut self,
+        departed: Option<u64>,
+        answer: Result<T, String>,
+        then: impl FnOnce(&mut Self, Result<T, String>),
+    ) {
+        let chat = departed.and_then(|departed| self.drafts.settle(departed));
+        then(self, answer);
+        if let Some(chat) = chat {
+            self.keep_draft_of(chat);
+        }
     }
 
     fn once<T: 'static>(
         &mut self,
         answer: Result<T, Unanswered<T>>,
-        sent: Option<Sent>,
+        departed: Option<u64>,
         then: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
     ) {
         let mut late = match answer {
-            Ok(answer) => return then(self, Ok(answer)),
-            Err(Unanswered::Refused(error)) => return then(self, Err(error)),
+            Ok(answer) => return self.settle(departed, Ok(answer), then),
+            Err(Unanswered::Refused(error)) => return self.settle(departed, Err(error), then),
             Err(Unanswered::Late(late)) => late,
         };
         self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
@@ -102,32 +120,35 @@ impl App {
                 return false;
             };
             if let Some(then) = then.take() {
-                then(app, answer);
+                app.settle(departed, answer, then);
             }
             true
         });
-        self.late.0.push(Waiting { go_on, sent });
+        self.late.0.push(Waiting {
+            go_on,
+            is_sending: departed.is_some(),
+        });
     }
 
     /// Whether a message is on its way that nobody has answered for.
     pub(crate) fn is_sending(&self) -> bool {
-        self.late.0.iter().any(|waiting| waiting.sent.is_some())
+        self.drafts.departed().next().is_some()
     }
 
     /// Puts what never reached the worker back in front of what is typed, and
     /// hands out what may have.
     pub(super) fn take_back_sent(&mut self) -> Vec<Sent> {
-        let sent = self.late.0.extract_if(.., |waiting| waiting.sent.is_some());
-        let (delivered, unsent): (Vec<Sent>, Vec<Sent>) = sent
-            .filter_map(|waiting| waiting.sent)
-            .partition(|sent| sent.is_delivered);
+        self.late.0.retain(|waiting| !waiting.is_sending);
+        let sent = self.drafts.recall().into_iter();
+        let (unsent, delivered): (Vec<Sent>, Vec<Sent>) =
+            sent.partition(|sent| sent.whereabouts == Whereabouts::Here);
         let (unsent, elsewhere): (Vec<Sent>, Vec<Sent>) = unsent
             .into_iter()
             .partition(|sent| sent.chat == self.loaded_chat);
         for sent in elsewhere.into_iter().rev() {
             self.change_parked(sent.chat, |input| {
                 let typed = input.typed();
-                input.replace(before(sent.text, sent.images, typed));
+                input.replace(before(sent.text, sent.pictures, typed));
             });
         }
         if unsent.is_empty() {
@@ -136,7 +157,7 @@ impl App {
         let typed = self.input_box.typed();
         let mut texts = Vec::with_capacity(unsent.len() + 1);
         let mut images = Vec::new();
-        let unsent = unsent.into_iter().map(|sent| (sent.text, sent.images));
+        let unsent = unsent.into_iter().map(|sent| (sent.text, sent.pictures));
         for (text, attached) in unsent.chain([(typed.text, typed.images)]) {
             if !text.is_empty() {
                 texts.push(text);
@@ -157,11 +178,8 @@ impl App {
         let waiting = mem::take(&mut self.late.0);
         let before = waiting.len();
         let mut still = Vec::with_capacity(before);
-        let mut settled = Vec::new();
         for mut one in waiting {
-            if (one.go_on)(self) {
-                settled.extend(one.sent.map(|sent| sent.chat));
-            } else {
+            if !(one.go_on)(self) {
                 still.push(one);
             }
         }
@@ -169,11 +187,6 @@ impl App {
         // One that went on may wait for another answer now.
         still.append(&mut self.late.0);
         self.late.0 = still;
-        // The one in front is kept with every frame.
-        settled.retain(|chat| *chat != self.loaded_chat);
-        for chat in settled {
-            self.keep_parked(chat);
-        }
         is_news
     }
 
@@ -261,8 +274,11 @@ mod tests {
         let (reply, late) = Unanswered::late_for_test();
         let sent = Sent {
             text: text.to_owned(),
-            images: vec![ImageSource::new(ImageMediaType::Png, "aW1n".into())],
-            is_delivered,
+            pictures: vec![ImageSource::new(ImageMediaType::Png, "aW1n".into())],
+            whereabouts: match is_delivered {
+                true => Whereabouts::WithWorker,
+                false => Whereabouts::Here,
+            },
             chat: None,
         };
         app.once_taken(Err(late), sent, |_, _: Result<(), String>| {
@@ -338,7 +354,7 @@ mod tests {
         let child = Some(AgentId::generate());
         app.swap_input(child);
         let (reply, late) = Unanswered::late_for_test();
-        app.take_back_once(Err(late), TEXT.to_owned());
+        app.take_back_once(TEXT.to_owned(), || Err(late));
         assert!(app.is_sending(), "leaving waits for it");
         app.swap_input(None);
         let removed = Removed {
@@ -360,8 +376,8 @@ mod tests {
         let (reply, late) = Unanswered::late_for_test();
         let sent = Sent {
             text: TEXT.to_owned(),
-            images: Vec::new(),
-            is_delivered: false,
+            pictures: Vec::new(),
+            whereabouts: Whereabouts::Here,
             chat: None,
         };
         app.once_taken(Err(late), sent, |_, _: Result<(), String>| {});
@@ -380,7 +396,7 @@ mod tests {
     fn who_leaves_hears_of_a_queued_message_that_was_taken_back() {
         let mut app = test_app();
         let (_reply, late) = Unanswered::late_for_test();
-        app.take_back_once(Err(late), TEXT.to_owned());
+        app.take_back_once(TEXT.to_owned(), || Err(late));
         app.persist_input();
         let told = app.leave_input().join("\n");
         assert!(told.contains(MAYBE_SENT) && told.contains(TEXT), "{told}");

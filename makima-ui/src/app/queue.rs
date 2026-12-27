@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use makima_agent::{AgentId, AgentInput, ImageSource};
+use makima_client::Whereabouts;
 use makima_lua::{
     Admission, FIELD_IN_USE, InputState, Prompt, PromptWhen, QueueEntry as PendingEntry,
     QueueEntryId, QueueEntryKind, RAN_ALREADY, Removed, SessionClient, Unanswered, WORKER_GONE,
@@ -146,9 +147,14 @@ impl MessageQueue {
         self.target().map_or(0, |state| visible(&state).count())
     }
 
-    fn remove(&self, index: usize) -> Option<Result<Option<Removed>, Unanswered<Option<Removed>>>> {
-        let session = self.session.as_ref()?;
-        Some(session.remove_queued(self.target_id?, self.entry_at(index)?))
+    /// Asks the worker to let go of the entry at {index}, once it is called.
+    fn remove(
+        &self,
+        index: usize,
+    ) -> Option<impl FnOnce() -> Result<Option<Removed>, Unanswered<Option<Removed>>> + use<>> {
+        let session = self.session.clone()?;
+        let (target, entry) = (self.target_id?, self.entry_at(index)?);
+        Some(move || session.remove_queued(target, entry))
     }
 
     /// Whether the focused entry went in, so that no key can reach it any more.
@@ -234,12 +240,12 @@ impl App {
 
     fn remove_queued(&mut self, index: usize, removal: Removal) {
         let text = self.queue.text_at(index).unwrap_or_default();
-        let Some(answer) = self.queue.remove(index) else {
+        let Some(ask) = self.queue.remove(index) else {
             return;
         };
         match removal {
-            Removal::Edit => self.take_back_once(answer, text),
-            Removal::Delete => self.once_answered(answer, |app, removed| match removed {
+            Removal::Edit => self.take_back_once(text, ask),
+            Removal::Delete => self.once_answered(ask(), |app, removed| match removed {
                 Ok(Some(_)) => {}
                 Ok(None) => app.notify(Notice::info(RAN_ALREADY)),
                 Err(error) => app.notify(Notice::error(error)),
@@ -248,21 +254,21 @@ impl App {
     }
 
     /// Puts the queued message {text} into the input of the chat in front once
-    /// {answer} says that it is out of the queue. Until then it counts as one
-    /// that is on its way: it may be in neither place when the tab goes.
+    /// the answer to {ask} says that it is out of the queue. Until then it counts
+    /// as one that is on its way: it may be in neither place when the tab goes.
     pub(super) fn take_back_once(
         &mut self,
-        answer: Result<Option<Removed>, Unanswered<Option<Removed>>>,
         text: String,
+        ask: impl FnOnce() -> Result<Option<Removed>, Unanswered<Option<Removed>>>,
     ) {
         let chat = self.loaded_chat;
         let sent = Sent {
             text: text.clone(),
-            images: Vec::new(),
-            is_delivered: true,
+            pictures: Vec::new(),
+            whereabouts: Whereabouts::ComesBack,
             chat,
         };
-        self.once_taken(answer, sent, move |app, removed| match removed {
+        self.once_back(sent, ask, move |app, removed| match removed {
             Ok(Some(Removed { text, images }))
                 if chat == app.loaded_chat && app.input_box.is_empty() =>
             {
@@ -309,8 +315,8 @@ impl App {
                 let chat = agent.and_then(|agent| self.chat_key(agent));
                 let sent = Sent {
                     text: text.clone(),
-                    images: images.clone(),
-                    is_delivered: false,
+                    pictures: images.clone(),
+                    whereabouts: Whereabouts::Here,
                     chat,
                 };
                 self.once_taken(late, sent, move |app, expanded| {
@@ -417,8 +423,8 @@ impl App {
                 let chat = self.chat_key(agent);
                 let waiting = Sent {
                     text: sent.clone(),
-                    images: images.clone(),
-                    is_delivered: true,
+                    pictures: images.clone(),
+                    whereabouts: Whereabouts::WithWorker,
                     chat,
                 };
                 self.once_taken(late, waiting, move |app, admission| match admission {

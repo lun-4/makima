@@ -2,6 +2,7 @@ use super::*;
 use crate::app::late::Sent;
 use crate::app::queue::Removal;
 use makima_agent::agent::{PromptSlotSource, TurnSetup};
+use makima_client::Whereabouts;
 use makima_lua::{FIELD_IN_USE, RAN_ALREADY, Unanswered};
 use test_case::test_case;
 
@@ -211,8 +212,8 @@ fn a_message_does_not_overtake_the_one_before() {
     let (reply, late) = Unanswered::late_for_test();
     let sent = Sent {
         text: TEXTS[0].into(),
-        images: Vec::new(),
-        is_delivered: false,
+        pictures: Vec::new(),
+        whereabouts: Whereabouts::Here,
         chat: None,
     };
     app.once_taken(Err(late), sent, |app, _: Result<(), String>| {

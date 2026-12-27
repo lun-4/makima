@@ -6,6 +6,7 @@ use std::time::Instant;
 use makima_agent::AgentId;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::recovery::continuation_notice;
+use makima_client::Whereabouts;
 use makima_domain::id::MakimaId;
 use makima_lua::{
     Admission, AgentLifecycle, InputState, Interrupted, Prompt, PromptWhen, SessionClient,
@@ -204,7 +205,7 @@ impl SessionRuntime {
             }
             Err(Unanswered::Refused(error)) => return Err(error),
             late => {
-                let sent = sent(text.clone(), false);
+                let sent = sent(text.clone(), Whereabouts::Here);
                 self.app.once_taken(late, sent, move |app, expanded| {
                     let sent = expanded.and_then(|text| submit(app, &events, agent, text));
                     if let Err(error) = sent {
@@ -327,11 +328,11 @@ fn prompt(
     })
 }
 
-fn sent(text: String, is_delivered: bool) -> Sent {
+fn sent(text: String, whereabouts: Whereabouts) -> Sent {
     Sent {
         text,
-        images: Vec::new(),
-        is_delivered,
+        pictures: Vec::new(),
+        whereabouts,
         chat: None,
     }
 }
@@ -348,11 +349,15 @@ fn submit(
     if let Err(Unanswered::Refused(error)) = admission {
         return Err(error);
     }
-    app.once_taken(admission, sent(text.clone(), true), |app, admission| {
-        if let Err(error) = admission {
-            app.give_back(text, Vec::new(), &error);
-        }
-    });
+    app.once_taken(
+        admission,
+        sent(text.clone(), Whereabouts::WithWorker),
+        |app, admission| {
+            if let Err(error) = admission {
+                app.give_back(text, Vec::new(), &error);
+            }
+        },
+    );
     Ok(())
 }
 

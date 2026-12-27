@@ -1,14 +1,15 @@
-//! What the user typed and has not sent, and how it becomes the draft of the session.
+//! What the user typed and has not sent, and how it becomes the draft of the session. What is kept and
+//! when it is written is up to [`Drafts`](makima_client::Drafts), and this file has the fields.
 //!
 //! Everything that replaces the text or pictures in the input box goes through [`App::show_typed`],
-//! and everything that writes the draft through [`App::keep_draft`].
+//! and everything that writes a draft through [`App::keep_draft_of`].
 
 use std::mem;
-use std::sync::Arc;
 use std::time::Instant;
 
 use makima_agent::journal::SessionJournalSnapshot;
-use makima_domain::id::{AgentId, MakimaId};
+use makima_client::{Chat, NewDraft, Whereabouts};
+use makima_domain::id::MakimaId;
 use makima_providers::ImageSource;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,34 +30,14 @@ const REPLACED: &str = "This was not sent, and another client wrote its own draf
 const MADE_WAY: &str = "This made way for the prompt that you went back to";
 pub(crate) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new session";
 
-/// The draft of one chat as this client wrote it last, or found it.
-#[derive(Default)]
-pub(super) struct KeptDraft {
-    text: String,
-    images: Vec<ImageSource>,
-    /// Since this client wrote it, with the images. What it only found is of
-    /// somebody else.
-    own: Option<MakimaId>,
-    /// The session had it since. Whatever is there later is newer.
-    has_arrived: bool,
-    may_be_lost: bool,
-    /// The worker has the images under {own}, so a change of the text need not
-    /// bring them. Another worker does not know them.
-    has_given_images: bool,
-}
-
-impl KeptDraft {
-    /// Tells by the text and the number of images: the session does not say
-    /// which client a draft is of.
-    fn is_in(&self, session: &SessionJournalSnapshot, chat: Option<AgentId>) -> bool {
-        let draft = session.draft(chat);
-        let (text, images) = draft.map_or(("", 0), |draft| (draft.text(), draft.images().len()));
-        text == self.text && images == self.images.len()
-    }
+/// The text of the draft that {session} has for {chat}, and the number of its images.
+fn draft_in(session: &SessionJournalSnapshot, chat: Chat) -> (&str, usize) {
+    let draft = session.draft(chat);
+    draft.map_or(("", 0), |draft| (draft.text(), draft.images().len()))
 }
 
 /// The draft that {session} has for {chat}.
-fn found_draft(session: &SessionJournalSnapshot, chat: Option<AgentId>) -> Submission {
+fn found_draft(session: &SessionJournalSnapshot, chat: Chat) -> Submission {
     let Some(draft) = session.draft(chat) else {
         return Submission::default();
     };
@@ -71,25 +52,6 @@ fn found_draft(session: &SessionJournalSnapshot, chat: Option<AgentId>) -> Submi
     }
 }
 
-impl From<&Submission> for KeptDraft {
-    fn from(found: &Submission) -> Self {
-        Self {
-            text: found.text.clone(),
-            images: found.images.clone(),
-            ..Self::default()
-        }
-    }
-}
-
-/// Whether the session was not seen to have {typed}.
-fn is_unsaved(kept: Option<&KeptDraft>, typed: &Submission) -> bool {
-    kept.map_or(!typed.is_empty(), |kept| {
-        (kept.own.is_some() && !kept.has_arrived)
-            || typed.text != kept.text
-            || typed.images != kept.images
-    })
-}
-
 pub(super) fn with_images(count: usize) -> String {
     match count {
         0 => String::new(),
@@ -97,8 +59,8 @@ pub(super) fn with_images(count: usize) -> String {
     }
 }
 
-fn maybe_sent(Sent { text, images, .. }: Sent) -> String {
-    format!("{MAYBE_SENT}{}:\n{text}", with_images(images.len()))
+fn maybe_sent(Sent { text, pictures, .. }: Sent) -> String {
+    format!("{MAYBE_SENT}{}:\n{text}", with_images(pictures.len()))
 }
 
 impl App {
@@ -119,28 +81,32 @@ impl App {
     /// For a session that is open and not on screen yet: its draft is not in
     /// the empty input box, which must not be taken for it.
     pub(crate) fn hold_draft(&mut self) {
-        self.kept_draft = None;
+        self.drafts.hide();
     }
 
     pub(crate) fn is_shown(&self) -> bool {
-        self.kept_draft.is_some()
+        self.drafts.is_shown()
     }
 
     pub(super) fn restore_draft(&mut self) {
-        let projection = self.session_projection();
-        if projection.draft(self.loaded_chat).is_none() {
-            self.kept_draft.get_or_insert_default();
-            return;
+        self.drafts.show();
+        if self.state.projection.draft(self.loaded_chat).is_some() {
+            let found = self.find_draft(self.loaded_chat);
+            self.show_typed(found);
         }
-        let found = found_draft(&projection, self.loaded_chat);
-        self.kept_draft = Some(KeptDraft::from(&found));
-        self.show_typed(found);
+    }
+
+    fn find_draft(&mut self, chat: Chat) -> Submission {
+        let found = found_draft(&self.state.projection, chat);
+        self.drafts
+            .found(chat, found.text.clone(), found.images.clone());
+        found
     }
 
     /// Brings the input of {chat} to the front, and keeps the one that was
-    /// there, with its draft and the images it waits for.
-    pub(super) fn swap_input(&mut self, chat: Option<AgentId>) {
-        self.keep_draft(true);
+    /// there, with the images it waits for.
+    pub(super) fn swap_input(&mut self, chat: Chat) {
+        self.keep_draft();
         let mut input = match self.parked_inputs.remove(&chat) {
             Some(input) => input,
             None => self.stored_input(chat),
@@ -149,11 +115,6 @@ impl App {
         mem::swap(&mut self.image_paste_rx, &mut input.image_pastes);
         let left = mem::replace(&mut self.loaded_chat, chat);
         self.parked_inputs.insert(left, input);
-        // Without one the session is not shown yet, and no draft is to be written.
-        if let Some(kept) = self.kept_draft.take() {
-            self.parked_drafts.insert(left, kept);
-            self.kept_draft = Some(self.parked_drafts.remove(&chat).unwrap_or_default());
-        }
         self.close_command_palette();
         self.file_completion.close();
         self.refresh_at_ref_labels(&self.input_box.buffer.value());
@@ -161,17 +122,15 @@ impl App {
     }
 
     /// The input of a chat that was not in front yet.
-    fn stored_input(&mut self, chat: Option<AgentId>) -> ParkedInput {
-        let found = found_draft(&self.state.projection, chat);
-        self.parked_drafts.insert(chat, KeptDraft::from(&found));
-        ParkedInput::new(found)
+    fn stored_input(&mut self, chat: Chat) -> ParkedInput {
+        ParkedInput::new(self.find_draft(chat))
     }
 
     /// Runs {change} on the input of {chat}, which is not in front, and keeps
     /// what that leaves as its draft.
     pub(super) fn change_parked<T>(
         &mut self,
-        chat: Option<AgentId>,
+        chat: Chat,
         change: impl FnOnce(&mut InputBox) -> T,
     ) -> T {
         let mut parked = match self.parked_inputs.remove(&chat) {
@@ -180,62 +139,39 @@ impl App {
         };
         let changed = self.input_box.with_parked(&mut parked, change);
         self.parked_inputs.insert(chat, parked);
-        self.keep_parked(chat);
+        self.keep_draft_of(chat);
         changed
     }
 
-    /// See [`Self::keep_draft`]. Only the images are always written here.
-    pub(super) fn keep_parked(&mut self, chat: Option<AgentId>) {
-        if !self.phase.has_draft() || !self.is_shown() {
-            return;
-        }
-        let Some(parked) = self.parked_inputs.get(&chat) else {
-            return;
-        };
-        let typed = parked.typed();
-        let mut texts = Vec::new();
-        let mut images = Vec::new();
-        for sent in self.late.unsent(chat) {
-            texts.push(sent.text.as_str());
-            images.extend(sent.images.iter().cloned());
-        }
-        if texts.is_empty() || !typed.text.is_empty() {
-            texts.push(&typed.text);
-        }
-        let text = texts.join("\n");
-        images.extend(typed.images);
-        let kept = self.parked_drafts.remove(&chat).unwrap_or_default();
-        let is_changed = kept.text != text || kept.images != images;
-        let kept = match is_changed || kept.may_be_lost {
-            true => self.write_draft(chat, kept, text, images, true),
-            false => kept,
-        };
-        self.parked_drafts.insert(chat, kept);
+    /// Keeps the draft of the chat in front.
+    pub(super) fn keep_draft(&mut self) {
+        self.keep_draft_of(self.loaded_chat);
     }
 
-    /// Puts {text} and {images} into the session as the draft of {chat}.
-    fn write_draft(
-        &self,
-        chat: Option<AgentId>,
-        kept: KeptDraft,
-        text: String,
-        images: Vec<ImageSource>,
-        writes_images: bool,
-    ) -> KeptDraft {
-        let id = kept.own.unwrap_or_else(MakimaId::generate);
-        let draft = (!text.is_empty()).then(|| text.clone());
-        let written = writes_images.then(|| images.iter().map(|image| json!(image)).collect());
-        match &self.session_client {
-            Some(client) => client.set_draft(id, chat, draft, written),
-            None => self.save_fixture_draft(id, chat, draft, written),
+    /// Puts what is typed in {chat} into the session, with what was sent and only this client knows
+    /// of, unless the session was given that already.
+    pub(super) fn keep_draft_of(&mut self, chat: Chat) {
+        if !self.phase.has_draft() {
+            return;
         }
-        KeptDraft {
-            text,
-            images: if writes_images { images } else { kept.images },
-            own: Some(id),
-            has_arrived: false,
-            may_be_lost: false,
-            has_given_images: writes_images || kept.has_given_images,
+        let (drafts, fresh_id) = (&mut self.drafts, MakimaId::generate);
+        let new = if chat == self.loaded_chat {
+            let (lines, images) = (self.input_box.draft_lines(), self.input_box.draft_images());
+            drafts.keep(chat, lines.iter().map(String::as_str), images, fresh_id)
+        } else if let Some(parked) = self.parked_inputs.get(&chat) {
+            let (lines, images) = (parked.draft_lines(), parked.draft_images());
+            drafts.keep(chat, lines.iter().map(String::as_str), images, fresh_id)
+        } else {
+            None
+        };
+        let Some(NewDraft { id, text, pictures }) = new else {
+            return;
+        };
+        let text = (!text.is_empty()).then_some(text);
+        let images = pictures.map(|images| images.iter().map(|image| json!(image)).collect());
+        match &self.session_client {
+            Some(client) => client.set_draft(id, chat, text, images),
+            None => self.save_fixture_draft(id, chat, text, images),
         }
     }
 
@@ -245,30 +181,21 @@ impl App {
         self.pending_dirty |= Dirty::YES;
     }
 
-    /// Keeps what is typed, after what was sent and only this client knows of.
-    ///
-    /// Compares with what this client kept last, and not with the draft of the
-    /// session: another client that shows it writes one too, and one that types
-    /// nothing must not empty that.
+    /// Keeps what is typed in front, and the drafts that may have got lost.
     pub(crate) fn persist_input(&mut self) {
-        self.keep_draft(false);
+        self.keep_draft();
         self.unsaved_typing = None;
-        let lost = self
-            .parked_drafts
-            .iter()
-            .filter(|(_, kept)| kept.may_be_lost);
-        for chat in lost.map(|(chat, _)| *chat).collect::<Vec<_>>() {
-            self.keep_parked(chat);
+        for chat in self.drafts.doubted() {
+            self.keep_draft_of(chat);
         }
     }
 
     /// Keeps the draft once typing pauses, or has gone on for a while. Every
     /// save writes a whole draft to the log, so not every key gets one.
     pub(crate) fn persist_typing(&mut self, now: Instant) {
-        let is_kept =
-            |kept: &KeptDraft| !kept.may_be_lost && kept.text.split('\n').eq(self.draft_lines());
-        if self.kept_draft.as_ref().is_none_or(is_kept) {
-            // Images that were sent or taken out are no typing.
+        let lines = self.input_box.draft_lines().iter().map(String::as_str);
+        if self.drafts.has_text(self.loaded_chat, lines) {
+            // Images that come or go are no typing.
             return self.persist_input();
         }
         let buffer = &self.input_box.buffer;
@@ -288,94 +215,26 @@ impl App {
         }
     }
 
-    /// {with_images} is for when they are not here much longer. They are large,
-    /// so they are not kept with every key.
-    pub(super) fn keep_draft(&mut self, with_images: bool) {
-        if !self.phase.has_draft() {
-            return;
-        }
-        let Some(kept) = &self.kept_draft else {
-            return;
-        };
-        let images: Vec<ImageSource> = self
-            .late
-            .unsent(self.loaded_chat)
-            .flat_map(|sent| &sent.images)
-            .chain(self.input_box.draft_images())
-            .cloned()
-            .collect();
-        let is_same = |one: &ImageSource, two: &ImageSource| Arc::ptr_eq(&one.data, &two.data);
-        let has_images = images.len() == kept.images.len()
-            && images
-                .iter()
-                .zip(&kept.images)
-                .all(|(one, two)| is_same(one, two));
-        // One that was sent or taken out must not be sent with the draft.
-        let is_gone = |known: &ImageSource| !images.iter().any(|image| is_same(image, known));
-        let changes_images = !has_images && (with_images || kept.images.iter().any(is_gone));
-        let is_changed = changes_images || !kept.text.split('\n').eq(self.draft_lines());
-        if !is_changed && !kept.may_be_lost {
-            return;
-        }
-        // Another client may have put its draft there since this one looked.
-        let writes_images = changes_images || kept.may_be_lost || !kept.has_given_images;
-        let text = self.draft_lines().collect::<Vec<_>>().join("\n");
-        let kept = self.kept_draft.take().unwrap_or_default();
-        let kept = self.write_draft(self.loaded_chat, kept, text, images, writes_images);
-        self.kept_draft = Some(kept);
-    }
-
     /// Looks whether what this client wrote last is in the session by now.
     pub(super) fn follow_draft(&mut self) {
-        let front = self
-            .kept_draft
-            .iter_mut()
-            .map(|kept| (self.loaded_chat, kept));
-        let parked = self
-            .parked_drafts
-            .iter_mut()
-            .map(|(chat, kept)| (*chat, kept));
-        for (chat, kept) in front.chain(parked) {
-            kept.has_arrived |= kept.is_in(&self.state.projection, chat);
-        }
+        let session = &self.state.projection;
+        self.drafts.follow(|chat| draft_in(session, chat));
     }
 
     /// What this client wrote last may have got lost with the connection, unless
     /// it was seen there.
     pub(crate) fn doubt_draft(&mut self) {
-        for kept in self
-            .kept_draft
-            .iter_mut()
-            .chain(self.parked_drafts.values_mut())
-        {
-            kept.may_be_lost = kept.own.is_some() && !kept.has_arrived;
-        }
-    }
-
-    fn draft_lines(&self) -> impl Iterator<Item = &str> {
-        let unsent = self.late.unsent(self.loaded_chat);
-        let is_empty = matches!(self.input_box.draft_lines(), [only] if only.is_empty());
-        let shows_typed = !is_empty || unsent.clone().next().is_none();
-        let typed = shows_typed.then(|| self.input_box.draft_lines());
-        let typed = typed.into_iter().flatten().map(String::as_str);
-        unsent.flat_map(|sent| sent.text.split('\n')).chain(typed)
+        self.drafts.doubt();
     }
 
     #[cfg(not(test))]
-    fn save_fixture_draft(
-        &self,
-        _: MakimaId,
-        _: Option<AgentId>,
-        _: Option<String>,
-        _: Option<Vec<Value>>,
-    ) {
-    }
+    fn save_fixture_draft(&self, _: MakimaId, _: Chat, _: Option<String>, _: Option<Vec<Value>>) {}
 
     #[cfg(test)]
     fn save_fixture_draft(
         &self,
         id: MakimaId,
-        chat: Option<AgentId>,
+        chat: Chat,
         draft: Option<String>,
         images: Option<Vec<Value>>,
     ) {
@@ -387,15 +246,10 @@ impl App {
     /// The fork put {prompt} into the session as the draft of this client,
     /// without images. The ones that are pasted here stay.
     /// Another chat than {chat} may have come to the front meanwhile.
-    pub(super) fn show_rewound(&mut self, chat: Option<AgentId>, prompt: String) {
-        let own = KeptDraft {
-            text: prompt.clone(),
-            own: Some(MakimaId::generate()),
-            has_arrived: true,
-            ..KeptDraft::default()
-        };
+    pub(super) fn show_rewound(&mut self, chat: Chat, prompt: String) {
+        self.drafts
+            .went_back(chat, prompt.clone(), MakimaId::generate());
         if chat != self.loaded_chat {
-            self.parked_drafts.insert(chat, own);
             let text = self.change_parked(chat, |input| {
                 let Submission { text, images } = input.typed();
                 input.replace(Submission {
@@ -408,7 +262,6 @@ impl App {
         }
         let Submission { text, images } = self.input_box.typed();
         self.tell_made_way(&text, &prompt);
-        self.kept_draft = Some(own);
         self.show_typed(Submission {
             text: prompt,
             images,
@@ -422,8 +275,7 @@ impl App {
     }
 
     /// For when the tab goes. Everything that did not reach the worker becomes
-    /// the draft, with its images, which are too large to be kept with every
-    /// key. Hands out what the user has to know: a message that may have
+    /// the draft, with its images. Hands out what the user has to know: a message that may have
     /// arrived or not is no draft, or it would be sent twice.
     pub(crate) fn leave_input(&mut self) -> Vec<String> {
         if !self.is_shown() {
@@ -432,7 +284,9 @@ impl App {
         self.take_late_answers();
         let _ = self.poll_image_paste();
         self.attach_parked_images();
-        let unsent = self.late.every_unsent().map(|sent| sent.text.as_str());
+        let departed = self.drafts.departed();
+        let unsent = departed.filter(|sent| sent.whereabouts == Whereabouts::Here);
+        let unsent = unsent.map(|sent| sent.text.as_str());
         let unsent = unsent.collect::<Vec<_>>().join("\n");
         let mut told: Vec<String> = self.take_back_sent().into_iter().map(maybe_sent).collect();
         if self.reads_images() {
@@ -441,30 +295,21 @@ impl App {
         if !self.phase.has_draft() {
             told.extend(self.typed_after(NOT_KEPT));
             // What a rewind puts there takes the place of a draft that was kept.
-            let goes = |_, kept: Option<&KeptDraft>, typed: &Submission| {
-                self.phase.is_rewinding() || is_unsaved(kept, typed)
+            let goes = |chat, typed: &Submission| {
+                self.phase.is_rewinding() || self.is_unsaved(chat, typed)
             };
             told.extend(self.parked_after(NOT_KEPT, goes));
             return told;
         }
-        self.keep_draft(true);
-        if !unsent.is_empty()
-            && let Some(client) = &self.session_client
-        {
-            // The user sent it, so the session is no blank one to forget.
-            client.save();
-        }
+        self.keep_draft();
         for chat in self.parked_inputs.keys().copied().collect::<Vec<_>>() {
-            self.keep_parked(chat);
+            self.keep_draft_of(chat);
         }
         self.refresh_session_projection();
-        let is_replaced = |chat, kept: Option<&KeptDraft>| {
-            kept.is_some_and(|kept| {
-                kept.own.is_some() && kept.has_arrived && !kept.is_in(&self.state.projection, chat)
-            })
-        };
-        told.extend(self.parked_after(REPLACED, |chat, kept, _| is_replaced(chat, kept)));
-        if is_replaced(self.loaded_chat, self.kept_draft.as_ref()) {
+        let session = &self.state.projection;
+        let is_replaced = |chat| self.drafts.is_replaced(chat, draft_in(session, chat));
+        told.extend(self.parked_after(REPLACED, |chat, _| is_replaced(chat)));
+        if is_replaced(self.loaded_chat) {
             told.extend(self.typed_after(REPLACED));
         } else if !unsent.is_empty() {
             told.push(format!("{KEPT_AS_DRAFT}:\n{unsent}"));
@@ -478,8 +323,7 @@ impl App {
         if !self.phase.has_draft() {
             return Vec::new();
         }
-        let is_own = |kept: Option<&KeptDraft>| kept.is_some_and(|kept| kept.own.is_some());
-        let mut told = self.parked_after(NOT_KEPT, |_, kept, _| is_own(kept));
+        let mut told = self.parked_after(NOT_KEPT, |chat, _| self.drafts.is_own(chat));
         told.extend(self.typed_after(NOT_KEPT));
         told
     }
@@ -491,14 +335,10 @@ impl App {
     }
 
     /// As [`Self::typed_after`], for {which} of the chats that are not in front.
-    fn parked_after(
-        &self,
-        fate: &str,
-        which: impl Fn(Option<AgentId>, Option<&KeptDraft>, &Submission) -> bool,
-    ) -> Vec<String> {
+    fn parked_after(&self, fate: &str, which: impl Fn(Chat, &Submission) -> bool) -> Vec<String> {
         let told = self.parked_inputs.iter().filter_map(|(chat, parked)| {
             let typed = parked.typed();
-            if typed.is_empty() || !which(*chat, self.parked_drafts.get(chat), &typed) {
+            if typed.is_empty() || !which(*chat, &typed) {
                 return None;
             }
             let (name, images) = (self.name_of(*chat), with_images(typed.images.len()));
@@ -510,10 +350,10 @@ impl App {
         told.collect()
     }
 
-    /// Whether the user changed the input, by clearing it too, and the session
+    /// Whether the user changed the input of {chat} into {typed}, by clearing it too, and the session
     /// was not seen to have that.
-    fn has_unsaved_input(&self) -> bool {
-        is_unsaved(self.kept_draft.as_ref(), &self.input_box.typed())
+    fn is_unsaved(&self, chat: Chat, typed: &Submission) -> bool {
+        self.drafts.is_unsaved(chat, &typed.text, &typed.images)
     }
 
     /// Goes on with what was typed in {old}, whose tab this session has now,
@@ -542,13 +382,10 @@ impl App {
         let is_cleared = typed.is_empty();
         let has_seen = || self.state.projection.draft(None) == old.state.projection.draft(None);
         let goes_along = match is_same_session {
-            true => old.has_unsaved_input() && (!is_cleared || has_seen()),
+            true => old.is_unsaved(old.loaded_chat, &typed) && (!is_cleared || has_seen()),
             false => !is_cleared,
         };
-        let is_own = old
-            .kept_draft
-            .as_ref()
-            .is_some_and(|kept| kept.own.is_some());
+        let is_own = old.drafts.is_own(old.loaded_chat);
         if typed != self.input_box.typed() {
             if goes_along {
                 self.show_typed(typed);
@@ -571,15 +408,10 @@ impl App {
         if old.loaded_chat.is_some() {
             old.swap_input(None);
         }
-        old.doubt_draft();
         self.parked_inputs.extend(old.parked_inputs.drain());
-        let drafts = old.parked_drafts.drain().map(|(chat, mut kept)| {
-            kept.has_given_images = false;
-            (chat, kept)
-        });
-        self.parked_drafts.extend(drafts);
+        self.drafts.go_on_from(&mut old.drafts);
         for chat in self.parked_inputs.keys().copied().collect::<Vec<_>>() {
-            self.keep_parked(chat);
+            self.keep_draft_of(chat);
         }
     }
 }
@@ -587,10 +419,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::mem;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use makima_agent::journal::Draft;
     use makima_domain::LockExt;
+    use makima_domain::id::AgentId;
     use makima_lua::{DroppedPrompt, Removed, Unanswered, WORKER_GONE};
     use makima_providers::ImageMediaType;
     use test_case::test_case;
@@ -753,7 +586,7 @@ mod tests {
     fn an_image_that_was_sent_leaves_the_draft_also_when_another_is_pasted() {
         let mut app = test_app();
         app.input_box.attach_image(screenshot("c2VudA=="));
-        app.keep_draft(true);
+        app.keep_draft();
         app.input_box.take_pending_images();
         app.input_box.attach_image(screenshot("bmV4dA=="));
         app.input_box.set_input("next".into());
@@ -974,6 +807,7 @@ mod tests {
         ("rewinds", User::rewind),
         ("rewinds", User::rewind),
         ("leaves and comes back", User::leave_and_come_back),
+        ("is killed and begins again", User::die),
         ("clears the input", User::clear),
         ("the worker is replaced", User::replace_worker),
         ("the worker is replaced", User::replace_worker),
@@ -1128,7 +962,7 @@ mod tests {
             let (reply, late) = Unanswered::late_for_test();
             let text = sent.text.clone();
             self.taken.push((reply, sent));
-            self.with_app(|app| app.take_back_once(Err(late), text));
+            self.with_app(|app| app.take_back_once(text, || Err(late)));
         }
 
         fn answer_queued(&mut self) {
@@ -1230,8 +1064,11 @@ mod tests {
             self.with_app(move |app| {
                 let on_its_way = Sent {
                     text: sent.text.clone(),
-                    images: sent.images.clone(),
-                    is_delivered,
+                    pictures: sent.images.clone(),
+                    whereabouts: match is_delivered {
+                        true => Whereabouts::WithWorker,
+                        false => Whereabouts::Here,
+                    },
                     chat,
                 };
                 let taken = sent.clone();
@@ -1400,13 +1237,48 @@ mod tests {
 
             let old = mem::replace(&mut self.app, test_app());
             self.remember_notices(&old);
+            self.find(&drafts);
+        }
+
+        /// Nobody told anything, and the worker goes on with what it has.
+        fn die(&mut self) {
+            self.frame();
+            if self.is_cut || self.app.phase.is_rewinding() {
+                return;
+            }
+            self.taken.clear();
+            let waiting = mem::take(&mut self.waiting).into_iter();
+            let (delivered, unsent): (Vec<_>, Vec<_>) =
+                waiting.partition(|waiting| waiting.is_delivered);
+            let delivered = delivered.into_iter().map(|waiting| waiting.sent);
+            self.sent.lock_unpoisoned().extend(delivered);
+            for (_, unread) in mem::take(&mut self.reading) {
+                self.images.retain(|image| *image != unread);
+            }
+            let drafts = self.drafts();
+            // Another client may have written over the draft, which nobody hears any more.
+            let is_mine = |text: String| self.texts.contains(&text);
+            if !words(&drafts[0].text).all(is_mine) {
+                let unsent = unsent.into_iter().map(|waiting| waiting.sent);
+                for Submission { text, images } in unsent.chain([self.held()]) {
+                    self.shown += &format!("{text}{}\n", with_images(images.len()));
+                }
+            }
+            self.check(&both(drafts.clone()));
+            let old = mem::replace(&mut self.app, test_app());
+            self.remember_notices(&old);
+            self.find(&drafts);
+        }
+
+        /// Whoever begins again finds these.
+        fn find(&mut self, drafts: &[Submission; 2]) {
             self.app.hold_draft();
-            self.write_both(MakimaId::generate, &drafts);
+            self.write_both(MakimaId::generate, drafts);
             self.app.restore_resumed_session();
             assert!(self.app.input_box.typed() == drafts[0], "{}", self.story());
             self.is_cut = false;
             self.other = MakimaId::generate();
-            self.go_on_with(&found);
+            self.go_on_with(&both(drafts.clone()));
         }
 
         fn story(&self) -> String {
@@ -1473,7 +1345,7 @@ mod tests {
     /// the draft, and only once; or else it was shown.
     #[test]
     fn nothing_that_the_user_gave_is_lost_or_there_twice() {
-        const USERS: u64 = 12;
+        const USERS: u64 = 40;
         const STEPS_EACH: usize = 80;
         for seed in 0..USERS {
             let mut user = User::new(seed);

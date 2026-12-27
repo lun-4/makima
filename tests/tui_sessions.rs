@@ -35,7 +35,7 @@ use makima_protocol::rpc::{Message, Request, RequestId};
 use makima_protocol::session::OpenedSession;
 use makima_storage::StateDir;
 use makima_storage::session_lock;
-use makima_storage::store::SqliteStore;
+use makima_storage::store::{SqliteStore, Store};
 use makima_store_remote::protocol::STORE_PATH;
 use makima_store_remote::serve_blocking;
 use serde_json::Value;
@@ -226,6 +226,13 @@ impl Home {
             let sessions = makima_ui::AppSession::list(&cwd.to_string_lossy(), &state).ok()?;
             sessions.first().map(|session| session.id)
         })
+    }
+
+    /// Whether a record of the session {id} has {text}.
+    fn has_saved(&self, id: MakimaId, text: &str) -> bool {
+        let store = SqliteStore::open(self.state().path()).unwrap();
+        let records = store.load_all(&id.to_string()).unwrap();
+        records.iter().any(|record| record.payload.contains(text))
     }
 
     /// Whether another makima could open {id} right now.
@@ -421,8 +428,9 @@ fn a_project_is_trusted_by_the_user_alone(answer: &[u8], later: bool) {
 }
 
 /// The worker still looks at the references in the message.
-#[test]
-fn what_was_sent_before_quitting_is_the_draft() {
+#[test_case(false ; "quits")]
+#[test_case(true ; "is_killed")]
+fn what_was_sent_before_the_tui_ends_is_the_draft(is_killed: bool) {
     let home = Home::new();
     let init = "makima.api.register_expander('slow', function()
         while true do makima.async.sleep(20) end
@@ -436,12 +444,20 @@ fn what_was_sent_before_quitting_is_the_draft() {
     tui.type_keys(ENTER);
     // It left the input, and has not arrived.
     tui.wait_for_frame("remember", false);
-    tui.type_keys(INTERRUPT);
-    tui.wait_for_word("draft");
-    tui.wait_for_word("Warning");
-    assert!(tui.wait().success());
-
-    let id = home.session();
+    let id = if is_killed {
+        let id = home.session();
+        wait_for("the draft", || home.has_saved(id, "remember").then_some(()));
+        kill(tui.child.id(), libc::SIGKILL);
+        assert!(!tui.wait().success());
+        wait_for("the lease to lapse", || home.is_free(id).then_some(()));
+        id
+    } else {
+        tui.type_keys(INTERRUPT);
+        tui.wait_for_word("draft");
+        tui.wait_for_word("Warning");
+        assert!(tui.wait().success());
+        home.session()
+    };
     let tui = open_tui(&home, &[&format!("--continue={id}")]);
     tui.wait_for_word("remember");
     assert!(home.provider.turns.try_recv().is_err(), "it was sent");

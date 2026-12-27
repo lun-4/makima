@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 
+use makima_client::Whereabouts;
 use makima_lua::{CloseReason, Frontend, Leaving, ServedWorker, Unanswered};
 use test_case::test_case;
 
@@ -49,8 +50,8 @@ fn send_late(event_loop: &mut EventLoop<'_>, tab: usize) -> flume::Sender<Result
     let (reply, late) = Unanswered::late_for_test();
     let sent = Sent {
         text: SENT.to_owned(),
-        images: Vec::new(),
-        is_delivered: false,
+        pictures: Vec::new(),
+        whereabouts: Whereabouts::Here,
         chat: None,
     };
     let app = &mut event_loop.sessions[tab].app;

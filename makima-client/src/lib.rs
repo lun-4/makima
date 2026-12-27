@@ -21,6 +21,7 @@ mod compactions;
 mod composer;
 mod connection;
 mod dialogs;
+mod drafts;
 mod field;
 mod items;
 mod journal;
@@ -47,6 +48,7 @@ pub use self::{
     action::{ComposeAction, DialogAction, PermissionChoice, SessionAction, Written},
     composer::{BETWEEN, Composer, MAIN, MAY_HAVE_ARRIVED},
     connection::{Call, Connection, Heard, NOT_HERE, Question, refusal_of_unknown},
+    drafts::{Chat, Departed, Drafts, NewDraft, Whereabouts},
     field::{Candidate, Writing},
     lines::Lines,
     out::{Effect, Go, Notice, Out, Reply, decode},
