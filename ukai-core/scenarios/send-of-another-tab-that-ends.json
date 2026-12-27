@@ -1,0 +1,16 @@
+{
+  "about": "another tab ends before its message arrived, and this one writes meanwhile: the next client has both",
+  "behaviour": ["send-12", "draft-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"stored": "ukai.drafts", "is": {"version": 2, "drafts": {"CiM7Wiw1Z99zn1uHHFCRj": {"written": 9000000000000, "text": ""}, "CiM7Wiw1Z99zn1uHHFCRj/another tab": {"written": 9000000000000, "text": "on its way"}}}},
+    {"user": "type", "text": "of this tab"},
+    {"wait": 1000},
+    {"user": "restart"},
+    {"include": "parts/lists.json"},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"draft": {"text": "on its way\n\nof this tab"}}}},
+    {"see": {"notices": [{"text": {"has": "may"}, "is_error": true}]}}
+  ]
+}

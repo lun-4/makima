@@ -651,11 +651,6 @@ p.works::after {
   color: var(--wait);
 }
 
-.scopes {
-  max-height: 9rem;
-  overflow: auto;
-}
-
 .scopes pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

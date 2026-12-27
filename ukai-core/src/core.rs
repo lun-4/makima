@@ -64,6 +64,7 @@ impl Core {
         let saved = (!loaded.is_moved).then(|| loaded.stored.clone());
         let mut known = Known::new(start, loaded.stored);
         known.drafts = drafts;
+        known.drafts.sender = known.fresh_id(Time::default());
         Self {
             network: Network::new(start, &mut known),
             daemon: Daemon::new(),
@@ -109,6 +110,7 @@ impl Core {
         let mut turn = turn_of(now, &mut self.known, &mut self.out);
         self.threads.look_around(&mut turn);
         self.pass_on(now);
+        self.threads.keep_sent(&mut self.known);
         self.save();
         self.known.drafts.save(&mut self.out);
         self.show();
@@ -198,7 +200,7 @@ impl Core {
                         "another tab saved drafts that cannot be read: {problem}"
                     ));
                 }
-                self.threads.drafts_changed(&self.known);
+                self.threads.drafts_changed(&mut self.known);
             }
             Input::Stored { slot, text } if slot == SLOT => self.follow(now, text.as_deref()),
             Input::Stored { .. } => {}

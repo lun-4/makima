@@ -95,7 +95,7 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
                 let unsaved = home.close();
                 drop(guard);
                 for notice in unsaved {
-                    eprintln!("Warning: {notice}");
+                    eprintln!("Warning: {}", notice.replace(char::is_control, " "));
                 }
                 return Ok(());
             }
@@ -111,15 +111,14 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
                     terminal::edit_copy(&name, &text, &env, &mut terminal, &stop)
                 };
                 let edited = edited.map(|(edited, path)| {
-                    if edited == text {
-                        let copy = ReturnedCopy {
-                            name,
-                            path,
-                            known: text,
-                            at_once: began.elapsed() < AT_ONCE,
-                        };
-                        home.watch_copy(&what, copy);
-                    }
+                    let copy = ReturnedCopy {
+                        name,
+                        path,
+                        is_changed: edited != text,
+                        known: edited.clone(),
+                        at_once: began.elapsed() < AT_ONCE,
+                    };
+                    home.watch_copy(&what, copy);
                     edited
                 });
                 home.come_back(what, edited);

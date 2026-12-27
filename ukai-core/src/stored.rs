@@ -5,7 +5,10 @@
 //! Two tabs of a browser are two cores with the same slots. Each writes a whole slot at once, so it
 //! takes in what the other one saved first: see [`Drafts::merge`] and [`Stored::follow`].
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use ukai_json::record;
@@ -25,6 +28,10 @@ const DRAFTS_VERSION: u32 = 2;
 const DRAFTS_PAUSE: Duration = Duration::from_secs(1);
 /// How long it is known that a draft was sent or deleted. A tab that slept for longer brings it back.
 const EMPTY_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Between a message that came back and what was written since.
+pub(crate) const BETWEEN: &str = "\n\n";
+/// Behind the id of a thread, before that of the core which sends something there. No id has it.
+const SENT_BY: char = '/';
 /// The first phones wrote none, and count as 0.
 const VERSION: u32 = 2;
 const BROWSER_DEVICE: &str = "ukai.phone";
@@ -258,11 +265,19 @@ fn read_drafts(text: &str) -> Result<BTreeMap<String, Draft>, String> {
 
 /// Text that was not sent, by the id of its thread. It is saved at once, and then at most once in
 /// [`DRAFTS_PAUSE`].
+///
+/// What a core sent and no worker confirmed is kept beside them, under a key that only this core
+/// writes. So no other tab shows it. If the core ends before the confirmation, the next one that
+/// begins makes a draft of it.
 #[derive(Default)]
 pub(crate) struct Drafts {
     /// [`Core`](crate::Core) sets it with every input.
     pub(crate) now: Time,
+    /// Of this core, when it sends something.
+    pub(crate) sender: String,
     drafts: BTreeMap<String, Draft>,
+    /// The threads with a draft that an earlier core had sent.
+    returned: BTreeSet<String>,
     is_changed: bool,
     save_after: Time,
 }
@@ -278,11 +293,64 @@ impl Drafts {
             Ok(drafts) => (drafts.unwrap_or_default(), None),
             Err(problem) => (BTreeMap::new(), Some(problem)),
         };
-        let drafts = Self {
+        let mut drafts = Self {
             drafts,
             ..Self::default()
         };
+        drafts.take_back();
         (drafts, problem)
+    }
+
+    fn take_back(&mut self) {
+        let sent = self.drafts.iter().filter_map(|(key, draft)| {
+            let (thread, _) = key.split_once(SENT_BY)?;
+            let has_any = !draft.text.is_empty();
+            has_any.then(|| (key.clone(), thread.to_owned(), draft.text.clone()))
+        });
+        for (key, thread, mut text) in sent.collect::<Vec<_>>() {
+            let since = self.get(&thread);
+            if !since.is_empty() {
+                text = text + BETWEEN + since;
+            }
+            self.set(&thread, &text);
+            self.set(&key, "");
+            self.returned.insert(thread);
+        }
+    }
+
+    /// Whether the draft may have arrived already, which is said once.
+    pub(crate) fn has_returned(&mut self, thread: &str) -> bool {
+        self.returned.remove(thread)
+    }
+
+    fn key_of(&self, thread: &str) -> String {
+        format!("{thread}{SENT_BY}{}", self.sender)
+    }
+
+    /// Keeps what this core sent to a thread and no worker confirmed yet.
+    pub(crate) fn sends(&mut self, thread: &str, text: &str) {
+        self.set(&self.key_of(thread), text);
+    }
+
+    /// A core that began meanwhile made a draft of what is still on its way here.
+    pub(crate) fn claim(&mut self, thread: &str, text: &str) {
+        let key = self.key_of(thread);
+        let ours = self.drafts.get(&key);
+        // Without any, the user forgot everything.
+        if ours.is_none_or(|ours| ours.text == text) {
+            return;
+        }
+        let draft = self.get(thread);
+        let since = if draft == text {
+            Some("")
+        } else {
+            let since = draft.strip_prefix(text);
+            since.and_then(|since| since.strip_prefix(BETWEEN))
+        };
+        if let Some(since) = since.map(str::to_owned) {
+            self.set(thread, &since);
+        }
+        self.set(&key, text);
     }
 
     pub(crate) fn get(&self, thread: &str) -> &str {
@@ -474,6 +542,12 @@ mod tests {
         })
     }
 
+    /// All that it knows, also if it is saved already.
+    fn saved_again(drafts: &mut Drafts) -> Option<String> {
+        drafts.is_changed = true;
+        saved(drafts)
+    }
+
     /// Both hear of each save of the other, until nobody has more to say.
     fn talk(one: &mut Drafts, other: &mut Drafts) {
         const MOST_SAVES: usize = 4;
@@ -516,6 +590,82 @@ mod tests {
         other.set(THREAD, later);
         talk(&mut one, &mut other);
         assert_eq!((one.get(THREAD), other.get(THREAD)), (later, later));
+    }
+
+    /// What a core has that begins with this in the slot.
+    fn begins(stored: Option<String>, sender: &str) -> Drafts {
+        let stored = stored.map(|text| (DRAFTS_SLOT, text));
+        let (mut drafts, problem) = Drafts::load(&slots(stored.as_slice()));
+        assert_eq!(problem, None);
+        drafts.sender = sender.to_owned();
+        drafts
+    }
+
+    #[test_case("", TEXT ; "alone")]
+    #[test_case(LATER, "half a thought\n\na whole one" ; "before_what_was_written_since")]
+    fn what_was_not_confirmed_is_a_draft_of_the_next_core(since: &str, expected: &str) {
+        let mut drafts = begins(None, OTHER);
+        drafts.sends(THREAD, TEXT);
+        drafts.set(THREAD, since);
+        assert_eq!(drafts.get(THREAD), since);
+        for is_new in [true, false] {
+            drafts = begins(saved_again(&mut drafts), OTHER);
+            assert_eq!(drafts.get(THREAD), expected);
+            assert_eq!(drafts.has_returned(THREAD), is_new);
+            assert!(!drafts.has_returned(THREAD), "it is said once");
+        }
+    }
+
+    #[test]
+    fn what_another_tab_sends_is_not_shown_and_not_lost() {
+        let (mut one, mut other) = (begins(None, "one"), begins(None, "other"));
+        one.sends(THREAD, TEXT);
+        talk(&mut one, &mut other);
+        assert_eq!(other.get(THREAD), "");
+        other.set(THREAD, LATER);
+        talk(&mut one, &mut other);
+        let mut next = begins(saved_again(&mut other), "next");
+        assert_eq!(next.get(THREAD), format!("{TEXT}{BETWEEN}{LATER}"));
+        assert!(next.has_returned(THREAD));
+        // It arrived, so nobody has it any more.
+        one.sends(THREAD, "");
+        talk(&mut one, &mut other);
+        let next = begins(saved_again(&mut other), "next");
+        assert_eq!(next.get(THREAD), LATER);
+    }
+
+    #[test_case("", false ; "with_nothing_behind_it")]
+    #[test_case(LATER, false ; "with_more_behind_it")]
+    #[test_case(LATER, true ; "and_more_is_written_meanwhile")]
+    fn what_a_new_tab_took_for_lost_is_claimed_again(since: &str, is_late: bool) {
+        let mut one = begins(None, "one");
+        one.sends(THREAD, TEXT);
+        if !is_late {
+            one.set(THREAD, since);
+        }
+        let mut other = begins(saved(&mut one), "other");
+        assert!(other.get(THREAD).starts_with(TEXT));
+        one.now = Time(9);
+        one.set(THREAD, since);
+        one.merge(saved(&mut other).as_deref()).unwrap();
+        one.claim(THREAD, TEXT);
+        talk(&mut one, &mut other);
+        assert_eq!((one.get(THREAD), other.get(THREAD)), (since, since));
+        let next = begins(saved_again(&mut other), "next");
+        assert!(next.get(THREAD).starts_with(TEXT));
+        one.sends(THREAD, "");
+        talk(&mut one, &mut other);
+        let next = begins(saved_again(&mut other), "next");
+        assert_eq!(next.get(THREAD), since);
+    }
+
+    #[test]
+    fn what_the_user_forgot_is_not_claimed() {
+        let mut drafts = begins(None, "one");
+        drafts.sends(THREAD, TEXT);
+        drafts.merge(None).unwrap();
+        drafts.claim(THREAD, TEXT);
+        assert_eq!(saved(&mut drafts), None);
     }
 
     #[test]

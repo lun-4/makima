@@ -60,6 +60,8 @@ const TITLE: &str = " ukai ";
 /// Of the terminal.
 pub(super) const WINDOW_TITLE: &str = "ukai";
 const UNSENT_TITLE: &str = " What you sent ";
+/// The path of a copy follows.
+pub(super) const ALSO_IN: &str = "It is also in";
 const NOTICE_TITLE: &str = " Notice ";
 /// Ages are in minutes, the daemon may be gone for a while, and nobody tells when a plugin changed.
 const REFRESH: Duration = Duration::from_secs(1);
@@ -191,6 +193,8 @@ pub(super) struct Home {
     held: VecDeque<Above>,
     /// When one of them opened by itself.
     came_up: Option<Instant>,
+    /// When what the form for a new thread asks came up, or the user held Enter since then.
+    asked: Option<Instant>,
     /// When the user closed a box above a thread, or held Enter since then.
     box_closed: Option<Instant>,
     /// Of the screen, as the core knows it.
@@ -243,6 +247,7 @@ impl Home {
             above: None,
             held: VecDeque::new(),
             came_up: None,
+            asked: None,
             box_closed: None,
             size: None,
             wrote: None,
@@ -271,10 +276,11 @@ impl Home {
         self.late.end()
     }
 
-    /// The user may go on in an editor that returned.
+    /// The user may go on in an editor that returned, and what they wrote may be refused.
     pub(super) fn watch_copy(&mut self, what: &Edited, copy: ReturnedCopy) {
         if let (Edited::File { id, .. }, Some(thread)) = (what, &self.thread) {
-            let said = copy.at_once.then(|| copy.may_change());
+            let is_open = copy.at_once && !copy.is_changed;
+            let said = is_open.then(|| copy.may_change());
             self.late.watch(thread.id.clone(), *id, copy);
             if let Some(said) = said {
                 self.say(said);
@@ -431,8 +437,18 @@ impl Home {
                 self.leave();
                 self.awaited = Some(thread);
             }
-            Want::Keep { title, text } => {
-                let lines = text.lines().map(str::to_owned).collect();
+            Want::Saving(editor) => self.late.saving(&thread, editor),
+            Want::EditorOver(editor) => self.late.over(&thread, editor),
+            Want::Keep {
+                editor,
+                title,
+                text,
+            } => {
+                let place = self.late.refused(&thread, editor);
+                let place =
+                    place.map(|path| [format!("{ALSO_IN} {}", path.display()), String::new()]);
+                let mut lines: Vec<String> = place.into_iter().flatten().collect();
+                lines.extend(text.lines().map(str::to_owned));
                 self.show(Above::note(title, lines, Some(text)));
             }
             Want::Picture(item, picture) => {
@@ -531,6 +547,7 @@ impl Home {
             Some(Compose { form, .. }) => {
                 let to = form.machine.as_deref().unwrap_or_default();
                 let question = form.question.as_ref();
+                self.asked = question.map(|_| Instant::now());
                 question.map(|question| asked(&self.world, question, to))
             }
             None => match &self.world.revocation {
@@ -580,7 +597,7 @@ impl Home {
 
     #[cfg(test)]
     pub(super) fn pass_a_moment(&mut self) {
-        (self.came_up, self.box_closed, self.wrote) = (None, None, None);
+        (self.came_up, self.asked, self.box_closed, self.wrote) = (None, None, None, None);
         self.catch_up();
     }
 
@@ -1280,6 +1297,9 @@ impl Home {
             self.box_closed = Some(Instant::now());
             return None;
         }
+        if self.is_early_for_the_form(&event) {
+            return None;
+        }
         if matches!(event, Event::Key(_) | Event::Paste(_)) {
             self.duck();
         }
@@ -1296,6 +1316,18 @@ impl Home {
         // What opened just now is what the user asked for.
         self.came_up = None;
         go
+    }
+
+    /// Whether this was hardly meant for what the form for a new thread asks, like a second Enter
+    /// that was to send the form. Each Enter begins the moment again, as one may be held.
+    fn is_early_for_the_form(&mut self, event: &Event) -> bool {
+        let is_early = matches!(event, Event::Key(_) | Event::Paste(_))
+            && self.above.is_some()
+            && self.asked.is_some_and(|at| at.elapsed() < MOMENT);
+        if is_early && matches!(event, Event::Key(key) if key.code == KeyCode::Enter) {
+            self.asked = Some(Instant::now());
+        }
+        is_early
     }
 
     /// Whether this is an Enter right after one that closed a box. In the field below, it would send

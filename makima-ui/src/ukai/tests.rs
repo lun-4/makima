@@ -1,8 +1,9 @@
 //! What the screens show and what their keys do, without a daemon.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -11,6 +12,7 @@ use makima_storage::now_millis;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 use test_case::test_case;
 use ukai_core_host::view::{
     self, Answers, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft,
@@ -28,11 +30,12 @@ use crate::components::keybindings::key;
 use crate::theme::InMemoryThemesProvider;
 
 use super::compose::NO_PROJECT;
-use super::home::{ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
+use super::home::{ALSO_IN, ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
+use super::late::ReturnedCopy;
 use super::parts::percent;
 use super::qr::qr_lines;
 use super::shell::Shell;
-use super::surfaces::{EDITOR, touch};
+use super::surfaces::{EDITOR, PICKER, touch};
 use super::world::World;
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -45,6 +48,8 @@ const QUESTION: &str = "more than 1 GiB";
 const OPENS: &str = "Starting the thread";
 const REASON: &str = "the disk is full";
 const MESSAGE: &str = "hello there";
+/// Into a file, in `$EDITOR`.
+const WRITTEN: &str = "after";
 const PROMPT_THREAD: &str = "_ukai/threads/prompt";
 const PLAN_COPY: &str = "_ukai/transfer/plan";
 const DIALOG: u32 = 4;
@@ -393,13 +398,22 @@ fn the_arrows_go_through_the_rows_of_a_long_message_first() {
 }
 
 fn file(is_refused: bool, text: &str, problem: Option<&str>) -> ThreadPart {
-    let state = json!({ "path": "/note.txt", "file_name": "note.txt",
+    editor(Some(json!({ "path": "/note.txt", "file_name": "note.txt",
         "field": { "revision": 1, "text": text, "caret": 0 }, "is_saving": false,
-        "is_unsaved": is_refused, "is_refused": is_refused, "problem": problem, "earlier": [] });
+        "is_unsaved": is_refused, "is_refused": is_refused, "problem": problem, "earlier": [] })))
+}
+
+fn file_on_its_way() -> ThreadPart {
+    editor(Some(json!({ "path": "/note.txt", "file_name": "note.txt",
+        "field": { "revision": 1, "text": WRITTEN, "caret": 0 }, "is_saving": true,
+        "is_unsaved": true, "is_refused": false, "problem": null, "earlier": [] })))
+}
+
+fn editor(state: Option<Value>) -> ThreadPart {
     ThreadPart::Surface(view::Surface {
         name: EDITOR.to_owned(),
         id: 1,
-        state: Some(serde_json::from_str(&state.to_string()).unwrap()),
+        state: state.map(|state| serde_json::from_str(&state.to_string()).unwrap()),
     })
 }
 
@@ -415,6 +429,77 @@ impl Screen {
         self.home.go_away();
         self.home.come_back(what, Ok(text.to_owned()));
     }
+
+    /// The user writes into a file in `$EDITOR`. Gives the copy that they have there.
+    fn write_file(&mut self) -> PathBuf {
+        let thread = "one".to_owned();
+        let part = file(false, "before", None);
+        self.home.shell().show(View::Thread { thread, part });
+        let Some(Go::Edit { what, name, .. }) = self.home.catch_up() else {
+            panic!("nothing is edited");
+        };
+        let path = NamedTempFile::new().unwrap().into_temp_path();
+        fs::write(&path, WRITTEN).unwrap();
+        let place = path.to_path_buf();
+        self.home.go_away();
+        let copy = ReturnedCopy {
+            name,
+            path,
+            known: WRITTEN.to_owned(),
+            is_changed: true,
+            at_once: false,
+        };
+        self.home.watch_copy(&what, copy);
+        self.home.come_back(what, Ok(WRITTEN.to_owned()));
+        place
+    }
+}
+
+/// {notices} are what is told at the end.
+fn assert_kept(notices: &[String], place: &Path) {
+    let [notice] = notices else {
+        panic!("{notices:?}");
+    };
+    assert!(notice.contains(place.to_str().unwrap()), "{notice}");
+    assert_eq!(fs::read_to_string(place).unwrap(), WRITTEN);
+    fs::remove_file(place).unwrap();
+}
+
+#[test]
+fn a_file_that_was_refused_stays_where_the_box_says() {
+    let mut screen = opened();
+    let place = screen.write_file();
+    screen.part(file_on_its_way());
+    screen.part(file(true, WRITTEN, Some(REASON)));
+    screen.part(editor(None));
+    let shown = screen.draw(BIG).join("\n");
+    let name = place.file_name().unwrap().to_str().unwrap();
+    assert!(shown.contains(ALSO_IN) && shown.contains(name), "{shown}");
+    screen.home.pass_a_moment();
+    screen.key(KeyCode::Enter);
+    assert!(!screen.draw(BIG).join("\n").contains(ALSO_IN));
+    assert_kept(&screen.home.close(), &place);
+}
+
+#[test_case(false ; "before_the_core_began_to_save_it")]
+#[test_case(true ; "while_it_was_saved")]
+fn a_file_that_nobody_confirmed_is_named_at_the_end(is_saving: bool) {
+    let mut screen = opened();
+    let place = screen.write_file();
+    if is_saving {
+        screen.part(file_on_its_way());
+    }
+    assert_kept(&screen.home.close(), &place);
+}
+
+#[test]
+fn a_file_that_was_saved_leaves_no_copy() {
+    let mut screen = opened();
+    let place = screen.write_file();
+    screen.part(file_on_its_way());
+    screen.part(editor(None));
+    assert!(!place.exists());
+    assert!(screen.home.close().is_empty());
 }
 
 #[test]
@@ -488,6 +573,99 @@ fn ctrl_c_leaves_a_thread_that_cannot_be_stopped(link: ThreadLink, leaves: bool)
         thread: "one".to_owned(),
     });
     assert_eq!(left, leaves);
+}
+
+#[test]
+fn ctrl_c_clears_the_message_then_stops_the_turn_and_then_leaves() {
+    let mut screen = opened();
+    let quit = |screen: &mut Screen| {
+        screen.home.handle(Event::Key(key::QUIT.to_key_event()));
+    };
+    let working = |is_working| {
+        ThreadPart::Status(Status {
+            is_working,
+            failure: None,
+        })
+    };
+    screen.part(working(true));
+    let picture = view::Attached {
+        id: 7,
+        name: "one.png".to_owned(),
+        is_read: true,
+    };
+    let typed = view::Field {
+        revision: 1,
+        text: MESSAGE.to_owned(),
+        caret: 0,
+    };
+    screen.part(ThreadPart::Draft(Draft {
+        field: typed,
+        pictures: vec![picture],
+        ..Draft::default()
+    }));
+    screen.told();
+    quit(&mut screen);
+    let cleared = ComposeAction::Write(Written {
+        revision: 1,
+        text: String::new(),
+        caret: 0,
+    });
+    let gone = ComposeAction::Detach { id: 7 };
+    assert_eq!(screen.told(), [cleared, gone].map(ThreadAction::Compose));
+    screen.part(field(1, ""));
+    quit(&mut screen);
+    assert_eq!(screen.told(), [ThreadAction::Stop]);
+    screen.part(working(false));
+    quit(&mut screen);
+    let thread = "one".to_owned();
+    assert!(screen.acted().contains(&Action::Leave { thread }));
+}
+
+#[test_case(KeyCode::Tab, "", None ; "a_plain_tab")]
+#[test_case(KeyCode::BackTab, "", Some("plan") ; "shift_tab")]
+#[test_case(KeyCode::BackTab, "!ls", None ; "shift_tab_in_a_shell_command")]
+fn shift_tab_switches_the_mode(code: KeyCode, text: &str, expected: Option<&str>) {
+    let mut screen = opened();
+    let raw = |value: Value| serde_json::from_value(value).unwrap();
+    screen.part(ThreadPart::Setup(Setup {
+        modes: raw(json!([{ "id": "build", "label": "" }, { "id": "plan", "label": "" }])),
+        config: Some(raw(json!({ "mode": { "id": "build" } }))),
+        ..Setup::default()
+    }));
+    screen.part(field(1, text));
+    screen.told();
+    screen.key(code);
+    let expected = expected.map(|id| json!({ "type": "mode", "id": id }));
+    let told = screen.told().into_iter().map(|act| match act {
+        ThreadAction::Configure(change) => serde_json::to_value(change).unwrap(),
+        act => panic!("{act:?}"),
+    });
+    assert_eq!(told.collect::<Vec<_>>(), Vec::from_iter(expected));
+}
+
+#[test]
+fn a_picker_of_a_plugin_asks_before_it_deletes() {
+    const AGAIN: &str = "Press Ctrl+D again to delete";
+    let mut screen = opened();
+    let state = json!({ "items": [{ "label": "a memory" }] });
+    screen.part(ThreadPart::Surface(view::Surface {
+        name: PICKER.to_owned(),
+        id: 1,
+        state: Some(serde_json::from_value(state).unwrap()),
+    }));
+    screen.told();
+    let delete = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(delete));
+    assert_eq!(screen.told(), []);
+    assert!(screen.text().contains(AGAIN));
+    screen.key(KeyCode::Down);
+    assert!(!screen.text().contains(AGAIN));
+    screen.told();
+    for _ in 0..2 {
+        screen.home.handle(Event::Key(delete));
+    }
+    let deleted = touch(PICKER, 1, &json!({ "type": "delete", "index": 0 }));
+    assert_eq!(screen.told(), [deleted]);
 }
 
 /// The next core is a real one, and shows the thread from the beginning.
@@ -1392,7 +1570,7 @@ fn a_picture_gets_a_number_that_no_other_one_has() {
     screen.acted();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("one.png");
-    std::fs::write(&path, "").unwrap();
+    fs::write(&path, "").unwrap();
     let path = path.display().to_string();
     screen.home.handle(Event::Paste(format!("look at\n{path}")));
     let attached = |screen: &mut Screen| {
@@ -1626,22 +1804,39 @@ fn models_that_come_late_meet_what_was_typed() {
     assert_eq!(screen.chosen(), [NewThreadAction::Model { model }]);
 }
 
-#[test_case(KeyCode::Enter, SourceAnswer::Copy ; "yes")]
-#[test_case(KeyCode::Char('n'), SourceAnswer::No ; "no")]
-#[test_case(KeyCode::Esc, SourceAnswer::No ; "closed")]
-fn a_copy_that_a_thread_needs_is_asked_about(key: KeyCode, expected: SourceAnswer) {
-    let mut screen = Screen::of(world());
-    let question = Some(StartQuestion::Copy {
+fn copy_first() -> StartQuestion {
+    StartQuestion::Copy {
         from: DESK.to_owned(),
         files: 7,
         bytes: 1,
         warnings: vec![WARNING.to_owned()],
         question: Some(QUESTION.to_owned()),
-    });
+    }
+}
+
+fn choose_source() -> StartQuestion {
+    StartQuestion::ChooseSource {
+        reason: REASON.to_owned(),
+        copies: vec![copy(LAPTOP, "/copies/shop")],
+    }
+}
+
+/// The form for a new thread has just asked this.
+fn asking(question: StartQuestion) -> Screen {
+    let mut screen = Screen::of(world());
     screen.form(&NewThread {
-        question,
+        question: Some(question),
         ..form(Placement::Primary)
     });
+    screen
+}
+
+#[test_case(KeyCode::Enter, SourceAnswer::Copy ; "yes")]
+#[test_case(KeyCode::Char('n'), SourceAnswer::No ; "no")]
+#[test_case(KeyCode::Esc, SourceAnswer::No ; "closed")]
+fn a_copy_that_a_thread_needs_is_asked_about(key: KeyCode, expected: SourceAnswer) {
+    let mut screen = asking(copy_first());
+    screen.home.pass_a_moment();
     let shown = screen.text();
     for text in ["7 files", "from desk", WARNING, QUESTION] {
         assert!(shown.contains(text), "{text}: {shown}");
@@ -1653,17 +1848,26 @@ fn a_copy_that_a_thread_needs_is_asked_about(key: KeyCode, expected: SourceAnswe
 #[test_case(KeyCode::Enter, SourceAnswer::From { machine: LAPTOP.to_owned() } ; "chosen")]
 #[test_case(KeyCode::Esc, SourceAnswer::No ; "closed")]
 fn another_copy_stands_in_for_a_primary_that_is_offline(key: KeyCode, expected: SourceAnswer) {
-    let mut screen = Screen::of(world());
-    let question = Some(StartQuestion::ChooseSource {
-        reason: REASON.to_owned(),
-        copies: vec![copy(LAPTOP, "/copies/shop")],
-    });
-    screen.form(&NewThread {
-        question,
-        ..form(Placement::Primary)
-    });
+    let mut screen = asking(choose_source());
+    screen.home.pass_a_moment();
     screen.key(key);
     assert_eq!(screen.chosen(), [NewThreadAction::Answer(expected)]);
+}
+
+#[test_case(copy_first() ; "whether_to_copy")]
+#[test_case(choose_source() ; "which_copy_to_take")]
+fn an_enter_that_was_for_the_form_answers_nothing_that_it_asks(question: StartQuestion) {
+    let mut screen = asking(question);
+    screen.key(KeyCode::Enter);
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.chosen(), []);
+    screen.home.pass_a_moment();
+    screen.key(KeyCode::Enter);
+    let chosen = screen.chosen();
+    assert!(
+        matches!(chosen.as_slice(), [NewThreadAction::Answer(_)]),
+        "{chosen:?}"
+    );
 }
 
 #[test]
