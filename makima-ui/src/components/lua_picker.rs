@@ -67,6 +67,12 @@ pub(crate) fn dialog(items: Vec<PickerItemSpec>, config: &PickerConfig) -> ListP
     picker
 }
 
+/// What to say while the delete key waits for its second press.
+pub(crate) fn delete_question(picker: &ListPicker<PickerEntry>) -> Option<String> {
+    let key = picker.delete_key().filter(|_| picker.delete_confirming())?;
+    Some(format!("Press {} again to delete", key_display(key)))
+}
+
 impl PickerItem for PickerEntry {
     fn label(&self) -> &str {
         &self.label
@@ -190,13 +196,8 @@ impl LuaPicker {
             }
             PickerAction::Consumed | PickerAction::Toggle(..) => {
                 self.reset_timeout();
-                if self.picker.delete_confirming()
-                    && let Some(k) = self.picker.delete_key()
-                {
-                    return LuaPickerAction::Confirming(format!(
-                        "Press {} again to delete",
-                        key_display(k)
-                    ));
+                if let Some(question) = delete_question(&self.picker) {
+                    return LuaPickerAction::Confirming(question);
                 }
                 self.notify_change_if_moved();
                 LuaPickerAction::Consumed

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crossterm::event::KeyEvent;
 use makima_agent::SharedBuf;
@@ -71,8 +72,12 @@ pub(super) struct PluginPicker {
 
 impl PluginPicker {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Option<ThreadAction> {
+        self.handle_key_at(key, Instant::now())
+    }
+
+    fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<ThreadAction> {
         let before = self.list.selected_index();
-        let event = match self.list.handle_key(key) {
+        let event = match self.list.handle_key_at(key, now) {
             PickerAction::Select(_) => json!({ "type": "choice", "index": before? }),
             PickerAction::Delete(index) => json!({ "type": "delete", "index": index }),
             PickerAction::Close => return Some(close(PICKER, self.id)),
@@ -129,6 +134,8 @@ pub(super) struct Surfaces {
     windows: BTreeMap<u64, Window>,
     /// The one that was opened last is on top.
     pub(super) pickers: Vec<PluginPicker>,
+    /// The one that closed last. The key that deleted there may still be held.
+    closed: Option<PluginPicker>,
     pub(super) bars: BarSnapshot,
     pub(super) toasts: ToastSnapshot,
     pub(super) keymaps: KeymapSnapshot,
@@ -142,6 +149,7 @@ impl Surfaces {
             floats: FloatManager::new(),
             windows: BTreeMap::new(),
             pickers: Vec::new(),
+            closed: None,
             bars: BarSnapshot::default(),
             toasts: ToastSnapshot::default(),
             keymaps: KeymapSnapshot::default(),
@@ -173,11 +181,19 @@ impl Surfaces {
             (PICKER, Some(state)) => {
                 if self.pickers.iter().all(|picker| picker.id != *id) {
                     let (items, config) = passed_on::picker(state)?;
-                    let list = dialog(items, &config);
+                    let mut list = dialog(items, &config);
+                    if let Some(closed) = &self.closed {
+                        list = list.after(&closed.list);
+                    }
                     self.pickers.push(PluginPicker { id: *id, list });
                 }
             }
-            (PICKER, None) => self.pickers.retain(|picker| picker.id != *id),
+            (PICKER, None) => {
+                let place = self.pickers.iter().position(|picker| picker.id == *id);
+                if let Some(place) = place {
+                    self.closed = Some(self.pickers.remove(place));
+                }
+            }
             (MENU, state) => {
                 let menu = state.map(serde_json::from_str).transpose()?;
                 return Ok(Some(News::Menu(menu)));
@@ -326,6 +342,8 @@ pub(super) fn seen(id: u64, view: WinView) -> ThreadAction {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -478,6 +496,29 @@ mod tests {
             press(KeyCode::Enter),
             told(json!({ "type": "choice", "index": 1 }))
         );
+    }
+
+    /// `/memory` opens a new picker on what is left after each delete.
+    #[test]
+    fn a_held_key_deletes_one_row() {
+        const FIRST_REPEAT: Duration = Duration::from_millis(500);
+        const REPEAT: Duration = Duration::from_millis(30);
+        let mut surfaces = Surfaces::new();
+        let state = json!({ "items": [{ "label": "alpha" }, { "label": "beta" }] });
+        let key = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let mut now = Instant::now();
+        let mut deleted = 0;
+        for gap in [Duration::ZERO, FIRST_REPEAT, REPEAT, REPEAT, REPEAT] {
+            now += gap;
+            if surfaces.pickers.is_empty() {
+                surfaces.show(&surface(PICKER, Some(state.clone())));
+            }
+            if surfaces.pickers[0].handle_key_at(key, now).is_some() {
+                deleted += 1;
+                surfaces.show(&surface(PICKER, None));
+            }
+        }
+        assert_eq!(deleted, 1);
     }
 
     #[test]

@@ -193,6 +193,8 @@ pub(super) struct Home {
     held: VecDeque<Above>,
     /// When one of them opened by itself.
     came_up: Option<Instant>,
+    /// When what the form for a new thread asks came up, or the user held Enter since then.
+    asked: Option<Instant>,
     /// When the user closed a box above a thread, or held Enter since then.
     box_closed: Option<Instant>,
     /// Of the screen, as the core knows it.
@@ -245,6 +247,7 @@ impl Home {
             above: None,
             held: VecDeque::new(),
             came_up: None,
+            asked: None,
             box_closed: None,
             size: None,
             wrote: None,
@@ -544,6 +547,7 @@ impl Home {
             Some(Compose { form, .. }) => {
                 let to = form.machine.as_deref().unwrap_or_default();
                 let question = form.question.as_ref();
+                self.asked = question.map(|_| Instant::now());
                 question.map(|question| asked(&self.world, question, to))
             }
             None => match &self.world.revocation {
@@ -593,7 +597,7 @@ impl Home {
 
     #[cfg(test)]
     pub(super) fn pass_a_moment(&mut self) {
-        (self.came_up, self.box_closed, self.wrote) = (None, None, None);
+        (self.came_up, self.asked, self.box_closed, self.wrote) = (None, None, None, None);
         self.catch_up();
     }
 
@@ -1293,6 +1297,9 @@ impl Home {
             self.box_closed = Some(Instant::now());
             return None;
         }
+        if self.is_early_for_the_form(&event) {
+            return None;
+        }
         if matches!(event, Event::Key(_) | Event::Paste(_)) {
             self.duck();
         }
@@ -1309,6 +1316,18 @@ impl Home {
         // What opened just now is what the user asked for.
         self.came_up = None;
         go
+    }
+
+    /// Whether this was hardly meant for what the form for a new thread asks, like a second Enter
+    /// that was to send the form. Each Enter begins the moment again, as one may be held.
+    fn is_early_for_the_form(&mut self, event: &Event) -> bool {
+        let is_early = matches!(event, Event::Key(_) | Event::Paste(_))
+            && self.above.is_some()
+            && self.asked.is_some_and(|at| at.elapsed() < MOMENT);
+        if is_early && matches!(event, Event::Key(key) if key.code == KeyCode::Enter) {
+            self.asked = Some(Instant::now());
+        }
+        is_early
     }
 
     /// Whether this is an Enter right after one that closed a box. In the field below, it would send

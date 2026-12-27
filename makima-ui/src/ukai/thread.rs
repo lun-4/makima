@@ -30,6 +30,7 @@ use crate::components::bar;
 use crate::components::input::{InputAction, Placeholder};
 use crate::components::keybindings::{KEYBINDS, ResolvedLabel, key, key_display};
 use crate::components::list_picker::{ListPicker, PickerAction};
+use crate::components::lua_picker::delete_question;
 use crate::components::menu::{Menu, MenuAction};
 use crate::components::model_picker::tier_for_shortcut;
 use crate::components::permission_prompt::{Asker, PermissionPrompt};
@@ -76,6 +77,7 @@ const THEME_APPLIED: &str = "Theme applied";
 const AGAIN_TO_REWIND: &str = "Press esc again to rewind...";
 const TRUST_THERE: &str = "A thread cannot ask that. Run `makima trust add` in its folder on its machine, then stop the thread and write to it";
 const SLASH: char = '/';
+const SHELL: char = '!';
 /// Between a message that came back and what the user wrote.
 const BETWEEN: &str = "\n\n";
 const MARK: char = '@';
@@ -1006,9 +1008,13 @@ impl Open {
             Front::Search => return self.search_key(key),
             Front::List => return self.list_key(key),
             Front::Picker => {
-                let picker = self.surfaces.pickers.last_mut();
-                let act = picker.and_then(|picker| picker.handle_key(key));
-                return self.wants.extend(act.map(Want::Act));
+                let Some(picker) = self.surfaces.pickers.last_mut() else {
+                    return;
+                };
+                let act = picker.handle_key(key);
+                let question = delete_question(&picker.list);
+                self.wants.extend(act.map(Want::Act));
+                return self.wants.extend(question.map(Want::Say));
             }
             Front::Dialog | Front::Window | Front::Plan | Front::Field => {}
         }
@@ -1188,7 +1194,12 @@ impl Open {
         }
         let is_working = self.status.is_working;
         if key::QUIT.matches(key) {
-            return if is_working && self.link == ThreadLink::Ready {
+            // As in a session: a copied selection lets go, and the next press clears the message.
+            return if let Some(text) = self.field.input.take_selected_text() {
+                self.wants.push(Want::Copy(text));
+            } else if !self.field.text().trim().is_empty() || !self.draft.pictures.is_empty() {
+                self.clear_message();
+            } else if is_working && self.link == ThreadLink::Ready {
                 self.act(ThreadAction::Stop);
             } else {
                 self.wants.push(Want::Leave);
@@ -1241,7 +1252,7 @@ impl Open {
             return;
         }
         match key.code {
-            KeyCode::Tab => self.next_mode(),
+            KeyCode::BackTab if !self.is_shell_command() => self.next_mode(),
             KeyCode::Esc if is_working => self.act(ThreadAction::Escape),
             KeyCode::Esc => self.go_back(),
             KeyCode::Up | KeyCode::Down if key.modifiers.is_empty() => {
@@ -1295,6 +1306,18 @@ impl Open {
     fn rewrite(&mut self, text: &str) {
         self.field.input.edit_input(text, text.len());
         self.typed();
+    }
+
+    fn clear_message(&mut self) {
+        self.rewrite("");
+        let pictures: Vec<u32> = self.draft.pictures.iter().map(|it| it.id).collect();
+        for id in pictures {
+            self.compose(ComposeAction::Detach { id });
+        }
+    }
+
+    fn is_shell_command(&self) -> bool {
+        self.field.text().starts_with(SHELL)
     }
 
     fn send(&mut self) {
@@ -1780,7 +1803,7 @@ impl Open {
             _ => Placeholder::Blank,
         };
         let hint = self.surfaces.hint_line();
-        let border = match self.field.text().starts_with('!') {
+        let border = match self.is_shell_command() {
             true => Style::new().fg(theme::current().mode_bash),
             false => theme::current().input_border,
         };

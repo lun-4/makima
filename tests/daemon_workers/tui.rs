@@ -9,6 +9,7 @@ use super::waiting::{self, Screen};
 use super::*;
 
 const TAB: &[u8] = b"\t";
+const SHIFT_TAB: &[u8] = b"\x1b[Z";
 /// As newer terminals send it. Two plain ones together are a single key.
 const ESCAPE_TWICE: &[u8] = b"\x1b[27u\x1b[27u";
 const DOWN: &[u8] = b"\x1b[B";
@@ -376,7 +377,7 @@ fn a_plan_is_implemented_from_the_tui() {
     tui.wait_for_text(PROMPT);
     tui.type_keys(ENTER);
     tui.wait_for_text(ANSWER);
-    tui.type_keys(TAB);
+    tui.type_keys(SHIFT_TAB);
     tui.wait_for_text("[PLAN]");
     tui.type_keys(b"think first");
     tui.type_keys(ENTER);
