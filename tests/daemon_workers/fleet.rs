@@ -1300,7 +1300,6 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
         machine: node.clone(),
         thread: thread.clone(),
         worker_protocol: PROTOCOL_VERSION,
-        by_user: true,
     };
     device.send_request(&open).unwrap();
     device.wait_at_most(HANG_GUARD).unwrap();
@@ -1321,9 +1320,60 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
     assert!(matches!(over, ClientError::Closed), "{over}");
     halt.go_on();
 
-    let opened = owner.open(&node, &thread, true);
+    let opened = owner.open(&node, &thread);
     assert!(opened.is_ok(), "{}", opened.err().unwrap());
     laptop.stop();
+}
+
+/// The worker has the session by then, and the daemon did not write down yet that it is a thread.
+#[test]
+fn a_thread_whose_start_was_cut_off_starts_under_the_next_daemon() {
+    let home = Home::new();
+    let halt = Halt::at(&home, "owning");
+    let mut daemon = DaemonProcess::start(&home.place, Some(&halt));
+    let mut client = connect(&home.place, "test");
+    let mut new = on(&client.welcome.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let thread = Box::new(new);
+    client
+        .send_request(&Request::StartThread { thread })
+        .unwrap();
+    halt.wait();
+    daemon.kill();
+    drop(client);
+
+    let desk = Machine::with(home);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains(PROMPT), "{}", turn.request);
+    turn.finish(ANSWER);
+    let threads = desk.host.threads.list();
+    let [thread] = threads.as_slice() else {
+        panic!("one thread was started: {threads:?}");
+    };
+    desk.host.wait_idle(&thread.session_id);
+    desk.stop();
+}
+
+/// Nothing of it was cut off, so the next crash is the first one.
+#[test]
+fn the_end_of_a_daemon_is_no_crash_of_an_idle_thread() {
+    let home = Home::new();
+    let mut daemon = DaemonProcess::start(&home.place, None);
+    let mut client = connect(&home.place, "test");
+    let thread = Box::new(on(&client.welcome.node));
+    let StartedThread { thread, .. } = client.request(&Request::StartThread { thread }).unwrap();
+    drop(client);
+    daemon.kill();
+
+    let host = Host::start(&home.place);
+    host.wait_idle(&thread);
+    host.prompt(&thread, PROMPT);
+    let turn = home.provider.next_turn();
+    host.wait_working(&thread);
+    host.crash(&thread, &turn);
+    home.provider.next_turn().finish(ANSWER);
+    host.wait_idle(&thread);
+    host.stop();
 }
 
 /// Revoking a machine, or the token of a device, ends what it has open at once.
@@ -1350,7 +1400,7 @@ fn revoke_ends_open_channels() {
         .finish(&format!("{big} {ANSWER}"));
     far.wait_record(ANSWER);
     let stalled = connect(&laptop.home.place, "stalled");
-    let (_reader, mut writer) = stalled.open(&desk.node, &id, true).unwrap();
+    let (_reader, mut writer) = stalled.open(&desk.node, &id).unwrap();
     let subscribe =
         json!({ "jsonrpc": "2.0", "id": 1, "method": SUBSCRIBE, "params": { "session_id": id } });
     writer
@@ -1415,7 +1465,7 @@ fn a_client_that_does_not_read_stalls_only_itself() {
     let id = laptop.start(new).unwrap().thread;
     let turn = desk.home.provider.next_turn();
     let stuck = connect(&laptop.home.place, "stuck");
-    let (_reader, mut writer) = stuck.open(&desk.node, &id, true).unwrap();
+    let (_reader, mut writer) = stuck.open(&desk.node, &id).unwrap();
     let subscribe =
         json!({ "jsonrpc": "2.0", "id": 1, "method": SUBSCRIBE, "params": { "session_id": id } });
     writer
@@ -1523,6 +1573,48 @@ fn a_thread_that_another_makima_has_stays_until_it_can_be_deleted() {
     assert!(machine.threads().is_empty());
     assert_eq!(store.journal_head(&thread).unwrap(), None);
     machine.stop();
+}
+
+#[test]
+fn a_thread_that_is_opened_while_it_is_deleted_gets_no_worker() {
+    let home = Home::new();
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let impatient = Pace {
+        patience: Duration::from_secs(2),
+        ..Pace::default()
+    };
+    let host = Host::start_paced(
+        store,
+        &home.place,
+        NetworkAccess::Host,
+        Relay::Off,
+        None,
+        impatient,
+    );
+    let thread = host.thread(&home);
+    let pid = host.pid(&thread);
+    // It holds up the deletion until it is killed.
+    signal(pid, libc::SIGSTOP);
+    poll_until("every thread of it to stop", || is_paused(pid));
+    let mut client = connect(&home.place, "test");
+    let delete = Request::DeleteThread {
+        machine: host.daemon.node(),
+        thread: thread.clone(),
+    };
+    let deleting = client.send_request(&delete).unwrap();
+    let ukai = UkaiStore::open(&home.place.ukai()).unwrap();
+    poll_until("the deletion to begin", || {
+        let owned = ukai.owned_sessions().unwrap();
+        owned.iter().any(|owned| owned.is_stopped)
+    });
+
+    let opened = smol::block_on(host.threads.attach(&thread, PHONE));
+
+    let refused = opened.err().unwrap().to_string();
+    assert_eq!(refused, ThreadError::Unknown(thread).to_string());
+    client.answer::<Value>(&deleting).unwrap();
+    drop(client);
+    host.stop();
 }
 
 /// The copy goes on without the thread, which does not come back with it.
@@ -2212,7 +2304,7 @@ fn a_thread_whose_copy_failed_tries_again_with_the_next_message() {
     let push = next_push(&mut phone);
     assert!(push.title.contains("failed"), "{}", push.title);
     assert_eq!(push.thread.unwrap().thread, started.thread);
-    let opened = connect(&laptop.home.place, "early").open(&laptop.node, &started.thread, true);
+    let opened = connect(&laptop.home.place, "early").open(&laptop.node, &started.thread);
     let refused = opened.err().unwrap().to_string();
     assert!(refused.contains("Send a message to try again"), "{refused}");
     fs::remove_file(&root).unwrap();

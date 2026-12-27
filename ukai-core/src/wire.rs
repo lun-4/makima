@@ -1038,7 +1038,6 @@ pub(crate) struct OpenOf<'a> {
     pub(crate) thread: &'a str,
     /// The version that this client speaks.
     pub(crate) worker_protocol: u32,
-    pub(crate) by_user: bool,
 }
 
 /// For [`DELETE_THREAD`].
@@ -2706,12 +2705,11 @@ mod tests {
 
     #[test_case(
         OPEN_THREAD,
-        &OpenOf { machine: NODE, thread: TOKEN, worker_protocol: 1, by_user: true },
+        &OpenOf { machine: NODE, thread: TOKEN, worker_protocol: 1 },
         &Request::OpenThread {
             machine: NODE.to_owned(),
             thread: TOKEN.to_owned(),
             worker_protocol: 1,
-            by_user: true,
         };
         "to_open"
     )]

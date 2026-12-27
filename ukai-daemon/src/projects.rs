@@ -39,6 +39,11 @@ pub enum ProjectError {
     State(#[from] StateError),
 }
 
+/// A thread would go without the sandbox that its project may have.
+#[derive(Debug, Error)]
+#[error("{} does not answer, so it is not known whether a project has it; try again", .0.display())]
+pub struct NoAnswer(PathBuf);
+
 pub(crate) fn list(state: &State) -> Vec<ProjectInfo> {
     projects(&state.directory())
 }
@@ -137,9 +142,11 @@ pub(crate) fn at(state: &State, path: &str) -> Option<ProjectInfo> {
 /// A folder on a drive that hangs never answers, and somebody may wait who has given a lease away.
 /// So after [`LOOK_LIMIT`] what is known by then counts: first the paths as they are written, then
 /// with the links in `folder` followed, and then with those in the paths of the projects too, which
-/// had none when they were added.
-pub(crate) async fn around(state: &State, folder: &Path) -> Option<String> {
-    around_by(state, folder, canonicalize_clean).await.project
+/// had none when they were added. Fails when not even the links in `folder` were followed.
+pub(crate) async fn around(state: &State, folder: &Path) -> Result<Option<String>, NoAnswer> {
+    around_by(state, folder, canonicalize_clean)
+        .await
+        .of(folder)
 }
 
 /// Whether a thread of `project` may work in `folder`: no other project is around it. Says no as well
@@ -151,8 +158,19 @@ pub(crate) async fn has(state: &State, project: &str, folder: &Path) -> bool {
 
 struct Around {
     project: Option<String>,
+    /// The links in the folder itself were followed.
+    is_found: bool,
     /// Links were followed, on every drive in question.
     is_sure: bool,
+}
+
+impl Around {
+    fn of(self, folder: &Path) -> Result<Option<String>, NoAnswer> {
+        match self.is_found {
+            true => Ok(self.project),
+            false => Err(NoAnswer(folder.to_owned())),
+        }
+    }
 }
 
 async fn around_by(
@@ -161,6 +179,13 @@ async fn around_by(
     resolve: impl Fn(&Path) -> PathBuf + Send + 'static,
 ) -> Around {
     let mut places = places_here(state);
+    if places.is_empty() {
+        return Around {
+            project: None,
+            is_found: true,
+            is_sure: true,
+        };
+    }
     let mut project = innermost(&places, &normalize_path(folder));
     let folder = folder.to_owned();
     let (tell, news) = flume::unbounded();
@@ -183,8 +208,11 @@ async fn around_by(
             None
         };
         let Some(found) = next.or(late).await else {
-            let is_sure = looks == LOOKS;
-            return Around { project, is_sure };
+            return Around {
+                project,
+                is_found: looks > 0,
+                is_sure: looks == LOOKS,
+            };
         };
         project = found;
         looks += 1;
@@ -479,7 +507,7 @@ mod tests {
             id if id == lib.id => "lib",
             _ => "elsewhere",
         };
-        let found = smol::block_on(around(&state, &at(folder)));
+        let found = smol::block_on(around(&state, &at(folder))).unwrap();
         assert_eq!(found.map(name), expected);
     }
 
@@ -507,6 +535,26 @@ mod tests {
         drop(answers);
     }
 
+    /// Without its sandbox, its thread could do more than the user allowed.
+    #[test]
+    fn a_folder_that_hangs_is_not_taken_for_one_without_a_project() {
+        let root = tempfile::tempdir().unwrap();
+        let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
+        let state = State::load(store, "desk", std::sync::Arc::new(|| 1)).unwrap();
+        let app = root.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        add(&state, &app, None).unwrap();
+        let link = root.path().join("link");
+        let (answers, server) = flume::bounded::<()>(0);
+        let resolve = move |_: &Path| {
+            let _ = server.recv();
+            app.clone()
+        };
+        let found = smol::block_on(around_by(&state, &link, resolve)).of(&link);
+        assert_eq!(found.unwrap_err().to_string(), NoAnswer(link).to_string());
+        drop(answers);
+    }
+
     /// The folder of the project moved, and a link took its place.
     #[cfg(unix)]
     #[test]
@@ -519,7 +567,7 @@ mod tests {
         let app = add(&state, &before, None).unwrap();
         std::fs::rename(&before, &now).unwrap();
         std::os::unix::fs::symlink(&now, &before).unwrap();
-        let found = smol::block_on(around(&state, &now));
+        let found = smol::block_on(around(&state, &now)).unwrap();
         assert_eq!(found, Some(app.id));
     }
 

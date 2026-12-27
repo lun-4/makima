@@ -35,8 +35,8 @@ use makima_protocol::{
     method::{
         ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, Method, NOTIFY, QUESTION, RequestMethod,
         SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_CONFIGURE, SESSION_FLUSH, SESSION_INPUT,
-        SESSION_OPEN, SESSION_RESTORED, SESSION_STATE, SESSION_STOP, SESSION_SYNC, SESSION_TITLE,
-        SHUTDOWN, SUBSCRIBE, notice, read,
+        SESSION_INTERRUPTED, SESSION_OPEN, SESSION_RESTORED, SESSION_STATE, SESSION_STOP,
+        SESSION_SYNC, SESSION_TITLE, SHUTDOWN, SUBSCRIBE, notice, read,
     },
     rpc::{CodecError, Message, Notification, Request, RequestId, RpcError},
     session::{OpenParams, OpenedSession, ShutdownResult},
@@ -251,7 +251,7 @@ impl Worker {
     }
 
     /// The session came out of the store, and what was cut off in it goes on: the worker wakes the
-    /// subagents that were in a turn. The main agent goes on by itself once it is followed.
+    /// subagents that were in a turn. The main agent goes on by itself once it may run.
     pub(crate) fn restored(&self, session_id: &str) -> Result<(), WorkerError> {
         let restored = SessionRestored {
             session_id: session_id.to_owned(),
@@ -261,6 +261,12 @@ impl Worker {
 
     /// Follows the session, and lets its agents run.
     pub(crate) async fn follow(&self, session_id: &str) -> Result<(), WorkerError> {
+        self.subscribe(session_id).await?;
+        self.activate(session_id).await
+    }
+
+    /// Follows the session, whose agents wait for [`Self::activate`].
+    pub(crate) async fn subscribe(&self, session_id: &str) -> Result<(), WorkerError> {
         let subscribe = SubscribeParams {
             session_id: session_id.to_owned(),
             after_ord: None,
@@ -268,6 +274,18 @@ impl Worker {
             held: false,
         };
         within(OPEN_TIMEOUT, self.control.request::<SUBSCRIBE>(&subscribe)).await?;
+        Ok(())
+    }
+
+    /// Whether an agent goes on with a turn that was cut off, once it may run.
+    pub(crate) async fn has_interrupted_turn(&self, session_id: &str) -> Result<bool, WorkerError> {
+        let known = named(session_id);
+        let interrupted = self.control.request::<SESSION_INTERRUPTED>(&known);
+        Ok(within(OPEN_TIMEOUT, interrupted).await?.turns > 0)
+    }
+
+    /// Lets the agents run.
+    pub(crate) async fn activate(&self, session_id: &str) -> Result<(), WorkerError> {
         self.control
             .notify::<SESSION_ACTIVATE>(&named(session_id))?;
         self.settle(session_id).await

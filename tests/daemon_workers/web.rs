@@ -1293,6 +1293,15 @@ fn phone_client() {
     let Route { machines, .. } = desk.ask(&route);
     assert_eq!(machines.len(), 2);
 
+    // A phone may not revoke, so it does not offer that either.
+    page.click("Machines");
+    page.wait_for_text("Add a device");
+    page.wait_until("document.querySelectorAll('.rows li').length > 1");
+    let revokes = page
+        .eval("[...document.querySelectorAll('button')].some((it) => it.innerText === 'Revoke')");
+    assert_eq!(revokes, false);
+    page.click("Threads");
+
     page.click(PROMPT);
     turn.call("bash", &json!({ "command": "true" }));
     page.wait_for_text("Permission");

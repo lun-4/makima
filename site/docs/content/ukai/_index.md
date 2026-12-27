@@ -208,12 +208,22 @@ Then make a code as [for a machine](#from-nothing-to-a-thread-on-the-desk), with
 
 A few things to know about it:
 
-- Whoever holds the unlocked phone can run commands on your machines. If you lose it, revoke it like any other machine. Its connection ends at once, and it cannot come back. Machines you added with a code from that phone go with it unless you keep them. Revoke it on a machine that you did not add that way, or your other machines shut that one out too.
+- Whoever holds the unlocked phone can run commands on your machines. If you lose it, revoke it on one of your computers. Its connection ends at once, and it cannot come back. Threads that it started go on, so stop those that you do not want. A phone itself cannot revoke anything. Machines you added with a code from that phone go with it unless you keep them. Revoke it on a machine that you did not add that way, or your other machines shut that one out too.
 - Whoever controls the web server controls the page, and with it what your phone may do. Use a server you trust.
 - The phone needs a relay, so it does not work with `--relay off`. The relay sees who talks to whom and how much, but not what.
 - If the browser's data is deleted, the key is gone too, and so is what you did not send. Revoke the old entry and scan a new code.
 
 There is also an app for Android. It is an experiment, and you [build it yourself](https://github.com/lun-4/makima/blob/mistress/android/README.md). It scans the same code, needs no web server, and treats your messages as the web client does. It does not show the windows and pickers of plugins. A command that knows this answers in text, as `/btw` does.
+
+## After an update
+
+A daemon that runs stays on the version it began with, and so do its threads. Restart it after you update makima on that machine:
+
+```bash
+systemctl --user restart makima-daemon    # or as you run it
+```
+
+Turns go on when the daemon is back. [Jobs in the background](#jobs-in-the-background) do not.
 
 ## What it does not do
 
@@ -222,7 +232,7 @@ There is also an app for Android. It is an experiment, and you [build it yoursel
 - **A machine that is off is off.** You see its threads in the list as they were, but you cannot read them until it is back.
 - **Nobody shares.** There are no accounts and no read-only access: whoever is in, is you.
 - **Versions should match.** Machines with very different versions of makima refuse to work together, and say which one to update. The list of machines says so too. They still tell each other which devices are yours, so a device that you revoke is out everywhere.
-- **A thread that crashes goes on once.** If the process of a thread dies in the middle of a turn, another one goes on with the turn within half a minute. If that happens again within an hour, the thread stays failed until you open it or send a message, and you get the notice "A thread failed". Where the thread is open already, it says that the turn is over, and goes on with your next message. The same goes for a daemon that dies, but then only the list of threads says so. A restart does not forget the first time. If you stop the daemon yourself, that does not count.
+- **A thread that crashes goes on once.** If the process of a thread dies in the middle of a turn, another one goes on with the turn within half a minute. If that happens again within an hour, the thread stays failed until you send a message, and you get the notice "A thread failed". To open the thread only shows it: the turn is over, and the thread goes on with your next message. The same goes for a daemon that dies, but then only the list of threads says so. A restart does not forget the first time. If you stop the daemon yourself, that does not count.
 - **A killed thread may leave something running.** If the system kills the process of a thread, for example because memory ran out, on Linux the command of a running tool ends with it. What that command had started may go on, and on macOS so does the command. In every other case all of it ends.
 - **A sleeping phone hears nothing.** The page shows what waits for you once you open it. It sends no push notifications.
 

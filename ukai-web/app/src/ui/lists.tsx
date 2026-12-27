@@ -351,7 +351,8 @@ export function Machines({ ask }: { ask: Ask }) {
                   .join(", ")}
               </span>
             </span>
-            {!answers && (
+            {/* The daemon refuses it from a phone. */}
+            {shell.isServed && !answers && (
               <span className="actions">
                 <button
                   type="button"

@@ -258,6 +258,15 @@ fn unsaved_session(id: MakimaId, records: &[String]) -> Result<StoredSession, Re
         .ok_or_else(|| unreadable(HAS_CONTENT.to_owned()))
 }
 
+/// Whether {id} is in the store and nothing was said in it. Whoever named it
+/// went away before it was on record there, and begins it once more.
+fn was_begun(storage: &StateDir, id: MakimaId) -> bool {
+    StoredSession::load(id, storage).is_ok_and(|stored| {
+        SessionJournal::from_session(&stored)
+            .is_ok_and(|journal| matches!(journal.projection().unsaved_session(), Ok(Some(_))))
+    })
+}
+
 impl SessionHost {
     /// Opens a session off the calling thread. One that opened for nobody,
     /// because its client went away, is closed again.
@@ -322,7 +331,13 @@ impl SessionHost {
                 self.open_reset(ctx, in_place_of.ok_or(NOT_LIVE_ERR)?)
             }
             OpenSession::New { model, id } => {
-                let opened = self.open_new(ctx, model, id, reason, beside)?;
+                let opened = match id {
+                    Some(id) if was_begun(&ctx.storage, id) => {
+                        let source = SessionSource::Existing(id);
+                        self.open_stored(ctx, source, OpenReason::Restart, in_place_of, None)?
+                    }
+                    _ => self.open_new(ctx, model, id, reason, beside)?,
+                };
                 // A daemon lists it from here on, and opens it again from the store.
                 if id.is_some()
                     && let Some(runtime) = self.0.runtimes.lock_unpoisoned().get(&opened.session_id)

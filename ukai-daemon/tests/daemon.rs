@@ -30,15 +30,15 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     ADOPTION_TIMEOUT, Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile,
-    LaunchRequest, LaunchSpec, NOT_ENROLLED, NativeSpawner, Network, NoDaemon, OWNER_ONLY, Options,
-    PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME,
-    Web, WorkerOptions, find,
+    LaunchRequest, LaunchSpec, NOT_ENROLLED, NOT_FROM_A_PHONE, NativeSpawner, Network, NoDaemon,
+    OWNER_ONLY, Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner,
+    StartError, TICKET_LIFETIME, Web, WorkerOptions, find,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
 use ukai_protocol::{
     Event, HELLO, Hello, Invitation, NOT_ADOPTED_CODE, NodeInfo, OfferedThread, PROTOCOL_VERSION,
-    ProjectInfo, Refusal, Request, RevocationImpact, Takeover,
+    ProjectInfo, Refusal, Request, RevocationImpact, Takeover, ThreadInfo,
 };
 
 const ELSEWHERE: &str = "elsewhere";
@@ -738,7 +738,6 @@ fn a_thread_is_not_opened_in_another_worker_protocol(is_away: bool) {
         machine: machine.welcome.node.clone(),
         thread: SESSION.to_owned(),
         worker_protocol: WORKER_PROTOCOL_VERSION + 1,
-        by_user: true,
     };
     let refused = at_desk.request::<Value>(&open).unwrap_err().to_string();
     let says = format!(
@@ -766,6 +765,30 @@ impl Spawner for Stuck {
     }
 }
 
+/// A thread without a worker.
+fn resting(session: &str, cwd: &str) -> OwnedSession {
+    OwnedSession {
+        session_id: session.to_owned(),
+        project: None,
+        cwd: cwd.to_owned(),
+        lease: None,
+        flags: Vec::new(),
+        is_stopped: false,
+        cut_off_ms: None,
+        is_given_up: false,
+    }
+}
+
+/// Has `machine`, whose daemon does not run, know a thread with a message that waits for it.
+fn leave_a_message(machine: &Machine) {
+    let cwd = machine.folder("app");
+    let waits = json!({ "project": null, "cwd": cwd, "model": null, "from": null, "since": 0, "prompts": ["hi"] });
+    let ukai = UkaiStore::open(&machine.root.path().join("ukai")).unwrap();
+    ukai.own_session(&resting(SESSION, &cwd)).unwrap();
+    ukai.set_waiting_thread(SESSION, Some(&waits.to_string()))
+        .unwrap();
+}
+
 /// Later the worker would have given up on the answer and left, and nobody had the session.
 #[test]
 fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
@@ -776,18 +799,8 @@ fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
     desk.limits.slice = NEVER;
     desk.limits.call = NEVER;
     let cwd = desk.folder("app");
-    let known = OwnedSession {
-        session_id: SESSION.to_owned(),
-        project: None,
-        cwd: cwd.clone(),
-        lease: None,
-        flags: Vec::new(),
-        is_stopped: false,
-        cut_off_ms: None,
-        is_given_up: false,
-    };
     let ukai = UkaiStore::open(&desk.root.path().join("ukai")).unwrap();
-    ukai.own_session(&known).unwrap();
+    ukai.own_session(&resting(SESSION, &cwd)).unwrap();
     drop(ukai);
     let (desk_up, mut at_desk) = desk.up();
     let prompt = Request::PromptThread {
@@ -829,23 +842,7 @@ fn a_client_that_leaves_does_not_end_a_try_to_deliver() {
     let (asked, starting) = flume::unbounded();
     let (end, over) = flume::bounded(0);
     desk.spawner = Arc::new(Stuck { asked, over });
-    let cwd = desk.folder("app");
-    let known = OwnedSession {
-        session_id: SESSION.to_owned(),
-        project: None,
-        cwd: cwd.clone(),
-        lease: None,
-        flags: Vec::new(),
-        is_stopped: false,
-        cut_off_ms: None,
-        is_given_up: false,
-    };
-    let waits = json!({ "project": null, "cwd": cwd, "model": null, "from": null, "since": 0, "prompts": ["hi"] });
-    let ukai = UkaiStore::open(&desk.root.path().join("ukai")).unwrap();
-    ukai.own_session(&known).unwrap();
-    ukai.set_waiting_thread(SESSION, Some(&waits.to_string()))
-        .unwrap();
-    drop(ukai);
+    leave_a_message(&desk);
     let next_try = |by: &str| {
         let limit = Duration::from_secs(20);
         starting
@@ -860,7 +857,6 @@ fn a_client_that_leaves_does_not_end_a_try_to_deliver() {
         machine: at_desk.welcome.node.clone(),
         thread: SESSION.to_owned(),
         worker_protocol: makima_protocol::hello::PROTOCOL_VERSION,
-        by_user: true,
     };
     let mut looks = desk.client();
     looks.send_request(&open).unwrap();
@@ -889,6 +885,35 @@ fn a_client_that_leaves_does_not_end_a_try_to_deliver() {
     end.send(()).unwrap();
     drop((end, at_desk));
     desk_up.stop();
+}
+
+/// The message waits until its worker has it, and that may be never.
+#[test]
+fn a_message_that_is_stuck_does_not_hold_up_the_news_of_other_machines() {
+    let (mut desk, laptop) = (Machine::new(), Machine::new());
+    let (asked, starting) = flume::unbounded();
+    let (end, over) = flume::bounded(0);
+    desk.spawner = Arc::new(Stuck { asked, over });
+    desk.limits.slice = NEVER;
+    desk.limits.call = NEVER;
+    leave_a_message(&desk);
+    let ukai = UkaiStore::open(&laptop.root.path().join("ukai")).unwrap();
+    ukai.own_session(&resting(ELSEWHERE, &laptop.folder("app")))
+        .unwrap();
+    drop(ukai);
+
+    let (desk_up, mut at_desk) = desk.up();
+    starting.recv_timeout(Duration::from_secs(20)).unwrap();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    join(&mut at_desk, &mut at_laptop);
+    wait_until(&mut at_desk, |client| {
+        let threads: Vec<ThreadInfo> = client.request(&Request::ListThreads {}).unwrap();
+        threads.iter().any(|thread| thread.id == ELSEWHERE)
+    });
+    drop((end, at_desk, at_laptop));
+    for running in [desk_up, laptop_up] {
+        running.stop();
+    }
 }
 
 /// Nothing in a ticket says for which of the two it is.
@@ -1198,8 +1223,14 @@ fn hello_with(token: &str) -> Hello {
     }
 }
 
-/// Asks a daemon as the page on a phone does.
 fn ask_over(link: &Link, request: &Request) -> Value {
+    let answer = answer_over(link, request);
+    assert_eq!(answer.get("error"), None);
+    answer["result"].clone()
+}
+
+/// Asks a daemon as the page on a phone does.
+fn answer_over(link: &Link, request: &Request) -> Value {
     let mut stream = link.streams.open().recv().unwrap().unwrap();
     let mut lines = vec![json!({ "type": "client" })];
     let request = json!(request);
@@ -1221,9 +1252,35 @@ fn ask_over(link: &Link, request: &Request) -> Value {
     }
     let answers = BufReader::new(stream.reader).lines();
     let mut answers = answers.map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
-    let answer = answers.find(|answer| answer["id"] == 1).unwrap();
-    assert_eq!(answer.get("error"), None);
-    answer["result"].clone()
+    answers.find(|answer| answer["id"] == 1).unwrap()
+}
+
+/// Whoever stole it could otherwise shut out every machine for good.
+#[test]
+fn a_phone_revokes_nobody() {
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    join(&mut at_desk, &mut at_laptop);
+    let phone = Actor::new(9);
+    let (link, token) = admit_phone(&desk_up, &mut at_desk, &phone);
+    let laptop_id = at_laptop.welcome.node.clone();
+    let revoke = Request::RevokeNode {
+        node: laptop_id.clone(),
+        keep_nodes: Vec::new(),
+        decline_revocations: Vec::new(),
+    };
+    let refused = answer_over(&link, &revoke);
+    assert_eq!(refused["error"]["message"], NOT_FROM_A_PHONE, "{refused}");
+    let port = find(&desk.state()).unwrap().port;
+    let mut with_token = Client::connect_with(port, &hello_with(&token)).unwrap();
+    let refused = with_token.request::<Value>(&revoke).unwrap_err();
+    assert_eq!(refused.to_string(), NOT_FROM_A_PHONE);
+    assert!(sees_online(&mut at_desk, &laptop_id, true));
+    drop((link, phone, with_token, at_desk, at_laptop));
+    for running in [desk_up, laptop_up] {
+        running.stop();
+    }
 }
 
 fn brought_in_by(client: &mut Client, node: &str) -> Vec<String> {

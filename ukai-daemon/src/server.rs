@@ -63,6 +63,10 @@ use crate::{
 
 /// What a client hears that asks for something of [`Mark::OwnerOnly`] without the daemon's token.
 pub const OWNER_ONLY: &str = "only a makima on the daemon's own machine may ask for this";
+/// What a phone hears that wants to shut a machine out. Whoever stole it could shut out all of them,
+/// and to revoke the phone would bring none of them back.
+pub const NOT_FROM_A_PHONE: &str =
+    "a phone cannot revoke a machine; revoke it on one of your computers";
 const TOKEN_FILE: &str = "daemon.token";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client that has not shown the token may not make the daemon buffer much.
@@ -158,6 +162,8 @@ enum RequestError {
     Plugins(String),
     #[error("{OWNER_ONLY}")]
     OwnerOnly,
+    #[error("{NOT_FROM_A_PHONE}")]
+    NotFromAPhone,
     #[error(transparent)]
     Fleet(#[from] RpcError),
 }
@@ -708,13 +714,11 @@ async fn converse(
                             machine,
                             thread,
                             worker_protocol,
-                            by_user,
                         } = asked;
                         let opening = Opening {
                             thread,
                             client: guest.name.clone(),
                             worker_protocol,
-                            by_user,
                         };
                         match shared.fleet.open(&machine, opening).await {
                             Ok(pipe) => return Ok(Some((id, pipe))),
@@ -772,14 +776,12 @@ fn asks_for_channel(line: &str) -> Option<(RequestId, ask::OpenThread)> {
             machine,
             thread,
             worker_protocol,
-            by_user,
         }) => Some((
             request.id,
             ask::OpenThread {
                 machine,
                 thread,
                 worker_protocol,
-                by_user,
             },
         )),
         _ => None,
@@ -970,6 +972,9 @@ async fn perform(
             keep_nodes,
             decline_revocations,
         } => {
+            if client.is_some_and(|client| mesh.is_client_only(client)) {
+                return Err(RequestError::NotFromAPhone);
+            }
             let choices = mesh.choices(&keep_nodes, &decline_revocations)?;
             ask::RevokeNode::written(mesh.revoke(&node, &choices)?)
         }

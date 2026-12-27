@@ -56,7 +56,7 @@ use test_case::test_case;
 use ukai_daemon::{
     Access, Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, Mount,
     NO_PROVIDER, NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE,
-    PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web, Wish,
+    PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web,
     WorkerOptions,
 };
 
@@ -71,6 +71,7 @@ const BROKEN_INIT: &str = "error('init is broken')";
 const PERMISSION: &str = "session/request_permission";
 const PROMPT: &str = "a question for the model";
 const ANSWER: &str = "the answer of the model";
+const AGAIN: &str = "try it another way";
 const REFUSED: &str = "the model is on holiday";
 /// Says so once it runs, and ends when there is a file `go`.
 const WAITS: &str =
@@ -780,11 +781,7 @@ impl Host {
     }
 
     fn attach(&self, session: &str) -> Client {
-        self.attach_as(session, Wish::GoOn)
-    }
-
-    fn attach_as(&self, session: &str, wish: Wish) -> Client {
-        let attachment = smol::block_on(self.threads.attach(session, PHONE, wish)).unwrap();
+        let attachment = smol::block_on(self.threads.attach(session, PHONE)).unwrap();
         let client = Client {
             to_worker: attachment.to_worker().clone(),
             from_worker: attachment.from_worker().clone(),
@@ -932,6 +929,41 @@ fn a_daemon_outlives_the_shell_of_a_closed_terminal_until_it_has_saved() {
     shell.wait().unwrap();
     poll_until("the daemon to end", || !is_running(daemon));
     assert!(says("ukai daemon stopped"), "it was cut short");
+}
+
+/// A folder on a network drive that does not answer holds up the only thread of the executor.
+#[test]
+fn a_daemon_ends_although_its_executor_stands_still() {
+    let home = Home::new();
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let impatient = Pace {
+        patience: Duration::from_secs(2),
+        ..Pace::default()
+    };
+    let host = Host::start_paced(
+        store,
+        &home.place,
+        NetworkAccess::Host,
+        Relay::Off,
+        None,
+        impatient,
+    );
+    host.thread(&home);
+    let (answer, folder) = flume::bounded::<()>(0);
+    let (stand, stands) = flume::bounded(1);
+    smol::spawn(async move {
+        stand.send(()).unwrap();
+        let _ = folder.recv();
+    })
+    .detach();
+    stands.recv_timeout(HANG_GUARD).unwrap();
+    let (over, ended) = flume::bounded(1);
+    thread::spawn(move || {
+        host.stop();
+        over.send(()).unwrap();
+    });
+    assert_eq!(ended.recv_timeout(HANG_GUARD), Ok(()));
+    drop(answer);
 }
 
 /// A daemon that can be killed, with one thread that has a prompt.
