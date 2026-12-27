@@ -30,7 +30,7 @@ pub use self::{
     plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
     process::detach,
     projects::ProjectError,
-    server::{Daemon, Network, OWNER_ONLY, Options, StartError, Web},
+    server::{Daemon, NOT_FROM_A_PHONE, Network, OWNER_ONLY, Options, StartError, Web},
     state::Now,
     threads::{
         Attachment, BUSY, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, RECOVERY_PAUSE,

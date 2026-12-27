@@ -315,7 +315,7 @@ impl Mesh {
         }
     }
 
-    fn is_client_only(&self, node: NodeId) -> bool {
+    pub(crate) fn is_client_only(&self, node: NodeId) -> bool {
         matches!(
             self.state.directory().get(&Key::Node { node }),
             Some(Body::Node(Node {

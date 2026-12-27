@@ -30,9 +30,9 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     ADOPTION_TIMEOUT, Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile,
-    LaunchRequest, LaunchSpec, NOT_ENROLLED, NativeSpawner, Network, NoDaemon, OWNER_ONLY, Options,
-    PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME,
-    Web, WorkerOptions, find,
+    LaunchRequest, LaunchSpec, NOT_ENROLLED, NOT_FROM_A_PHONE, NativeSpawner, Network, NoDaemon,
+    OWNER_ONLY, Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner,
+    StartError, TICKET_LIFETIME, Web, WorkerOptions, find,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
@@ -1196,8 +1196,14 @@ fn hello_with(token: &str) -> Hello {
     }
 }
 
-/// Asks a daemon as the page on a phone does.
 fn ask_over(link: &Link, request: &Request) -> Value {
+    let answer = answer_over(link, request);
+    assert_eq!(answer.get("error"), None);
+    answer["result"].clone()
+}
+
+/// Asks a daemon as the page on a phone does.
+fn answer_over(link: &Link, request: &Request) -> Value {
     let mut stream = link.streams.open().recv().unwrap().unwrap();
     let mut lines = vec![json!({ "type": "client" })];
     let request = json!(request);
@@ -1219,9 +1225,35 @@ fn ask_over(link: &Link, request: &Request) -> Value {
     }
     let answers = BufReader::new(stream.reader).lines();
     let mut answers = answers.map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
-    let answer = answers.find(|answer| answer["id"] == 1).unwrap();
-    assert_eq!(answer.get("error"), None);
-    answer["result"].clone()
+    answers.find(|answer| answer["id"] == 1).unwrap()
+}
+
+/// Whoever stole it could otherwise shut out every machine for good.
+#[test]
+fn a_phone_revokes_nobody() {
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    join(&mut at_desk, &mut at_laptop);
+    let phone = Actor::new(9);
+    let (link, token) = admit_phone(&desk_up, &mut at_desk, &phone);
+    let laptop_id = at_laptop.welcome.node.clone();
+    let revoke = Request::RevokeNode {
+        node: laptop_id.clone(),
+        keep_nodes: Vec::new(),
+        decline_revocations: Vec::new(),
+    };
+    let refused = answer_over(&link, &revoke);
+    assert_eq!(refused["error"]["message"], NOT_FROM_A_PHONE, "{refused}");
+    let port = find(&desk.state()).unwrap().port;
+    let mut with_token = Client::connect_with(port, &hello_with(&token)).unwrap();
+    let refused = with_token.request::<Value>(&revoke).unwrap_err();
+    assert_eq!(refused.to_string(), NOT_FROM_A_PHONE);
+    assert!(sees_online(&mut at_desk, &laptop_id, true));
+    drop((link, phone, with_token, at_desk, at_laptop));
+    for running in [desk_up, laptop_up] {
+        running.stop();
+    }
 }
 
 fn brought_in_by(client: &mut Client, node: &str) -> Vec<String> {
