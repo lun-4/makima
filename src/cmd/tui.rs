@@ -22,7 +22,7 @@ use makima_ui::{
 };
 
 use super::launcher::{FirstWorker, ProcessLauncher, own_program};
-use super::stack::{Startup, build_startup_stack, session_picker_requested};
+use super::stack::{Build, Startup, build_startup_stack, session_picker_requested};
 use crate::cli::Cli;
 use crate::headless::HeadlessParams;
 use crate::logging;
@@ -76,21 +76,29 @@ fn run_headless(
     warnings: Vec<String>,
 ) -> Result<()> {
     let tiers = model_tiers::load(storage);
-    let mut startup = build_startup_stack(&cli, &cwd, storage, &tiers, None, |_| None)?;
+    let tools = ToolRegistry::global();
+    let build = Build {
+        cli: &cli,
+        cwd: &cwd,
+        storage,
+        tiers: &tiers,
+        tools,
+        model: cli.model.as_ref(),
+        beside: None,
+    };
+    let mut startup = build_startup_stack(build, |_| None)?;
     startup.warnings.extend(warnings);
     let Startup { stack, trust, .. } = startup;
     let mut warnings = startup.warnings;
-    warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
+    warnings.extend(super::unmatched_permission_rules(
+        &stack.config.permissions,
+        tools,
+    ));
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }
-    super::check_disallowed_tools(&cli, ToolRegistry::global())?;
-    super::check_disallowed_servers(
-        &stack.config.agent,
-        ToolRegistry::global(),
-        &cwd,
-        &trust.project_config,
-    )?;
+    super::check_disallowed_tools(&cli, tools)?;
+    super::check_disallowed_servers(&stack.config.agent, tools, &cwd, &trust.project_config)?;
     let sdk = cli.is_sdk_mode();
     let initial_prompt = if sdk {
         None

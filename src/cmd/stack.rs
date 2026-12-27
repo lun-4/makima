@@ -32,6 +32,22 @@ fn should_load_project_env(was_trusted: bool, now_trusted: bool) -> bool {
     !was_trusted && now_trusted
 }
 
+/// What a [`Stack`] is built from.
+#[derive(Clone, Copy)]
+pub(super) struct Build<'a> {
+    pub(super) cli: &'a Cli,
+    pub(super) cwd: &'a Path,
+    pub(super) storage: &'a StateDir,
+    pub(super) tiers: &'a ModelTiers,
+    /// Gets the tools of the plugins. Two stacks need one each while the first
+    /// still runs.
+    pub(super) tools: &'a Arc<ToolRegistry>,
+    /// The user named it for this start.
+    pub(super) model: Option<&'a ModelId>,
+    /// What it starts on without a saved model that can be used.
+    pub(super) beside: Option<&'a ModelId>,
+}
+
 pub(super) struct Stack {
     pub(super) plugin_host: PluginHost,
     pub(super) config: Config,
@@ -62,22 +78,23 @@ fn discover_commands(disable: bool, cwd: &Path, project: &ProjectConfig) -> Vec<
     command::discover_commands(cwd, project)
 }
 
-/// Without a saved model that can be used, it takes {beside}.
-fn build_stack(
-    cli: &Cli,
-    cwd: &Path,
-    storage: &StateDir,
-    tiers: &ModelTiers,
-    trust: &ProjectDecision,
-    beside: Option<&ModelId>,
-) -> Result<(Stack, Vec<String>)> {
+fn build_stack(build: Build<'_>, trust: &ProjectDecision) -> Result<(Stack, Vec<String>)> {
+    let Build {
+        cli,
+        cwd,
+        storage,
+        tiers,
+        tools,
+        model,
+        beside,
+    } = build;
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
 
     let headless = cli.print || cli.is_sdk_mode();
     let command_registry = makima_commands::CommandRegistry::new();
     let mut plugin_host = PluginHost::with_command_registry(
         BUNDLE,
-        Arc::clone(ToolRegistry::global()),
+        Arc::clone(tools),
         command_registry,
         !cli.no_jit,
         if headless {
@@ -102,13 +119,7 @@ fn build_stack(
     let providers = plugin_host
         .provider_registry(Timeouts::from(&config.provider), tiers.clone())
         .context("build provider registry")?;
-    let resolved = setup::resolve_model(
-        &providers,
-        cli.model.as_ref(),
-        beside,
-        &config.provider,
-        storage,
-    );
+    let resolved = setup::resolve_model(&providers, model, beside, &config.provider, storage);
     let policy = &config.provider.model_policy;
     let StartModel { model, needs_login } = start_model(resolved, &providers, policy, cli.print)?;
 
@@ -223,17 +234,14 @@ pub(super) fn session_picker_requested(cli: &Cli) -> bool {
 }
 
 pub(super) fn build_startup_stack(
-    cli: &Cli,
-    cwd: &Path,
-    storage: &StateDir,
-    tiers: &ModelTiers,
-    beside: Option<&ModelId>,
+    build: Build<'_>,
     ask_trust: impl FnOnce(&project::TrustQuestion) -> Option<TrustAnswer>,
 ) -> Result<Startup> {
-    let mut trust = project::resolve(storage, cwd, cli.trust_mode());
+    let storage = build.storage;
+    let mut trust = project::resolve(storage, build.cwd, build.cli.trust_mode());
     load_env_files(&trust.project_config);
 
-    let (mut stack, mut startup_warnings) = build_stack(cli, cwd, storage, tiers, &trust, beside)?;
+    let (mut stack, mut startup_warnings) = build_stack(build, &trust)?;
     let was_trusted = trust.project_config.is_trusted();
     let pattern;
     (trust, pattern) = project::apply_policy(storage, trust, &stack.config.trust);
@@ -249,9 +257,9 @@ pub(super) fn build_startup_stack(
         startup_warnings.extend(trust.state.restricted_warning());
     } else if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
         drop(stack);
-        ToolRegistry::global().clear_lua();
+        build.tools.clear_lua();
         load_env_files(&trust.project_config);
-        let (new_stack, new_warnings) = build_stack(cli, cwd, storage, tiers, &trust, beside)?;
+        let (new_stack, new_warnings) = build_stack(build, &trust)?;
         stack = new_stack;
         startup_warnings = new_warnings;
     } else {
@@ -471,15 +479,16 @@ mod tests {
             TrustAnswer::Trust,
         );
 
-        let (stack, _) = build_stack(
-            &Cli::parse_from(["makima"]),
-            &project,
-            &storage,
-            &ModelTiers::default(),
-            &trust,
-            None,
-        )
-        .unwrap();
+        let build = Build {
+            cli: &Cli::parse_from(["makima"]),
+            cwd: &project,
+            storage: &storage,
+            tiers: &ModelTiers::default(),
+            tools: &Arc::new(ToolRegistry::new()),
+            model: None,
+            beside: None,
+        };
+        let (stack, _) = build_stack(build, &trust).unwrap();
         stack.plugin_host.drain_tasks_for_test();
 
         let toasts = stack.plugin_host.attach_toast_renderer().load_full();
@@ -560,18 +569,20 @@ mod tests {
         assert_eq!(loaded, Some(OpenSession::Stored { id: session.id }));
         assert_eq!(cwd, saved);
         let mut prompted = false;
-        let Startup { stack, trust, .. } = build_startup_stack(
-            &cli,
-            &cwd,
-            &storage,
-            &ModelTiers::default(),
-            None,
-            |question| {
-                prompted = true;
-                assert_eq!(question.folder.path(), canonicalize_clean(&saved));
-                Some(TrustAnswer::Trust)
-            },
-        )
+        let build = Build {
+            cli: &cli,
+            cwd: &cwd,
+            storage: &storage,
+            tiers: &ModelTiers::default(),
+            tools: &Arc::new(ToolRegistry::new()),
+            model: cli.model.as_ref(),
+            beside: None,
+        };
+        let Startup { stack, trust, .. } = build_startup_stack(build, |question| {
+            prompted = true;
+            assert_eq!(question.folder.path(), canonicalize_clean(&saved));
+            Some(TrustAnswer::Trust)
+        })
         .unwrap();
         let trusted = answer != Some(TrustAnswer::Never);
         assert_eq!(prompted, answer.is_none());

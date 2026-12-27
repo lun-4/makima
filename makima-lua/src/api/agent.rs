@@ -43,7 +43,6 @@ use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::template::{IDENTITY_NAME_VAR, env_vars_for};
 use makima_agent::tools::interpreter_bridge;
-use makima_agent::tools::registry::ToolRegistry;
 use makima_agent::tools::{
     Deadline, DescriptionContext, PermissionScopes, ToolAudience, ToolContext, ToolFilter,
     ToolOutputMode,
@@ -448,7 +447,9 @@ async fn tools(
     };
     // Base definitions only: the session injects MCP definitions per
     // request, so baking them into a tools array would freeze the catalog.
-    let defs = ToolRegistry::global().definitions(&vars, &ctx_desc, model.supports_tool_examples());
+    let defs = agent
+        .registry
+        .definitions(&vars, &ctx_desc, model.supports_tool_examples());
 
     Ok((Some(LuaJson(defs)), None))
 }

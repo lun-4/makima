@@ -61,7 +61,7 @@ pub fn run(
     let model_arg = model_arg.as_ref().or(cli.model.as_ref());
     let model = setup::resolve_model(&providers, model_arg, None, &config.provider, &storage)?;
 
-    for warning in super::unmatched_permission_rules(&config.permissions) {
+    for warning in super::unmatched_permission_rules(&config.permissions, ToolRegistry::global()) {
         eprintln!("warning: {warning}");
     }
     super::check_disallowed_tools(cli, ToolRegistry::global())?;

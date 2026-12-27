@@ -35,7 +35,7 @@ use tracing::{error, info, warn};
 use ukai_daemon::{AdoptError, Offer, Offered};
 
 use super::handshake::{FromWorker, Ready, TrustReply};
-use super::stack::{Startup, build_startup_stack, initial_workspace};
+use super::stack::{Build, Startup, build_startup_stack, initial_workspace};
 use crate::cli::Cli;
 use crate::storage_setup::{open_owned_store, open_store};
 
@@ -238,7 +238,17 @@ fn serve(cli: &Cli, launch: Launch, launcher: &LauncherEnd) -> Result<()> {
     }
     let tiers = model_tiers::load(&storage);
     let mut unasked = None;
-    let startup = build_startup_stack(cli, &cwd, &storage, &tiers, beside.as_ref(), |question| {
+    let tools = Arc::new(ToolRegistry::new());
+    let build = Build {
+        cli,
+        cwd: &cwd,
+        storage: &storage,
+        tiers: &tiers,
+        tools: &tools,
+        model: cli.model.as_ref(),
+        beside: beside.as_ref(),
+    };
+    let startup = build_startup_stack(build, |question| {
         asks_trust.then(|| {
             launcher.ask_trust(question).unwrap_or_else(|error| {
                 unasked = Some(error);
@@ -255,14 +265,12 @@ fn serve(cli: &Cli, launch: Launch, launcher: &LauncherEnd) -> Result<()> {
         mut warnings,
         notice,
     } = startup;
-    warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
-    super::check_disallowed_tools(cli, ToolRegistry::global())?;
-    super::check_disallowed_servers(
-        &stack.config.agent,
-        ToolRegistry::global(),
-        &cwd,
-        &trust.project_config,
-    )?;
+    warnings.extend(super::unmatched_permission_rules(
+        &stack.config.permissions,
+        &tools,
+    ));
+    super::check_disallowed_tools(cli, &tools)?;
+    super::check_disallowed_servers(&stack.config.agent, &tools, &cwd, &trust.project_config)?;
 
     let commands = stack.plugin_host.command_registry();
     let _standard_commands = StandardCommands::register(&commands, &stack.commands)

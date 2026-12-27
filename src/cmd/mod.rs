@@ -116,8 +116,10 @@ fn start_logging_and_load_builtins(
 /// Logs each permission rule whose tool nothing registered, and returns it as
 /// a startup warning, so a typo'd section such as `[bassh]` shows up.
 /// Call once logging is up and every plugin has registered its tools.
-fn unmatched_permission_rules(permissions: &PermissionsConfig) -> Vec<String> {
-    let registry = ToolRegistry::global();
+fn unmatched_permission_rules(
+    permissions: &PermissionsConfig,
+    registry: &ToolRegistry,
+) -> Vec<String> {
     permissions
         .unmatched_rules(|tool| registry.get(tool).is_some())
         .into_iter()
