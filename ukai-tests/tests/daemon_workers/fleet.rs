@@ -1413,6 +1413,10 @@ fn a_folder_that_hangs_holds_up_its_own_thread_only() {
     );
 
     drop(answer);
+    // The look that hung may still be ending.
+    poll_until("the folder to be there again", || {
+        smol::block_on(desk.host.threads.attach(&session, PHONE)).is_ok()
+    });
     desk.host.attach(&session).answer_to(1);
     desk.stop();
 }
