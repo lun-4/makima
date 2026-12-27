@@ -871,17 +871,18 @@ pub(super) fn command_outcome(
     loop {
         // What the command changed is told before or after it, and is for [`next_command_event`].
         event_loop.sessions[idx].app.hear_lines();
-        if let Some(outcome) = event_loop.sessions[idx].app.next_ran() {
+        let outcome = event_loop.sessions[idx].app.next_ran();
+        // Every event from before the outcome is there by now.
+        while let Some(event) = pump_command(event_loop, idx) {
+            match event {
+                CommandEvent::News(_) => event_loop.sessions[idx].app.told_later().push_back(event),
+                event => event_loop.handle_command(idx, event),
+            }
+        }
+        if let Some(outcome) = outcome {
             return outcome;
         }
-        let event = pump_command(event_loop, idx);
-        if let Some(event @ CommandEvent::News(_)) = event {
-            event_loop.sessions[idx].app.told_later().push_back(event);
-        } else if let Some(event) = event {
-            event_loop.handle_command(idx, event);
-        } else {
-            std::thread::yield_now();
-        }
+        std::thread::yield_now();
         assert!(Instant::now() < deadline, "nothing came of the command");
     }
 }
@@ -940,7 +941,11 @@ fn pump_command(event_loop: &mut EventLoop<'_>, idx: usize) -> Option<CommandEve
     event_loop.sessions[idx].app.hear_lines();
     while let Some(news) = event_loop.sessions[idx].handles.events.try_next() {
         match news {
-            SessionNews::Command(event) => return Some(event),
+            SessionNews::Command(event) => {
+                // The lines before it come first, as in the loop.
+                event_loop.sessions[idx].app.hear_lines();
+                return Some(event);
+            }
             news => event_loop.handle_wake(Wake::session(idx, news)).unwrap(),
         }
     }

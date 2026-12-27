@@ -2798,6 +2798,8 @@ impl App {
     }
 
     fn hear(&mut self, session: &SessionClient, news: SessionNews, actions: &mut Vec<Action>) {
+        // The lines before it come first, as in the loop.
+        self.hear_lines();
         match news {
             SessionNews::Command(CommandEvent::Ran(outcome)) => self.show_command_outcome(outcome),
             SessionNews::Command(CommandEvent::News(news)) => self.hear_command_news(news),
