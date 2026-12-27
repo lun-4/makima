@@ -927,6 +927,8 @@ fn what_is_written_after_the_editor_and_the_worker_are_gone_is_named() {
     poll_until("the client to give up", || {
         client.port().is_disconnected().then_some(())
     });
+    // Until then it still holds the copy, and another tab leaves it alone.
+    drop(client);
     assert_eq!(unsaved_edits(), [""; 0]);
     fs::write(&editor.copy, AFTER).unwrap();
     remove_unchanged_copies();

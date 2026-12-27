@@ -9315,7 +9315,6 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "tempfile",
- "test-case",
  "ukai-core",
  "ukai-plugins",
  "ukai-tui",
