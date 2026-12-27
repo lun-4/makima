@@ -1325,6 +1325,35 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
     laptop.stop();
 }
 
+/// The worker has the session by then, and the daemon did not write down yet that it is a thread.
+#[test]
+fn a_thread_whose_start_was_cut_off_starts_under_the_next_daemon() {
+    let home = Home::new();
+    let halt = Halt::at(&home, "owning");
+    let mut daemon = DaemonProcess::start(&home.place, Some(&halt));
+    let mut client = connect(&home.place, "test");
+    let mut new = on(&client.welcome.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let thread = Box::new(new);
+    client
+        .send_request(&Request::StartThread { thread })
+        .unwrap();
+    halt.wait();
+    daemon.kill();
+    drop(client);
+
+    let desk = Machine::with(home);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains(PROMPT), "{}", turn.request);
+    turn.finish(ANSWER);
+    let threads = desk.host.threads.list();
+    let [thread] = threads.as_slice() else {
+        panic!("one thread was started: {threads:?}");
+    };
+    desk.host.wait_idle(&thread.session_id);
+    desk.stop();
+}
+
 /// Revoking a machine, or the token of a device, ends what it has open at once.
 #[test]
 fn revoke_ends_open_channels() {

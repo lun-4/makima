@@ -695,6 +695,30 @@ fn only_a_session_that_somebody_counts_on_is_saved_at_once(is_named: bool) {
     assert_eq!(StoredSession::load(id, &fixture.storage).is_ok(), is_named);
 }
 
+/// A daemon that died before it had its new thread on record starts it again.
+/// What has content is another session.
+#[test_case(false ; "nothing_was_said")]
+#[test_case(true ; "something_was_said")]
+fn a_named_session_begins_once_more_while_it_is_empty(has_content: bool) {
+    let fixture = Fixture::new();
+    let mut session = fixture.blank();
+    if has_content {
+        session.push_message(Message::user(PROMPT.into()));
+    }
+    session.save(&fixture.storage).unwrap();
+    let id = session.id;
+    let new = OpenSession::New {
+        model: None,
+        id: Some(id),
+    };
+    let opened = open_as(&fixture, new, OpenReason::Startup);
+    let expected = match has_content {
+        true => Err(OpenSessionError::Exists(id).to_string()),
+        false => Ok(id),
+    };
+    assert_eq!(opened.map_err(|refusal| refusal.message), expected);
+}
+
 /// Records a change that only a later makima knows, so the log of {id} cannot
 /// be loaded.
 fn append_unreadable_record(storage: &StateDir, id: MakimaId) {

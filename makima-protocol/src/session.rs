@@ -42,7 +42,8 @@ pub enum OpenSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<ModelId>,
         /// What the session is to be called, for a client that has talked about
-        /// it before it was there.
+        /// it before it was there. One of that name is opened again as long as
+        /// nothing was said in it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<MakimaId>,
     },
