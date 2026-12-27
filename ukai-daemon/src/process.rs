@@ -1,9 +1,8 @@
 //! Worker processes, apart from what is said to them.
 
-use std::{
-    io,
-    process::{Command, ExitStatus},
-};
+#[cfg(unix)]
+use std::io;
+use std::process::{Command, ExitStatus};
 
 /// Has the process live on when the terminal of this one closes, and not hear an interrupt in it.
 pub(crate) fn detach(command: &mut Command) {

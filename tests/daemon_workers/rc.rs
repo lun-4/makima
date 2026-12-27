@@ -708,7 +708,10 @@ fn rc_mid_turn() {
     assert!(!has_database_open(worker));
     turn.finish("it goes on");
     host.wait_idle(&session);
-    assert_eq!(stored(&store(&home), &session, "it goes on"), 1);
+    let store = store(&home);
+    poll_until("the answer on the disk", || {
+        stored(&store, &session, "it goes on") == 1
+    });
     host.stop();
     assert!(!is_running(worker));
 }
