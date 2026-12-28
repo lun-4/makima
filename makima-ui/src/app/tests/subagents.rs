@@ -1277,6 +1277,7 @@ fn dormant_child_submission_requests_wake() {
     manager
         .detach_incarnation(&target.incarnation().unwrap())
         .unwrap();
+    app.take_turn();
 
     let actions = app.handle_submit(Submission {
         text: INPUT.into(),

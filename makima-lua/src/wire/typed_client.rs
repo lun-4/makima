@@ -154,10 +154,6 @@ impl Typed {
             }
             Passed::Root => self.news.push_back(SessionNews::Root),
             Passed::Command(event) => self.news.push_back(SessionNews::Command(*event)),
-            Passed::State(news) => {
-                self.has_changed = true;
-                self.state.hear(*news);
-            }
             Passed::Journal(message) => {
                 self.has_changed |= matches!(&*message, JournalMessage::Live(record) if record["t"] != DRAFT_RECORD);
                 let is_whole = matches!(*message, JournalMessage::CaughtUp(_));
@@ -209,6 +205,9 @@ impl Typed {
                 if self.asks.remove(&ask).is_some() {
                     self.ask_news(AskNews::Withdrawn(ask));
                 }
+            }
+            Message::Notification(told) => {
+                self.has_changed |= self.state.hears(&told.method, told.params);
             }
             _ => {}
         }

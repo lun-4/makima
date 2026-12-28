@@ -46,6 +46,7 @@ mod socket_tests;
 mod splash;
 #[cfg(test)]
 mod splash_tests;
+#[cfg(test)]
 mod state_reader;
 mod surface;
 #[cfg(test)]
@@ -86,10 +87,11 @@ pub use asking::{Asking, RewindOffer, SessionCalls, Telling};
 pub use asks::{AskAnswer, AskNews, Asked, AskedFor, asked};
 pub use call::{BodySink, RestoreBatch, ToolClickRequest};
 use client::Client;
-pub use config::{ShownConfig, ShownModel};
+pub use config::{ShownConfig, ShownModel, read_config};
 pub(crate) use convert::command::wire_candidate;
 pub use convert::input::activation;
 pub(crate) use convert::input::wire_incarnation;
+pub use convert::model::read_models;
 pub(crate) use convert::wire_prompts;
 pub use editor_copy::{EditorCopy, remove_unchanged_copies, unsaved_edits};
 pub use event_reader::EventReader;
@@ -104,7 +106,6 @@ use session_call::Prompt;
 use socket::{Dialer, Way, WireLimits, WorkerServer};
 pub use socket::{Passage, WorkerAddress};
 pub use splash::SplashFeed;
-pub use state_reader::{StateNews, StateReader};
 pub use surface::{McpReader, Surfaces};
 use surface::{ModePush, Pushed, pushed, pushed_by_host};
 pub use views::FrontendSession;

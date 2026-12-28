@@ -316,8 +316,15 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "for the last save, after the screen is gone",
     ),
 ];
-/// `makima_client::Session` reads the journal for the TUI, and what is drawn from types comes out of that.
-const JOURNAL_READERS: &[&str] = &["JournalReplica", "SessionJournal", "SessionJournalSnapshot"];
+/// `makima_client::Session` reads the journal and the states of agents for the TUI, and what is drawn from
+/// types comes out of that.
+const SECOND_READERS: &[&str] = &[
+    "JournalReplica",
+    "SessionJournal",
+    "SessionJournalSnapshot",
+    "StateNews",
+    "StateReader",
+];
 const HOST_SOURCE: &str = "src/cmd/host.rs";
 const SESSION_HOST: &[&str] = &["HostEnd", "Loopback", "ServedWorker", "SessionHost"];
 const WIRE_LINK: &str = "makima-lua/src/wire/link.rs";
@@ -741,12 +748,12 @@ fn one_module_starts_what_runs_sessions() {
 }
 
 #[test]
-fn the_tui_reads_a_journal_once() {
+fn the_tui_reads_a_session_once() {
     for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
-        for reader in JOURNAL_READERS {
+        for reader in SECOND_READERS {
             assert!(
                 !source.identifiers.iter().any(|name| name == reader),
-                "{} names `{reader}`; ask `App::saved`",
+                "{} names `{reader}`; ask `App::saved` or the `Outbox`",
                 source.path.display()
             );
         }

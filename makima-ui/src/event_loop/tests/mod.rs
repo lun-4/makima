@@ -200,7 +200,15 @@ impl TabCtx {
 impl EventLoop<'_> {
     /// Has the worker know the agent that the user looks at, as it would from
     /// the views of the next frame.
+    /// Has every tab hear what came, as a turn of the loop does, and shows none of what happened yet.
+    pub(in crate::event_loop) fn hear_unshown(&mut self) {
+        for runtime in &mut self.sessions {
+            runtime.app.hear_unshown();
+        }
+    }
+
     pub(in crate::event_loop) fn sync_orchestration(&mut self) {
+        self.hear_unshown();
         let selected = live_agent(self, self.focused);
         self.ctx.orchestration.select(selected);
         self.sync_plan_forms();
@@ -254,6 +262,7 @@ pub(super) fn sync_preparer(
 /// so a test that mutates config without running a frame still sees what a
 /// running UI would.
 fn follow_config(runtime: &mut SessionRuntime) {
+    runtime.app.hear_unshown();
     let _ = runtime.follow_config();
 }
 

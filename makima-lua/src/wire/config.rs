@@ -133,6 +133,11 @@ fn shown_limits(limits: config::ImageLimits) -> ImageLimits {
     }
 }
 
+/// Of a [`config::AgentConfig`].
+pub fn read_config(json: &str) -> serde_json::Result<ShownConfig> {
+    serde_json::from_str::<config::AgentConfig>(json).map(Into::into)
+}
+
 impl From<ShownConfig> for config::AgentConfig {
     fn from(shown: ShownConfig) -> Self {
         let ShownConfig {

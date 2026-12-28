@@ -523,7 +523,7 @@ fn thinking_menu(levels: ThinkingLevels, held: ThinkingConfig) -> (App, String) 
     let mut model = test_model();
     model.thinking_levels = Some(levels);
     let mut app = app_without_splash();
-    commit_root_model(&app, model);
+    commit_root_model(&mut app, model);
     commit_config(
         &root_actor(&app),
         ConfigChange::Patch(ConfigPatch {
@@ -531,6 +531,7 @@ fn thinking_menu(levels: ThinkingLevels, held: ThinkingConfig) -> (App, String) 
             ..Default::default()
         }),
     );
+    app.take_turn();
     app.run_anchored_builtin(BuiltinAction::ThinkingMenu, None);
     let screen = rendered_rows(&mut app, FRAME_WIDTH, FRAME_HEIGHT).join("\n");
     (app, screen)

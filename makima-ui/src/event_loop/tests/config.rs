@@ -87,8 +87,8 @@ fn ui_queue_and_mode_model_projection() {
 #[test]
 fn workflow_toggle_completion_does_not_mutate_another_runtime() {
     smol::block_on(async {
-        let changed = test_runtime(model_named("changed"));
-        let untouched = test_runtime(model_named("untouched"));
+        let mut changed = test_runtime(model_named("changed"));
+        let mut untouched = test_runtime(model_named("untouched"));
         let (changed_manager, changed_root) = changed.handles.manager_and_root();
         let changed_actor = changed_manager.actor(changed_root).unwrap();
         let (untouched_manager, untouched_root) = untouched.handles.manager_and_root();
@@ -108,6 +108,8 @@ fn workflow_toggle_completion_does_not_mutate_another_runtime() {
 
         spawn_root_workflow_toggle(&changed).await.unwrap();
 
+        changed.app.hear_unshown();
+        untouched.app.hear_unshown();
         assert!(changed.app.root_config().workflow);
         assert!(changed_actor.effective_config().unwrap().workflow);
         assert!(!untouched.app.root_config().workflow);
@@ -568,6 +570,7 @@ fn restored_fast_lands_on_the_discovered_model_once(switch: Option<&str>, settle
         let commits = actor.subscribe_config_commits();
         discover_fast_support(&actor).await;
         let queued = actor.reserve_prepared_operation(None).unwrap();
+        runtime.app.hear_unshown();
         assert!(runtime.follow_config());
         let change = match switch {
             Some(id) => model_change(fast_model(id, FastSupport::Supported)),
@@ -577,6 +580,7 @@ fn restored_fast_lands_on_the_discovered_model_once(switch: Option<&str>, settle
             }),
         };
         queued.commit_when_ready(Some(change)).await.unwrap();
+        runtime.app.hear_unshown();
         assert!(runtime.follow_config());
         let settled = settled_config(&actor).await;
         assert_eq!(&*settled.model.id.id, settled_model);

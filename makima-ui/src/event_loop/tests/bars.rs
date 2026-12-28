@@ -256,6 +256,7 @@ fn full_order(event_loop: &mut EventLoop<'_>) {
 
 /// Publishes the views and waits for the plugins to answer them.
 pub(super) fn publish(event_loop: &mut EventLoop<'_>, host: &PluginHost) {
+    event_loop.hear_unshown();
     event_loop.mark_views_dirty();
     event_loop.publish_views();
     host.drain_tasks_for_test();

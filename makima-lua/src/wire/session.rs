@@ -38,9 +38,8 @@ use makima_protocol::event::{
 use makima_protocol::hello::ClientId;
 use makima_protocol::method::{
     COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND, COMMANDS_NEWS, JOURNAL, JOURNAL_REPLAY,
-    JOURNAL_SAVED, JOURNAL_START, LOGIN_NEWS, MODELS_LIST, Method, SESSION_CONFIG, SESSION_EVENT,
-    SESSION_HOLD, SESSION_INPUT, SESSION_ROOT, SESSION_STATE, SESSION_SYNC, TOOL_BUF,
-    TOOL_BUF_RESYNC, notice, read,
+    JOURNAL_SAVED, JOURNAL_START, LOGIN_NEWS, Method, SESSION_EVENT, SESSION_HOLD, SESSION_ROOT,
+    SESSION_SYNC, TOOL_BUF, TOOL_BUF_RESYNC, notice, read,
 };
 #[cfg(test)]
 use makima_protocol::method::{SESSION_ADMITTED, SESSION_CANCELLED};
@@ -63,7 +62,6 @@ use super::call::{BodySink, HostRequest};
 #[cfg(test)]
 use super::convert::event::actor_event;
 use super::convert::event::{live_tool_buf, root_news, wire_event, wire_subagent, wire_work};
-use super::convert::model::model_listing;
 use super::convert::wire_lines;
 use super::input::{Answer, InputWoken, SessionInput, Shared};
 use super::passed::{Passed, ids_after, is_passed};
@@ -71,7 +69,6 @@ use super::patience::PATIENCE;
 use super::port::{CallQueue, PortMessage};
 use super::session_call::{CommandEvent, OpenCalls, Outgoing, Reply, SessionCall};
 use super::shown::advance;
-use super::state_reader::StateNews;
 use super::{encode_error, encode_result};
 use crate::WARM_TOOL_CAP;
 use crate::session_commands::SeatNews;
@@ -968,10 +965,6 @@ impl SessionReceiver {
         }
     }
 
-    fn tell_state(&self, news: StateNews) {
-        self.hand(Passed::State(Box::new(news)));
-    }
-
     fn hand(&self, passed: Passed) {
         let _ = self.lines.send(passed);
     }
@@ -1114,22 +1107,6 @@ impl SessionReceiver {
                 actor_event(read::<SESSION_ROOT>(params)?.news).map(|_| self.hand(Passed::Root))?;
             }
             TOOL_BUF => self.hand(Passed::Buffer(Box::new(read::<TOOL_BUF>(params)?))),
-            SESSION_INPUT => {
-                let input = read::<SESSION_INPUT>(params)?;
-                self.tell_state(StateNews::Input(Box::new(input)));
-            }
-            SESSION_CONFIG => {
-                let config = read::<SESSION_CONFIG>(params)?;
-                self.tell_state(StateNews::Config(Box::new(config)));
-            }
-            SESSION_STATE => {
-                let state = read::<SESSION_STATE>(params)?;
-                self.tell_state(StateNews::Session(Arc::new(state)));
-            }
-            MODELS_LIST => {
-                let models = model_listing(read::<MODELS_LIST>(params)?);
-                self.tell_state(StateNews::Models(Arc::new(models)));
-            }
             #[cfg(test)]
             SESSION_ADMITTED => self.calls.admitted(read::<SESSION_ADMITTED>(params)?),
             #[cfg(test)]

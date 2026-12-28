@@ -1,9 +1,5 @@
-//! What the agents of a session run with, how they stand towards new input, and what the session shares. A
-//! client feeds it from the same queue as its `makima_client::Session`, so there are no locks and nothing is
-//! asked twice.
-//!
-//! It is for what is drawn from types and for what plugins get. What is sent, queued, asked or stopped is up
-//! to the `Session`, and so is everything of the journal.
+//! What the agents of a session run with, how they stand towards new input, and what the session shares,
+//! typed, for tests of the worker.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -11,18 +7,13 @@ use std::sync::Arc;
 use makima_agent::AgentId;
 use makima_protocol::config::ConfigState;
 use makima_protocol::input::{AgentLifecycle, InputState};
+use makima_protocol::method::{MODELS_LIST, SESSION_CONFIG, SESSION_INPUT, SESSION_STATE, read};
 use makima_protocol::session::SessionState;
+use serde_json::Value;
 
 use super::config::ShownConfig;
+use super::convert::model::model_listing;
 use crate::orchestration::ModelListing;
-
-/// What a line says of that state.
-pub enum StateNews {
-    Input(Box<InputState>),
-    Config(Box<ConfigState>),
-    Session(Arc<SessionState>),
-    Models(Arc<ModelListing>),
-}
 
 #[derive(Default)]
 pub struct StateReader {
@@ -40,19 +31,21 @@ struct Unconfirmed {
 }
 
 impl StateReader {
-    pub fn hear(&mut self, news: StateNews) {
-        match news {
-            StateNews::Input(input) => {
+    /// Tells whether that was about any of it.
+    pub fn hears(&mut self, method: &str, params: Value) -> bool {
+        match method {
+            SESSION_INPUT => {
+                let input = read::<SESSION_INPUT>(params).unwrap();
                 if let Some(unconfirmed) = &mut self.unconfirmed {
                     unconfirmed.inputs.remove(&input.agent);
                 }
                 match input.lifecycle {
                     AgentLifecycle::Removed => self.inputs.remove(&input.agent),
-                    _ => self.inputs.insert(input.agent, Arc::from(input)),
+                    _ => self.inputs.insert(input.agent, Arc::new(input)),
                 };
             }
-            StateNews::Config(news) => {
-                let ConfigState { agent, config, .. } = *news;
+            SESSION_CONFIG => {
+                let ConfigState { agent, config, .. } = read::<SESSION_CONFIG>(params).unwrap();
                 if let Some(unconfirmed) = &mut self.unconfirmed {
                     unconfirmed.configs.remove(&agent);
                 }
@@ -61,9 +54,14 @@ impl StateReader {
                     None => self.configs.remove(&agent),
                 };
             }
-            StateNews::Session(session) => self.session = session,
-            StateNews::Models(models) => self.models = Some(models),
+            SESSION_STATE => self.session = Arc::new(read::<SESSION_STATE>(params).unwrap()),
+            MODELS_LIST => {
+                let models = model_listing(read::<MODELS_LIST>(params).unwrap());
+                self.models = Some(Arc::new(models));
+            }
+            _ => return false,
         }
+        true
     }
 
     /// The link is gone. What is known stays until it [is back](Self::resumed).

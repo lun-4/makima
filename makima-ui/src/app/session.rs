@@ -652,6 +652,7 @@ mod tests {
                 }))),
         )
         .unwrap();
+        app.take_turn();
         let rules = vec![StoredRule {
             tool: "bash".into(),
             scope: None,

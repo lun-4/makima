@@ -80,6 +80,11 @@ pub(in crate::wire) fn wire_models(session_id: String, listing: ModelListing) ->
     }
 }
 
+/// Of a [`wire::ModelList`].
+pub fn read_models(json: &str) -> serde_json::Result<ModelListing> {
+    serde_json::from_str(json).map(model_listing)
+}
+
 pub(in crate::wire) fn model_listing(list: wire::ModelList) -> ModelListing {
     let wire::ModelList {
         session_id: _,

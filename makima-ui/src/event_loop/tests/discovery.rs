@@ -119,6 +119,7 @@ fn open(event_loop: &mut EventLoop<'_>, model: &str) {
 
 /// Has the app take in what its worker says of the models by now.
 fn show_models(event_loop: &mut EventLoop<'_>) {
+    event_loop.hear_unshown();
     let app = &mut event_loop.sessions[0].app;
     let _ = app.poll_models();
 }

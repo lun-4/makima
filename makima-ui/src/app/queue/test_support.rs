@@ -50,11 +50,11 @@ impl App {
         };
         let QueuedMessage { text, images } = msg;
         let input = AgentInput::new(text, images);
-        actor_queue(root.into())
-            .try_push(QueueItem {
-                input,
-                displayed: None,
-            })
-            .is_ok()
+        let pushed = actor_queue(root.into()).try_push(QueueItem {
+            input,
+            displayed: None,
+        });
+        self.take_turn();
+        pushed.is_ok()
     }
 }

@@ -1,4 +1,5 @@
 use crate::BUNDLE;
+use crossterm::event::{Event, KeyCode};
 use makima_lua::test_support::PluginHostTestExt;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use test_case::test_case;
 
 use super::{
     PROBE_COMMAND, ProbeFor, command_outcome, probe, pump_until, run_command, select_child_chat,
-    start_command, with_event_loop, with_event_loop_providers,
+    set_preparer, start_command, sync_preparer, with_event_loop, with_event_loop_providers,
 };
 use crate::chat::Chat;
 use crate::components::Action;
@@ -522,6 +523,7 @@ const FAILED: &str = "failed-provider";
 const CHECK_FAILURE: &str = "too old";
 const THINKING_MODEL: &str = "anthropic/claude-opus-4-6";
 const PLAN_HEADING: &str = "# Plan Mode";
+const PLAN_MODE: &str = "plan";
 const PLAN_COMMAND_PLUGIN: &str = "plan_mode_command";
 
 /// Records the system prompt and options of every request, then ends the turn.
@@ -598,6 +600,64 @@ fn blank_session_sends_always_thinking_to_the_provider() {
             let snapshot = manager.actor(root).unwrap().snapshot();
             snapshot.status == makima_agent::actor::ActorStatus::Idle && snapshot.latest.is_some()
         });
+    });
+}
+
+/// The tab does not know of the change yet when the message leaves.
+#[test_case(true; "model")]
+#[test_case(false; "mode")]
+fn a_message_right_behind_a_change_runs_with_it(changes_model: bool) {
+    with_event_loop(|event_loop| {
+        let (before, old_requests) = recording_provider();
+        let (after, new_requests) = recording_provider();
+        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+        let actor = manager.actor(root).unwrap();
+        let model = actor.effective_config().unwrap().model.clone();
+        let runs_on = ConfigChange::Patch(ConfigPatch {
+            model: Some(PreparedProvider {
+                model: model.clone(),
+                provider: before,
+            }),
+            ..ConfigPatch::default()
+        });
+        let operation = actor.reserve_prepared_operation(None).unwrap();
+        smol::block_on(operation.commit_when_ready(Some(runs_on))).unwrap();
+        let provider = Arc::clone(&after);
+        let prepare = sync_preparer(move |model| {
+            Ok(PreparedProvider {
+                model,
+                provider: Arc::clone(&provider),
+            })
+        });
+        set_preparer(&event_loop.ctx, prepare);
+        event_loop.sync_orchestration();
+        let app = &event_loop.sessions[0].app;
+        let shown = app.root_config();
+        let change = match changes_model {
+            true => Action::ChangeModel(model_id(THINKING_MODEL)),
+            false => Action::ChangeMode(PLAN_MODE.into()),
+        };
+
+        event_loop.dispatch(0, vec![change]);
+        let app = &event_loop.sessions[0].app;
+        assert!(Arc::ptr_eq(&shown, &app.root_config()));
+        event_loop.handle_input(Event::Paste(PROMPT.into()));
+        event_loop.handle_input(Event::Key(KeyCode::Enter.into()));
+
+        let requests = if changes_model {
+            &new_requests
+        } else {
+            &old_requests
+        };
+        let (system, _) = requests.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
+        assert_eq!(system.contains(PLAN_HEADING), !changes_model);
+        pump_until(event_loop, |event_loop| {
+            let app = &event_loop.sessions[0].app;
+            !Arc::ptr_eq(&shown, &app.root_config())
+        });
+        let config = event_loop.sessions[0].app.root_config();
+        assert_eq!(config.mode.plan_path().is_some(), !changes_model);
+        assert_eq!(config.model.id != model.id, changes_model);
     });
 }
 

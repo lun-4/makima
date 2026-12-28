@@ -714,6 +714,7 @@ fn plan_picker_retirement_discards_open_draft(child: bool, closed: bool) {
                 })),
         )
         .unwrap();
+        app.take_turn();
         app.sync_focused_plan_form();
     } else {
         set_root_mode(&mut app, Mode::Build);
@@ -1107,7 +1108,7 @@ fn image_path_paste_follows_plan_ownership(approval_pending: bool) {
 fn staged_model_matching_session_model_approves_without_override() {
     let mut app = plan_app();
     app.stage_plan_selection(model_selection(Some(LATE_MODEL_SPEC), None, None));
-    commit_root_model(&app, Model::from_id(model_id(LATE_MODEL_SPEC)));
+    commit_root_model(&mut app, Model::from_id(model_id(LATE_MODEL_SPEC)));
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Down)));
     let actions = app.press_enter();
@@ -2153,7 +2154,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                         let (target, rx) =
                             spawn_input_child_with_mode(&mut app, TASK_ID, "matrix-agent", mode);
                         let config = target.effective_config().unwrap().unwrap();
-                        commit_root_model(&app, config.model.clone());
+                        commit_root_model(&mut app, config.model.clone());
                         if child {
                             bind_actor_target(&app, target.clone());
                         }
@@ -2170,6 +2171,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                         if child && selected_busy {
                             type_and_submit(&mut app, "active");
                             received_input(&rx);
+                            app.take_turn();
                         }
                         app.input_box.set_input("shared draft\nsecond line".into());
                         with_image(&mut app);
@@ -2211,6 +2213,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                         if closed {
                             follow_agents(&mut app);
                             target.close_subtree().unwrap();
+                            app.take_turn();
                         }
                         let rows = rendered_rows(&mut app, width, height);
                         let geometry = app.layout_geometry(Rect::new(0, 0, width, height));

@@ -72,6 +72,7 @@ fn app_with_split_vision(child_vision: bool) -> (App, [(AgentRef, bool); 2]) {
             },
         );
     }
+    app.take_turn();
     (app, agents)
 }
 
@@ -130,6 +131,7 @@ fn image_paste_in_a_dormant_chat_checks_the_model_it_wakes_with(child_vision: bo
     root.manager()
         .detach_incarnation(&child.incarnation().unwrap())
         .unwrap();
+    app.take_turn();
     assert!(app.focused_config().is_none());
 
     app.update(Msg::Paste(IMAGE_PATH_PASTE.into()));

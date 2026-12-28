@@ -3,13 +3,15 @@ use std::iter;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use makima_client::Latest;
 use makima_domain::LockExt;
 use makima_domain::id::AgentId;
 use makima_lua::Passed;
 use makima_protocol::acp::SESSION_REQUEST_PERMISSION;
 use makima_protocol::ask::AnswerKey;
 use makima_protocol::method::{
-    JOURNAL, QUESTION, QUEUE_REMOVE, SESSION_ADMITTED, SESSION_INPUT, SHELL_NEWS,
+    JOURNAL, MODELS_LIST, QUESTION, QUEUE_REMOVE, SESSION_ADMITTED, SESSION_CONFIG, SESSION_INPUT,
+    SESSION_STATE, SHELL_NEWS,
 };
 use makima_providers::ImageSource;
 use serde_json::{Value, json};
@@ -40,9 +42,18 @@ struct NearEnd {
 
 impl NearEnd {
     fn state(&self) -> Option<Passed> {
+        const STATES: [&str; 4] = [SESSION_INPUT, SESSION_CONFIG, SESSION_STATE, MODELS_LIST];
         let session = self.session.as_ref()?;
-        let passed = iter::from_fn(|| session.try_next().ok());
-        passed.into_iter().find(|it| matches!(it, Passed::State(_)))
+        let mut passed = iter::from_fn(|| session.try_next().ok());
+        passed.find(|passed| {
+            let Passed::Line(line) = passed else {
+                return false;
+            };
+            let line: Value = serde_json::from_str(line).unwrap();
+            line["method"]
+                .as_str()
+                .is_some_and(|it| STATES.contains(&it))
+        })
     }
 }
 
@@ -72,6 +83,29 @@ fn blocks(images: &[ImageSource]) -> Vec<Value> {
     blocks.collect()
 }
 
+fn told(method: &str, params: &Value) -> Passed {
+    let line = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+    Passed::Line(line.to_string())
+}
+
+/// What the worker would say again of these agents and the session.
+fn states_of(outbox: &Outbox, agents: &[AgentId]) -> Vec<Passed> {
+    let raw = |it: Latest<'_>| serde_json::from_str::<Value>(it.raw.text()).unwrap();
+    let session = &outbox.session;
+    let mut states = Vec::new();
+    for agent in agents {
+        let id = agent.to_string();
+        if let Some(config) = session.config(&id).map(raw) {
+            let config = json!({ "agent": agent, "config": config });
+            states.push(told(SESSION_CONFIG, &config));
+        }
+        states.extend(session.input(&id).map(|it| told(SESSION_INPUT, &raw(it))));
+    }
+    states.extend(session.shared().map(|it| told(SESSION_STATE, &raw(it))));
+    states.extend(session.models().map(|it| told(MODELS_LIST, &raw(it))));
+    states
+}
+
 impl App {
     /// From now on a test answers what this client sends.
     pub(crate) fn far_end(&mut self) -> FarEnd {
@@ -84,11 +118,13 @@ impl App {
         let (passed, heard) = flume::unbounded();
         let meanwhile = Arc::default();
         let before = self.queue.outbox.take();
-        let (session, state) = before
-            .map(|outbox| (outbox.lines, outbox.state.into_inner()))
-            .unzip();
+        let agents = self.chats.iter().filter_map(|chat| chat.agent_id);
+        let agents: Vec<AgentId> = agents.chain(self.queue.root()).collect();
+        for state in before.iter().flat_map(|outbox| states_of(outbox, &agents)) {
+            let _ = passed.send(state);
+        }
         let near = NearEnd {
-            session,
+            session: before.map(|outbox| outbox.lines),
             written,
             passed: heard,
             meanwhile: Arc::clone(&meanwhile),
@@ -97,7 +133,7 @@ impl App {
             let _ = passed.send(Passed::Back(link));
         }
         let id = self.state.id.to_string();
-        self.queue.outbox = Some(Outbox::new(id, Box::new(near), state.unwrap_or_default()));
+        self.queue.outbox = Some(Outbox::new(id, Box::new(near)));
         FarEnd {
             written: asked,
             passed,
@@ -106,18 +142,27 @@ impl App {
         }
     }
 
-    /// Hears no more than one line, and gives it back.
+    /// Hears what came. What happened is shown later, in its turn.
+    pub(crate) fn hear_unshown(&mut self) {
+        if let Some(outbox) = &mut self.queue.outbox {
+            outbox.hear_all();
+        }
+    }
+
+    /// Goes on with what was heard and at most one more line, and gives that back.
     pub(crate) fn hear_next(&mut self) -> Option<Value> {
         let outbox = self.queue.outbox.as_mut()?;
-        let passed = outbox.next_line(|lines| lines.try_next()).ok()?;
-        let line = match &passed {
-            Passed::Line(line) => serde_json::from_str(line).unwrap(),
-            _ => Value::Null,
-        };
-        outbox.hear(passed);
+        let line = outbox.lines.try_next().ok().map(|passed| {
+            let line = match &passed {
+                Passed::Line(line) => serde_json::from_str(line).unwrap(),
+                _ => Value::Null,
+            };
+            outbox.hear(passed);
+            line
+        });
         self.follow_outbox();
         self.show_asks();
-        Some(line)
+        line
     }
 
     pub(crate) fn runs_command(&self) -> bool {

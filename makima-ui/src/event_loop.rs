@@ -767,11 +767,14 @@ impl<'t> EventLoop<'t> {
             .map(|rt| rt.generation)
             .collect::<Vec<_>>()
         {
-            if let Some(idx) = self.runtime_position(generation) {
-                let has_ended = self.sessions[idx].follow_end();
-                if self.go_on(idx) || has_ended {
-                    went_on.insert(generation);
-                }
+            let went = self
+                .runtime_position(generation)
+                .is_some_and(|idx| self.go_on(idx));
+            // The worker may have said that it is over.
+            let position = self.runtime_position(generation);
+            let has_ended = position.is_some_and(|idx| self.sessions[idx].follow_end());
+            if went || has_ended {
+                went_on.insert(generation);
             }
         }
         for (i, rt) in self.sessions.iter_mut().enumerate() {

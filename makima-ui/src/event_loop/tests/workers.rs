@@ -4,8 +4,9 @@
 use std::convert::Infallible;
 
 use makima_agent::BufferSnapshot;
-use makima_lua::{CloseReason, Frontend, Leaving, Passed, ServedWorker, StateNews};
+use makima_lua::{CloseReason, Frontend, Leaving, Passed, ServedWorker};
 use makima_protocol::acp::SESSION_PROMPT;
+use makima_protocol::method::{SESSION_INPUT, SESSION_STATE};
 use test_case::test_case;
 
 use super::views::spawn_child_chat;
@@ -547,7 +548,8 @@ fn a_run_that_ended_while_the_link_was_away_is_over_and_rings_no_bell() {
         let root = runtime.handles.root;
         let input = (*runtime.app.queue.input(root).unwrap()).clone();
         // The worker tells again how its agents stand.
-        let stands = Passed::State(Box::new(StateNews::Input(Box::new(input))));
+        let line = json!({ "jsonrpc": "2.0", "method": SESSION_INPUT, "params": input });
+        let stands = Passed::Line(line.to_string());
         for passed in [Passed::Lost, Passed::Back(1), stands, Passed::Resumed] {
             event_loop.handle_wake(Wake::Line(0, passed)).unwrap();
         }
@@ -555,6 +557,22 @@ fn a_run_that_ended_while_the_link_was_away_is_over_and_rings_no_bell() {
         assert_eq!(runtime.app.status, Status::Idle);
         assert!(runtime.notifications.pending_completion.is_none());
         assert!(!runtime.app.take_pending_bell());
+    });
+}
+
+/// Nothing wakes the loop again, so a tab that looked before it heard would take input until something does.
+#[test]
+fn a_tab_stops_in_the_turn_in_which_it_hears_that_its_session_ended() {
+    with_event_loop(|event_loop| {
+        while event_loop.go_on(0) {}
+        let runtime = &event_loop.sessions[0];
+        let state =
+            json!({ "session_id": runtime.id(), "yolo": false, "ended": { "type": "deleted" } });
+        let line = json!({ "jsonrpc": "2.0", "method": SESSION_STATE, "params": state });
+        let events = &runtime.handles.events;
+        events.pass_for_test(Passed::Line(line.to_string()));
+        let _ = event_loop.tick();
+        assert_eq!(event_loop.sessions[0].app.phase, Phase::Ended);
     });
 }
 
@@ -566,8 +584,7 @@ fn posted(event_loop: &EventLoop<'_>, text: &str) -> Passed {
     Passed::Event(Box::new(serde_json::from_value(event).unwrap()))
 }
 
-/// Nor the keys, the screen and the other tabs. The state of the tab is read in each turn, which looks at
-/// lines before they are heard.
+/// Nor the keys, the screen and the other tabs.
 #[test]
 fn a_burst_does_not_keep_the_loop() {
     const TURNS: usize = 4;

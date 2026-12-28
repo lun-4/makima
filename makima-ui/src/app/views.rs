@@ -107,7 +107,7 @@ impl App {
             self.chats[self.active_chat].agent_id,
         );
         let outbox = self.queue.outbox.as_ref();
-        let shared = outbox.map(|outbox| outbox.state().session());
+        let shared = outbox.map(|outbox| outbox.shared());
         view.yolo = shared.as_ref().is_some_and(|shared| shared.yolo);
         view.restricted = self.trust_question.is_some();
         let StorageView {

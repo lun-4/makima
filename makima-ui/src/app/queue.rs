@@ -115,7 +115,7 @@ impl MessageQueue {
 
     /// How {agent} stands towards new input.
     pub(crate) fn input(&self, agent: AgentId) -> Option<Arc<InputState>> {
-        self.outbox.as_ref()?.state().input(agent)
+        self.outbox.as_ref()?.input(agent)
     }
 
     pub(crate) fn fence_cancelled_presentations(&mut self, run_id: u64) {

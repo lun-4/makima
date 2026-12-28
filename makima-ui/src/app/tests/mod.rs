@@ -90,7 +90,15 @@ use tempfile::TempDir;
 
 impl App {
     pub(crate) fn tick(&mut self) -> Dirty {
+        self.take_turn();
         self.tick_at(Instant::now())
+    }
+
+    /// A fixture has no event loop that lets it hear what came before it goes on.
+    pub(crate) fn take_turn(&mut self) {
+        if !self.follows_worker {
+            self.hear_unshown();
+        }
     }
 }
 
@@ -595,6 +603,11 @@ fn permissions(app: &App) -> &PermissionManager {
     app.fixture.permissions.as_ref().unwrap()
 }
 
+fn set_yolo(app: &mut App, enabled: bool) {
+    permissions(app).set_yolo(enabled);
+    app.take_turn();
+}
+
 fn root_actor(app: &App) -> makima_agent::actor::AgentActorHandle {
     app.root_actor().unwrap()
 }
@@ -607,8 +620,9 @@ fn root_submissions(app: &App) -> Vec<String> {
         .collect()
 }
 
-fn commit_root_config(app: &App, change: makima_agent::actor::ConfigChange) {
+fn commit_root_config(app: &mut App, change: makima_agent::actor::ConfigChange) {
     commit_config(&root_actor(app), change);
+    app.take_turn();
 }
 
 fn commit_config(
@@ -667,8 +681,9 @@ fn set_root_mode(app: &mut App, mode: Mode) {
     app.project_root_mode(&previous, &agent_mode);
 }
 
-fn commit_root_model(app: &App, model: Model) {
+fn commit_root_model(app: &mut App, model: Model) {
     commit_model(&root_actor(app), model);
+    app.take_turn();
 }
 
 fn commit_model(actor: &makima_agent::actor::AgentActorHandle, model: Model) {
@@ -2245,6 +2260,7 @@ fn commit_target_plan_path(app: &mut App, target: &AgentRef, path: &str, root: b
             })
             .unwrap();
     }
+    app.take_turn();
     if root {
         app.project_root_mode(&previous, &mode);
     }
@@ -2255,6 +2271,7 @@ fn commit_target_plan_path(app: &mut App, target: &AgentRef, path: &str, root: b
 fn focus_chat(app: &mut App, index: usize, target: &AgentRef) {
     app.active_chat = index;
     bind_actor_target(app, target.clone());
+    app.take_turn();
     app.sync_focused_queue();
     app.read_asks();
 }
@@ -2349,6 +2366,7 @@ fn model_options_app(child: bool, plan: bool) -> (TempDir, App, AgentRef) {
         model_id(PLAN_OPTIONS_MODEL),
         model_id(PLAN_OPTIONS_OTHER),
     ])));
+    app.take_turn();
     (tmp, app, target)
 }
 
@@ -2998,6 +3016,7 @@ fn close_input_child(app: &mut App, info: &SubagentInfo) {
     assert_eq!(target.id(), info.agent_id);
     follow_agents(app);
     target.close_subtree().unwrap();
+    app.take_turn();
 }
 
 const BELL_TOOL_NAME: &str = "bash";

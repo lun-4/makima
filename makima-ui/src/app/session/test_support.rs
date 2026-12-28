@@ -285,6 +285,7 @@ impl App {
         if let Some(permissions) = &self.fixture.permissions {
             permissions.restore(snapshot);
         }
+        self.take_turn();
         self.fixture.journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
         self.state = SessionState::from_session(&session).unwrap();
         self.session_key = session.id.to_string();

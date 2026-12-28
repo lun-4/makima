@@ -7,7 +7,7 @@
 //! says to it, then its event. The app goes on with it up to the next that is [for the event
 //! loop](ForLoop), so nothing overtakes anything, whether it was heard in the loop or while a key was handled.
 
-use std::cell::{RefCell, RefMut};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter;
 use std::mem;
@@ -23,9 +23,10 @@ use makima_client::{
     ask_named, notification,
 };
 use makima_domain::id::AgentId;
+use makima_lua::orchestration::ModelListing;
 use makima_lua::{
-    AnswerKey, AskAnswer, AskNews, Asking, CommandEvent, EventReader, Passed, SessionCalls,
-    SessionClient, ShownConfig, StateReader, Telling, WORKER_GONE, asked,
+    AnswerKey, AskAnswer, AskNews, Asking, CommandEvent, EventReader, InputState, Passed,
+    SessionCalls, SessionClient, SessionState, ShownConfig, Telling, WORKER_GONE, asked,
 };
 use makima_providers::{ImageMediaType, ImageSource};
 use serde_json::Value;
@@ -33,6 +34,7 @@ use serde_json::Value;
 use self::desk::{Desk, Errand, Talks};
 #[cfg(debug_assertions)]
 use self::drawn::Drawn;
+use self::typed::Typed;
 use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
 use super::saved::SavedSession;
 use super::{App, Msg, Notice};
@@ -46,12 +48,12 @@ mod drawn;
 pub(crate) mod stand_in;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod typed;
 
 /// What the user is told of something that nobody hears of any more.
 pub(crate) const LOST_MEANWHILE: &str =
     "the connection to the session worker was lost, so this may have happened or not";
-/// So many lines are heard in one turn of the event loop at most, and looked at before their turn. A flood
-/// starves neither the keys nor the screen.
+/// So many lines are heard in one turn of the event loop at most. A flood starves neither the keys nor the screen.
 pub(crate) const MOST_AT_ONCE: usize = 256;
 /// How long one turn goes on with what came before it draws and looks at the keys again.
 const TURN: Duration = Duration::from_millis(30);
@@ -142,10 +144,7 @@ type GoesOn = Box<dyn FnOnce(&mut App, Answer) + Send>;
 pub(crate) struct Outbox {
     lines: Box<dyn Lines>,
     session: Session,
-    /// What agents run with and how they stand, typed. It decides nothing that the session knows.
-    state: RefCell<StateReader>,
-    /// Lines that were taken in before their turn, as somebody [read the state](Self::state).
-    ahead: RefCell<VecDeque<Passed>>,
+    typed: RefCell<Typed>,
     out: Out,
     /// The number of the connection.
     link: u64,
@@ -186,10 +185,10 @@ impl Outbox {
     /// With everything that came of the session until now.
     pub(crate) fn of(client: &SessionClient) -> Self {
         let id = client.session_id().to_owned();
-        Self::new(id, Box::new(client.clone()), StateReader::default())
+        Self::new(id, Box::new(client.clone()))
     }
 
-    fn new(session_id: String, lines: Box<dyn Lines>, state: StateReader) -> Self {
+    fn new(session_id: String, lines: Box<dyn Lines>) -> Self {
         let screen = Screen {
             word: Word::Session,
             is_rich: true,
@@ -205,8 +204,7 @@ impl Outbox {
         let mut outbox = Self {
             lines,
             session,
-            state: RefCell::new(state),
-            ahead: RefCell::default(),
+            typed: RefCell::default(),
             out: Out::default(),
             link: 0,
             is_over: false,
@@ -281,49 +279,11 @@ impl Outbox {
         self.heard.extend(news.into_iter().map(Heard::News));
     }
 
-    /// The state as of what came, also of lines that nobody heard yet. They keep their place. In a flood it
-    /// is behind, but never behind what was heard.
-    pub(super) fn state(&self) -> RefMut<'_, StateReader> {
-        let room = MOST_AT_ONCE.saturating_sub(self.ahead.borrow().len());
-        for _ in 0..room {
-            let Ok(passed) = self.lines.try_next() else {
-                break;
-            };
-            self.put_ahead(passed);
-        }
-        self.state.borrow_mut()
-    }
-
-    /// What it says of the state counts at once.
-    fn put_ahead(&self, passed: Passed) {
-        let mut state = self.state.borrow_mut();
-        match passed {
-            Passed::State(news) => return state.hear(*news),
-            Passed::Lost => state.lost(),
-            Passed::Resumed => state.resumed(),
-            _ => {}
-        }
-        self.ahead.borrow_mut().push_back(passed);
-    }
-
     /// Whether the user has to hear that a record could not be read. Once for each time.
     fn take_not_loaded(&mut self) -> bool {
         let is_loaded = !self.saved().is_unread();
         let was_told = mem::replace(&mut self.is_not_loaded_told, !is_loaded);
         !is_loaded && !was_told
-    }
-
-    /// The next in its turn, if `next` has none that comes before it.
-    fn next_line(
-        &self,
-        next: impl Fn(&dyn Lines) -> Result<Passed, flume::TryRecvError>,
-    ) -> Result<Passed, flume::TryRecvError> {
-        loop {
-            if let Some(passed) = self.ahead.borrow_mut().pop_front() {
-                return Ok(passed);
-            }
-            self.put_ahead(next(&*self.lines)?);
-        }
     }
 
     fn hear(&mut self, passed: Passed) {
@@ -348,13 +308,15 @@ impl Outbox {
                 }
             }
             Passed::Command(event) => self.leave(ForLoop::Command(*event)),
-            Passed::State(_) => debug_assert!(false, "it is taken before its turn"),
             Passed::Drawn(event) => {
                 // Its row comes first.
                 self.collect();
                 self.heard.push_back(Heard::Drawn(event));
             }
-            Passed::Resumed => self.leave(ForLoop::Resumed),
+            Passed::Resumed => {
+                self.session.is_told_again();
+                self.leave(ForLoop::Resumed);
+            }
             Passed::Lost => self.let_go(),
             Passed::Back(link) => {
                 self.link = link;
@@ -410,8 +372,24 @@ impl Outbox {
         self.session.calls_of(&agent)
     }
 
+    /// What an agent runs with, if it does.
     pub(crate) fn config(&self, agent: AgentId) -> Option<Arc<ShownConfig>> {
-        self.state().config(agent)
+        self.typed.borrow_mut().config(&self.session, agent)
+    }
+
+    /// How an agent stands towards new input.
+    pub(super) fn input(&self, agent: AgentId) -> Option<Arc<InputState>> {
+        self.typed.borrow_mut().input(&self.session, agent)
+    }
+
+    pub(super) fn shared(&self) -> Arc<SessionState> {
+        let shared = self.typed.borrow_mut().shared(&self.session);
+        shared.unwrap_or_default()
+    }
+
+    /// `None` until the worker said so.
+    pub(super) fn models(&self) -> Option<Arc<ModelListing>> {
+        self.typed.borrow_mut().models(&self.session)
     }
 
     /// What is new in the conversations.
@@ -548,7 +526,7 @@ impl Outbox {
     fn hear_while(&mut self, mut takes_more: impl FnMut() -> bool) -> bool {
         let mut is_news = false;
         while !self.is_over && takes_more() {
-            match self.next_line(|lines| lines.try_next()) {
+            match self.lines.try_next() {
                 Ok(passed) => {
                     is_news |= !matches!(passed, Passed::Buffer(_));
                     self.hear(passed);
@@ -571,13 +549,9 @@ impl Outbox {
         let since = Instant::now();
         self.flush();
         while !is_known(self) {
-            let next = |lines: &dyn Lines| {
-                let next = lines.next_soon(since);
-                next.ok_or(flume::TryRecvError::Empty)
-            };
-            match self.next_line(next) {
-                Ok(passed) => self.hear(passed),
-                Err(_) => {
+            match self.lines.next_soon(since) {
+                Some(passed) => self.hear(passed),
+                None => {
                     // It may be over.
                     self.hear_all();
                     return;
@@ -796,14 +770,9 @@ impl App {
         Some(outbox)
     }
 
-    /// Takes one more line. It is heard at once if none waits before it, and otherwise in its turn.
     pub(crate) fn hear_line(&mut self, passed: Passed) {
         if let Some(outbox) = self.outbox() {
-            let is_next = outbox.ahead.get_mut().is_empty();
-            outbox.put_ahead(passed);
-            if is_next && let Some(passed) = outbox.ahead.get_mut().pop_front() {
-                outbox.hear(passed);
-            }
+            outbox.hear(passed);
         }
     }
 
@@ -840,7 +809,7 @@ impl App {
     /// Whether something was heard that nobody went on with yet.
     pub(crate) fn has_heard(&self) -> bool {
         let outbox = self.queue.outbox.as_ref();
-        outbox.is_some_and(|it| !(it.heard.is_empty() && it.ahead.borrow().is_empty()))
+        outbox.is_some_and(|it| !it.heard.is_empty())
     }
 
     fn show_asks(&mut self) -> bool {

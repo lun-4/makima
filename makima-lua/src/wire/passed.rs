@@ -10,8 +10,8 @@ use makima_protocol::command::CompletionUpdate;
 use makima_protocol::event::SessionEventParams;
 use makima_protocol::login::LoginNewsParams;
 use makima_protocol::method::{
-    ANSWERED, ASK_WITHDRAWN, AUTH_REQUIRED, JOURNAL, JOURNAL_SAVED, JOURNAL_START, QUESTION,
-    SESSION_ADMITTED, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT,
+    ANSWERED, ASK_WITHDRAWN, AUTH_REQUIRED, JOURNAL, JOURNAL_SAVED, JOURNAL_START, MODELS_LIST,
+    QUESTION, SESSION_ADMITTED, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT,
     SESSION_STATE, SHELL_NEWS,
 };
 use makima_protocol::rpc::RequestId;
@@ -20,20 +20,20 @@ use makima_protocol::tool::ToolBufUpdate;
 use serde_json::Value;
 
 use super::session_call::CommandEvent;
-use super::state_reader::StateNews;
 
 /// Each subscription has the ids up to the next multiple. Those below the first one are of the
 /// connection itself.
 const IDS_EACH: u64 = 1 << 32;
 // TODO: `TOOL_BUF` is missing. Each line wakes the event loop, which paints then, and a call that prints a
 // lot would have it paint for each update.
-const PASSED: [&str; 15] = [
+const PASSED: [&str; 16] = [
     JOURNAL_START,
     JOURNAL,
     JOURNAL_SAVED,
     SESSION_EVENT,
     SESSION_CONFIG,
     SESSION_STATE,
+    MODELS_LIST,
     SESSION_REQUEST_PERMISSION,
     QUESTION,
     AUTH_REQUIRED,
@@ -62,8 +62,6 @@ pub enum Passed {
     /// tests of the worker.
     #[cfg(test)]
     Journal(Box<JournalMessage<Value, Value>>),
-    /// What the next line says of the state that a [`StateReader`](super::StateReader) keeps.
-    State(Box<StateNews>),
     /// A body that a plugin drew again, for this client alone. See
     /// [`SessionClient::body_sink`](super::SessionClient::body_sink).
     Drawn(Box<AgentEvent>),
@@ -105,13 +103,9 @@ mod tests {
 
     /// Of the queue, for each line.
     const MOST_BYTES: usize = 32;
-    /// Of a record, besides what the record holds itself.
-    const MOST_BYTES_OF_STATE: usize = 96;
 
     #[test]
     fn a_line_that_waits_takes_little_room() {
         assert!(size_of::<Passed>() <= MOST_BYTES);
-        let state = size_of::<StateNews>();
-        assert!(state <= MOST_BYTES_OF_STATE, "{state}");
     }
 }

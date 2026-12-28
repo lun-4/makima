@@ -277,6 +277,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
             // The bottom bar row as drawn for the displayed chat: the global
             // item, and the goal badge in gold only on the root's chat.
             let badge_text = |event_loop: &mut EventLoop<'_>| {
+                event_loop.hear_unshown();
                 let app = &mut event_loop.sessions[0].app;
                 let _ = app.reconcile_bar();
                 let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
@@ -814,8 +815,8 @@ fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
     });
 }
 
-/// Somebody asked how the agent stands, which looks at the lines that came. They are out of the channel then,
-/// and not gone.
+/// Something waited for an answer, which hears all that came until then. The lines are out of the channel
+/// then, and not gone.
 #[test]
 fn a_run_that_settled_before_its_agent_ended_is_no_failed_exit() {
     with_event_loop(|event_loop| {
@@ -937,6 +938,7 @@ fn message_an_agent_did_not_get_stays_in_its_chat(woken: bool) {
         manager
             .detach_incarnation(&child.incarnation().unwrap())
             .unwrap();
+        event_loop.hear_unshown();
         event_loop.handle_input(Event::Paste(CHILD_TEXT.into()));
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         event_loop.handle_input(Event::Key(enter));

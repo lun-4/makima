@@ -54,7 +54,7 @@ fn tool_done_transitions_plan_to_ready(
 #[test]
 fn reset_session_request_does_not_author_yolo_metadata() {
     let mut app = test_app();
-    permissions(&app).set_yolo(true);
+    set_yolo(&mut app, true);
 
     let actions = app.reset_session();
     assert!(matches!(
@@ -150,14 +150,14 @@ fn load_session_clears_plan() {
 #[test_case(true, false; "yolo_to_normal")]
 fn permission_menu_sets_explicit_value(current: bool, enabled: bool) {
     let mut app = test_app();
-    permissions(&app).set_yolo(current);
+    set_yolo(&mut app, current);
     assert_eq!(session_view(&app).yolo, current);
     assert!(app.run_builtin(BuiltinAction::PermissionMenu).is_empty());
     assert_eq!(app.is_yolo(), current);
     assert!(app.screen.menu.is_open());
     let actions = click_target(&mut app, ClickTarget::MenuRow(u16::from(enabled)));
     assert!(matches!(actions.as_slice(), [Action::SetYolo(Some(set))] if *set == enabled));
-    permissions(&app).set_yolo(enabled);
+    set_yolo(&mut app, enabled);
     assert_eq!(session_view(&app).yolo, enabled);
     assert!(!app.screen.menu.is_open());
 }
@@ -314,7 +314,7 @@ fn draft_and_committed_mode_are_not_blank() {
 #[test]
 fn loaded_session_restores_yolo() {
     let mut app = test_app();
-    permissions(&app).set_yolo(false);
+    set_yolo(&mut app, false);
     let mut session = AppSession::new(test_model().id, "/tmp/test");
     session.meta.yolo = Some(true);
 
@@ -327,7 +327,7 @@ fn loaded_session_restores_yolo() {
 fn yolo_toggle() {
     let mut app = test_app();
     for (enabled, announced) in [(true, "enabled"), (false, "disabled")] {
-        permissions(&app).set_yolo(enabled);
+        set_yolo(&mut app, enabled);
         assert_eq!(app.is_yolo(), enabled);
         app.hear_command_news(CommandNews::Yolo { enabled });
         let flash = app.last_notice().unwrap();

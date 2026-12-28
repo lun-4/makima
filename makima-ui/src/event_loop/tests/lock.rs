@@ -119,7 +119,10 @@ fn shutdown_reports_unsaved_records_for_after_the_tui(retiring: bool) {
 /// error.
 fn assert_stopped(runtime: &mut SessionRuntime, notice: &str) {
     const PROMPT: &str = "must not be admitted";
-    let heard = poll_until(HANG_GUARD, || runtime.follow_end().then_some(()));
+    let heard = poll_until(HANG_GUARD, || {
+        runtime.app.hear_unshown();
+        runtime.follow_end().then_some(())
+    });
     assert!(smol::block_on(heard).is_some());
     assert_eq!(runtime.app.notices().last(), Some(&Notice::error(notice)));
     assert_eq!(runtime.app.exit_request, ExitRequest::Error);

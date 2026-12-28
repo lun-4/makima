@@ -320,6 +320,7 @@ fn focused_queue_removes_the_selected_compact_with_a_shared_run_id() {
     let actor = selected_agent(&app).actor().unwrap();
     actor.push_compact(app.run_id, Some(FIRST.into())).unwrap();
     actor.push_compact(app.run_id, Some(SECOND.into())).unwrap();
+    app.take_turn();
     app.sync_focused_queue();
     app.queue.set_focus_at(1);
     app.remove_focused_queued(Removal::Delete);
@@ -341,6 +342,7 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
         .push_compact(1, Some(COMPACT_GUIDANCE.into()))
         .unwrap();
     type_and_submit(&mut app, "after compact");
+    app.take_turn();
     app.sync_focused_queue();
     assert_eq!(app.queue.len(), 3);
     assert_eq!(app.queue.panel_entries()[1].text, COMPACT_WITH_GUIDANCE);
@@ -351,6 +353,7 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
         .find(|entry| entry.text == "first queued")
         .unwrap();
     actor.remove_submission(first.id).unwrap();
+    app.take_turn();
     assert_eq!(app.queue.focus(), None);
     app.remove_focused_queued(Removal::Delete);
     assert_eq!(app.queue.len(), 2);
@@ -536,6 +539,7 @@ fn a_refused_compact_deletion_is_reported(focused: bool) {
     wait_for_receiver(&entered, "the first turn");
     let actor = root_actor(&app);
     actor.push_compact(app.run_id, None).unwrap();
+    app.take_turn();
     let journal = selected_agent(&app).manager().journal();
     let reservation = journal.incarnation(actor.agent_id()).reservation;
     journal.set_incarnation(actor.agent_id(), reservation.wrapping_add(1));

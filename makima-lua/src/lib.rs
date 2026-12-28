@@ -116,8 +116,8 @@ pub use wire::{
     AskAnswer, AskNews, Asked, AskedFor, Asking, BodySink, CommandEvent, EditorCopy, EventReader,
     Frontend, FrontendSession, HostEnd, Late, Leaving, LuaPort, McpReader, Passage, Passed,
     RestoreBatch, RewindOffer, ServedWorker, SessionCalls, SessionClient, ShownConfig, ShownModel,
-    SplashFeed, StateNews, StateReader, Surfaces, Telling, ToolClickRequest, Unanswered,
-    WORKER_GONE, WorkerAddress, activation, asked, remove_unchanged_copies, unsaved_edits,
+    SplashFeed, Surfaces, Telling, ToolClickRequest, Unanswered, WORKER_GONE, WorkerAddress,
+    activation, asked, read_config, read_models, remove_unchanged_copies, unsaved_edits,
 };
 
 pub use api::completion::{

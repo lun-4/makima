@@ -576,7 +576,7 @@ impl App {
 
     /// What {agent} runs with, `None` for one that does not run now.
     pub(crate) fn agent_config(&self, agent: AgentId) -> Option<Arc<ShownConfig>> {
-        self.queue.outbox.as_ref()?.state().config(agent)
+        self.queue.outbox.as_ref()?.config(agent)
     }
 
     pub(crate) fn focused_config(&self) -> Option<Arc<ShownConfig>> {
@@ -1078,6 +1078,8 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) -> Vec<Action> {
+        #[cfg(test)]
+        self.take_turn();
         self.sync_focused_queue();
         self.update_asks();
         match &msg {
@@ -1876,7 +1878,7 @@ impl App {
 
     pub(crate) fn poll_models(&mut self) -> Dirty {
         let outbox = self.queue.outbox.as_ref();
-        let list = outbox.and_then(|outbox| outbox.state().models().cloned());
+        let list = outbox.and_then(|outbox| outbox.models());
         if self.models.take_list(list) {
             self.command_palette.refresh_model_arguments();
         }
@@ -3376,7 +3378,7 @@ impl App {
 
     pub(crate) fn is_yolo(&self) -> bool {
         let outbox = self.queue.outbox.as_ref();
-        outbox.is_some_and(|outbox| outbox.state().session().yolo)
+        outbox.is_some_and(|outbox| outbox.shared().yolo)
     }
 
     pub(crate) fn announce_yolo(&mut self, enabled: bool) {
@@ -3745,7 +3747,7 @@ impl App {
 
     /// The worker stopped the session, and nothing of it is saved any more.
     pub(crate) fn session_end(&self) -> Option<SessionEnd> {
-        self.queue.outbox.as_ref()?.state().session().ended.clone()
+        self.queue.outbox.as_ref()?.shared().ended.clone()
     }
 
     /// The commands of the user that go on.

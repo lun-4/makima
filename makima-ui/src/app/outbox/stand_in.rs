@@ -376,6 +376,15 @@ impl App {
             return;
         }
         let records = full_records(&self.session_fixture()).unwrap();
+        // It was not away, so nobody missed what a running agent wrote meanwhile.
+        let root = json!(self.queue.root());
+        let outbox = self.queue.outbox.as_ref();
+        let stands = outbox.and_then(|it| it.session.input(root.as_str()?));
+        let stands: Option<Value> = stands.map(|it| serde_json::from_str(it.raw.text()).unwrap());
+        if let Some(mut idle) = stands.clone() {
+            idle["status"] = "idle".into();
+            self.hear_from_stand_in(SESSION_INPUT, &idle);
+        }
         let start = json!({ "session_id": self.session_key });
         self.hear_from_stand_in(JOURNAL_START, &start);
         // The fixture may name the main agent in another way than its session.
@@ -393,6 +402,9 @@ impl App {
         }
         if let Some(outbox) = self.queue.outbox.as_mut() {
             outbox.hear(Passed::CaughtUp);
+        }
+        if let Some(stands) = stands {
+            self.hear_from_stand_in(SESSION_INPUT, &stands);
         }
         self.follow_outbox();
     }

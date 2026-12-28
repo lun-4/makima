@@ -189,6 +189,7 @@ fn view_events(probe: &RequestProbe) -> Vec<(String, Value)> {
 /// Publishes as if every runtime had just updated, and answers the view
 /// events that fired.
 fn publish(event_loop: &mut EventLoop<'_>, probe: &RequestProbe) -> Vec<(String, Value)> {
+    event_loop.hear_unshown();
     event_loop.mark_views_dirty();
     event_loop.publish_views();
     view_events(probe)
@@ -259,6 +260,7 @@ fn view_event_handler_reads_matching_snapshot() {
             let runtime = &mut event_loop.sessions[0];
             runtime.app.chats[0].cost = Some(CHAT_COST);
             runtime.handles.session.permissions.set_yolo(YOLO_ON);
+            event_loop.hear_unshown();
             event_loop.mark_views_dirty();
             event_loop.publish_views();
             host.drain_tasks_for_test();

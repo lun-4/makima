@@ -1422,6 +1422,7 @@ fn lose_lease(event_loop: &mut EventLoop<'_>, index: usize) {
     let id = event_loop.sessions[index].id();
     event_loop.ctx.host().lose_lease_for_test(id, false);
     let heard = poll_until(WAIT, || {
+        event_loop.hear_unshown();
         event_loop.sessions[index].follow_end().then_some(())
     });
     assert!(smol::block_on(heard).is_some());
