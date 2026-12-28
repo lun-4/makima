@@ -242,7 +242,7 @@ impl App {
     /// Submits raw keyboard input to `agent` after reference expansion. The
     /// caller handles slash commands, `exit`, and shell prefixes.
     fn submit_prompt_to(&mut self, agent: Option<AgentId>, msg: QueuedMessage) -> SubmitOutcome {
-        if let Some(reason) = self.phase.refusal() {
+        if let Some(reason) = self.refusal() {
             return SubmitOutcome::Rejected(reason.into());
         }
         if msg.text.trim().is_empty() && msg.images.is_empty() {

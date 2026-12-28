@@ -1137,6 +1137,7 @@ impl App {
     }
 
     fn takes_back(&mut self, agent: &str, messages: Vec<Message>, why: &Why) {
+        self.is_resetting = false;
         let agent = agent_of(agent);
         let chat = agent.and_then(|agent| self.chat_key(agent));
         // Each goes before what is there, but for those that were dropped.

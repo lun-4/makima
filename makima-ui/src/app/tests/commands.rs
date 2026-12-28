@@ -1165,6 +1165,47 @@ fn typed_lua_command_with_args_executes() {
     assert!(probe.try_recv().is_some(), "{LUA_COMMAND_RAN}");
 }
 
+/// The session that is on its way out would take it, and its answer would be cut off.
+#[test_case("/new", true ; "new")]
+#[test_case("/clear", true ; "clear")]
+#[test_case("/help", false ; "a_command_that_changes_nothing")]
+fn a_message_in_one_burst_with_a_command_waits_for_the_next_session(command: &str, waits: bool) {
+    let mut app = test_app();
+    settle_command_palette(&mut app);
+    let submission = |text: &str| Submission {
+        text: text.to_owned(),
+        images: Vec::new(),
+    };
+    let actions = app.handle_submit(submission(command));
+    assert!(matches!(actions[..], [Action::RunCommand { .. }]));
+    app.input_box.set_input("hello".into());
+    app.handle_submit(submission("hello"));
+    assert_eq!(app.input_box.buffer.value() == "hello", waits);
+    assert_eq!(
+        app.last_notice() == Some(crate::app::REPLACEMENT_IN_PROGRESS),
+        waits
+    );
+    app.show_command_outcome(Err("no".into()));
+    assert!(app.refusal().is_none());
+}
+
+/// Its row comes after what the worker says of the call.
+#[test]
+fn an_open_task_picker_shows_the_command_that_an_agent_runs() {
+    const COMMAND: &str = "make all";
+    let mut app = app_with_subagent();
+    open_tasks_picker(&mut app);
+    app.stand_in_is_late();
+    app.update(subagent_msg(
+        tool_start(COMMAND, BASH_TOOL_NAME),
+        TASK_ID,
+        None,
+    ));
+    app.stand_in_catches_up();
+    let entry = app.task_picker.item(1).unwrap();
+    assert!(entry.snippet.contains(COMMAND), "{}", entry.snippet);
+}
+
 #[test_case("/new" ; "plain")]
 #[test_case("/NEW" ; "uppercase")]
 #[test_case("  /new  " ; "surrounding_whitespace")]

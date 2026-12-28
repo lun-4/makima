@@ -426,6 +426,8 @@ pub struct App {
     /// Armed by a keyboard submit (main or subagent input) to release a manual
     /// Alt+M hold; consumed by the next promotion pass.
     pub(super) submit_released: bool,
+    /// The user sent a command that ends this session, and the worker did not say so yet.
+    pub(super) is_resetting: bool,
     pub(crate) pending_dirty: Dirty,
 
     pub(crate) trust_question: Option<TrustQuestion>,
@@ -587,6 +589,7 @@ impl App {
             input_queue: VecDeque::new(),
             pending_bell: false,
             submit_released: false,
+            is_resetting: false,
             trust_question: None,
             goes_to_daemon: None,
             theme_provider,
@@ -722,13 +725,13 @@ impl App {
 
     /// A queued prompt counts too: it was sent, and runs any moment.
     fn focused_can_cancel(&self) -> bool {
-        self.focused_streaming()
-            || self.focused_input().is_some_and(|input| {
-                input.status != TurnStatus::Idle || input.held || !input.queue.is_empty()
         // Nobody is left to stop what the worker said last.
         if self.phase.is_over() {
             return false;
         }
+        self.focused_streaming()
+            || self.focused_input().is_some_and(|input| {
+                input.status != TurnStatus::Idle || input.held || !input.queue.is_empty()
             })
     }
 
@@ -2792,9 +2795,15 @@ impl App {
         &self.chats[index.copied().unwrap_or_default()].name
     }
 
+    /// As [`Phase::refusal`]. A message behind `/new` is for the next session.
+    pub(super) fn refusal(&self) -> Option<&'static str> {
+        let resets = self.is_resetting.then_some(queue::REPLACEMENT_IN_PROGRESS);
+        self.phase.refusal().or(resets)
+    }
+
     /// Says why the session takes nothing, if so.
     fn refuses_input(&mut self) -> bool {
-        let refusal = self.phase.refusal();
+        let refusal = self.refusal();
         if let Some(reason) = refusal {
             self.notify(Notice::warn(reason));
         }
@@ -2848,6 +2857,7 @@ impl App {
             }
         }
         if is_command {
+            self.is_resetting = self.command_palette.resets_session(&sub.text);
             self.accept_submission(&sub);
             return vec![Action::RunCommand {
                 text: sub.text,
@@ -2873,9 +2883,7 @@ impl App {
         let is_command = matches!(classify_input(&sub.text), SlashClass::Command(_));
         woken
             .and_then(|()| match is_command {
-                true if self.phase.refusal().is_some() => {
-                    Err(self.phase.refusal().unwrap_or_default().into())
-                }
+                true if self.refusal().is_some() => Err(self.refusal().unwrap_or_default().into()),
                 true => Ok(vec![Action::AgentCommand {
                     agent,
                     submission: sub,
@@ -3619,6 +3627,7 @@ impl App {
     pub(crate) fn show_command_outcome(&mut self, outcome: Result<CommandOutcome, String>) {
         #[cfg(test)]
         self.fixture.ran.push_back(outcome.clone());
+        self.is_resetting = false;
         match outcome {
             Ok(CommandOutcome::Completed) => {}
             Ok(CommandOutcome::Prompted { admission }) => {
