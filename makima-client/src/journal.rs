@@ -35,6 +35,8 @@ const UNREADABLE: &str = "a record does not decode";
 const ERROR_LEVEL: &str = "error";
 /// Of `makima_providers::EMPTY_RESPONSE_MARKER`, for an answer without a text.
 const EMPTY_ANSWER: &str = "(empty)";
+/// Of `makima_storage::sessions::DEFAULT_TITLE`.
+const NO_TITLE: &str = "New session";
 const OBSERVATION: &str = "observation";
 const ASSISTANT: &str = "assistant";
 /// Of `makima_agent::actor`, in front of what an agent in the background came to.
@@ -224,6 +226,8 @@ struct Moment {
     /// Its place is right behind the message in front of it.
     is_unsaid: bool,
     is_message: bool,
+    /// The model was told it, also without an id, and also that it went back.
+    is_said: bool,
 }
 
 /// Who has what is in a [`Moment`].
@@ -275,6 +279,7 @@ impl Conversation {
             is_own: false,
             is_unsaid: false,
             is_message,
+            is_said: is_message,
         });
         let at = self.moments.len() - 1;
         &mut self.moments[at]
@@ -430,37 +435,87 @@ impl Conversation {
     fn go_back(&mut self, target: Option<&str>) -> usize {
         let target = target.and_then(|target| self.known.get(target).copied());
         let places = iter::successors(self.last, |at| self.moments[*at].before);
-        let gone = places.take_while(|at| Some(*at) > target);
-        let gone: Vec<&Moment> = gone.map(|at| &self.moments[at]).collect();
-        let is_asked = |moment: &&Moment| moment.is_asked;
-        let newest = gone.iter().position(is_asked).unwrap_or(gone.len());
-        let oldest = gone.iter().rposition(is_asked);
+        let mut gone: Vec<usize> = places.take_while(|at| Some(*at) != target).collect();
+        let first = gone.last().and_then(|first| self.moments[*first].before);
+        gone.reverse();
+        // What nobody said stays, up to the first message that goes.
+        let is_said = |at: &usize| self.moments[*at].is_said || self.moments[*at].is_begin;
+        let until = gone.iter().position(is_said).unwrap_or(gone.len());
+        let until = if first == target { until } else { 0 };
+        let is_asked = |at: &usize| self.moments[*at].is_asked;
+        let oldest = gone.iter().position(is_asked).unwrap_or(gone.len());
+        let newest = gone.iter().rposition(is_asked);
         // A command that the user ran stays, unless the prompt behind it goes too, and what was written of
         // an answer if the prompt in front of it does.
-        let own = gone.iter().enumerate().filter(|(at, moment)| {
-            let stays = match moment.is_unsaid {
-                true => oldest.is_none_or(|oldest| *at > oldest),
-                false => *at < newest,
+        let stays = gone.iter().enumerate().filter(|(at, moment)| {
+            let moment = &self.moments[**moment];
+            let is_kept = match moment.is_unsaid {
+                true => *at < oldest,
+                false => newest.is_none_or(|newest| *at > newest),
             };
-            moment.is_own && stays
+            *at < until || moment.is_own && is_kept
         });
-        let mut own: Vec<_> = own
-            .map(|(_, moment)| (moment.pieces.clone(), moment.is_unsaid))
+        let stays: Vec<_> = stays
+            .map(|(_, at)| &self.moments[*at])
+            .map(|moment| (moment.pieces.clone(), moment.is_own, moment.is_unsaid))
             .collect();
         self.last = target;
-        while let Some((pieces, is_unsaid)) = own.pop() {
+        for (pieces, is_own, is_unsaid) in stays {
             self.moments.push(Moment {
                 before: self.last,
                 pieces,
                 is_asked: false,
                 is_begin: false,
-                is_own: true,
+                is_own,
                 is_unsaid,
                 is_message: false,
+                is_said: false,
             });
             self.last = Some(self.moments.len() - 1);
         }
         self.show_anew()
+    }
+
+    /// What was told of the end of a turn goes to where the next one began, right behind this message. It is
+    /// somewhere else only in a copy, which has all messages before the turns that they are of. Gives how
+    /// many items stay as they were, if not all.
+    fn ends_behind(&mut self, after: &str) -> Option<usize> {
+        let target = *self.known.get(after)?;
+        let mut places = iter::successors(self.last, |at| self.moments[*at].before).peekable();
+        let is_end = |at: &usize| !(self.moments[*at].is_said || self.moments[*at].is_begin);
+        let ends: Vec<usize> = iter::from_fn(|| places.next_if(is_end)).collect();
+        let (newest, oldest) = (*ends.first()?, *ends.last()?);
+        let last = places.peek().copied().filter(|last| *last != target)?;
+        let mut next = None;
+        let mut found = None;
+        for place in places {
+            if place == target {
+                found = next;
+                break;
+            }
+            if self.moments[place].is_said {
+                next = Some(place);
+            }
+        }
+        let next: usize = found?;
+        self.moments[oldest].before = self.moments[next].before;
+        self.moments[next].before = Some(newest);
+        self.last = Some(last);
+        Some(self.show_anew())
+    }
+
+    /// Everything behind this message, or from the beginning, is of the setup at `place`. Something is there
+    /// only in a copy, which has all messages before the turns that they are of.
+    fn is_written_by(&mut self, after: Option<&str>, place: u64) {
+        let after = after.and_then(|after| self.known.get(after).copied());
+        let behind = iter::successors(self.last, |at| self.moments[*at].before);
+        let behind = behind.take_while(|at| Some(*at) > after);
+        let behind: Vec<_> = behind.map(|at| self.moments[at].pieces.clone()).collect();
+        for piece in behind.into_iter().flatten() {
+            if let Piece::Answer { generation, .. } = &mut self.pieces[piece] {
+                *generation = Some(place);
+            }
+        }
     }
 
     /// Gives how many items stay as they were.
@@ -499,9 +554,10 @@ pub(crate) struct Journal {
     /// The calls that other calls made, and which each of those made, in order.
     made: BTreeMap<String, Made>,
     makers: BTreeMap<String, Vec<String>>,
-    /// How agents were set up, by the generation it began with, the oldest first.
+    /// How agents were set up, by the generation it began with, the oldest first. Whoever wrote
+    /// something is known by the place in here, as after a restart a generation can stand for two.
     configs: BTreeMap<String, Vec<(u64, Config)>>,
-    /// The generation that each turn was let in with, by turn.
+    /// The place of the setup that each turn was let in with, by turn.
     admitted: BTreeMap<String, u64>,
     /// The turn that was let in last, by agent.
     turns: BTreeMap<String, String>,
@@ -643,14 +699,22 @@ impl Journal {
 
     /// Tells which setup the newest answer of an agent has. A change counts from the next turn on.
     pub(crate) fn generation(&self, agent: &str) -> Option<u64> {
-        let newest = || self.configs.get(agent)?.last().map(|(since, _)| *since);
+        let newest = || self.place_of(agent, u64::MAX);
         self.generations.get(agent).copied().or_else(newest)
     }
 
-    pub(crate) fn config(&self, agent: &str, generation: u64) -> Option<&Config> {
-        let mut configs = self.configs.get(agent)?.iter();
-        let config = configs.rfind(|(since, _)| *since <= generation)?;
-        Some(&config.1)
+    /// The newest setup of an agent until now that counts for a generation.
+    fn place_of(&self, agent: &str, generation: u64) -> Option<u64> {
+        let configs = self.configs.get(agent)?;
+        let place = configs
+            .iter()
+            .rposition(|(since, _)| *since <= generation)?;
+        u64::try_from(place).ok()
+    }
+
+    /// With the generation that it began with.
+    pub(crate) fn config(&self, agent: &str, place: u64) -> Option<&(u64, Config)> {
+        self.configs.get(agent)?.get(usize::try_from(place).ok()?)
     }
 
     fn conversation(&self, agent: &str) -> Option<&Conversation> {
@@ -1124,11 +1188,17 @@ impl Journal {
             Record::Title { title } => self.title = Some(title),
             Record::Usage { models } => self.cost = cost_of(&models),
             Record::Meta {
+                title,
                 context_size,
                 models,
             } => {
+                self.title = title.filter(|title| title != NO_TITLE);
                 self.cost = cost_of(&models);
-                self.context_size = context_size.unwrap_or_default();
+                // A copy has it behind the turns, and they know better.
+                let main = self.root().and_then(|root| self.conversation(root));
+                if main.is_none_or(|main| main.outcome.is_none()) {
+                    self.context_size = context_size.unwrap_or_default();
+                }
             }
             Record::Unknown => {}
         }
@@ -1169,21 +1239,36 @@ impl Journal {
             StateChange::Job { id, call, result } => {
                 self.work_on((id, agent), call, result, change);
             }
-            StateChange::Admitted { turn } => {
-                self.admitted.insert(turn.clone(), generation);
-                self.turns.insert(agent, turn);
-            }
+            StateChange::Admitted { turn } => self.admit(agent, turn, generation),
+            // What a command of the user said goes with it, and nothing else lets the turn in.
             StateChange::TurnInput {
                 turn,
-                input,
-                promoted,
+                input: Some(_),
                 preambles,
-            } => {
-                let begins = input.is_none() && promoted.is_none() && preambles.is_empty();
-                if let Some(since) = self.admitted.get(&turn).filter(|_| begins) {
-                    self.generations.insert(agent, *since);
+                ..
+            } if !preambles.is_empty() => self.admit(agent, turn, generation),
+            StateChange::TurnInput {
+                turn,
+                input: None,
+                promoted: None,
+                preambles,
+                after,
+                generation: runs_under,
+            } if preambles.is_empty() => {
+                if let (Some(after), Some(at)) = (&after, self.places.get(&agent)) {
+                    let kept = self.conversations[*at].ends_behind(after);
+                    change.kept.extend(kept.map(|kept| (agent.clone(), kept)));
+                }
+                let runs_under = runs_under.and_then(|since| self.place_of(&agent, since));
+                let place = runs_under.or_else(|| self.admitted.get(&turn).copied());
+                if let Some(place) = place {
+                    if let Some(at) = self.places.get(&agent) {
+                        self.conversations[*at].is_written_by(after.as_deref(), place);
+                    }
+                    self.generations.insert(agent, place);
                 }
             }
+            StateChange::TurnInput { .. } => {}
             StateChange::Config {
                 model,
                 thinking,
@@ -1201,6 +1286,13 @@ impl Journal {
             }
             StateChange::Plugin { .. } | StateChange::Unknown => {}
         }
+    }
+
+    fn admit(&mut self, agent: String, turn: String, generation: u64) {
+        if let Some(place) = self.place_of(&agent, generation) {
+            self.admitted.insert(turn.clone(), place);
+        }
+        self.turns.insert(agent, turn);
     }
 
     fn work_on(
@@ -1331,13 +1423,14 @@ impl Journal {
             if is_empty_answer(&pieces) && conversation.shows_no_answer_last() {
                 pieces.clear();
             }
-            conversation.add(id, pieces);
+            conversation.add(id, pieces).is_said = true;
             conversation.answer = conversation.last;
             change.spoke.push(agent.to_owned());
         } else {
             let piece = result.map(Piece::Milestone).or_else(|| asked(message));
             let piece = piece.filter(|_| !is_hidden);
-            conversation.add(id, piece.into_iter().collect()).is_asked = is_asked;
+            let moment = conversation.add(id, piece.into_iter().collect());
+            (moment.is_asked, moment.is_said) = (is_asked, true);
             change.heard.push(agent.to_owned());
         }
     }
@@ -1485,6 +1578,10 @@ impl Cursor {
         (self.next == Some(saved + 1)).then_some(saved)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/journal/both.rs"]
+mod both;
 
 #[cfg(test)]
 mod tests {
@@ -1849,6 +1946,30 @@ mod tests {
                 .iter()
                 .any(|kind| kind.starts_with("thinking"))
         );
+    }
+
+    /// A session of an older makima was written anew, with all messages before the turns.
+    #[test_case(&stopped(), "Stopped" ; "a_stop")]
+    #[test_case(&failed("half"), "agent:half" ; "the_text_of_a_failure")]
+    fn the_end_of_a_turn_stands_before_the_next_one_in_a_copy(end: &Value, expected: &str) {
+        let messages = [
+            ("1", "user"),
+            ("2", ASSISTANT),
+            ("3", "user"),
+            ("4", ASSISTANT),
+        ];
+        let mut journal = Journal::new(true);
+        for (id, role) in messages {
+            apply(&mut journal, &text(id, role, id));
+        }
+        apply(&mut journal, end);
+        let next = json!({ "kind": "turn_input", "turn": "t2", "after_message": "2" });
+        let next = json!({ "t": "state", "d": { "agent": ROOT, "change": next } });
+        let change = apply(&mut journal, &next);
+        let words = words(&journal, ROOT);
+        assert_eq!(words, ["user:1", "agent:2", expected, "user:3", "agent:4"]);
+        assert_eq!(change.kept, [(ROOT.to_owned(), 2)]);
+        assert!(apply(&mut journal, &next).kept.is_empty(), "it is there");
     }
 
     #[test_case("half", 2 ; "that_no_message_has")]

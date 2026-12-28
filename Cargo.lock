@@ -4279,9 +4279,11 @@ dependencies = [
 name = "makima-client"
 version = "0.7.0"
 dependencies = [
+ "makima-agent",
  "makima-domain",
  "makima-json",
  "makima-protocol",
+ "makima-providers",
  "makima-storage",
  "proptest",
  "serde",

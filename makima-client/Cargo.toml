@@ -18,6 +18,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+makima-agent = { workspace = true }
+makima-providers = { workspace = true }
 makima-storage = { workspace = true }
 proptest = { workspace = true }
 test-case = { workspace = true }

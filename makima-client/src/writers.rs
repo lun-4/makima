@@ -80,7 +80,7 @@ impl Writers {
         let wanted = wanted.filter(|(_, name)| name.standing == Standing::Wanted);
         let asked = wanted.filter_map(|(writer, name)| {
             name.standing = Standing::Known;
-            let config = journal.config(&writer.agent, writer.generation)?;
+            let (generation, config) = journal.config(&writer.agent, writer.generation)?;
             name.standing = Standing::Asked;
             let params = Params {
                 label: if writer.is_thinking {
@@ -100,7 +100,7 @@ impl Writers {
                     fast: config.is_fast,
                 },
                 mode: &config.mode.id,
-                generation: writer.generation,
+                generation: *generation,
             };
             Some((writer.clone(), Call::new(MESSAGE_LABEL, &params)))
         });

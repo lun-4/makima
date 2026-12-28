@@ -91,6 +91,7 @@ tagged! {
         "call" => Call { id: String, op = "d": CallOp },
         "usage" => Usage { models = "usage_by_model": Vec<ModelSpent> = default },
         "meta" => Meta {
+            title: Option<String>,
             context_size: Option<u32>,
             models = "usage_by_model": Vec<ModelSpent> = default,
         },
@@ -327,6 +328,10 @@ tagged! {
             input: Option<Raw>,
             promoted: Option<String>,
             preambles: Vec<String> = default,
+            // The last message before it.
+            after = "after_message": Option<String>,
+            // What the turn runs under, which can be newer than what it was let in with.
+            generation = "policy_generation": Option<u64>,
         },
         "config" => Config {
             model: ModelName,

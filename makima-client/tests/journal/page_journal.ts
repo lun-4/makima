@@ -52,7 +52,17 @@ class Conversation {
   }
 
   goBack(to: string | null | undefined): void {
-    this.#last = to ? this.#known.get(to) : undefined;
+    const target = to ? this.#known.get(to) : undefined;
+    const gone: Entry[] = [];
+    let at = this.#last;
+    for (; at && at !== target; at = at.before) gone.unshift(at);
+    this.#last = target;
+    // The page did not do this: a post stays, up to the first message that goes.
+    if (at !== target) return;
+    for (const { items, message } of gone) {
+      if (message !== undefined) break;
+      this.#last = { before: this.#last, items, length: this.length + 1, message };
+    }
   }
 
   /** The newest {most} messages that the model gets, the oldest first. */
