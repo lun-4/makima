@@ -281,7 +281,7 @@ What to know once the daemon has the session:
 
 - Its questions and approvals wait until somebody answers. Run [`makima ukai`](/docs/ukai/) on any of your machines to look at it and answer.
 - `makima -c <ID>`, `makima -l` and the session picker show it again, in the state it is in, and leaving makima leaves it running. The daemon starts it if it rests. Flags such as `--model` or `--yolo` do not change a session that runs already, and a notice names those you gave.
-- To get it back into a makima of its own, stop the daemon and open it with `makima -c <ID>`. A daemon that starts later leaves it to that makima.
+- To get it back into a makima of its own, stop the daemon and open it with `makima -c <ID>`. A daemon that starts later leaves it to that makima, with one exception: if the daemon before ended during a turn, or was killed, and you left makima while a turn was unfinished, the next daemon finishes that turn.
 - `--print` with stream-json input and ACP cannot open it while the daemon runs it. Write to it with `makima ukai thread send <ID> <MESSAGE>`.
 - While the daemon has it, no makima can delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
 - If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.

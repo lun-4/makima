@@ -94,6 +94,7 @@ So the agent cannot take its own sandbox away. The daemon checks that before it 
 - **Reading.** The agent can read what you can read, apart from the folders with `none` and your logins of running services in `/run/user`. That includes your SSH keys, unless you hide them.
 - **The network.** It is that of your machine, and a worker needs it. A command can talk to everything that listens there, also to the daemon and the store. Both answer only to whoever has their token, which is not in the sandbox. Other programs may be less strict: a database without a password, `sshd` with a key that the agent can read, an X server, or Docker if you may use its socket.
 - **Your logins.** The worker sends requests to the model, so it has the logins of makima, and may write them.
+- **The environment.** It comes along, with every key that is in it. When you hand a session over with `/rc`, its first worker gets the environment of your shell.
 - **What it leaves behind.** Scripts, git hooks and the `.makima` folder in the project run outside once you run them there. The notes of `memory` reach later threads.
 - **You.** A client that shows the thread does what the worker asks about other threads, like renaming one.
 
