@@ -4072,7 +4072,7 @@ impl App {
 
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
         self.poll_stored_state();
-        let is_news = self.hear_some_lines(outbox::MOST_AT_ONCE);
+        let is_news = self.hear_some_lines(Instant::now());
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = Dirty::from(is_news)
             | mem::take(&mut self.pending_dirty)

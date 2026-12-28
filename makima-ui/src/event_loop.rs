@@ -17,7 +17,7 @@ use makima_lua::{OpenSession, SessionsElsewhere, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
-use crate::app::outbox::{ForLoop, MOST_AT_ONCE};
+use crate::app::outbox::{ForLoop, Room};
 use crate::app::{App, Msg, Notice, OtherToast, QuestionId};
 use crate::color_compat;
 use crate::components::input::Submission;
@@ -678,8 +678,10 @@ impl<'t> EventLoop<'t> {
     /// waiting: what is left over comes in the next turn.
     fn go_on(&mut self, idx: usize) -> bool {
         let generation = self.sessions[idx].generation;
-        let mut is_news = self.sessions[idx].app.hear_some_lines(MOST_AT_ONCE);
-        for _ in 0..MOST_AT_ONCE {
+        let began = Instant::now();
+        let mut is_news = self.sessions[idx].app.hear_some_lines(began);
+        let mut room = Room::since(began);
+        while room.takes_more(Instant::now()) {
             // What came of an event may have closed the tab.
             let Some(idx) = self.runtime_position(generation) else {
                 break;
@@ -828,7 +830,8 @@ impl<'t> EventLoop<'t> {
     fn drain_channels(&mut self) -> Result<Dirty> {
         let mut dirty = Dirty::NO;
         // Leftovers beyond the budget are picked up right after the next draw.
-        for _ in 0..MOST_AT_ONCE {
+        let mut room = Room::since(Instant::now());
+        while room.takes_more(Instant::now()) {
             match self.next_wake(Duration::ZERO) {
                 Some(wake) => {
                     self.handle_wake(wake)?;

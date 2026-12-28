@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter;
 use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use makima_agent::calls::RunningCalls;
 use makima_agent::journal::{ReplicaError, SessionJournalSnapshot};
@@ -53,6 +53,8 @@ pub(crate) const LOST_MEANWHILE: &str =
 /// So many lines are heard in one turn of the event loop at most, and looked at before their turn. A flood
 /// starves neither the keys nor the screen.
 pub(crate) const MOST_AT_ONCE: usize = 256;
+/// How long one turn goes on with what came before it draws and looks at the keys again.
+const TURN: Duration = Duration::from_millis(30);
 const NOT_LOADED: &str = "This session could not be read again. You can go on, but its title, its cost and what plugins see may be out of date. Open it again to update them.";
 const TAKEN_BACK: &str = "You wrote something else meanwhile";
 
@@ -88,6 +90,28 @@ impl Lines for SessionClient {
 
     fn mend(&self) {
         SessionClient::mend(self);
+    }
+}
+
+/// What one turn of the event loop has room for. Each comes further, however long what was before it took.
+pub(crate) struct Room {
+    since: Instant,
+    left: usize,
+}
+
+impl Room {
+    pub(crate) fn since(since: Instant) -> Self {
+        Self {
+            since,
+            left: MOST_AT_ONCE,
+        }
+    }
+
+    pub(crate) fn takes_more(&mut self, now: Instant) -> bool {
+        let is_first = self.left == MOST_AT_ONCE;
+        let has_room = is_first || (self.left > 0 && now.duration_since(self.since) <= TURN);
+        self.left = self.left.saturating_sub(1);
+        has_room
     }
 }
 
@@ -538,16 +562,12 @@ impl Outbox {
 
     /// Whether there was anything but what calls print. That is painted at the pace of whatever runs.
     fn hear_all(&mut self) -> bool {
-        self.hear_some(usize::MAX)
+        self.hear_while(|| true)
     }
 
-    /// As [`Self::hear_all`], with so many lines at most.
-    fn hear_some(&mut self, most: usize) -> bool {
+    fn hear_while(&mut self, mut takes_more: impl FnMut() -> bool) -> bool {
         let mut is_news = false;
-        for _ in 0..most {
-            if self.is_over {
-                break;
-            }
+        while !self.is_over && takes_more() {
             match self.next_line(|lines| lines.try_next()) {
                 Ok(passed) => {
                     is_news |= !matches!(passed, Passed::Buffer(_));
@@ -815,10 +835,13 @@ impl App {
         self.show_asks() || is_news
     }
 
-    /// Goes on with what the worker said in so many lines at most, up to the next that is
+    /// Goes on with what the worker said, as far as one turn since then has room, up to the next that is
     /// [for the loop](Self::take_for_loop). Tells whether there was anything.
-    pub(crate) fn hear_some_lines(&mut self, most: usize) -> bool {
-        let is_news = self.outbox().is_some_and(|outbox| outbox.hear_some(most));
+    pub(crate) fn hear_some_lines(&mut self, since: Instant) -> bool {
+        let mut room = Room::since(since);
+        let takes_more = || room.takes_more(Instant::now());
+        let outbox = self.outbox();
+        let is_news = outbox.is_some_and(|outbox| outbox.hear_while(takes_more));
         let goes_on = self.go_on_with_heard();
         is_news || goes_on
     }
@@ -1205,5 +1228,22 @@ impl App {
         outbox.act(|session, turn, _| session.send(turn, &agent, message, false));
         outbox.flush();
         self.follow_outbox();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_ends_after_its_time_or_its_lines_and_always_comes_further() {
+        let since = Instant::now();
+        let late = since + TURN * 2;
+        let mut room = Room::since(since);
+        assert!(room.takes_more(late), "each turn does something");
+        assert!(!room.takes_more(late));
+        let mut room = Room::since(since);
+        let taken = (0..=MOST_AT_ONCE).filter(|_| room.takes_more(since));
+        assert_eq!(taken.count(), MOST_AT_ONCE);
     }
 }

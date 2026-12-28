@@ -10,6 +10,7 @@ use test_case::test_case;
 
 use super::views::spawn_child_chat;
 use super::*;
+use crate::app::outbox::MOST_AT_ONCE;
 use crate::app::outbox::test_support::FarEnd;
 use crate::components::{Action, DisplayRole};
 use crate::event_loop::TAB_STOPPED;
