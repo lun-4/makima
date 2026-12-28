@@ -669,6 +669,10 @@ impl Calls {
                 name: made.tool.clone(),
                 header: annotated(header, annotation.as_deref()),
                 state: match made.has_failed {
+                    // Nobody waits for it any more, and its end may never come.
+                    None if self.is_over(journal, &made.by) && !journal.is_job(&made.call) => {
+                        ToolState::Failed
+                    }
                     None => ToolState::Running,
                     Some(true) => ToolState::Failed,
                     Some(false) => ToolState::Done,
@@ -1131,10 +1135,16 @@ mod tests {
             .collect();
         let expected = [
             ("first", 0, ToolState::Done, 2, "a"),
-            ("deeper", 1, ToolState::Running, 0, "a"),
+            ("deeper", 1, ToolState::Failed, 0, "a"),
             ("second", 0, ToolState::Failed, 0, "a \u{b7} 3 matches"),
         ];
         assert_eq!(made, expected);
+        apply(
+            &mut journal,
+            &json!({ "t": "call", "id": "deeper", "d": { "op": "ended" } }),
+        );
+        let late = calls.made(&journal, CALL);
+        assert_eq!(late[1].state, ToolState::Done);
     }
 
     #[test]

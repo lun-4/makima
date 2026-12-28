@@ -165,7 +165,7 @@ pub(crate) struct End {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Made {
     pub(crate) call: String,
-    by: String,
+    pub(crate) by: String,
     pub(crate) tool: String,
     pub(crate) summary: String,
     /// Once it is over.
