@@ -280,6 +280,12 @@ impl SessionRuntime {
             .is_none_or(|input| takes_input_now(&input))
     }
 
+    /// Whether nothing that the worker said is left. A line may be out of the channel and still wait for its
+    /// turn: whoever asks how an agent stands looks at the lines that came.
+    pub(super) fn has_gone_on_with_all(&self) -> bool {
+        self.handles.events.is_quiet() && !self.app.has_heard()
+    }
+
     pub(super) fn quiescent(&self) -> bool {
         self.app.phase == Phase::Live
             && SessionStatus::of(&self.app) == SessionStatus::Idle

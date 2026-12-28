@@ -11,7 +11,7 @@ use makima_agent::actor::{ActorCheckpoint, ActorEvent};
 use makima_agent::journal::Draft;
 use makima_lua::session_host::{PendingProvider, restore_warning};
 use makima_lua::tool_wake::admit_tool_wake;
-use makima_lua::{OpenParams, OpenReason, OpenSession};
+use makima_lua::{OpenParams, OpenReason, OpenSession, Passed};
 use makima_providers::PreparedProvider;
 use ratatui::style::Color;
 use test_case::test_case;
@@ -149,7 +149,21 @@ fn settle_goal_turn(event_loop: &mut EventLoop<'_>, actor: &AgentActorHandle, tu
     .unwrap();
     assert!(!drained.processing);
     let deadline = Instant::now() + RUNTIME_SHUTDOWN_TIMEOUT;
-    loop {
+    let is_settled = |event_loop: &EventLoop<'_>| {
+        let runtime = &event_loop.sessions[0];
+        actor.snapshot().active_turn.is_none()
+            && runtime.quiescent()
+            && runtime.has_gone_on_with_all()
+            && actor
+                .latest_ticket()
+                .is_some_and(|ticket| ticket.turn_id() == turn && ticket.peek_result().is_some())
+    };
+    while !is_settled(event_loop) {
+        // As the loop does: it sleeps only if nothing waits for its turn.
+        if event_loop.sessions[0].app.has_heard() {
+            event_loop.go_on(0);
+            continue;
+        }
         let handles = &event_loop.sessions[0].handles;
         let wake = smol::block_on(or(
             async {
@@ -164,15 +178,6 @@ fn settle_goal_turn(event_loop: &mut EventLoop<'_>, actor: &AgentActorHandle, tu
             },
         ));
         event_loop.handle_wake(wake).unwrap();
-        if actor.snapshot().active_turn.is_none()
-            && event_loop.sessions[0].handles.events.is_quiet()
-            && event_loop.sessions[0].quiescent()
-            && actor
-                .latest_ticket()
-                .is_some_and(|ticket| ticket.turn_id() == turn && ticket.peek_result().is_some())
-        {
-            break;
-        }
     }
     // Journal publications finish after the turn is visible and
     // hold back the idle wake until they land.
@@ -806,6 +811,39 @@ fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
         while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
             event_loop.handle_wake(wake).unwrap();
         }
+        assert!(!event_loop.sessions[0].notifications.waiting_for_drain());
+    });
+}
+
+/// Somebody asked how the agent stands, which looks at the lines that came. They are out of the channel then,
+/// and not gone.
+#[test]
+fn a_run_that_settled_before_its_agent_ended_is_no_failed_exit() {
+    with_event_loop(|event_loop| {
+        let (_input_tx, input_rx) = flume::unbounded();
+        event_loop.input = InputReader::from_receiver(input_rx);
+        while event_loop.go_on(0) {}
+        let run_id = event_loop.sessions[0].app.run_id;
+        let (_, root) = event_loop.sessions[0].handles.manager_and_root();
+        let work = serde_json::json!({ "agent": root, "kind": { "type": "control", "operation": 0 }, "presentation": run_id });
+        let settled = serde_json::json!({
+            "session_id": event_loop.sessions[0].id(),
+            "event": { "type": "queue_settled" },
+            "work": work,
+        });
+        let runtime = &mut event_loop.sessions[0];
+        runtime.app.exit_request = ExitRequest::Success;
+        runtime.stream_closed = true;
+        runtime.notifications.pending_completion = Some(PendingCompletion::WaitingForQueueDrain(
+            Notification::error_completion(),
+        ));
+        let settled = Passed::Event(Box::new(serde_json::from_value(settled).unwrap()));
+        runtime.handles.events.pass_for_test(settled);
+        runtime.app.refresh_session_projection();
+        assert!(runtime.handles.events.is_quiet());
+        assert!(!runtime.has_gone_on_with_all());
+        event_loop.drain_channels().unwrap();
+        event_loop.go_on(0);
         assert!(!event_loop.sessions[0].notifications.waiting_for_drain());
     });
 }

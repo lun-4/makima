@@ -58,6 +58,9 @@ impl Default for Drawn {
 impl App {
     /// After each turn of the event loop.
     pub(crate) fn write_conversations(&mut self) {
+        if self.has_heard() {
+            return;
+        }
         let session = self.queue.session().cloned();
         let Some((session, outbox)) = session.zip(self.queue.outbox.as_mut()) else {
             return;

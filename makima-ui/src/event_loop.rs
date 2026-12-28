@@ -850,7 +850,7 @@ impl<'t> EventLoop<'t> {
             rt.app.exit_request != ExitRequest::None
                 && rt.notifications.waiting_for_drain()
                 && rt.stream_closed
-                && rt.handles.events.is_quiet()
+                && rt.has_gone_on_with_all()
         }) {
             return Err(eyre!(
                 "agent for session {} stopped before queue drain",

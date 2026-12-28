@@ -54,7 +54,7 @@ impl SessionRuntime {
 
     /// Whether everything that was loaded is drawn, bodies too.
     pub(super) fn is_loaded(&self) -> bool {
-        !self.restoring && self.handles.events.is_quiet() && !self.app.has_heard()
+        !self.restoring && self.has_gone_on_with_all()
     }
 }
 
