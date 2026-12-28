@@ -9,7 +9,7 @@ use makima_storage::session_lock;
 
 use super::*;
 use crate::app::{NOT_KEPT, Phase, REPLACED};
-use crate::event_loop::handoff::{CALLED_OFF, NO_DAEMON, NOT_HANDED_OVER};
+use crate::event_loop::handoff::{CALLED_OFF, DROPPED_WITH_SESSION, NO_DAEMON, NOT_HANDED_OVER};
 
 /// Longer than any draft waits to be saved.
 const LONG_PAUSE: Duration = Duration::from_secs(60);
@@ -102,6 +102,21 @@ fn asking_again_calls_it_off() {
         assert!(event_loop.sessions[0].handoff.is_none());
         assert!(event_loop.sessions[0].app.goes_to_daemon.is_none());
         assert!(told(event_loop, 0, CALLED_OFF));
+    });
+}
+
+/// The next session of the tab does not go to the daemon because the one before it was to.
+#[test]
+fn another_session_in_the_tab_ends_the_wait_with_a_word() {
+    with_event_loop(|event_loop| {
+        let before = event_loop.sessions[0].generation;
+        event_loop.sessions[0].begin_handoff(false);
+        event_loop.request_replacement(0, SessionReplacementKind::Reset);
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].generation != before
+        });
+        assert!(event_loop.sessions[0].handoff.is_none());
+        assert!(told(event_loop, 0, DROPPED_WITH_SESSION));
     });
 }
 

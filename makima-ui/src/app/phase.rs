@@ -2,6 +2,8 @@
 
 use super::queue::REPLACEMENT_IN_PROGRESS;
 
+pub(crate) const GIVING_IN_PROGRESS: &str =
+    "This session is on its way to the ukai daemon; try again in a moment, your prompt is kept";
 pub(crate) const LOCK_LOST_ERR: &str = "session lock was lost; replacement is disabled";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,9 +40,10 @@ impl Phase {
     /// Why the session takes no prompt now, and no other session its place.
     pub(crate) fn refusal(self) -> Option<&'static str> {
         match self {
-            Self::Replacing { .. } | Self::Giving | Self::WorkerLost { restarts: true } => {
+            Self::Replacing { .. } | Self::WorkerLost { restarts: true } => {
                 Some(REPLACEMENT_IN_PROGRESS)
             }
+            Self::Giving => Some(GIVING_IN_PROGRESS),
             Self::Ended => Some(LOCK_LOST_ERR),
             Self::Live | Self::Rewinding(_) | Self::WorkerLost { restarts: false } => None,
         }

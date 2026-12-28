@@ -14,6 +14,7 @@ use crate::components::SessionReplacementKind;
 use crate::components::input::Submission;
 use crate::workers::TabWorker;
 
+use super::handoff::DROPPED_WITH_SESSION;
 use super::runtime::install_runtime;
 use super::spawn::TabCtx;
 use super::ui_actions::name_window;
@@ -403,6 +404,9 @@ impl EventLoop<'_> {
         }
         runtime.app.take_over_input(&mut old.app);
         runtime.app.persist_input();
+        if kind.is_some() && old.handoff.is_some() {
+            runtime.app.notify(Notice::info(DROPPED_WITH_SESSION));
+        }
         let ended = old.id();
         // The worker itself retires a session that goes on in its own place.
         if ended != self.sessions[idx].id() {

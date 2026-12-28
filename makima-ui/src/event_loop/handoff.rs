@@ -29,6 +29,8 @@ use super::{EventLoop, InternalEvent};
 pub(super) const NO_DAEMON: &str = "this makima knows of no daemon";
 pub(super) const TOO_LATE: &str = "the session is on its way to the ukai daemon already";
 pub(super) const CALLED_OFF: &str = "The session stays with this makima";
+pub(super) const DROPPED_WITH_SESSION: &str =
+    "The session that waited for the ukai daemon is gone from this tab; /rc hands over the new one";
 pub(super) const NOT_HANDED_OVER: &str = "The session stays here";
 pub(super) const HANDED_OVER: &str =
     "The ukai daemon runs this session now; it goes on when you leave makima";
@@ -398,7 +400,7 @@ async fn attach(
 }
 
 impl SessionRuntime {
-    fn begin_handoff(&mut self, stops_jobs: bool) {
+    pub(super) fn begin_handoff(&mut self, stops_jobs: bool) {
         self.handoff = Some(Handoff {
             id: NEXT_HANDOFF.fetch_add(1, Ordering::Relaxed),
             stage: Stage::Waiting,
