@@ -379,6 +379,8 @@ pub(crate) struct Journal {
     /// Agents, each with how a message begins that tells the model of a command that was
     /// [run](Self::run_shell). Its row is there already.
     untold: Vec<(String, String)>,
+    /// The messages that were there when the journal began [anew](Self::anew), so they tell nothing of that.
+    told_before: BTreeSet<String>,
     /// The messages that told it, by their ids.
     hidden: BTreeSet<String>,
     /// The plan of each agent, which is a [`PlanEntry`].
@@ -400,7 +402,9 @@ impl Journal {
 
     /// Before there is any record. What only this client has [comes over](Self::takes_over) later.
     pub(crate) fn anew(&self) -> Self {
+        let known = self.conversations.iter().flat_map(|it| it.known.keys());
         Self {
+            told_before: known.filter(|_| !self.untold.is_empty()).cloned().collect(),
             untold: self.untold.clone(),
             hidden: self.hidden.clone(),
             ..Self::new(self.has_milestones)
@@ -1137,12 +1141,14 @@ impl Journal {
         let generation = self.generation(agent);
         let has_pictures = self.has_milestones;
         let was_hidden = id.as_ref().is_some_and(|id| self.hidden.contains(id));
+        let was_there = id.as_ref().is_some_and(|id| self.told_before.contains(id));
         let tells = |(of, start): &(String, String)| {
             of == agent
                 && is_asked
                 && first_text(&message).is_some_and(|text| text.starts_with(start))
         };
-        let untold = self.untold.iter().position(tells).filter(|_| !was_hidden);
+        let untold = self.untold.iter().position(tells);
+        let untold = untold.filter(|_| !was_hidden && !was_there);
         let untold = untold.map(|place| self.untold.remove(place));
         self.hidden
             .extend(untold.is_some().then(|| id.clone()).flatten());
@@ -1474,8 +1480,9 @@ mod tests {
         assert_eq!(words(&journal, ROOT), expected);
     }
 
-    #[test]
-    fn a_command_stays_when_the_journal_comes_from_its_beginning() {
+    #[test_case(true ; "once_the_model_was_told")]
+    #[test_case(false ; "before_the_model_was_told")]
+    fn a_command_stays_when_the_journal_comes_from_its_beginning(is_told: bool) {
         let records = [
             // Of an earlier run, so it stays.
             text("0", "user", "I ran: $ ls\n\nOutput:\nold"),
@@ -1485,16 +1492,20 @@ mod tests {
             text("4", "user", "c"),
         ];
         let mut journal = journal([]);
+        let mut untold = None;
         for (index, record) in records.iter().enumerate() {
             if index == 3 {
                 let id = "shell-1".to_owned();
                 let message = Some(shell_message_start("ls"));
                 journal.run_shell(ROOT, id, "! ls".to_owned(), Raw::default(), message);
                 journal.shell_ended("shell-1", "a".to_owned(), false);
+                untold = Some(journal.anew());
             }
             apply(&mut journal, record);
         }
-        let mut anew = journal.anew();
+        let mut anew = untold
+            .filter(|_| !is_told)
+            .unwrap_or_else(|| journal.anew());
         for record in &records {
             apply(&mut anew, record);
         }
