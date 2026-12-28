@@ -53,7 +53,7 @@ use crate::{
         Call, Connection, Heard, NOT_HERE, Question, answer, notification, refusal,
         refusal_of_unknown,
     },
-    conversations::Conversations,
+    conversations::{Conversations, Named},
     dialogs::{Asked, Dialogs, Do, Scene},
     items::Items,
     journal::{Cursor, Journal},
@@ -159,7 +159,7 @@ enum About {
     Delete,
     Edit,
     Stop,
-    Headers,
+    Headers(Vec<String>),
     Body(String),
     /// The same, once the call is over. What came meanwhile is at least as good.
     LateBody(String),
@@ -558,8 +558,8 @@ impl Session {
             items,
             ..
         } = self;
-        if let Some(call) = items.ask_headers(id, journal, calls) {
-            self.ask(turn, &call, About::Headers);
+        if let Some((ids, call)) = items.ask_headers(id, journal, calls) {
+            self.ask(turn, &call, About::Headers(ids));
         }
         for (call, asked) in self.calls.ask_refused(&self.journal) {
             self.ask(turn, &asked, About::LateBody(call));
@@ -1467,9 +1467,12 @@ impl Session {
                 let is_stop = matches!(about, About::Stop);
                 self.unqueued(turn, composer, request, is_stop, answer);
             }
-            (About::Headers, Ok(headers)) => {
+            (About::Headers(asked), Ok(headers)) => {
                 if let Some(headers) = read::<Headers>(turn.out, TOOL_HEADERS, &headers) {
-                    self.calls.headed(headers);
+                    let late = self.calls.headed(asked, headers);
+                    if let Some((ids, call)) = self.calls.ask_headers(&self.id, late.into_iter()) {
+                        self.ask(turn, &call, About::Headers(ids));
+                    }
                 }
             }
             (About::Body(call), Ok(body)) => {
@@ -1517,7 +1520,7 @@ impl Session {
             (About::Told, Err(failure)) => self.tell(turn, failure.message, true),
             (
                 about @ (About::Asked
-                | About::Headers
+                | About::Headers(_)
                 | About::Body(_)
                 | About::LateBody(_)
                 | About::History
@@ -2378,8 +2381,11 @@ impl Session {
             let asked = self
                 .conversations
                 .ask(&self.id, &self.journal, &mut self.calls);
-            for (writer, call) in asked {
-                let about = writer.map_or(About::Headers, About::Name);
+            for (named, call) in asked {
+                let about = match named {
+                    Named::Calls(ids) => About::Headers(ids),
+                    Named::Writer(writer) => About::Name(writer),
+                };
                 self.ask(turn, &call, about);
             }
             for (call, asked) in self.calls.ask_refused(&self.journal) {

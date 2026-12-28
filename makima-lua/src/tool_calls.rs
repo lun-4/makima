@@ -223,10 +223,12 @@ pub(crate) struct Heading {
 }
 
 /// Writes all of them, and waits for plugins for as long as one or the other goes on. A call whose plugin
-/// does not answer by then is headed by the name of its tool. If `is_soon`, nobody waits at all.
+/// does not answer by then is left out, so that the client can ask again. If `is_soon`, nobody waits at
+/// all, and such a call is headed by the name of its tool.
 pub(crate) async fn write_headings(headings: Vec<Heading>, is_soon: bool) -> Vec<ToolHeader> {
     let mut headers = Vec::new();
     let mut waiting = FuturesUnordered::new();
+    let mut late = HashSet::new();
     for (place, heading) in headings.into_iter().enumerate() {
         let Heading {
             id,
@@ -236,6 +238,7 @@ pub(crate) async fn write_headings(headings: Vec<Heading>, is_soon: bool) -> Vec
         let text = match text {
             HeaderFuture::Ready(text) => text.text(),
             HeaderFuture::Pending { fallback, fut } => {
+                late.insert(place);
                 waiting.push(async move { (place, fut.await) });
                 fallback
             }
@@ -256,8 +259,11 @@ pub(crate) async fn write_headings(headings: Vec<Heading>, is_soon: bool) -> Vec
             break;
         };
         headers[place].text = text.text();
+        late.remove(&place);
     }
-    headers
+    let headers = headers.into_iter().enumerate();
+    let headers = headers.filter(|(place, _)| is_soon || !late.contains(place));
+    headers.map(|(_, header)| header).collect()
 }
 
 /// The headings of the calls that {journal} has saved, those of {ids} or all.
@@ -741,9 +747,6 @@ mod tests {
         ];
         let headers = smol::block_on(write_headings(headings, false));
         let texts: Vec<_> = headers.iter().map(|it| (&*it.id, &*it.text)).collect();
-        assert_eq!(
-            texts,
-            [("hangs", TOOL), ("comes", "ls"), ("is_there", "pwd")]
-        );
+        assert_eq!(texts, [("comes", "ls"), ("is_there", "pwd")]);
     }
 }

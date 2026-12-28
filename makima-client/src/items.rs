@@ -190,7 +190,7 @@ impl Items {
         session: &str,
         journal: &Journal,
         calls: &mut Calls,
-    ) -> Option<Call> {
+    ) -> Option<(Vec<String>, Call)> {
         if !mem::take(&mut self.has_new_calls) {
             return None;
         }

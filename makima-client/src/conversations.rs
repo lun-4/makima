@@ -18,6 +18,12 @@ struct Conversation {
     live: Told,
 }
 
+/// What the worker is asked a name for.
+pub(crate) enum Named {
+    Calls(Vec<String>),
+    Writer(Writer),
+}
+
 /// By agent.
 #[derive(Default)]
 pub(crate) struct Conversations(BTreeMap<String, Conversation>);
@@ -82,19 +88,19 @@ impl Conversations {
         all
     }
 
-    /// For what the screen lacks, each with whose name it is about, if it is one.
+    /// For what the screen lacks, each with what is to be named.
     pub(crate) fn ask(
         &mut self,
         session: &str,
         journal: &Journal,
         calls: &mut Calls,
-    ) -> Vec<(Option<Writer>, Call)> {
+    ) -> Vec<(Named, Call)> {
         let mut asked = Vec::new();
         for items in self.items() {
             let headers = items.ask_headers(session, journal, calls);
-            asked.extend(headers.map(|call| (None, call)));
+            asked.extend(headers.map(|(ids, call)| (Named::Calls(ids), call)));
             let names = items.ask_writers(journal).into_iter();
-            asked.extend(names.map(|(writer, call)| (Some(writer), call)));
+            asked.extend(names.map(|(writer, call)| (Named::Writer(writer), call)));
         }
         asked
     }

@@ -40,6 +40,8 @@ const SHOWN_MADE: usize = 100;
 /// The same, as rows of their own. All of them are told again when one changes, and a script may make
 /// thousands.
 const MADE_ROWS: usize = 300;
+/// A plugin that is slow once may be quicker later.
+const MOST_HEADER_ASKS: u8 = 2;
 
 #[derive(Default)]
 struct Seen {
@@ -56,6 +58,8 @@ struct Seen {
     /// Once it is over.
     has_failed: Option<bool>,
     duration_ms: Option<u64>,
+    /// How often the worker was asked for it.
+    header_asked: u8,
     is_header_asked: bool,
     spent: Spent,
 }
@@ -357,21 +361,29 @@ impl Calls {
         &mut self,
         session: &str,
         calls: impl Iterator<Item = String>,
-    ) -> Option<Call> {
+    ) -> Option<(Vec<String>, Call)> {
         let mut is_new = |call: &String| {
             let seen = self.seen.entry(call.clone()).or_default();
-            seen.header.is_none() && !mem::replace(&mut seen.is_header_asked, true)
+            let is_new = seen.header.is_none() && !mem::replace(&mut seen.is_header_asked, true);
+            seen.header_asked = seen.header_asked.saturating_add(u8::from(is_new));
+            is_new
         };
         let ids: Vec<String> = calls.filter(|call| is_new(call)).collect();
         let params = HeadersParams {
             session_id: session,
             ids,
         };
-        (!params.ids.is_empty()).then(|| Call::new(TOOL_HEADERS, &params))
+        let call = (!params.ids.is_empty()).then(|| Call::new(TOOL_HEADERS, &params))?;
+        Some((params.ids, call))
     }
 
-    /// The answer to that. What a call said of itself when it started is at least as good.
-    pub(crate) fn headed(&mut self, Headers { headers }: Headers) {
+    /// The answer to that. What a call said of itself when it started is at least as good. Gives those
+    /// that are to be asked for once more: no plugin headed them in time.
+    pub(crate) fn headed(
+        &mut self,
+        asked: Vec<String>,
+        Headers { headers }: Headers,
+    ) -> Vec<String> {
         for header in headers {
             let seen = self.seen(header.id);
             if seen.header.is_none() {
@@ -379,6 +391,13 @@ impl Calls {
                 seen.annotation = seen.annotation.take().or(header.annotation);
             }
         }
+        let mut late = asked;
+        late.retain(|call| {
+            let seen = self.seen.get_mut(call);
+            let seen = seen.filter(|it| it.header.is_none() && it.header_asked < MOST_HEADER_ASKS);
+            seen.map(|seen| seen.is_header_asked = false).is_some()
+        });
+        late
     }
 
     /// Whether the whole body is on screen. May ask the worker for it.
@@ -656,8 +675,12 @@ impl Calls {
     fn made(&self, journal: &Journal, call: &str) -> Vec<MadeCall> {
         let mut found = Vec::new();
         let newest = journal.made_by(call).rev().take(MADE_ROWS);
-        let mut left: Vec<(u32, &Made)> = newest.map(|it| (0, it)).collect();
-        while let Some((depth, made)) = left.pop() {
+        // With each whether the one that made it is over. Then nobody waits for it any more, and its end
+        // may never come.
+        let is_over = self.is_over(journal, call);
+        let mut left: Vec<(u32, &Made, bool)> = newest.map(|it| (0, it, is_over)).collect();
+        while let Some((depth, made, is_left)) = left.pop() {
+            let is_left = is_left && !journal.is_job(&made.call);
             let unseen = Seen::default();
             let seen = self.seen.get(&made.call).unwrap_or(&unseen);
             let header = seen.header.as_ref().filter(|header| **header != made.tool);
@@ -669,10 +692,7 @@ impl Calls {
                 name: made.tool.clone(),
                 header: annotated(header, annotation.as_deref()),
                 state: match made.has_failed {
-                    // Nobody waits for it any more, and its end may never come.
-                    None if self.is_over(journal, &made.by) && !journal.is_job(&made.call) => {
-                        ToolState::Failed
-                    }
+                    None if is_left => ToolState::Failed,
                     None => ToolState::Running,
                     Some(true) => ToolState::Failed,
                     Some(false) => ToolState::Done,
@@ -684,7 +704,8 @@ impl Calls {
             });
             let room = MADE_ROWS.saturating_sub(found.len() + left.len());
             let deeper = journal.made_by(&made.call).rev().take(room);
-            left.extend(deeper.map(|it| (depth + 1, it)));
+            let is_over = is_left || made.has_failed.is_some();
+            left.extend(deeper.map(|it| (depth + 1, it, is_over)));
         }
         found
     }
@@ -968,7 +989,7 @@ mod tests {
         if !is_live {
             let header = json!({ "id": CALL, "text": "Edit", "annotation": first });
             let headers = json!({ "headers": [header] }).to_string();
-            calls.headed(from_str(&headers).unwrap());
+            calls.headed(Vec::new(), from_str(&headers).unwrap());
         }
         assert_eq!(only(&calls, &journal).0, "Edit · 2 edits · 3 lines");
     }
@@ -1107,6 +1128,7 @@ mod tests {
         record(CALL, &opened(None, Some("result")));
         record("first", &opened(Some(CALL), None));
         record("deeper", &opened(Some("first"), None));
+        record("deepest", &opened(Some("deeper"), None));
         record("second", &opened(Some(CALL), None));
         let output = json!({ "Plain": { "text": "one\ntwo", "extra": 1 } });
         record("first", &json!({ "op": "ended", "output": output }));
@@ -1136,6 +1158,7 @@ mod tests {
         let expected = [
             ("first", 0, ToolState::Done, 2, "a"),
             ("deeper", 1, ToolState::Failed, 0, "a"),
+            ("deepest", 2, ToolState::Failed, 0, "a"),
             ("second", 0, ToolState::Failed, 0, "a \u{b7} 3 matches"),
         ];
         assert_eq!(made, expected);
@@ -1312,7 +1335,7 @@ mod tests {
     fn a_call_that_the_worker_only_names_speaks_for_itself(input: Value, expected: &str) {
         let mut calls = Calls::new(false, false);
         let headers = json!({ "headers": [{ "id": CALL, "text": NAME }] });
-        calls.headed(from_str(&headers.to_string()).unwrap());
+        calls.headed(Vec::new(), from_str(&headers.to_string()).unwrap());
         assert_eq!(only(&calls, &journal(&input)).0, expected);
     }
 
@@ -1329,11 +1352,12 @@ mod tests {
             session_id: SESSION.to_owned(),
             ids: Some(vec![CALL.to_owned()]),
         };
-        assert_eq!(ask(false), Some(Call::new(TOOL_HEADERS, &params)));
+        let asked = Some((vec![CALL.to_owned()], Call::new(TOOL_HEADERS, &params)));
+        assert_eq!(ask(false), asked);
         assert_eq!(ask(false), None);
         assert!(ask(true).is_some());
         let headers = json!({ "headers": [{ "id": CALL, "text": "Build it" }] });
-        calls.headed(from_str(&headers.to_string()).unwrap());
+        calls.headed(Vec::new(), from_str(&headers.to_string()).unwrap());
         calls.lost();
         assert_eq!(
             calls.ask_headers(SESSION, [CALL.to_owned()].into_iter()),
@@ -1408,5 +1432,19 @@ mod tests {
         calls.look(&journal, AGENT, CALL, false);
         calls.recorded(&change);
         assert_eq!(body(&mut calls, &journal), None);
+    }
+
+    /// Once more, as the plugin may have been slow only then.
+    #[test]
+    fn a_call_that_no_plugin_headed_in_time_is_asked_about_again_once() {
+        let mut calls = Calls::new(true, true);
+        let none = || from_str(r#"{ "headers": [] }"#).unwrap();
+        let mut asked = calls.ask_headers(SESSION, [CALL.to_owned()].into_iter());
+        for _ in 1..MOST_HEADER_ASKS {
+            let late = calls.headed(asked.unwrap().0, none());
+            assert_eq!(late, [CALL]);
+            asked = calls.ask_headers(SESSION, late.into_iter());
+        }
+        assert!(calls.headed(asked.unwrap().0, none()).is_empty());
     }
 }
