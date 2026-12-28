@@ -1857,6 +1857,8 @@ impl Open {
         let _ = self.point(|pointer, open| pointer.check_messages(area, open));
         let is_held = self.screen.pointer.holds_conversation();
         self.talk.draw(frame, layout.messages, is_held, is_covered);
+        // What was there before came together with the link.
+        self.talk.follows(self.is_ready());
         self.screen
             .push_scrollbar(self.talk.panel.scrollbar_hit(), ScrollOwner::Messages);
         if self.is_question_shown() {

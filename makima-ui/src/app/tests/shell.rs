@@ -90,6 +90,19 @@ fn parent_done_preserves_shell_and_same_id_child_tool() {
     assert!(!app.chats[1].is_finished());
 }
 
+/// It can go to the background like any other call, from the first moment on.
+#[test]
+fn a_command_that_begins_a_session_says_when_and_how_to_leave_it() {
+    let mut app = test_app();
+    let agent = app.agent_in(None);
+    assert!(app.chats[0].messages().is_empty());
+    let (_far, _) = start_shell(&mut app, agent, "sleep 9");
+    let row = app.chats[0].messages().last().unwrap();
+    assert!(row.timestamp.is_some());
+    let shown = rendered_rows(&mut app, 80, 24).concat();
+    assert!(shown.contains(kb::BACKGROUND.label), "{shown}");
+}
+
 /// Its item has a few lines of it only.
 #[test_case(false ; "that_went_well")]
 #[test_case(true ; "that_failed")]

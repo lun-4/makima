@@ -75,6 +75,8 @@ pub struct Talk {
     items: Vec<Item>,
     /// Items from this one on are new.
     known: usize,
+    /// Whether what comes just happened, and was not there before this screen.
+    is_live: bool,
     /// In the order of their places.
     own: Vec<OwnRow>,
     /// The oldest first.
@@ -117,6 +119,7 @@ impl Talk {
             first: 0,
             items: Vec::new(),
             known: 0,
+            is_live: false,
             own: Vec::new(),
             early: Vec::new(),
             written: Vec::new(),
@@ -328,6 +331,7 @@ impl Talk {
         self.first = 0;
         self.items.clear();
         self.known = 0;
+        self.is_live = false;
         self.own.clear();
         self.early.clear();
         self.written.clear();
@@ -336,6 +340,11 @@ impl Talk {
         self.wants_earlier = false;
         self.pictures.clear();
         self.panel.enable_auto_scroll();
+    }
+
+    /// Whether the items that come next just happened, or are what was there before.
+    pub fn follows(&mut self, is_live: bool) {
+        self.is_live = is_live;
     }
 
     /// `items` touch what is there on either side, or are within.
@@ -388,7 +397,9 @@ impl Talk {
         if kept < self.items.len() {
             self.items.truncate(kept);
             // Without any it begins anew, and rows of the holder find their places again.
-            if total > 0 {
+            if total == 0 {
+                self.is_live = false;
+            } else {
                 self.known = total;
                 self.own
                     .retain(|row| row.before.is_none_or(|it| it <= total));
@@ -430,11 +441,11 @@ impl Talk {
         // It may also have been behind the first row that changes.
         let dropped = self.drop_settled_stop(from, &items);
         let start = start - usize::from(dropped.is_some_and(|row| row < start));
-        let is_new = |index: usize| from > 0 && from + index >= self.items.len();
-        let messages = items.iter().enumerate().map(|(index, item)| {
+        let is_new = |item: &Item| row_of(item).is_some_and(|call| !self.panel.has_tool(call));
+        let messages = items.iter().map(|item| {
             let mut message = message_of(item);
             // Of one that was there before, nobody here saw the beginning.
-            if is_new(index) && is_running(item) {
+            if self.is_live && is_running(item) && is_new(item) {
                 message.timestamp = Some(format_timestamp_now(self.clock));
             }
             message
@@ -1122,6 +1133,31 @@ mod tests {
             assert_eq!(shown.matches("printed").count(), 1, "{shown}");
             assert!(shown.contains("! true"), "{shown}");
         }
+    }
+
+    /// A call that somebody sees begin says when it did.
+    #[test_case(true ; "of_a_session_that_goes_on")]
+    #[test_case(false ; "that_was_there_before")]
+    fn the_first_row_says_when_it_began(is_live: bool) {
+        let themes = Arc::new(InMemoryThemesProvider::bundled());
+        let mut talk = Talk::new(UiConfig::default(), themes);
+        let has_time = |talk: &Talk| talk.panel.messages()[0].timestamp.is_some();
+        talk.follows(is_live);
+        talk.show(1, 0, vec![call(ToolState::Running, "")]);
+        assert_eq!(has_time(&talk), is_live);
+
+        // It is no newer because it is written again.
+        talk.follows(true);
+        talk.push_own(prompt("own"));
+        talk.clear_own();
+        assert_eq!(has_time(&talk), is_live);
+        talk.show(1, 0, vec![call(ToolState::Done, "printed")]);
+        assert_eq!(has_time(&talk), is_live);
+
+        // Another journal in its place was there before.
+        talk.show(0, 0, Vec::new());
+        talk.show(1, 0, vec![call(ToolState::Running, "")]);
+        assert!(!has_time(&talk));
     }
 
     #[test]

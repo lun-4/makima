@@ -149,6 +149,7 @@ impl Chat {
         match part {
             SessionPart::Items { total, at, items } => {
                 let mut calls = calls_in(&items);
+                self.talk.follows(!was_saved);
                 self.talk.show(total, at, items);
                 if let Some(known) = known {
                     calls.retain(|id| !self.talk.panel.knows_call(id));
