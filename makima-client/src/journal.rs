@@ -165,7 +165,7 @@ pub(crate) struct End {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Made {
     pub(crate) call: String,
-    pub(crate) by: String,
+    by: String,
     pub(crate) tool: String,
     pub(crate) summary: String,
     /// Once it is over.
@@ -379,8 +379,8 @@ pub(crate) struct Journal {
     /// Agents, each with how a message begins that tells the model of a command that was
     /// [run](Self::run_shell). Its row is there already.
     untold: Vec<(String, String)>,
-    /// Those of all commands.
-    commands: Vec<(String, String)>,
+    /// The messages that told it, by their ids.
+    hidden: BTreeSet<String>,
     /// The plan of each agent, which is a [`PlanEntry`].
     plans: BTreeMap<String, Raw>,
     /// Of all agents, if the prices are known.
@@ -401,8 +401,8 @@ impl Journal {
     /// Before there is any record. What only this client has [comes over](Self::takes_over) later.
     pub(crate) fn anew(&self) -> Self {
         Self {
-            untold: self.commands.clone(),
-            commands: self.commands.clone(),
+            untold: self.untold.clone(),
+            hidden: self.hidden.clone(),
             ..Self::new(self.has_milestones)
         }
     }
@@ -699,7 +699,6 @@ impl Journal {
         message: Option<String>,
     ) {
         let message = message.map(|message| (agent.to_owned(), message));
-        self.commands.extend(message.clone());
         self.untold.extend(message);
         let said = Piece::User {
             text: said,
@@ -1137,12 +1136,17 @@ impl Journal {
         let result = self.has_milestones.then(|| result_of(&message)).flatten();
         let generation = self.generation(agent);
         let has_pictures = self.has_milestones;
-        let untold = self.untold.iter().position(|(of, start)| {
+        let was_hidden = id.as_ref().is_some_and(|id| self.hidden.contains(id));
+        let tells = |(of, start): &(String, String)| {
             of == agent
                 && is_asked
                 && first_text(&message).is_some_and(|text| text.starts_with(start))
-        });
+        };
+        let untold = self.untold.iter().position(tells).filter(|_| !was_hidden);
         let untold = untold.map(|place| self.untold.remove(place));
+        self.hidden
+            .extend(untold.is_some().then(|| id.clone()).flatten());
+        let is_hidden = was_hidden || untold.is_some();
         let conversation = self.of(agent);
         if is_answer {
             conversation.failure = None;
@@ -1150,7 +1154,7 @@ impl Journal {
             change.spoke.push(agent.to_owned());
         } else {
             let piece = result.map(Piece::Milestone).or_else(|| asked(message));
-            let piece = piece.filter(|_| untold.is_none());
+            let piece = piece.filter(|_| !is_hidden);
             conversation.add(id, piece.into_iter().collect()).is_asked = is_asked;
             change.heard.push(agent.to_owned());
         }
@@ -1473,6 +1477,8 @@ mod tests {
     #[test]
     fn a_command_stays_when_the_journal_comes_from_its_beginning() {
         let records = [
+            // Of an earlier run, so it stays.
+            text("0", "user", "I ran: $ ls\n\nOutput:\nold"),
             text("1", "user", "a"),
             text("2", ASSISTANT, "b"),
             text("3", "user", "I ran: $ ls\n\nOutput:\na"),
@@ -1480,7 +1486,7 @@ mod tests {
         ];
         let mut journal = journal([]);
         for (index, record) in records.iter().enumerate() {
-            if index == 2 {
+            if index == 3 {
                 let id = "shell-1".to_owned();
                 let message = Some(shell_message_start("ls"));
                 journal.run_shell(ROOT, id, "! ls".to_owned(), Raw::default(), message);
@@ -1493,7 +1499,15 @@ mod tests {
             apply(&mut anew, record);
         }
         anew.takes_over(&journal);
-        let expected = ["user:a", "agent:b", "user:! ls", "call:shell-1", "user:c"];
+        let old = "user:I ran: $ ls\n\nOutput:\nold";
+        let expected = [
+            old,
+            "user:a",
+            "agent:b",
+            "user:! ls",
+            "call:shell-1",
+            "user:c",
+        ];
         assert_eq!(words(&journal, ROOT), expected);
         assert_eq!(words(&anew, ROOT), expected);
         assert!(anew.outcome("shell-1").is_some());
