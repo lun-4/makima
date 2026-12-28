@@ -13,14 +13,13 @@ pub(crate) use self::segment::RowName;
 use self::segment::{Anchor, Segment, SegmentCache};
 
 use super::tool_display::{
-    RenderCtx, RoleStyle, ToolLines, append_annotation, append_background_hint, append_right_info,
-    assistant_style, build_instructions_lines, build_steps_line, build_tool_lines, done_style,
-    error_style, format_timestamp_now, instructions_search_text, post_style, search_text_for,
-    thinking_indicator, thinking_style, truncate_to_header, user_style,
+    RenderCtx, RoleStyle, ToolLines, append_background_hint, append_right_info, assistant_style,
+    build_instructions_lines, build_steps_line, build_tool_lines, done_style, error_style,
+    instructions_search_text, post_style, search_text_for, thinking_indicator, thinking_style,
+    truncate_to_header, user_style,
 };
 use super::{
-    AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus,
-    code_view::SectionFlags,
+    AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolStatus, code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
 use crate::call_rows::is_drawn_by_tool;
@@ -32,7 +31,7 @@ use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
 use crate::theme::{self, ThemesProvider};
 use crate::update::LatestVersion;
-use makima_config::{ClockFormat, DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
+use makima_config::{DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
 use makima_storage::version;
 use ratatui_image::picker::Picker;
 
@@ -48,7 +47,6 @@ use std::time::Instant;
 
 use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
-use makima_agent::calls::CallRef;
 use makima_agent::{
     AgentId, BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, SharedBuf,
     ToolDoneEvent, ToolOutput, ToolStartEvent,
@@ -65,7 +63,7 @@ use ratatui::layout::Rect;
 use crate::repaint::{Cadence, Dirty};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use tracing::{debug, warn};
+use tracing::warn;
 
 const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
 /// How far outside the drawn range an image keeps its encoded protocol.
@@ -153,7 +151,6 @@ pub struct MessagesPanel {
     default_thinking_collapsed: bool,
     thinking_collapsed: bool,
     streaming_thinking_height: u32,
-    clock_format: ClockFormat,
     latest_version: LatestVersion,
     /// The latest version the Lua store knows of, `None` until it got the
     /// first one, so the splash never shows a blank version.
@@ -172,11 +169,6 @@ pub struct MessagesPanel {
     /// The calls whose bodies were asked for, whether anybody was there or not.
     #[cfg(test)]
     pub asked_bodies: RefCell<Vec<String>>,
-    /// The (agent, labels version, message count) the labels were last
-    /// applied for.
-    /// The row of the latest cancel notice, for the input that the cancelled
-    /// run reports only afterwards.
-    cancel_notice: Option<usize>,
 }
 
 /// A structured output like a diff is drawn here with full fidelity, and a plugin would replace it
@@ -245,7 +237,6 @@ impl MessagesPanel {
             default_thinking_collapsed: ui_config.thinking_lines != -1,
             thinking_collapsed: ui_config.thinking_lines != -1,
             streaming_thinking_height: 0,
-            clock_format: ui_config.clock_format,
             latest_version: LatestVersion::default(),
             seeded_latest: None,
             shown_splash: None,
@@ -256,7 +247,6 @@ impl MessagesPanel {
             prompt_progress: None,
             #[cfg(test)]
             asked_bodies: RefCell::default(),
-            cancel_notice: None,
         }
     }
 
@@ -273,21 +263,6 @@ impl MessagesPanel {
             msg.thinking_collapsed = self.default_thinking_collapsed;
         }
         self.messages.push(msg);
-    }
-
-    pub fn push_cancel_notice(&mut self, text: String) {
-        self.cancel_notice = Some(self.messages.len());
-        self.push(DisplayMessage::new(DisplayRole::Error, text));
-    }
-
-    /// Does nothing once the chat was reloaded: its rows then come from the
-    /// history, which has the message.
-    pub fn insert_above_cancel_notice(&mut self, msg: DisplayMessage) {
-        if let Some(row) = &mut self.cancel_notice {
-            self.messages.insert(*row, msg);
-            *row += 1;
-            self.cache.clear();
-        }
     }
 
     pub fn annotate_last_user_message(&mut self, annotation: String) {
@@ -385,19 +360,6 @@ impl MessagesPanel {
         }
     }
 
-    /// {text} has the header, and below it what there is without a body.
-    pub fn update_call(&mut self, tool_id: &str, status: ToolStatus, text: String) {
-        self.update_tool(tool_id, |msg| {
-            if let DisplayRole::Tool(tool) = &mut msg.role {
-                tool.status = status;
-            }
-            msg.text = text;
-            if msg.tool_output.is_some() {
-                truncate_to_header(&mut msg.text);
-            }
-        });
-    }
-
     /// What the call says, for one that has nothing drawn.
     pub fn set_output(&mut self, tool_id: &str, text: Option<String>) {
         let output = text.map(|text| Arc::new(ToolOutput::Plain(text.into())));
@@ -459,7 +421,6 @@ impl MessagesPanel {
         self.rebake_requested.clear();
         self.highlight_row = None;
         self.thinking_collapsed = self.default_thinking_collapsed;
-        self.cancel_notice = None;
         for msg in &mut self.messages {
             watch_running(msg, &mut self.live_bufs, &mut self.backgrounded_tools);
         }
@@ -484,85 +445,6 @@ impl MessagesPanel {
         self.cache.clear();
     }
 
-    pub fn thinking_delta(&mut self, text: &str) {
-        self.streaming_thinking.push(text);
-    }
-
-    pub fn end_thinking_block(&mut self) {
-        self.flush_thinking();
-    }
-
-    pub fn text_delta(&mut self, text: &str) {
-        self.flush_thinking();
-        self.streaming_text.push(text);
-    }
-
-    /// A call that is already known runs again, and starts from an empty row.
-    pub fn tool_pending(&mut self, call: &CallRef, name: &str) {
-        let row = self.new_call_row(call, name);
-        if let Some(known) = self.find_call_mut(&call.id) {
-            *known = row;
-        } else if !self.add_call_row(call, row) {
-            return;
-        }
-        self.redraw_call(&call.id);
-    }
-
-    fn new_call_row(&self, call: &CallRef, name: &str) -> DisplayMessage {
-        let role = DisplayRole::Tool(Box::new(ToolRole {
-            id: call.id.clone(),
-            status: ToolStatus::InProgress,
-            name: Arc::from(name),
-        }));
-        DisplayMessage {
-            timestamp: (!call.is_nested()).then(|| format_timestamp_now(self.clock_format)),
-            ..DisplayMessage::new(role, String::new())
-        }
-    }
-
-    /// A nested call goes under the one that made it, and leaves the reply that
-    /// streams alone. `false` when that one has no row, as after a rewind.
-    fn add_call_row(&mut self, call: &CallRef, row: DisplayMessage) -> bool {
-        let Some(parent) = &call.parent else {
-            self.flush();
-            self.messages.push(row);
-            return true;
-        };
-        let Some(parent_row) = self.find_call_mut(parent) else {
-            debug!(call_id = %call.id, %parent, "call dropped: no row for the one that made it");
-            return false;
-        };
-        parent_row.calls.push(row);
-        self.redraw_call(parent);
-        true
-    }
-
-    pub fn tool_start(&mut self, event: ToolStartEvent) {
-        if self.find_call(&event.call.id).is_none() {
-            let row = self.new_call_row(&event.call, &event.tool);
-            if !self.add_call_row(&event.call, row) {
-                return;
-            }
-        }
-        let Some(msg) = self.find_call_mut(&event.call.id) else {
-            return;
-        };
-        if let DisplayRole::Tool(tool) = &mut msg.role {
-            tool.name = Arc::clone(&event.tool);
-            // A chat that was loaded while the call ran shows it as interrupted.
-            tool.status = ToolStatus::InProgress;
-        }
-        msg.cut_short = false;
-        msg.text = event.summary;
-        msg.tool_input = event.input.map(Arc::new);
-        msg.tool_raw_input = event.raw_input.map(Arc::new);
-        msg.tool_output = event.output.map(Arc::new);
-        msg.annotation = event.annotation;
-        msg.render_header = event.render_header;
-        msg.children = event.children;
-        self.redraw_call(&event.call.id);
-    }
-
     pub fn tool_output(&mut self, tool_id: &str, content: &str) {
         let output_lines = self.tool_output_lines;
         let Some(msg) = self.find_call_mut(tool_id) else {
@@ -576,62 +458,6 @@ impl MessagesPanel {
         msg.text.push_str(&truncated.kept);
         msg.live_output = Some(content.to_owned());
         self.redraw_call(tool_id);
-    }
-
-    pub fn tool_done(&mut self, event: ToolDoneEvent) {
-        let had_live_buf = self.retire_live_buf(&event.call.id);
-        self.end_calls_under(&event.call.id);
-        self.backgrounded_tools.remove(&event.call.id);
-        let output_lines = self.tool_output_lines;
-        let Some(msg) = self.find_call_mut(&event.call.id) else {
-            return;
-        };
-        if let DisplayRole::Tool(t) = &mut msg.role {
-            t.status = if event.is_error {
-                ToolStatus::Error
-            } else {
-                ToolStatus::Success
-            };
-        }
-        truncate_to_header(&mut msg.text);
-        let done_annotation = event
-            .annotation
-            .as_deref()
-            .map(str::to_owned)
-            .or_else(|| event.output.annotation());
-        if let Some(suffix) = &done_annotation {
-            append_annotation(&mut msg.annotation, suffix);
-        }
-
-        match &event.output {
-            ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text)
-                if msg.render_snapshot.is_none() =>
-            {
-                if had_live_buf {
-                    // The plugin streamed a body buf but no snapshot ever
-                    // landed: this is the raw llm_output glitch users report.
-                    warn!(
-                        tool_id = %event.call.id,
-                        tool = %event.tool,
-                        is_error = event.is_error,
-                        "live buf had no snapshot at tool_done; falling back to llm_output"
-                    );
-                }
-                let tr = truncate_output(&text.text, output_lines.get(&event.tool));
-                msg.truncated_lines = tr.skipped;
-                if !tr.kept.is_empty() {
-                    msg.text = format!("{}\n{}", msg.text, tr.kept);
-                }
-            }
-            ToolOutput::GrepResult { entries } if entries.is_empty() => {
-                msg.text = format!("{}\n{NO_FILES_FOUND}", msg.text);
-            }
-            _ => {}
-        }
-        msg.tool_output = Some(Arc::new(event.output));
-        msg.live_output = None;
-        msg.cut_short = event.cut_short;
-        self.redraw_call(&event.call.id);
     }
 
     /// Whether the row has what the worker knows of its call.
@@ -703,14 +529,6 @@ impl MessagesPanel {
         self.redraw_call(tool_id);
     }
 
-    pub fn update_tool_summary(&mut self, tool_id: &str, summary: &str) {
-        self.update_tool(tool_id, |msg| msg.text = summary.to_owned());
-    }
-
-    pub fn update_tool_model(&mut self, tool_id: &str, model: &str) {
-        self.update_tool(tool_id, |msg| append_annotation(&mut msg.annotation, model));
-    }
-
     pub fn has_tool(&self, tool_id: &str) -> bool {
         self.current_snapshot_gen(tool_id).is_some()
     }
@@ -751,24 +569,6 @@ impl MessagesPanel {
         self.redraw_call(tool_id);
     }
 
-    /// A subagent stamps its own cumulative usage on the task header, and that
-    /// header is usually the last tool of the turn, so an existing stamp wins.
-    pub fn set_turn_usage_on_last_tool(&mut self, usage: String) {
-        let last_tool = self.messages.iter().rev().find_map(|msg| match &msg.role {
-            DisplayRole::Tool(tool) => Some((tool.id.clone(), msg.turn_usage.is_none())),
-            _ => None,
-        });
-        if let Some((id, unstamped)) = last_tool
-            && unstamped
-        {
-            self.set_tool_turn_usage(&id, usage);
-        }
-    }
-
-    pub fn set_tool_turn_usage(&mut self, tool_id: &str, usage: String) {
-        self.update_tool(tool_id, |msg| msg.turn_usage = Some(usage));
-    }
-
     fn update_tool(&mut self, tool_id: &str, update_msg: impl FnOnce(&mut DisplayMessage)) {
         let Some(msg) = self.find_call_mut(tool_id) else {
             return;
@@ -777,23 +577,12 @@ impl MessagesPanel {
         self.redraw_call(tool_id);
     }
 
-    pub fn stream_reset(&mut self) {
-        self.drop_stream();
-        self.cancel_in_progress();
-    }
-
-    /// Drops the reply that streams, and leaves the calls as they are.
-    pub fn drop_stream(&mut self) {
-        self.streaming_thinking.clear();
-        self.streaming_text.clear();
-        self.thinking_collapsed = self.default_thinking_collapsed;
-    }
-
     /// Fails the calls of a turn that ended without waiting for them.
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
         for (id, tool) in self.running_in_turn() {
             if !excluded.contains(&id) {
-                self.tool_done(ToolDoneEvent::failed(id, tool, message.clone()));
+                self.stop_call(&id);
+                self.ended(ToolDoneEvent::failed(id, tool, message.clone()));
             }
         }
     }

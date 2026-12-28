@@ -345,11 +345,9 @@ fn context_reload_from_pinned_child(closed: bool) {
             .unwrap();
         let request = HostRequest::Builtin(BuiltinOperation::ReloadContext);
         let probe = probe(event_loop, ProbeFor::Host(request));
-        event_loop.sessions[0].app.run_command(
-            Some(child.id()),
-            PROBE_COMMAND.into(),
-            Vec::new(),
-        );
+        event_loop.sessions[0]
+            .app
+            .run_command(Some(child.id()), PROBE_COMMAND.into(), Vec::new());
         probe.entered();
         if closed {
             child.close_subtree().unwrap();

@@ -2,6 +2,7 @@ mod tree;
 
 use super::*;
 use crate::BUNDLE;
+use crate::components::ToolRole;
 use crate::components::event_rows::format_child_result_notice;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
 use crate::components::tool_display::CHIP_SEPARATOR;
@@ -144,6 +145,95 @@ fn finish(panel: &mut MessagesPanel, start: ToolStartEvent, done: ToolDoneEvent)
     panel.tool_done(done);
 }
 
+/// What a chat does, without a session: rows take the place of rows, and a tool adds what it draws.
+impl MessagesPanel {
+    pub(super) fn thinking_delta(&mut self, text: &str) {
+        self.streaming_thinking.push(text);
+    }
+
+    pub(super) fn text_delta(&mut self, text: &str) {
+        self.end_thinking_block();
+        self.streaming_text.push(text);
+    }
+
+    /// Its row comes, and then it is written no more.
+    pub(super) fn end_thinking_block(&mut self) {
+        if self.streaming_thinking.is_empty() {
+            return;
+        }
+        let text = self.streaming_thinking.take_all();
+        let end = self.message_count();
+        self.rewrite(
+            end,
+            vec![DisplayMessage::new(DisplayRole::Thinking, text.clone())],
+        );
+        self.streaming_thinking.push(&text);
+        if let Some(is_folded) = self.take_thought_fold() {
+            self.fold_thought(end, is_folded);
+        }
+        self.streaming_thinking.clear();
+    }
+
+    /// The model begins its answer again.
+    pub(super) fn stream_reset(&mut self) {
+        self.take_thought_fold();
+        self.streaming_thinking.clear();
+        self.streaming_text.clear();
+        self.cancel_in_progress();
+    }
+
+    pub(super) fn tool_start(&mut self, event: ToolStartEvent) {
+        let call = &event.call;
+        let role = DisplayRole::Tool(Box::new(ToolRole {
+            id: call.id.clone(),
+            status: ToolStatus::InProgress,
+            name: Arc::clone(&event.tool),
+        }));
+        let mut row = DisplayMessage::new(role, event.summary.clone());
+        row.timestamp = (!call.is_nested()).then(String::new);
+        row.annotation = event.annotation.clone();
+        row.children = event.children;
+        if let Some(known) = self.find_call(&call.id) {
+            // One that runs again made none yet.
+            if known.role.tool_status() == Some(ToolStatus::InProgress) {
+                row.calls = known.calls.clone();
+            }
+            self.replace_call(row);
+        } else if let Some(parent) = &call.parent {
+            let Some(mut parent) = self.find_call(parent).cloned() else {
+                return;
+            };
+            parent.calls.push(row);
+            self.replace_call(parent);
+        } else {
+            self.end_thinking_block();
+            self.rewrite(self.message_count(), vec![row]);
+        }
+        self.started(event);
+    }
+
+    /// The row has the first lines of the output, for a call that nobody draws.
+    pub(super) fn tool_done(&mut self, event: ToolDoneEvent) {
+        let Some(known) = self.find_call(&event.call.id) else {
+            return;
+        };
+        let role = DisplayRole::Tool(Box::new(ToolRole {
+            id: event.call.id.clone(),
+            status: match event.is_error {
+                true => ToolStatus::Error,
+                false => ToolStatus::Success,
+            },
+            name: known.role.tool_name().unwrap_or_default().into(),
+        }));
+        let mut row = DisplayMessage::new(role, known.text.clone());
+        row.annotation = known.annotation.clone();
+        row.children = known.children;
+        row.calls = known.calls.clone();
+        self.replace_call(row);
+        self.ended(event);
+    }
+}
+
 #[test]
 fn a_running_tool_hints_the_background_key_until_it_moves() {
     const HINT: &str = "Ctrl+B to background";
@@ -183,7 +273,7 @@ fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
 
     assert_eq!(panel.messages.len(), 1);
     assert!(matches!(&panel.messages[0].role, DisplayRole::Tool(t) if t.status == expected));
-    assert!(panel.messages[0].text.contains("output"));
+    assert_eq!(output_of(&panel), "output");
 }
 
 #[test_case(
@@ -203,31 +293,6 @@ fn tool_done_sets_annotation(tool: &'static str, output: ToolOutput, expected: O
         call: "t1".into(),
         tool: tool.into(),
         output,
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        run: None,
-        cut_short: false,
-        answers: Default::default(),
-    });
-    assert_eq!(panel.messages[0].annotation.as_deref(), expected);
-}
-
-#[test_case("line\n".repeat(200).as_str(), Some("2m timeout · 200 lines") ; "merges_start_and_output_annotations")]
-#[test_case("ok",                           Some("2m timeout · 1 lines") ; "merges_start_and_short_output")]
-fn tool_done_annotation_merge(output: &str, expected: Option<&str>) {
-    let mut panel = MessagesPanel::new(
-        UiConfig::default(),
-        LuaPort::disconnected_for_test(),
-        Arc::new(InMemoryThemesProvider::bundled()),
-    );
-    let mut event = start("t1", BASH_TOOL_NAME);
-    event.annotation = Some("2m timeout".into());
-    panel.tool_start(event);
-    panel.tool_done(ToolDoneEvent {
-        call: "t1".into(),
-        tool: BASH_TOOL_NAME.into(),
-        output: ToolOutput::Plain(output.into()),
         is_error: false,
         annotation: None,
         written_path: None,
@@ -271,59 +336,6 @@ fn tool_done_grep_shows_matches() {
     let text = &panel.messages[0].text;
     assert!(!text.contains('\n'), "grep body should not be in msg.text");
     assert!(panel.messages[0].tool_output.is_some());
-}
-
-#[test]
-fn tool_start_flushes_streaming_text() {
-    let mut panel = MessagesPanel::new(
-        UiConfig::default(),
-        LuaPort::disconnected_for_test(),
-        Arc::new(InMemoryThemesProvider::bundled()),
-    );
-    panel.streaming_text.set_buffer("partial response");
-
-    panel.tool_start(start("t1", "read"));
-
-    assert!(panel.streaming_text.is_empty());
-    assert_eq!(panel.messages[0].role, DisplayRole::Assistant);
-    assert!(matches!(panel.messages[1].role, DisplayRole::Tool(_)));
-}
-
-#[test]
-fn thinking_delta_separate_from_text() {
-    let mut panel = MessagesPanel::new(
-        UiConfig::default(),
-        LuaPort::disconnected_for_test(),
-        Arc::new(InMemoryThemesProvider::bundled()),
-    );
-    panel.thinking_delta("reasoning");
-    assert_eq!(panel.streaming_thinking, "reasoning");
-    assert!(panel.streaming_text.is_empty());
-
-    panel.text_delta("output");
-    assert!(panel.streaming_thinking.is_empty());
-    assert_eq!(panel.streaming_text, "output");
-    assert_eq!(panel.messages[0].role, DisplayRole::Thinking);
-    assert_eq!(panel.messages[0].text, "reasoning");
-}
-
-#[test]
-fn thinking_block_end_starts_new_block() {
-    let mut panel = MessagesPanel::new(
-        UiConfig::default(),
-        LuaPort::disconnected_for_test(),
-        Arc::new(InMemoryThemesProvider::bundled()),
-    );
-    panel.thinking_delta("first");
-    panel.end_thinking_block();
-    panel.thinking_delta("second");
-    panel.flush();
-
-    assert_eq!(panel.messages.len(), 2);
-    assert_eq!(panel.messages[0].role, DisplayRole::Thinking);
-    assert_eq!(panel.messages[0].text, "first");
-    assert_eq!(panel.messages[1].role, DisplayRole::Thinking);
-    assert_eq!(panel.messages[1].text, "second");
 }
 
 #[test]
@@ -531,7 +543,7 @@ fn fail_in_progress_except_preserves_excluded_tool() {
     assert_eq!(panel.in_progress_count(), 1);
     assert_eq!(msg_status(&panel, "agent"), ToolStatus::Error);
     assert_eq!(msg_status(&panel, "shell"), ToolStatus::InProgress);
-    assert!(panel.messages[0].text.contains("missing completion"));
+    assert_eq!(output_of(&panel), "missing completion");
 }
 
 #[test]
@@ -608,6 +620,10 @@ fn seg_text(panel: &MessagesPanel, tool_id: &str) -> String {
         .iter()
         .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
         .collect()
+}
+
+fn output_of(panel: &MessagesPanel) -> String {
+    panel.messages[0].tool_output.as_ref().unwrap().as_text()
 }
 
 fn msg_status(panel: &MessagesPanel, tool_id: &str) -> ToolStatus {
@@ -1087,35 +1103,6 @@ fn wrapped_line_count_cases(input: &[&str], width: u16, expected: u32) {
 }
 
 #[test]
-fn update_tool_model_sets_annotation() {
-    let mut panel = panel_with_tools(&[("t1", TASK_SPAWN_TOOL_NAME), ("t2", "bash")]);
-    rebuild(&mut panel);
-
-    panel.update_tool_model("t1", "anthropic/claude-sonnet-4-20250514");
-
-    let msg = &panel.messages[0];
-    assert_eq!(
-        msg.annotation.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
-}
-
-#[test]
-fn set_tool_turn_usage_updates_exact_tool_and_keeps_annotation() {
-    const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
-    const USAGE: &str = "1.2k↑ 345↓ $0.010";
-
-    let mut panel = panel_with_tools(&[("t1", TASK_SPAWN_TOOL_NAME), ("t2", TASK_SPAWN_TOOL_NAME)]);
-    panel.update_tool_model("t1", MODEL);
-
-    panel.set_tool_turn_usage("t1", USAGE.into());
-
-    assert_eq!(panel.tool_turn_usage("t1"), Some(USAGE));
-    assert_eq!(panel.tool_turn_usage("t2"), None);
-    assert_eq!(panel.messages[0].annotation.as_deref(), Some(MODEL));
-}
-
-#[test]
 fn win_view_clamps_a_restored_offset_past_the_end() {
     const LINES: u32 = 15;
     const HEIGHT: u16 = 10;
@@ -1233,40 +1220,6 @@ fn scroll_clamps_to_max_scroll() {
 
     panel.scroll(-3);
     assert_eq!(panel.scroll_top, max);
-}
-
-#[test_case("bash", 1, 1 ; "known_tool_creates_message")]
-#[test_case("nonexistent_tool", 1, 1 ; "unknown_tool_accepted")]
-fn tool_pending(tool: &str, expected_msgs: usize, expected_in_progress: usize) {
-    let mut panel = MessagesPanel::new(
-        UiConfig::default(),
-        LuaPort::disconnected_for_test(),
-        Arc::new(InMemoryThemesProvider::bundled()),
-    );
-    panel.tool_pending(&"t1".into(), tool);
-    assert_eq!(panel.messages.len(), expected_msgs);
-    assert_eq!(panel.in_progress_count(), expected_in_progress);
-}
-
-#[test]
-fn tool_start_upgrades_pending_in_place() {
-    let mut panel = MessagesPanel::new(
-        UiConfig::default(),
-        LuaPort::disconnected_for_test(),
-        Arc::new(InMemoryThemesProvider::bundled()),
-    );
-    panel.tool_pending(&"t1".into(), "bash");
-    assert_eq!(panel.messages.len(), 1);
-    assert_eq!(panel.in_progress_count(), 1);
-
-    let mut event = start("t1", BASH_TOOL_NAME);
-    event.annotation = Some("note".into());
-    panel.tool_start(event);
-
-    assert_eq!(panel.messages.len(), 1);
-    assert_eq!(panel.in_progress_count(), 1);
-    assert_eq!(panel.messages[0].text, "t1");
-    assert_eq!(panel.messages[0].annotation.as_deref(), Some("note"));
 }
 
 #[test]
@@ -2521,7 +2474,7 @@ const LIVE_PANEL_GEN_MSG: &str = "live snapshot (None gen) must stamp with panel
 const REBAKE_NOOP_MSG: &str = "rebake without channel must be a no-op (no requested gen)";
 
 #[test_case(false ; "fresh_start")]
-#[test_case(true  ; "upgrade_from_pending")]
+#[test_case(true  ; "known_already")]
 fn tool_start_propagates_raw_input(pre_pending: bool) {
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
@@ -2529,7 +2482,7 @@ fn tool_start_propagates_raw_input(pre_pending: bool) {
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     if pre_pending {
-        panel.tool_pending(&"t1".into(), BASH_TOOL_NAME);
+        panel.tool_start(start("t1", BASH_TOOL_NAME));
     }
     let mut event = start("t1", BASH_TOOL_NAME);
     event.raw_input = Some(serde_json::json!({"command": "echo"}));

@@ -1,5 +1,6 @@
 //! The calls that a call made, as rows of their own under it.
 
+use makima_agent::calls::CallRef;
 use super::*;
 use crate::call_rows::{CallRows, ToolUse};
 use crate::components::messages::rows::INDENT;
@@ -383,29 +384,12 @@ fn a_step_is_drawn_by_its_tool_once_it_is_opened() {
     assert_eq!(probe.try_recv(), None, "it is drawn already");
 }
 
-/// The end of a call can arrive after that of the one that made it, or not at
-/// all.
-#[test]
-fn the_end_of_a_call_ends_those_it_made() {
-    let mut panel = panel_with_outer(ChildCalls::Result);
-    start_call(&mut panel, OUTER, "late");
-    start_call(&mut panel, OUTER, "missing");
-    end_call(&mut panel, OUTER, OUTER_OUTPUT, false);
-    let status = |panel: &MessagesPanel, id| panel.find_call(id).unwrap().role.tool_status();
-    assert_eq!(status(&panel, "late"), Some(ToolStatus::Error));
-
-    end_call(&mut panel, "late", "", false);
-    assert_eq!(status(&panel, "late"), Some(ToolStatus::Success));
-    assert_eq!(status(&panel, "missing"), Some(ToolStatus::Error));
-}
-
 #[test]
 fn a_call_that_runs_again_drops_what_its_last_run_showed() {
     let mut panel = panel_with_outer(ChildCalls::Result);
     add_call(&mut panel, OUTER, "first_run", "");
     end_call(&mut panel, OUTER, OUTER_OUTPUT, true);
 
-    panel.tool_pending(&OUTER.into(), OUTER_TOOL);
     start_outer(&mut panel, ChildCalls::Result);
     add_call(&mut panel, OUTER, "second_run", "");
     let shown = screen(&mut panel);
