@@ -50,6 +50,10 @@ pub(crate) mod test_support;
 /// What the user is told of something that nobody hears of any more.
 pub(crate) const LOST_MEANWHILE: &str =
     "the connection to the session worker was lost, so this may have happened or not";
+/// So many lines are heard in one turn of the event loop at most, and looked at before their turn. A flood
+/// starves neither the keys nor the screen.
+pub(crate) const MOST_AT_ONCE: usize = 256;
+const NOT_LOADED: &str = "This session could not be read again. Its title, its cost and what plugins see are of before. Open it again to read it anew";
 const TAKEN_BACK: &str = "You wrote something else meanwhile";
 
 /// The way of whole lines to the worker and back.
@@ -151,6 +155,7 @@ pub(crate) struct Outbox {
     root: Option<AgentId>,
     /// The connection is gone, so nothing is answered.
     is_away: bool,
+    is_not_loaded_told: bool,
     /// What is new in the conversation of each agent, or of the main one, and whether it comes from what was saved.
     items: HashMap<Option<AgentId>, Vec<(SessionPart, bool)>>,
     was_replayed: bool,
@@ -200,6 +205,7 @@ impl Outbox {
             events: EventReader::default(),
             root: None,
             is_away: false,
+            is_not_loaded_told: false,
             items: HashMap::new(),
             was_replayed: false,
             resting: Vec::new(),
@@ -256,9 +262,14 @@ impl Outbox {
         self.heard.extend(news.into_iter().map(Heard::News));
     }
 
-    /// The state as of everything that came, also of lines that nobody heard yet. They keep their place.
+    /// The state as of what came, also of lines that nobody heard yet. They keep their place. In a flood it
+    /// is behind, but never behind what was heard.
     pub(super) fn state(&self) -> RefMut<'_, StateReader> {
-        while let Ok(passed) = self.lines.try_next() {
+        let room = MOST_AT_ONCE.saturating_sub(self.ahead.borrow().len());
+        for _ in 0..room {
+            let Ok(passed) = self.lines.try_next() else {
+                break;
+            };
             self.put_ahead(passed);
         }
         self.state.borrow_mut()
@@ -269,12 +280,8 @@ impl Outbox {
         let mut state = self.state.borrow_mut();
         match passed {
             Passed::State(news) => {
-                let is_loaded = matches!(*news, StateNews::CaughtUp(_));
                 if let Err(error) = state.hear(*news) {
-                    tracing::error!(%error, is_loaded, "a journal record does not fit");
-                    if !is_loaded {
-                        self.lines.mend();
-                    }
+                    self.mend(&state, &error);
                 }
                 return;
             }
@@ -283,6 +290,22 @@ impl Outbox {
             _ => {}
         }
         self.ahead.borrow_mut().push_back(passed);
+    }
+
+    /// Asks for the whole journal, unless that did not load. It would not the next time either.
+    fn mend(&self, state: &StateReader, error: &ReplicaError) {
+        let is_loaded = state.is_loaded();
+        tracing::error!(%error, is_loaded, "a journal record does not fit");
+        if is_loaded {
+            self.lines.mend();
+        }
+    }
+
+    /// Whether the user has to hear that the journal did not load. Once for each time.
+    fn take_not_loaded(&mut self) -> bool {
+        let is_loaded = self.state.get_mut().is_loaded();
+        let was_told = mem::replace(&mut self.is_not_loaded_told, !is_loaded);
+        !is_loaded && !was_told
     }
 
     /// The next in its turn, if `next` has none that comes before it.
@@ -380,9 +403,9 @@ impl Outbox {
 
     /// Brings `shown` up to date with what was heard, and tells whether it changed.
     pub(super) fn refresh(&self, shown: &mut Arc<SessionJournalSnapshot>) -> bool {
-        self.state().refresh(shown).unwrap_or_else(|error| {
-            tracing::error!(%error, "the session projection is behind");
-            self.lines.mend();
+        let mut state = self.state();
+        state.refresh(shown).unwrap_or_else(|error| {
+            self.mend(&state, &error);
             true
         })
     }
@@ -773,11 +796,12 @@ impl App {
         Some(outbox)
     }
 
-    /// Takes one more line. Whoever does goes on with [all that is heard](Self::hear_lines) then.
+    /// Takes one more line. It is heard at once if none waits before it, and otherwise in its turn.
     pub(crate) fn hear_line(&mut self, passed: Passed) {
         if let Some(outbox) = self.outbox() {
+            let is_next = outbox.ahead.get_mut().is_empty();
             outbox.put_ahead(passed);
-            while let Some(passed) = outbox.ahead.get_mut().pop_front() {
+            if is_next && let Some(passed) = outbox.ahead.get_mut().pop_front() {
                 outbox.hear(passed);
             }
         }
@@ -785,12 +809,14 @@ impl App {
 
     /// Goes on with what the worker said up to the next that is [for the loop](Self::take_for_loop), and
     /// tells whether there was anything.
+    #[cfg(test)]
     pub(crate) fn hear_lines(&mut self) -> bool {
         let is_news = self.follow_lines();
         self.show_asks() || is_news
     }
 
-    /// As [`Self::hear_lines`], with so many lines at most.
+    /// Goes on with what the worker said in so many lines at most, up to the next that is
+    /// [for the loop](Self::take_for_loop). Tells whether there was anything.
     pub(crate) fn hear_some_lines(&mut self, most: usize) -> bool {
         let is_news = self.outbox().is_some_and(|outbox| outbox.hear_some(most));
         let goes_on = self.go_on_with_heard();
@@ -1002,6 +1028,9 @@ impl App {
                 true => Notice::error(text),
                 false => Notice::info(text),
             });
+        }
+        if self.outbox().is_some_and(Outbox::take_not_loaded) {
+            self.notify(Notice::error(NOT_LOADED));
         }
     }
 

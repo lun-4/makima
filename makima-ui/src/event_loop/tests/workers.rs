@@ -564,22 +564,39 @@ fn posted(event_loop: &EventLoop<'_>, text: &str) -> Passed {
     Passed::Event(Box::new(serde_json::from_value(event).unwrap()))
 }
 
-/// Nor the keys, the screen and the other tabs.
+/// Nor the keys, the screen and the other tabs. The state of the tab is read in each turn, which looks at
+/// lines before they are heard.
 #[test]
 fn a_burst_does_not_keep_the_loop() {
+    const TURNS: usize = 4;
     with_event_loop(|event_loop| {
         while event_loop.go_on(0) {}
         let events = event_loop.sessions[0].handles.events.clone();
-        for _ in 0..DRAIN_BUDGET {
+        for _ in 0..TURNS * 2 * MOST_AT_ONCE {
             events.pass_for_test(posted(event_loop, SENT));
         }
-        event_loop.sessions[0].app.hear_lines();
-        events.pass_for_test(posted(event_loop, DRAFT));
-        assert!(event_loop.go_on(0));
-        assert!(event_loop.sessions[0].app.has_heard(), "one is left");
-        assert!(event_loop.go_on(0));
-        assert!(!event_loop.sessions[0].app.has_heard());
-        assert!(!event_loop.go_on(0));
+        let mut turns = 0;
+        loop {
+            event_loop.sessions[0].app.refresh_session_projection();
+            // Without the prints and the input, which would wait for a terminal.
+            if let Ok(line) = events.try_line() {
+                event_loop.handle_wake(Wake::Line(0, line)).unwrap();
+            }
+            let _ = event_loop.tick();
+            if !event_loop.sessions[0].app.has_heard() && events.is_quiet() {
+                break;
+            }
+            assert!(
+                turns > 0 || !events.is_quiet(),
+                "all was looked at in one turn"
+            );
+            turns += 1;
+        }
+        assert!(turns >= TURNS - 1, "all was heard in {turns}");
+        let chat = &event_loop.sessions[0].app.chats[0];
+        let messages = (0..chat.message_count()).filter_map(|index| chat.message_at(index));
+        let posts = messages.filter(|message| message.text.contains(SENT));
+        assert_eq!(posts.count(), TURNS * 2 * MOST_AT_ONCE);
     });
 }
 

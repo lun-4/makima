@@ -10,7 +10,8 @@ use makima_lua::{Configured, Passed, PlanContent, RewindResult, UiAction};
 use makima_providers::provider::BoxFuture;
 
 use super::handoff::HandoffNews;
-use super::{DRAIN_BUDGET, EventLoop, Opening, SessionOpKind, SessionRuntime, WakeOperation};
+use super::{EventLoop, Opening, SessionOpKind, SessionRuntime, WakeOperation};
+use crate::app::outbox::MOST_AT_ONCE;
 
 /// What came of work off the loop, for the runtime of generation `runtime`.
 pub(super) enum InternalEvent {
@@ -95,7 +96,7 @@ impl EventLoop<'_> {
     /// each turn paints, and that goes at the pace of whatever runs.
     pub(super) fn next_wake(&mut self, timeout: Duration) -> Option<Wake> {
         let until = Instant::now() + timeout;
-        for _ in 0..DRAIN_BUDGET {
+        for _ in 0..MOST_AT_ONCE {
             let left = until.saturating_duration_since(Instant::now());
             match self.next_of_any(left)? {
                 Wake::Line(idx, print @ Passed::Buffer(_)) => {

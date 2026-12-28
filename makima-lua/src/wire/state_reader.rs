@@ -107,6 +107,12 @@ impl StateReader {
         }
     }
 
+    /// Whether the last journal that came whole could be read. If not, the state goes on from the one before,
+    /// which later records may not fit.
+    pub fn is_loaded(&self) -> bool {
+        self.not_loaded.is_none()
+    }
+
     /// Brings `shown` up to date, and tells whether it changed.
     pub fn refresh(
         &mut self,

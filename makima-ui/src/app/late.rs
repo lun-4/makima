@@ -160,6 +160,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::{KeyCode, KeyEvent};
     use makima_agent::journal::{Draft, JournalMessage};
     use makima_domain::id::MakimaId;
     use makima_lua::{AskAnswer, Passed, StateNews};
@@ -171,7 +172,9 @@ mod tests {
     use makima_protocol::subscribe::SubscribeResult;
     use makima_providers::ImageMediaType;
     use serde_json::json;
+    use test_case::test_case;
 
+    use super::super::Msg;
     use super::super::outbox::ForLoop;
     use super::super::outbox::test_support::FarEnd;
     use super::super::tests::test_app;
@@ -180,6 +183,7 @@ mod tests {
     const TEXT: &str = "what was typed";
     const TYPED: &str = "typed since";
     const REFUSED: &str = "the agent is gone";
+    const OTHER_NOTICE: &str = "something else";
 
     fn image() -> ImageSource {
         ImageSource::new(ImageMediaType::Png, "aW1n".into())
@@ -596,6 +600,53 @@ mod tests {
         says(StateNews::CaughtUp(SubscribeResult::default()));
         app.follow_lines();
         assert!(worker.asked(JOURNAL_REPLAY).is_none());
+        let told = |app: &App| {
+            app.last_notice()
+                .is_some_and(|it| it.contains("Open it again"))
+        };
+        assert!(told(&app));
+        app.notify(Notice::info(OTHER_NOTICE));
+        // One that cannot be read, and one that does not fit what was there before.
+        let nested = json!({ "t": "group", "records": [{ "t": "group", "records": [] }] });
+        for record in [json!({ "t": "nothing" }), nested] {
+            says(StateNews::Journal(JournalMessage::Live(record)));
+            app.follow_lines();
+            app.follows_worker = true;
+            app.refresh_session_projection();
+        }
+        assert!(worker.asked(JOURNAL_REPLAY).is_none());
+        assert!(!told(&app), "once is enough");
+    }
+
+    /// It is on its way when the link breaks, or given without one. Nobody is asked twice.
+    #[test_case(true ; "on_its_way")]
+    #[test_case(false ; "without_a_link")]
+    fn an_answer_counts_although_the_link_was_lost(on_its_way: bool) {
+        const ASKED: &str = "ask-1";
+        const AGAIN: &str = "ask-2";
+        let mut app = test_app();
+        let mut worker = app.far_end();
+        let ask = AnswerKey {
+            agent_id: app.agent_in(None),
+            ask_id: MakimaId::generate(),
+        };
+        let session = app.state.projection.id.to_string();
+        worker.asks(&session, ASKED, &ask);
+        app.hear_lines();
+        assert!(app.form_active());
+        if !on_its_way {
+            worker.loses();
+            app.hear_lines();
+        }
+        // The first option of the question.
+        app.update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
+        assert_eq!(worker.has_answer(ASKED), on_its_way);
+        assert!(!app.form_active());
+        worker.breaks();
+        worker.asks(&session, AGAIN, &ask);
+        app.hear_lines();
+        assert!(worker.has_answer(AGAIN));
+        assert!(!app.form_active() && !app.question_waits());
     }
 
     /// Another client may be able to show it, and nobody else says so.

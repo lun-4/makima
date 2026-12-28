@@ -433,8 +433,7 @@ pub struct App {
     pub(crate) goes_to_daemon: Option<Vec<String>>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
     pub(crate) models: ModelFacts,
-    /// Feeds the projection; a fixture without one reads its own journal.
-    /// Its session is one of a worker. A fixture has a journal of its own.
+    /// Its session is one of a worker, which tells what is in it. A fixture has a journal of its own.
     pub(crate) follows_worker: bool,
     /// What the session keeps of what is typed in each chat.
     drafts: Drafts<ImageSource>,
@@ -4073,7 +4072,7 @@ impl App {
 
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
         self.poll_stored_state();
-        let is_news = self.hear_lines();
+        let is_news = self.hear_some_lines(outbox::MOST_AT_ONCE);
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = Dirty::from(is_news)
             | mem::take(&mut self.pending_dirty)

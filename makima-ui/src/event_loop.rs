@@ -17,7 +17,7 @@ use makima_lua::{OpenSession, SessionsElsewhere, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
-use crate::app::outbox::ForLoop;
+use crate::app::outbox::{ForLoop, MOST_AT_ONCE};
 use crate::app::{App, Msg, Notice, OtherToast, QuestionId};
 use crate::color_compat;
 use crate::components::input::Submission;
@@ -29,9 +29,6 @@ use crate::workers::{Launcher, TabWorker};
 
 use crate::terminal;
 use ratatui::DefaultTerminal;
-
-/// Max events handled per frame so a flood cannot starve rendering.
-const DRAIN_BUDGET: usize = 256;
 
 mod actions;
 mod approval;
@@ -681,8 +678,8 @@ impl<'t> EventLoop<'t> {
     /// waiting: what is left over comes in the next turn.
     fn go_on(&mut self, idx: usize) -> bool {
         let generation = self.sessions[idx].generation;
-        let mut is_news = self.sessions[idx].app.hear_some_lines(DRAIN_BUDGET);
-        for _ in 0..DRAIN_BUDGET {
+        let mut is_news = self.sessions[idx].app.hear_some_lines(MOST_AT_ONCE);
+        for _ in 0..MOST_AT_ONCE {
             // What came of an event may have closed the tab.
             let Some(idx) = self.runtime_position(generation) else {
                 break;
@@ -831,7 +828,7 @@ impl<'t> EventLoop<'t> {
     fn drain_channels(&mut self) -> Result<Dirty> {
         let mut dirty = Dirty::NO;
         // Leftovers beyond the budget are picked up right after the next draw.
-        for _ in 0..DRAIN_BUDGET {
+        for _ in 0..MOST_AT_ONCE {
             match self.next_wake(Duration::ZERO) {
                 Some(wake) => {
                     self.handle_wake(wake)?;
