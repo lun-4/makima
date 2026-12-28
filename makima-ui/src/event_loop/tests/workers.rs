@@ -376,8 +376,8 @@ fn with_worker_lost_after(
     prepare(&mut event_loop);
     let stored = poll_until(HANG_GUARD, || {
         let app = &mut event_loop.sessions[0].app;
-        app.refresh_session_projection();
-        app.state.projection.has_content().then_some(())
+        app.hear_saved();
+        app.saved().has_content().then_some(())
     });
     assert!(smol::block_on(stored).is_some());
     let _ = event_loop.tick();
@@ -495,7 +495,7 @@ fn a_restarted_tab_that_looks_blank_goes_on_with_its_session() {
         let (before, id) = (runtime.generation, runtime.id());
         let (manager, root) = runtime.handles.manager_and_root();
         post(&manager, root);
-        assert!(!runtime.app.state.projection.has_content());
+        assert!(!runtime.app.saved().has_content());
 
         event_loop.request_replacement(0, SessionReplacementKind::Restarted);
         pump_until(event_loop, |event_loop| {
@@ -504,7 +504,7 @@ fn a_restarted_tab_that_looks_blank_goes_on_with_its_session() {
 
         let runtime = &event_loop.sessions[0];
         assert_eq!(runtime.id(), id);
-        assert!(runtime.app.state.projection.has_content());
+        assert!(runtime.app.saved().has_content());
     });
 }
 
@@ -517,8 +517,9 @@ fn a_restarted_tab_that_was_never_saved_goes_on_as_it_was() {
         runtime.app.input_box.set_input(DRAFT.into());
         runtime.app.persist_input();
         let kept = poll_until(HANG_GUARD, || {
-            runtime.app.refresh_session_projection();
-            runtime.app.state.projection.has_drafts().then_some(())
+            runtime.app.hear_saved();
+            let saved = runtime.app.saved();
+            saved.draft(None).is_some().then_some(())
         });
         assert!(smol::block_on(kept).is_some());
         runtime.host.release_for_test(id);
@@ -578,7 +579,7 @@ fn a_burst_does_not_keep_the_loop() {
         }
         let mut turns = 0;
         loop {
-            event_loop.sessions[0].app.refresh_session_projection();
+            event_loop.sessions[0].app.follow_saved();
             // Without the prints and the input, which would wait for a terminal.
             if let Ok(line) = events.try_line() {
                 event_loop.handle_wake(Wake::Line(0, line)).unwrap();
@@ -677,7 +678,7 @@ fn a_tab_that_missed_events_draws_its_session_again(child: bool) {
                 .count()
         };
         assert_eq!(posts(&runtime.app), 0);
-        runtime.app.refresh_session_projection();
+        runtime.app.hear_saved();
 
         for _ in 0..2 {
             event_loop

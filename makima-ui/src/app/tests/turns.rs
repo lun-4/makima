@@ -952,14 +952,14 @@ fn a_call_draws_its_end_after_the_cancel() {
 #[test_case(AgentEvent::ControlError { message: "timeout".into() }; "stale_error")]
 fn stale_terminal_does_not_change_cancelled_turn_projection(event: AgentEvent) {
     let mut app = streaming_app_with_history();
-    let before = app.session_projection();
+    let before = app.typed_journal();
     let old_run_id = app.run_id;
     cancel_app(&mut app);
     assert_ne!(app.run_id, old_run_id);
 
     app.update(agent_msg_with_run_id(event, old_run_id));
-    app.refresh_session_projection();
-    assert!(Arc::ptr_eq(&before, &app.session_projection()));
+    app.follow_saved();
+    assert!(Arc::ptr_eq(&before, &app.typed_journal()));
     assert_eq!(before.root_history().unwrap().messages.len(), 2);
 }
 

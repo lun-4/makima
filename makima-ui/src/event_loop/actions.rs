@@ -85,7 +85,7 @@ impl EventLoop<'_> {
         let root = rt.handles.root;
         match result {
             Ok(RewindResult::Forked { draft }) => {
-                rt.app.refresh_session_projection();
+                rt.app.follow_saved();
                 if agent == root {
                     rt.app.finish_root_rewind(draft);
                 } else {

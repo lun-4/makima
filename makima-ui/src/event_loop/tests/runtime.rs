@@ -2,7 +2,6 @@ use super::*;
 use crate::BUNDLE;
 use crate::components::keybindings::key;
 use crate::repaint::Cadence;
-use makima_agent::journal::Draft;
 use makima_agent::memory::LONG_SESSION_BYTES;
 use makima_agent::plan_state::content_sha256;
 use makima_agent::{BufferSnapshot, SubmitWhen};
@@ -140,7 +139,7 @@ fn reopen_app_restores_history_after_disk_restart() {
     let runtime_generation = runtime.generation;
     let manager_generation = runtime.handles.manager_and_root().0.generation();
     let root_id = runtime.handles.manager_and_root().1;
-    assert_eq!(runtime.app.state.projection.root_agent_id(), Some(root_id));
+    assert_eq!(runtime.app.typed_journal().root_agent_id(), Some(root_id));
     runtime.app.input_box.set_input(DRAFT.into());
 
     let restarted = harness.restart(runtime);
@@ -155,8 +154,7 @@ fn reopen_app_restores_history_after_disk_restart() {
         assert_eq!(
             runtime
                 .app
-                .state
-                .projection
+                .typed_journal()
                 .root_history()
                 .unwrap()
                 .messages
@@ -164,21 +162,14 @@ fn reopen_app_restores_history_after_disk_restart() {
             1
         );
         assert_eq!(
-            runtime
-                .app
-                .state
-                .projection
-                .root_history()
-                .unwrap()
-                .messages[0]
-                .user_text(),
+            runtime.app.typed_journal().root_history().unwrap().messages[0].user_text(),
             Some(HISTORY)
         );
         let history = runtime.handles.history.load();
         assert_eq!(history.messages.len(), 1);
         assert_eq!(history.messages[0].user_text(), Some(HISTORY));
         assert_eq!(runtime.handles.manager_and_root().1, root_id);
-        assert_eq!(runtime.app.state.projection.root_agent_id(), Some(root_id));
+        assert_eq!(runtime.app.typed_journal().root_agent_id(), Some(root_id));
         assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
     });
 }
@@ -288,8 +279,7 @@ fn snapshot_crash_reopens_only_durable_history_and_files() {
     assert_eq!(
         runtime
             .app
-            .state
-            .projection
+            .typed_journal()
             .root_history()
             .unwrap()
             .messages
@@ -320,8 +310,7 @@ fn snapshot_crash_reopens_only_durable_history_and_files() {
         assert_eq!(
             runtime
                 .app
-                .state
-                .projection
+                .typed_journal()
                 .root_history()
                 .unwrap()
                 .messages
@@ -329,14 +318,7 @@ fn snapshot_crash_reopens_only_durable_history_and_files() {
             1
         );
         assert_eq!(
-            runtime
-                .app
-                .state
-                .projection
-                .root_history()
-                .unwrap()
-                .messages[0]
-                .user_text(),
+            runtime.app.typed_journal().root_history().unwrap().messages[0].user_text(),
             Some(PERSISTED)
         );
         let history = runtime.handles.history.load();
@@ -531,8 +513,8 @@ fn a_draft_of_nothing_but_an_image_comes_back_every_time() {
     let id = runtime.id();
     for visit in 0..3 {
         assert!(runtime.app.leave_input().is_empty());
-        runtime.app.refresh_session_projection();
-        assert!(runtime.app.state.projection.has_drafts(), "visit {visit}");
+        runtime.app.hear_saved();
+        assert!(runtime.app.typed_journal().has_drafts(), "visit {visit}");
         smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
         let stored = AppSession::load(id, &harness.ctx().storage).unwrap();
         assert_eq!(stored.meta.draft_images.len(), 1, "visit {visit}");
@@ -549,9 +531,9 @@ fn a_draft_of_nothing_but_an_image_comes_back_every_time() {
     }
     runtime.app.input_box.take_pending_images();
     runtime.app.persist_input();
-    runtime.app.refresh_session_projection();
+    runtime.app.hear_saved();
     assert!(
-        !runtime.app.state.projection.has_drafts(),
+        !runtime.app.typed_journal().has_drafts(),
         "the user took it back"
     );
 }
@@ -573,8 +555,8 @@ fn empty_history_replacement_restores_and_checkpoints_draft() {
     runtime.activate_deferred();
     assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
 
-    let draft = runtime.app.state.projection.draft(None);
-    assert_eq!(draft.map(Draft::text), Some(DRAFT));
+    let saved = runtime.app.saved();
+    assert_eq!(saved.draft(None).map(|draft| draft.text()), Some(DRAFT));
     smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
     let stored = AppSession::load(runtime.id(), &harness.ctx().storage).unwrap();
     assert_eq!(stored.meta.input_draft.as_deref(), Some(DRAFT));

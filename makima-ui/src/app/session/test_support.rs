@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use makima_agent::journal::{ReplicaError, SessionJournal, SessionJournalSnapshot};
+use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::permissions::{PermissionManager, PermissionSnapshot};
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::{AgentActorHandle, AgentConfig};
@@ -18,6 +18,7 @@ use makima_storage::StateDir;
 
 use crate::AppSession;
 use crate::app::asked::Asks;
+use crate::app::saved::saved_in;
 use crate::app::session_state::SessionState;
 use crate::app::{App, Notice, Status};
 use crate::chat::Chat;
@@ -51,9 +52,14 @@ impl makima_providers::provider::Provider for DetachedProvider {
 }
 
 impl App {
-    /// With all that the worker said until now.
-    pub(crate) fn heard_projection(&self) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
-        self.queue.outbox.as_ref().unwrap().projection()
+    /// All that the journal has, which the app may not have heard yet.
+    pub(crate) fn typed_journal(&self) -> Arc<SessionJournalSnapshot> {
+        if !self.follows_worker {
+            return self.journal().unwrap().projection();
+        }
+        let host = self.lua_event_handle.sessions_for_test();
+        host.with_runtime(self.state.id, |runtime| runtime.projection())
+            .unwrap()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -75,6 +81,7 @@ impl App {
         theme_provider: Arc<dyn ThemesProvider>,
         command_runtime: Arc<CommandRuntime>,
     ) -> Self {
+        let projection = SessionJournal::from_session(&session).unwrap().projection();
         let config = SessionState::from_session(&session)
             .unwrap()
             .starting_config(
@@ -109,7 +116,8 @@ impl App {
         let mut app = Self::prepare(
             Arc::new(ShownConfig::new(0, &config)),
             &AgentConfig::default(),
-            journal.projection(),
+            session.id,
+            (&saved_in(&projection)).into(),
             SessionState::plan_missing(&journal.projection()),
             mcp_reader,
             keymap_reader,
@@ -125,11 +133,12 @@ impl App {
         )
         .unwrap();
         drop(ui);
+        app.fixture.keep(journal.projection());
+        app.fixture.journal = Some(journal);
         app.renew_palette();
         app.wait_for_stored_state();
-        app.fixture.journal = Some(journal);
         app.fixture.permissions = Some(permissions);
-        app.refresh_session_projection();
+        app.follow_saved();
         app
     }
 
@@ -215,8 +224,9 @@ impl App {
 
     pub(crate) fn set_session_fixture(&mut self, session: &AppSession) {
         let journal = Arc::new(SessionJournal::from_session(session).unwrap());
-        self.state.projection = journal.projection();
-        self.session_key = self.state.projection.id.to_string();
+        self.state.id = session.id;
+        self.session_key = session.id.to_string();
+        self.fixture.keep(journal.projection());
         self.fixture.journal = Some(journal);
         self.stand_in_replays();
     }
@@ -277,7 +287,7 @@ impl App {
         }
         self.fixture.journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
         self.state = SessionState::from_session(&session).unwrap();
-        self.session_key = self.state.projection.id.to_string();
+        self.session_key = session.id.to_string();
         for warning in mem::take(&mut self.state.warnings) {
             self.notify(Notice::warn(warning));
         }

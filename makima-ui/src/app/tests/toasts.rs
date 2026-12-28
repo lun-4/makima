@@ -328,7 +328,7 @@ fn selection_highlight_skips_toasts() {
 #[test]
 fn toasts_filtered_by_focused_session() {
     let mut app = app_without_splash();
-    let session = app.state.projection.id.to_string();
+    let session = app.state.id.to_string();
     show_toasts(
         &mut app,
         vec![

@@ -15,13 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use makima_agent::calls::RunningCalls;
-use makima_agent::journal::{ReplicaError, SessionJournalSnapshot};
 use makima_agent::{AgentEvent, Envelope};
 use makima_client::view::SessionPart;
 use makima_client::{
-    Around, Call, Composer, Departed, Effect, FieldNews, Message, Notice as Told, Out, Picture,
-    QuestionId, Raw, Screen, Session, Time, Turn, Unsettled, Whereabouts, Why, Word, ask_named,
-    notification,
+    Around, Call, Composer, Departed, Effect, FieldNews, Message, ModelCall, Notice as Told, Out,
+    Picture, QuestionId, Raw, Screen, Session, Time, Turn, Unsettled, Whereabouts, Why, Word,
+    ask_named, notification,
 };
 use makima_domain::id::AgentId;
 use makima_lua::{
@@ -35,6 +34,7 @@ use self::desk::{Desk, Errand, Talks};
 #[cfg(debug_assertions)]
 use self::drawn::Drawn;
 use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
+use super::saved::SavedSession;
 use super::{App, Msg, Notice};
 use crate::components::Status;
 use crate::components::input::Submission;
@@ -66,9 +66,6 @@ pub(super) trait Lines: Send {
     fn try_next(&self) -> Result<Passed, flume::TryRecvError>;
     /// For a caller that draws and waited since then.
     fn next_soon(&self, since: Instant) -> Option<Passed>;
-
-    /// A record does not fit, so the journal is needed from its beginning.
-    fn mend(&self) {}
 }
 
 impl Lines for SessionClient {
@@ -86,10 +83,6 @@ impl Lines for SessionClient {
 
     fn next_soon(&self, since: Instant) -> Option<Passed> {
         self.line_soon(since)
-    }
-
-    fn mend(&self) {
-        SessionClient::mend(self);
     }
 }
 
@@ -149,7 +142,7 @@ type GoesOn = Box<dyn FnOnce(&mut App, Answer) + Send>;
 pub(crate) struct Outbox {
     lines: Box<dyn Lines>,
     session: Session,
-    /// What is read typed. It decides nothing that the session knows.
+    /// What agents run with and how they stand, typed. It decides nothing that the session knows.
     state: RefCell<StateReader>,
     /// Lines that were taken in before their turn, as somebody [read the state](Self::state).
     ahead: RefCell<VecDeque<Passed>>,
@@ -206,7 +199,9 @@ impl Outbox {
             own_menus: Vec::new(),
         };
         let (desk, errands) = Desk::new(session_id.clone());
-        let session = Session::new(session_id, &screen).without_fields();
+        let session = Session::new(session_id, &screen)
+            .without_fields()
+            .keeping_all();
         let mut outbox = Self {
             lines,
             session,
@@ -303,12 +298,7 @@ impl Outbox {
     fn put_ahead(&self, passed: Passed) {
         let mut state = self.state.borrow_mut();
         match passed {
-            Passed::State(news) => {
-                if let Err(error) = state.hear(*news) {
-                    self.mend(&state, &error);
-                }
-                return;
-            }
+            Passed::State(news) => return state.hear(*news),
             Passed::Lost => state.lost(),
             Passed::Resumed => state.resumed(),
             _ => {}
@@ -316,18 +306,9 @@ impl Outbox {
         self.ahead.borrow_mut().push_back(passed);
     }
 
-    /// Asks for the whole journal, unless that did not load. It would not the next time either.
-    fn mend(&self, state: &StateReader, error: &ReplicaError) {
-        let is_loaded = state.is_loaded();
-        tracing::error!(%error, is_loaded, "a journal record does not fit");
-        if is_loaded {
-            self.lines.mend();
-        }
-    }
-
-    /// Whether the user has to hear that the journal did not load. Once for each time.
+    /// Whether the user has to hear that a record could not be read. Once for each time.
     fn take_not_loaded(&mut self) -> bool {
-        let is_loaded = self.state.get_mut().is_loaded();
+        let is_loaded = !self.saved().is_unread();
         let was_told = mem::replace(&mut self.is_not_loaded_told, !is_loaded);
         !is_loaded && !was_told
     }
@@ -417,21 +398,20 @@ impl Outbox {
         self.heard.push_back(Heard::Lost);
     }
 
-    pub(crate) fn projection(&self) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
-        self.state().projection()
+    pub(crate) fn saved(&self) -> SavedSession<'_> {
+        SavedSession::of(&self.session)
+    }
+
+    /// Those that the model of {agent} made, or of the main one, the newest first.
+    pub(super) fn calls_of(&self, agent: Option<AgentId>) -> impl Iterator<Item = ModelCall<'_>> {
+        let agent = agent.map(|agent| agent.to_string());
+        let agent = agent.or_else(|| self.session.root().map(str::to_owned));
+        let agent = agent.unwrap_or_default();
+        self.session.calls_of(&agent)
     }
 
     pub(crate) fn config(&self, agent: AgentId) -> Option<Arc<ShownConfig>> {
         self.state().config(agent)
-    }
-
-    /// Brings `shown` up to date with what was heard, and tells whether it changed.
-    pub(super) fn refresh(&self, shown: &mut Arc<SessionJournalSnapshot>) -> bool {
-        let mut state = self.state();
-        state.refresh(shown).unwrap_or_else(|error| {
-            self.mend(&state, &error);
-            true
-        })
     }
 
     /// What is new in the conversations.
@@ -561,7 +541,7 @@ impl Outbox {
     }
 
     /// Whether there was anything but what calls print. That is painted at the pace of whatever runs.
-    fn hear_all(&mut self) -> bool {
+    pub(super) fn hear_all(&mut self) -> bool {
         self.hear_while(|| true)
     }
 
@@ -964,6 +944,7 @@ impl App {
 
     /// Everything that is asked of the worker goes this way from now on.
     pub(crate) fn connect_session(&mut self, client: SessionClient, outbox: Outbox, root: AgentId) {
+        self.saved_version = outbox.saved().version();
         self.queue.set_session(client, outbox, root);
         self.follow_lines();
         if let Some(desk) = self.desk().cloned() {
@@ -1126,7 +1107,12 @@ impl App {
                     self.chats[chat].settle_sent();
                 }
             }
-            FieldNews::ShellLost { .. } | FieldNews::WentBack { .. } => {}
+            FieldNews::ShellLost { .. } => {}
+            FieldNews::WentBack { agent } => {
+                if let Some(agent) = agent_of(&agent) {
+                    self.went_back(agent);
+                }
+            }
         }
     }
 

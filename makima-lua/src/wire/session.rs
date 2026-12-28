@@ -968,14 +968,6 @@ impl SessionReceiver {
         }
     }
 
-    /// As [`Self::pass`], for a line that is only read there.
-    pub(super) fn pass_unread(&mut self, method: &str, line: &str) {
-        if self.started && method == JOURNAL {
-            self.tell_state(StateNews::Unread);
-        }
-        self.pass(line);
-    }
-
     fn tell_state(&self, news: StateNews) {
         self.hand(Passed::State(Box::new(news)));
     }
@@ -998,7 +990,8 @@ impl SessionReceiver {
         };
         self.place
             .follow(&JournalMessage::<Value, Value>::CaughtUp(head));
-        self.tell_state(StateNews::CaughtUp(result));
+        #[cfg(test)]
+        self.hand(Passed::Journal(Box::new(JournalMessage::CaughtUp(head))));
         self.hand(Passed::CaughtUp);
     }
 
@@ -1043,7 +1036,8 @@ impl SessionReceiver {
 
     fn journal(&mut self, message: JournalMessage<Value, Value>) {
         self.place.follow(&message);
-        self.tell_state(StateNews::Journal(message));
+        #[cfg(test)]
+        self.hand(Passed::Journal(Box::new(message)));
     }
 
     /// Fails for what nobody could show. Whether it can be read is up to the client.
@@ -1336,7 +1330,8 @@ impl SessionClient {
     }
 
     /// Asks for the journal from its beginning, if nobody did already: a record of it does not fit.
-    pub fn mend(&self) {
+    #[cfg(test)]
+    pub(super) fn mend(&self) {
         self.0.common.needs_all.store(true, Ordering::Release);
         if !self.0.common.is_mending.swap(true, Ordering::AcqRel) {
             self.call(SessionCall::replay(self.0.session_id.clone()));

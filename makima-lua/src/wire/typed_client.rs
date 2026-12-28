@@ -9,7 +9,7 @@ use futures_lite::future::{or, pending};
 use makima_agent::AgentId;
 use makima_agent::HistorySnapshot;
 use makima_agent::calls::RunningCalls;
-use makima_agent::journal::{JournalMessage, ReplicaError, SessionJournalSnapshot};
+use makima_agent::journal::{JournalMessage, JournalReplica, ReplicaError, SessionJournalSnapshot};
 use makima_agent::{Envelope, ImageSource};
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
@@ -35,7 +35,7 @@ use super::passed::Passed;
 use super::patience::{PATIENCE, Unanswered, wait};
 use super::session::{CONNECTION_LOST, DRAFT_RECORD, SessionClient, WORKER_GONE};
 use super::session_call::{CommandEvent, Prompt, Reply, SessionCall};
-use super::state_reader::{StateNews, StateReader};
+use super::state_reader::StateReader;
 use super::{encode_error, encode_result};
 use crate::orchestration::ModelListing;
 
@@ -78,6 +78,9 @@ pub(super) struct TypedClient {
 #[derive(Default)]
 struct Typed {
     state: StateReader,
+    replica: JournalReplica,
+    /// Why the last replay gave nothing.
+    not_loaded: Option<String>,
     reader: EventReader,
     running: RunningCalls,
     news: VecDeque<SessionNews>,
@@ -103,11 +106,11 @@ struct Parted {
 
 /// The history of `agent`, or of the root without one, up to `last`.
 fn rewound(
-    state: &mut StateReader,
+    replica: &mut JournalReplica,
     agent: Option<AgentId>,
     last: Option<MakimaId>,
 ) -> HistorySnapshot {
-    let projection = state.projection().unwrap();
+    let projection = replica.projection().unwrap();
     let agent = agent.or_else(|| projection.root_agent_id());
     let history = agent.and_then(|agent| projection.histories.get(&agent));
     let mut history = history.cloned().unwrap_or_default();
@@ -136,8 +139,8 @@ impl Typed {
         match passed {
             Passed::Line(line) => self.line(&line, client),
             Passed::Event(params) => {
-                let state = &mut self.state;
-                let rewound = |agent, last| rewound(state, agent, last);
+                let replica = &mut self.replica;
+                let rewound = |agent, last| rewound(replica, agent, last);
                 if let Some(envelope) = self.reader.read_with(*params, rewound).unwrap() {
                     let agent = envelope.subagent.as_ref().map(|it| it.agent_id);
                     self.running.observe(agent, &envelope.event);
@@ -152,13 +155,17 @@ impl Typed {
             Passed::Root => self.news.push_back(SessionNews::Root),
             Passed::Command(event) => self.news.push_back(SessionNews::Command(*event)),
             Passed::State(news) => {
-                self.has_changed |= match &*news {
-                    StateNews::Journal(JournalMessage::Live(record)) => record["t"] != DRAFT_RECORD,
-                    StateNews::Journal(_) => false,
-                    _ => true,
-                };
-                let is_loaded = matches!(*news, StateNews::CaughtUp(_));
-                if self.state.hear(*news).is_err() && !is_loaded {
+                self.has_changed = true;
+                self.state.hear(*news);
+            }
+            Passed::Journal(message) => {
+                self.has_changed |= matches!(&*message, JournalMessage::Live(record) if record["t"] != DRAFT_RECORD);
+                let is_whole = matches!(*message, JournalMessage::CaughtUp(_));
+                let error = self.replica.receive(*message).err();
+                if is_whole {
+                    self.has_changed = true;
+                    self.not_loaded = error.map(|error| error.to_string());
+                } else if error.is_some() {
                     client.mend();
                 }
             }
@@ -346,11 +353,15 @@ impl TypedClient {
     }
 
     pub(super) fn projection(&self) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
-        self.typed().state.projection()
+        let mut typed = self.typed();
+        if let Some(error) = &typed.not_loaded {
+            return Err(ReplicaError::NotLoaded(error.clone()));
+        }
+        typed.replica.projection()
     }
 
     pub(super) fn refresh(&self, shown: &mut Arc<SessionJournalSnapshot>) -> bool {
-        self.typed().state.refresh(shown).unwrap_or_else(|_| {
+        self.typed().replica.refresh(shown).unwrap_or_else(|_| {
             self.client.mend();
             true
         })
@@ -399,8 +410,8 @@ impl TypedClient {
     pub(super) fn spoil_for_test(&self) {
         let nested = json!({ "t": "group", "records": [] });
         let record = json!({ "t": "group", "records": [nested] });
-        let news = StateNews::Journal(JournalMessage::Live(record));
-        self.typed().state.hear(news).unwrap();
+        let news = JournalMessage::Live(record);
+        self.typed().replica.receive(news).unwrap();
     }
 
     // What a client of its own asks.

@@ -13,7 +13,7 @@ use makima_agent::actor::{
     PreparedPublication, TranscriptRequest,
 };
 use makima_agent::config_change::ConfigChangeError;
-use makima_agent::journal::{Draft, JournalChange, JournalCommit};
+use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::session::options::SessionOptionError;
 use makima_agent::test_util::poll_until;
 use makima_agent::tools::ToolRegistry;
@@ -1595,7 +1595,7 @@ fn checkpoint(event_loop: &mut EventLoop<'_>, index: usize) {
     runtime.app.persist_input();
     let journal = runtime.handles.manager_and_root().0.journal();
     smol::block_on(journal.flush()).unwrap();
-    runtime.app.refresh_session_projection();
+    runtime.app.hear_saved();
 }
 
 fn history_epoch(actor: &AgentActorHandle) -> u64 {
@@ -1650,7 +1650,8 @@ fn assert_preserved_selection(
     assert_eq!(app.state.plan.path(), Some(path));
     assert_eq!(app.plan_form.implementation_selection(), selection);
     assert_eq!(app.run_id, run_id);
-    let history = app.state.projection.root_history().unwrap();
+    let journal = app.typed_journal();
+    let history = journal.root_history().unwrap();
     assert_eq!(history.messages.len(), 1);
     assert_eq!(history.messages[0].user_text(), Some(HISTORY));
     assert!(!app.plan_approval_pending);
@@ -1778,7 +1779,8 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
         let runtime = &mut event_loop.sessions[index];
         assert_eq!(runtime.id() == original_id, !fresh);
         if fresh {
-            let link = runtime.app.state.projection.parent().unwrap();
+            let journal = runtime.app.typed_journal();
+            let link = journal.parent().unwrap();
             assert_eq!(link.session, original_id);
             let parent = AppSession::load(original_id, &event_loop.ctx.storage).unwrap();
             let parent_root = parent.root_agent_id().unwrap();
@@ -1907,7 +1909,7 @@ fn clear_context_links_new_runtime_and_preserves_planning_session() {
         ));
         assert_ne!(runtime.commands.target_for_test().id(), command_target);
         assert_eq!(runtime.app.root_mode(), Mode::Build);
-        let link = runtime.app.state.projection.parent().unwrap().clone();
+        let link = runtime.app.typed_journal().parent().unwrap().clone();
         assert_eq!(link.session, source);
         requests.recv_timeout(WAIT).unwrap();
         assert!(requests.is_empty());
@@ -2182,8 +2184,8 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         let absolute = cwd.join(&relative);
         fs::rename(original_path, &absolute).unwrap();
         let app = &mut event_loop.sessions[index].app;
-        app.refresh_session_projection();
-        assert_eq!(app.state.projection.cwd(), cwd.to_string_lossy());
+        app.hear_saved();
+        assert_eq!(app.saved().cwd(), cwd.to_string_lossy());
         event_loop.sessions[index].app.state.plan = PlanState::Ready(relative.clone());
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let mode = AgentMode::Plan(relative);
@@ -2243,7 +2245,8 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
             event_loop.sessions[index].coordinator.read().cwd().unwrap(),
             cwd
         );
-        let parent = event_loop.sessions[index].app.state.projection.parent();
+        let journal = event_loop.sessions[index].app.typed_journal();
+        let parent = journal.parent();
         assert_eq!(parent.unwrap().message, Some(last_message));
         assert!(requests.is_empty());
     });
@@ -2494,10 +2497,9 @@ fn typed_draft_append_preserves_committed_selection(fresh: bool) {
         assert_eq!(
             event_loop.sessions[index]
                 .app
-                .state
-                .projection
+                .saved()
                 .draft(None)
-                .map(Draft::text),
+                .map(|draft| draft.text()),
             Some(DRAFT)
         );
         assert_eq!(event_loop.sessions[index].id(), id);

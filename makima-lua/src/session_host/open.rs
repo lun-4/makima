@@ -22,7 +22,7 @@ use makima_providers::provider::Provider;
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
 use makima_storage::session_lock::{self, ResumeBlock};
-use makima_storage::sessions::{SessionSummary, full_records, load_values};
+use makima_storage::sessions::{SessionSummary, load_values};
 use makima_storage::store::{LeaseToken, StoreError, StoreStatus};
 use serde_json::Value;
 use tracing::warn;
@@ -224,18 +224,6 @@ fn seed_from_slot(slot: &ProviderSlot, cwd: &str) -> (StoredSession, PreparedPro
             provider: Arc::clone(&current.provider) as Arc<dyn Provider>,
         },
     )
-}
-
-/// How to open the session that {shown} is of once more. The store need not
-/// have one that has no content yet.
-pub fn reopen(shown: &SessionJournalSnapshot) -> OpenSession {
-    let id = shown.id;
-    let unsaved = shown.unsaved_session().ok().flatten();
-    let records = unsaved.and_then(|session| full_records(&session).ok());
-    records.map_or(OpenSession::Stored { id }, |records| OpenSession::Unsaved {
-        id,
-        records: records.into_iter().map(|record| record.payload).collect(),
-    })
 }
 
 fn unsaved_session(id: MakimaId, records: &[String]) -> Result<StoredSession, Refusal> {

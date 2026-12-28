@@ -3,6 +3,7 @@ use super::outbox::test_support::FarEnd;
 use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
+use super::saved::saved_in;
 use super::*;
 use crate::app::outbox::{ForLoop, Outbox};
 use crate::chat::{CANCELLED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED};
@@ -27,7 +28,7 @@ use makima_agent::headless::{
     FrontendProfile, InteractiveHandle, InteractiveParams, spawn_interactive_with_checkpoint,
 };
 use makima_agent::journal::JournalCommit;
-use makima_agent::journal::SessionJournal;
+use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session::writer::SessionWriter;
@@ -43,6 +44,7 @@ use makima_agent::{
     ToolStartEvent, TurnCompleteEvent, TurnContext, TurnFailure, TurnFailureKind, TurnId,
     TurnOutcome,
 };
+use makima_client::Saved;
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use makima_domain::calls::ChildCalls;
@@ -1121,7 +1123,7 @@ fn assert_settled_row(screen: &str, status: CompactionStatus, row: &str) {
 
 fn bind_test_session_root(app: &mut App) -> AgentId {
     let root = app
-        .session_projection()
+        .typed_journal()
         .root_agent_id()
         .unwrap_or_else(|| app.chats[0].agent_id.unwrap_or_else(AgentId::generate));
     app.edit_session_fixture(|session| session.bind_root_id(root).unwrap());
@@ -1153,7 +1155,7 @@ fn commit_fixture_history(app: &mut App, agent_id: AgentId, history: HistorySnap
             ..Default::default()
         })
         .unwrap();
-    app.refresh_session_projection();
+    app.follow_saved();
 }
 
 fn queued_msg(text: &str) -> QueuedMessage {
@@ -2031,6 +2033,9 @@ fn bind_history_actor(app: &mut App, messages: Vec<Message>) -> AgentRef {
 pub(crate) struct Fixture {
     pub(crate) command_runtime: Arc<CommandRuntime>,
     pub(crate) journal: Option<Arc<SessionJournal>>,
+    /// What the app takes for saved, and what that is made of.
+    pub(crate) saved: Saved,
+    pub(crate) projection: Option<Arc<SessionJournalSnapshot>>,
     /// Its session says how agents stand, although the app does not follow it.
     pub(crate) has_say: bool,
     /// Parent of the children a fixture spawns.
@@ -2059,6 +2064,8 @@ impl Fixture {
         Self {
             command_runtime,
             journal: None,
+            saved: Saved::default(),
+            projection: None,
             has_say: false,
             root: None,
             follows_root: false,
@@ -2072,6 +2079,17 @@ impl Fixture {
             told: VecDeque::new(),
             stand_in: StandIn::default(),
         }
+    }
+
+    /// Tells whether that is another one.
+    pub(crate) fn keep(&mut self, projection: Arc<SessionJournalSnapshot>) -> bool {
+        let is_known = |known: &Arc<_>| Arc::ptr_eq(known, &projection);
+        if self.projection.as_ref().is_some_and(is_known) {
+            return false;
+        }
+        self.saved = saved_in(&projection);
+        self.projection = Some(projection);
+        true
     }
 }
 

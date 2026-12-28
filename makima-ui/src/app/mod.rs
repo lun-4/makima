@@ -14,6 +14,7 @@ pub(crate) mod outbox;
 mod phase;
 mod queue;
 mod rewind;
+pub(crate) mod saved;
 mod session;
 pub(crate) mod session_state;
 mod shared_toasts;
@@ -84,7 +85,6 @@ use crossterm::event::{
 };
 use makima_agent::calls::{Answers, RunningCalls};
 use makima_agent::command::CONTEXT_RELOADED;
-use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::permissions::PermissionAnswer;
@@ -100,6 +100,7 @@ use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
 use makima_domain::ThinkingRow;
 use makima_domain::add_cost;
+use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::SessionEnd;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
@@ -149,6 +150,7 @@ pub(crate) use queue::{
     CLOSED_AGENT_ERR, EMPTY_PROMPT_ERR, MessageQueue, SubmitOutcome, takes_input_now,
 };
 use queue::{Removal, removal_of};
+use saved::SavedSession;
 use session_state::{ConfigSource, SessionState};
 pub(crate) use shared_toasts::OtherToast;
 use shared_toasts::SharedToasts;
@@ -383,6 +385,10 @@ pub struct App {
     pub(crate) models: ModelFacts,
     /// Its session is one of a worker, which tells what is in it. A fixture has a journal of its own.
     pub(crate) follows_worker: bool,
+    /// Of what is [saved](Self::saved), when the app looked last.
+    saved_version: u64,
+    /// When that was, unless nothing changed since the session was opened.
+    changed_at: Option<u64>,
     /// What the session keeps of what is typed in each chat.
     drafts: Drafts<ImageSource>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
@@ -414,11 +420,11 @@ pub struct App {
     stamped_subagent_outcomes: HashSet<(makima_agent::AgentId, makima_agent::TurnId)>,
 }
 
-/// What the projection keeps of a plan, read once for each state it had.
+/// What is saved of a plan, read once for each state that was.
 struct SavedPlan {
     agent: AgentId,
     path: PathBuf,
-    seq: u64,
+    version: u64,
     entry: Option<PlanEntry>,
 }
 
@@ -432,7 +438,8 @@ impl App {
     pub(crate) fn prepare(
         shown: Arc<ShownConfig>,
         agent_config: &AgentConfig,
-        projection: Arc<SessionJournalSnapshot>,
+        id: MakimaId,
+        saved: SavedSession<'_>,
         plan_missing: bool,
         mcp_reader: McpReader,
         keymap_reader: KeymapReader,
@@ -448,8 +455,8 @@ impl App {
     ) -> color_eyre::Result<Self> {
         tool_display::init_assistant_label(&agent_config.identity_name);
         scrollbar::set_enabled(ui_config.scrollbar);
-        let mut state = SessionState::from_projection(projection, plan_missing)?;
-        state.adopt(&shown);
+        let mut state = SessionState::new(id, saved, plan_missing);
+        state.adopt(&shown, saved);
         let mut input_box = InputBox::new(
             InputHistory::new(Vec::new(), input_history_size),
             ui_config.max_input_lines,
@@ -514,7 +521,7 @@ impl App {
             unsaved_typing: None,
             worker: Arc::default(),
             status: Status::Idle,
-            session_key: state.projection.id.to_string(),
+            session_key: state.id.to_string(),
             state,
             tool_filter: ToolFilter::configured(agent_config),
             seed_config: shown,
@@ -538,6 +545,8 @@ impl App {
             theme_provider,
             models,
             follows_worker: false,
+            saved_version: 0,
+            changed_at: None,
             drafts: Drafts::default(),
             image_paste_rx: vec![],
             stored_recents: Some(stored_recents),
@@ -638,7 +647,7 @@ impl App {
     pub(crate) fn focused_cwd(&self) -> PathBuf {
         self.focused_config()
             .map(|config| config.cwd.clone())
-            .unwrap_or_else(|| PathBuf::from(self.state.projection.cwd()))
+            .unwrap_or_else(|| PathBuf::from(self.saved().cwd()))
     }
 
     pub(crate) fn selected_agent_id(&self) -> Option<makima_agent::AgentId> {
@@ -734,35 +743,37 @@ impl App {
         changed.map_or(Ok(()), |(changed, _)| changed)
     }
 
-    /// The journal the plans of this session are in. A fixture's root keeps
-    /// one of its own.
-    fn plan_projection(&self) -> Arc<SessionJournalSnapshot> {
+    /// What is saved of the plans of this session. A fixture's root keeps
+    /// them in a journal of its own.
+    fn saved_plans(&mut self) -> SavedSession<'_> {
         #[cfg(test)]
-        if !self.follows_worker
-            && let Some(outbox) = &self.queue.outbox
-        {
-            return outbox.projection().unwrap();
+        if !self.follows_worker {
+            if let Some(outbox) = &mut self.queue.outbox {
+                outbox.hear_all();
+            }
+            if let Some(outbox) = &self.queue.outbox {
+                return outbox.saved();
+            }
         }
-        self.session_projection()
+        self.saved()
     }
 
-    /// Runs on every turn of the event loop, so it reads the projection only
-    /// when the state in it or the plan is another one.
+    /// Runs on every turn of the event loop, so it reads the plans only
+    /// when what is saved of agents or the plan is another one.
     fn saved_plan(&mut self, agent: AgentId, path: &Path) -> Option<&PlanEntry> {
-        let changed = self.refresh_session_projection();
+        let changed = self.follow_saved();
         self.pending_dirty |= Dirty::from(changed);
-        let projection = self.plan_projection();
-        let seq = projection.seq;
-        let saved = self
+        let version = self.saved_plans().state_version();
+        let known = self
             .saved_plan
-            .take_if(|saved| saved.agent == agent && saved.path == path && saved.seq == seq)
-            .unwrap_or_else(|| SavedPlan {
-                agent,
-                path: path.to_path_buf(),
-                seq,
-                entry: plan_state::saved_plan(&projection, agent, path),
-            });
-        self.saved_plan.insert(saved).entry.as_ref()
+            .take_if(|it| it.agent == agent && it.path == path && it.version == version);
+        let plan = known.unwrap_or_else(|| SavedPlan {
+            agent,
+            path: path.to_path_buf(),
+            version,
+            entry: plan_state::plan_of(&self.saved_plans().view(), agent, path),
+        });
+        self.saved_plan.insert(plan).entry.as_ref()
     }
 
     pub(crate) fn stage_plan_selection(&mut self, selection: ModelSelectionPatch) {
@@ -967,7 +978,7 @@ impl App {
             return;
         }
         self.lua_event_handle.notify(
-            self.state.projection.id.to_string(),
+            self.state.id.to_string(),
             notice.into_host(self.ui_config.flash_duration_ms),
         );
     }
@@ -997,7 +1008,7 @@ impl App {
         if let Some(map) = data.as_object_mut() {
             map.insert(
                 "session_id".into(),
-                serde_json::Value::String(self.session_projection().id.to_string()),
+                serde_json::Value::String(self.state.id.to_string()),
             );
         }
         self.lua_event_handle.fire_autocmd(event, data);
@@ -1144,10 +1155,9 @@ impl App {
         if let Some(input) = self.agent_input(id) {
             return input.lifecycle.is_over();
         }
-        self.state
-            .projection
-            .agent_record(id)
-            .is_some_and(|record| record.lifecycle != StoredAgentLifecycle::Open)
+        self.saved()
+            .lifecycle(id)
+            .is_some_and(|lifecycle| lifecycle != StoredAgentLifecycle::Open)
     }
 
     pub(super) fn scroll_content_len(&self, owner: ScrollOwner) -> Option<u32> {
@@ -2856,7 +2866,7 @@ impl App {
 
     /// A turn dropped the end of what the chat shows, or got it back.
     fn rewind_chat(&mut self, index: usize, context_size: u32) {
-        self.refresh_session_projection();
+        self.follow_saved();
         self.chats[index].context_size = context_size;
         self.cut(index);
     }
@@ -3322,18 +3332,10 @@ impl App {
     }
 
     fn resolve_or_create_chat(&mut self, subagent: &SubagentInfo) -> usize {
-        let refreshed = self.refresh_session_projection();
+        let refreshed = self.follow_saved();
         self.pending_dirty |= Dirty::from(refreshed);
-        let record = self.state.projection.agent_record(subagent.agent_id);
-        let name = record.map_or_else(
-            || subagent.name.clone(),
-            |record| {
-                record
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| record.id.to_string())
-            },
-        );
+        let name = self.saved().name_of(subagent.agent_id);
+        let name = name.unwrap_or_else(|| subagent.name.clone());
         let id = &subagent.parent_tool_use_id;
         if let Some(&idx) = self.agent_chat_index.get(&subagent.agent_id) {
             if !self.observed_live_agents.insert(subagent.agent_id) {
@@ -3483,7 +3485,7 @@ impl App {
     /// The app-side half of `/cd`, run once the coordinator has adopted the
     /// canonical path.
     pub(crate) fn apply_directory_change(&mut self, path: PathBuf) {
-        self.refresh_session_projection();
+        self.follow_saved();
         self.fire_session_autocmd(
             SESSION_CWD_CHANGED_EVENT,
             serde_json::json!({ "cwd": path.to_string_lossy() }),
@@ -3652,7 +3654,7 @@ impl App {
             | self.tick_file_completion()
             | self.command_palette.tick(self.model_picker.recents());
         dirty |= self.tick_chats();
-        dirty |= Dirty::from(self.refresh_session_projection());
+        dirty |= Dirty::from(self.follow_saved());
         while let Some(shown) = self.chats[0].take_splash_event() {
             // The autocmd is fire-and-forget; repainting is the frame pull's
             // job (which already reports dirty), so the event itself owes none.

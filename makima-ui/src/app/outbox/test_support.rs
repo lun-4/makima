@@ -9,7 +9,7 @@ use makima_lua::Passed;
 use makima_protocol::acp::SESSION_REQUEST_PERMISSION;
 use makima_protocol::ask::AnswerKey;
 use makima_protocol::method::{
-    JOURNAL_REPLAY, QUESTION, QUEUE_REMOVE, SESSION_ADMITTED, SESSION_INPUT, SHELL_NEWS,
+    JOURNAL, QUESTION, QUEUE_REMOVE, SESSION_ADMITTED, SESSION_INPUT, SHELL_NEWS,
 };
 use makima_providers::ImageSource;
 use serde_json::{Value, json};
@@ -32,7 +32,6 @@ pub(crate) struct FarEnd {
 struct NearEnd {
     written: flume::Sender<(String, u64)>,
     passed: flume::Receiver<Passed>,
-    link: u64,
     /// Comes only while the client waits for an answer.
     meanwhile: Arc<Mutex<VecDeque<Passed>>>,
     /// Of the session that is there as well. It goes on to say how its agents stand.
@@ -58,11 +57,6 @@ impl Lines for NearEnd {
 
     fn try_next(&self) -> Result<Passed, flume::TryRecvError> {
         self.state().map_or_else(|| self.passed.try_recv(), Ok)
-    }
-
-    fn mend(&self) {
-        let asked = json!({ "id": 0, "method": JOURNAL_REPLAY });
-        let _ = self.written.send((asked.to_string(), self.link));
     }
 
     fn next_soon(&self, _: Instant) -> Option<Passed> {
@@ -97,13 +91,12 @@ impl App {
             session,
             written,
             passed: heard,
-            link,
             meanwhile: Arc::clone(&meanwhile),
         };
         if link > 0 {
             let _ = passed.send(Passed::Back(link));
         }
-        let id = self.state.projection.id.to_string();
+        let id = self.state.id.to_string();
         self.queue.outbox = Some(Outbox::new(id, Box::new(near), state.unwrap_or_default()));
         FarEnd {
             written: asked,
@@ -177,6 +170,10 @@ impl FarEnd {
 
     fn tells(&self, method: &str, params: &Value) {
         self.says(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    pub(crate) fn records(&self, record: &Value) {
+        self.tells(JOURNAL, &json!({ "live": true, "record": record }));
     }
 
     pub(crate) fn admits(&self, request: i64, agent: AgentId) {

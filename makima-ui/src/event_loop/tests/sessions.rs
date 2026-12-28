@@ -13,7 +13,7 @@ use test_case::test_case;
 
 use crate::app::Mode;
 use crate::model_id;
-use makima_agent::journal::{Draft, JournalCommit};
+use makima_agent::journal::JournalCommit;
 
 const LOAD_FOCUS_DISCONNECTED: &str = "storage disconnected: could not load the session";
 const LOAD_PLANNING_DISCONNECTED: &str =
@@ -731,7 +731,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
         assert_eq!(event_loop.focused, restored_index);
         assert_eq!(event_loop.sessions.len(), 4);
         assert_eq!(
-            event_loop.sessions[2].app.state.projection.model(),
+            event_loop.sessions[2].app.typed_journal().model(),
             Some(&model_id(FIRST))
         );
         send(event_loop, restored_index);
@@ -1100,9 +1100,7 @@ fn messages_request_reads_the_session_it_names() {
                 ..Default::default()
             })
             .unwrap();
-        event_loop.sessions[background]
-            .app
-            .refresh_session_projection();
+        event_loop.sessions[background].app.hear_saved();
         let (reply_tx, reply_rx) = flume::bounded(2);
         event_loop.handle_session_request(
             event_loop.focused,
@@ -1199,7 +1197,7 @@ fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>)) {
 
         let kept = poll_until(HANG_GUARD, || {
             let kept = manager.journal().projection();
-            (kept.draft(None).map(Draft::text) == Some(DRAFT)).then_some(())
+            (kept.draft(None).map(|draft| draft.text()) == Some(DRAFT)).then_some(())
         });
         assert!(smol::block_on(kept).is_some());
         // A tab that closes saves by itself.
@@ -1224,7 +1222,7 @@ fn reload(harness: &mut RuntimeHarness, mut event_loop: EventLoop<'_>) -> Sessio
 
     let temp_dir = mem::replace(&mut harness._temp_dir, tempfile::tempdir().unwrap());
     *harness = RuntimeHarness::in_dir(temp_dir, PermissionsConfig::default());
-    let session = makima_lua::session_host::reopen(&shown);
+    let session = shown.again;
     let mut runtime = startup::open_runtimes(harness.ctx(), vec![session], true)
         .unwrap()
         .pop()

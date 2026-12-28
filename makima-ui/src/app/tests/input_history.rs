@@ -3,7 +3,6 @@ use test_case::test_case;
 
 use super::*;
 use crate::app::queue::CLOSED_AGENT_ERR;
-use makima_agent::journal::Draft;
 use makima_domain::id::MakimaId;
 use makima_lua::LuaPort;
 
@@ -108,7 +107,7 @@ fn recall_behind_the_front_chat_depends_on_the_agent_that_asked(
     app.chats[0].agent_id.get_or_insert_with(AgentId::generate);
     let journal = app.journal().unwrap();
     journal.set_draft(MakimaId::generate(), Some(child), Some(DRAFT.into()), None);
-    app.refresh_session_projection();
+    app.follow_saved();
     app.active_chat = 0;
     app.sync_focused_queue();
     for c in "/he".chars() {
@@ -125,9 +124,12 @@ fn recall_behind_the_front_chat_depends_on_the_agent_that_asked(
     app.run_builtin(BuiltinAction::NextChat);
     let shown = app.input_box.buffer.value();
     app.persist_input();
-    app.refresh_session_projection();
-    let saved = app.session_projection();
-    assert_eq!(saved.draft(Some(child)).map(Draft::text), Some(DRAFT));
+    app.follow_saved();
+    let saved = app.typed_journal();
+    assert_eq!(
+        saved.draft(Some(child)).map(|draft| draft.text()),
+        Some(DRAFT)
+    );
     Ok(shown)
 }
 

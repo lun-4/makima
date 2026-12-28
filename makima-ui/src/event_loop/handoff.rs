@@ -303,7 +303,7 @@ impl EventLoop<'_> {
             return self.open_here(idx, NO_DAEMON.to_owned());
         };
         let id = runtime.id();
-        let cwd = runtime.app.session_projection().cwd().to_owned();
+        let cwd = runtime.app.saved().cwd().to_owned();
         let ui_config = runtime.ctx.ui_config.clone();
         let here = self.opening_here(idx);
         self.follow_with(idx, async move {

@@ -316,18 +316,8 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "for the last save, after the screen is gone",
     ),
 ];
-/// The typed copy of a session is for what is drawn from types and for what plugins get. What is sent,
-/// queued, asked and stopped, and which rows a conversation has, `makima_client::Session` knows. This list
-/// may only get shorter.
-const TYPED_STATE: &[&str] = &["SessionJournalSnapshot", "StateReader"];
-const READS_TYPED_STATE: &[&str] = &[
-    "makima-ui/src/app/composer.rs",
-    "makima-ui/src/app/mod.rs",
-    "makima-ui/src/app/outbox.rs",
-    "makima-ui/src/app/session.rs",
-    "makima-ui/src/app/session_state.rs",
-    "makima-ui/src/event_loop.rs",
-];
+/// `makima_client::Session` reads the journal for the TUI, and what is drawn from types comes out of that.
+const JOURNAL_READERS: &[&str] = &["JournalReplica", "SessionJournal", "SessionJournalSnapshot"];
 const HOST_SOURCE: &str = "src/cmd/host.rs";
 const SESSION_HOST: &[&str] = &["HostEnd", "Loopback", "ServedWorker", "SessionHost"];
 const WIRE_LINK: &str = "makima-lua/src/wire/link.rs";
@@ -751,18 +741,16 @@ fn one_module_starts_what_runs_sessions() {
 }
 
 #[test]
-fn few_files_read_the_typed_copy_of_a_session() {
-    let sources = production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR);
-    let names_it = |source: &&Source| {
-        let mut names = source.identifiers.iter();
-        names.any(|name| TYPED_STATE.contains(&name.as_str()))
-    };
-    let readers = sources.iter().filter(names_it);
-    let mut readers: Vec<_> = readers
-        .map(|source| source.path.to_string_lossy().into_owned())
-        .collect();
-    readers.sort();
-    assert_eq!(readers, READS_TYPED_STATE);
+fn the_tui_reads_a_journal_once() {
+    for source in production_sources(&["makima-ui/src"]).expect(SOURCE_SCAN_ERROR) {
+        for reader in JOURNAL_READERS {
+            assert!(
+                !source.identifiers.iter().any(|name| name == reader),
+                "{} names `{reader}`; ask `App::saved`",
+                source.path.display()
+            );
+        }
+    }
 }
 
 /// A client can only name the sessions that a host has open, wherever that runs.

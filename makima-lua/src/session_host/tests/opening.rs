@@ -27,14 +27,14 @@ use makima_storage::plans::{
 };
 use makima_storage::session_lock::ResumeBlock;
 use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-use makima_storage::sessions::{HistorySnapshot, SessionError, journal_records};
+use makima_storage::sessions::{HistorySnapshot, SessionError, full_records, journal_records};
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::{RecordIn, StoreError, StoreStatus, install};
 use serde_json::json;
 use test_case::test_case;
 
 use super::super::lock::claim_lock;
-use super::super::open::{LOAD_SESSION_FAILED, OPEN_PANICKED, Refusal, load_failure, reopen};
+use super::super::open::{LOAD_SESSION_FAILED, OPEN_PANICKED, Refusal, load_failure};
 use super::super::runtime::{ProviderSource, SessionRuntime, publish_claimed};
 use super::{
     Fixture, PROVIDER, STARTUP_MODEL, claim_as_another_process, prepared, push_root_config,
@@ -653,12 +653,13 @@ fn an_unsaved_session_opens_again_from_what_its_client_has() {
     let shown = fixture.live(id, |runtime| {
         let journal = runtime.session.manager.journal();
         journal.set_draft(MakimaId::generate(), None, Some(DRAFT.into()), None);
-        runtime.projection()
+        full_records(&runtime.projection().to_session()).unwrap()
     });
+    let records = shown.into_iter().map(|record| record.payload).collect();
     drop(fixture);
     let after = Fixture::new();
     let opened = after.host.open(OpenParams {
-        session: reopen(&shown),
+        session: OpenSession::Unsaved { id, records },
         reason: OpenReason::Reload,
         in_place_of: None,
         beside: None,

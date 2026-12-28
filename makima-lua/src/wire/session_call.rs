@@ -13,9 +13,13 @@ use makima_protocol::acp::{
 use makima_protocol::command::{CommandNews, FrontendRequest};
 #[cfg(test)]
 use makima_protocol::input::{Admission, AdmissionOutcome, Admitted, CancelOutcome, Cancelled};
-use makima_protocol::method::{JOURNAL_REPLAY, Method, SESSION_HOLD};
+#[cfg(test)]
+use makima_protocol::method::JOURNAL_REPLAY;
+use makima_protocol::method::{Method, SESSION_HOLD};
 use makima_protocol::rpc::{CodecError, Message, Request, RequestId, Response, RpcError};
-use makima_protocol::subscribe::{SessionParams, SubscribeResult};
+#[cfg(test)]
+use makima_protocol::subscribe::SessionParams;
+use makima_protocol::subscribe::SubscribeResult;
 use serde_json::{Value, to_value};
 
 use super::asking::Telling;
@@ -65,6 +69,7 @@ enum Expects {
     Admission(Reply<Admission>),
     #[cfg(test)]
     Cancelled(AgentId, Reply<u64>),
+    #[cfg(test)]
     Replay,
 }
 
@@ -117,6 +122,7 @@ impl SessionCall {
     }
 
     /// Asks for the whole journal again.
+    #[cfg(test)]
     pub(super) fn replay(session_id: String) -> Result<Self, CodecError> {
         Self::new::<JOURNAL_REPLAY>(&SessionParams { session_id }, Expects::Replay)
     }
@@ -180,6 +186,7 @@ impl OpenCalls {
             Expects::Admission(reply) => {
                 self.admissions.insert(id.clone(), reply);
             }
+            #[cfg(test)]
             Expects::Replay => {
                 self.replays.insert(id.clone());
             }

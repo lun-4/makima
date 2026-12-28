@@ -1,7 +1,7 @@
 //! The chat of an agent on screen: its conversation, which the client's session has, and what a tab knows of
 //! its agent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(test)]
@@ -18,13 +18,13 @@ use makima_config::UiConfig;
 #[cfg(test)]
 use makima_lua::SplashLines;
 use makima_lua::{BodySink, RestoreBatch, WinView};
-use makima_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, ImageSource, Message, ModelId, Role};
+use makima_providers::{EMPTY_RESPONSE_MARKER, ImageSource, ModelId};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::app::shell::SHELL_ID_PREFIX;
-use crate::call_rows::{CallRows, ToolUse, drawn_by_tools};
+use crate::call_rows::drawn_by_tools;
 use crate::components::event_rows::parse_agent_link;
 pub(crate) use crate::components::event_rows::{CANCELLED_TEXT, COMPLETION_TRUNCATED};
 #[cfg(test)]
@@ -139,11 +139,11 @@ impl Chat {
         self.talk.panel.set_restore_agent(agent);
     }
 
-    /// Of a session that `was_saved`, plugins draw the bodies again.
+    /// {rows} are those of calls that the chat did not know. Of a session that `was_saved`, plugins draw the bodies again.
     pub(crate) fn show_items(
         &mut self,
         part: SessionPart,
-        known: Option<&KnownCalls<'_>>,
+        rows: Option<Vec<(String, DisplayMessage)>>,
         was_saved: bool,
     ) {
         match part {
@@ -151,10 +151,10 @@ impl Chat {
                 let mut calls = calls_in(&items);
                 self.talk.follows(!was_saved);
                 self.talk.show(total, at, items);
-                if let Some(known) = known {
+                if let Some(rows) = rows {
                     let is_known = self.talk.panel.known_calls();
                     calls.retain(|id| !is_known.contains(id.as_str()));
-                    self.know_calls(calls, known, was_saved, None);
+                    self.know_calls(calls, rows, was_saved, None);
                 }
             }
             SessionPart::Live(live) => {
@@ -177,22 +177,23 @@ impl Chat {
     }
 
     /// Everything that is known of the calls on screen, after events were missed.
-    pub(crate) fn know_all_calls(&mut self, known: &KnownCalls<'_>, batch: &Arc<RestoreBatch>) {
-        self.know_calls(self.talk.calls(), known, true, Some(batch));
+    pub(crate) fn know_all_calls(
+        &mut self,
+        rows: Vec<(String, DisplayMessage)>,
+        batch: &Arc<RestoreBatch>,
+    ) {
+        self.know_calls(self.talk.calls(), rows, true, Some(batch));
     }
 
     fn know_calls(
         &mut self,
         calls: Vec<String>,
-        known: &KnownCalls<'_>,
+        rows: Vec<(String, DisplayMessage)>,
         was_saved: bool,
         batch: Option<&Arc<RestoreBatch>>,
     ) {
         let panel = &mut self.talk.panel;
-        let rows = calls
-            .iter()
-            .filter_map(|id| Some((id.clone(), known.row_of(id)?)));
-        panel.know_calls(rows.collect());
+        panel.know_calls(rows.into_iter().collect());
         if was_saved {
             let calls: HashSet<String> = calls.into_iter().collect();
             let mut bodies = drawn_by_tools(panel.messages());
@@ -206,12 +207,18 @@ impl Chat {
         self.talk.panel.asked_bodies.borrow().clone()
     }
 
-    pub(crate) fn has_unknown_calls(&self, part: &SessionPart) -> bool {
+    /// The calls of the model that have no row yet.
+    pub(crate) fn unknown_calls(&self, part: &SessionPart) -> Vec<String> {
         let SessionPart::Items { items, .. } = part else {
-            return false;
+            return Vec::new();
         };
-        let mut calls = calls_in(items).into_iter();
-        calls.any(|id| !id.starts_with(SHELL_ID_PREFIX) && !self.talk.panel.knows_call(&id))
+        let mut calls = calls_in(items);
+        calls.retain(|id| !id.starts_with(SHELL_ID_PREFIX) && !self.talk.panel.knows_call(id));
+        calls
+    }
+
+    pub(crate) fn calls(&self) -> Vec<String> {
+        self.talk.calls()
     }
 
     /// Of items that came since the last time: the place of the item, and which of its pictures.
@@ -682,67 +689,6 @@ impl Chat {
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
         self.talk.panel.tool_turn_usage(tool_id)
     }
-}
-
-/// What the worker saved and runs of the calls of an agent.
-pub(crate) struct KnownCalls<'a> {
-    rows: CallRows<'a>,
-    by_model: HashMap<&'a str, ToolUse<'a>>,
-}
-
-impl<'a> KnownCalls<'a> {
-    pub(crate) fn of(rows: CallRows<'a>, messages: &'a [Message]) -> Self {
-        let results = build_tool_results_map(messages);
-        let blocks = messages.iter().flat_map(|message| &message.content);
-        let by_model = blocks.filter_map(|block| match block {
-            ContentBlock::ToolUse {
-                id, name, input, ..
-            } => Some((
-                id.as_str(),
-                ToolUse {
-                    id,
-                    tool: name,
-                    input,
-                    result: results.get(id.as_str()).copied(),
-                },
-            )),
-            _ => None,
-        });
-        Self {
-            rows,
-            by_model: by_model.collect(),
-        }
-    }
-
-    /// Nobody but the client knows of what the user ran.
-    fn row_of(&self, id: &str) -> Option<DisplayMessage> {
-        if let Some(call) = self.by_model.get(id) {
-            return Some(self.rows.of_history(*call));
-        }
-        let CallRows { saved, running, .. } = self.rows;
-        let is_known = saved.contains(id) || running.get(id).is_some();
-        is_known.then(|| self.rows.of_nested(id))
-    }
-}
-
-fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
-    let mut map = HashMap::new();
-    for msg in messages {
-        if !matches!(msg.role, Role::User) || msg.is_observation() {
-            continue;
-        }
-        for block in &msg.content {
-            if let ContentBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-            } = block
-            {
-                map.insert(tool_use_id.as_str(), (*is_error, content.as_str()));
-            }
-        }
-    }
-    map
 }
 
 #[cfg(test)]

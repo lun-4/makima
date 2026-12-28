@@ -8,7 +8,6 @@ use makima_agent::SessionMailbox;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
 use makima_agent::actor::{ActorCheckpoint, ActorEvent};
-use makima_agent::journal::Draft;
 use makima_lua::session_host::{PendingProvider, restore_warning};
 use makima_lua::tool_wake::admit_tool_wake;
 use makima_lua::{OpenParams, OpenReason, OpenSession, Passed};
@@ -839,7 +838,7 @@ fn a_run_that_settled_before_its_agent_ended_is_no_failed_exit() {
         ));
         let settled = Passed::Event(Box::new(serde_json::from_value(settled).unwrap()));
         runtime.handles.events.pass_for_test(settled);
-        runtime.app.refresh_session_projection();
+        runtime.app.hear_saved();
         assert!(runtime.handles.events.is_quiet());
         assert!(!runtime.has_gone_on_with_all());
         let _ = event_loop.drain_channels().unwrap();
@@ -1043,7 +1042,8 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             let rt = &mut event_loop.sessions[0];
             let app = &mut rt.app;
             assert_eq!(app.main_chat().last_message_text(), REWIND_TARGET);
-            let draft = |agent| app.state.projection.draft(agent).map(Draft::text);
+            let saved = app.saved();
+            let draft = |agent| saved.draft(agent).map(|draft| draft.text());
             assert_eq!(draft(None), Some(REWIND_DRAFT));
             assert_eq!(draft(Some(child.id())), Some(CHILD_PROMPT));
             assert!(ticket.peek_result().is_none());
@@ -1092,7 +1092,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
                 .unwrap();
             rt.app.input_box.set_input(REWIND_DRAFT.into());
             rt.app.persist_input();
-            rt.app.refresh_session_projection();
+            rt.app.hear_saved();
             rt.app.sync_focused_queue();
             rt.app.queue.set_focus();
             let events = journal.context_events();
@@ -1112,7 +1112,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
             assert_eq!(rt.app.main_chat().last_message_text(), REWIND_TARGET);
             assert_eq!(rt.app.input_box.buffer.value(), REWIND_DRAFT);
             assert_eq!(
-                rt.app.state.projection.draft(None).map(Draft::text),
+                rt.app.saved().draft(None).map(|draft| draft.text()),
                 Some(REWIND_DRAFT)
             );
             assert_eq!(rt.app.queue.focus(), Some(0));
@@ -1251,7 +1251,7 @@ fn session_rewound_to_its_first_prompt_stays_once_left(leaving: Leaving) {
             let app = &mut event_loop.sessions[0].app;
             app.input_box.set_input(String::new());
             app.persist_input();
-            app.refresh_session_projection();
+            app.hear_saved();
             let (reply, result) = flume::bounded(1);
             let request = SessionRequest::Focus {
                 id: other.id.to_string(),

@@ -288,7 +288,7 @@ fn agent_view_fields_for_main_and_subagent() {
         let retry = RetryInfo::new(RETRY_ATTEMPT, RETRY_MESSAGE.into(), RETRY_DELAY);
         let deadline_ms = retry.deadline_ms;
         app.chats[0].retry_info = Some(retry);
-        let session = app.state.projection.id.to_string();
+        let session = app.state.id.to_string();
         let config = app.root_config();
 
         let events = publish(event_loop, &probe);

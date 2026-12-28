@@ -862,7 +862,7 @@ impl Client {
             .filter(|_| method.is_some_and(is_passed));
         let receiver = session.and_then(|session| self.sessions.get_mut(session));
         match (receiver, outline.id, method) {
-            (Some((_, receiver)), _, Some(method)) => receiver.pass_unread(method, line),
+            (Some((_, receiver)), _, Some(_)) => receiver.pass(line),
             (None, Some(id), Some(_)) => {
                 let error = RpcError::new(INVALID_PARAMS, error.to_string());
                 self.send(encode_error(id, error)?);

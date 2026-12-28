@@ -1,6 +1,5 @@
 use super::*;
 use crate::components::SessionReplacementKind;
-use makima_agent::journal::Draft;
 use makima_storage::sessions::{context_events_read, load_jsonl};
 use test_case::test_case;
 
@@ -206,7 +205,7 @@ fn resumed_compacted_session_shows_all_of_it() {
         });
     });
     app.session_fixture().save(&app.storage()).unwrap();
-    let loaded = AppSession::load(app.session_projection().id, &app.storage()).unwrap();
+    let loaded = AppSession::load(app.state.id, &app.storage()).unwrap();
     let mut resumed = build_app(app.storage(), None);
     bind_root(&mut resumed, parked_root());
     resumed.apply_loaded_session(loaded, &test_model());
@@ -225,7 +224,7 @@ fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
     let mut app = app_without_splash();
-    let id = app.session_projection().id;
+    let id = app.state.id;
     let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":LEGACY_MODEL, "cwd":"/tmp", "created_at":1});
     let meta = serde_json::json!({"t":"meta", "title":"legacy", "token_usage":TokenUsage::default(), "updated_at":2,
         "subagents":[{"tool_use_id":TRANSCRIPT, "name":TRANSCRIPT, "ambiguous":ambiguous}]});
@@ -341,7 +340,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
     for restored in [false, true] {
         if restored {
             app.session_fixture().save(&dir).unwrap();
-            let loaded = AppSession::load(app.session_projection().id, &dir).unwrap();
+            let loaded = AppSession::load(app.state.id, &dir).unwrap();
             app.set_session_fixture(&loaded);
             app.reset_ui_chrome();
             app.restore_display();
@@ -562,12 +561,12 @@ fn reset_session_request_defers_autocmd_and_names_ended_session() {
     let mut app = test_app();
     let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
-    let ended_id = app.session_projection().id;
+    let ended_id = app.state.id;
 
     let actions = app.reset_session();
 
     assert!(probe.try_recv_autocmd().is_none());
-    assert_eq!(app.session_projection().id, ended_id);
+    assert_eq!(app.state.id, ended_id);
     assert!(matches!(
         actions[..],
         [Action::ReplaceSession(SessionReplacementKind::Reset)]
@@ -776,7 +775,7 @@ fn observation_history_does_not_set_the_session_title() {
     let initial_title = app.title();
     let history = HistorySnapshot::new(vec![Message::observation("build failed".into())]);
     commit_fixture_history(&mut app, root, history);
-    let projection = app.session_projection();
+    let projection = app.typed_journal();
     assert!(projection.root_history().unwrap().messages[0].is_observation());
     assert_eq!(app.title(), initial_title);
 }
@@ -797,7 +796,7 @@ fn restore_resumed_session_keeps_recovered_draft_inactive() {
     assert_eq!(app.input_box.buffer.value(), DRAFT);
 
     assert_eq!(
-        app.session_projection().draft(None).map(Draft::text),
+        app.saved().draft(None).map(|draft| draft.text()),
         Some(DRAFT)
     );
 }
@@ -924,7 +923,7 @@ fn restore_reads_only_the_events_of_an_agent_for_its_chat() {
     app.restore_display();
     let read = context_events_read() - before;
 
-    let events = app.state.projection.context_events().len();
+    let events = app.typed_journal().context_events().len();
     assert!(read <= events * READS_PER_EVENT, "{read} of {events}");
 }
 
@@ -1004,7 +1003,7 @@ fn history_replacement_retains_posts_and_shows_inactive_anchors(child: bool) {
         messages: snapshot.messages,
         draft: Message::user("next prompt".into()),
     });
-    assert_eq!(app.session_projection().posts.as_slice(), expected_posts);
+    assert_eq!(app.typed_journal().posts.as_slice(), expected_posts);
     let active_ids = app.session_fixture().chat_message_ids(chat.as_deref());
     assert_eq!(active_ids.len(), 1);
     assert!(!active_ids.iter().any(|id| message_ids.contains(id)));
@@ -1017,10 +1016,10 @@ fn history_replacement_retains_posts_and_shows_inactive_anchors(child: bool) {
     assert!(displayed.iter().any(|text| text == UNANCHORED_POST));
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
-    let id = app.session_projection().id;
+    let id = app.state.id;
     app.session_fixture().save(&dir).unwrap();
     let restored = AppSession::load(id, &dir).unwrap();
-    assert_eq!(restored.posts(), app.session_projection().posts.as_slice());
+    assert_eq!(restored.posts(), app.typed_journal().posts.as_slice());
     assert_eq!(restored.chat_message_ids(chat.as_deref()), active_ids);
     app.set_session_fixture(&restored);
     app.reset_ui_chrome();

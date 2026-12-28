@@ -94,9 +94,10 @@ impl App {
     }
 
     pub(crate) fn fill_session_view(&self, focused: bool, view: &mut SessionView) {
-        set_display(&mut view.session_id, self.state.projection.id);
+        set_display(&mut view.session_id, self.state.id);
         view.focused = focused;
-        set_text(&mut view.title, self.state.projection.title());
+        let saved = self.saved();
+        set_text(&mut view.title, saved.title());
         set_opt_display(
             &mut view.displayed_agent,
             self.chats[self.resolve_render_chat()].agent_id,
@@ -139,7 +140,7 @@ impl App {
         );
         match self.focused_config() {
             Some(config) => set_text(&mut view.cwd, &config.cwd.to_string_lossy()),
-            None => set_text(&mut view.cwd, self.state.projection.cwd()),
+            None => set_text(&mut view.cwd, saved.cwd()),
         }
         view.total_cost = self.session_cost();
         view.chat_count = self.chats.len();

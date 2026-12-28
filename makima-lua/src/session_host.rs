@@ -66,7 +66,7 @@ pub use give::DAEMONS_ALREADY;
 pub use lock::release_lock_state;
 pub use lock::{LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR};
 use lock::{complete_runtime_heartbeat, start_runtime_heartbeat};
-pub use open::{Refusal, reopen};
+pub use open::Refusal;
 #[cfg(debug_assertions)]
 pub use pending::PendingProvider;
 #[cfg(not(debug_assertions))]

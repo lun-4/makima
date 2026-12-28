@@ -154,8 +154,8 @@ fn at_completion_insertion_synchronizes_argument_completion() {
     settle_command_palette(&mut app);
     let value = app.input_box.buffer.value();
     app.sync_command_arguments(&value, app.input_box.buffer.cursor_byte_offset());
-    app.file_completion
-        .open(app.session_projection().cwd(), Vec::new(), "rev", (8, 12));
+    let cwd = app.saved().cwd().to_owned();
+    app.file_completion.open(&cwd, Vec::new(), "rev", (8, 12));
     let generation = app.command_palette.argument_generation();
 
     app.insert_completion(CompletionItem {
@@ -357,11 +357,11 @@ fn cd_completion_filters_directories_and_accepts_before_execution() {
     app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "/cd alpha/");
     assert!(!app.command_palette.is_active());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 
     app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test_case("release notes", "release" ; "spaces")]
@@ -382,11 +382,11 @@ fn cd_completion_keeps_paths_raw(directory: &str, query: &str) {
     };
     assert_eq!(app.input_box.buffer.value(), expected);
     assert!(!app.command_palette.is_active());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 
     app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test]
@@ -417,7 +417,7 @@ fn quoted_directory_descent_keeps_cursor_inside_quotes() {
     app.press_enter();
 
     assert!(app.input_box.buffer.value().is_empty());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test_case(KeyCode::Right, 1 ; "right")]
@@ -492,7 +492,7 @@ fn cd_completion_tab_descends_and_renders_instead_of_slash_rows() {
         app.update(Msg::Key(key(KeyCode::Tab)));
         assert_eq!(app.input_box.buffer.value(), input);
         assert!(app.command_palette.is_active());
-        assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+        assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
         converge_completion(&mut app);
         let screen = rendered(&mut app);
         assert!(screen.contains(child));
@@ -503,7 +503,7 @@ fn cd_completion_tab_descends_and_renders_instead_of_slash_rows() {
     assert!(!app.command_palette.is_active());
     app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test]
@@ -519,7 +519,7 @@ fn cd_completion_escape_preserves_partial_for_execution() {
     assert!(!app.command_palette.is_active());
     app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test_case(KeyCode::Esc, "/cd ./alpha"; "dismissed")]
@@ -542,7 +542,7 @@ fn cd_completion_closed_popup_preserves_argument_ownership(close: KeyCode, expec
     assert_eq!(rendered(&mut app).matches("/cd").count(), 1);
     app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test_case("./missing" ; "no_match")]
@@ -563,7 +563,7 @@ fn cd_completion_no_match_tab_preserves_input_enter_submits(query: &str) {
     app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
     assert!(!app.command_palette.is_active());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test_case(false ; "command_name_tab")]
@@ -617,10 +617,7 @@ fn cd_slash_completion_uses_child_cwd_before_argument_dispatch() {
     assert_eq!(labels, ["./alpha-child/"]);
     app.update(Msg::Key(key(KeyCode::Tab)));
     assert_eq!(app.input_box.buffer.value(), "/cd ./alpha-child/");
-    assert_eq!(
-        app.session_projection().cwd(),
-        root.path().to_string_lossy()
-    );
+    assert_eq!(app.saved().cwd(), root.path().to_string_lossy());
 }
 
 #[test]
@@ -644,7 +641,7 @@ fn cd_completion_does_not_hijack_plugin_override() {
     let actions = app.press_enter();
     assert!(actions.is_empty(), "{LUA_COMMAND_NOT_SENT}");
     assert!(probe.try_recv().is_some(), "{LUA_COMMAND_RAN}");
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test]
@@ -687,7 +684,7 @@ fn cd_completion_cwd_change_refreshes_typed_popup(dismissed: bool) {
         converge_completion(&mut app);
     }
 
-    assert_eq!(app.session_projection().cwd(), next.to_string_lossy());
+    assert_eq!(app.saved().cwd(), next.to_string_lossy());
     assert_eq!(app.command_palette.is_active(), !dismissed);
     assert_eq!(app.input_box.buffer.value(), input);
     if !dismissed {
@@ -716,14 +713,11 @@ fn cd_completion_cwd_change_refreshes_reference_popup(dismissed: bool) {
     let next = next.path().canonicalize().unwrap();
     set_completion_cwd(&mut app, &next);
 
-    assert_eq!(app.session_projection().cwd(), next.to_string_lossy());
+    assert_eq!(app.saved().cwd(), next.to_string_lossy());
     assert_eq!(app.file_completion.is_active(), !dismissed);
     assert_eq!(app.input_box.buffer.value(), input);
     if !dismissed {
-        assert!(
-            !app.file_completion
-                .needs_reopen(app.session_projection().cwd())
-        );
+        assert!(!app.file_completion.needs_reopen(app.saved().cwd()));
         assert_eq!(app.file_completion.match_items()[0].label, "./alpine/");
     }
     let _ = app.tick();
@@ -744,7 +738,7 @@ fn cd_completion_ctrl_a_enter_executes_original_partial() {
     assert!(!app.file_completion.is_active());
     app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test]
@@ -779,7 +773,7 @@ fn cd_completion_click_command_name_closes_popup_before_enter() {
     assert!(!app.file_completion.is_active());
     app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test]
@@ -813,10 +807,10 @@ fn cd_completion_ctrl_left_requeries_before_accepting() {
     app.command_palette.select_for_test(quoted);
     app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "/cd \"./release apple/\"");
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
     app.press_enter();
     assert!(app.input_box.buffer.value().is_empty());
-    assert_eq!(app.session_projection().cwd(), tmp.path().to_string_lossy());
+    assert_eq!(app.saved().cwd(), tmp.path().to_string_lossy());
 }
 
 #[test]

@@ -230,7 +230,7 @@ impl EventLoop<'_> {
 /// The session as {runtime} has it now. A seed from before it opened would
 /// number its records again and leave a log that no longer loads.
 fn current_seed(runtime: &SessionRuntime) -> AppSession {
-    runtime.app.heard_projection().unwrap().to_session()
+    runtime.app.typed_journal().to_session()
 }
 
 /// A preparer for tests, from a blocking one over the resolved model,

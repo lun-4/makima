@@ -152,7 +152,7 @@ fn bar_scope_follows_render_chat_and_focused_session() {
     let mut app = app_with_subagent();
     let root = app.chats[0].agent_id.expect("root chat has an agent");
     let task = app.chats[1].agent_id.expect("task chat has an agent");
-    let session = app.state.projection.id.to_string();
+    let session = app.state.id.to_string();
     show_bar(
         &mut app,
         vec![

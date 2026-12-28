@@ -77,7 +77,7 @@ fn ui_queue_and_mode_model_projection() {
         assert!(selected.workflow);
         assert_eq!(selected.model.id, runtime.model_slot.load().model.id);
         assert_eq!(
-            runtime.app.state.projection.model(),
+            runtime.app.typed_journal().model(),
             Some(&selected.model.id)
         );
         release_runtime(runtime);
@@ -104,14 +104,17 @@ fn workflow_toggle_completion_does_not_mutate_another_runtime() {
         )
         .await;
         let initial_options = untouched.coordinator.read().options();
-        let initial_app_model = untouched.app.state.projection.model().to_owned();
+        let initial_app_model = untouched.app.typed_journal().model().cloned();
 
         spawn_root_workflow_toggle(&changed).await.unwrap();
 
         assert!(changed.app.root_config().workflow);
         assert!(changed_actor.effective_config().unwrap().workflow);
         assert!(!untouched.app.root_config().workflow);
-        assert_eq!(untouched.app.state.projection.model(), initial_app_model);
+        assert_eq!(
+            untouched.app.typed_journal().model(),
+            initial_app_model.as_ref()
+        );
         let untouched_config = untouched_actor.effective_config().unwrap();
         assert_eq!(untouched_config.settings.model.id, initial_actor_model);
         assert_eq!(untouched_config.mode, initial_actor_mode);
@@ -841,7 +844,7 @@ fn retired_runtime_completion_and_projection_are_ignored() {
             let _ = event_loop.tick();
             let app = &event_loop.sessions[0].app;
             assert_eq!(
-                app.state.projection.model(),
+                app.typed_journal().model(),
                 Some(&model_named("replacement-model").id)
             );
             assert_eq!(app.root_mode().id_key(), "build");
@@ -1202,8 +1205,7 @@ fn startup_yolo_seeds_new_session_and_coordinator() {
     assert_eq!(
         runtime
             .app
-            .state
-            .projection
+            .typed_journal()
             .fold()
             .unwrap()
             .scopes
@@ -1247,8 +1249,7 @@ fn startup_yolo_seed_applies_without_marking_session() {
     assert_eq!(
         runtime
             .app
-            .state
-            .projection
+            .typed_journal()
             .fold()
             .unwrap()
             .scopes
@@ -1406,17 +1407,14 @@ fn cwd_changed_fires_only_when_the_move_succeeds() {
         pump_directory_change(event_loop).unwrap();
         assert_eq!(observed_cwds(event_loop, &host), expected);
         let runtime = &event_loop.sessions[0];
-        assert_eq!(runtime.app.state.projection.cwd(), expected[0]);
+        assert_eq!(runtime.app.saved().cwd(), expected[0]);
         let stored = AppSession::load(runtime.id(), &event_loop.ctx.storage).unwrap();
         assert_eq!(stored.cwd, expected[0]);
 
         dispatch_cd(event_loop, moved.join("missing"));
         assert!(pump_directory_change(event_loop).is_err());
         assert_eq!(observed_cwds(event_loop, &host), expected);
-        assert_eq!(
-            event_loop.sessions[0].app.state.projection.cwd(),
-            expected[0]
-        );
+        assert_eq!(event_loop.sessions[0].app.saved().cwd(), expected[0]);
     });
 }
 
@@ -1470,7 +1468,7 @@ fn failed_directory_persistence_does_not_publish_actor_context() {
         assert!(pump_directory_change(event_loop).is_err());
         assert!(Arc::ptr_eq(&original, &actor.effective_config().unwrap()));
         assert_eq!(
-            event_loop.sessions[0].app.state.projection.cwd(),
+            event_loop.sessions[0].app.saved().cwd(),
             original.context.cwd().to_string_lossy()
         );
     });
@@ -1595,9 +1593,9 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         let runtime = &event_loop.sessions[0];
         let tracked = Arc::clone(&runtime.model_slot.load().provider) as Arc<dyn Provider>;
         assert!(Arc::ptr_eq(&after.config.provider, &tracked));
-        let view = runtime.app.state.projection.fold().unwrap();
+        let view = runtime.app.typed_journal().fold().unwrap();
         let projected = view.scopes[&Some(root)].config.as_ref().unwrap();
-        assert_eq!(runtime.app.state.projection.model(), Some(&model_id(MODEL)));
+        assert_eq!(runtime.app.typed_journal().model(), Some(&model_id(MODEL)));
         assert_eq!(projected.model, model_id(MODEL));
         let stored = AppSession::load(runtime.id(), &event_loop.ctx.storage).unwrap();
         let stored_view = stored.latest_state().unwrap();

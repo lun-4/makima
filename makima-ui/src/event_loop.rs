@@ -9,10 +9,9 @@ use color_eyre::eyre::{Report, bail, eyre};
 use futures::future::join_all;
 use futures_lite::future::or;
 use makima_agent::AgentEvent;
-use makima_agent::journal::SessionJournalSnapshot;
 use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
-use makima_lua::session_host::{SHUTDOWN_LIMIT, reopen};
+use makima_lua::session_host::SHUTDOWN_LIMIT;
 use makima_lua::{OpenSession, SessionsElsewhere, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
@@ -84,9 +83,31 @@ const RELOADING: &str = "Reloading: the plugins start anew";
 const LAUNCH_PANICKED: &str = "starting the plugins failed unexpectedly";
 const NO_HOST_ERR: &str = "a reload needs a new session host";
 
+/// What a tab showed when the loop ended.
+#[derive(Clone)]
+pub(crate) struct LeftTab {
+    pub id: MakimaId,
+    pub title: String,
+    pub has_content: bool,
+    /// How to open its session once more.
+    pub again: OpenSession,
+}
+
+impl LeftTab {
+    fn of(app: &App) -> Self {
+        let (id, saved) = (app.session_id(), app.saved());
+        Self {
+            id,
+            title: saved.title().to_owned(),
+            has_content: saved.has_content(),
+            again: saved.reopen(id),
+        }
+    }
+}
+
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
-    pub tabs: Vec<Arc<SessionJournalSnapshot>>,
+    pub tabs: Vec<LeftTab>,
     pub focused: usize,
     /// What the tabs go on in after a reload.
     pub reloaded: Reloaded,
@@ -107,9 +128,9 @@ impl ShutdownReport {
     pub fn resumable(&self) -> Option<(MakimaId, String)> {
         self.tabs
             .get(self.focused)
-            .filter(|session| !self.focused_kept && session.has_content())
+            .filter(|session| !self.focused_kept && session.has_content)
             .filter(|session| !self.deleted.contains(&session.id))
-            .map(|session| (session.id, session.title().to_owned()))
+            .map(|session| (session.id, session.title.clone()))
     }
 }
 
@@ -138,7 +159,7 @@ impl StartupSessions {
 #[derive(Default)]
 pub struct Reloaded {
     host: Option<Box<(TabCtx, Greeting)>>,
-    tabs: Vec<Arc<SessionJournalSnapshot>>,
+    tabs: Vec<LeftTab>,
     focused: usize,
 }
 
@@ -199,7 +220,7 @@ impl TryFrom<EventLoopParams> for Start {
                 tabs,
                 focused,
             }) => {
-                let tabs = tabs.iter().map(|shown| reopen(shown)).collect();
+                let tabs = tabs.into_iter().map(|tab| tab.again).collect();
                 (*host.ok_or_else(|| eyre!(NO_HOST_ERR))?, tabs, focused)
             }
         };
@@ -426,7 +447,7 @@ impl<'t> EventLoop<'t> {
             let now = Instant::now();
             for (index, runtime) in self.sessions.iter_mut().enumerate() {
                 runtime.app.persist_typing(now);
-                let changed = runtime.app.refresh_session_projection();
+                let changed = runtime.app.follow_saved();
                 runtime.view_dirty |= changed;
                 dirty |= Dirty::from(changed && index == self.focused);
             }
@@ -807,7 +828,7 @@ impl<'t> EventLoop<'t> {
                 }
             }
             AgentEvent::TurnComplete(turn) => {
-                rt.app.refresh_session_projection();
+                rt.app.follow_saved();
                 if current {
                     rt.notifications.on_turn_complete(&turn.message);
                 }
@@ -961,8 +982,8 @@ impl<'t> EventLoop<'t> {
         let deadline = Instant::now() + SAVE_TIMEOUT;
         let mut tabs = Vec::with_capacity(self.sessions.len());
         for rt in &mut self.sessions {
-            rt.app.refresh_session_projection();
-            tabs.push(rt.app.session_projection());
+            rt.app.hear_saved();
+            tabs.push(LeftTab::of(&rt.app));
         }
         self.reloaded.tabs.clone_from(&tabs);
         for (title, ctx) in &workers {

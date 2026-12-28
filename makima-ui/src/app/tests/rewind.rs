@@ -178,7 +178,7 @@ fn a_rewind_of_another_client_redraws_the_chat() {
     session.fork(Some(target), NOTE.into()).unwrap();
     app.fixture.journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
 
-    app.refresh_session_projection();
+    app.follow_saved();
 
     assert_eq!(app.chats[0].message_at(0).unwrap().text, FIRST);
     assert_eq!(app.chats[0].last_message_text(), NOTE);

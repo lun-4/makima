@@ -1,13 +1,15 @@
 //! The calls that a call made, as rows of their own under it.
 
 use super::*;
-use crate::call_rows::{CallRows, ToolUse};
+use crate::app::saved::saved_of;
+use crate::call_rows::CallRows;
 use crate::components::messages::rows::INDENT;
 use crate::components::tool_display::status_style;
 use makima_agent::calls::CallRef;
+use makima_client::ModelCall;
 use makima_domain::calls::ChildCalls;
 use makima_lua::test_support::{RequestProbe, probed_port};
-use makima_storage::calls::{CallEnd, CallOp, CallStart, SavedCalls};
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use test_case::test_case;
 
 const OUTER: &str = "outer";
@@ -434,7 +436,10 @@ fn live_and_saved_calls_look_the_same(children: ChildCalls) {
         ("failed", "deep", "deep output", false),
     ];
     let mut live = panel_with_outer(children);
-    let mut saved = SavedCalls::default();
+    let mut records = Vec::new();
+    let mut save = |id: &str, op: CallOp<ToolOutput>| {
+        records.push(json!({ "t": "call", "id": id, "d": op }).to_string());
+    };
     let open = |parent: Option<&str>, tool: &str, summary: &str| {
         CallOp::Opened(CallStart {
             parent: parent.map(str::to_owned),
@@ -444,12 +449,12 @@ fn live_and_saved_calls_look_the_same(children: ChildCalls) {
             ..CallStart::default()
         })
     };
-    saved.apply(OUTER, open(None, OUTER_TOOL, OUTER_TOOL));
+    save(OUTER, open(None, OUTER_TOOL, OUTER_TOOL));
     for (parent, id, output, is_error) in calls {
         start_call(&mut live, parent, id);
         end_call(&mut live, id, output, is_error);
-        saved.apply(id, open(Some(parent), BASH_TOOL_NAME, id));
-        saved.apply(
+        save(id, open(Some(parent), BASH_TOOL_NAME, id));
+        save(
             id,
             CallOp::Ended(CallEnd {
                 is_error,
@@ -459,18 +464,21 @@ fn live_and_saved_calls_look_the_same(children: ChildCalls) {
     }
     end_call(&mut live, OUTER, OUTER_OUTPUT, false);
     let ended = CallEnd::of(ToolOutput::Plain(OUTER_OUTPUT.into()));
-    saved.apply(OUTER, CallOp::Ended(ended));
+    save(OUTER, CallOp::Ended(ended));
+    let saved = saved_of(records.iter().map(String::as_str));
     // Only a live call knows when it was made.
     live.messages[0].timestamp = None;
     live.redraw_call(OUTER);
 
     let mut restored = panel_with_tools(&[]);
-    restored.load_messages(vec![CallRows::finished(&saved).of_history(ToolUse {
-        id: OUTER,
-        tool: OUTER_TOOL,
-        input: &json!({}),
-        result: Some((false, OUTER_OUTPUT)),
-    })]);
+    restored.load_messages(vec![CallRows::finished((&saved).into()).of_model(
+        ModelCall {
+            id: OUTER,
+            name: OUTER_TOOL,
+            input: &serde_json::from_str("{}").unwrap(),
+            outcome: Some((false, OUTER_OUTPUT)),
+        },
+    )]);
 
     let same = |live: &mut MessagesPanel, restored: &mut MessagesPanel| {
         let live = render(live, VIEW.width, VIEW.height);

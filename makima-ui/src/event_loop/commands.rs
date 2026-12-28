@@ -1,6 +1,6 @@
 use makima_agent::manager::AgentIncarnation;
 use makima_domain::id::{MakimaId, MakimaIdParseError};
-use makima_lua::session_snapshot::{SessionSnapshot, messages_json, session_usage};
+use makima_lua::session_snapshot::SessionSnapshot;
 use makima_lua::{CommandEvent, SessionRequest, UiReply};
 use makima_providers::ImageSource;
 use serde_json::json;
@@ -12,13 +12,13 @@ use super::{EventLoop, InternalEvent, NOT_LIVE_ERR, NewTab, SessionRuntime, Sess
 const DAEMONS_SESSION: &str = "the ukai daemon runs this session, so it is not deleted";
 
 pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
-    let projection = app.session_projection();
+    let saved = app.saved();
     json!({
-        "id": projection.id,
-        "title": projection.title(),
+        "id": app.session_id(),
+        "title": saved.title(),
         "status": SessionStatus::shown(app, focused).as_str(),
-        "updated_at": projection.updated_at,
-        "message_count": projection.root_history().map_or(0, |history| history.messages.len()),
+        "updated_at": app.updated_at(),
+        "message_count": saved.message_count(),
         "focused": focused,
     })
 }
@@ -143,13 +143,7 @@ impl EventLoop<'_> {
             ),
             SessionRequest::Messages { id, last } => Some(
                 self.position(id)
-                    .map(|idx| {
-                        let projection = self.sessions[idx].app.session_projection();
-                        let messages = projection
-                            .root_history()
-                            .map_or(&[][..], |history| history.messages.as_slice());
-                        messages_json(messages, last)
-                    })
+                    .map(|idx| self.sessions[idx].app.saved().messages(last))
                     .ok_or_else(|| NOT_LIVE_ERR.into()),
             ),
             SessionRequest::New { prompt, focus } => {
@@ -232,14 +226,13 @@ impl EventLoop<'_> {
     pub(super) fn session_snapshot_json(&self, idx: usize) -> serde_json::Value {
         let runtime = &self.sessions[idx];
         let app = &runtime.app;
-        let projection = app.session_projection();
-        let usage = projection.usage();
+        let saved = app.saved();
         let snapshot = SessionSnapshot {
             id: runtime.id().to_string(),
-            title: Some(projection.title().to_owned()),
+            title: Some(saved.title().to_owned()),
             status: SessionStatus::shown(app, idx == self.focused).as_str(),
-            updated_at: projection.updated_at,
-            usage: session_usage(&usage.tokens, usage.cost, &usage.by_model),
+            updated_at: app.updated_at(),
+            usage: saved.usage(),
         };
         serde_json::to_value(snapshot).unwrap_or_default()
     }

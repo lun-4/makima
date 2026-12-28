@@ -2,7 +2,6 @@ use super::*;
 use crate::BUNDLE;
 use crate::app::session::DRAFT_SAVE_PAUSE;
 use crate::components::SessionReplacementKind;
-use makima_agent::journal::Draft;
 use makima_agent::plan_state;
 use makima_lua::{InputPrefix, PlanContent};
 use test_case::test_case;
@@ -86,7 +85,7 @@ fn plan_submit_builtin_shows_form_marks_ready_pushes_message() {
     assert!(app.state.plan.is_ready());
     assert_eq!(app.main_chat().last_message_text(), PLAN_BODY);
     assert!(
-        !app.session_projection()
+        !app.typed_journal()
             .root_history()
             .unwrap()
             .messages
@@ -2076,19 +2075,22 @@ fn submitting_clears_the_draft_of_its_own_chat() {
     focus_chat(&mut app, 1, &child);
     app.update(Msg::Paste(UNSENT_DRAFT.into()));
     app.persist_input();
-    app.refresh_session_projection();
-    let typed = app.session_projection();
+    app.follow_saved();
+    let typed = app.typed_journal();
     assert_eq!(
-        typed.draft(Some(child.id())).map(Draft::text),
+        typed.draft(Some(child.id())).map(|draft| draft.text()),
         Some(UNSENT_DRAFT)
     );
 
     app.update(Msg::Key(key(KeyCode::Enter)));
     assert_eq!(received_input(&child_input).message, UNSENT_DRAFT);
-    app.refresh_session_projection();
-    let sent = app.session_projection();
-    assert_eq!(sent.draft(Some(child.id())).map(Draft::text), None);
-    assert_eq!(sent.draft(None).map(Draft::text), Some(TYPED_DRAFT));
+    app.follow_saved();
+    let sent = app.typed_journal();
+    assert_eq!(sent.draft(Some(child.id())).map(|draft| draft.text()), None);
+    assert_eq!(
+        sent.draft(None).map(|draft| draft.text()),
+        Some(TYPED_DRAFT)
+    );
 }
 
 #[test_case(false; "idle_root")]
@@ -2428,17 +2430,17 @@ fn subagent_cancel_then_navigate_back_main_unaffected() {
 fn reset_session_requests_replacement_without_mutating_the_current_session() {
     let mut app = test_app();
     app.edit_session_fixture(|session| session.push_message(Message::user(LIVE_AGENT_TEXT.into())));
-    let old_id = app.session_projection().id;
+    let old_id = app.state.id;
 
     let actions = app.reset_session();
     assert!(matches!(
         actions[..],
         [Action::ReplaceSession(SessionReplacementKind::Reset)]
     ));
-    assert_eq!(app.session_projection().id, old_id);
+    assert_eq!(app.state.id, old_id);
 
     assert_eq!(
-        app.session_projection().root_history().unwrap().messages[0].user_text(),
+        app.typed_journal().root_history().unwrap().messages[0].user_text(),
         Some(LIVE_AGENT_TEXT)
     );
 }
@@ -2453,22 +2455,22 @@ fn load_session_requests_replacement_without_leaking_live_history() {
     app.edit_session_fixture(|session| session.push_message(Message::user(LIVE_AGENT_TEXT.into())));
     app.input_box.set_input(UNSENT_DRAFT.into());
     app.persist_input();
-    app.refresh_session_projection();
-    let live = app.session_projection();
+    app.follow_saved();
+    let live = app.typed_journal();
 
     let actions = app.load_stored_session(stored.id);
     assert!(matches!(
         actions[..],
         [Action::ReplaceSession(SessionReplacementKind::Planning { id })] if id == stored.id
     ));
-    assert!(Arc::ptr_eq(&app.session_projection(), &live));
+    assert!(Arc::ptr_eq(&app.typed_journal(), &live));
 
     assert_eq!(
-        app.session_projection().draft(None).map(Draft::text),
+        app.saved().draft(None).map(|draft| draft.text()),
         Some(UNSENT_DRAFT)
     );
     assert_eq!(
-        app.session_projection().root_history().unwrap().messages[0].user_text(),
+        app.typed_journal().root_history().unwrap().messages[0].user_text(),
         Some(LIVE_AGENT_TEXT)
     );
 }
@@ -2481,14 +2483,14 @@ fn draft_mutations_reach_disk(delete: bool) {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
     app.persist_input();
-    app.refresh_session_projection();
+    app.follow_saved();
     if delete {
         for _ in TYPED_DRAFT.chars() {
             app.update(Msg::Key(key(KeyCode::Backspace)));
         }
     }
     app.persist_input();
-    let id = app.session_projection().id;
+    let id = app.state.id;
     drain_writer(app, writer);
     let loaded = AppSession::load(id, &dir).unwrap();
     assert_eq!(
@@ -2509,13 +2511,13 @@ fn draft_is_saved_once_typing_pauses() {
     app.update(Msg::Paste(UNSENT_DRAFT.into()));
     app.persist_typing(edited);
     app.persist_typing(edited + DRAFT_SAVE_PAUSE - TICK);
-    assert!(!app.refresh_session_projection(), "saved while typing");
+    assert!(!app.follow_saved(), "saved while typing");
 
     app.persist_typing(edited + DRAFT_SAVE_PAUSE);
-    assert!(app.refresh_session_projection());
+    assert!(app.follow_saved());
     let typed = format!("{TYPED_DRAFT}{UNSENT_DRAFT}");
     assert_eq!(
-        app.session_projection().draft(None).map(Draft::text),
+        app.saved().draft(None).map(|draft| draft.text()),
         Some(typed.as_str())
     );
 }
@@ -2532,9 +2534,9 @@ fn typing_without_a_pause_is_saved_about_once_a_second() {
     for typed in 1..=KEYS_PER_SECOND * SECONDS {
         app.update(Msg::Key(key(KeyCode::Char('x'))));
         app.persist_typing(start + Duration::from_secs(1) / KEYS_PER_SECOND * typed);
-        saves += u32::from(app.refresh_session_projection());
+        saves += u32::from(app.follow_saved());
         let saved = app
-            .session_projection()
+            .saved()
             .draft(None)
             .map_or(0, |draft| draft.text().len());
         unsaved_keys = unsaved_keys.max(typed - saved as u32);
@@ -2549,9 +2551,9 @@ fn switching_chats_saves_the_draft_at_once() {
     let mut app = app_with_subagent();
     app.update(Msg::Paste(TYPED_DRAFT.into()));
     app.run_builtin(BuiltinAction::NextChat);
-    app.refresh_session_projection();
+    app.follow_saved();
     assert_eq!(
-        app.session_projection().draft(None).map(Draft::text),
+        app.saved().draft(None).map(|draft| draft.text()),
         Some(TYPED_DRAFT)
     );
 }
@@ -2566,10 +2568,10 @@ fn drafts_of_every_chat_survive_a_reopen() {
     app.run_builtin(BuiltinAction::NextChat);
     app.update(Msg::Paste(UNSENT_DRAFT.into()));
     app.persist_input();
-    assert!(app.refresh_session_projection());
+    assert!(app.follow_saved());
     app.run_builtin(BuiltinAction::PrevChat);
     app.persist_input();
-    assert!(!app.refresh_session_projection(), "a switch wrote a draft");
+    assert!(!app.follow_saved(), "a switch wrote a draft");
 
     let saved = app.session_fixture();
     let mut app = test_app();
@@ -2590,11 +2592,8 @@ fn saved_draft_follows_ctrl_c_and_its_undo() {
     ] {
         app.update(msg);
         app.persist_input();
-        app.refresh_session_projection();
-        assert_eq!(
-            app.session_projection().draft(None).map(Draft::text),
-            expected
-        );
+        app.follow_saved();
+        assert_eq!(app.saved().draft(None).map(|draft| draft.text()), expected);
     }
 }
 
@@ -2610,16 +2609,16 @@ fn recalled_prompt_is_the_draft_only_once_edited(edit: Option<char>, draft: &str
         app.update(Msg::Key(key(KeyCode::Char(edit))));
     }
     app.persist_input();
-    app.refresh_session_projection();
+    app.follow_saved();
     assert_eq!(
-        app.session_projection().draft(None).map(Draft::text),
+        app.saved().draft(None).map(|draft| draft.text()),
         Some(draft)
     );
 
     let shown = app.input_box.buffer.value();
     app.run_builtin(BuiltinAction::NextChat);
     app.persist_input();
-    assert!(!app.refresh_session_projection(), "a switch wrote a draft");
+    assert!(!app.follow_saved(), "a switch wrote a draft");
     app.run_builtin(BuiltinAction::PrevChat);
     assert_eq!(app.input_box.buffer.value(), shown);
 }
@@ -2629,11 +2628,11 @@ fn unchanged_input_does_not_replace_projection() {
     let mut app = test_app();
     app.input_box.set_input(TYPED_DRAFT.into());
     app.persist_input();
-    assert!(app.refresh_session_projection());
-    let before = app.session_projection();
+    assert!(app.follow_saved());
+    let before = app.typed_journal();
     app.persist_input();
-    assert!(!app.refresh_session_projection());
-    assert!(Arc::ptr_eq(&before, &app.session_projection()));
+    assert!(!app.follow_saved());
+    assert!(Arc::ptr_eq(&before, &app.typed_journal()));
 }
 
 #[test]

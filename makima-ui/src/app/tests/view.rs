@@ -254,20 +254,20 @@ fn test_splash_survives_reset_to_empty_session() {
     // Lua side sees the same traffic as production.
     handle.fire_autocmd(
         "SessionFocusChanged",
-        serde_json::json!({ "session_id": app.session_projection().id }),
+        serde_json::json!({ "session_id": app.state.id }),
     );
     handle.fire_autocmd(
         "SessionStatusChanged",
-        serde_json::json!({ "session_id": app.session_projection().id, "status": "idle", "focused": true }),
+        serde_json::json!({ "session_id": app.state.id, "status": "idle", "focused": true }),
     );
     app.reset_session();
     handle.fire_autocmd(
         "SessionFocusChanged",
-        serde_json::json!({ "session_id": app.session_projection().id }),
+        serde_json::json!({ "session_id": app.state.id }),
     );
     handle.fire_autocmd(
         "SessionStatusChanged",
-        serde_json::json!({ "session_id": app.session_projection().id, "status": "idle", "focused": true }),
+        serde_json::json!({ "session_id": app.state.id, "status": "idle", "focused": true }),
     );
     let mut elapsed = Duration::ZERO;
     while elapsed <= SPLASH_TIMELINE_END {

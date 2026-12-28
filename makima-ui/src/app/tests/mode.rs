@@ -74,14 +74,14 @@ fn reset_session_clears_plan() {
     app.queue_and_notify(queued_msg("q"));
     app.queue.set_focus_at(0);
     app.help_modal.toggle();
-    let old_id = app.session_projection().id;
+    let old_id = app.state.id;
     let old_target = app.selected_activation();
     let actions = app.reset_session();
     assert!(matches!(
         actions[..],
         [Action::ReplaceSession(SessionReplacementKind::Reset)]
     ));
-    assert_eq!(app.session_projection().id, old_id);
+    assert_eq!(app.state.id, old_id);
     assert_eq!(app.selected_activation(), old_target);
     assert_eq!(app.chats[0].context_size, 1000);
     assert!(!app.queue.is_empty());
@@ -122,7 +122,7 @@ fn load_session_clears_plan() {
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
     app.edit_session_fixture(|session| session.push_message(Message::user("test".into())));
     app.session_fixture().save(&app.storage()).unwrap();
-    let id = app.session_projection().id;
+    let id = app.state.id;
     set_root_mode(&mut app, Mode::Build);
     app.state.plan = PlanState::Ready(PathBuf::from("old-plan.md"));
     let actions = app.load_stored_session(id);
@@ -293,11 +293,11 @@ fn draft_and_committed_mode_are_not_blank() {
     assert!(app.is_blank());
     app.update(Msg::Key(key(KeyCode::Char('x'))));
     app.persist_input();
-    app.refresh_session_projection();
+    app.follow_saved();
     assert!(!app.is_blank());
     app.update(Msg::Key(key(KeyCode::Backspace)));
     app.persist_input();
-    app.refresh_session_projection();
+    app.follow_saved();
     assert!(app.is_blank());
 
     set_root_mode(&mut app, Mode::from_key("plan"));

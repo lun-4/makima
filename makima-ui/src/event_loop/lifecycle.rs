@@ -1,6 +1,6 @@
 use makima_config::UiConfig;
 use makima_domain::id::MakimaId;
-use makima_lua::session_host::{Refusal, reopen};
+use makima_lua::session_host::Refusal;
 use makima_lua::{
     CloseReason, OpenParams, OpenReason, OpenSession, SessionElsewhere, SessionRequest, SessionRow,
     UiReply,
@@ -68,10 +68,7 @@ impl SessionReplacementKind {
             ),
             Self::Linked { id, .. } => (OpenSession::Linked { id: *id }, OpenReason::Tab),
             Self::Planning { id } => (OpenSession::Stored { id: *id }, OpenReason::Planning),
-            Self::Restarted => (
-                reopen(&runtime.app.session_projection()),
-                OpenReason::Restart,
-            ),
+            Self::Restarted => (runtime.app.saved().reopen(current), OpenReason::Restart),
         };
         OpenParams {
             session,

@@ -258,7 +258,7 @@ fn an_ask_that_is_over_closes(kind: Kind, deferred: bool) {
         assert_eq!(app.awaiting_input(), !deferred);
         if elsewhere {
             app.update(Msg::Ask(AskNews::Answered(Answered {
-                session_id: app.session_projection().id.to_string(),
+                session_id: app.state.id.to_string(),
                 ask: shown_key(&pending),
                 client: OTHER_CLIENT.into(),
             })));

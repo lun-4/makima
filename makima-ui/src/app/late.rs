@@ -161,17 +161,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent};
-    use makima_agent::journal::{Draft, JournalMessage};
     use makima_domain::id::MakimaId;
-    use makima_lua::{AskAnswer, Passed, StateNews};
+    use makima_lua::{AskAnswer, Passed};
     use makima_protocol::acp::SESSION_PROMPT;
     use makima_protocol::ask::AnswerKey;
     use makima_protocol::method::{
-        COMMANDS_RUN, JOURNAL_REPLAY, PLAN_READ, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE,
+        COMMANDS_RUN, PLAN_READ, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE,
     };
-    use makima_protocol::subscribe::SubscribeResult;
     use makima_providers::ImageMediaType;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::super::Msg;
@@ -213,9 +211,12 @@ mod tests {
         let draft = format!("{TEXT}\n{TYPED}");
         // Also for when this process is killed.
         app.persist_input();
-        app.refresh_session_projection();
-        let kept = app.session_projection();
-        assert_eq!(kept.draft(None).map(Draft::text), Some(draft.as_str()));
+        app.follow_saved();
+        let kept = app.typed_journal();
+        assert_eq!(
+            kept.draft(None).map(|draft| draft.text()),
+            Some(draft.as_str())
+        );
 
         let told = app.leave_input();
         assert!(!app.is_sending());
@@ -229,8 +230,8 @@ mod tests {
         app.hear_lines();
         let sent = worker.asked(SESSION_PROMPT);
         assert!(sent.is_none(), "it is a draft, and was sent nevertheless");
-        app.refresh_session_projection();
-        let left = app.session_projection();
+        app.follow_saved();
+        let left = app.typed_journal();
         let kept = left.draft(None).unwrap();
         assert_eq!((kept.text(), kept.images().len()), (draft.as_str(), 1));
 
@@ -278,7 +279,7 @@ mod tests {
             agent_id: app.agent_in(None),
             ask_id: MakimaId::generate(),
         };
-        worker.asks(&app.state.projection.id.to_string(), REQUEST, &ask);
+        worker.asks(&app.state.id.to_string(), REQUEST, &ask);
         assert!(app.hear_lines());
         assert!(!worker.has_answer(REQUEST), "the user did not answer yet");
         app.leave_input();
@@ -395,7 +396,7 @@ mod tests {
         let agent = app.agent_in(None);
         take_out(&mut app, &worker, agent, TEXT);
         let kept = app.journal().unwrap().projection();
-        let kept = kept.draft(None).map(Draft::text);
+        let kept = kept.draft(None).map(|draft| draft.text());
         assert_eq!(kept, Some(TEXT), "it is kept before the worker lets go");
         let told = app.leave_input().join("\n");
         assert!(told.contains(MAYBE_SENT) && told.contains(TEXT), "{told}");
@@ -505,7 +506,7 @@ mod tests {
     /// An event of the main agent, as the wire has it.
     fn settles(app: &App) -> Passed {
         let event = json!({
-            "session_id": app.state.projection.id,
+            "session_id": app.state.id,
             "event": { "type": "queue_settled" },
         });
         Passed::Event(Box::new(serde_json::from_value(event).unwrap()))
@@ -546,9 +547,9 @@ mod tests {
         worker.passes(settles(&app));
         worker.refuses(prompt, REFUSED);
         app.leave_input();
-        app.refresh_session_projection();
-        let kept = app.session_projection();
-        let texts = kept.draft(None).map(Draft::text);
+        app.follow_saved();
+        let kept = app.typed_journal();
+        let texts = kept.draft(None).map(|draft| draft.text());
         assert_eq!(texts.map(|text| text.matches(TEXT).count()), Some(1));
     }
 
@@ -578,43 +579,23 @@ mod tests {
         assert!(app.take_for_loop().is_none());
     }
 
-    /// A record that does not fit is mended by the whole journal. If that does not load, it would not the next
-    /// time either.
-    #[test]
-    fn a_journal_that_does_not_load_is_not_asked_for_again() {
+    /// The rest of the session goes on, and the user hears once that something of it is missing.
+    #[test_case(&json!({ "t": "nothing" }) ; "a_kind_that_is_unknown")]
+    #[test_case(&json!({ "t": "msg" }) ; "a_record_that_is_cut_off")]
+    #[test_case(&json!({ "t": "group", "records": [] }) ; "a_group_of_nothing")]
+    fn a_record_that_nobody_can_read_is_told_once(record: &Value) {
         let mut app = test_app();
         let worker = app.far_end();
-        let says = |news| worker.passes(Passed::State(Box::new(news)));
-        let unread = json!({ "t": "nothing" });
-        says(StateNews::Journal(JournalMessage::Live(unread.clone())));
-        app.follow_lines();
-        assert!(worker.asked(JOURNAL_REPLAY).is_some());
-        says(StateNews::Journal(JournalMessage::Start {
-            after_ord: None,
-        }));
-        let stored = JournalMessage::Stored {
-            ord: None,
-            record: unread,
-        };
-        says(StateNews::Journal(stored));
-        says(StateNews::CaughtUp(SubscribeResult::default()));
-        app.follow_lines();
-        assert!(worker.asked(JOURNAL_REPLAY).is_none());
         let told = |app: &App| {
             app.last_notice()
                 .is_some_and(|it| it.contains("Open it again"))
         };
+        worker.records(record);
+        app.follow_lines();
         assert!(told(&app));
         app.notify(Notice::info(OTHER_NOTICE));
-        // One that cannot be read, and one that does not fit what was there before.
-        let nested = json!({ "t": "group", "records": [{ "t": "group", "records": [] }] });
-        for record in [json!({ "t": "nothing" }), nested] {
-            says(StateNews::Journal(JournalMessage::Live(record)));
-            app.follow_lines();
-            app.follows_worker = true;
-            app.refresh_session_projection();
-        }
-        assert!(worker.asked(JOURNAL_REPLAY).is_none());
+        worker.records(record);
+        app.follow_lines();
         assert!(!told(&app), "once is enough");
     }
 
@@ -630,7 +611,7 @@ mod tests {
             agent_id: app.agent_in(None),
             ask_id: MakimaId::generate(),
         };
-        let session = app.state.projection.id.to_string();
+        let session = app.state.id.to_string();
         worker.asks(&session, ASKED, &ask);
         app.hear_lines();
         assert!(app.form_active());
@@ -660,7 +641,7 @@ mod tests {
             agent_id: app.agent_in(None),
             ask_id: MakimaId::generate(),
         };
-        let session = app.state.projection.id.to_string();
+        let session = app.state.id.to_string();
         worker.asks_unreadably(&session, REQUEST, &ask);
         app.follow_lines();
         assert!(worker.has_refusal(REQUEST));

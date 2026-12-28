@@ -62,8 +62,7 @@ pub(super) fn implementation_index(
         if linked {
             runtime
                 .app
-                .state
-                .projection
+                .typed_journal()
                 .parent()
                 .is_some_and(|parent| parent.session == source)
         } else {
@@ -81,7 +80,8 @@ pub(super) fn assert_linked_parent(
 ) {
     let runtime = &event_loop.sessions[implementation];
     assert_ne!(runtime.id(), source);
-    let parent = runtime.app.state.projection.parent().unwrap();
+    let journal = runtime.app.typed_journal();
+    let parent = journal.parent().unwrap();
     assert_eq!(parent.session, source);
     assert_eq!(source_actor.committed_message_count(), message_count);
     let saved = AppSession::load(source, &event_loop.ctx.storage).unwrap();

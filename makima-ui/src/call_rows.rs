@@ -1,31 +1,24 @@
 //! The rows of calls, built from what runs and from what a session saved. They
 //! look the same as the ones that the events of a live call build.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::LazyLock;
 
 use makima_agent::ToolOutput;
 use makima_agent::calls::{CallView, RunningCall, RunningCalls, saved_end};
+use makima_client::ModelCall;
 use makima_domain::calls::ChildCalls;
-use makima_storage::calls::{CallEnd, CallStart, SavedCall, SavedCalls};
+use makima_storage::calls::{CallEnd, CallStart, SavedCall};
 use serde_json::Value;
 
+use crate::app::saved::SavedSession;
 use crate::components::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
-
-/// A call as the history has it.
-#[derive(Clone, Copy)]
-pub(crate) struct ToolUse<'a> {
-    pub id: &'a str,
-    pub tool: &'a str,
-    pub input: &'a Value,
-    /// Whether it failed, and what the model was told.
-    pub result: Option<(bool, &'a str)>,
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct CallRows<'a> {
-    pub saved: &'a SavedCalls<ToolOutput>,
+    pub saved: SavedSession<'a>,
     /// They come before the saved ones, which do not know yet how they end.
     pub running: &'a RunningCalls,
 }
@@ -41,27 +34,52 @@ static NOTHING_RUNS: LazyLock<RunningCalls> = LazyLock::new(Default::default);
 
 #[cfg(test)]
 impl<'a> CallRows<'a> {
-    pub fn finished(saved: &'a SavedCalls<ToolOutput>) -> Self {
+    pub fn finished(saved: SavedSession<'a>) -> Self {
         let running = &*NOTHING_RUNS;
         Self { saved, running }
     }
 }
 
 impl CallRows<'_> {
+    /// The rows of those that are {wanted}, by their ids. {by_model} are the calls that the model made, the
+    /// newest first. What only the client knows of, as commands of the user, has none.
+    pub fn of<'a>(
+        self,
+        by_model: impl Iterator<Item = ModelCall<'a>>,
+        wanted: &[String],
+    ) -> Vec<(String, DisplayMessage)> {
+        let mut left: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+        let mut rows = Vec::new();
+        for call in by_model {
+            if left.is_empty() {
+                break;
+            }
+            if left.remove(call.id) {
+                rows.push((call.id.to_owned(), self.of_model(call)));
+            }
+        }
+        let is_known = |id: &&str| self.saved.has_call(id) || self.running.get(id).is_some();
+        let others = left.into_iter().filter(is_known);
+        rows.extend(others.map(|id| (id.to_owned(), self.of_nested(id))));
+        rows
+    }
+
     /// The row of a call that another one made.
     pub fn of_nested(self, id: &str) -> DisplayMessage {
-        self.nested(id, self.saved.get(id))
+        self.nested(id, self.saved.call(id).as_ref())
     }
 
     /// The row of a call the model made, with those of the calls under it.
-    pub fn of_history(self, call: ToolUse<'_>) -> DisplayMessage {
-        let saved = self.saved.get(call.id);
+    pub fn of_model(self, call: ModelCall<'_>) -> DisplayMessage {
+        let saved = self.saved.call(call.id);
+        let saved = saved.as_ref();
         let progress = match self.running.get(call.id) {
             Some(running) => Progress::Running(running),
-            None => Progress::Ended(saved_end(saved, call.result)),
+            None => Progress::Ended(saved_end(saved, call.outcome)),
         };
         let role = saved.and_then(|call| call.start.as_ref()?.children);
-        let mut row = self.row(call.id, call.tool, Some(call.input), None, progress);
+        let input = serde_json::from_str(call.input.text()).ok();
+        let mut row = self.row(call.id, call.name, input, None, progress);
         row.children = row.children.or(role);
         row.calls = self.under(call.id);
         row
@@ -70,13 +88,13 @@ impl CallRows<'_> {
     /// The rows of the calls that {id} made, in the order it made them, and
     /// then of those that run and that no session saves.
     fn under(self, id: &str) -> Vec<DisplayMessage> {
-        let saved = self.saved.children(id);
+        let saved = self.saved.made_by(id);
         let unsaved = self
             .running
             .children(id)
-            .filter(|running| !self.saved.contains(&running.call.id));
+            .filter(|running| !self.saved.has_call(&running.call.id));
         saved
-            .map(|(id, saved)| self.nested(id, Some(saved)))
+            .map(|id| self.of_nested(id))
             .chain(unsaved.map(|running| self.nested(&running.call.id, None)))
             .collect()
     }
@@ -90,7 +108,7 @@ impl CallRows<'_> {
             Some(running) => Progress::Running(running),
             None => Progress::Ended(saved_end(saved, None)),
         };
-        let input = start.input.as_ref();
+        let input = start.input.clone();
         let mut row = self.row(id, &start.tool, input, Some(&start.summary), progress);
         row.children = row.children.or(start.children);
         row.calls = self.under(id);
@@ -102,7 +120,7 @@ impl CallRows<'_> {
         self,
         id: &str,
         tool: &str,
-        input: Option<&Value>,
+        input: Option<Value>,
         summary: Option<&str>,
         progress: Progress<'_>,
     ) -> DisplayMessage {
@@ -120,7 +138,7 @@ impl CallRows<'_> {
             false => ToolStatus::Success,
         };
         DisplayMessage {
-            tool_raw_input: input.cloned().map(Arc::new),
+            tool_raw_input: input.map(Arc::new),
             tool_output: end.output,
             annotation,
             turn_usage: end.usage,

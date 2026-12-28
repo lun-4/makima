@@ -41,36 +41,31 @@ pub fn saved_plan(
     agent: AgentId,
     path: &Path,
 ) -> Option<PlanEntry> {
-    let stored = projection.plugin(None, PLAN_STATE_KEY)?;
-    if stored.version != PLAN_STATE_VERSION {
-        return None;
-    }
-    let mut plans: PlanSlot = serde_json::from_value(stored.value?).ok()?;
-    plans
-        .remove(&agent)
-        .filter(|entry| projects_same_plan(projection, agent, &entry.path, path))
+    plan_of(&projection.fold().ok()?, agent, path)
+}
+
+/// As [`saved_plan`].
+pub fn plan_of(view: &SessionStateView, agent: AgentId, path: &Path) -> Option<PlanEntry> {
+    let mut plans = plan_entries(view).ok()?;
+    let entry = plans.remove(&agent)?;
+    is_same_plan(view, agent, &entry.path, path).then_some(entry)
 }
 
 fn same_plan_path(access: &StateAccess, stored: &Path, requested: &Path) -> bool {
-    let projection = access.journal().projection();
-    projects_same_plan(&projection, access.target(), stored, requested)
-}
-
-fn projects_same_plan(
-    projection: &SessionJournalSnapshot,
-    agent: AgentId,
-    stored: &Path,
-    requested: &Path,
-) -> bool {
     if stored == requested {
         return true;
     }
-    let Ok(view) = projection.fold() else {
-        return false;
-    };
+    let view = access.journal().projection().fold();
+    view.is_ok_and(|view| is_same_plan(&view, access.target(), stored, requested))
+}
+
+fn is_same_plan(view: &SessionStateView, agent: AgentId, stored: &Path, requested: &Path) -> bool {
+    if stored == requested {
+        return true;
+    }
     match (
-        resolved_plan_path(&view, agent, stored),
-        resolved_plan_path(&view, agent, requested),
+        resolved_plan_path(view, agent, stored),
+        resolved_plan_path(view, agent, requested),
     ) {
         (Ok(stored), Ok(requested)) => stored == requested,
         _ => false,

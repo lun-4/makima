@@ -7,11 +7,9 @@
 use std::mem;
 use std::time::Instant;
 
-use makima_agent::journal::SessionJournalSnapshot;
 use makima_client::{Chat, NewDraft, Whereabouts};
 use makima_domain::id::MakimaId;
 use makima_providers::ImageSource;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::components::input::{InputBox, ParkedInput, Submission};
@@ -19,6 +17,7 @@ use crate::repaint::Dirty;
 
 use super::late::Sent;
 use super::phase::Phase;
+use super::saved::SavedSession;
 use super::session::{DRAFT_SAVE_LIMIT, DRAFT_SAVE_PAUSE, UnsavedTyping};
 use super::{App, Notice};
 
@@ -32,18 +31,18 @@ const MADE_WAY: &str = "This made way for the prompt that you went back to";
 pub(crate) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new session";
 
 /// The text of the draft that {session} has for {chat}, and the number of its images.
-fn draft_in(session: &SessionJournalSnapshot, chat: Chat) -> (&str, usize) {
+fn draft_in(session: SavedSession<'_>, chat: Chat) -> (&str, usize) {
     let draft = session.draft(chat);
-    draft.map_or(("", 0), |draft| (draft.text(), draft.images().len()))
+    draft.map_or(("", 0), |draft| (draft.text(), draft.pictures().len()))
 }
 
 /// The draft that {session} has for {chat}.
-fn found_draft(session: &SessionJournalSnapshot, chat: Chat) -> Submission {
+fn found_draft(session: SavedSession<'_>, chat: Chat) -> Submission {
     let Some(draft) = session.draft(chat) else {
         return Submission::default();
     };
-    let images = draft.images().iter().filter_map(|image| {
-        ImageSource::deserialize(image)
+    let images = draft.pictures().iter().filter_map(|image| {
+        serde_json::from_str::<ImageSource>(image.text())
             .inspect_err(|error| tracing::warn!(%error, "an image of the draft is not readable"))
             .ok()
     });
@@ -91,14 +90,14 @@ impl App {
 
     pub(super) fn restore_draft(&mut self) {
         self.drafts.show();
-        if self.state.projection.draft(self.loaded_chat).is_some() {
+        if self.saved().draft(self.loaded_chat).is_some() {
             let found = self.find_draft(self.loaded_chat);
             self.show_typed(found);
         }
     }
 
     fn find_draft(&mut self, chat: Chat) -> Submission {
-        let found = found_draft(&self.state.projection, chat);
+        let found = found_draft(self.saved(), chat);
         self.drafts
             .found(chat, found.text.clone(), found.images.clone());
         found
@@ -225,8 +224,10 @@ impl App {
 
     /// Looks whether what this client wrote last is in the session by now.
     pub(super) fn follow_draft(&mut self) {
-        let session = &self.state.projection;
-        self.drafts.follow(|chat| draft_in(session, chat));
+        let mut drafts = mem::take(&mut self.drafts);
+        let session = self.saved();
+        drafts.follow(|chat| draft_in(session, chat));
+        self.drafts = drafts;
     }
 
     /// What this client wrote last may have got lost with the connection, unless
@@ -321,8 +322,9 @@ impl App {
         for chat in self.parked_inputs.keys().copied().collect::<Vec<_>>() {
             self.keep_draft_of(chat);
         }
-        self.refresh_session_projection();
-        let session = &self.state.projection;
+        // Another client may have written one meanwhile.
+        self.hear_saved();
+        let session = self.saved();
         let is_replaced = |chat| self.drafts.is_replaced(chat, draft_in(session, chat));
         told.extend(self.parked_after(REPLACED, |chat, _| is_replaced(chat)));
         if is_replaced(self.loaded_chat) {
@@ -396,7 +398,7 @@ impl App {
                 self.notify(Notice::warn(maybe_sent(sent)));
             }
         }
-        let is_same_session = self.state.projection.id == old.state.projection.id;
+        let is_same_session = self.state.id == old.state.id;
         if is_same_session {
             self.take_over_parked(old);
         }
@@ -406,7 +408,7 @@ impl App {
         self.image_paste_rx.append(&mut old.image_paste_rx);
         let typed = old.input_box.typed();
         let is_cleared = typed.is_empty();
-        let has_seen = || self.state.projection.draft(None) == old.state.projection.draft(None);
+        let has_seen = || self.saved().draft(None) == old.saved().draft(None);
         let goes_along = match is_same_session {
             true => old.is_unsaved(old.loaded_chat, &typed) && (!is_cleared || has_seen()),
             false => !is_cleared,
@@ -445,7 +447,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::mem;
-    use std::sync::Arc;
 
     use makima_agent::journal::Draft;
     use makima_domain::id::AgentId;
@@ -456,6 +457,7 @@ mod tests {
 
     use super::super::outbox::test_support::FarEnd;
     use super::super::phase::Rewind;
+    use super::super::saved::saved_in;
     use super::super::tests::test_app;
     use super::*;
 
@@ -469,11 +471,11 @@ mod tests {
         let journal = app.journal().unwrap();
         let other = MakimaId::generate();
         journal.set_draft(other, None, Some(TRANSCRIPT.into()), None);
-        app.refresh_session_projection();
+        app.follow_saved();
         app.persist_input();
         assert!(app.leave_input().is_empty());
         let kept = journal.projection();
-        assert_eq!(kept.draft(None).map(Draft::text), Some(TRANSCRIPT));
+        assert_eq!(kept.draft(None).map(|draft| draft.text()), Some(TRANSCRIPT));
 
         app.input_box.set_input("mine".into());
         app.persist_input();
@@ -484,15 +486,15 @@ mod tests {
         app.doubt_draft();
         app.persist_input();
         let kept = journal.projection();
-        assert_eq!(kept.draft(None).map(Draft::text), Some("mine"));
+        assert_eq!(kept.draft(None).map(|draft| draft.text()), Some("mine"));
 
         // The other one goes on writing, and then the connection breaks.
-        app.refresh_session_projection();
+        app.follow_saved();
         journal.set_draft(other, None, Some("newer".into()), None);
         app.doubt_draft();
         app.persist_input();
         let kept = journal.projection();
-        assert_eq!(kept.draft(None).map(Draft::text), Some("newer"));
+        assert_eq!(kept.draft(None).map(|draft| draft.text()), Some("newer"));
     }
 
     fn screenshot(data: &str) -> ImageSource {
@@ -537,7 +539,7 @@ mod tests {
         let mut late = test_app();
         let journal = late.journal().unwrap();
         journal.set_draft(other, None, Some("found".into()), Some(vec![json!(mine)]));
-        late.refresh_session_projection();
+        late.follow_saved();
         late.restore_draft();
         journal.set_draft(other, None, Some("caption".into()), Some(theirs));
         late.input_box.set_input("found, and changed".into());
@@ -554,14 +556,14 @@ mod tests {
         app.input_box.set_input("mine".into());
         app.input_box.attach_image(screenshot("bWluZQ=="));
         app.persist_input();
-        app.refresh_session_projection();
+        app.follow_saved();
         journal.set_draft(MakimaId::generate(), None, Some(TRANSCRIPT.into()), None);
         app.redraw_session();
         app.persist_input();
         assert_eq!(app.input_box.buffer.value(), "mine");
         assert_eq!(app.input_box.pending_images().len(), 1);
         let kept = journal.projection();
-        assert_eq!(kept.draft(None).map(Draft::text), Some(TRANSCRIPT));
+        assert_eq!(kept.draft(None).map(|draft| draft.text()), Some(TRANSCRIPT));
     }
 
     /// It opened and is not on screen, and what was to take its tab did not come.
@@ -578,7 +580,7 @@ mod tests {
         assert!(app.leave_input().is_empty());
         assert_eq!(app.phase, Phase::Live);
         let kept = journal.projection();
-        assert_eq!(kept.draft(None).map(Draft::text), Some(TRANSCRIPT));
+        assert_eq!(kept.draft(None).map(|draft| draft.text()), Some(TRANSCRIPT));
 
         app.restore_resumed_session();
         assert_eq!(app.input_box.buffer.value(), TRANSCRIPT);
@@ -640,13 +642,13 @@ mod tests {
         let mut app = test_app();
         app.input_box.set_input("mine".into());
         app.persist_input();
-        app.refresh_session_projection();
+        app.follow_saved();
         let journal = app.journal().unwrap();
         journal.set_draft(MakimaId::generate(), None, Some(TRANSCRIPT.into()), None);
         let told = app.leave_input().join("\n");
         assert!(told.contains(REPLACED) && told.contains("mine"), "{told}");
         let kept = journal.projection();
-        assert_eq!(kept.draft(None).map(Draft::text), Some(TRANSCRIPT));
+        assert_eq!(kept.draft(None).map(|draft| draft.text()), Some(TRANSCRIPT));
     }
 
     /// The next session in the tab gets it all, also an image still being read.
@@ -657,7 +659,7 @@ mod tests {
         const TYPED: &str = "saved before, and more";
         let (mut old, mut next) = (test_app(), test_app());
         if !stays {
-            next.state.projection = old.session_projection();
+            next.state.id = old.state.id;
             next.input_box.set_input(SAVED.into());
         }
         old.input_box.set_input(TYPED.into());
@@ -685,7 +687,7 @@ mod tests {
         let journal = next.journal().unwrap();
         journal.set_draft(MakimaId::generate(), None, Some(draft.into()), None);
         next.restore_resumed_session();
-        Arc::make_mut(&mut next.state.projection).id = old.state.projection.id;
+        next.state.id = old.state.id;
         old.phase = Phase::WorkerLost { restarts: true };
         next.take_over_input(old);
         next.persist_input();
@@ -720,7 +722,7 @@ mod tests {
         let mut old = test_app();
         old.input_box.set_input("mine".into());
         old.persist_input();
-        old.refresh_session_projection();
+        old.follow_saved();
 
         let next = restart(&mut old, TRANSCRIPT);
 
@@ -739,7 +741,7 @@ mod tests {
         assert_eq!(next.input_box.buffer.value(), TRANSCRIPT);
         assert!(old.leave_input().is_empty());
         let kept = old.journal().unwrap().projection();
-        assert_eq!(kept.draft(None).map(Draft::text), Some("mine"));
+        assert_eq!(kept.draft(None).map(|draft| draft.text()), Some("mine"));
     }
 
     /// The worker is lost, or the tab goes while it is stuck.
@@ -800,9 +802,9 @@ mod tests {
         old.swap_input(child);
         old.input_box.attach_image(screenshot("bWluZQ=="));
         old.swap_input(None);
-        old.refresh_session_projection();
+        old.follow_saved();
         next.persist_input();
-        Arc::make_mut(&mut next.state.projection).id = old.state.projection.id;
+        next.state.id = old.state.id;
         old.phase = Phase::WorkerLost { restarts: true };
         next.take_over_input(&mut old);
 
@@ -936,7 +938,8 @@ mod tests {
         }
 
         fn draft(&self, chat: Option<AgentId>) -> Submission {
-            found_draft(&self.app.journal().unwrap().projection(), chat)
+            let kept = self.app.journal().unwrap().projection();
+            found_draft((&saved_in(&kept)).into(), chat)
         }
 
         /// Of the main chat and the child.
@@ -950,10 +953,10 @@ mod tests {
                 if chat == self.app.loaded_chat {
                     return self.app.input_box.typed();
                 }
-                self.app.parked_inputs.get(&chat).map_or_else(
-                    || found_draft(&self.app.state.projection, chat),
-                    ParkedInput::typed,
-                )
+                self.app
+                    .parked_inputs
+                    .get(&chat)
+                    .map_or_else(|| found_draft(self.app.saved(), chat), ParkedInput::typed)
             });
             both(typed)
         }
@@ -1061,7 +1064,7 @@ mod tests {
             });
             self.reading.retain(|(read, _)| !read.is_disconnected());
             if !self.is_cut {
-                self.app.refresh_session_projection();
+                self.app.follow_saved();
             }
         }
 
@@ -1244,7 +1247,7 @@ mod tests {
             let mut old = self.goes_on_as(next);
             self.write_both(MakimaId::generate, &found);
             self.app.restore_resumed_session();
-            Arc::make_mut(&mut self.app.state.projection).id = old.state.projection.id;
+            self.app.state.id = old.state.id;
             old.phase = Phase::WorkerLost { restarts: true };
             self.app.take_over_input(&mut old);
             self.remember_notices(&old);

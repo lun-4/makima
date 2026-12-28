@@ -434,7 +434,7 @@ fn what_an_output_hook_takes_out_is_gone_everywhere() {
         for text in ["password [gone]", "said [gone]"] {
             assert!(shown.contains(text), "no {text:?} in {shown}");
         }
-        let saved = &event_loop.sessions[0].app.state.projection.calls;
+        let saved = &event_loop.sessions[0].app.typed_journal().calls;
         assert_eq!(saved.len(), 4);
         for (id, call) in saved.iter() {
             let output = serde_json::to_string(call.output().unwrap()).unwrap();
@@ -444,7 +444,7 @@ fn what_an_output_hook_takes_out_is_gone_everywhere() {
     let harness = plugins.run(harness, session, |event_loop| {
         plugins.prompt(event_loop);
         plugins.settle(event_loop);
-        event_loop.sessions[0].app.refresh_session_projection();
+        event_loop.sessions[0].app.hear_saved();
         check(event_loop);
     });
     let session = AppSession::load(id, &harness.ctx().storage).unwrap();
@@ -492,8 +492,8 @@ fn what_an_output_hook_leaves_after_esc_is_on_the_screen() {
             event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Esc)));
         }
         plugins.settle(event_loop);
-        event_loop.sessions[0].app.refresh_session_projection();
-        let saved = &event_loop.sessions[0].app.state.projection.calls;
+        event_loop.sessions[0].app.hear_saved();
+        let saved = &event_loop.sessions[0].app.typed_journal().calls;
         let (_, call) = saved.iter().next().unwrap();
         let left = format!("doze failed {}\n", call.output().unwrap().as_text());
         assert_eq!(outline(&event_loop.sessions[0].app.chats[0]), left);

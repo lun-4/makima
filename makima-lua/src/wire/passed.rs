@@ -3,6 +3,8 @@
 //! of the worker share.
 
 use makima_agent::AgentEvent;
+#[cfg(test)]
+use makima_agent::journal::JournalMessage;
 use makima_protocol::acp::SESSION_REQUEST_PERMISSION;
 use makima_protocol::command::CompletionUpdate;
 use makima_protocol::event::SessionEventParams;
@@ -14,6 +16,8 @@ use makima_protocol::method::{
 };
 use makima_protocol::rpc::RequestId;
 use makima_protocol::tool::ToolBufUpdate;
+#[cfg(test)]
+use serde_json::Value;
 
 use super::session_call::CommandEvent;
 use super::state_reader::StateNews;
@@ -54,6 +58,10 @@ pub enum Passed {
     /// What the root agent did besides. Nobody follows that but tests of the worker.
     #[cfg(test)]
     Root,
+    /// What the next line says of the journal, or the answer to who asked for it. Nobody reads it typed but
+    /// tests of the worker.
+    #[cfg(test)]
+    Journal(Box<JournalMessage<Value, Value>>),
     /// What the next line says of the state that a [`StateReader`](super::StateReader) keeps.
     State(Box<StateNews>),
     /// A body that a plugin drew again, for this client alone. See

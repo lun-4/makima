@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 
 use makima_agent::AgentId;
-use makima_agent::actor::HistoryChange;
 use makima_lua::plan_approval::APPROVAL_CHANGED;
 use makima_lua::{Approved, Implementation, PlanContent, WORKER_GONE};
-use makima_providers::{Message, ModelSelectionPatch};
+use makima_providers::ModelSelectionPatch;
 
 use super::{EventLoop, InternalEvent, SessionRuntime};
 use crate::app::outbox::LOST_MEANWHILE;
@@ -116,17 +115,9 @@ impl SessionRuntime {
             model,
         } = started;
         let target = pending.target;
-        self.app.refresh_session_projection();
-        if pending.clear_context
-            && let Some(history) = self.app.state.projection.histories.get(&target)
-        {
-            let change = HistoryChange {
-                agent_id: target,
-                epoch: history.epoch,
-                messages: history.messages.clone(),
-                draft: Message::user(String::new()),
-            };
-            self.app.apply_history_change(change);
+        self.app.follow_saved();
+        if pending.clear_context {
+            self.app.has_new_history(target);
         }
         if target == self.handles.root {
             self.follow_config();

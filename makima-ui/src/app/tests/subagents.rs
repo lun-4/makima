@@ -12,7 +12,7 @@ fn main_chat_post_ignores_the_stale_run_filter() {
     let mut app = test_app();
     app.update(post_msg(None));
     assert_last_is_post(&app.chats[0]);
-    assert!(app.session_projection().posts.as_slice().is_empty());
+    assert!(app.typed_journal().posts.as_slice().is_empty());
 }
 
 #[test_case(false, false, false, false ; "live_link")]
@@ -52,8 +52,8 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
     };
     if restored {
         let journal = app.journal().unwrap();
-        journal.record_post(app.session_projection().root_agent_id().unwrap(), post);
-        app.refresh_session_projection();
+        journal.record_post(app.typed_journal().root_agent_id().unwrap(), post);
+        app.follow_saved();
         app.reset_ui_chrome();
         app.restore_display();
     } else {
@@ -180,7 +180,7 @@ fn subagent_post_lands_in_the_child_chat() {
     let chat_idx = app.chat_index[TASK_ID];
     assert_ne!(chat_idx, 0);
     assert_last_is_post(&app.chats[chat_idx]);
-    assert!(app.session_projection().posts.as_slice().is_empty());
+    assert!(app.typed_journal().posts.as_slice().is_empty());
 }
 
 /// The agent reads the result between two answers.
@@ -1003,14 +1003,10 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     let ended = app.chats[0].messages().last().unwrap().tool_output.clone();
     assert!(ended.unwrap().as_text().contains(MISSING_TOOL_COMPLETION));
     assert_eq!(
-        app.session_projection()
-            .root_history()
-            .unwrap()
-            .messages
-            .len(),
+        app.typed_journal().root_history().unwrap().messages.len(),
         2
     );
-    assert!(app.session_projection().calls.is_empty());
+    assert!(app.typed_journal().calls.is_empty());
     assert_eq!(app.chat_index.get("task1"), Some(&1));
 }
 
@@ -1644,7 +1640,7 @@ fn history_change_does_not_rewrite_stored_child_history(child: bool) {
         app.chats[usize::from(child)].last_message_text(),
         REPLACEMENT
     );
-    let projection = app.session_projection();
+    let projection = app.typed_journal();
     let stored = projection.histories.get(&child_id).unwrap();
     assert_eq!(stored.epoch, original.epoch);
     assert_eq!(stored.ids, original.ids);

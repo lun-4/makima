@@ -168,7 +168,7 @@ impl SessionRuntime {
             .projected_config
             .replace(config)
             .map_or_else(|| self.app.seed_mode(), |projected| projected.mode.clone());
-        self.app.refresh_session_projection();
+        self.app.follow_saved();
         self.app.project_root_mode(&previous, &mode);
         self.settle_plan_approval();
         true

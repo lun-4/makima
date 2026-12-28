@@ -27,6 +27,7 @@ use super::SessionRuntime;
 #[cfg(test)]
 use super::tests::WorkerFixture;
 
+const UNREAD_ERR: &str = "a record of the session could not be read";
 const NO_CONFIG_ERR: &str = "the worker did not describe the session it opened";
 
 /// What a tab is made with: its worker, and what that read for its tabs.
@@ -203,12 +204,16 @@ impl TabCtx {
             lease: _,
         } = opened;
         let outbox = Outbox::of(&client);
-        let projection = outbox.projection()?;
+        let saved = outbox.saved();
+        if saved.is_unread() {
+            return Err(eyre!(UNREAD_ERR));
+        }
         let config = outbox.config(root).ok_or_else(|| eyre!(NO_CONFIG_ERR))?;
         let mut app = App::prepare(
             config,
             &self.config,
-            projection,
+            session_id,
+            saved,
             plan_missing,
             self.mcp_reader.clone(),
             self.keymap_reader.clone(),
@@ -230,8 +235,8 @@ impl TabCtx {
             #[cfg(test)]
             live: LiveSession::of(self.host(), session_id),
         };
-        let resumed = !app.is_blank();
         handles.apply_to_app(&mut app, outbox);
+        let resumed = !app.is_blank();
         Ok(SessionRuntime::new(
             session_id,
             self.clone(),
