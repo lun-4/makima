@@ -190,7 +190,14 @@ impl Talk {
     /// In front of the last prompt with this text, or behind everything if that is still to come.
     pub fn push_own_before(&mut self, prompt: &str, message: DisplayMessage) {
         let is_it = |item: &Item| matches!(item, Item::User { text, .. } if text == prompt);
-        let Some(place) = self.items.iter().rposition(is_it) else {
+        let place = self.items.iter().rposition(is_it);
+        // The same plan may have been implemented before.
+        let is_free = |place: &usize| {
+            let before = Some(self.first + place);
+            let has_plan = |row: &OwnRow| row.before == before && row.message.plan_path.is_some();
+            !self.own.iter().any(has_plan)
+        };
+        let Some(place) = place.filter(is_free) else {
             return self.push_own(message);
         };
         let before = self.first + place;
@@ -334,12 +341,12 @@ impl Talk {
         let kept = total.saturating_sub(self.first);
         if kept < self.items.len() {
             self.items.truncate(kept);
-            self.known = total;
-            if total == 0 {
-                self.own.iter_mut().for_each(|row| row.before = None);
+            // Without any it begins anew, and rows of the holder find their places again.
+            if total > 0 {
+                self.known = total;
+                self.own
+                    .retain(|row| row.before.is_none_or(|it| it <= total));
             }
-            self.own
-                .retain(|row| row.before.is_none_or(|it| it <= total));
             self.lay(kept, Vec::new());
         }
     }
@@ -808,6 +815,10 @@ mod tests {
         talk
     }
 
+    fn prompt(text: &str) -> DisplayMessage {
+        DisplayMessage::new(DisplayRole::User, text.to_owned())
+    }
+
     fn thinks(text: &str) -> Item {
         Item::Thinking {
             text: text.to_owned(),
@@ -853,6 +864,32 @@ mod tests {
         talk.live(&writes("", "and then", false));
         talk.show(3, 2, vec![thinks("and then")]);
         assert!(is_folded(&talk, 2));
+    }
+
+    /// The second prompt with it is not here yet.
+    #[test]
+    fn a_plan_that_is_implemented_twice_is_in_front_of_each_prompt() {
+        let mut talk = talk();
+        let plan = || DisplayMessage::plan("plan".to_owned(), "path".to_owned());
+        talk.show(13, 12, vec![user("do it")]);
+        talk.push_own_before("do it", plan());
+        talk.push_own_before("do it", plan());
+        talk.show(14, 13, vec![user("do it")]);
+        assert_eq!(texts(&talk)[2..], ["plan", "do it", "plan", "do it"]);
+    }
+
+    /// As when a record did not fit. Nobody else knows these rows.
+    #[test]
+    fn rows_of_the_holder_are_where_they_were_when_everything_comes_again() {
+        let mut talk = talk();
+        let rows = || vec![user("a"), user("b"), user("c")];
+        talk.clear();
+        talk.show(1, 0, vec![user("a")]);
+        talk.push_own(prompt("note"));
+        talk.show(3, 0, rows());
+        talk.show(0, 0, Vec::new());
+        talk.show(3, 0, rows());
+        assert_eq!(texts(&talk), ["a", "note", "b", "c"]);
     }
 
     #[test]
