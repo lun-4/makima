@@ -574,11 +574,6 @@ pub(super) fn pump_until(
             event_loop.render_in(event_loop.focused, UiAction::WorkerNotice(notice));
         }
         follow_store(event_loop);
-        for index in 0..event_loop.sessions.len() {
-            while let Some(news) = event_loop.sessions[index].handles.events.try_next() {
-                let _ = event_loop.handle_wake(Wake::session(index, news)).unwrap();
-            }
-        }
         let _ = event_loop.tick();
         drop(ui);
         if done(event_loop) {
@@ -944,9 +939,6 @@ pub(super) fn show_command_news(event_loop: &mut EventLoop<'_>, idx: usize) {
 fn pump_command(event_loop: &mut EventLoop<'_>, idx: usize) -> Option<CommandEvent> {
     while let Ok(event) = event_loop.internal_rx.try_recv() {
         event_loop.handle_internal(event);
-    }
-    while let Some(news) = event_loop.sessions[idx].handles.events.try_next() {
-        let _ = event_loop.handle_wake(Wake::session(idx, news)).unwrap();
     }
     next_told(event_loop, idx)
 }

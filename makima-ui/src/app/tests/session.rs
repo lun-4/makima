@@ -603,7 +603,7 @@ fn restore_snapshots_update_only_the_chat_with_the_tool_row() {
             agent: None,
         },
     ] {
-        app.update(agent_msg_with_run_id(event, RESTORE_PRESENTATION));
+        app.show_drawn(event);
     }
 
     let child = app.chats[1].message_at(0).unwrap();

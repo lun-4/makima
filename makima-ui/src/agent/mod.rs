@@ -8,7 +8,7 @@ pub(crate) mod shared_queue;
 use makima_agent::AgentId;
 use makima_lua::SessionClient;
 
-use crate::app::{App, RESTORE_PRESENTATION};
+use crate::app::App;
 
 #[cfg(test)]
 use self::live::LiveSession;
@@ -30,7 +30,7 @@ impl RuntimeChannels {
         app.agent_chat_index.insert(root, 0);
         app.session_client = Some(self.events.clone());
         app.connect_session(self.events.clone(), root);
-        let bodies = self.events.body_sink(root, RESTORE_PRESENTATION);
+        let bodies = self.events.body_sink();
         app.body_sink = Some(bodies.clone());
         for chat in &mut app.chats {
             chat.set_body_sink(Some(bodies.clone()));

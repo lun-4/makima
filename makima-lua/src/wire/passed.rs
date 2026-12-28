@@ -2,6 +2,7 @@
 //! the agents ask and the conversations by them, with requests of its own over the connection that all sessions
 //! of the worker share.
 
+use makima_agent::AgentEvent;
 use makima_protocol::acp::SESSION_REQUEST_PERMISSION;
 use makima_protocol::command::CompletionUpdate;
 use makima_protocol::event::SessionEventParams;
@@ -47,6 +48,9 @@ pub enum Passed {
     /// What a running call draws now. The same reader takes it.
     Buffer(Box<ToolBufUpdate>),
     Command(CommandEvent),
+    /// A body that a plugin drew again, for this client alone. See
+    /// [`SessionClient::body_sink`](super::SessionClient::body_sink).
+    Drawn(Box<AgentEvent>),
     /// Of a login that this client [started](super::SessionCalls::start_login).
     Login(LoginNewsParams),
     /// For something that this client [completes](super::SessionCalls::complete).

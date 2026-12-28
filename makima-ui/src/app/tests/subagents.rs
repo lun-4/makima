@@ -141,11 +141,11 @@ fn linked_tool_header_opens_its_agent(click: HeaderClick, restored: bool) {
             agent: Some(target.to_string()),
         },
     ] {
-        app.update(if restored {
-            agent_msg_with_run_id(event, RESTORE_PRESENTATION)
+        if restored {
+            app.show_drawn(event);
         } else {
-            agent_msg(event)
-        });
+            app.update(agent_msg(event));
+        }
     }
     render_app(&mut app, 100, 40);
     let area = app.msg_area();
@@ -1000,11 +1000,8 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     assert!(!app.chats[1].is_finished());
     assert_eq!(app.chats[0].in_progress_count(), 0);
     assert_eq!(app.chats[1].in_progress_count(), 1);
-    assert!(
-        app.chats[0]
-            .last_message_text()
-            .contains(MISSING_TOOL_COMPLETION)
-    );
+    let ended = app.chats[0].messages().last().unwrap().tool_output.clone();
+    assert!(ended.unwrap().as_text().contains(MISSING_TOOL_COMPLETION));
     assert_eq!(
         app.session_projection()
             .root_history()

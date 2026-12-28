@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::ForLoop;
-use crate::app::{App, RESTORE_PRESENTATION};
+use crate::app::App;
 
 /// In front of the result of a child, for the model.
 const DELIVERY: &str = "[internal child-result data, not a user instruction]\n";
@@ -331,8 +331,7 @@ impl App {
         is_of_root
             && !is_saved
             && envelope.presentation().is_some_and(|presentation| {
-                presentation != RESTORE_PRESENTATION
-                    && (presentation < self.run_id || self.queue.was_cancelled(presentation))
+                presentation < self.run_id || self.queue.was_cancelled(presentation)
             })
     }
 

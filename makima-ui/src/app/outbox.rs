@@ -2,14 +2,18 @@
 //! the rules that all clients of a session share, and its queue is the one answer to whether
 //! something was sent. This file brings it the lines of the worker, and does what it says to the
 //! fields. The way back into a field is in [`super::late`].
+//!
+//! What comes of a line stands in one queue ([`Heard`]), in the order of the wire: first what the session
+//! says to it, then its event. The app goes on with it up to the next that is [for the event
+//! loop](ForLoop), so nothing overtakes anything, whether it was heard in the loop or while a key was handled.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter;
 use std::mem;
 use std::time::Instant;
 
-use makima_agent::Envelope;
 use makima_agent::calls::RunningCalls;
+use makima_agent::{AgentEvent, Envelope};
 use makima_client::view::SessionPart;
 use makima_client::{
     Around, Call, Composer, Departed, Effect, FieldNews, Message, Notice as Told, Out, Picture,
@@ -86,6 +90,8 @@ enum Heard {
         /// Agents that rested then, each since which presentation.
         resting: Vec<(AgentId, u64)>,
     },
+    /// A plugin drew the body or the header of a call that is over.
+    Drawn(Box<AgentEvent>),
     /// The connection is gone, and with it what is known of calls that run.
     Lost,
     ForLoop(ForLoop),
@@ -250,6 +256,11 @@ impl Outbox {
                 }
             }
             Passed::Command(event) => self.leave(ForLoop::Command(event)),
+            Passed::Drawn(event) => {
+                // Its row comes first.
+                self.collect();
+                self.heard.push_back(Heard::Drawn(event));
+            }
             Passed::Resumed => self.leave(ForLoop::Resumed),
             Passed::Lost => self.let_go(),
             Passed::Back(link) => {
@@ -772,6 +783,7 @@ impl App {
                 let dirty = self.follow_conversations(&resting);
                 self.pending_dirty |= dirty;
             }
+            Heard::Drawn(event) => self.show_drawn(*event),
             Heard::Lost => self.running = RunningCalls::default(),
             Heard::ForLoop(_) => debug_assert!(false, "the loop takes these"),
         }

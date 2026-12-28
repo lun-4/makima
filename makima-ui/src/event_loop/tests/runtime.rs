@@ -506,13 +506,10 @@ fn replacement_restore_effects_activate_once_after_publication() {
             assert!(runtime.app.is_shown());
             assert!(runtime.app.chats[0].has_tool(TOOL_ID));
             while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
-                let restored = matches!(&wake, Wake::Agent(0, event)
-                        if matches!(&event.event, AgentEvent::ToolHeaderSnapshot { call, .. } if call.id == TOOL_ID));
                 let _ = event_loop.handle_wake(wake).unwrap();
-                if restored {
-                    break;
-                }
             }
+            // The next turn goes on with what was heard while the tab waited for an answer.
+            let _ = event_loop.tick();
             let tool = event_loop.sessions[0].app.chats[0].message_at(0).unwrap();
             assert_eq!(tool.render_header.as_ref(), Some(&header));
         },

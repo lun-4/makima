@@ -773,7 +773,6 @@ fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
             .handles
             .events
             .replace_actor_events_for_test(actor_rx);
-        while runtime.handles.events.try_next().is_some() {}
         while runtime.app.hear_lines() {}
         while runtime.handles.events.take_changed() {}
         let (_, root) = runtime.handles.manager_and_root();

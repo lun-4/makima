@@ -1,10 +1,10 @@
 //! The calls that a call made, as rows of their own under it.
 
-use makima_agent::calls::CallRef;
 use super::*;
 use crate::call_rows::{CallRows, ToolUse};
 use crate::components::messages::rows::INDENT;
 use crate::components::tool_display::status_style;
+use makima_agent::calls::CallRef;
 use makima_domain::calls::ChildCalls;
 use makima_lua::test_support::{RequestProbe, probed_port};
 use makima_storage::calls::{CallEnd, CallOp, CallStart, SavedCalls};

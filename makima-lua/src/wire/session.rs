@@ -28,8 +28,8 @@ use makima_agent::manager::AgentIncarnation;
 use makima_agent::memory::release_after_load;
 use makima_agent::session::{SessionEvent as PumpEvent, SessionSubscription};
 use makima_agent::{
-    ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, AgentRef, Envelope, ImageSource,
-    SharedBuf, SnapshotLine, SubagentInfo,
+    ActorWorkIdentity, AgentEvent, AgentId, AgentRef, Envelope, ImageSource, SharedBuf,
+    SnapshotLine, SubagentInfo,
 };
 use makima_commands::CommandError;
 use makima_domain::LockExt;
@@ -1526,8 +1526,8 @@ struct ClientEnd {
 /// What a client hands out one by one.
 struct Inbound {
     events: flume::Receiver<SessionNews>,
-    /// Weak, so that the events still end with the worker.
-    bodies: flume::WeakSender<SessionNews>,
+    /// Weak, so that the lines still end with the worker.
+    bodies: flume::WeakSender<Passed>,
     #[cfg(test)]
     shell: flume::Receiver<ShellNewsParams>,
     lines: flume::Receiver<Passed>,
@@ -1664,7 +1664,7 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
     };
     let inbound = Inbound {
         events,
-        bodies: receiver.events.downgrade(),
+        bodies: receiver.lines.downgrade(),
         #[cfg(test)]
         shell,
         lines,
@@ -1850,23 +1850,13 @@ impl SessionClient {
         .await;
     }
 
-    /// Puts finished tool bodies among this session's events, as work of the
-    /// root in {presentation}.
-    pub fn body_sink(&self, root: AgentId, presentation: u64) -> BodySink {
-        let events = self.0.inbound.bodies.clone();
+    /// Puts finished tool bodies among the lines of this session.
+    pub fn body_sink(&self) -> BodySink {
+        let lines = self.0.inbound.bodies.clone();
         BodySink::new(move |event| {
-            let Some(events) = events.upgrade() else {
-                return;
-            };
-            let _ = events.send(SessionNews::Agent(Box::new(Envelope {
-                event,
-                subagent: None,
-                identity: Some(ActorWorkIdentity::new(
-                    root,
-                    ActorWorkKind::Control { operation_id: 0 },
-                    presentation,
-                )),
-            })));
+            if let Some(lines) = lines.upgrade() {
+                let _ = lines.send(Passed::Drawn(Box::new(event)));
+            }
         })
     }
 

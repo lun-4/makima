@@ -160,11 +160,6 @@ const ANSWERED_BEFORE: &str = "before you, so your answer did not count";
 const RESTART_HINT: &str = "Press Enter to go on with the session here.";
 pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima ukai daemon` runs again. Without the daemon:";
 const FLASH_COPIED: &str = "Copied selection";
-/// Presentation reserved for re-bake replies. They belong to no agent run, so
-/// the staleness filter skips them outright.
-pub(crate) const RESTORE_PRESENTATION: u64 = u64::MAX;
-/// Presentation reserved for re-bake replies. It is not actor work, so it
-/// carries no work identity and bypasses the per-run staleness filter.
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 const ESC_HINT_KEY: &str = "esc_hint";
@@ -3090,40 +3085,34 @@ impl App {
         }
     }
 
-    fn handle_agent_event(&mut self, envelope: Envelope) -> Vec<Action> {
-        // Re-bake replies belong to no run and arrive on the restore channel,
-        // so they skip the staleness filter outright.
-        if envelope.presentation() == Some(RESTORE_PRESENTATION) {
-            let (id, snapshot, theme_gen, header_agent) = match envelope.event {
-                AgentEvent::ToolSnapshot {
-                    call,
-                    snapshot,
-                    theme_gen,
-                } => (call.id, snapshot, theme_gen, None),
-                AgentEvent::ToolHeaderSnapshot {
-                    call,
-                    snapshot,
-                    theme_gen,
-                    agent,
-                } => (call.id, snapshot, theme_gen, Some(agent)),
-                _ => return vec![],
-            };
-            let is_header = header_agent.is_some();
-            if let Some(chat) = self.chat_with_call(&id) {
-                match header_agent {
-                    Some(agent) => {
-                        chat.tool_header_snapshot(&id, snapshot, theme_gen, agent.as_deref())
-                    }
-                    None => chat.tool_snapshot(&id, snapshot, theme_gen),
-                }
-            } else {
-                tracing::warn!(
-                    tool_id = %id,
-                    is_header, "snapshot dropped: no tool message with this id"
-                );
-            }
-            return vec![];
+    /// What a plugin drew for a call that is over. Its id says in which chat.
+    pub(crate) fn show_drawn(&mut self, event: AgentEvent) {
+        let (id, snapshot, theme_gen, header_agent) = match event {
+            AgentEvent::ToolSnapshot {
+                call,
+                snapshot,
+                theme_gen,
+            } => (call.id, snapshot, theme_gen, None),
+            AgentEvent::ToolHeaderSnapshot {
+                call,
+                snapshot,
+                theme_gen,
+                agent,
+            } => (call.id, snapshot, theme_gen, Some(agent)),
+            _ => return,
+        };
+        let Some(chat) = self.chat_with_call(&id) else {
+            tracing::warn!(tool_id = %id, "snapshot dropped: no tool message with this id");
+            return;
+        };
+        match header_agent {
+            Some(agent) => chat.tool_header_snapshot(&id, snapshot, theme_gen, agent.as_deref()),
+            None => chat.tool_snapshot(&id, snapshot, theme_gen),
         }
+        self.pending_dirty |= Dirty::YES;
+    }
+
+    fn handle_agent_event(&mut self, envelope: Envelope) -> Vec<Action> {
         let agent = envelope.subagent.as_ref().map(|subagent| subagent.agent_id);
         self.running.observe(agent, &envelope.event);
         // The body shows what a hook held back, so it goes from the screen even

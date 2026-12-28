@@ -649,10 +649,7 @@ impl<'t> EventLoop<'t> {
     fn handle_wake(&mut self, wake: Wake) -> Result<Dirty> {
         match &wake {
             Wake::Line(_, Passed::Buffer(_)) => {}
-            Wake::Agent(index, _)
-            | Wake::Line(index, _)
-            | Wake::Changed(index)
-            | Wake::Ui(index, _) => {
+            Wake::Line(index, _) | Wake::Changed(index) | Wake::Ui(index, _) => {
                 if let Some(runtime) = self.sessions.get_mut(*index) {
                     runtime.view_dirty = true;
                 }
@@ -664,7 +661,6 @@ impl<'t> EventLoop<'t> {
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(i, action) => self.render_in(i, action),
-            Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}
             Wake::Line(i, line) => {
