@@ -416,6 +416,14 @@ impl SegmentCache {
         start..end
     }
 
+    /// Message {owner} is laid out again once it is on screen.
+    pub fn mark_stale(&mut self, owner: usize) {
+        let rows = self.rows_of(owner);
+        for seg in &mut self.segments[rows] {
+            seg.stale = true;
+        }
+    }
+
     pub fn take(&mut self, rows: Range<usize>) -> Vec<Segment> {
         self.segments.drain(rows).collect()
     }

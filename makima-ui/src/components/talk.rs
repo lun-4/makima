@@ -376,6 +376,11 @@ impl Talk {
                     self.panel.replace_call(message_of(&item));
                     *known = item;
                 }
+                (new, old) if is_renamed(new, old) => {
+                    *known = item;
+                    let label = label_of(&self.items[place]);
+                    self.panel.set_label(self.place_of(place), label);
+                }
                 _ => {
                     // What is behind them stays as it is.
                     let end = self.items.len().min(place + 1 + items.len());
@@ -745,6 +750,31 @@ fn milestone_row(milestone: &Milestone) -> DisplayMessage {
     }
 }
 
+/// What stands in front of it instead of the usual, for whom a plugin named.
+fn label_of(item: &Item) -> Option<Arc<str>> {
+    match item {
+        Item::Agent { writer, .. } => writer.as_deref().map(chip_prefix),
+        Item::Thinking { writer, .. } => writer.as_deref().map(label_prefix),
+        _ => None,
+    }
+}
+
+/// Whether nothing is new but what whoever wrote it is called.
+fn is_renamed(new: &Item, old: &Item) -> bool {
+    match (new, old) {
+        (
+            Item::Agent { text, pictures, .. },
+            Item::Agent {
+                text: old_text,
+                pictures: old_pictures,
+                ..
+            },
+        ) => text == old_text && pictures == old_pictures,
+        (Item::Thinking { text, .. }, Item::Thinking { text: old_text, .. }) => text == old_text,
+        _ => false,
+    }
+}
+
 fn message_of(item: &Item) -> DisplayMessage {
     if let Item::Milestone(milestone) = item {
         return milestone_row(milestone);
@@ -765,8 +795,7 @@ fn message_of(item: &Item) -> DisplayMessage {
     };
     let mut message = DisplayMessage::new(role, text_of(item));
     match item {
-        Item::Agent { writer, .. } => message.label = writer.as_deref().map(chip_prefix),
-        Item::Thinking { writer, .. } => message.label = writer.as_deref().map(label_prefix),
+        Item::Agent { .. } | Item::Thinking { .. } => message.label = label_of(item),
         Item::Tool {
             call,
             name,
@@ -1292,6 +1321,38 @@ mod tests {
         );
         talk.show(total, at, items);
         assert!(talk.panel.messages[place].render_snapshot.is_some());
+    }
+
+    /// The name of a writer comes later than what it wrote, for each of its rows by itself.
+    #[test]
+    fn a_name_writes_no_row_again() {
+        const NAME: &str = "Mistress";
+        const ROWS: u32 = 50;
+        let says = |row: u32, writer: Option<&str>| Item::Agent {
+            text: format!("row {row}"),
+            writer: writer.map(str::to_owned),
+            pictures: 0,
+        };
+        let themes = Arc::new(InMemoryThemesProvider::bundled());
+        let mut talk = Talk::new(UiConfig::default(), themes);
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        let mut draw = |talk: &mut Talk| {
+            let area = Rect::new(0, 0, 60, 10);
+            let draw = |frame: &mut Frame| talk.draw(frame, area, false, false);
+            terminal.draw(draw).unwrap();
+            let cells = terminal.backend().buffer().content().iter();
+            cells.map(|cell| cell.symbol()).collect::<String>()
+        };
+        talk.show(ROWS, 0, (0..ROWS).map(|row| says(row, None)).collect());
+        assert!(!draw(&mut talk).contains(NAME));
+        let put = talk.panel.put;
+        for row in 0..ROWS {
+            talk.show(ROWS, row, vec![says(row, Some(NAME))]);
+        }
+        assert_eq!(talk.panel.put, put);
+        assert!(draw(&mut talk).contains(NAME));
+        talk.panel.scroll_to_top();
+        assert!(draw(&mut talk).contains(NAME));
     }
 
     /// Such as a batch, whose calls the makima TUI draws as rows of their own.

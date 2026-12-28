@@ -169,6 +169,9 @@ pub struct MessagesPanel {
     /// The calls whose bodies were asked for, whether anybody was there or not.
     #[cfg(test)]
     pub asked_bodies: RefCell<Vec<String>>,
+    /// How many messages were put into the panel, those that it had before included.
+    #[cfg(test)]
+    pub put: usize,
 }
 
 /// A structured output like a diff is drawn here with full fidelity, and a plugin would replace it
@@ -247,6 +250,8 @@ impl MessagesPanel {
             prompt_progress: None,
             #[cfg(test)]
             asked_bodies: RefCell::default(),
+            #[cfg(test)]
+            put: 0,
         }
     }
 
@@ -261,6 +266,10 @@ impl MessagesPanel {
     pub fn push(&mut self, mut msg: DisplayMessage) {
         if matches!(msg.role, DisplayRole::Thinking) {
             msg.thinking_collapsed = self.default_thinking_collapsed;
+        }
+        #[cfg(test)]
+        {
+            self.put += 1;
         }
         self.messages.push(msg);
     }
@@ -323,6 +332,14 @@ impl MessagesPanel {
         if let Some(msg) = self.messages.get_mut(index) {
             msg.thinking_collapsed = is_folded;
             self.redraw(&RowName::Message(index));
+        }
+    }
+
+    /// Whoever wrote the message at {index} is called this now.
+    pub fn set_label(&mut self, index: usize, label: Option<Arc<str>>) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.label = label;
+            self.cache.mark_stale(index);
         }
     }
 
