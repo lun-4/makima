@@ -306,17 +306,62 @@ impl MessagesPanel {
     /// unfolded stays so, and calls that are among them keep their bodies.
     pub fn rewrite(&mut self, from: usize, msgs: Vec<DisplayMessage>) {
         let mut before = HashMap::new();
+        let mut changed = Vec::new();
         if from < self.messages.len() {
-            let replaced = self.messages.split_off(from).into_iter();
-            before.extend(replaced.filter_map(|msg| Some((msg.role.tool_id()?.to_owned(), msg))));
+            for msg in self.messages.split_off(from) {
+                match msg.role.tool_id().map(str::to_owned) {
+                    Some(id) => drop(before.insert(id, msg)),
+                    None if self.is_changed(&msg) => changed.push(msg),
+                    None => {}
+                }
+            }
             self.cache.clear();
         }
         for mut msg in msgs {
             if let Some(known) = msg.role.tool_id().and_then(|id| before.remove(id)) {
                 keep_drawn(known, &mut msg);
             }
+            let is_it = |it: &DisplayMessage| it.role == msg.role && it.text == msg.text;
+            let known = changed.iter().position(is_it).map(|at| changed.remove(at));
+            if let Some(known) = &known {
+                msg.annotation = msg.annotation.take().or(known.annotation.clone());
+                msg.result_expanded = known.result_expanded;
+            }
             self.push(msg);
+            if let Some(known) = known.filter(|it| it.role == DisplayRole::Thinking) {
+                self.fold_thought(self.messages.len() - 1, known.thinking_collapsed);
+            }
         }
+    }
+
+    /// Whether the user opened or closed it, or somebody noted something beside it. No conversation has
+    /// that.
+    fn is_changed(&self, msg: &DisplayMessage) -> bool {
+        match msg.role {
+            DisplayRole::Thinking => msg.thinking_collapsed != self.default_thinking_collapsed,
+            DisplayRole::User => msg.annotation.is_some(),
+            _ => msg.result_expanded,
+        }
+    }
+
+    pub fn fold_thought(&mut self, index: usize, is_folded: bool) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.thinking_collapsed = is_folded;
+            self.redraw(&RowName::Message(index));
+        }
+    }
+
+    /// As a click on it does.
+    #[cfg(test)]
+    pub fn open_written_thought(&mut self) {
+        self.thinking_collapsed = false;
+    }
+
+    /// Whether the thought that is written is folded, if the user changed that. The next one is as usual.
+    pub fn take_thought_fold(&mut self) -> Option<bool> {
+        let usual = self.default_thinking_collapsed;
+        let is_folded = mem::replace(&mut self.thinking_collapsed, usual);
+        Some(is_folded).filter(|it| *it != usual && !self.streaming_thinking.is_empty())
     }
 
     /// The call as it stands now, with those that it made. What was drawn of them stays.

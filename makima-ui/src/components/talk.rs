@@ -85,6 +85,8 @@ pub struct Talk {
     /// Of pictures that nobody asked for yet: the item, and which of its pictures.
     wanted: Vec<(u32, u32)>,
     pictures: BTreeMap<u32, BTreeMap<u32, ImageSource>>,
+    /// Whether the thought is folded that was just written, if not as usual.
+    thought: Option<bool>,
     /// The names of calls that the model still writes.
     pub coming: Vec<String>,
     pub retry: Option<String>,
@@ -117,6 +119,7 @@ impl Talk {
             below: None,
             wanted: Vec::new(),
             pictures: BTreeMap::new(),
+            thought: None,
             coming: Vec::new(),
             retry: None,
             splash: None,
@@ -356,8 +359,16 @@ impl Talk {
             message
         });
         let messages = messages.collect();
+        let known = self.known;
         self.replace_early(from, &items);
         self.lay_from(start, from, messages);
+        let all = (from..).zip(&items);
+        let mut new = all.skip_while(|(index, _)| self.first + index < known);
+        if let Some((index, _)) = new.find(|(_, item)| matches!(item, Item::Thinking { .. }))
+            && let Some(is_folded) = self.panel.take_thought_fold().or(self.thought.take())
+        {
+            self.panel.fold_thought(self.place_of(index), is_folded);
+        }
         for (index, item) in items.iter().enumerate() {
             let at = (self.first + from + index) as u32;
             if let Item::User { pictures, .. } | Item::Agent { pictures, .. } = item {
@@ -389,6 +400,7 @@ impl Talk {
         }
         let panel = &mut self.panel;
         if live.is_anew {
+            self.thought = panel.take_thought_fold();
             panel.streaming_text.clear();
             panel.streaming_thinking.clear();
         }
@@ -794,6 +806,68 @@ mod tests {
         let mut talk = Talk::new(UiConfig::default(), themes);
         talk.show(12, 10, vec![user("ten"), call(ToolState::Running, "one")]);
         talk
+    }
+
+    fn thinks(text: &str) -> Item {
+        Item::Thinking {
+            text: text.to_owned(),
+            writer: None,
+        }
+    }
+
+    fn writes(text: &str, thinking: &str, is_anew: bool) -> Live {
+        Live {
+            is_anew,
+            text: text.to_owned(),
+            thinking: thinking.to_owned(),
+            writer: None,
+            coming: Vec::new(),
+            retry: None,
+        }
+    }
+
+    fn is_folded(talk: &Talk, index: usize) -> bool {
+        talk.panel.messages()[index].thinking_collapsed
+    }
+
+    #[test_case(true ; "its_row_comes_first")]
+    #[test_case(false ; "what_was_written_goes_first")]
+    fn a_thought_stays_open_once_it_is_done(row_first: bool) {
+        let config = UiConfig {
+            thinking_lines: 0,
+            ..UiConfig::default()
+        };
+        let mut talk = Talk::new(config, Arc::new(InMemoryThemesProvider::bundled()));
+        talk.show(1, 0, vec![user("go")]);
+        talk.live(&writes("", "why", false));
+        talk.panel.open_written_thought();
+        let row = |talk: &mut Talk| talk.show(2, 1, vec![thinks("why")]);
+        if row_first {
+            row(&mut talk);
+        }
+        talk.live(&writes("", "", true));
+        if !row_first {
+            row(&mut talk);
+        }
+        assert!(!is_folded(&talk, 1));
+        talk.live(&writes("", "and then", false));
+        talk.show(3, 2, vec![thinks("and then")]);
+        assert!(is_folded(&talk, 2));
+    }
+
+    #[test]
+    fn a_row_in_front_changes_nothing_that_the_user_opened() {
+        const NOTE: &str = "2 servers are not ready";
+        let mut talk = talk();
+        talk.show(14, 12, vec![user("go"), thinks("why")]);
+        talk.panel.annotate_last_user_message(NOTE.to_owned());
+        talk.panel.fold_thought(3, false);
+        talk.show(15, 10, vec![user("other"), user("one more")]);
+        let rows = vec![call(ToolState::Running, "one"), user("go"), thinks("why")];
+        talk.show(15, 12, rows);
+        let messages = talk.panel.messages();
+        assert_eq!(messages[3].annotation.as_deref(), Some(NOTE));
+        assert!(!is_folded(&talk, 4));
     }
 
     fn texts(talk: &Talk) -> Vec<&str> {
