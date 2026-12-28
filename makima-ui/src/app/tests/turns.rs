@@ -973,3 +973,26 @@ fn text_that_streamed_in_before_a_redraw_does_not_come_again() {
     let shown = shown.filter(|message| message.text.contains(BEGINNING));
     assert_eq!(shown.count(), 1);
 }
+
+const HALF: &str = "half an ans";
+
+fn writes_half() -> App {
+    let mut app = streaming_app();
+    app.update(agent_msg(AgentEvent::TextDelta { text: HALF.into() }));
+    app
+}
+
+#[test_case(cancel_app ; "stop")]
+#[test_case(error_app ; "failure")]
+fn nothing_is_processed_any_more_after_a(ends: fn(&mut App)) {
+    const PROCESSING: &str = "Processing";
+    let mut app = writes_half();
+    app.update(agent_msg(AgentEvent::PromptProgress {
+        processed: 40,
+        total: 100,
+        cache: 0,
+    }));
+    assert!(rendered(&mut app).contains(PROCESSING));
+    ends(&mut app);
+    assert!(!rendered(&mut app).contains(PROCESSING));
+}

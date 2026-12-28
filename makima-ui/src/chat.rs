@@ -290,6 +290,7 @@ impl Chat {
                 mcp_startup_notice, ..
             } => return ChatEventResult::QueueItemConsumed { mcp_startup_notice },
             AgentEvent::TurnOutcome(outcome) => {
+                panel.clear_prompt_progress();
                 return match outcome {
                     TurnOutcome::Completed { .. } | TurnOutcome::Cancelled { .. } => {
                         ChatEventResult::Done
@@ -300,7 +301,10 @@ impl Chat {
                 };
             }
             AgentEvent::ControlComplete { .. } => return ChatEventResult::ControlComplete,
-            AgentEvent::ControlError { message } => return ChatEventResult::Error(message),
+            AgentEvent::ControlError { message } => {
+                panel.clear_prompt_progress();
+                return ChatEventResult::Error(message);
+            }
             AgentEvent::Retry { .. } => unreachable!("handled before handle_event"),
             // The session or the app has these.
             AgentEvent::ThinkingDelta { .. }
@@ -521,6 +525,7 @@ impl Chat {
     }
 
     pub fn cancel_in_progress(&mut self) {
+        self.talk.panel.clear_prompt_progress();
         self.talk.panel.cancel_in_progress();
     }
 
@@ -554,6 +559,7 @@ impl Chat {
     }
 
     pub fn finish(&mut self) {
+        self.talk.panel.clear_prompt_progress();
         self.finished = true;
     }
 
