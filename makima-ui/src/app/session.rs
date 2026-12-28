@@ -586,6 +586,37 @@ mod tests {
         assert_eq!(tool.tool_output.as_deref().unwrap().as_text(), OUTPUT);
     }
 
+    /// Its tool can draw it again when the session is opened once more.
+    #[test]
+    fn a_call_from_before_a_compaction_has_its_input() {
+        const CALL: &str = "before";
+        let input = serde_json::json!({ "command": "ls" });
+        let mut app = super::super::tests::test_app();
+        let worker = app.far_end();
+        let agent = app.agent_in(None);
+        let said = |role: &str, block: serde_json::Value| serde_json::json!({ "t": "msg", "id": role, "agent": agent, "d": { "role": role, "content": [block] } });
+        let call =
+            serde_json::json!({ "type": "tool_use", "id": CALL, "name": "bash", "input": input });
+        let result =
+            serde_json::json!({ "type": "tool_result", "tool_use_id": CALL, "content": "out" });
+        let summary = serde_json::json!({ "role": "assistant", "content": [] });
+        let compaction = serde_json::json!({ "t": "compaction", "agent": agent, "ids": ["summary"], "messages": [summary] });
+        for record in [
+            serde_json::json!({ "t": "agent", "d": { "id": agent } }),
+            said("assistant", call),
+            said("user", result),
+            compaction,
+        ] {
+            worker.records(&record);
+        }
+        app.follow_lines();
+        app.restore_display();
+        let mut rows = (0..).map_while(|at| app.chats[0].message_at(at));
+        let is_it = |row: &&crate::components::DisplayMessage| matches!(&row.role, DisplayRole::Tool(role) if role.id == CALL);
+        let row = rows.find(is_it).unwrap();
+        assert_eq!(row.tool_raw_input.as_deref(), Some(&input));
+    }
+
     fn stored_config() -> StoredAgentConfig {
         StoredAgentConfig {
             cwd: "/tmp".into(),
