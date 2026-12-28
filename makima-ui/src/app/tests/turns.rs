@@ -1062,6 +1062,7 @@ fn a_tab_whose_worker_was_lost_in_a_turn_can_be_left() {
     let mut app = streaming_app();
     app.stand_in_stands(TurnStatus::Running, app.run_id);
     app.worker_lost();
+    assert!(!app.chat_streaming(0), "nothing spins any more");
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert!(
         matches!(actions[..], [Action::ManualExit]),
