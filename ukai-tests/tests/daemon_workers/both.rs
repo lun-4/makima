@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::super::rc::{ENTER, open_attached, until_turn};
 use super::super::terminal::Tui;
+use super::talks::looks_back;
 use super::tui::{BACK, TOO_EARLY, open};
 use super::*;
 
@@ -307,8 +308,7 @@ fn going_back_looks_the_same_on_both() {
     Both::write(&mut both.makima, SECOND);
     both.next_turn().finish("another answer");
     both.same("second", PROMPT, "another answer");
-    both.makima.type_keys(ESCAPE_TWICE);
-    both.makima.wait_for_text("Current context");
+    looks_back(&mut both.makima);
     both.makima.type_keys(ENTER);
     both.ukai.wait_for_frame("another answer", false);
     both.makima.wait_for_frame("another answer", false);

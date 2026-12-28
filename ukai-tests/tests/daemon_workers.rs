@@ -69,6 +69,8 @@ const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
 const LOG_FILE: &str = "makima.log";
 const YOLO: &str = "makima.setup({ always_yolo = true })";
 const BROKEN_INIT: &str = "error('init is broken')";
+/// A comment, in the format that answers are streamed in.
+const NO_TEXT: &str = ": nothing new\n\n";
 const PERMISSION: &str = "session/request_permission";
 const PROMPT: &str = "a question for the model";
 const ANSWER: &str = "the answer of the model";
@@ -167,10 +169,11 @@ impl Turn {
     }
 
     /// For a client that goes on after that. It hangs up when it hears more of
-    /// what it does not want any more.
+    /// what it does not want any more. That is no text: until the client heard of
+    /// the stop, text would still be of the answer.
     fn assert_cut_off(&self) {
         poll_until("the client to hang up", || {
-            self.say("nobody reads it");
+            self.reply.send(NO_TEXT.to_owned()).unwrap();
             self.running.is_disconnected()
         });
     }

@@ -3,6 +3,8 @@
 //! the main chat and then, behind [`CHILD`], those of each agent. With [`WRITE_ENV`] the files are written
 //! anew. A row behind `?` is there by chance; such a mark is made by hand.
 
+use std::cell::Cell;
+
 use test_case::test_case;
 
 use super::super::rc::{ENTER, INTERRUPT, only_session, open_by, until_turn};
@@ -455,13 +457,31 @@ fn a_plan_in_a_new_session() {
     talk.compare("live");
 }
 
+/// Has makima show what it can go back to. The worker refuses that until the turn before it is saved, which
+/// no screen shows, so the user tries again.
+pub(super) fn looks_back(tui: &mut Tui) {
+    const CHOICE: &str = "Current context";
+    const REFUSED: &str = "the agent is not idle";
+    let is_refused = Cell::new(true);
+    while is_refused.get() {
+        tui.type_keys(ESCAPE_TWICE);
+        tui.wait_until("what to go back to", |frame| {
+            let shown = String::from_utf8_lossy(frame);
+            is_refused.set(!shown.contains(CHOICE));
+            shown.contains(CHOICE) || shown.contains(REFUSED)
+        });
+        if is_refused.get() {
+            tui.wait_for_frame(REFUSED, false);
+        }
+    }
+}
+
 #[test]
 fn going_back() {
     let mut talk = Talk::new("back", YOLO);
     talk.answered(PROMPT, ANSWER);
     talk.answered("something else", "another answer");
-    talk.tui.type_keys(ESCAPE_TWICE);
-    talk.tui.wait_for_text("Current context");
+    looks_back(&mut talk.tui);
     talk.tui.type_keys(ENTER);
     talk.tui.wait_for_text("Rewound");
     talk.tui.type_keys(CLEAR_FIELD);
