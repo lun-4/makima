@@ -915,6 +915,8 @@ impl ToolBufs {
 struct Common {
     /// A replay that mends the journal of the client is on its way.
     is_mending: AtomicBool,
+    /// The client needs the whole journal, also from another connection.
+    needs_all: AtomicBool,
     /// A line is told, and not handed on yet.
     #[cfg(debug_assertions)]
     in_hand: AtomicBool,
@@ -946,7 +948,8 @@ impl SessionReceiver {
     }
 
     pub(super) fn cursor(&self) -> Option<Cursor> {
-        self.place.cursor()
+        let needs_all = self.common.needs_all.load(Ordering::Acquire);
+        self.place.cursor().filter(|_| !needs_all)
     }
 
     /// Before a line, and once it was handed on.
@@ -976,6 +979,7 @@ impl SessionReceiver {
     /// The replay that the last lines were of is complete.
     pub(super) fn caught_up(&mut self, result: SubscribeResult) {
         self.common.is_mending.store(false, Ordering::Release);
+        self.common.needs_all.store(false, Ordering::Release);
         let SubscribeResult {
             log_version,
             next_ord,
@@ -1315,6 +1319,7 @@ impl SessionClient {
 
     /// Asks for the journal from its beginning, if nobody did already: a record of it does not fit.
     pub fn mend(&self) {
+        self.0.common.needs_all.store(true, Ordering::Release);
         if !self.0.common.is_mending.swap(true, Ordering::AcqRel) {
             self.call(SessionCall::replay(self.0.session_id.clone()));
         }

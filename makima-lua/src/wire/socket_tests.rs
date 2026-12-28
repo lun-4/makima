@@ -1154,6 +1154,38 @@ fn a_client_that_comes_back_mid_turn_has_every_record_once() {
     assert_eq!(shown.fold().unwrap(), live.fold().unwrap());
 }
 
+/// The connection goes on where the journal ended, and that is behind what is missing.
+#[test]
+fn a_journal_is_asked_for_again_when_the_first_time_got_lost() {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let phone = cable.connect(&address, PHONE);
+    let id = sessions.open(&phone);
+    let client = follow(&phone, &id.to_string());
+    sessions.post(id, BEFORE);
+    client.sync().recv_timeout(HANG_GUARD).unwrap();
+    let mut shown = client.projection().unwrap();
+    client.spoil_for_test();
+    sessions.post(id, AFTER);
+    client.sync().recv_timeout(HANG_GUARD).unwrap();
+
+    cable.lose();
+    client.refresh(&mut shown);
+    cable.wait_until_lost();
+    assert_eq!(
+        posts(&client),
+        [BEFORE],
+        "it came with one that does not fit"
+    );
+    cable.cut();
+    cable.plug_in();
+    poll_until("the session goes on", || {
+        matches!(client.try_next(), Some(SessionNews::Resumed(_))).then_some(())
+    });
+    assert_eq!(posts(&client), [BEFORE, AFTER]);
+}
+
 /// A daemon may be away for hours. Nobody waits for it meanwhile, and what was
 /// missed comes once it is back.
 #[test]
