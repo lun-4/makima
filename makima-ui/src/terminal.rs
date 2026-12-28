@@ -38,6 +38,7 @@ use crate::stop::StopRequest;
 use crate::terminal_da::Da1Feature;
 
 const TMUX_ENV: &str = "TMUX";
+const KEPT_COPY: &str = "What you wrote is in";
 const FALLBACK_NOTIFICATION_MESSAGE: &str = "Makima needs attention";
 const BELL_SEQUENCE: &str = "\u{7}";
 /// XTPUSHTITLE saves whatever title the shell left on the window, so the
@@ -641,11 +642,24 @@ pub fn edit_copy(
 
     std::fs::write(&tmp, content).map_err(|e| format!("Failed to write temp file: {e}"))?;
 
-    open_in_editor(&tmp, env, terminal, stop)?;
+    let edited = open_in_editor(&tmp, env, terminal, stop).and_then(|_| {
+        std::fs::read_to_string(&tmp).map_err(|e| format!("Failed to read edited content: {e}"))
+    });
+    match edited {
+        Ok(edited) => Ok((edited, tmp)),
+        Err(error) => Err(keep_copy(tmp, content, error)),
+    }
+}
 
-    let edited = std::fs::read_to_string(&tmp);
-    let edited = edited.map_err(|e| format!("Failed to read edited content: {e}"))?;
-    Ok((edited, tmp))
+/// Nobody took what the user wrote into the copy, so it stays, and the error says where.
+fn keep_copy(copy: TempPath, before: &str, error: String) -> String {
+    if std::fs::read(&copy).is_ok_and(|now| now == before.as_bytes()) {
+        return error;
+    }
+    match copy.keep() {
+        Ok(path) => format!("{error}. {KEPT_COPY} {}", path.display()),
+        Err(lost) => format!("{error}; {lost}"),
+    }
 }
 
 /// The name may come from a worker: it must not lead out of the folder for temporary files.
@@ -754,6 +768,25 @@ mod tests {
         TerminalEnvironment {
             term_program,
             ..TerminalEnvironment::default()
+        }
+    }
+
+    #[test_case("typed" ; "unchanged")]
+    #[test_case("typed and more" ; "changed")]
+    fn a_copy_that_nobody_took_stays_if_the_user_wrote_in_it(after: &str) {
+        const BEFORE: &str = "typed";
+        const ERROR: &str = "the editor broke";
+        let copy = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let path = copy.to_path_buf();
+        std::fs::write(&copy, after).unwrap();
+        let told = keep_copy(copy, BEFORE, ERROR.to_owned());
+        assert!(told.starts_with(ERROR));
+        let is_kept = after != BEFORE;
+        assert_eq!(path.exists(), is_kept);
+        assert_eq!(told.contains(&path.display().to_string()), is_kept);
+        if is_kept {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+            std::fs::remove_file(path).unwrap();
         }
     }
 
