@@ -210,17 +210,14 @@ fn a_prompt_of_a_command_is_admitted_before_its_run_is_told(wire: bool) {
             let probe = probe(event_loop, ProbeFor::Turn(turn));
             probe.release();
             start_command(event_loop, 0, PROBE_COMMAND);
-            let events = event_loop.sessions[0].handles.events.clone();
             let mut before = Vec::new();
             let app = &mut event_loop.sessions[0].app;
             let ran = loop {
-                // As the loop does it: the lines that are there by now came before this, or with it.
-                let news = events.try_next();
                 app.hear_lines();
                 if let Some(ran) = app.next_ran() {
                     break ran;
                 }
-                if let Some(SessionNews::Agent(envelope)) = news {
+                if let Some(ForLoop::Event(envelope)) = app.take_for_loop() {
                     before.extend(envelope.presentation());
                 }
             };

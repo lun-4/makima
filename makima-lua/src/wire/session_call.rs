@@ -12,12 +12,9 @@ use makima_protocol::command::{CommandNews, CommandOutcome, CommandRunParams, Fr
 use makima_protocol::input::{
     Admission, AdmissionOutcome, Admitted, CancelOutcome, Cancelled, ShellNews, ShellNewsParams,
 };
-use makima_protocol::method::{
-    COMMANDS_RUN, JOURNAL_REPLAY, Method, SESSION_HOLD, SHELL_RUN, TOOL_BUF_RESYNC,
-};
+use makima_protocol::method::{COMMANDS_RUN, JOURNAL_REPLAY, Method, SESSION_HOLD, SHELL_RUN};
 use makima_protocol::rpc::{CodecError, Message, Request, RequestId, Response, RpcError};
 use makima_protocol::subscribe::{SessionParams, SubscribeResult};
-use makima_protocol::tool::ToolBufResync;
 use serde_json::{Value, to_value};
 
 use super::asking::Telling;
@@ -139,10 +136,6 @@ impl SessionCall {
 
     pub(super) fn run_command(params: &CommandRunParams) -> Result<Self, CodecError> {
         Self::new::<COMMANDS_RUN>(params, Expects::Command)
-    }
-
-    pub(super) fn resync(params: &ToolBufResync) -> Result<Self, CodecError> {
-        Self::notify::<TOOL_BUF_RESYNC>(params)
     }
 
     /// Asks for the whole journal again.

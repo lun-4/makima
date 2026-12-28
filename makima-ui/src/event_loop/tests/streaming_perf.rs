@@ -233,7 +233,7 @@ impl Screen {
             match event_loop.next_wake(QUIET) {
                 Some(wake) => {
                     let started = Instant::now();
-                    event_loop.handle_wake(wake).unwrap();
+                    let _ = event_loop.handle_wake(wake).unwrap();
                     if event_loop.settle_frame(true, false) {
                         self.draw(event_loop);
                         last_paint = Instant::now();

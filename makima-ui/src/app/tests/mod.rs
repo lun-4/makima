@@ -4,6 +4,7 @@ use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
 use super::*;
+use crate::app::outbox::ForLoop;
 use crate::chat::{CANCELLED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED};
 use crate::click::{ClickTarget, PickerId, ScrollOwner, Surface};
 use crate::components::file_picker::EMPTY_DIR_MSG;
@@ -55,8 +56,8 @@ use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
 use makima_lua::{
     AgentStatus, AgentView, BarReader, BuiltinAction, CommandArgumentItem, CommandEvent,
-    HintReader, KeymapReader, NoticeLevel, RewindTarget, SessionClient, SessionNews,
-    SessionServices, SessionView, ToastReader,
+    HintReader, KeymapReader, NoticeLevel, RewindTarget, SessionClient, SessionServices,
+    SessionView, ToastReader,
 };
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
@@ -1681,13 +1682,13 @@ const COMPACT_WITH_GUIDANCE: &str = "/compact keep the failing test names";
 /// A command of the user beside {agent}. The test says how it goes.
 fn start_shell(app: &mut App, agent: AgentId, command: &str) -> (FarEnd, String) {
     let far = app.far_end();
-    let known: HashSet<String> = app.shell.active_ids().iter().cloned().collect();
+    let known = app.running_shells();
     let images = Vec::new();
     let text = format!("! {command}");
     app.send(agent, Submission { text, images }, false).unwrap();
     app.follow_outbox();
-    let mut ids = app.shell.active_ids().iter();
-    let id = ids.find(|id| !known.contains(*id)).unwrap().clone();
+    let mut ids = app.running_shells().into_iter();
+    let id = ids.find(|id| !known.contains(id)).unwrap();
     (far, id)
 }
 
@@ -1701,7 +1702,6 @@ fn end_shell_with(app: &mut App, far: &FarEnd, id: &str, output: &str, is_error:
         &serde_json::json!({ "type": "done", "output": output, "is_error": is_error }),
     );
     app.hear_lines();
-    app.shell.ends(id);
 }
 
 fn assert_owes_one_frame(app: &mut App, arrival: impl FnOnce()) {
@@ -2792,22 +2792,24 @@ impl App {
         let mut actions = Vec::new();
         let mut quiet_since = Instant::now();
         while !over(self) && quiet_since.elapsed() < COMMAND_IDLE_WINDOW {
-            match session.try_next() {
-                Some(news) => {
-                    self.hear(session, news, &mut actions);
-                    quiet_since = Instant::now();
-                }
-                None if self.hear_lines() => quiet_since = Instant::now(),
-                None => std::thread::yield_now(),
+            match self.hear_all(session, &mut actions) {
+                true => quiet_since = Instant::now(),
+                false => std::thread::yield_now(),
             }
         }
         self.hear_all(session, &mut actions);
         actions
     }
 
-    /// All that came by now.
-    fn hear_all(&mut self, session: &SessionClient, actions: &mut Vec<Action>) {
-        while let Some(news) = session.try_next() {
+    /// Goes on with all that came by now, as the loop does. Tells whether there was anything.
+    fn hear_all(&mut self, session: &SessionClient, actions: &mut Vec<Action>) -> bool {
+        let mut is_news = false;
+        loop {
+            is_news |= self.hear_lines();
+            let Some(news) = self.take_for_loop() else {
+                return is_news;
+            };
+            is_news = true;
             self.hear(session, news, actions);
         }
     }
@@ -2830,13 +2832,11 @@ impl App {
         Ok(actions)
     }
 
-    fn hear(&mut self, session: &SessionClient, news: SessionNews, actions: &mut Vec<Action>) {
-        // The lines before it come first, as in the loop.
-        self.hear_lines();
+    fn hear(&mut self, session: &SessionClient, news: ForLoop, actions: &mut Vec<Action>) {
         match news {
-            SessionNews::Command(CommandEvent::Ran(outcome)) => self.show_command_outcome(outcome),
-            SessionNews::Command(CommandEvent::News(news)) => self.hear_command_news(news),
-            SessionNews::Command(CommandEvent::Frontend(request, asked)) => {
+            ForLoop::Command(CommandEvent::Ran(outcome)) => self.show_command_outcome(outcome),
+            ForLoop::Command(CommandEvent::News(news)) => self.hear_command_news(news),
+            ForLoop::Command(CommandEvent::Frontend(request, asked)) => {
                 let answer = self.execute_frontend_request(asked);
                 let answer = answer.map(|(answer, asked)| {
                     actions.extend(asked);
@@ -2844,16 +2844,13 @@ impl App {
                 });
                 session.answer_frontend(request, answer);
             }
-            SessionNews::Agent(envelope) => {
+            ForLoop::Event(envelope) => {
                 // Its line is here already.
                 let had_stand_in = mem::take(&mut self.fixture.stand_in.is_on);
                 actions.extend(self.update(Msg::Agent(envelope)));
                 self.fixture.stand_in.is_on = had_stand_in;
             }
-            SessionNews::Dropped(prompt) => panic!("nobody sends typed prompts: {prompt:?}"),
-            SessionNews::Root(event) => self.stand_in_delivers(&event),
-            SessionNews::Resumed(running) => self.resume_session(*running),
-            SessionNews::Ask(_) => {}
+            ForLoop::Resumed => self.resume_session(),
         }
     }
 }

@@ -1,7 +1,3 @@
-use std::collections::HashSet;
-
-use makima_lua::{ShellNews, ShellNewsParams};
-
 /// How the client's session names the commands of the user.
 pub(crate) const SHELL_ID_PREFIX: &str = "shell-";
 
@@ -35,32 +31,6 @@ pub(crate) fn parse_shell_prefix(text: &str) -> Option<ShellPrefix> {
         command: command.to_owned(),
         visible,
     })
-}
-
-/// The commands of the user that go on.
-#[derive(Default)]
-pub(crate) struct ShellState {
-    active_ids: HashSet<String>,
-}
-
-impl ShellState {
-    pub(crate) fn begins(&mut self, id: String) {
-        self.active_ids.insert(id);
-    }
-
-    pub(crate) fn hears(&mut self, news: &ShellNewsParams) {
-        if matches!(news.news, ShellNews::Done { .. }) {
-            self.ends(&news.id);
-        }
-    }
-
-    pub(crate) fn ends(&mut self, id: &str) {
-        self.active_ids.remove(id);
-    }
-
-    pub(crate) fn active_ids(&self) -> &HashSet<String> {
-        &self.active_ids
-    }
 }
 
 #[cfg(test)]

@@ -98,8 +98,16 @@ impl EventLoop<'_> {
             if let Some(msg) = msg
                 && !self.ignores_early_enter(&msg)
             {
-                let actions = self.sessions[self.focused].update(msg);
-                self.dispatch(self.focused, actions);
+                let typed_in = self.focused;
+                let generation = self.sessions[typed_in].generation;
+                let actions = self.sessions[typed_in].update(msg);
+                self.dispatch(typed_in, actions);
+                // The next key is for what the user sees after this one.
+                if let Some(idx) = self.runtime_position(generation)
+                    && self.sessions[idx].app.has_heard()
+                {
+                    self.go_on(idx);
+                }
                 if self.sessions[self.focused].app.take_pending_bell() {
                     terminal::ring_bell();
                 }

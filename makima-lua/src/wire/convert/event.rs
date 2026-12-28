@@ -671,6 +671,8 @@ pub(in crate::wire) fn root_news(event: ActorEvent) -> Result<Option<RootNews>, 
     })
 }
 
+// TODO: this goes with the typed calls, which only tests make now.
+#[cfg(test)]
 pub(in crate::wire) fn actor_event(news: RootNews) -> Result<ActorEvent, Error> {
     Ok(match news {
         RootNews::Delivered {

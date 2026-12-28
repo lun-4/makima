@@ -730,7 +730,7 @@ impl Client {
     fn pass_answer(&mut self, id: &RequestId, line: &str) {
         self.passed.remove(id);
         let asker = asked_by(id);
-        let mut sessions = self.sessions.values();
+        let mut sessions = self.sessions.values_mut();
         if let Some((_, receiver)) = sessions.find(|(subscription, _)| Some(*subscription) == asker)
         {
             receiver.pass(line);
@@ -883,7 +883,7 @@ impl Client {
                     receiver.holds(true);
                 }
                 let handled = self.on_notification(notification, line.len());
-                let session = session.and_then(|session| self.sessions.get(&session));
+                let session = session.and_then(|session| self.sessions.get_mut(&session));
                 if let Some((_, receiver)) = session {
                     receiver.pass(line);
                     #[cfg(debug_assertions)]
@@ -902,7 +902,8 @@ impl Client {
                 let id = request.id.clone();
                 let session = named_session(&request.params);
                 let session = session.filter(|_| is_passed(&request.method));
-                if let Some((_, receiver)) = session.and_then(|session| self.sessions.get(session))
+                if let Some((_, receiver)) =
+                    session.and_then(|session| self.sessions.get_mut(session))
                 {
                     receiver.pass(line);
                 }

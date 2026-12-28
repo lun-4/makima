@@ -2333,11 +2333,8 @@ fn shell_output_renders_in_original_agent_after_focus_switch() {
     app.update(Msg::Key(key(KeyCode::Enter)));
     app.active_chat = 0;
     let deadline = Instant::now() + SETTLE_TIMEOUT;
-    while app.chats[1].in_progress_count() > 0 || !app.shell.active_ids().is_empty() {
+    while app.chats[1].in_progress_count() > 0 || !app.running_shells().is_empty() {
         assert!(Instant::now() < deadline, "the command goes on");
-        while let Some(news) = app.queue.session().and_then(SessionClient::try_next_shell) {
-            app.shell.hears(&news);
-        }
         app.hear_lines();
         std::thread::yield_now();
     }

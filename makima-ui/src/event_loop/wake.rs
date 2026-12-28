@@ -4,13 +4,9 @@ use std::time::Duration;
 
 use crossterm::event::Event;
 use futures_lite::future::or;
-use makima_agent::calls::RunningCalls;
 use makima_agent::{AgentId, Envelope};
 use makima_lua::session_host::Refusal;
-use makima_lua::{
-    CommandEvent, Configured, Passed, PlanContent, RewindResult, SessionNews, ShellNewsParams,
-    UiAction,
-};
+use makima_lua::{Configured, Passed, PlanContent, RewindResult, SessionNews, UiAction};
 use makima_providers::provider::BoxFuture;
 
 use super::handoff::HandoffNews;
@@ -58,37 +54,24 @@ pub(super) enum Wake {
     /// From the worker behind the tab.
     Ui(usize, UiAction),
     Agent(usize, Box<Envelope>),
-    Command(usize, CommandEvent),
-    /// Of the worker, about messages and the queue.
+    /// Of the worker, about its session.
     Line(usize, Passed),
-    /// See [`SessionNews::Resumed`].
-    Resumed(usize, Box<RunningCalls>),
-    Shell(usize, ShellNewsParams),
     /// Something the session shows changed without an event.
     Changed(usize),
     Internal(InternalEvent),
 }
 
 impl Wake {
-    /// The session that something happened in, if it did in one.
-    pub(super) fn news_of(&self) -> Option<usize> {
-        match self {
-            Self::Agent(index, _) | Self::Command(index, _) | Self::Resumed(index, _) => {
-                Some(*index)
-            }
-            _ => None,
-        }
-    }
-
     pub(super) fn session(index: usize, news: SessionNews) -> Self {
         match news {
+            // A body that a plugin drew again.
             SessionNews::Agent(envelope) => Self::Agent(index, envelope),
-            SessionNews::Command(event) => Self::Command(index, event),
             // TODO: these go with the typed calls, which only tests of the worker make now.
-            SessionNews::Dropped(_) | SessionNews::Ask(_) | SessionNews::Root(_) => {
-                Self::Changed(index)
-            }
-            SessionNews::Resumed(running) => Self::Resumed(index, running),
+            SessionNews::Command(_)
+            | SessionNews::Dropped(_)
+            | SessionNews::Ask(_)
+            | SessionNews::Root(_)
+            | SessionNews::Resumed(_) => Self::Changed(index),
         }
     }
 }
@@ -108,21 +91,13 @@ impl GlobalSource {
 #[derive(Clone, Copy)]
 pub(super) enum TabSource {
     Ui,
-    /// Before the events that follow from them.
     Lines,
     Agent,
-    Shell,
     Changed,
 }
 
 impl TabSource {
-    const ALL: [Self; 5] = [
-        Self::Ui,
-        Self::Lines,
-        Self::Agent,
-        Self::Shell,
-        Self::Changed,
-    ];
+    const ALL: [Self; 4] = [Self::Ui, Self::Lines, Self::Agent, Self::Changed];
 }
 
 #[derive(Clone, Copy)]
@@ -201,11 +176,6 @@ impl EventLoop<'_> {
                         .events
                         .try_next()
                         .map(|news| Wake::session(i, news)),
-                    TabSource::Shell => rt
-                        .handles
-                        .events
-                        .try_next_shell()
-                        .map(|news| Wake::Shell(i, news)),
                     TabSource::Changed => {
                         rt.handles.events.take_changed().then_some(Wake::Changed(i))
                     }
@@ -254,15 +224,6 @@ impl EventLoop<'_> {
                         Box::pin(async move {
                             match events.next().await {
                                 Some(news) => Wake::session(i, news),
-                                None => pending().await,
-                            }
-                        })
-                    }
-                    Source::Session(i, TabSource::Shell) => {
-                        let events = &self.sessions[i].handles.events;
-                        Box::pin(async move {
-                            match events.next_shell().await {
-                                Some(news) => Wake::Shell(i, news),
                                 None => pending().await,
                             }
                         })

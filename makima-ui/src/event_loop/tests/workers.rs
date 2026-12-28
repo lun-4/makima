@@ -533,6 +533,46 @@ fn a_restarted_tab_that_was_never_saved_goes_on_as_it_was() {
     });
 }
 
+/// What it came to is in the conversation. As ever, nobody rings a bell for it, as the user may have seen
+/// it elsewhere.
+#[test]
+fn a_run_that_ended_while_the_link_was_away_is_over_and_rings_no_bell() {
+    with_event_loop(|event_loop| {
+        let runtime = &mut event_loop.sessions[0];
+        while runtime.handles.events.try_line().is_ok() {}
+        runtime.app.status = Status::Streaming;
+        for passed in [Passed::Lost, Passed::Back(1), Passed::Resumed] {
+            let _ = event_loop.handle_wake(Wake::Line(0, passed)).unwrap();
+        }
+        let runtime = &mut event_loop.sessions[0];
+        assert_eq!(runtime.app.status, Status::Idle);
+        assert!(runtime.notifications.pending_completion.is_none());
+        assert!(!runtime.app.take_pending_bell());
+    });
+}
+
+/// A call that prints a lot is not painted more often for that.
+#[test]
+fn what_a_call_prints_owes_no_frame() {
+    with_event_loop(|event_loop| {
+        let runtime = &mut event_loop.sessions[0];
+        while runtime.app.hear_lines() || runtime.app.take_for_loop().is_some() {}
+        runtime.view_dirty = false;
+        let print = json!({
+            "session_id": runtime.id(),
+            "id": "call",
+            "part": "body",
+            "update": { "type": "snapshot", "version": 1, "lines": [] },
+        });
+        let print = Passed::Buffer(Box::new(serde_json::from_value(print).unwrap()));
+        assert_eq!(
+            event_loop.handle_wake(Wake::Line(0, print)).unwrap(),
+            Dirty::NO
+        );
+        assert!(!event_loop.sessions[0].view_dirty);
+    });
+}
+
 /// Nobody is there to press a key.
 #[test]
 fn a_lost_worker_ends_an_exit_on_done_run_with_an_error() {
@@ -553,7 +593,6 @@ fn a_tab_that_missed_events_draws_its_session_again(child: bool) {
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         post(&manager, root);
         let runtime = &mut event_loop.sessions[0];
-        while runtime.handles.events.try_next().is_some() {}
         runtime.app.input_box.set_input(DRAFT.into());
         let posts = |app: &App| {
             let chat = &app.chats[0];
@@ -566,8 +605,8 @@ fn a_tab_that_missed_events_draws_its_session_again(child: bool) {
         runtime.app.refresh_session_projection();
 
         for _ in 0..2 {
-            event_loop
-                .handle_wake(Wake::Resumed(0, Box::default()))
+            let _ = event_loop
+                .handle_wake(Wake::Line(0, Passed::Resumed))
                 .unwrap();
             let app = &event_loop.sessions[0].app;
             assert_eq!(posts(app), 1);

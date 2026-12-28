@@ -3,11 +3,13 @@
 //! something was sent. This file brings it the lines of the worker, and does what it says to the
 //! fields. The way back into a field is in [`super::late`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter;
 use std::mem;
 use std::time::Instant;
 
+use makima_agent::Envelope;
+use makima_agent::calls::RunningCalls;
 use makima_client::view::SessionPart;
 use makima_client::{
     Around, Call, Composer, Departed, Effect, FieldNews, Message, Notice as Told, Out, Picture,
@@ -16,8 +18,8 @@ use makima_client::{
 };
 use makima_domain::id::AgentId;
 use makima_lua::{
-    AnswerKey, AskAnswer, AskNews, Asking, Passed, SessionCalls, SessionClient, Telling,
-    WORKER_GONE, asked,
+    AnswerKey, AskAnswer, AskNews, Asking, CommandEvent, EventReader, Passed, SessionCalls,
+    SessionClient, Telling, WORKER_GONE, asked,
 };
 use makima_providers::{ImageMediaType, ImageSource};
 use serde_json::Value;
@@ -72,6 +74,31 @@ impl Lines for SessionClient {
 }
 
 type Answer = Result<Value, String>;
+/// A part of the conversation of an agent, or of the main one, and whether it comes from what was saved.
+type Part = (Option<AgentId>, SessionPart, bool);
+
+/// What the app goes on with, in the order in which the worker said it.
+enum Heard {
+    News(FieldNews),
+    Answer(QuestionId, Answer),
+    Conversations {
+        parts: Vec<Part>,
+        /// Agents that rested then, each since which presentation.
+        resting: Vec<(AgentId, u64)>,
+    },
+    /// The connection is gone, and with it what is known of calls that run.
+    Lost,
+    ForLoop(ForLoop),
+}
+
+/// What the event loop has a part in.
+pub(crate) enum ForLoop {
+    Event(Box<Envelope>),
+    Command(CommandEvent),
+    /// Everything is here again that the worker knows. What happened in between was missed.
+    Resumed,
+}
+
 /// What the app does with the answer to something that it asked.
 type GoesOn = Box<dyn FnOnce(&mut App, Answer) + Send>;
 
@@ -96,17 +123,19 @@ pub(super) struct Outbox {
     last_question: u32,
     /// What goes on with an answer, by the question.
     waiting: BTreeMap<QuestionId, GoesOn>,
-    /// Those that nobody went on with yet.
-    answers: Vec<(QuestionId, Answer)>,
+    /// What the app did not go on with yet.
+    heard: VecDeque<Heard>,
+    /// Makes the events out of what the worker tells of them.
+    events: EventReader,
+    /// The main agent, once the app knows it.
+    root: Option<AgentId>,
     /// The connection is gone, so nothing is answered.
     is_away: bool,
-    /// Something was heard that the app did not follow yet.
-    is_ahead: bool,
-    /// What came back while another message was sent, which may still be in the field.
-    held_back: Vec<FieldNews>,
     /// What is new in the conversation of each agent, or of the main one, and whether it comes from what was saved.
     items: HashMap<Option<AgentId>, Vec<(SessionPart, bool)>>,
     was_replayed: bool,
+    /// As it was told last.
+    resting: Vec<(AgentId, u64)>,
     #[cfg(debug_assertions)]
     drawn: Drawn,
 }
@@ -139,12 +168,13 @@ impl Outbox {
             talks: Talks::default(),
             last_question: 0,
             waiting: BTreeMap::new(),
-            answers: Vec::new(),
+            heard: VecDeque::new(),
+            events: EventReader::default(),
+            root: None,
             is_away: false,
-            is_ahead: false,
-            held_back: Vec::new(),
             items: HashMap::new(),
             was_replayed: false,
+            resting: Vec::new(),
             #[cfg(debug_assertions)]
             drawn: Drawn::default(),
         };
@@ -189,11 +219,13 @@ impl Outbox {
                         }
                         Err(error) => Err(error),
                     };
-                    self.answers.push((question, answer));
+                    self.heard.push_back(Heard::Answer(question, answer));
                 }
                 Effect::HangUp | Effect::Sessions { .. } => {}
             }
         }
+        let news = self.out.take_field_news();
+        self.heard.extend(news.into_iter().map(Heard::News));
     }
 
     fn hear(&mut self, passed: Passed) {
@@ -207,6 +239,18 @@ impl Outbox {
                 self.session.catches_up();
                 self.was_replayed = true;
             }
+            Passed::Event(params) => match self.events.read(*params) {
+                Ok(Some(envelope)) => self.leave(ForLoop::Event(Box::new(envelope))),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "an event is not read"),
+            },
+            Passed::Buffer(update) => {
+                if let Some(resync) = self.events.draw(*update) {
+                    self.tell(&resync);
+                }
+            }
+            Passed::Command(event) => self.leave(ForLoop::Command(event)),
+            Passed::Resumed => self.leave(ForLoop::Resumed),
             Passed::Lost => self.let_go(),
             Passed::Back(link) => {
                 self.link = link;
@@ -217,14 +261,43 @@ impl Outbox {
         self.flush();
     }
 
+    /// It stands behind everything that was heard before it.
+    fn leave(&mut self, news: ForLoop) {
+        self.flush();
+        self.collect();
+        self.heard.push_back(Heard::ForLoop(news));
+    }
+
+    /// The next that the app goes on with by itself, if the loop has no part in it.
+    fn next_heard(&mut self) -> Option<Heard> {
+        if self.heard.is_empty() {
+            self.collect();
+        }
+        let is_for_app = |heard: &mut Heard| !matches!(heard, Heard::ForLoop(_));
+        self.heard.pop_front_if(is_for_app)
+    }
+
+    fn take_for_loop(&mut self) -> Option<ForLoop> {
+        let is_for_loop = |heard: &mut Heard| matches!(heard, Heard::ForLoop(_));
+        match self.heard.pop_front_if(is_for_loop)? {
+            Heard::ForLoop(news) => Some(news),
+            _ => None,
+        }
+    }
+
     /// Nobody answers what was asked any more.
     fn let_go(&mut self) {
         self.is_away = true;
         self.talks = Talks::default();
         self.act(|session, turn, composer| session.lost(turn, composer, WORKER_GONE.to_owned()));
+        self.flush();
+        self.heard.push_back(Heard::Lost);
     }
 
-    pub(super) fn follow_conversations(&mut self, root: Option<AgentId>) {
+    /// What is new in the conversations.
+    fn collect(&mut self) {
+        let root = self.root;
+        let mut parts = Vec::new();
         let was_replayed = mem::take(&mut self.was_replayed);
         for (agent, part) in self.act(|session, turn, _| session.show_all(turn)) {
             let id = agent_of(&agent);
@@ -234,11 +307,18 @@ impl Outbox {
             };
             let agent = id.filter(|_| !is_main);
             if is_main || agent.is_some() {
-                let parts = self.items.entry(agent).or_default();
-                parts.push((part, was_replayed));
+                parts.push((agent, part, was_replayed));
             }
         }
         self.flush();
+        let resting = self.session.resting();
+        let resting = resting.filter_map(|(agent, since)| Some((agent_of(agent)?, since)));
+        let resting: Vec<_> = resting.collect();
+        if !parts.is_empty() || resting != self.resting {
+            self.resting.clone_from(&resting);
+            self.heard
+                .push_back(Heard::Conversations { parts, resting });
+        }
     }
 
     /// Those that nobody took yet.
@@ -260,8 +340,8 @@ impl Outbox {
         Some(ImageSource::new(media_type, data.into()))
     }
 
-    pub(super) fn rests_at(&self, agent: AgentId) -> Option<u64> {
-        self.session.rests_at(&agent.to_string())
+    pub(super) fn running_shells(&self) -> HashSet<String> {
+        self.session.running_shells().map(str::to_owned).collect()
     }
 
     pub(super) fn shell_said(&self, call: &str) -> Option<(&str, bool)> {
@@ -330,8 +410,14 @@ impl Outbox {
     }
 
     fn take_answer(&mut self, question: QuestionId) -> Option<Answer> {
-        let place = self.answers.iter().position(|(it, _)| *it == question)?;
-        Some(self.answers.remove(place).1)
+        let place = self
+            .heard
+            .iter()
+            .position(|heard| is_answer(heard, question))?;
+        match self.heard.remove(place)? {
+            Heard::Answer(_, answer) => Some(answer),
+            _ => None,
+        }
     }
 
     /// Whether there was anything.
@@ -350,7 +436,6 @@ impl Outbox {
             is_news = true;
         }
         self.run_errands();
-        self.is_ahead |= is_news || !(self.answers.is_empty() && self.held_back.is_empty());
         is_news
     }
 
@@ -400,6 +485,23 @@ impl Outbox {
     }
 }
 
+fn is_start(heard: &Heard) -> bool {
+    let Heard::News(news) = heard else {
+        return false;
+    };
+    matches!(
+        news,
+        FieldNews::Admitted {
+            is_starting: true,
+            ..
+        }
+    )
+}
+
+fn is_answer(heard: &Heard, question: QuestionId) -> bool {
+    matches!(heard, Heard::Answer(it, _) if *it == question)
+}
+
 fn picture_of(image: &ImageSource) -> Picture {
     Picture {
         name: String::new(),
@@ -439,8 +541,8 @@ fn agent_of(agent: &str) -> Option<AgentId> {
 }
 
 impl App {
-    /// Sends what the user wrote to {agent}, and waits for the worker for a moment. Fails if it did
-    /// not go out, and then it is nowhere. If it `is_plain`, nothing in it is a command. Whoever has
+    /// Sends what the user wrote to {agent}, and waits for the worker for a moment. Tells whether it began
+    /// a run. Fails if it did not go out, and then it is nowhere. If it `is_plain`, nothing in it is a command. Whoever has
     /// it in a field clears that after this, [goes on](Self::follow_outbox) with what came back meanwhile,
     /// and [keeps the draft](Self::keep_draft_of).
     pub(super) fn send(
@@ -448,7 +550,7 @@ impl App {
         agent: AgentId,
         Submission { text, images }: Submission,
         is_plain: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.follow_lines();
         let Some(outbox) = self.outbox() else {
             return Err(super::CLOSED_AGENT_ERR.to_owned());
@@ -465,14 +567,14 @@ impl App {
         outbox.wait_until(|outbox| outbox.whereabouts(number).is_none());
         let whereabouts = outbox.whereabouts(number);
         let mut refused = None;
-        let mut all_news = outbox.out.take_field_news();
+        outbox.flush();
         // A link that is gone gives back whatever was on its way at once.
-        for news in &mut all_news {
-            if let FieldNews::Back {
+        for heard in &mut outbox.heard {
+            if let Heard::News(FieldNews::Back {
                 messages,
                 why: why @ (Why::Refused(_) | Why::Lost(_)),
                 ..
-            } = news
+            }) = heard
                 && let Some(place) = messages.iter().position(|it| it.number == number)
             {
                 messages.remove(place);
@@ -482,18 +584,13 @@ impl App {
                 });
             }
         }
+        self.follow_notices();
         if let Some(reason) = refused {
-            self.follow_news(all_news);
-            self.follow_notices();
-            self.tell_departed();
+            self.follow_outbox();
             return Err(reason);
         }
-        // In front of this message it would keep that from being cleared, and it would go out again.
-        let is_back = |news: &FieldNews| matches!(news, FieldNews::Back { .. });
-        let (back, others): (Vec<_>, Vec<_>) = all_news.into_iter().partition(is_back);
-        outbox.held_back.extend(back);
-        self.follow_news(others);
-        self.follow_notices();
+        let outbox = self.queue.outbox.as_ref();
+        let begins = outbox.is_some_and(|outbox| outbox.heard.iter().any(is_start));
         if whereabouts == Some(Whereabouts::Here) {
             // The user sent it, so the session is no blank one to forget.
             self.tell(SessionCalls::save);
@@ -502,7 +599,7 @@ impl App {
             self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
         }
         self.tell_departed();
-        Ok(())
+        Ok(begins)
     }
 
     /// Sends {text}, which no field has.
@@ -547,11 +644,9 @@ impl App {
         outbox.act(|session, turn, composer| session.stop(turn, composer, &name));
         outbox.wait_until(|outbox| !outbox.session.is_stopping(&name));
         let is_late = outbox.session.is_stopping(&name);
-        let news = outbox.out.take_field_news();
-        let is_stopped =
-            |news: &FieldNews| matches!(news, FieldNews::Stopped { agent, .. } if *agent == name);
-        let is_stopped = news.iter().any(is_stopped);
-        self.follow_news(news);
+        outbox.flush();
+        let is_stop = |heard: &Heard| matches!(heard, Heard::News(FieldNews::Stopped { agent, .. }) if *agent == name);
+        let is_stopped = outbox.heard.iter().any(is_stop);
         self.follow_outbox();
         if is_late {
             self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
@@ -561,26 +656,38 @@ impl App {
 
     fn outbox(&mut self) -> Option<&mut Outbox> {
         let shown = (self.status != Status::Streaming).then_some(self.run_id);
+        let root = self.queue.root();
         let outbox = self.queue.outbox.as_mut()?;
         outbox.shown = shown;
+        outbox.root = root;
         // What a part of the screen asked before must not come behind what is done now.
         outbox.run_errands();
         Some(outbox)
     }
 
-    /// Takes one more line.
+    /// Takes one more line. Whoever does goes on with [all that is heard](Self::hear_lines) then.
     pub(crate) fn hear_line(&mut self, passed: Passed) {
         if let Some(outbox) = self.outbox() {
             outbox.hear(passed);
         }
-        self.follow_outbox();
-        self.show_asks();
     }
 
-    /// Goes on with all that the worker said, and tells whether there was anything.
+    /// Goes on with what the worker said up to the next that is [for the loop](Self::take_for_loop), and
+    /// tells whether there was anything.
     pub(crate) fn hear_lines(&mut self) -> bool {
         let is_news = self.follow_lines();
         self.show_asks() || is_news
+    }
+
+    /// The next that the event loop has a part in, if the app went on with everything before it.
+    pub(crate) fn take_for_loop(&mut self) -> Option<ForLoop> {
+        self.queue.outbox.as_mut()?.take_for_loop()
+    }
+
+    /// Whether something waits until a key is handled.
+    pub(crate) fn has_heard(&self) -> bool {
+        let outbox = self.queue.outbox.as_ref();
+        outbox.is_some_and(|outbox| !outbox.heard.is_empty())
     }
 
     fn show_asks(&mut self) -> bool {
@@ -608,40 +715,65 @@ impl App {
     }
 
     pub(super) fn follow_lines(&mut self) -> bool {
-        let is_ahead = self.outbox().is_some_and(|outbox| {
-            outbox.hear_all();
-            mem::take(&mut outbox.is_ahead)
-        });
-        if is_ahead {
-            self.follow_outbox();
-        }
-        is_ahead
+        let is_news = self.outbox().is_some_and(Outbox::hear_all);
+        self.follow_outbox() || is_news
     }
 
-    /// Does what there is to do after lines came.
-    pub(super) fn follow_outbox(&mut self) {
+    /// Goes on with what was heard, up to the next that is for the event loop. Tells whether there was
+    /// anything.
+    pub(super) fn follow_outbox(&mut self) -> bool {
         let Some(outbox) = self.outbox() else {
+            return false;
+        };
+        outbox.flush();
+        let mut is_news = false;
+        while let Some(heard) = self.queue.outbox.as_mut().and_then(Outbox::next_heard) {
+            self.follow(heard);
+            is_news = true;
+        }
+        self.follow_notices();
+        self.keep_departed();
+        is_news
+    }
+
+    /// Goes on with everything, also behind what is for the event loop. That stays for it. For a tab that
+    /// goes: the loop may not come to it any more, and what came back may stand behind.
+    pub(super) fn follow_past_loop(&mut self) {
+        let Some(outbox) = &mut self.queue.outbox else {
             return;
         };
-        outbox.is_ahead = false;
-        let mut news = mem::take(&mut outbox.held_back);
-        news.extend(outbox.out.take_field_news());
-        self.follow_news(news);
-        self.follow_notices();
-        self.follow_answers();
-        self.keep_departed();
-        let dirty = self.follow_conversations();
-        self.pending_dirty |= dirty;
+        let is_for_loop = |heard: &Heard| matches!(heard, Heard::ForLoop(_));
+        let (for_loop, others) = mem::take(&mut outbox.heard)
+            .into_iter()
+            .partition(is_for_loop);
+        outbox.heard = others;
+        self.follow_outbox();
+        if let Some(outbox) = &mut self.queue.outbox {
+            outbox.heard = for_loop;
+        }
     }
 
-    fn follow_answers(&mut self) {
-        while let Some(outbox) = self.outbox()
-            && !outbox.answers.is_empty()
-        {
-            let (question, answer) = outbox.answers.remove(0);
-            if let Some(goes_on) = outbox.waiting.remove(&question) {
-                goes_on(self, answer);
+    fn follow(&mut self, heard: Heard) {
+        match heard {
+            Heard::News(news) => self.follow_news(news),
+            Heard::Answer(question, answer) => {
+                let outbox = self.queue.outbox.as_mut();
+                if let Some(goes_on) = outbox.and_then(|it| it.waiting.remove(&question)) {
+                    goes_on(self, answer);
+                }
             }
+            Heard::Conversations { parts, resting } => {
+                if let Some(outbox) = &mut self.queue.outbox {
+                    for (agent, part, was_replayed) in parts {
+                        let parts = outbox.items.entry(agent).or_default();
+                        parts.push((part, was_replayed));
+                    }
+                }
+                let dirty = self.follow_conversations(&resting);
+                self.pending_dirty |= dirty;
+            }
+            Heard::Lost => self.running = RunningCalls::default(),
+            Heard::ForLoop(_) => debug_assert!(false, "the loop takes these"),
         }
     }
 
@@ -649,8 +781,6 @@ impl App {
     pub(crate) fn connect_session(&mut self, client: SessionClient, root: AgentId) {
         self.queue.set_session(client.clone(), root);
         self.follow_lines();
-        let dirty = self.follow_conversations();
-        self.pending_dirty |= dirty;
         if let Some(desk) = self.desk().cloned() {
             self.command_palette.connect(desk.clone());
             self.models.connect(client, desk.clone());
@@ -719,8 +849,7 @@ impl App {
         };
         let asking = asking(outbox.desk.calls());
         let question = outbox.ask(asking.method, &asking.params);
-        outbox.wait_until(|outbox| outbox.answers.iter().any(|(it, _)| *it == question));
-        outbox.is_ahead = true;
+        outbox.wait_until(|outbox| outbox.heard.iter().any(|it| is_answer(it, question)));
         if let Some(answer) = outbox.take_answer(question) {
             return Some((answer.and_then(|answer| asking.read(answer)), then));
         }
@@ -740,79 +869,76 @@ impl App {
         }
     }
 
-    fn follow_news(&mut self, news: Vec<FieldNews>) {
-        for news in news {
-            match news {
-                FieldNews::Back {
-                    agent,
-                    messages,
-                    why,
-                } => self.takes_back(&agent, messages, &why),
-                FieldNews::Admitted {
-                    number,
-                    text,
+    fn follow_news(&mut self, news: FieldNews) {
+        match news {
+            FieldNews::Back {
+                agent,
+                messages,
+                why,
+            } => self.takes_back(&agent, messages, &why),
+            FieldNews::Admitted {
+                number,
+                text,
+                presentation,
+                is_starting: true,
+                ..
+            } => {
+                let outbox = self.queue.outbox.as_ref();
+                let images = outbox.and_then(|outbox| outbox.images.get(&number).cloned());
+                self.record_run_start(presentation);
+                self.main_chat().show_sent(
+                    text.clone(),
+                    images.clone().unwrap_or_default(),
                     presentation,
-                    is_starting: true,
-                    ..
-                } => {
-                    let outbox = self.queue.outbox.as_ref();
-                    let images = outbox.and_then(|outbox| outbox.images.get(&number).cloned());
-                    self.record_run_start(presentation);
-                    self.main_chat().show_sent(
-                        text.clone(),
-                        images.clone().unwrap_or_default(),
-                        presentation,
-                    );
-                    #[cfg(test)]
-                    self.stand_in_starts(&text, &images.unwrap_or_default());
-                }
-                FieldNews::Admitted { .. } => {}
-                FieldNews::Asked { id, method, params } => {
-                    match asked(&method, json(&params)) {
-                        Ok(asked) => self.ask_news(AskNews::Asked(Box::new(asked))),
-                        // Another client may know what to do with it.
-                        Err(error) => {
-                            tracing::warn!(%error, id, "an ask is not shown");
-                            self.answer_named(&id, AskAnswer::Unshowable(error.to_string()));
-                        }
-                    }
-                }
-                FieldNews::Answered { params } => match serde_json::from_str(params.text()) {
-                    Ok(answered) => self.ask_news(AskNews::Answered(answered)),
-                    Err(error) => tracing::warn!(%error, "it is unknown who answered"),
-                },
-                FieldNews::Withdrawn { id } => {
-                    if let Some(key) = key_of(&id) {
-                        self.ask_news(AskNews::Withdrawn(key));
-                    }
-                }
-                FieldNews::Ran { outcome } => match serde_json::from_str(outcome.text()) {
-                    Ok(outcome) => self.show_command_outcome(Ok(outcome)),
-                    Err(error) => tracing::warn!(%error, "the end of a command is unknown"),
-                },
-                FieldNews::Stopped {
-                    agent,
-                    fence,
-                    has_turn,
-                } => {
-                    let agent = agent_of(&agent);
-                    if agent.is_some() && self.selected_agent_id() == agent {
-                        self.stopped(fence, has_turn);
-                    }
-                }
-                FieldNews::ShellRuns {
-                    id,
-                    agent,
-                    command: _,
-                    is_visible: _,
-                } => {
-                    if let Some(chat) = agent_of(&agent).and_then(|agent| self.chat_of(agent)) {
-                        self.chats[chat].settle_sent();
-                    }
-                    self.shell.begins(id);
-                }
-                FieldNews::ShellLost { id } => self.shell.ends(&id),
+                );
+                #[cfg(test)]
+                self.stand_in_starts(&text, &images.unwrap_or_default());
             }
+            FieldNews::Admitted { .. } => {}
+            FieldNews::Asked { id, method, params } => {
+                match asked(&method, json(&params)) {
+                    Ok(asked) => self.ask_news(AskNews::Asked(Box::new(asked))),
+                    // Another client may know what to do with it.
+                    Err(error) => {
+                        tracing::warn!(%error, id, "an ask is not shown");
+                        self.answer_named(&id, AskAnswer::Unshowable(error.to_string()));
+                    }
+                }
+            }
+            FieldNews::Answered { params } => match serde_json::from_str(params.text()) {
+                Ok(answered) => self.ask_news(AskNews::Answered(answered)),
+                Err(error) => tracing::warn!(%error, "it is unknown who answered"),
+            },
+            FieldNews::Withdrawn { id } => {
+                if let Some(key) = key_of(&id) {
+                    self.ask_news(AskNews::Withdrawn(key));
+                }
+            }
+            FieldNews::Ran { outcome } => match serde_json::from_str(outcome.text()) {
+                Ok(outcome) => self.show_command_outcome(Ok(outcome)),
+                Err(error) => tracing::warn!(%error, "the end of a command is unknown"),
+            },
+            FieldNews::Stopped {
+                agent,
+                fence,
+                has_turn,
+            } => {
+                let agent = agent_of(&agent);
+                if agent.is_some() && self.selected_agent_id() == agent {
+                    self.stopped(fence, has_turn);
+                }
+            }
+            FieldNews::ShellRuns {
+                id: _,
+                agent,
+                command: _,
+                is_visible: _,
+            } => {
+                if let Some(chat) = agent_of(&agent).and_then(|agent| self.chat_of(agent)) {
+                    self.chats[chat].settle_sent();
+                }
+            }
+            FieldNews::ShellLost { .. } => {}
         }
     }
 
@@ -879,6 +1005,7 @@ impl App {
     /// typed, and hands out what may have.
     pub(super) fn take_back_sent(&mut self) -> Vec<Sent> {
         self.follow_lines();
+        self.follow_past_loop();
         let sent = self.drafts.departed().to_vec();
         if let Some(outbox) = self.outbox() {
             outbox.session.forgets_messages();

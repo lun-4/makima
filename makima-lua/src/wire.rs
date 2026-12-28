@@ -21,6 +21,7 @@ mod command_tests;
 mod config;
 mod convert;
 mod editor_copy;
+mod event_reader;
 pub(crate) mod files;
 mod host;
 #[cfg(test)]
@@ -88,6 +89,7 @@ pub use convert::input::activation;
 pub(crate) use convert::input::wire_incarnation;
 pub(crate) use convert::wire_prompts;
 pub use editor_copy::{EditorCopy, remove_unchanged_copies, unsaved_edits};
+pub use event_reader::EventReader;
 use link::{Connection, Peer, in_process};
 pub use passed::Passed;
 pub use patience::{Late, Unanswered};

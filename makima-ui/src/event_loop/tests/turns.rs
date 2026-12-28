@@ -153,8 +153,8 @@ fn settle_goal_turn(event_loop: &mut EventLoop<'_>, actor: &AgentActorHandle, tu
         let handles = &event_loop.sessions[0].handles;
         let wake = smol::block_on(or(
             async {
-                match handles.events.next().await {
-                    Some(news) => Wake::session(0, news),
+                match handles.events.next_line().await {
+                    Some(line) => Wake::Line(0, line),
                     None => pending().await,
                 }
             },
@@ -163,9 +163,9 @@ fn settle_goal_turn(event_loop: &mut EventLoop<'_>, actor: &AgentActorHandle, tu
                 panic!("root did not settle");
             },
         ));
-        event_loop.handle_wake(wake).unwrap();
+        let _ = event_loop.handle_wake(wake).unwrap();
         if actor.snapshot().active_turn.is_none()
-            && event_loop.sessions[0].handles.events.is_empty()
+            && event_loop.sessions[0].handles.events.is_quiet()
             && event_loop.sessions[0].quiescent()
             && actor
                 .latest_ticket()
@@ -197,7 +197,7 @@ fn goal_wake_after(
 ) -> UiAction {
     let deadline = Instant::now() + RUNTIME_SHUTDOWN_TIMEOUT;
     loop {
-        let _ = event_loop.sessions[0].handles.events.is_empty();
+        let _ = event_loop.sessions[0].handles.events.is_quiet();
         if let Ok(wake) = actions.try_recv() {
             assert!(matches!(wake, UiAction::ToolWake { after, .. } if after == turn));
             break wake;
@@ -585,7 +585,7 @@ fn tool_autocmds_follow_the_journal_without_the_event_loop() {
 /// The wakes that the goal asks for once every fact has reached it. The worker
 /// tells it what it has heard of by itself, this does the rest.
 fn goal_wakes(event_loop: &EventLoop<'_>, actions: &flume::Receiver<UiAction>) -> Vec<UiAction> {
-    let _ = event_loop.sessions[0].handles.events.is_empty();
+    let _ = event_loop.sessions[0].handles.events.is_quiet();
     let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
     let root = manager.lookup(root_id).unwrap();
     for (entry, trigger) in manager.tool_lifecycle_notifications(root_id, true) {
@@ -801,19 +801,13 @@ fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
             })
         } else {
             actor_tx.send(settled).unwrap();
-            // The line that says the same may come first.
-            loop {
-                match event_loop.next_wake(Duration::ZERO).unwrap() {
-                    line @ Wake::Line(..) => event_loop.handle_wake(line).unwrap(),
-                    wake => break wake,
-                }
-            }
+            event_loop.next_wake(Duration::ZERO).unwrap()
         };
-        assert!(
-            matches!(&wake, Wake::Agent(0, event) if event.identity == Some(identity)
-                && matches!(event.event, AgentEvent::QueueSettled))
-        );
-        event_loop.handle_wake(wake).unwrap();
+        assert!(matches!(&wake, Wake::Line(0, _)));
+        let _ = event_loop.handle_wake(wake).unwrap();
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            let _ = event_loop.handle_wake(wake).unwrap();
+        }
         assert!(!event_loop.sessions[0].notifications.waiting_for_drain());
     });
 }
@@ -1626,8 +1620,12 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
 
             let mut switched = None;
             let mut completed = None;
-            let events = &event_loop.sessions[0].handles.events;
-            while let Some(SessionNews::Agent(envelope)) = events.try_next() {
+            let app = &mut event_loop.sessions[0].app;
+            loop {
+                app.hear_lines();
+                let Some(ForLoop::Event(envelope)) = app.take_for_loop() else {
+                    break;
+                };
                 match envelope.event {
                     AgentEvent::ModelSwitched {
                         model,
@@ -1770,7 +1768,7 @@ fn run_until(event_loop: &mut EventLoop<'_>, mut done: impl FnMut(&EventLoop<'_>
         match event_loop.next_wake(Duration::ZERO) {
             // The harness has no terminal.
             Some(Wake::InputGone) | None => std::thread::yield_now(),
-            Some(wake) => event_loop.handle_wake(wake).unwrap(),
+            Some(wake) => drop(event_loop.handle_wake(wake).unwrap()),
         }
         let _ = event_loop.tick();
     }

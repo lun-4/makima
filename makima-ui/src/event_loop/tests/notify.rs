@@ -62,7 +62,7 @@ fn host_notice_reaches_notify_handler_with_opts(source: HostNoticeSource) {
                 .to_string();
             let expected = match source {
                 HostNoticeSource::Warning => {
-                    event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
+                    let _ = event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
                     ["warn", NIL, &session, NIL, NIL, &timeout]
                 }
                 HostNoticeSource::RunError => {
@@ -133,7 +133,7 @@ fn tui_notice_without_handler_logs_and_does_not_repost(level: NoticeLevel, logge
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            event_loop
+            let _ = event_loop
                 .handle_wake(Wake::Ui(
                     0,
                     UiAction::Notice {
@@ -185,7 +185,7 @@ fn toasts_enabled_host_notice_opens_session_toast() {
         harness,
         |harness| harness.runtime(harness.session()),
         |event_loop| {
-            event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
+            let _ = event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
             pump_until(event_loop, |_| !toasts.load_full().entries.is_empty());
             let snapshot = toasts.load_full();
             let spec = &snapshot.entries[0].spec;
@@ -206,7 +206,7 @@ fn toasts_disabled_notices_logged() {
         harness,
         |harness| harness.runtime(harness.session()),
         |event_loop| {
-            event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
+            let _ = event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
             let notice = loop {
                 let action = actions
                     .recv_timeout(PUMP_TIMEOUT)
@@ -222,7 +222,7 @@ fn toasts_disabled_notices_logged() {
                 .with_writer(move || writer.clone())
                 .finish();
             tracing::subscriber::with_default(subscriber, || {
-                event_loop.handle_wake(Wake::Ui(0, notice)).unwrap();
+                let _ = event_loop.handle_wake(Wake::Ui(0, notice)).unwrap();
             });
 
             let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
@@ -266,7 +266,7 @@ fn real_turn_autocmds_reach_the_tui() {
             panic!("autocmd sent a UI action that is not a notice");
         };
         let text = text.clone();
-        event_loop.handle_wake(Wake::Ui(0, action)).unwrap();
+        let _ = event_loop.handle_wake(Wake::Ui(0, action)).unwrap();
         text
     };
     run_event_loop(

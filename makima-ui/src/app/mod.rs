@@ -469,7 +469,6 @@ pub struct App {
     #[cfg(test)]
     fixture: tests::Fixture,
     pub(crate) phase: Phase,
-    pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) lua_event_handle: LuaPort,
@@ -636,7 +635,6 @@ impl App {
             #[cfg(test)]
             fixture: tests::Fixture::new(command_runtime),
             phase: Phase::default(),
-            shell: shell::ShellState::default(),
             ui_config,
             model_policy: Arc::clone(&model_policy),
             lua_event_handle,
@@ -4308,10 +4306,19 @@ impl App {
         ])
     }
 
+    /// The commands of the user that go on.
+    pub(crate) fn running_shells(&self) -> HashSet<String> {
+        let outbox = self.queue.outbox.as_ref();
+        outbox
+            .map(outbox::Outbox::running_shells)
+            .unwrap_or_default()
+    }
+
     /// Finishes only the main turn's tools; descendants own their terminal events.
     fn terminalize_turn(&mut self, message: &str) {
         self.chats[0].forget_sent();
-        self.chats[0].fail_in_progress_except(message.into(), self.shell.active_ids());
+        let shells = self.running_shells();
+        self.chats[0].fail_in_progress_except(message.into(), &shells);
         self.sync_task_picker();
     }
 

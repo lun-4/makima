@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,10 +13,11 @@ use makima_agent::journal::SessionJournalSnapshot;
 use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, reopen};
-use makima_lua::{OpenSession, SessionsElsewhere, ToastEvent};
+use makima_lua::{OpenSession, Passed, SessionsElsewhere, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
+use crate::app::outbox::ForLoop;
 use crate::app::{App, Msg, Notice, OtherToast, QuestionId};
 use crate::color_compat;
 use crate::components::input::Submission;
@@ -490,14 +491,12 @@ impl<'t> EventLoop<'t> {
                 timeout.min(due.saturating_duration_since(now))
             });
             match self.next_wake(timeout) {
-                // Any event can change the screen, so paint after handling it
-                // rather than asking every handler to prove it did.
-                Some(wake) => {
-                    dirty = Dirty::YES;
-                    if let Err(e) = self.handle_wake(wake) {
-                        break Err(e);
-                    }
-                }
+                // Any event can change the screen, so nearly all owe a paint, rather
+                // than asking every handler to prove it did.
+                Some(wake) => match self.handle_wake(wake) {
+                    Ok(owed) => dirty |= owed,
+                    Err(e) => break Err(e),
+                },
                 // Only the clock moved, so motion alone owes the frame once
                 // its own deadline passes, however much sooner a poll woke
                 // us. A deadline set before the sleep survives the cadence
@@ -646,13 +645,12 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    fn handle_wake(&mut self, wake: Wake) -> Result<()> {
+    /// Tells whether that owes a frame.
+    fn handle_wake(&mut self, wake: Wake) -> Result<Dirty> {
         match &wake {
+            Wake::Line(_, Passed::Buffer(_)) => {}
             Wake::Agent(index, _)
-            | Wake::Command(index, _)
             | Wake::Line(index, _)
-            | Wake::Resumed(index, _)
-            | Wake::Shell(index, _)
             | Wake::Changed(index)
             | Wake::Ui(index, _) => {
                 if let Some(runtime) = self.sessions.get_mut(*index) {
@@ -662,26 +660,48 @@ impl<'t> EventLoop<'t> {
             Wake::Input(_) => self.sessions[self.focused].view_dirty = true,
             _ => self.mark_views_dirty(),
         }
-        if let Some(i) = wake.news_of() {
-            // The lines before it come first.
-            self.sessions[i].app.hear_lines();
-            self.sessions[i].app.take_late_answers();
-            self.settle_approval(i);
-        }
         match wake {
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(i, action) => self.render_in(i, action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
-            Wake::Shell(i, news) => self.sessions[i].app.shell.hears(&news),
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}
-            Wake::Command(i, event) => self.handle_command(i, event),
-            Wake::Line(i, line) => self.sessions[i].app.hear_line(line),
-            Wake::Resumed(i, running) => self.sessions[i].app.resume_session(*running),
+            Wake::Line(i, line) => {
+                // What a call prints is painted at the pace of whatever runs.
+                let is_print = matches!(line, Passed::Buffer(_));
+                self.sessions[i].app.hear_line(line);
+                let is_news = self.go_on(i);
+                self.sessions[i].view_dirty |= is_news;
+                return Ok(Dirty::from(is_news || !is_print));
+            }
             Wake::Internal(event) => self.handle_internal(event),
         }
-        Ok(())
+        Ok(Dirty::YES)
+    }
+
+    /// Goes on with all that was heard of the session at {idx}, in the order in which its worker said it.
+    /// Tells whether there was anything.
+    fn go_on(&mut self, idx: usize) -> bool {
+        let generation = self.sessions[idx].generation;
+        let mut is_news = false;
+        // What came of an event may have closed a tab.
+        while let Some(idx) = self.runtime_position(generation) {
+            let app = &mut self.sessions[idx].app;
+            is_news |= app.hear_lines();
+            is_news |= app.take_late_answers();
+            self.settle_approval(idx);
+            let Some(news) = self.sessions[idx].app.take_for_loop() else {
+                break;
+            };
+            is_news = true;
+            match news {
+                ForLoop::Event(envelope) => self.handle_agent(idx, envelope),
+                ForLoop::Command(event) => self.handle_command(idx, event),
+                ForLoop::Resumed => self.sessions[idx].app.resume_session(),
+            }
+        }
+        is_news
     }
 
     fn handle_internal(&mut self, event: InternalEvent) {
@@ -724,10 +744,22 @@ impl<'t> EventLoop<'t> {
         let now = Instant::now();
         let mut login_actions: Vec<(usize, Vec<Action>)> = Vec::new();
         let mut lost = Vec::new();
+        let mut went_on = HashSet::new();
+        for generation in self
+            .sessions
+            .iter()
+            .map(|rt| rt.generation)
+            .collect::<Vec<_>>()
+        {
+            if let Some(idx) = self.runtime_position(generation) {
+                let has_ended = self.sessions[idx].follow_end();
+                if self.go_on(idx) || has_ended {
+                    went_on.insert(generation);
+                }
+            }
+        }
         for (i, rt) in self.sessions.iter_mut().enumerate() {
-            let mut runtime_dirty = Dirty::from(rt.follow_end());
-            runtime_dirty |= Dirty::from(rt.app.hear_lines());
-            runtime_dirty |= Dirty::from(rt.app.take_late_answers());
+            let mut runtime_dirty = Dirty::from(went_on.contains(&rt.generation));
             if rt.app.take_pending_bell() {
                 terminal::ring_bell();
             }
@@ -747,9 +779,6 @@ impl<'t> EventLoop<'t> {
         }
         for (i, actions) in login_actions {
             self.dispatch(i, actions);
-        }
-        for i in 0..self.sessions.len() {
-            self.settle_approval(i);
         }
         // Each tab says why. The one in front does not show that.
         lost.retain(|(i, _)| *i != self.focused);
@@ -805,8 +834,7 @@ impl<'t> EventLoop<'t> {
         for _ in 0..DRAIN_BUDGET {
             match self.next_wake(Duration::ZERO) {
                 Some(wake) => {
-                    self.handle_wake(wake)?;
-                    dirty = Dirty::YES;
+                    dirty |= self.handle_wake(wake)?;
                 }
                 None => break,
             }
@@ -824,7 +852,7 @@ impl<'t> EventLoop<'t> {
             rt.app.exit_request != ExitRequest::None
                 && rt.notifications.waiting_for_drain()
                 && rt.stream_closed
-                && rt.handles.events.is_empty()
+                && rt.handles.events.is_quiet()
         }) {
             return Err(eyre!(
                 "agent for session {} stopped before queue drain",

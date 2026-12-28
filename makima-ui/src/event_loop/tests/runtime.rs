@@ -508,7 +508,7 @@ fn replacement_restore_effects_activate_once_after_publication() {
             while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
                 let restored = matches!(&wake, Wake::Agent(0, event)
                         if matches!(&event.event, AgentEvent::ToolHeaderSnapshot { call, .. } if call.id == TOOL_ID));
-                event_loop.handle_wake(wake).unwrap();
+                let _ = event_loop.handle_wake(wake).unwrap();
                 if restored {
                     break;
                 }

@@ -16,6 +16,8 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures_lite::future::{or, pending};
+#[cfg(test)]
+use makima_agent::HistorySnapshot;
 use makima_agent::actor::ActorEvent;
 use makima_agent::calls::{CallRef, RunningCalls};
 use makima_agent::journal::{
@@ -26,11 +28,12 @@ use makima_agent::manager::AgentIncarnation;
 use makima_agent::memory::release_after_load;
 use makima_agent::session::{SessionEvent as PumpEvent, SessionSubscription};
 use makima_agent::{
-    ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, AgentRef, Envelope, HistorySnapshot,
-    ImageSource, SharedBuf, SnapshotLine, SubagentInfo,
+    ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, AgentRef, Envelope, ImageSource,
+    SharedBuf, SnapshotLine, SubagentInfo,
 };
 use makima_commands::CommandError;
 use makima_domain::LockExt;
+#[cfg(test)]
 use makima_domain::id::MakimaId;
 use makima_protocol::ask::{AnswerKey, Withdrawn};
 use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
@@ -42,9 +45,9 @@ use makima_protocol::event::{
     RootNewsParams, SessionEvent, SessionEventParams, Subagent, SubagentEntry,
 };
 use makima_protocol::hello::ClientId;
-use makima_protocol::input::{
-    Admission, AgentLifecycle, InputState, ShellCancel, ShellNews, ShellNewsParams, ShellParams,
-};
+use makima_protocol::input::{Admission, AgentLifecycle, InputState, ShellCancel, ShellParams};
+#[cfg(test)]
+use makima_protocol::input::{ShellNews, ShellNewsParams};
 use makima_protocol::method::{
     ANSWERED, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND, COMMANDS_NEWS, JOURNAL,
     JOURNAL_REPLAY, JOURNAL_SAVED, JOURNAL_START, LOGIN_NEWS, MODELS_LIST, Method, QUEUE_REMOVE,
@@ -62,6 +65,7 @@ use makima_protocol::subscribe::{
     JournalEvent, JournalSaved, JournalStart, SessionParams, SubscribeResult,
 };
 use makima_protocol::tool::{ToolBufResync, ToolBufUpdate, ToolPart};
+#[cfg(test)]
 use makima_storage::sessions::next_epoch;
 use serde_json::value::RawValue;
 use serde_json::{Value, from_value, json};
@@ -71,13 +75,14 @@ use super::asking::{Asking, SessionCalls, Telling};
 use super::asks::{AskAnswer, AskNews, AskOutlet, AskSource, Asks, Effect, SessionAsks, asked};
 use super::call::{BodySink, HostRequest};
 use super::config::ShownConfig;
-use super::convert::event::{
-    actor_event, agent_event, live_tool_buf, root_news, subagent_info, wire_event, wire_subagent,
-    wire_work, work_identity,
-};
+#[cfg(test)]
+use super::convert::event::actor_event;
+use super::convert::event::{live_tool_buf, root_news, wire_event, wire_subagent, wire_work};
 use super::convert::input::{agent_input, wire_content, wire_incarnation};
 use super::convert::model::model_listing;
 use super::convert::wire_lines;
+#[cfg(test)]
+use super::event_reader::EventReader;
 use super::input::{Answer, InputWoken, SessionInput, Shared};
 use super::passed::{Passed, ids_after};
 use super::patience::{PATIENCE, Unanswered, wait};
@@ -86,7 +91,7 @@ use super::session_call::{
     CommandEvent, DroppedPrompt, LostCalls, OpenCalls, Outgoing, Prompt, Reply, SessionCall,
     Settled,
 };
-use super::shown::{ShownBuffer, advance};
+use super::shown::advance;
 use super::{encode_error, encode_result};
 use crate::WARM_TOOL_CAP;
 use crate::orchestration::ModelListing;
@@ -124,7 +129,7 @@ const CONNECTION_LOST: &str =
 const DRAFT_RECORD: &str = "draft";
 
 /// The call a buffer belongs to. A fork shares its call ids with the original.
-type BufKey = (Option<AgentId>, String);
+pub(super) type BufKey = (Option<AgentId>, String);
 
 /// What the worker reads a session from.
 pub(super) struct SessionSources {
@@ -779,7 +784,7 @@ pub(super) fn encode_journal(
 
 /// The buffers of running calls, and of the last finished ones, which the
 /// plugin host keeps warm for clicks. Both ends keep the same ones.
-struct CallBufs<T> {
+pub(super) struct CallBufs<T> {
     bufs: HashMap<BufKey, CallBuf<T>>,
     warm: VecDeque<BufKey>,
 }
@@ -802,11 +807,11 @@ impl<T> Default for CallBufs<T> {
 }
 
 impl<T> CallBufs<T> {
-    fn get(&mut self, key: &BufKey) -> Option<&mut T> {
+    pub(super) fn get(&mut self, key: &BufKey) -> Option<&mut T> {
         self.bufs.get_mut(key).map(|call| &mut call.buf)
     }
 
-    fn follow(&mut self, agent: Option<AgentId>, call: &CallRef, buf: T) {
+    pub(super) fn follow(&mut self, agent: Option<AgentId>, call: &CallRef, buf: T) {
         let key = (agent, call.id.clone());
         self.warm.retain(|warm| *warm != key);
         let moved = self
@@ -817,7 +822,7 @@ impl<T> CallBufs<T> {
         self.bufs.insert(key, CallBuf { buf, root, moved });
     }
 
-    fn observe(&mut self, agent: Option<AgentId>, event: &AgentEvent) {
+    pub(super) fn observe(&mut self, agent: Option<AgentId>, event: &AgentEvent) {
         match event {
             AgentEvent::ToolDone(done) => self.finish((agent, done.call.id.clone())),
             // What the tool drew and still draws is not for anybody any more.
@@ -964,6 +969,7 @@ pub(super) struct Mirror {
 impl Mirror {
     /// The history of {agent}, or of the root without one, up to {last}. The
     /// journal keeps what follows until something is saved in its place.
+    #[cfg(test)]
     fn rewound(&self, agent: Option<AgentId>, last: Option<MakimaId>) -> HistorySnapshot {
         let projection = match self.replica.lock_unpoisoned().projection() {
             Ok(projection) => projection,
@@ -1036,12 +1042,18 @@ pub(super) struct SessionReceiver {
     /// The requests that this client did not answer yet.
     asks: HashMap<AnswerKey, RequestId>,
     events: flume::Sender<SessionNews>,
+    #[cfg(test)]
     shell: flume::Sender<ShellNewsParams>,
     lines: flume::Sender<Passed>,
+    /// Goes behind the line that it comes from.
+    told: Option<Passed>,
     changed: flume::Sender<()>,
-    subagents: HashMap<AgentId, SubagentInfo>,
-    bufs: CallBufs<ShownBuffer>,
+    #[cfg(test)]
+    reader: EventReader,
+    #[cfg(test)]
     running: RunningCalls,
+    #[cfg(test)]
+    resync: Option<Telling>,
     /// The worker's stream for this subscription began. What comes earlier is
     /// of the one before.
     started: bool,
@@ -1083,10 +1095,19 @@ impl SessionReceiver {
     }
 
     /// Hands {line} on as it is, once all that it tells is in the mirror.
-    pub(super) fn pass(&self, line: &str) {
+    pub(super) fn pass(&mut self, line: &str) {
         if self.started {
             let _ = self.lines.send(Passed::Line(line.to_owned()));
         }
+        if let Some(event) = self.told.take() {
+            self.hand(event);
+        }
+    }
+
+    fn hand(&mut self, passed: Passed) {
+        #[cfg(test)]
+        self.read(&passed);
+        let _ = self.lines.send(passed);
     }
 
     /// The replay that the last lines were of is complete.
@@ -1109,6 +1130,9 @@ impl SessionReceiver {
         for _ in 0..commands {
             self.command(CommandEvent::Ran(Err(CONNECTION_LOST.into())));
         }
+        #[cfg(not(test))]
+        drop(shells);
+        #[cfg(test)]
         for id in shells {
             let _ = self.shell.send(ShellNewsParams {
                 session_id: self.session_id.clone(),
@@ -1120,7 +1144,10 @@ impl SessionReceiver {
             });
         }
         self.mirror.mending.store(false, Ordering::Release);
-        self.running = RunningCalls::default();
+        #[cfg(test)]
+        {
+            self.running = RunningCalls::default();
+        }
         let parted = self.parted.get_or_insert_default();
         parted.asks.extend(self.asks.drain().map(|(ask, _)| ask));
         parted.asks.extend(self.given.keys());
@@ -1163,8 +1190,7 @@ impl SessionReceiver {
         for ask in asks.into_iter().filter(|ask| !answers.contains_key(ask)) {
             self.tell(AskNews::Withdrawn(ask));
         }
-        let running = Box::new(self.running.clone());
-        let _ = self.events.send(SessionNews::Resumed(running));
+        self.hand(Passed::Resumed);
         self.wake();
     }
 
@@ -1299,56 +1325,6 @@ impl SessionReceiver {
         self.wake();
     }
 
-    fn subagent(&mut self, entry: SubagentEntry) -> Option<SubagentInfo> {
-        match entry {
-            SubagentEntry::New(subagent) => {
-                let info = subagent_info(*subagent);
-                self.subagents.insert(info.agent_id, info.clone());
-                Some(info)
-            }
-            SubagentEntry::Known(agent) => self.subagents.get(&agent).cloned(),
-        }
-    }
-
-    pub(super) fn event(&mut self, params: SessionEventParams) -> Result<(), CodecError> {
-        let SessionEventParams {
-            session_id: _,
-            event,
-            work,
-            subagent,
-        } = params;
-        let subagent = match subagent {
-            Some(entry) => {
-                let known = self.subagent(entry);
-                if known.is_none() {
-                    tracing::error!("an event of a subagent that was never described");
-                    return Ok(());
-                }
-                known
-            }
-            None => None,
-        };
-        let agent = subagent.as_ref().map(|subagent| subagent.agent_id);
-        let mirror = &self.mirror;
-        let bufs = &mut self.bufs;
-        let rewound = |last| mirror.rewound(agent, last);
-        let event = agent_event(event, rewound, |call, buffer| {
-            let shown = ShownBuffer::new(buffer);
-            let lines = shown.lines();
-            bufs.follow(agent, call, shown);
-            lines
-        })?;
-        bufs.observe(agent, &event);
-        self.running.observe(agent, &event);
-        let news = Box::new(Envelope {
-            event,
-            subagent,
-            identity: work.map(work_identity),
-        });
-        let _ = self.events.send(SessionNews::Agent(news));
-        Ok(())
-    }
-
     pub(super) fn asked(&mut self, request: Request) -> Result<(), RpcError> {
         // The new stream asks again.
         if !self.started {
@@ -1363,7 +1339,7 @@ impl SessionReceiver {
                 session_id: _,
                 request,
             } = read::<COMMANDS_FRONTEND>(params).map_err(|error| invalid(error.to_string()))?;
-            self.command(CommandEvent::Frontend(id, request));
+            self.hand(Passed::Command(CommandEvent::Frontend(id, request)));
             return Ok(());
         }
         let ask = asked(&method, params).map_err(|error| invalid(error.to_string()))?;
@@ -1393,35 +1369,46 @@ impl SessionReceiver {
         None
     }
 
-    fn tell(&self, news: AskNews) {
+    // TODO: this and the asks go with the typed calls, which only tests make now.
+    #[cfg_attr(not(test), expect(clippy::unused_self, reason = "only tests listen"))]
+    fn tell(&self, #[cfg_attr(not(test), expect(unused))] news: AskNews) {
+        #[cfg(test)]
         let _ = self.events.send(SessionNews::Ask(news));
     }
 
-    pub(super) fn root(&self, params: RootNewsParams) -> Result<(), CodecError> {
+    #[cfg(test)]
+    fn root(&self, params: RootNewsParams) -> Result<(), CodecError> {
         let event = Box::new(actor_event(params.news)?);
         let _ = self.events.send(SessionNews::Root(event));
         Ok(())
     }
 
-    /// Answers what to ask the worker for when the update does not fit.
-    pub(super) fn buffer(&mut self, params: ToolBufUpdate) -> Option<ToolBufResync> {
-        let ToolBufUpdate {
-            session_id,
-            id,
-            agent,
-            part: _,
-            update,
-        } = params;
-        let key = (agent, id);
-        let shown = self.bufs.get(&key)?;
-        let error = shown.update(update).err()?;
-        let (agent, id) = key;
-        tracing::warn!(%error, id, "asking for a fresh tool buffer");
-        Some(ToolBufResync {
-            session_id,
-            id,
-            agent,
-        })
+    /// Has the tests of this crate hear what a client reads out of the lines.
+    #[cfg(test)]
+    fn read(&mut self, passed: &Passed) {
+        match passed {
+            Passed::Event(params) => {
+                let mirror = &self.mirror;
+                let rewound = |agent, last| mirror.rewound(agent, last);
+                let envelope = self.reader.read_with((**params).clone(), rewound);
+                if let Some(envelope) = envelope.unwrap() {
+                    let agent = envelope.subagent.as_ref().map(|it| it.agent_id);
+                    self.running.observe(agent, &envelope.event);
+                    let _ = self.events.send(SessionNews::Agent(Box::new(envelope)));
+                }
+            }
+            Passed::Buffer(update) => {
+                self.resync = self.reader.draw((**update).clone());
+            }
+            Passed::Command(event) => {
+                let _ = self.events.send(SessionNews::Command(event.clone()));
+            }
+            Passed::Resumed => {
+                let running = Box::new(self.running.clone());
+                let _ = self.events.send(SessionNews::Resumed(running));
+            }
+            _ => {}
+        }
     }
 
     /// Handles {method} if it is about a session, and answers what the client
@@ -1447,13 +1434,19 @@ impl SessionReceiver {
                 return Ok(self.record(event));
             }
             JOURNAL_SAVED => return Ok(self.saved(&read::<JOURNAL_SAVED>(params)?)),
-            SESSION_EVENT => self.event(read::<SESSION_EVENT>(params)?)?,
+            SESSION_EVENT => {
+                let params = read::<SESSION_EVENT>(params)?;
+                self.told = Some(Passed::Event(Box::new(params)));
+            }
+            #[cfg(test)]
             SESSION_ROOT => self.root(read::<SESSION_ROOT>(params)?)?,
+            // Nobody follows what the main agent did besides.
+            #[cfg(not(test))]
+            SESSION_ROOT => {}
             TOOL_BUF => {
-                return self
-                    .buffer(read::<TOOL_BUF>(params)?)
-                    .map(|resync| SessionCall::resync(&resync))
-                    .transpose();
+                self.hand(Passed::Buffer(Box::new(read::<TOOL_BUF>(params)?)));
+                #[cfg(test)]
+                return Ok(self.resync.take().map(SessionCall::tell));
             }
             SESSION_INPUT => self.input(read::<SESSION_INPUT>(params)?),
             SESSION_CONFIG => self.config(read::<SESSION_CONFIG>(params)?),
@@ -1472,6 +1465,7 @@ impl SessionReceiver {
             SHELL_NEWS => {
                 let news = read::<SHELL_NEWS>(params)?;
                 self.calls.shell(&news);
+                #[cfg(test)]
                 let _ = self.shell.send(news);
             }
             COMMANDS_NEWS => {
@@ -1479,7 +1473,7 @@ impl SessionReceiver {
                     session_id: _,
                     news,
                 } = read::<COMMANDS_NEWS>(params)?;
-                self.command(CommandEvent::News(news));
+                self.hand(Passed::Command(CommandEvent::News(news)));
             }
             LOGIN_NEWS => {
                 let news = read::<LOGIN_NEWS>(params)?;
@@ -1534,6 +1528,7 @@ struct Inbound {
     events: flume::Receiver<SessionNews>,
     /// Weak, so that the events still end with the worker.
     bodies: flume::WeakSender<SessionNews>,
+    #[cfg(test)]
     shell: flume::Receiver<ShellNewsParams>,
     lines: flume::Receiver<Passed>,
     changed: flume::Receiver<()>,
@@ -1642,6 +1637,7 @@ pub(super) struct Subscribing {
 
 fn ends(session_id: String) -> (SessionReceiver, Inbound) {
     let (event_tx, events) = flume::unbounded();
+    #[cfg(test)]
     let (shell_tx, shell) = flume::unbounded();
     let (lines_tx, lines) = flume::unbounded();
     let (changed_tx, changed) = flume::bounded(1);
@@ -1651,12 +1647,17 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
         calls: OpenCalls::default(),
         asks: HashMap::new(),
         events: event_tx,
+        #[cfg(test)]
         shell: shell_tx,
         lines: lines_tx,
         changed: changed_tx,
-        subagents: HashMap::new(),
-        bufs: CallBufs::default(),
+        told: None,
+        #[cfg(test)]
+        reader: EventReader::default(),
+        #[cfg(test)]
         running: RunningCalls::default(),
+        #[cfg(test)]
+        resync: None,
         started: false,
         given: HashMap::new(),
         parted: None,
@@ -1664,6 +1665,7 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
     let inbound = Inbound {
         events,
         bodies: receiver.events.downgrade(),
+        #[cfg(test)]
         shell,
         lines,
         changed,
@@ -1751,6 +1753,11 @@ impl SessionClient {
         self.0.inbound.events.is_empty()
     }
 
+    /// Whether everything that the worker said so far was handed out.
+    pub fn is_quiet(&self) -> bool {
+        self.is_empty() && self.0.inbound.lines.is_empty()
+    }
+
     pub fn try_next(&self) -> Option<SessionNews> {
         self.drive();
         self.0.inbound.events.try_recv().ok()
@@ -1768,11 +1775,13 @@ impl SessionClient {
         .await
     }
 
+    #[cfg(test)]
     pub fn try_next_shell(&self) -> Option<ShellNewsParams> {
         self.drive();
         self.0.inbound.shell.try_recv().ok()
     }
 
+    #[cfg(test)]
     pub async fn next_shell(&self) -> Option<ShellNewsParams> {
         or(
             async { self.0.inbound.shell.recv_async().await.ok() },

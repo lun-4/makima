@@ -808,22 +808,12 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
         drop(child_guard);
         let deadline = Instant::now() + SESSION_OP_TIMEOUT;
         loop {
-            let news = smol::block_on(bounded_session_op(
-                async {
-                    event_loop.sessions[0]
-                        .handles
-                        .events
-                        .next()
-                        .await
-                        .ok_or_else(|| {
-                            "session event stream closed before consuming child input".to_owned()
-                        })
-                },
-                deadline.saturating_duration_since(Instant::now()),
-            ))
-            .expect("child input must reach the session event stream");
-            let SessionNews::Agent(envelope) = news else {
-                panic!("nobody asked anything");
+            assert!(Instant::now() < deadline, "the child took nothing in");
+            let app = &mut event_loop.sessions[0].app;
+            app.hear_lines();
+            let Some(ForLoop::Event(envelope)) = app.take_for_loop() else {
+                thread::yield_now();
+                continue;
             };
             let consumed = matches!(
                 &envelope.event,
@@ -832,7 +822,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
             if consumed {
                 assert_eq!(envelope.subagent.as_ref().unwrap().agent_id, child);
             }
-            event_loop.handle_wake(Wake::Agent(0, envelope)).unwrap();
+            event_loop.handle_agent(0, envelope);
             if consumed {
                 break;
             }
@@ -1330,7 +1320,6 @@ fn queued_command_admission_keeps_agent_after_ui_selection_changes() {
     );
     let mut first = first;
     let target = first.app.selected_activation();
-    let events = first.handles.events.clone();
     let target = target.map(|target| target.agent_id);
     first
         .app
@@ -1338,12 +1327,8 @@ fn queued_command_admission_keeps_agent_after_ui_selection_changes() {
     first.app.active_chat = 1;
     assert_eq!(first.app.selected_activation(), None);
     while first.app.next_ran().is_none() {
-        assert!(
-            events
-                .try_next()
-                .is_none_or(|news| !matches!(news, SessionNews::Ask(_)))
-        );
         first.app.hear_lines();
+        let _ = first.app.take_for_loop();
         thread::yield_now();
     }
     assert_eq!(*seen.lock().unwrap(), Some(first_id));

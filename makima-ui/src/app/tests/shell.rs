@@ -10,11 +10,11 @@ fn reserved_shell_survives_parent_done_until_shell_done() {
     let (far, id) = start_shell(&mut app, agent, "true");
 
     app.update(done_event());
-    assert!(app.shell.active_ids().contains(&id));
+    assert!(app.running_shells().contains(&id));
     assert_eq!(app.chats[0].in_progress_count(), 1);
     end_shell(&mut app, &far, &id, "");
     assert_eq!(app.chats[0].in_progress_count(), 0);
-    assert!(!app.shell.active_ids().contains(&id));
+    assert!(!app.running_shells().contains(&id));
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn agent_error_preserves_shell_and_child_tools() {
 
     end_shell(&mut app, &far, &shell_id, "");
     assert_eq!(app.chats[0].in_progress_count(), 0);
-    assert!(!app.shell.active_ids().contains(&shell_id));
+    assert!(!app.running_shells().contains(&shell_id));
 }
 
 #[test]

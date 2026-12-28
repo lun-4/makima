@@ -291,12 +291,12 @@ impl Queue {
         standing.is_none_or(|it| it.status == RUNNING)
     }
 
-    pub(crate) fn rests_at(&self, agent: &str) -> Option<u64> {
-        let standing = self.standings.get(agent)?;
+    pub(crate) fn resting(&self) -> impl Iterator<Item = (&str, u64)> {
         let waits =
             |it: &Queueing| matches!(it, Queueing::Message { is_displayed, .. } if *is_displayed);
-        let rests = standing.status == IDLE && !standing.queue.iter().any(waits);
-        rests.then_some(standing.presentation)
+        let rests = move |it: &&Standing| it.status == IDLE && !it.queue.iter().any(waits);
+        let standings = self.standings.values().filter(rests);
+        standings.map(|it| (it.agent.as_str(), it.presentation))
     }
 
     /// Whether it takes nothing until it is woken.

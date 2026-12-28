@@ -2398,11 +2398,15 @@ impl Session {
         Some((&picture.media_type, &picture.data))
     }
 
-    /// If the agent does nothing and nothing waits that the user sees as sent, the last presentation of
-    /// its work. Every record of that was heard before.
-    #[must_use]
-    pub fn rests_at(&self, agent: &str) -> Option<u64> {
-        self.queue.rests_at(agent)
+    /// The calls of commands of the user that go on.
+    pub fn running_shells(&self) -> impl Iterator<Item = &str> {
+        self.shells.keys().map(String::as_str)
+    }
+
+    /// Agents that do nothing, and for whom nothing waits that the user sees as sent, each with the last
+    /// presentation of its work. Every record of that was heard before.
+    pub fn resting(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.queue.resting()
     }
 
     /// All that a command of the user said so far, and whether it is over. Its [`Item`](crate::view::Item)

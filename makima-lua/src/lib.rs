@@ -114,10 +114,11 @@ pub use wire::as_json;
 pub use wire::files::{FileFeed, WalkStatus};
 pub use wire::{
     AskAnswer, AskNews, Asked, AskedFor, Asking, BodySink, CommandEvent, DroppedPrompt, EditorCopy,
-    Frontend, FrontendSession, HostEnd, Late, Leaving, LuaPort, McpReader, Passage, Passed, Prompt,
-    Removed, RestoreBatch, RewindOffer, ServedWorker, SessionCalls, SessionClient, SessionNews,
-    ShownConfig, ShownModel, SplashFeed, Surfaces, Telling, ToolClickRequest, Unanswered,
-    WORKER_GONE, WorkerAddress, activation, asked, remove_unchanged_copies, unsaved_edits,
+    EventReader, Frontend, FrontendSession, HostEnd, Late, Leaving, LuaPort, McpReader, Passage,
+    Passed, Prompt, Removed, RestoreBatch, RewindOffer, ServedWorker, SessionCalls, SessionClient,
+    SessionNews, ShownConfig, ShownModel, SplashFeed, Surfaces, Telling, ToolClickRequest,
+    Unanswered, WORKER_GONE, WorkerAddress, activation, asked, remove_unchanged_copies,
+    unsaved_edits,
 };
 
 pub use api::completion::{

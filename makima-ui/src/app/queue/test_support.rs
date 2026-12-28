@@ -36,7 +36,9 @@ impl MessageQueue {
 
 impl App {
     pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
-        self.submit_prompt_to(self.selected_agent_id(), msg)
+        let outcome = self.submit_prompt_to(self.selected_agent_id(), msg);
+        self.follow_outbox();
+        outcome
     }
 
     /// Deferred path: the agent is busy, so park the message and let

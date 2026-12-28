@@ -10,7 +10,6 @@ use crate::components::DisplayRole;
 use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
 use makima_agent::actor::HistoryChange;
-use makima_agent::calls::RunningCalls;
 #[cfg(test)]
 use makima_agent::journal::SessionJournal;
 use makima_agent::journal::SessionJournalSnapshot;
@@ -319,20 +318,15 @@ impl App {
     }
 
     /// Goes on with the conversations of the agents, as far as they have a chat.
-    pub(super) fn follow_conversations(&mut self) -> Dirty {
-        let root = self.queue.root();
-        if let Some(outbox) = self.queue.outbox.as_mut() {
-            outbox.follow_conversations(root);
-        }
+    pub(super) fn follow_conversations(&mut self, resting: &[(AgentId, u64)]) -> Dirty {
         let chats = 0..self.chats.len();
         let dirty = Dirty::any(chats.map(|index| self.go_on_in(index, true)));
-        if let Some(outbox) = &self.queue.outbox {
-            let root = self.queue.root();
-            for (index, chat) in self.chats.iter_mut().enumerate() {
-                let agent = root.filter(|_| index == 0).or(chat.agent_id);
-                if let Some(presentation) = agent.and_then(|it| outbox.rests_at(it)) {
-                    chat.rests(presentation);
-                }
+        let root = self.queue.root();
+        for (index, chat) in self.chats.iter_mut().enumerate() {
+            let agent = root.filter(|_| index == 0).or(chat.agent_id);
+            let rests = resting.iter().find(|(it, _)| Some(*it) == agent);
+            if let Some((_, presentation)) = rests {
+                chat.rests(*presentation);
             }
         }
         dirty
@@ -405,10 +399,9 @@ impl App {
         }
     }
 
-    /// Goes on with a session whose events were missed for a while. {running}
-    /// are the calls that run now.
-    pub(crate) fn resume_session(&mut self, running: RunningCalls) {
-        self.running = running;
+    /// Goes on with a session whose events were missed for a while. What the worker told since it is
+    /// back is known by now, such as the calls that run.
+    pub(crate) fn resume_session(&mut self) {
         self.doubt_draft();
         self.redraw_session();
         self.join_run();

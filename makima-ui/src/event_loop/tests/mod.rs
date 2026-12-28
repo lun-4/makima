@@ -29,8 +29,8 @@ use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, Trus
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
 use makima_lua::{
     CommandEvent, CommandNews, CommandOutcome, ConfigureChange, OpenParams, OpenReason,
-    OpenSession, RewindResult, SessionClient, SessionNews, SessionRequest, SessionServices,
-    SessionSource, UiReply,
+    OpenSession, RewindResult, SessionClient, SessionRequest, SessionServices, SessionSource,
+    UiReply,
 };
 use makima_providers::{Message, ModelId, PreparedProvider};
 use makima_storage::StateDir;
@@ -576,7 +576,7 @@ pub(super) fn pump_until(
         follow_store(event_loop);
         for index in 0..event_loop.sessions.len() {
             while let Some(news) = event_loop.sessions[index].handles.events.try_next() {
-                event_loop.handle_wake(Wake::session(index, news)).unwrap();
+                let _ = event_loop.handle_wake(Wake::session(index, news)).unwrap();
             }
         }
         let _ = event_loop.tick();
@@ -874,16 +874,21 @@ pub(super) fn command_outcome(
         let outcome = event_loop.sessions[idx].app.next_ran();
         // Every event from before the outcome is there by now.
         while let Some(event) = pump_command(event_loop, idx) {
-            match event {
-                CommandEvent::News(_) => event_loop.sessions[idx].app.told_later().push_back(event),
-                event => event_loop.handle_command(idx, event),
-            }
+            keep_or_handle(event_loop, idx, event);
         }
         if let Some(outcome) = outcome {
             return outcome;
         }
         std::thread::yield_now();
         assert!(Instant::now() < deadline, "nothing came of the command");
+    }
+}
+
+/// What a command changed is for [`next_command_event`].
+fn keep_or_handle(event_loop: &mut EventLoop<'_>, idx: usize, event: CommandEvent) {
+    match event {
+        CommandEvent::News(_) => event_loop.sessions[idx].app.told_later().push_back(event),
+        event => event_loop.handle_command(idx, event),
     }
 }
 
@@ -894,8 +899,10 @@ pub(super) fn next_internal(event_loop: &mut EventLoop<'_>) -> InternalEvent {
         if let Ok(event) = event_loop.internal_rx.try_recv() {
             return event;
         }
-        for runtime in &mut event_loop.sessions {
-            runtime.app.hear_lines();
+        for idx in 0..event_loop.sessions.len() {
+            while let Some(event) = next_told(event_loop, idx) {
+                keep_or_handle(event_loop, idx, event);
+            }
         }
         assert!(
             Instant::now() < deadline,
@@ -938,18 +945,24 @@ fn pump_command(event_loop: &mut EventLoop<'_>, idx: usize) -> Option<CommandEve
     while let Ok(event) = event_loop.internal_rx.try_recv() {
         event_loop.handle_internal(event);
     }
-    event_loop.sessions[idx].app.hear_lines();
     while let Some(news) = event_loop.sessions[idx].handles.events.try_next() {
-        match news {
-            SessionNews::Command(event) => {
-                // The lines before it come first, as in the loop.
-                event_loop.sessions[idx].app.hear_lines();
-                return Some(event);
-            }
-            news => event_loop.handle_wake(Wake::session(idx, news)).unwrap(),
+        let _ = event_loop.handle_wake(Wake::session(idx, news)).unwrap();
+    }
+    next_told(event_loop, idx)
+}
+
+/// Goes on as the loop does, up to the next that is of a command.
+fn next_told(event_loop: &mut EventLoop<'_>, idx: usize) -> Option<CommandEvent> {
+    loop {
+        event_loop.sessions[idx].app.hear_lines();
+        event_loop.sessions[idx].app.take_late_answers();
+        event_loop.settle_approval(idx);
+        match event_loop.sessions[idx].app.take_for_loop()? {
+            ForLoop::Command(event) => return Some(event),
+            ForLoop::Event(envelope) => event_loop.handle_agent(idx, envelope),
+            ForLoop::Resumed => event_loop.sessions[idx].app.resume_session(),
         }
     }
-    None
 }
 
 /// The next thing session {idx} hears of its commands, not yet shown.

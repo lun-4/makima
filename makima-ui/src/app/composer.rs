@@ -291,6 +291,7 @@ impl App {
         }
         self.take_late_answers();
         self.follow_lines();
+        self.follow_past_loop();
         let _ = self.poll_image_paste();
         self.attach_parked_images();
         let departed = self.drafts.departed();

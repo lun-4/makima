@@ -255,11 +255,10 @@ impl App {
         else {
             return SubmitOutcome::Rejected(CLOSED_AGENT_ERR.into());
         };
-        let before = self.run_id;
         let QueuedMessage { text, images } = msg;
         match self.send(agent, Submission { text, images }, true) {
-            Ok(()) if self.run_id != before => SubmitOutcome::Started,
-            Ok(()) => SubmitOutcome::Queued,
+            Ok(true) => SubmitOutcome::Started,
+            Ok(false) => SubmitOutcome::Queued,
             Err(error) => SubmitOutcome::Rejected(error),
         }
     }

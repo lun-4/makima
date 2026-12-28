@@ -18,6 +18,7 @@ use makima_storage::sessions::full_records;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::ForLoop;
 use crate::app::{App, RESTORE_PRESENTATION};
 
 /// In front of the result of a child, for the model.
@@ -364,6 +365,10 @@ impl App {
             outbox.hear(Passed::Line(line));
         }
         self.follow_outbox();
+        // The test gives the app its events, so nobody takes those of a session that is there as well.
+        while let Some(ForLoop::Event(_)) = self.take_for_loop() {
+            self.follow_outbox();
+        }
     }
 
     /// The session of the fixture is another one now.

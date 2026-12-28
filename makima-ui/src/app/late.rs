@@ -162,13 +162,14 @@ impl App {
 mod tests {
     use makima_agent::journal::Draft;
     use makima_domain::id::MakimaId;
-    use makima_lua::AskAnswer;
+    use makima_lua::{AskAnswer, Passed};
     use makima_protocol::acp::SESSION_PROMPT;
     use makima_protocol::ask::AnswerKey;
     use makima_protocol::method::{COMMANDS_RUN, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE};
     use makima_providers::ImageMediaType;
     use serde_json::json;
 
+    use super::super::outbox::ForLoop;
     use super::super::outbox::test_support::FarEnd;
     use super::super::tests::test_app;
     use super::*;
@@ -492,5 +493,55 @@ mod tests {
                 "{notice}"
             );
         }
+    }
+
+    /// An event of the main agent, as the wire has it.
+    fn settles(app: &App) -> Passed {
+        let event = json!({
+            "session_id": app.state.projection.id,
+            "event": { "type": "queue_settled" },
+        });
+        Passed::Event(Box::new(serde_json::from_value(event).unwrap()))
+    }
+
+    /// The answer comes while a key is handled, and an event is in front of what is behind it. Nothing of
+    /// that is lost, and nothing goes before the event.
+    #[test]
+    fn what_is_heard_while_a_key_is_handled_waits_behind_the_event() {
+        const REASON: &str = "no such agent";
+        let mut app = test_app();
+        let worker = app.far_end();
+        send(&mut app, TEXT);
+        let prompt = worker.asked(SESSION_PROMPT).unwrap();
+        worker.passes_meanwhile(settles(&app));
+        worker.refuses_meanwhile(prompt, REASON);
+        let agent = app.agent_in(None);
+        // Nobody answers this one, so all of that is heard.
+        app.ask(|calls| calls.read_plan(agent, true), |_, _| {});
+        assert!(app.is_sending(), "nothing changes while the key is handled");
+        assert!(!app.input_box.buffer.value().contains(TEXT));
+
+        app.hear_lines();
+        assert!(!app.input_box.buffer.value().contains(TEXT));
+        assert!(matches!(app.take_for_loop(), Some(ForLoop::Event(_))));
+        app.hear_lines();
+        assert!(app.input_box.buffer.value().contains(TEXT));
+        assert!(app.take_for_loop().is_none());
+    }
+
+    /// The loop does not take events of a tab that goes.
+    #[test]
+    fn what_came_back_behind_an_event_is_the_draft_when_the_tab_goes() {
+        let mut app = test_app();
+        let worker = app.far_end();
+        send(&mut app, TEXT);
+        let prompt = worker.asked(SESSION_PROMPT).unwrap();
+        worker.passes(settles(&app));
+        worker.refuses(prompt, REFUSED);
+        app.leave_input();
+        app.refresh_session_projection();
+        let kept = app.session_projection();
+        let texts = kept.draft(None).map(Draft::text);
+        assert_eq!(texts.map(|text| text.matches(TEXT).count()), Some(1));
     }
 }

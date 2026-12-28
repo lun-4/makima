@@ -98,6 +98,8 @@ impl App {
             _ => Value::Null,
         };
         self.hear_line(passed);
+        self.follow_outbox();
+        self.show_asks();
         Some(line)
     }
 
@@ -227,6 +229,15 @@ impl FarEnd {
         let line = json!({ "jsonrpc": "2.0", "id": request, "error": error });
         let mut meanwhile = self.meanwhile.lock_unpoisoned();
         meanwhile.push_back(Passed::Line(line.to_string()));
+    }
+
+    pub(crate) fn passes(&self, passed: Passed) {
+        self.passed.send(passed).unwrap();
+    }
+
+    /// As [`Self::passes`], while the client waits for the answer to what it sends next.
+    pub(crate) fn passes_meanwhile(&self, passed: Passed) {
+        self.meanwhile.lock_unpoisoned().push_back(passed);
     }
 
     /// As [`Self::breaks`], while the client waits for the answer to what it sends next.

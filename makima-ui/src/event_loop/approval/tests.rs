@@ -23,7 +23,7 @@ use makima_domain::{
     Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch,
     ThinkingConfig as DomainThinkingConfig,
 };
-use makima_lua::{Loopback, PluginHost, SessionNews, UiAction};
+use makima_lua::{Loopback, PluginHost, UiAction};
 use makima_protocol::method::SESSION_EVENT;
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
@@ -45,9 +45,9 @@ use super::super::tests::{
     connect, open_client, preparer, pump_until, set_preparer, show_client, shutdown_manager,
     sync_preparer, with_event_loop,
 };
-use super::super::wake::Wake;
 use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
+use crate::app::outbox::ForLoop;
 use crate::components::keybindings::key;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::picker::Picker;
@@ -1318,8 +1318,7 @@ fn next_news_with(
     mut before: impl FnMut(&str),
 ) -> Approval {
     let deadline = Instant::now() + WAIT;
-    let mut events_before = 0;
-    let approval = loop {
+    loop {
         while let Ok(event) = event_loop.internal_rx.try_recv() {
             event_loop.handle_internal(event);
         }
@@ -1327,31 +1326,23 @@ fn next_news_with(
         // One by one, as events of the turn may be right behind the answer.
         let line = app.hear_next();
         if let Some(approved) = app.approved.take() {
-            break approved;
+            return approved;
         }
         match line {
             Some(line) if line["method"] == SESSION_EVENT => {
                 before(line["params"]["event"]["type"].as_str().unwrap());
-                events_before += 1;
             }
             Some(_) => {}
             None => std::thread::yield_now(),
         }
-        assert!(Instant::now() < deadline, "the approval got no answer");
-    };
-    while events_before > 0
-        && let Some(news) = event_loop.sessions[index].handles.events.try_next()
-    {
-        match news {
-            // A wake would go on with an approval that came by now.
-            SessionNews::Agent(envelope) => {
-                events_before -= 1;
-                event_loop.handle_agent(index, envelope);
-            }
-            news => event_loop.handle_wake(Wake::session(index, news)).unwrap(),
+        match event_loop.sessions[index].app.take_for_loop() {
+            Some(ForLoop::Event(envelope)) => event_loop.handle_agent(index, envelope),
+            Some(ForLoop::Command(event)) => event_loop.handle_command(index, event),
+            Some(ForLoop::Resumed) => panic!("the link was never away"),
+            None => {}
         }
+        assert!(Instant::now() < deadline, "the approval got no answer");
     }
-    approval
 }
 
 /// Shows what came of the approval.

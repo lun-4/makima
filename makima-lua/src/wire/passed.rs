@@ -4,6 +4,7 @@
 
 use makima_protocol::acp::SESSION_REQUEST_PERMISSION;
 use makima_protocol::command::CompletionUpdate;
+use makima_protocol::event::SessionEventParams;
 use makima_protocol::login::LoginNewsParams;
 use makima_protocol::method::{
     ANSWERED, ASK_WITHDRAWN, AUTH_REQUIRED, JOURNAL, JOURNAL_SAVED, JOURNAL_START, QUESTION,
@@ -11,6 +12,9 @@ use makima_protocol::method::{
     SESSION_STATE, SHELL_NEWS,
 };
 use makima_protocol::rpc::RequestId;
+use makima_protocol::tool::ToolBufUpdate;
+
+use super::session_call::CommandEvent;
 
 /// Each subscription has the ids up to the next multiple. Those below the first one are of the
 /// connection itself.
@@ -38,6 +42,11 @@ const PASSED: [&str; 15] = [
 pub enum Passed {
     /// Without its end.
     Line(String),
+    /// What the line before this one tells of. An [`EventReader`](super::EventReader) reads it.
+    Event(Box<SessionEventParams>),
+    /// What a running call draws now. The same reader takes it.
+    Buffer(Box<ToolBufUpdate>),
+    Command(CommandEvent),
     /// Of a login that this client [started](super::SessionCalls::start_login).
     Login(LoginNewsParams),
     /// For something that this client [completes](super::SessionCalls::complete).
@@ -48,6 +57,8 @@ pub enum Passed {
     Lost,
     /// It is there again, over the connection with this number.
     Back(u64),
+    /// The client has everything again that the worker knows. What happened in between was missed.
+    Resumed,
 }
 
 /// The last id before those of {subscription}.
