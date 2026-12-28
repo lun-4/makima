@@ -1326,9 +1326,9 @@ fn a_click_beside_a_login_does_not_cancel_it(is_waiting: bool) {
 #[test]
 fn two_clicks_beside_a_list_close_only_that() {
     let mut screen = opened();
-    screen.part(SessionPart::Asks(vec![question()]));
     let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
     screen.home.handle(Event::Key(search));
+    screen.part(SessionPart::Asks(vec![question()]));
     assert!(screen.text().contains(" Search "));
     screen.told();
     screen.click(0, 1);

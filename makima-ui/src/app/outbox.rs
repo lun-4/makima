@@ -26,7 +26,7 @@ use makima_client::{
 use makima_domain::id::AgentId;
 use makima_lua::{
     AnswerKey, AskAnswer, AskNews, Asking, CommandEvent, EventReader, Passed, SessionCalls,
-    SessionClient, ShownConfig, StateNews, StateReader, Telling, WORKER_GONE, asked,
+    SessionClient, ShownConfig, StateReader, Telling, WORKER_GONE, asked,
 };
 use makima_providers::{ImageMediaType, ImageSource};
 use serde_json::Value;
@@ -53,7 +53,7 @@ pub(crate) const LOST_MEANWHILE: &str =
 /// So many lines are heard in one turn of the event loop at most, and looked at before their turn. A flood
 /// starves neither the keys nor the screen.
 pub(crate) const MOST_AT_ONCE: usize = 256;
-const NOT_LOADED: &str = "This session could not be read again. Its title, its cost and what plugins see are of before. Open it again to read it anew";
+const NOT_LOADED: &str = "This session could not be read again. You can go on, but its title, its cost and what plugins see may be out of date. Open it again to update them.";
 const TAKEN_BACK: &str = "You wrote something else meanwhile";
 
 /// The way of whole lines to the worker and back.

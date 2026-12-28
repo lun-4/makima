@@ -842,7 +842,7 @@ fn a_run_that_settled_before_its_agent_ended_is_no_failed_exit() {
         runtime.app.refresh_session_projection();
         assert!(runtime.handles.events.is_quiet());
         assert!(!runtime.has_gone_on_with_all());
-        event_loop.drain_channels().unwrap();
+        let _ = event_loop.drain_channels().unwrap();
         event_loop.go_on(0);
         assert!(!event_loop.sessions[0].notifications.waiting_for_drain());
     });

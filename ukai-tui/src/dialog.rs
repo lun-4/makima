@@ -156,7 +156,7 @@ impl Shown {
         self.dialog.kind == DialogKind::Plan
     }
 
-    pub(super) fn id(&self) -> u64 {
+    pub(super) fn id(&self) -> u32 {
         self.dialog.id
     }
 

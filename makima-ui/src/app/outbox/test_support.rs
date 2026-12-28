@@ -115,13 +115,13 @@ impl App {
 
     /// Hears no more than one line, and gives it back.
     pub(crate) fn hear_next(&mut self) -> Option<Value> {
-        let outbox = self.queue.outbox.as_ref()?;
+        let outbox = self.queue.outbox.as_mut()?;
         let passed = outbox.next_line(|lines| lines.try_next()).ok()?;
         let line = match &passed {
             Passed::Line(line) => serde_json::from_str(line).unwrap(),
             _ => Value::Null,
         };
-        self.hear_line(passed);
+        outbox.hear(passed);
         self.follow_outbox();
         self.show_asks();
         Some(line)

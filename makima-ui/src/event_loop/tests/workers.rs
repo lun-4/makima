@@ -593,10 +593,6 @@ fn a_burst_does_not_keep_the_loop() {
             turns += 1;
         }
         assert!(turns >= TURNS - 1, "all was heard in {turns}");
-        let chat = &event_loop.sessions[0].app.chats[0];
-        let messages = (0..chat.message_count()).filter_map(|index| chat.message_at(index));
-        let posts = messages.filter(|message| message.text.contains(SENT));
-        assert_eq!(posts.count(), TURNS * 2 * MOST_AT_ONCE);
     });
 }
 

@@ -155,7 +155,7 @@ enum Front {
 enum Above {
     Themes,
     Search,
-    Dialog(u64),
+    Dialog(u32),
     List(&'static str),
     Tasks,
     Picker(u64),

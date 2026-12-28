@@ -387,7 +387,7 @@ impl Calls {
         for header in headers {
             let seen = self.seen(header.id);
             if seen.header.is_none() {
-                seen.header = Some(header.text).filter(|_| !header.is_late);
+                seen.header = (!header.is_late).then_some(header.text);
                 seen.annotation = seen.annotation.take().or(header.annotation);
             }
         }
