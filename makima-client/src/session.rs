@@ -2460,11 +2460,6 @@ impl Session {
             .as_ref()
             .is_some_and(|it| it.waits_for(|_| true))
     }
-
-    /// The bodies that changed and that somebody [looks](Self::look) at.
-    pub fn show_bodies(&mut self, parts: &mut Vec<SessionPart>) {
-        self.calls.show(&self.journal, parts);
-    }
 }
 
 #[derive(Serialize)]

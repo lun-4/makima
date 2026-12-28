@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
     ops::Range,
+    slice,
 };
 
 use makima_json::from_str;
@@ -352,8 +353,12 @@ impl Conversation {
 
     /// Whether an answer only says that it is none.
     fn says_nothing(&self, moment: usize) -> bool {
-        let pieces = &self.pieces[self.moments[moment].pieces.clone()];
-        matches!(pieces, [Piece::Answer { text, picture: None, .. }] if text == EMPTY_ANSWER)
+        is_empty_answer(&self.pieces[self.moments[moment].pieces.clone()])
+    }
+
+    fn shows_no_answer_last(&self) -> bool {
+        let last = self.shown.last();
+        last.is_some_and(|last| is_empty_answer(slice::from_ref(&self.pieces[*last])))
     }
 
     /// What `unsaid` has and the records lack goes to where it was written. Gives how many items stay as
@@ -1324,7 +1329,12 @@ impl Journal {
         (conversation.broke_off, conversation.stop) = (None, None);
         if is_answer {
             conversation.failure = None;
-            conversation.add(id, answered(message.content, generation, has_pictures));
+            let mut pieces = answered(message.content, generation, has_pictures);
+            // A model that stalls says it with each try.
+            if is_empty_answer(&pieces) && conversation.shows_no_answer_last() {
+                pieces.clear();
+            }
+            conversation.add(id, pieces);
             conversation.answer = conversation.last;
             change.spoke.push(agent.to_owned());
         } else {
@@ -1334,6 +1344,10 @@ impl Journal {
             change.heard.push(agent.to_owned());
         }
     }
+}
+
+fn is_empty_answer(pieces: &[Piece]) -> bool {
+    matches!(pieces, [Piece::Answer { text, picture: None, .. }] if text == EMPTY_ANSWER)
 }
 
 /// Whether the user said it, for the model.
@@ -1849,6 +1863,27 @@ mod tests {
             apply(&mut journal, &failed(text_of_it));
         }
         assert_eq!(journal.len(ROOT), expected);
+    }
+
+    #[test]
+    fn a_model_that_stalls_again_and_again_says_nothing_once() {
+        let mut journal = journal([text("1", "user", "go")]);
+        for id in ["2", "3", "4"] {
+            apply(&mut journal, &text(id, ASSISTANT, EMPTY_ANSWER));
+        }
+        assert_eq!(words(&journal, ROOT), ["user:go", "agent:(empty)"]);
+    }
+
+    /// It would go back to itself for ever.
+    #[test]
+    fn a_call_that_names_itself_as_its_parent_is_an_outermost_one() {
+        let mut journal = Journal::default();
+        let opened = json!({ "op": "opened", "parent": "c1", "tool": "bash" });
+        let change = apply(
+            &mut journal,
+            &json!({ "t": "call", "id": "c1", "d": opened }),
+        );
+        assert!(change.calls.contains(&"c1".to_owned()));
     }
 
     #[test]

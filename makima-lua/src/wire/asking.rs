@@ -19,7 +19,7 @@ use makima_protocol::method::{
     MODELS_CAPABILITIES, Method, PLAN_APPROVE, PLAN_APPROVE_CANCEL, PLAN_READ, REWIND,
     REWIND_CANCEL, REWIND_COMMIT, RequestMethod, SESSION_BACKGROUND, SESSION_CONFIGURE,
     SESSION_DRAFT, SESSION_INTERRUPTED, SESSION_PLAN, SESSION_SAVE, SESSION_SYNC, SESSION_TITLE,
-    SESSION_WAKE, TOOL_HEADERS,
+    SESSION_WAKE,
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{
@@ -30,7 +30,6 @@ use makima_protocol::rewind::{
 };
 use makima_protocol::session::Interrupted;
 use makima_protocol::subscribe::SessionParams;
-use makima_protocol::tool::{ToolHeader, ToolHeaders, ToolHeadersParams};
 use makima_providers::{ModelCapabilities, ModelTier};
 use serde_json::{Value, from_value, json};
 
@@ -119,14 +118,6 @@ impl SessionCalls {
     /// What an earlier process left unfinished, as the worker counts it.
     pub fn interrupted(&self) -> Asking<Interrupted> {
         Asking::of::<SESSION_INTERRUPTED>(&self.session(), |interrupted| interrupted)
-    }
-
-    /// How the saved calls `ids` are headed, or all of them. One that the session does not have is left
-    /// out.
-    pub fn tool_headers(&self, ids: Option<Vec<String>>) -> Asking<Vec<ToolHeader>> {
-        let session_id = self.session_id.clone();
-        let params = ToolHeadersParams { session_id, ids };
-        Asking::of::<TOOL_HEADERS>(&params, |ToolHeaders { headers }| headers)
     }
 
     /// Changes what `agent` runs with, as long as `incarnation` runs. Its place among the changes is

@@ -18,7 +18,7 @@ use makima_config::UiConfig;
 #[cfg(test)]
 use makima_lua::SplashLines;
 use makima_lua::{BodySink, RestoreBatch, WinView};
-use makima_providers::{ContentBlock, ImageSource, Message, ModelId, Role};
+use makima_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, ImageSource, Message, ModelId, Role};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -280,7 +280,10 @@ impl Chat {
                 cache,
             })),
             AgentEvent::Nudge => {
-                if panel.last_message_text() != NUDGE_TEXT {
+                // Between two of them the model may have said that it says nothing.
+                let mut texts = panel.messages().iter().rev().map(|it| it.text.as_str());
+                let last = texts.find(|text| *text != EMPTY_RESPONSE_MARKER);
+                if last != Some(NUDGE_TEXT) {
                     let role = DisplayRole::Assistant;
                     self.push(DisplayMessage::new(role, NUDGE_TEXT.into()));
                 }
@@ -834,6 +837,18 @@ mod tests {
 
         assert!(chat.last_message_is_plan());
         assert!(chat.last_message_text().contains(PLAN));
+    }
+
+    #[test]
+    fn a_model_that_stalls_again_is_told_so_once() {
+        let mut chat = chat();
+        for _ in 0..3 {
+            let nothing = EMPTY_RESPONSE_MARKER.into();
+            chat.push(DisplayMessage::new(DisplayRole::Assistant, nothing));
+            chat.handle_event(AgentEvent::Nudge, None);
+        }
+        let texts = chat.messages().iter().map(|it| it.text.as_str());
+        assert_eq!(texts.filter(|text| *text == NUDGE_TEXT).count(), 1);
     }
 
     #[test]
