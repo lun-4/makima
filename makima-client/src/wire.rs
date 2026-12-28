@@ -689,6 +689,8 @@ record! {
         pub(crate) id: String,
         pub(crate) text: String,
         pub(crate) annotation: Option<String>,
+        /// The text only names the tool, as no plugin answered yet.
+        pub(crate) is_late: bool = default,
     }
 }
 
@@ -2061,11 +2063,13 @@ mod tests {
             id: CALL.to_owned(),
             text: NAME.to_owned(),
             annotation: Some(MESSAGE.to_owned()),
+            is_late: true,
         };
         let expected = Header {
             id: CALL.to_owned(),
             text: NAME.to_owned(),
             annotation: Some(MESSAGE.to_owned()),
+            is_late: true,
         };
         let written = ToolHeaders {
             headers: vec![header],

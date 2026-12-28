@@ -1077,7 +1077,7 @@ export type ToolHeadersParams = { session_id: string; ids?: Array<string> };
 
 export type ToolHeaders = { headers: Array<ToolHeader> };
 
-export type ToolHeader = { id: string; text: string; annotation?: string };
+export type ToolHeader = { id: string; text: string; annotation?: string; is_late?: boolean };
 
 export type NoticeLevel =
   | "info"

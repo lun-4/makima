@@ -223,30 +223,29 @@ pub(crate) struct Heading {
 }
 
 /// Writes all of them, and waits for plugins for as long as one or the other goes on. A call whose plugin
-/// does not answer by then is left out, so that the client can ask again. If `is_soon`, nobody waits at
-/// all, and such a call is headed by the name of its tool.
+/// does not answer by then is headed by the name of its tool. It says that it is late, so that the client
+/// can ask again, unless `is_soon`: then nobody waits at all.
 pub(crate) async fn write_headings(headings: Vec<Heading>, is_soon: bool) -> Vec<ToolHeader> {
     let mut headers = Vec::new();
     let mut waiting = FuturesUnordered::new();
-    let mut late = HashSet::new();
     for (place, heading) in headings.into_iter().enumerate() {
         let Heading {
             id,
             text,
             annotation,
         } = heading;
-        let text = match text {
-            HeaderFuture::Ready(text) => text.text(),
+        let (text, is_pending) = match text {
+            HeaderFuture::Ready(text) => (text.text(), false),
             HeaderFuture::Pending { fallback, fut } => {
-                late.insert(place);
                 waiting.push(async move { (place, fut.await) });
-                fallback
+                (fallback, true)
             }
         };
         headers.push(ToolHeader {
             id,
             text,
             annotation,
+            is_late: is_pending && !is_soon,
         });
     }
     while !is_soon && !waiting.is_empty() {
@@ -259,11 +258,9 @@ pub(crate) async fn write_headings(headings: Vec<Heading>, is_soon: bool) -> Vec
             break;
         };
         headers[place].text = text.text();
-        late.remove(&place);
+        headers[place].is_late = false;
     }
-    let headers = headers.into_iter().enumerate();
-    let headers = headers.filter(|(place, _)| is_soon || !late.contains(place));
-    headers.map(|(_, header)| header).collect()
+    headers
 }
 
 /// The headings of the calls that {journal} has saved, those of {ids} or all.
@@ -544,6 +541,7 @@ mod tests {
     const SESSION: &str = "session";
     const CALL: &str = "t1";
     const TOOL: &str = "bash";
+    const NOTE: &str = "3 matches";
     const RESTORE_OUTPUT: &str = "restored";
     const RESTORE_THEME_GEN: u64 = 7;
 
@@ -728,7 +726,7 @@ mod tests {
         let heading = |id: &str, text: HeaderFuture| Heading {
             id: id.to_owned(),
             text,
-            annotation: None,
+            annotation: Some(NOTE.to_owned()),
         };
         let pending = |fut| HeaderFuture::Pending {
             fallback: TOOL.to_owned(),
@@ -746,7 +744,14 @@ mod tests {
             ),
         ];
         let headers = smol::block_on(write_headings(headings, false));
-        let texts: Vec<_> = headers.iter().map(|it| (&*it.id, &*it.text)).collect();
-        assert_eq!(texts, [("comes", "ls"), ("is_there", "pwd")]);
+        let texts = headers.iter().map(|it| (&*it.id, &*it.text, it.is_late));
+        let expected = [
+            ("hangs", TOOL, true),
+            ("comes", "ls", false),
+            ("is_there", "pwd", false),
+        ];
+        assert_eq!(texts.collect::<Vec<_>>(), expected);
+        let notes = headers.iter().filter_map(|it| it.annotation.as_deref());
+        assert_eq!(notes.collect::<Vec<_>>(), [NOTE; 3]);
     }
 }

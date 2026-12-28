@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::buffer::{BufferSnapshot, BufferUpdate};
+use crate::key::is_false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,4 +138,7 @@ pub struct ToolHeader {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotation: Option<String>,
+    /// No plugin headed it yet, so the text only names the tool. Asking again may bring more.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_late: bool,
 }

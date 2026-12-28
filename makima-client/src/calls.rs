@@ -387,7 +387,7 @@ impl Calls {
         for header in headers {
             let seen = self.seen(header.id);
             if seen.header.is_none() {
-                seen.header = Some(header.text);
+                seen.header = Some(header.text).filter(|_| !header.is_late);
                 seen.annotation = seen.annotation.take().or(header.annotation);
             }
         }
@@ -1437,8 +1437,11 @@ mod tests {
     /// Once more, as the plugin may have been slow only then.
     #[test]
     fn a_call_that_no_plugin_headed_in_time_is_asked_about_again_once() {
+        const NOTE: &str = "3 matches";
         let mut calls = Calls::new(true, true);
-        let none = || from_str(r#"{ "headers": [] }"#).unwrap();
+        let late = json!({ "id": CALL, "text": "grep", "annotation": NOTE, "is_late": true });
+        let late = json!({ "headers": [late] }).to_string();
+        let none = || from_str(&late).unwrap();
         let mut asked = calls.ask_headers(SESSION, [CALL.to_owned()].into_iter());
         for _ in 1..MOST_HEADER_ASKS {
             let late = calls.headed(asked.unwrap().0, none());
@@ -1446,5 +1449,11 @@ mod tests {
             asked = calls.ask_headers(SESSION, late.into_iter());
         }
         assert!(calls.headed(asked.unwrap().0, none()).is_empty());
+        let seen = &calls.seen[CALL];
+        assert_eq!(
+            seen.header, None,
+            "its row says more than the name of the tool"
+        );
+        assert_eq!(seen.annotation.as_deref(), Some(NOTE));
     }
 }
