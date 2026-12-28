@@ -163,6 +163,9 @@ jobs:
       - run: just test
         env:
           NEXTEST_TEST_THREADS: 16
+      - run: just test-socket
+        env:
+          NEXTEST_TEST_THREADS: 16
       # These live here to reuse the warm target dir instead of building the graph again.
       - run: just gen-docs-check
       - run: just build
