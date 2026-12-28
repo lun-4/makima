@@ -605,7 +605,7 @@ impl Session {
             self.tell(turn, self.word.within(SHELL_LOST_BEHIND), true);
         }
         for (id, _) in mem::take(&mut self.shells) {
-            self.end_shell(&id, SHELL_LOST.to_owned(), true);
+            self.cut_shell(&id, SHELL_LOST);
             if self.has_fields {
                 turn.out.field_news(FieldNews::ShellLost { id });
             }
@@ -2087,6 +2087,16 @@ impl Session {
             .has_shells(self.shells.values().cloned().collect());
     }
 
+    /// It ends without a word of the worker. What it printed stays, with `why` below that.
+    fn cut_shell(&mut self, id: &str, why: &str) {
+        let printed = self.calls.shell_said(&self.journal, id);
+        let printed = printed
+            .map(|(text, _)| text.trim_end())
+            .filter(|it| !it.is_empty());
+        let output = printed.map_or_else(|| why.to_owned(), |text| format!("{text}\n{why}"));
+        self.end_shell(id, output, true);
+    }
+
     fn end_shell(&mut self, id: &str, output: String, is_error: bool) {
         self.journal.shell_ended(id, output, is_error);
         self.calls.shell_ended(id);
@@ -2241,7 +2251,7 @@ impl Session {
             );
             self.notify(turn, &cancel);
             self.shells.remove(&id);
-            self.end_shell(&id, SHELL_STOPPED.to_owned(), true);
+            self.cut_shell(&id, SHELL_STOPPED);
         }
         let mut asked = Vec::new();
         let waiting = match self.has_fields {

@@ -6,7 +6,8 @@
     {"include": "parts/open.json"},
     {"user": "send", "text": "!!make"},
     {"on": "thread", "expect": {"method": "_makima/session/shell/run", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "command": "make", "visible": false}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/shell/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "id": "shell-1", "news": {"type": "output", "content": "one\n"}}}},
     {"on": "thread", "cut": "the machine hung up"},
-    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"user": "!! make"}, {"call": "shell-1", "state": "failed"}]}}}
+    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"user": "!! make"}, {"call": "shell-1", "state": "failed", "text": "one\nThe link broke while this ran"}]}}}
   ]
 }
