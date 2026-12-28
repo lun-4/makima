@@ -10,6 +10,7 @@ use test_case::test_case;
 use super::super::rc::{ENTER, INTERRUPT, only_session, open_by, until_turn};
 use super::super::terminal::Tui;
 use super::both::rows;
+use super::tui::TOO_EARLY;
 use super::web::PICTURE;
 use super::*;
 
@@ -575,6 +576,7 @@ fn what_the_agent_asks() {
     let call = json!({ "command": "echo hello" });
     talk.ask(PROMPT).call("bash", &call);
     talk.tui.wait_for_text("defer, keep typing");
+    talk.tui.wait_for_frame(TOO_EARLY, false);
     talk.tui.type_keys(b"n");
     talk.tui.wait_for_text("guidance");
     let turn = until_turn(&talk.home, &mut talk.tui, ENTER);

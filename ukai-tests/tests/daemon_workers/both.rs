@@ -218,6 +218,7 @@ fn a_turn_looks_the_same_on_both() {
     both.same("streams", PROMPT, "two");
     turn.call("bash", &json!({ "command": "echo hello; echo there" }));
     both.same("permission", PROMPT, "defer, keep typing");
+    both.makima.wait_for_frame(TOO_EARLY, false);
     both.makima.type_keys(b"y");
     let turn = both.next_turn();
     both.same("call", PROMPT, "(2 lines)");
