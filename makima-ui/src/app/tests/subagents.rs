@@ -930,7 +930,7 @@ fn root_cancel_preserves_subagent_auth_retry() {
     deliver_news(&mut app);
 
     assert_eq!(app.pending_auth.front(), Some(&shown_key(&answer)));
-    auth_retry_enter(&mut app);
+    app.press_enter();
     assert_eq!(answer.try_recv().unwrap(), "");
     assert!(app.pending_auth.is_empty());
 }

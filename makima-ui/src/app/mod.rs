@@ -2816,7 +2816,6 @@ impl App {
         self.submit_released = true;
         if let Some(ask) = self.pending_auth.pop_front() {
             self.answer(ask, AskAnswer::LoggedIn);
-            self.accept_submission(&sub);
             return vec![];
         }
         if sub.is_empty() {

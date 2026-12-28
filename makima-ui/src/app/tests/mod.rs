@@ -2027,14 +2027,6 @@ fn bind_history_actor(app: &mut App, messages: Vec<Message>) -> AgentRef {
     target
 }
 
-fn auth_retry_enter(app: &mut App) -> Vec<Action> {
-    app.press_enter()
-}
-
-fn auth_retry_type_then_enter(app: &mut App) -> Vec<Action> {
-    type_and_submit(app, "ignored")
-}
-
 /// What an app without a session of its own reads in its place.
 pub(crate) struct Fixture {
     pub(crate) command_runtime: Arc<CommandRuntime>,

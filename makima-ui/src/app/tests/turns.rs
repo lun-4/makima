@@ -746,9 +746,10 @@ fn retry_clears_in_progress_tools() {
     assert!(app.chats[0].retry_info.is_some());
 }
 
-#[test_case(auth_retry_enter          ; "bare_enter")]
-#[test_case(auth_retry_type_then_enter ; "typed_text_then_enter")]
-fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
+/// What was typed is a message for later, which nobody got yet.
+#[test_case("" ; "bare_enter")]
+#[test_case("typed" ; "typed_text_then_enter")]
+fn auth_retry_sends_empty_answer(typed: &str) {
     let mut app = streaming_app();
     let answer = register_root_answer(&mut app);
     ask(
@@ -758,10 +759,11 @@ fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
     );
     assert_eq!(app.pending_auth.front(), Some(&shown_key(&answer)));
 
-    let actions = submit(&mut app);
+    let actions = type_and_submit(&mut app, typed);
     assert!(actions.is_empty());
     assert!(app.pending_auth.is_empty());
     assert_eq!(answer.try_recv().unwrap(), "");
+    assert_eq!(app.input_box.buffer.value(), typed);
 }
 
 #[test]
