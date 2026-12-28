@@ -401,7 +401,38 @@ impl Talk {
         self.write_from(self.start_of(from), from, items);
     }
 
+    /// A worker says that an agent rests a moment before the record of its stopped turn. The row that stood
+    /// for the stop was [settled](Self::rests) by then, and the record is the same stop. Tells whether there
+    /// was one.
+    fn drop_settled_stop(&mut self, from: usize, items: &[Item]) -> bool {
+        let is_stop = |item: &Item| matches!(item, Item::Milestone(Milestone::Stopped));
+        let Some(at) = items.iter().position(is_stop) else {
+            return false;
+        };
+        let index = self.first + from + at;
+        if index < self.known {
+            return false;
+        }
+        let earlier = items[..at].iter().rev();
+        let earlier = earlier.chain(self.items[..from].iter().rev());
+        let is_of_turn = |item: &&Item| !is_stop(item) && !matches!(item, Item::User { .. });
+        let since = index - earlier.take_while(is_of_turn).count();
+        let found = self.own.iter().enumerate().rev().find_map(|(place, row)| {
+            let before = row.before.filter(|it| (since..=index).contains(it))?;
+            let is_it = row.message.text == event_rows::CANCELLED_TEXT;
+            is_it.then_some((place, before - self.first + place))
+        });
+        let Some((place, row)) = found else {
+            return false;
+        };
+        self.own.remove(place);
+        let behind = self.panel.messages()[row + 1..].to_vec();
+        self.panel.rewrite(row, behind);
+        true
+    }
+
     fn write_from(&mut self, start: usize, from: usize, items: Vec<Item>) {
+        let start = start - usize::from(self.drop_settled_stop(from, &items));
         let is_new = |index: usize| from > 0 && from + index >= self.items.len();
         let messages = items.iter().enumerate().map(|(index, item)| {
             let mut message = message_of(item);
@@ -889,6 +920,41 @@ mod tests {
         talk.show(13, 12, vec![user("next")]);
         assert_eq!(talk.panel.messages()[place].text, stop().text);
         assert_eq!(talk.panel.message_count(), 4);
+    }
+
+    /// The worker may say that the agent rests before the last records of its turn.
+    #[test_case(&[1], &[] ; "alone")]
+    #[test_case(&[2], &["half a tho"] ; "with_what_was_written")]
+    #[test_case(&[1, 1], &["half a tho"] ; "one_after_the_other")]
+    fn a_stop_that_is_told_after_its_agent_rests_is_there_once(parts: &[usize], before: &[&str]) {
+        let mut talk = talk();
+        talk.push_early(stop(), 3);
+        talk.rests(3);
+        let mut items: Vec<Item> = before.iter().map(|text| thinks(text)).collect();
+        items.push(stopped());
+        let mut known = 12;
+        for part in parts {
+            let part: Vec<Item> = items.drain(..part).collect();
+            let end = known + part.len() as u32;
+            talk.show(end, known, part);
+            known = end;
+        }
+        let stop = stop().text;
+        let expected: Vec<&str> = before.iter().copied().chain([&*stop]).collect();
+        assert_eq!(texts(&talk)[2..], expected);
+        talk.show(known + 2, known, vec![user("go"), stopped()]);
+        assert_eq!(texts(&talk)[2 + expected.len()..], ["go", &*stop]);
+    }
+
+    /// Nothing of it ran, so no record tells of the first one.
+    #[test]
+    fn the_stop_of_the_next_turn_leaves_the_one_before_it() {
+        let mut talk = talk();
+        talk.push_early(stop(), 3);
+        talk.rests(3);
+        talk.show(14, 12, vec![user("go"), stopped()]);
+        let stop = stop().text;
+        assert_eq!(texts(&talk)[2..], [&*stop, "go", &*stop]);
     }
 
     #[test]
