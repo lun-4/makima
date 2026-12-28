@@ -515,7 +515,7 @@ impl QuestionForm {
         let footer = hint_footer(&pairs);
         let footer_width = footer.width();
         let block = panel_block(&self.title)
-            .style(Style::new().bg(t.background))
+            .style(Style::new().fg(t.foreground).bg(t.background))
             .title_bottom(footer.right_aligned());
         let inner = block.inner(area);
         frame.render_widget(Clear, area);

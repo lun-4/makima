@@ -3,7 +3,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -1093,4 +1093,16 @@ fn a_form_without_feedback_neither_shows_nor_takes_any() {
         form.handle_key(key(KeyCode::Enter)),
         answered(json!([["a1"], ["b1"]]))
     );
+}
+
+/// The colours of the terminal may be those of a light one.
+#[test]
+fn every_text_has_a_colour_of_its_own_on_the_background_of_the_form() {
+    let (buffer, _) = draw(&mut single(), 60, 20);
+    let written = buffer.content().iter().filter(|cell| cell.symbol() != " ");
+    let bare: String = written
+        .filter(|cell| cell.fg == Color::Reset)
+        .map(|cell| cell.symbol())
+        .collect();
+    assert_eq!(bare, "");
 }
