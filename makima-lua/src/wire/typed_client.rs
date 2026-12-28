@@ -150,7 +150,7 @@ impl Typed {
                 }
             }
             Passed::Root => self.news.push_back(SessionNews::Root),
-            Passed::Command(event) => self.news.push_back(SessionNews::Command(event)),
+            Passed::Command(event) => self.news.push_back(SessionNews::Command(*event)),
             Passed::State(news) => {
                 self.has_changed |= match &*news {
                     StateNews::Journal(JournalMessage::Live(record)) => record["t"] != DRAFT_RECORD,

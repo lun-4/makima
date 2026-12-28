@@ -1053,7 +1053,8 @@ impl SessionReceiver {
                 session_id: _,
                 request,
             } = asked.map_err(|error| RpcError::new(INVALID_PARAMS, error.to_string()))?;
-            self.hand(Passed::Command(CommandEvent::Frontend(id, request)));
+            let asked = CommandEvent::Frontend(id, request);
+            self.hand(Passed::Command(Box::new(asked)));
             return Ok(());
         }
         match is_passed(&method) {
@@ -1111,9 +1112,18 @@ impl SessionReceiver {
                 actor_event(read::<SESSION_ROOT>(params)?.news).map(|_| self.hand(Passed::Root))?;
             }
             TOOL_BUF => self.hand(Passed::Buffer(Box::new(read::<TOOL_BUF>(params)?))),
-            SESSION_INPUT => self.tell_state(StateNews::Input(read::<SESSION_INPUT>(params)?)),
-            SESSION_CONFIG => self.tell_state(StateNews::Config(read::<SESSION_CONFIG>(params)?)),
-            SESSION_STATE => self.tell_state(StateNews::Session(read::<SESSION_STATE>(params)?)),
+            SESSION_INPUT => {
+                let input = read::<SESSION_INPUT>(params)?;
+                self.tell_state(StateNews::Input(Box::new(input)));
+            }
+            SESSION_CONFIG => {
+                let config = read::<SESSION_CONFIG>(params)?;
+                self.tell_state(StateNews::Config(Box::new(config)));
+            }
+            SESSION_STATE => {
+                let state = read::<SESSION_STATE>(params)?;
+                self.tell_state(StateNews::Session(Arc::new(state)));
+            }
             MODELS_LIST => {
                 let models = model_listing(read::<MODELS_LIST>(params)?);
                 self.tell_state(StateNews::Models(Arc::new(models)));
@@ -1127,15 +1137,15 @@ impl SessionReceiver {
                     session_id: _,
                     news,
                 } = read::<COMMANDS_NEWS>(params)?;
-                self.hand(Passed::Command(CommandEvent::News(news)));
+                self.hand(Passed::Command(Box::new(CommandEvent::News(news))));
             }
             LOGIN_NEWS => {
                 let news = read::<LOGIN_NEWS>(params)?;
-                let _ = self.lines.send(Passed::Login(news));
+                let _ = self.lines.send(Passed::Login(Box::new(news)));
             }
             COMMANDS_COMPLETE_UPDATE => {
                 let update = read::<COMMANDS_COMPLETE_UPDATE>(params)?;
-                let _ = self.lines.send(Passed::Completed(update));
+                let _ = self.lines.send(Passed::Completed(Box::new(update)));
             }
             // The client has the line.
             _ if is_passed(method) => {}

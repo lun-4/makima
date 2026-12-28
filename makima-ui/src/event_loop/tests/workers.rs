@@ -545,7 +545,7 @@ fn a_run_that_ended_while_the_link_was_away_is_over_and_rings_no_bell() {
         let root = runtime.handles.root;
         let input = (*runtime.app.queue.input(root).unwrap()).clone();
         // The worker tells again how its agents stand.
-        let stands = Passed::State(Box::new(StateNews::Input(input)));
+        let stands = Passed::State(Box::new(StateNews::Input(Box::new(input))));
         for passed in [Passed::Lost, Passed::Back(1), stands, Passed::Resumed] {
             event_loop.handle_wake(Wake::Line(0, passed)).unwrap();
         }

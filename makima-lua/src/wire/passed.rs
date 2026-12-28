@@ -41,6 +41,8 @@ const PASSED: [&str; 15] = [
     SHELL_NEWS,
 ];
 
+/// The replay of a long session stands in the queue at once, and a queue keeps the room that it had. So what is large
+/// and rare travels in a box.
 pub enum Passed {
     /// Without its end.
     Line(String),
@@ -48,7 +50,7 @@ pub enum Passed {
     Event(Box<SessionEventParams>),
     /// What a running call draws now. The same reader takes it.
     Buffer(Box<ToolBufUpdate>),
-    Command(CommandEvent),
+    Command(Box<CommandEvent>),
     /// What the root agent did besides. Nobody follows that but tests of the worker.
     #[cfg(test)]
     Root,
@@ -58,9 +60,9 @@ pub enum Passed {
     /// [`SessionClient::body_sink`](super::SessionClient::body_sink).
     Drawn(Box<AgentEvent>),
     /// Of a login that this client [started](super::SessionCalls::start_login).
-    Login(LoginNewsParams),
+    Login(Box<LoginNewsParams>),
     /// For something that this client [completes](super::SessionCalls::complete).
-    Completed(CompletionUpdate),
+    Completed(Box<CompletionUpdate>),
     /// The replay is complete that the last `JOURNAL_START` began.
     CaughtUp,
     /// Whatever the worker was asked is void.
@@ -87,4 +89,21 @@ pub(super) fn asked_by(id: &RequestId) -> Option<u64> {
 
 pub(super) fn is_passed(method: &str) -> bool {
     PASSED.contains(&method)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Of the queue, for each line.
+    const MOST_BYTES: usize = 32;
+    /// Of a record, besides what the record holds itself.
+    const MOST_BYTES_OF_STATE: usize = 96;
+
+    #[test]
+    fn a_line_that_waits_takes_little_room() {
+        assert!(size_of::<Passed>() <= MOST_BYTES);
+        let state = size_of::<StateNews>();
+        assert!(state <= MOST_BYTES_OF_STATE, "{state}");
+    }
 }

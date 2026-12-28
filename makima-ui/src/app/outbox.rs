@@ -326,8 +326,8 @@ impl Outbox {
             Passed::Line(line) => self.act(|session, turn, composer| {
                 session.hear(turn, composer, line.as_bytes());
             }),
-            Passed::Login(news) => self.talks.login(news),
-            Passed::Completed(update) => self.talks.completed(update),
+            Passed::Login(news) => self.talks.login(*news),
+            Passed::Completed(update) => self.talks.completed(*update),
             Passed::CaughtUp => {
                 self.session.catches_up();
                 self.was_replayed = true;
@@ -342,7 +342,7 @@ impl Outbox {
                     self.tell(&resync);
                 }
             }
-            Passed::Command(event) => self.leave(ForLoop::Command(event)),
+            Passed::Command(event) => self.leave(ForLoop::Command(*event)),
             Passed::State(_) => debug_assert!(false, "it is taken before its turn"),
             Passed::Drawn(event) => {
                 // Its row comes first.

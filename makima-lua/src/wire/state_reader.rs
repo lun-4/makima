@@ -21,14 +21,13 @@ use super::config::ShownConfig;
 use crate::orchestration::ModelListing;
 
 /// What a line says of that state.
-#[expect(clippy::large_enum_variant, reason = "it travels in a box")]
 pub enum StateNews {
     Journal(JournalMessage<Value, Value>),
     /// Every record is here up to the live ones.
     CaughtUp(SubscribeResult),
-    Input(InputState),
-    Config(ConfigState),
-    Session(SessionState),
+    Input(Box<InputState>),
+    Config(Box<ConfigState>),
+    Session(Arc<SessionState>),
     Models(Arc<ModelListing>),
 }
 
@@ -73,10 +72,11 @@ impl StateReader {
                 }
                 match input.lifecycle {
                     AgentLifecycle::Removed => self.inputs.remove(&input.agent),
-                    _ => self.inputs.insert(input.agent, Arc::new(input)),
+                    _ => self.inputs.insert(input.agent, Arc::from(input)),
                 };
             }
-            StateNews::Config(ConfigState { agent, config, .. }) => {
+            StateNews::Config(news) => {
+                let ConfigState { agent, config, .. } = *news;
                 if let Some(unconfirmed) = &mut self.unconfirmed {
                     unconfirmed.configs.remove(&agent);
                 }
@@ -85,7 +85,7 @@ impl StateReader {
                     None => self.configs.remove(&agent),
                 };
             }
-            StateNews::Session(session) => self.session = Arc::new(session),
+            StateNews::Session(session) => self.session = session,
             StateNews::Models(models) => self.models = Some(models),
         }
         Ok(())
