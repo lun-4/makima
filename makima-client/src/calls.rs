@@ -356,6 +356,18 @@ impl Calls {
         }
     }
 
+    /// What a call drew while it ran is shown no more once its outcome is there. A job goes on after its
+    /// receipt, and keeps it.
+    pub(crate) fn forget_drawn(&mut self, journal: &Journal, change: &Change) {
+        for call in &change.calls {
+            if journal.outcome(call).is_some()
+                && let Some(seen) = self.seen.get_mut(call)
+            {
+                seen.buffer = Followed::default();
+            }
+        }
+    }
+
     /// Asks how calls are headed that nobody named yet.
     pub(crate) fn ask_headers(
         &mut self,
@@ -1450,6 +1462,25 @@ mod tests {
         }
         assert!(calls.headed(asked.unwrap().0, none()).is_empty());
         let seen = &calls.seen[CALL];
+    #[test_case(true ; "of_a_call_that_somebody_looks_at")]
+    #[test_case(false ; "of_a_call_that_nobody_looks_at")]
+    fn what_was_drawn_goes_once_the_outcome_is_there(is_seen: bool) {
+        let (mut calls, mut journal) = (Calls::new(true, true), journal(&json!({})));
+        shows(&mut calls, &["a"]);
+        calls.look(&journal, AGENT, CALL, is_seen);
+        let mut change = Change::default();
+        change.calls.push(CALL.to_owned());
+        calls.forget_drawn(&journal, &change);
+        assert!(calls.buffer(CALL).is_some());
+
+        let change = apply(&mut journal, &result("the result", false));
+        calls.forget_drawn(&journal, &change);
+        assert!(calls.buffer(CALL).is_none());
+        assert_eq!(only(&calls, &journal).2, ["the result"]);
+        assert!(calls.look(&journal, AGENT, CALL, true).is_some());
+        assert_eq!(body(&mut calls, &journal).unwrap().0, "the result");
+    }
+
         assert_eq!(
             seen.header, None,
             "its row says more than the name of the tool"

@@ -909,6 +909,7 @@ impl Session {
                 let change = self.journal.apply(out, record);
                 self.lives.recorded(&change);
                 self.calls.recorded(&change);
+                self.calls.forget_drawn(&self.journal, &change);
                 self.items.recorded(&self.journal, &change);
                 self.conversations.recorded(&self.journal, &change);
             }
