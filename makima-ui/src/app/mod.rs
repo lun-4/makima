@@ -1697,7 +1697,7 @@ impl App {
             .select_item_by(|entry| entry.of.chat_index == self.active_chat);
     }
 
-    fn sync_task_picker(&mut self) {
+    pub(super) fn sync_task_picker(&mut self) {
         if !self.task_picker.is_open() {
             return;
         }

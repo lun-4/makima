@@ -329,6 +329,10 @@ impl App {
                 chat.rests(*presentation);
             }
         }
+        // A row can come behind the event about its call.
+        if dirty == Dirty::YES {
+            self.sync_task_picker();
+        }
         dirty
     }
 
