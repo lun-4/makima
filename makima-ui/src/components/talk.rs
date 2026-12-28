@@ -402,37 +402,34 @@ impl Talk {
     }
 
     /// A worker says that an agent rests a moment before the record of its stopped turn. The row that stood
-    /// for the stop was [settled](Self::rests) by then, and the record is the same stop. Tells whether there
-    /// was one.
-    fn drop_settled_stop(&mut self, from: usize, items: &[Item]) -> bool {
+    /// for the stop was [settled](Self::rests) by then, and the record is the same stop. Gives the place in the
+    /// panel that it had, if there was one.
+    fn drop_settled_stop(&mut self, from: usize, items: &[Item]) -> Option<usize> {
         let is_stop = |item: &Item| matches!(item, Item::Milestone(Milestone::Stopped));
-        let Some(at) = items.iter().position(is_stop) else {
-            return false;
-        };
+        let at = items.iter().position(is_stop)?;
         let index = self.first + from + at;
         if index < self.known {
-            return false;
+            return None;
         }
         let earlier = items[..at].iter().rev();
         let earlier = earlier.chain(self.items[..from].iter().rev());
         let is_of_turn = |item: &&Item| !is_stop(item) && !matches!(item, Item::User { .. });
         let since = index - earlier.take_while(is_of_turn).count();
-        let found = self.own.iter().enumerate().rev().find_map(|(place, row)| {
+        let (place, row) = self.own.iter().enumerate().rev().find_map(|(place, row)| {
             let before = row.before.filter(|it| (since..=index).contains(it))?;
             let is_it = row.message.text == event_rows::CANCELLED_TEXT;
             is_it.then_some((place, before - self.first + place))
-        });
-        let Some((place, row)) = found else {
-            return false;
-        };
+        })?;
         self.own.remove(place);
         let behind = self.panel.messages()[row + 1..].to_vec();
         self.panel.rewrite(row, behind);
-        true
+        Some(row)
     }
 
     fn write_from(&mut self, start: usize, from: usize, items: Vec<Item>) {
-        let start = start - usize::from(self.drop_settled_stop(from, &items));
+        // It may also have been behind the first row that changes.
+        let dropped = self.drop_settled_stop(from, &items);
+        let start = start - usize::from(dropped.is_some_and(|row| row < start));
         let is_new = |index: usize| from > 0 && from + index >= self.items.len();
         let messages = items.iter().enumerate().map(|(index, item)| {
             let mut message = message_of(item);
@@ -944,6 +941,17 @@ mod tests {
         assert_eq!(texts(&talk)[2..], expected);
         talk.show(known + 2, known, vec![user("go"), stopped()]);
         assert_eq!(texts(&talk)[2 + expected.len()..], ["go", &*stop]);
+    }
+
+    /// The record may come together with the end of what stands in front of the stop.
+    #[test]
+    fn a_stop_that_is_told_with_a_change_before_it_is_there_once() {
+        let mut talk = talk();
+        talk.show(13, 12, vec![thinks("half")]);
+        talk.push_early(stop(), 3);
+        talk.rests(3);
+        talk.show(14, 12, vec![thinks("half a tho"), stopped()]);
+        assert_eq!(texts(&talk)[2..], ["half a tho", &*stop().text]);
     }
 
     /// Nothing of it ran, so no record tells of the first one.
