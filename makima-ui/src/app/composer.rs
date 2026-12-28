@@ -333,6 +333,16 @@ impl App {
         told
     }
 
+    /// What was typed while the session went to the daemon is no draft of it. Nobody may be there to
+    /// read it when the terminal is gone, so the history keeps it.
+    pub(crate) fn remember_what_no_session_has(&mut self) {
+        let typed = self.input_box.typed();
+        let is_lost = self.phase == Phase::Giving && self.is_unsaved(self.loaded_chat, &typed);
+        if is_lost && !typed.text.trim().is_empty() {
+            self.input_box.record_and_discard(typed.text);
+        }
+    }
+
     /// What [`Self::leave_input`] left to the worker as the draft, once the worker turns out not to
     /// have saved it.
     pub(crate) fn draft_not_kept(&self) -> Vec<String> {

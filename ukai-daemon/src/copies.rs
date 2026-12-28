@@ -558,7 +558,7 @@ impl Copies {
             return Err(CopyError::Moved(copy.path));
         }
         let folder = Path::new(&copy.path);
-        let is_ours = self.state.is_made_folder(&copy.path)?;
+        let is_ours = copy.created_by_ukai && self.state.is_made_folder(&copy.path)?;
         if is_ours && !is_free(folder).map_err(|error| unknown(&copy.path, error))? {
             if let Some(other) = projects::inside(&self.state, project, folder) {
                 return Err(CopyError::InUse(other.name));

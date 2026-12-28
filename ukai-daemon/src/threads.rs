@@ -636,7 +636,8 @@ impl Threads {
             (None, _) => Some(ThreadError::Busy),
             (_, Some(_)) => Some(ThreadError::RunsAlready),
             _ if self.0.closing.load(Ordering::Acquire) => Some(ThreadError::ShuttingDown),
-            _ => None,
+            // Deleted while this waited for the gate.
+            _ => self.check_known(&session).err(),
         };
         if let Some(refusal) = refusal {
             if is_new {

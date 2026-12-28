@@ -144,3 +144,23 @@ fn a_closed_session_that_nobody_takes_opens_here_again_with_what_was_typed() {
         assert_eq!(event_loop.sessions[other].app.phase, Phase::Live);
     });
 }
+
+/// The terminal may be gone by then, and with it whatever is only told.
+#[test]
+fn what_is_typed_while_the_session_is_closed_is_in_the_history_when_makima_leaves() {
+    with_no_daemon(|event_loop| {
+        event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
+        event_loop.hand_over_as_if_asked(0);
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].app.phase == Phase::Giving
+        });
+        let app = &mut event_loop.sessions[0].app;
+        app.remember_what_no_session_has();
+        assert_eq!(app.input_box.buffer.value(), DRAFT, "the session has it");
+        app.input_box.set_input(TYPED.into());
+        app.remember_what_no_session_has();
+        assert_eq!(app.input_box.buffer.value(), "");
+        app.input_box.history_up();
+        assert_eq!(app.input_box.buffer.value(), TYPED);
+    });
+}

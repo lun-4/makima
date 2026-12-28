@@ -454,11 +454,17 @@ impl Halfway {
     }
 }
 
-/// Any machine that is let in can write that, and `revoke` keeps what it wrote.
-#[test]
-fn a_folder_that_only_another_machine_calls_a_copy_is_not_deleted() {
+/// Any machine that is let in can write that, and `revoke` keeps what it wrote. What the record says is what
+/// the user is asked about.
+#[test_case(false, true ; "only_another_machine_calls_a_copy")]
+#[test_case(true, false ; "the_user_was_told_would_stay")]
+fn a_folder_is_not_deleted_that(is_made: bool, created_by_ukai: bool) {
     let host = Machine::new();
     let folder = host.folder("own");
+    if is_made {
+        let store = UkaiStore::open(&host.ukai()).unwrap();
+        store.add_made_folder(&folder).unwrap();
+    }
     fs::write(Path::new(&folder).join("a"), "a").unwrap();
     let (up, mut client) = host.up();
     let puppet = Puppet::join(&up, &mut client);
@@ -469,7 +475,7 @@ fn a_folder_that_only_another_machine_calls_a_copy_is_not_deleted() {
         path: folder.clone(),
         copied_at_ms: 1,
         from: node,
-        created_by_ukai: true,
+        created_by_ukai,
     };
     let id = Key::Copy {
         project: PUPPET_PROJECT.to_owned(),
@@ -479,7 +485,9 @@ fn a_folder_that_only_another_machine_calls_a_copy_is_not_deleted() {
     let line = json!({ "type": "entries", "entries": [planted.unwrap()] });
     puppet.link.outgoing.send(format!("{line}\n")).unwrap();
     wait_until(&mut client, |client| {
-        copies(client).iter().any(|copy| copy.created_by_ukai)
+        copies(client)
+            .iter()
+            .any(|copy| copy.created_by_ukai == created_by_ukai)
     });
 
     remove(&mut client, PUPPET_PROJECT, &machine.to_string(), &folder).unwrap();

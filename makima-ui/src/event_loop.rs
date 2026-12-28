@@ -922,6 +922,7 @@ impl<'t> EventLoop<'t> {
         let mut unsaved = Vec::new();
         for rt in &mut self.sessions {
             unsaved.extend(rt.app.leave_input());
+            rt.app.remember_what_no_session_has();
         }
         let workers = self.live_workers();
         let ended = smol::block_on(join_all(workers.iter().map(|(title, ctx)| async move {
