@@ -60,6 +60,7 @@ pub struct Tui {
     pub terminal: Option<File>,
     screen: Arc<Mutex<Vec<u8>>>,
     columns: Cell<u16>,
+    has_drawn: Cell<bool>,
 }
 
 impl Tui {
@@ -79,6 +80,7 @@ impl Tui {
             terminal: Some(terminal),
             screen,
             columns: Cell::new(COLUMNS),
+            has_drawn: Cell::new(false),
         }
     }
 
@@ -137,8 +139,22 @@ impl Tui {
         });
     }
 
+    /// Until its first frame a TUI may miss a new size, and the next one is asked for only much later.
+    fn wait_for_first_frame(&self) {
+        let asked = Instant::now();
+        while !self.has_drawn.get() && asked.elapsed() < REDRAW {
+            let screen = self.screen.lock().unwrap();
+            let ends = [HIDE_CURSOR, SHOW_CURSOR];
+            let has_drawn = ends.iter().any(|end| find(&screen, end).is_some());
+            drop(screen);
+            self.has_drawn.set(has_drawn);
+            thread::sleep(POLL);
+        }
+    }
+
     /// Waits for a whole frame that `check` likes.
     pub fn wait_until(&self, what: &str, check: impl Fn(&[u8]) -> bool) {
+        self.wait_for_first_frame();
         wait_for(what, || {
             // The same size again would draw nothing.
             self.resize(match self.columns.get() {
