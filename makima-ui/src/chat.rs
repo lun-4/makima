@@ -23,6 +23,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
+use crate::app::shell::SHELL_ID_PREFIX;
 use crate::call_rows::{CallRows, ToolUse, drawn_by_tools};
 use crate::components::event_rows::parse_agent_link;
 pub(crate) use crate::components::event_rows::{CANCELLED_TEXT, COMPLETION_TRUNCATED};
@@ -203,7 +204,7 @@ impl Chat {
             return false;
         };
         let mut calls = calls_in(items).into_iter();
-        calls.any(|id| !self.talk.panel.knows_call(&id))
+        calls.any(|id| !id.starts_with(SHELL_ID_PREFIX) && !self.talk.panel.knows_call(&id))
     }
 
     /// Of items that came since the last time: the place of the item, and which of its pictures.

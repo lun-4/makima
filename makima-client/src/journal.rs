@@ -265,33 +265,43 @@ impl Conversation {
     /// written as things happened that is the end, but a copy has everything that nobody said behind all
     /// messages. What belongs to a message that was taken back, or that is in no record, is left out.
     /// Gives how many items stay as they were, if not all.
-    fn add_behind(&mut self, before: &Before, piece: Piece) -> Option<usize> {
+    fn add_behind(&mut self, before: &Before, pieces: Vec<Piece>, is_own: bool) -> Option<usize> {
         let target = match before {
             Before::Unknown => self.last,
             Before::Nothing => None,
             Before::Message(id) => Some(*self.known.get(id)?),
         };
         let mut next = None;
+        let mut shown_next = None;
         let mut at = self.last;
         while let Some(place) = at.filter(|_| at != target) {
-            if self.moments[place].is_message {
-                next = Some(place);
+            let moment = &self.moments[place];
+            if !moment.pieces.is_empty() {
+                shown_next = Some(moment.pieces.start);
             }
-            at = self.moments[place].before;
+            if moment.is_message {
+                next = Some((place, shown_next));
+            }
+            at = moment.before;
         }
         if at != target {
             return None;
         }
-        let Some(next) = next else {
-            self.add(None, vec![piece]);
+        let Some((next, shown_next)) = next else {
+            self.add(None, pieces).is_own = is_own;
             return None;
         };
         let last = self.last;
         self.last = self.moments[next].before;
-        self.add(None, vec![piece]);
+        let shown = self.shown.len();
+        self.add(None, pieces).is_own = is_own;
         self.moments[next].before = self.last;
         self.last = last;
-        Some(self.show_anew())
+        let new = self.shown.split_off(shown);
+        let is_next = |piece: &usize| Some(*piece) == shown_next;
+        let place = self.shown.iter().rposition(is_next).unwrap_or(shown);
+        self.shown.splice(place..place, new);
+        Some(place)
     }
 
     /// Gives how many items stay as they were.
@@ -345,6 +355,8 @@ pub(crate) struct Journal {
     parents: BTreeMap<String, String>,
     /// In the order they began.
     conversations: Vec<Conversation>,
+    /// Where each agent has its own in there.
+    places: BTreeMap<String, usize>,
     outcomes: BTreeMap<String, Outcome>,
     /// Calls that are over, maybe without an outcome yet.
     ended: BTreeSet<String>,
@@ -367,6 +379,8 @@ pub(crate) struct Journal {
     /// Agents, each with how a message begins that tells the model of a command that was
     /// [run](Self::run_shell). Its row is there already.
     untold: Vec<(String, String)>,
+    /// Those of all commands.
+    commands: Vec<(String, String)>,
     /// The plan of each agent, which is a [`PlanEntry`].
     plans: BTreeMap<String, Raw>,
     /// Of all agents, if the prices are known.
@@ -384,9 +398,54 @@ impl Journal {
         }
     }
 
-    /// Before there is any record.
+    /// Before there is any record. What only this client has [comes over](Self::takes_over) later.
     pub(crate) fn anew(&self) -> Self {
-        Self::new(self.has_milestones)
+        Self {
+            untold: self.commands.clone(),
+            commands: self.commands.clone(),
+            ..Self::new(self.has_milestones)
+        }
+    }
+
+    /// The commands of the user in `old`, which is the same journal and goes. No record has them.
+    pub(crate) fn takes_over(&mut self, old: &Self) {
+        for conversation in &old.conversations {
+            let ids: BTreeMap<usize, &String> = conversation
+                .known
+                .iter()
+                .map(|(id, at)| (*at, id))
+                .collect();
+            let mut at = conversation.last;
+            let mut own = Vec::new();
+            while let Some(place) = at {
+                let moment = &conversation.moments[place];
+                if moment.is_own {
+                    own.push(place);
+                }
+                at = moment.before;
+            }
+            for place in own.into_iter().rev() {
+                let before = iter::successors(Some(place), |at| conversation.moments[*at].before);
+                let mut before = before.filter_map(|at| ids.get(&at));
+                let before = before
+                    .next()
+                    .map_or(Before::Nothing, |id| Before::Message((*id).clone()));
+                let pieces =
+                    conversation.pieces[conversation.moments[place].pieces.clone()].to_vec();
+                let calls = pieces.iter().filter_map(|piece| match piece {
+                    Piece::Call(call) => Some(&call.id),
+                    _ => None,
+                });
+                for call in calls {
+                    let outcome = old.outcomes.get(call).cloned();
+                    if let Some(outcome) = outcome {
+                        self.settle(call.clone(), outcome);
+                    }
+                }
+                self.of(&conversation.agent)
+                    .add_behind(&before, pieces, true);
+            }
+        }
     }
 
     pub(crate) fn root(&self) -> Option<&str> {
@@ -454,7 +513,9 @@ impl Journal {
     }
 
     fn conversation(&self, agent: &str) -> Option<&Conversation> {
-        self.conversations.iter().find(|it| it.agent == agent)
+        self.places
+            .get(agent)
+            .map(|place| &self.conversations[*place])
     }
 
     /// How many items there are.
@@ -638,6 +699,7 @@ impl Journal {
         message: Option<String>,
     ) {
         let message = message.map(|message| (agent.to_owned(), message));
+        self.commands.extend(message.clone());
         self.untold.extend(message);
         let said = Piece::User {
             text: said,
@@ -850,7 +912,9 @@ impl Journal {
                     }),
                     false => note(text, level == ERROR_LEVEL),
                 };
-                let kept = self.of(&agent).add_behind(&posted.after_message, piece);
+                let kept = self
+                    .of(&agent)
+                    .add_behind(&posted.after_message, vec![piece], false);
                 change.kept.extend(kept.map(|kept| (agent, kept)));
             }
             Record::State { state } => match (state.agent, state.change) {
@@ -1023,9 +1087,9 @@ impl Journal {
     /// Makes an agent the main one. What was said without a name is of that one.
     fn lead(&mut self, agent: String) {
         let is_known = self.conversation(&agent).is_some();
-        let mut nameless = self.conversations.iter_mut();
-        if let Some(nameless) = nameless.find(|it| it.agent == NAMELESS && !is_known) {
-            nameless.agent.clone_from(&agent);
+        if !is_known && let Some(place) = self.places.remove(NAMELESS) {
+            self.conversations[place].agent.clone_from(&agent);
+            self.places.insert(agent.clone(), place);
         }
         self.root = Some(agent);
     }
@@ -1040,8 +1104,9 @@ impl Journal {
         if !is_led && !self.parents.contains_key(agent) {
             self.lead(agent.to_owned());
         }
-        let place = self.conversations.iter().position(|it| it.agent == agent);
-        let place = place.unwrap_or_else(|| {
+        let place = self.places.get(agent).copied().unwrap_or_else(|| {
+            self.places
+                .insert(agent.to_owned(), self.conversations.len());
             self.conversations.push(Conversation {
                 agent: agent.to_owned(),
                 ..Conversation::default()
@@ -1403,6 +1468,35 @@ mod tests {
         let heard = format!("user:{HEARD}");
         let expected = [&heard, "user:a", "user:! ls", "call:shell-1"];
         assert_eq!(words(&journal, ROOT), expected);
+    }
+
+    #[test]
+    fn a_command_stays_when_the_journal_comes_from_its_beginning() {
+        let records = [
+            text("1", "user", "a"),
+            text("2", ASSISTANT, "b"),
+            text("3", "user", "I ran: $ ls\n\nOutput:\na"),
+            text("4", "user", "c"),
+        ];
+        let mut journal = journal([]);
+        for (index, record) in records.iter().enumerate() {
+            if index == 2 {
+                let id = "shell-1".to_owned();
+                let message = Some(shell_message_start("ls"));
+                journal.run_shell(ROOT, id, "! ls".to_owned(), Raw::default(), message);
+                journal.shell_ended("shell-1", "a".to_owned(), false);
+            }
+            apply(&mut journal, record);
+        }
+        let mut anew = journal.anew();
+        for record in &records {
+            apply(&mut anew, record);
+        }
+        anew.takes_over(&journal);
+        let expected = ["user:a", "agent:b", "user:! ls", "call:shell-1", "user:c"];
+        assert_eq!(words(&journal, ROOT), expected);
+        assert_eq!(words(&anew, ROOT), expected);
+        assert!(anew.outcome("shell-1").is_some());
     }
 
     /// Such a command is in no record, but the message about it is.

@@ -795,7 +795,8 @@ impl Session {
     /// The replay is complete that the last `JOURNAL_START` began. For a holder that subscribed
     /// [itself](Self::joins).
     pub fn catches_up(&mut self) {
-        if let Some(journal) = self.coming.take() {
+        if let Some(mut journal) = self.coming.take() {
+            journal.takes_over(&self.journal);
             self.journal = journal;
             self.lives.replaced(&self.journal);
             self.items.replaced();
