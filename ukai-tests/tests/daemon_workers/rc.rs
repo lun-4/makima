@@ -55,12 +55,17 @@ const ENTER_LOST: Duration = Duration::from_secs(10);
 /// Opens another tab beside the one in front.
 const TAB_COMMAND: &str = "makima.api.register_command({
     name = '/tab', description = 'another tab', tui_only = true,
-    handler = function() makima.session.new({ focus = true }) end,
+    handler = function()
+        makima.session.new({ focus = true })
+        makima.notify('the other tab is open')
+    end,
 })
 makima.api.register_command({
     name = '/first', description = 'the first tab', tui_only = true,
     handler = function() makima.session.focus(makima.session.live()[1].id) end,
 })";
+/// What `/tab` says once keys go to the new tab. It waits for the turn that still ends.
+const TAB_IS_OPEN: &str = "the other tab is open";
 
 /// One process that stops at a named step until the test lets it go on.
 pub(super) struct Halt {
@@ -367,7 +372,7 @@ fn another_tab_goes_on_while_one_goes_to_the_daemon() {
     let host = Host::start(&home.place);
     let mut tui = answered(&home, &[]);
     command_line(&mut tui, "/tab");
-    tui.wait_for_frame(ANSWER, false);
+    tui.wait_for_text(TAB_IS_OPEN);
     command_line(&mut tui, "beside it");
     let beside = home.provider.next_turn();
     assert!(beside.request.contains("beside it"));
