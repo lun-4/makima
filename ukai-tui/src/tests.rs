@@ -1299,6 +1299,60 @@ fn a_click_beside_the_search_closes_it() {
     assert!(!screen.text().contains(" Search "));
 }
 
+/// The user comes back from the browser with a click on the terminal.
+#[test_case(true ; "that_waits")]
+#[test_case(false ; "with_a_field")]
+fn a_click_beside_a_login_does_not_cancel_it(is_waiting: bool) {
+    let mut screen = opened();
+    let field = (!is_waiting).then(|| DialogField {
+        prompt: "Code".to_owned(),
+        text: String::new(),
+        is_secret: false,
+    });
+    screen.part(SessionPart::Dialog(Some(Dialog {
+        field,
+        is_waiting,
+        ..dialog(DialogKind::Login, &[])
+    })));
+    screen.text();
+    screen.told();
+    screen.click(0, 1);
+    assert_eq!(screen.told(), []);
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [in_dialog(DialogAction::Close)]);
+}
+
+/// Clicks may come faster than frames. The second one was not meant for what is below.
+#[test]
+fn two_clicks_beside_a_list_close_only_that() {
+    let mut screen = opened();
+    screen.part(SessionPart::Asks(vec![question()]));
+    let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(search));
+    assert!(screen.text().contains(" Search "));
+    screen.told();
+    screen.click(0, 1);
+    screen.click(0, 1);
+    assert_eq!(screen.told(), []);
+    let shown = screen.text();
+    assert!(!shown.contains(" Search ") && shown.contains("Which way?"));
+}
+
+#[test]
+fn a_click_closes_nothing_that_came_while_the_button_was_down() {
+    let mut screen = opened();
+    let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(search));
+    screen.text();
+    let beside = (0, 1);
+    screen.mouse(MouseEventKind::Down(MouseButton::Left), beside);
+    screen.part(SessionPart::Dialog(Some(dialog(DialogKind::Login, &[]))));
+    screen.text();
+    screen.told();
+    screen.mouse(MouseEventKind::Up(MouseButton::Left), beside);
+    assert_eq!(screen.told(), []);
+}
+
 #[test]
 fn the_scrollbar_is_dragged() {
     let mut screen = opened();

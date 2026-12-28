@@ -156,6 +156,15 @@ impl Shown {
         self.dialog.kind == DialogKind::Plan
     }
 
+    pub(super) fn id(&self) -> u64 {
+        self.dialog.id
+    }
+
+    /// It waits for something, or the user writes in it. Only Esc closes it then.
+    pub(super) fn needs_escape(&self) -> bool {
+        self.dialog.is_waiting || self.dialog.field.is_some()
+    }
+
     /// To be opened in a browser.
     pub(super) fn url(&self) -> Option<&str> {
         self.dialog.url.as_deref()

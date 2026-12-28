@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
 use makima_agent::permissions::PermissionAnswer;
 use makima_config::{ToolKey, UiConfig};
 use makima_lua::Split;
@@ -148,6 +150,17 @@ enum Front {
     Field,
 }
 
+/// Tells what lies above a session from what lay there before.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Above {
+    Themes,
+    Search,
+    Dialog(u64),
+    List(&'static str),
+    Tasks,
+    Picker(u64),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Edited {
     /// What is written to the agent, as it was before.
@@ -199,6 +212,10 @@ pub(super) struct Open {
     queue_focus: Option<String>,
     surfaces: Surfaces,
     screen: SessionScreen,
+    /// What the last frame had above the session.
+    drawn_above: Option<Above>,
+    /// The same when the button of the mouse went down, if it was still there.
+    pressed_above: Option<Above>,
     is_plugins_menu: bool,
     list: Option<List>,
     tasks: Option<TaskList>,
@@ -309,6 +326,8 @@ impl Open {
                 marks_found: true,
                 ..SessionScreen::default()
             },
+            drawn_above: None,
+            pressed_above: None,
             is_plugins_menu: false,
             list: None,
             tasks: None,
@@ -896,6 +915,33 @@ impl Open {
         is_open.find_map(|(is_open, front)| is_open.then_some(front))
     }
 
+    /// The uppermost of what a click beside it may close.
+    fn above(&self) -> Option<Above> {
+        match self.above_all()? {
+            Front::Themes => Some(Above::Themes),
+            Front::Search => Some(Above::Search),
+            Front::Dialog => self.dialog.as_ref().map(|it| Above::Dialog(it.id())),
+            Front::List => self.list.as_ref().map(|it| Above::List(it.of)),
+            Front::Tasks => Some(Above::Tasks),
+            Front::Picker => self.surfaces.pickers.last().map(|it| Above::Picker(it.id)),
+            Front::Menu | Front::Ask | Front::Window | Front::Plan | Front::Field => None,
+        }
+    }
+
+    /// As Esc, for what lay there when the button went down. A login that waits, or a field, is not closed
+    /// by accident: this may be the click that brings the terminal back to the front.
+    fn close_above(&mut self) {
+        let pressed = self.pressed_above.take();
+        if pressed.is_none() || pressed != self.above() {
+            return;
+        }
+        let is_kept = matches!(pressed, Some(Above::Dialog(_)))
+            && self.dialog.as_ref().is_some_and(Shown::needs_escape);
+        if !is_kept {
+            self.handle_key(KeyEvent::from(KeyCode::Esc));
+        }
+    }
+
     fn has_plan(&self) -> bool {
         self.dialog.as_ref().is_some_and(Shown::is_plan)
     }
@@ -1478,6 +1524,11 @@ impl Open {
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         let at = Position::new(mouse.column, mouse.row);
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.pressed_above = self
+                .drawn_above
+                .filter(|above| self.above() == Some(*above));
+        }
         let (_, hit) = self.point(|pointer, open| pointer.handle(mouse, open));
         let rows = match mouse.kind {
             MouseEventKind::ScrollUp => WHEEL_ROWS,
@@ -1494,7 +1545,7 @@ impl Open {
                 self.screen.floats.dismiss(window);
                 self.tell_windows();
             }
-            Some(Hit::Beside(_)) => self.handle_key(KeyEvent::from(KeyCode::Esc)),
+            Some(Hit::Beside(_)) => self.close_above(),
             Some(Hit::Conversation(at)) => {
                 let area = self.screen.pointer.conversation_area();
                 let act = self.talk.click((at.x, at.y), area);
@@ -1946,6 +1997,7 @@ impl Open {
         if self.theme_picker.is_open() {
             above.push(self.theme_picker.view(frame, area));
         }
+        self.drawn_above = self.above();
         for area in &above {
             self.screen
                 .pointer
