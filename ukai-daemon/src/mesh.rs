@@ -330,10 +330,6 @@ impl Mesh {
         self.state.directory().is_phone(node)
     }
 
-    pub(crate) fn has_a_say(&self, node: NodeId) -> bool {
-        self.state.directory().has_a_say(node)
-    }
-
     /// Opens a stream to a node. Blocks until it is open.
     pub(crate) fn open(&self, node: NodeId) -> Result<ByteStream, MeshError> {
         if self.is_client_only(node) {
@@ -610,8 +606,8 @@ impl Mesh {
             refuse(link, TOO_OLD);
             return Err(MeshError::TheyAreTooOld(name));
         }
-        // It would be a machine for this one from then on.
-        if enrolling && client_only {
+        // It would be a machine for this one from then on. Others may know it as a phone, whatever it says.
+        if enrolling && (client_only || self.is_client_only(node)) {
             return Err(refuse(link, NO_MACHINE));
         }
         if (newcomer || enrolling)

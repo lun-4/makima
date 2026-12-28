@@ -31,7 +31,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
-    NO_MACHINE, NOT_ENROLLED, NOT_FROM_A_PHONE, NativeSpawner, Network, NoDaemon, OWNER_ONLY,
+    NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network, NoDaemon, OWNER_ONLY,
     Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError,
     TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find, is_there,
 };
@@ -757,25 +757,30 @@ fn a_machine_that_is_too_old_is_told_so_and_hears_nothing() {
 }
 
 /// It would have a say from then on.
-#[test]
-fn nobody_enrolls_with_a_phone() {
+#[test_case(true ; "that_says_so")]
+#[test_case(false ; "that_calls_itself_a_machine")]
+fn nobody_enrolls_with_a_phone(says_so: bool) {
     let laptop = Machine::new();
     let (laptop_up, mut at_laptop) = laptop.up();
     let phone = Actor::new(9);
+    let known = (!says_so).then(|| admit_phone(&laptop_up, &mut at_laptop, &phone));
+    let before = nodes(&mut at_laptop);
     let ticket = phone.ticket();
     let refused = thread::scope(|scope| {
         let enrolling = scope.spawn(|| enroll(&mut at_laptop, &ticket));
         let link = phone.net.links().recv().unwrap();
         hear(&link);
         let mut hello = hello(None);
-        hello["client_only"] = json!(true);
+        hello["client_only"] = json!(says_so);
         say(&link, &hello);
         assert_eq!(hear(&link)["reason"], NO_MACHINE);
         enrolling.join().unwrap().unwrap_err()
     });
     assert!(refused.to_string().contains(NO_MACHINE), "{refused}");
-    assert_eq!(nodes(&mut at_laptop).len(), 1);
-    drop((at_laptop, phone));
+    let is_phone = |node: &NodeInfo| (node.id.clone(), node.client_only);
+    let after = nodes(&mut at_laptop);
+    assert!(after.iter().map(is_phone).eq(before.iter().map(is_phone)));
+    drop((known, at_laptop, phone));
     laptop_up.stop();
 }
 
@@ -1245,15 +1250,19 @@ fn an_impact_covers_everybody_who_leaves() {
 
 /// Lets a phone in, with the token that it was given.
 fn admit_phone(desk_up: &Running, at_desk: &mut Client, phone: &Actor) -> (Link, String) {
+    admit(desk_up, at_desk, phone, true)
+}
+
+fn admit(desk_up: &Running, at_desk: &mut Client, actor: &Actor, is_phone: bool) -> (Link, String) {
     let ticket = ticket(at_desk);
-    let link = phone.dial(desk_up);
+    let link = actor.dial(desk_up);
     let mut hello = hello(Some(copies::secret_of(&ticket)));
-    hello["client_only"] = json!(true);
+    hello["client_only"] = json!(is_phone);
     say(&link, &hello);
     say(&link, &json!({ "type": "welcome" }));
     assert_eq!(hear(&link)["type"], "hello");
     let welcome = hear(&link);
-    let id = phone.node();
+    let id = actor.node();
     wait_until(at_desk, |client| sees_online(client, &id, true));
     (link, welcome["device_token"].as_str().unwrap().to_owned())
 }
@@ -1299,15 +1308,16 @@ fn answer_over(link: &Link, request: &Request) -> Value {
     answers.find(|answer| answer["id"] == 1).unwrap()
 }
 
-/// Whoever stole it could otherwise shut out every machine for good.
-#[test]
-fn a_phone_revokes_nobody() {
+/// Whoever stole one could otherwise shut out every machine for good.
+#[test_case(true ; "a_phone")]
+#[test_case(false ; "another_machine")]
+fn nobody_revokes_over_the_network(is_phone: bool) {
     let (desk, laptop) = (Machine::new(), Machine::new());
     let (desk_up, mut at_desk) = desk.up();
     let (laptop_up, mut at_laptop) = laptop.up();
     join(&mut at_desk, &mut at_laptop);
     let phone = Actor::new(9);
-    let (link, token) = admit_phone(&desk_up, &mut at_desk, &phone);
+    let (link, token) = admit(&desk_up, &mut at_desk, &phone, is_phone);
     let laptop_id = at_laptop.welcome.node.clone();
     let revoke = Request::RevokeNode {
         node: laptop_id.clone(),
@@ -1315,11 +1325,11 @@ fn a_phone_revokes_nobody() {
         decline_revocations: Vec::new(),
     };
     let refused = answer_over(&link, &revoke);
-    assert_eq!(refused["error"]["message"], NOT_FROM_A_PHONE, "{refused}");
+    assert_eq!(refused["error"]["message"], NOT_FROM_ELSEWHERE, "{refused}");
     let port = find(&desk.state()).unwrap().port;
     let mut with_token = Client::connect_with(port, &hello_with(&token)).unwrap();
     let refused = with_token.request::<Value>(&revoke).unwrap_err();
-    assert_eq!(refused.to_string(), NOT_FROM_A_PHONE);
+    assert_eq!(refused.to_string(), NOT_FROM_ELSEWHERE);
     assert!(sees_online(&mut at_desk, &laptop_id, true));
     drop((link, phone, with_token, at_desk, at_laptop));
     for running in [desk_up, laptop_up] {
