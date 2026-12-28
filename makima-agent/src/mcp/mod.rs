@@ -1144,7 +1144,11 @@ async fn run(
                     }
                     shutdown_transport(old).await;
                 }
+                // Whoever waited for it looks at once.
+                inner.generation += 1;
+                publish(&inner, &published);
                 let _ = ack.try_send(());
+                continue;
             }
             Step::Command(McpCommand::Shutdown { ack: tx }) => {
                 ack = Some(tx);
