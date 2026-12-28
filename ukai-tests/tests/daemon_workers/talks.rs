@@ -189,6 +189,14 @@ impl Talk {
         rows.collect()
     }
 
+    fn wait_for_row(&self, start: &str) {
+        let deadline = Instant::now() + HANG_GUARD;
+        while !self.shown().lines().any(|row| row.starts_with(start)) {
+            assert!(Instant::now() < deadline, "no row begins with {start}");
+            thread::sleep(OFTEN);
+        }
+    }
+
     /// Waits until the rows are those of the list `step`.
     fn compare(&self, step: &str) {
         if let Some(keep) = env::var_os("MAKIMA_TEST_KEEP") {
@@ -382,6 +390,64 @@ fn a_stop_in_an_answer() {
     talk.tui.type_keys(ESCAPE_TWICE);
     talk.tui.wait_for_text("Cancelled");
     turn.assert_cut_off();
+    talk.ask("again").finish(DONE);
+    talk.compare_both();
+}
+
+/// What the user stops a model for is often in there.
+#[test]
+fn a_stop_in_thoughts() {
+    let mut talk = Talk::new("stopped-thoughts", YOLO);
+    let turn = talk.ask(PROMPT);
+    think(&turn, "I should delete it");
+    talk.tui.wait_for_text("I should delete it");
+    talk.tui.type_keys(ESCAPE_TWICE);
+    talk.tui.wait_for_text("Cancelled");
+    turn.assert_cut_off();
+    talk.ask("again").finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn a_stop_in_a_call_that_is_written() {
+    let mut talk = Talk::new("stopped-writing", YOLO);
+    let turn = talk.ask(PROMPT);
+    think(&turn, "a file it is");
+    turn.say("I do it");
+    turn.begin_call("write", "{\"content\": \"half of");
+    talk.tui.wait_for_text("write");
+    talk.tui.type_keys(ESCAPE_TWICE);
+    talk.tui.wait_for_text("Cancelled");
+    turn.assert_cut_off();
+    talk.ask("again").finish(DONE);
+    // What it says depends on whether the stop or the record of the turn comes first.
+    talk.wait_for_row("failed  write");
+    talk.compare_both();
+}
+
+#[test]
+fn an_answer_that_fails_after_some_text() {
+    const REASON: &str = "no more for you";
+    let mut talk = Talk::new("failed-writing", YOLO);
+    let turn = talk.ask(PROMPT);
+    think(&turn, "this may take long");
+    turn.say("half of an answer");
+    talk.tui.wait_for_text("half of an answer");
+    let error = json!({ "error": { "message": REASON, "code": 400 } });
+    turn.reply.send(format!("data: {error}\n\n")).unwrap();
+    talk.tui.wait_for_text(REASON);
+    talk.ask("again").finish(DONE);
+    talk.compare_both();
+}
+
+#[test]
+fn thoughts_without_an_answer() {
+    let mut talk = Talk::new("only-thoughts", YOLO);
+    let turn = talk.ask(PROMPT);
+    think(&turn, "nothing to say");
+    turn.finish("");
+    talk.tui.wait_for_text("nothing to say");
+    talk.tui.wait_for_frame(WORKS, false);
     talk.ask("again").finish(DONE);
     talk.compare_both();
 }

@@ -457,6 +457,18 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct TurnResult {
         pub(crate) outcome: TurnOutcome,
+        /// What it wrote last.
+        pub(crate) text: Maybe<Payload> = default,
+    }
+}
+
+tagged! {
+    /// Of `makima_storage::session_state::StoredPayload`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Payload by "storage" {
+        "inline" => Inline { value: String },
+        // A long one is in a file of its own.
+        "offloaded" => Offloaded,
     }
 }
 
@@ -560,10 +572,10 @@ tagged! {
     pub(crate) enum Happening by "type" {
         "text_delta" => Text { text: String },
         "thinking_delta" => Thinking { text: String },
-        // The parent is the call that made this one.
-        "tool_pending" => CallComing { id: String, parent: Option<String>, name: String },
         // One part of the thoughts is over.
         "thinking_block_end" => Thought,
+        // The parent is the call that made this one.
+        "tool_pending" => CallComing { id: String, parent: Option<String>, name: String },
         "tool_start" => CallStarted {
             id: String,
             parent: Option<String>,

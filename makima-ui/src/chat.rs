@@ -574,6 +574,17 @@ impl Chat {
         self.talk.panel.messages()
     }
 
+    /// What the model writes right now, as rows.
+    #[cfg(debug_assertions)]
+    pub(crate) fn written(&self) -> impl Iterator<Item = DisplayMessage> {
+        let panel = &self.talk.panel;
+        let thinking = (DisplayRole::Thinking, panel.streaming_thinking.text());
+        let text = (DisplayRole::Assistant, panel.streaming_text.text());
+        let written = [thinking, text].into_iter();
+        let written = written.filter(|(_, text)| !text.is_empty());
+        written.map(|(role, text)| DisplayMessage::new(role, text.to_owned()))
+    }
+
     #[cfg(test)]
     pub fn push_user_message(&mut self, text: impl Into<String>) {
         self.push(DisplayMessage::new(DisplayRole::User, text.into()));

@@ -92,7 +92,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **live-2** A retry voids text, thoughts and calls of that try. *T does this. W shows "Hello worHello world", with the old calls. A too, without calls.*
 - **live-3** The line about the retry goes with the next text. *W keeps it.*
 - **live-4** After a lost link the text stays, and `…` on a line of its own marks what was missed. A record that comes with the replay ends both. *W drops the beginning without a sign.*
-- **live-5** An idle agent has no live text.
+- **live-5** What an agent wrote stays when it rests or is stopped, also when no message has it: as live text until the record of its turn is there, and then in its place in the conversation, for as long as the thread is open. A turn that failed has its last text in its record, so that is there also after the thread is opened again. *It went at once, and with it the thoughts that a user stops a model for.*
 - **live-6** After a stop, events up to the fence of `session/cancelled` count for nothing. *T does this, W and A show them. No recorded late event had text, but the protocol says that whatever is up to the fence may still arrive.*
 
 ## Asks

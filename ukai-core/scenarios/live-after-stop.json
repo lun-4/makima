@@ -1,5 +1,5 @@
 {
-  "about": "what still arrives of a turn that was stopped shows nowhere",
+  "about": "what was written before a stop stays, and what still arrives after it shows nowhere",
   "behaviour": ["live-6", "stop-3"],
   "steps": [
     {"include": "parts/lists.json"},
@@ -15,8 +15,8 @@
       {"jsonrpc": "2.0", "method": "_makima/session/cancelled", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"fence": 2}}}
     ]},
     {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 1, "background_calls": 0}}},
-    {"see": {"thread": {"live": null, "is_working": false}}},
+    {"see": {"thread": {"live": {"text": "Hello "}, "is_working": false}}},
     {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "text_delta", "text": "too late"}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}},
-    {"see": {"thread": {"live": null}}}
+    {"see": {"thread": {"live": {"text": "Hello "}}}}
   ]
 }

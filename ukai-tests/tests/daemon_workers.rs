@@ -136,6 +136,15 @@ impl Turn {
         self.reply.send(text).unwrap();
     }
 
+    /// The model writes a call, and is not done with it.
+    fn begin_call(&self, tool: &str, arguments: &str) {
+        let function = json!({ "name": tool, "arguments": arguments });
+        let call =
+            json!({ "index": 0, "id": "call_begun", "type": "function", "function": function });
+        let calls = chunk(json!({ "tool_calls": [call] }), None);
+        self.reply.send(calls).unwrap();
+    }
+
     fn finish(self, text: &str) {
         let text = chunk(json!({ "content": text }), None);
         self.end(&text, "stop");

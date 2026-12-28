@@ -2,7 +2,7 @@
 //! shows, whenever that changed and the worker has nothing more to say. Only builds with debug
 //! assertions have it.
 //!
-//! It leaves out what is written right now, and the time of day beside a call.
+//! What the model writes right now is behind the rest, as rows. It leaves out the time of day beside a call.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -82,7 +82,7 @@ impl App {
             };
             let shown = Shown {
                 is_main: index == 0,
-                rows: look.draw(chat.messages()),
+                rows: look.draw(chat.messages().iter().cloned().chain(chat.written())),
             };
             if written.get(&agent) == Some(&shown) {
                 continue;
@@ -102,11 +102,11 @@ struct Look<'a> {
 }
 
 impl Look<'_> {
-    fn draw(self, messages: &[DisplayMessage]) -> Vec<String> {
+    fn draw(self, messages: impl Iterator<Item = DisplayMessage>) -> Vec<String> {
         let mut panel = MessagesPanel::new(self.config.clone(), None, Arc::clone(self.themes));
-        let messages = messages.iter().map(|message| DisplayMessage {
+        let messages = messages.map(|message| DisplayMessage {
             timestamp: None,
-            ..message.clone()
+            ..message
         });
         panel.load_messages(messages.collect());
         let area = Rect::new(0, 0, WIDTH, HEIGHT);

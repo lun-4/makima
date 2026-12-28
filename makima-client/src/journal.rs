@@ -16,13 +16,14 @@ use makima_json::from_str;
 
 use crate::{
     compactions::{Compactions, Row, Told},
+    live::Unsaid,
     out::Out,
     values::Raw,
     view::{Agent, Milestone},
     wire::{
         AgentRecord, Before, Block, CallOp, Change as StateChange, Delivery, Happening, JobCall,
-        JobResult, Maybe, Message, ModeName, ModelName, OutputLines, Picture, PlanEntry, Post,
-        Record, Thinking, TurnOutcome, cost_of,
+        JobResult, Maybe, Message, ModeName, ModelName, OutputLines, Payload, Picture, PlanEntry,
+        Post, Record, Thinking, TurnOutcome, cost_of,
     },
 };
 
@@ -31,6 +32,8 @@ const MADE_IS_RESULT: &str = "result";
 const SUMMARIZED: &str = "Everything above was summarized for the model.";
 const UNREADABLE: &str = "a record does not decode";
 const ERROR_LEVEL: &str = "error";
+/// Of `makima_providers::EMPTY_RESPONSE_MARKER`, for an answer without a text.
+const EMPTY_ANSWER: &str = "(empty)";
 const OBSERVATION: &str = "observation";
 const ASSISTANT: &str = "assistant";
 /// Of `makima_agent::actor`, in front of what an agent in the background came to.
@@ -121,6 +124,14 @@ impl Outcome {
         }
     }
 
+    /// Of a call that the model did not write to its end.
+    fn nothing() -> Self {
+        Self {
+            content: String::new(),
+            is_error: true,
+        }
+    }
+
     fn dropped() -> Self {
         Self {
             content: DROPPED.to_owned(),
@@ -207,9 +218,21 @@ struct Moment {
     is_asked: bool,
     /// The model knows nothing from before.
     is_begin: bool,
-    /// Only this client has it: a command that the user ran.
+    /// Only this client has it: a command that the user ran, or what was [unsaid](Unsaid).
     is_own: bool,
+    /// Its place is right behind the message in front of it.
+    is_unsaid: bool,
     is_message: bool,
+}
+
+/// Who has what is in a [`Moment`].
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Kind {
+    Record,
+    /// Only this client, of a command that the user ran.
+    Shell,
+    /// Only this client, as no record says it.
+    Unsaid,
 }
 
 #[derive(Default)]
@@ -226,6 +249,12 @@ struct Conversation {
     outcome: Option<TurnOutcome>,
     /// Why it failed, until something new begins.
     failure: Option<String>,
+    /// The moment of the newest answer.
+    answer: Option<usize>,
+    /// Of what that turn wrote before it failed.
+    broke_off: Option<usize>,
+    /// Where it says that the user stopped that turn.
+    stop: Option<usize>,
 }
 
 impl Conversation {
@@ -243,6 +272,7 @@ impl Conversation {
             is_asked: false,
             is_begin: false,
             is_own: false,
+            is_unsaid: false,
             is_message,
         });
         let at = self.moments.len() - 1;
@@ -265,64 +295,162 @@ impl Conversation {
     /// written as things happened that is the end, but a copy has everything that nobody said behind all
     /// messages. What belongs to a message that was taken back, or that is in no record, is left out.
     /// Gives how many items stay as they were, if not all.
-    fn add_behind(&mut self, before: &Before, pieces: Vec<Piece>, is_own: bool) -> Option<usize> {
+    fn add_behind(&mut self, before: &Before, pieces: Vec<Piece>, kind: Kind) -> Option<usize> {
         let target = match before {
             Before::Unknown => self.last,
             Before::Nothing => None,
             Before::Message(id) => Some(*self.known.get(id)?),
         };
         let mut next = None;
-        let mut shown_next = None;
         let mut at = self.last;
         while let Some(place) = at.filter(|_| at != target) {
             let moment = &self.moments[place];
-            if !moment.pieces.is_empty() {
-                shown_next = Some(moment.pieces.start);
-            }
-            if moment.is_message {
-                next = Some((place, shown_next));
+            if moment.is_message || kind == Kind::Unsaid {
+                next = Some(place);
             }
             at = moment.before;
         }
         if at != target {
             return None;
         }
-        let Some((next, shown_next)) = next else {
-            self.add(None, pieces).is_own = is_own;
-            return None;
-        };
+        self.put(next, pieces, kind)
+    }
+
+    /// In front of this moment, or behind all of them. Gives how many items stay as they were, if not all.
+    fn put(&mut self, next: Option<usize>, pieces: Vec<Piece>, kind: Kind) -> Option<usize> {
         let last = self.last;
-        self.last = self.moments[next].before;
+        let mut behind = 0;
+        if let Some(next) = next {
+            let mut at = last;
+            loop {
+                let moment = &self.moments[at?];
+                behind += moment.pieces.len();
+                if at == Some(next) {
+                    break;
+                }
+                at = moment.before;
+            }
+            self.last = self.moments[next].before;
+        }
         let shown = self.shown.len();
-        self.add(None, pieces).is_own = is_own;
+        let moment = self.add(None, pieces);
+        moment.is_own = kind != Kind::Record;
+        moment.is_unsaid = kind == Kind::Unsaid;
+        let next = next?;
         self.moments[next].before = self.last;
         self.last = last;
         let new = self.shown.split_off(shown);
-        let is_next = |piece: &usize| Some(*piece) == shown_next;
-        let place = self.shown.iter().rposition(is_next).unwrap_or(shown);
+        let place = shown - behind;
+        let end = place + new.len();
         self.shown.splice(place..place, new);
+        if kind == Kind::Unsaid && self.says_nothing(next) {
+            self.shown.remove(end);
+            self.moments[next].pieces = 0..0;
+        }
         Some(place)
+    }
+
+    /// Whether an answer only says that it is none.
+    fn says_nothing(&self, moment: usize) -> bool {
+        let pieces = &self.pieces[self.moments[moment].pieces.clone()];
+        matches!(pieces, [Piece::Answer { text, picture: None, .. }] if text == EMPTY_ANSWER)
+    }
+
+    /// What `unsaid` has and the records lack goes to where it was written. Gives how many items stay as
+    /// they were, if not all, and the calls that came to nothing.
+    fn keep(&mut self, unsaid: Unsaid, generation: Option<u64>) -> (Option<usize>, Vec<String>) {
+        let Unsaid {
+            text,
+            thinking,
+            coming,
+            has_record,
+        } = unsaid;
+        let said = self.answer.filter(|_| has_record).or(self.broke_off);
+        let has = |thinking: bool| {
+            let said = said.filter(|said| !self.says_nothing(*said));
+            let pieces = said.map(|said| &self.pieces[self.moments[said].pieces.clone()]);
+            let mut pieces = pieces.into_iter().flatten();
+            pieces.any(
+                |piece| matches!(piece, Piece::Answer { is_thinking, .. } if *is_thinking == thinking),
+            )
+        };
+        let parts = [(thinking, true), (text, false)].into_iter();
+        let parts =
+            parts.filter(|(text, is_thinking)| !text.trim().is_empty() && !has(*is_thinking));
+        let mut before: Vec<Piece> = parts
+            .map(|(text, it)| answer(text, it, generation))
+            .collect();
+        let mut calls = coming;
+        calls.retain(|(id, _)| {
+            let is_it = |piece: &Piece| matches!(piece, Piece::Call(call) if call.id == *id);
+            !self.pieces.iter().rev().any(is_it)
+        });
+        let ids = calls.iter().map(|(id, _)| id.clone()).collect();
+        let calls = calls.into_iter().map(|(id, name)| {
+            Piece::Call(ToolCall {
+                id,
+                name,
+                input: Raw::default(),
+            })
+        });
+        let calls: Vec<Piece> = calls.collect();
+        let Some(said) = said else {
+            before.extend(calls);
+            let kept = (!before.is_empty()).then(|| self.put(self.stop, before, Kind::Unsaid));
+            return (kept.flatten(), ids);
+        };
+        let mut kept = None;
+        if !calls.is_empty() {
+            let places = iter::successors(self.last, |at| self.moments[*at].before);
+            let next = places.take_while(|at| *at != said).last();
+            kept = self.put(next, calls, Kind::Unsaid);
+        }
+        if !before.is_empty() {
+            let before = self.put(Some(said), before, Kind::Unsaid);
+            kept = before.or(kept);
+        }
+        (kept, ids)
+    }
+
+    /// Whether the answers since the user asked something have this text.
+    fn has_said(&self, wanted: &str) -> bool {
+        let since = self.past().take_while(|moment| !moment.is_asked);
+        let mut pieces = since.flat_map(|moment| &self.pieces[moment.pieces.clone()]);
+        pieces.any(|piece| {
+            matches!(piece, Piece::Answer { text, is_thinking: false, .. } if text.trim() == wanted.trim())
+        })
     }
 
     /// Gives how many items stay as they were.
     fn go_back(&mut self, target: Option<&str>) -> usize {
         let target = target.and_then(|target| self.known.get(target).copied());
-        // A command that the user ran stays, unless the prompt behind it goes too.
         let places = iter::successors(self.last, |at| self.moments[*at].before);
-        let behind = places
-            .take_while(|at| Some(*at) > target)
-            .map(|at| &self.moments[at])
-            .take_while(|moment| !moment.is_asked)
-            .filter(|moment| moment.is_own);
-        let mut own: Vec<_> = behind.map(|moment| moment.pieces.clone()).collect();
+        let gone = places.take_while(|at| Some(*at) > target);
+        let gone: Vec<&Moment> = gone.map(|at| &self.moments[at]).collect();
+        let is_asked = |moment: &&Moment| moment.is_asked;
+        let newest = gone.iter().position(is_asked).unwrap_or(gone.len());
+        let oldest = gone.iter().rposition(is_asked);
+        // A command that the user ran stays, unless the prompt behind it goes too, and what was written of
+        // an answer if the prompt in front of it does.
+        let own = gone.iter().enumerate().filter(|(at, moment)| {
+            let stays = match moment.is_unsaid {
+                true => oldest.is_none_or(|oldest| *at > oldest),
+                false => *at < newest,
+            };
+            moment.is_own && stays
+        });
+        let mut own: Vec<_> = own
+            .map(|(_, moment)| (moment.pieces.clone(), moment.is_unsaid))
+            .collect();
         self.last = target;
-        while let Some(pieces) = own.pop() {
+        while let Some((pieces, is_unsaid)) = own.pop() {
             self.moments.push(Moment {
                 before: self.last,
                 pieces,
                 is_asked: false,
                 is_begin: false,
                 is_own: true,
+                is_unsaid,
                 is_message: false,
             });
             self.last = Some(self.moments.len() - 1);
@@ -434,6 +562,10 @@ impl Journal {
                 let before = before
                     .next()
                     .map_or(Before::Nothing, |id| Before::Message((*id).clone()));
+                let kind = match conversation.moments[place].is_unsaid {
+                    true => Kind::Unsaid,
+                    false => Kind::Shell,
+                };
                 let pieces =
                     conversation.pieces[conversation.moments[place].pieces.clone()].to_vec();
                 let calls = pieces.iter().filter_map(|piece| match piece {
@@ -447,7 +579,7 @@ impl Journal {
                     }
                 }
                 self.of(&conversation.agent)
-                    .add_behind(&before, pieces, true);
+                    .add_behind(&before, pieces, kind);
             }
         }
     }
@@ -787,6 +919,24 @@ impl Journal {
         self.compactions.lost();
     }
 
+    /// What was written is over, and no record may have all of it. As the commands of the user it is only here
+    /// for as long as the session is open.
+    pub(crate) fn keep(&mut self, agent: &str, unsaid: Unsaid) -> Change {
+        let generation = self.generation(agent);
+        let (kept, calls) = self.of(agent).keep(unsaid, generation);
+        for call in &calls {
+            self.settle(call.clone(), Outcome::nothing());
+        }
+        Change {
+            kept: kept
+                .map(|kept| (agent.to_owned(), kept))
+                .into_iter()
+                .collect(),
+            calls,
+            ..Change::default()
+        }
+    }
+
     fn settle(&mut self, call: String, outcome: Outcome) {
         self.ended.insert(call.clone());
         self.outcomes.insert(call, outcome);
@@ -916,9 +1066,9 @@ impl Journal {
                     }),
                     false => note(text, level == ERROR_LEVEL),
                 };
-                let kept = self
-                    .of(&agent)
-                    .add_behind(&posted.after_message, vec![piece], false);
+                let kept =
+                    self.of(&agent)
+                        .add_behind(&posted.after_message, vec![piece], Kind::Record);
                 change.kept.extend(kept.map(|kept| (agent, kept)));
             }
             Record::State { state } => match (state.agent, state.change) {
@@ -990,9 +1140,25 @@ impl Journal {
                     self.context_size = outcome.context_size.unwrap_or(self.context_size);
                 }
                 let is_told = self.has_milestones && outcome.was_stopped();
+                let generation = self.generation(&agent);
                 let conversation = self.of(&agent);
+                (conversation.broke_off, conversation.stop) = (None, None);
+                // No message has what a model wrote before it failed.
+                let text = match result.text.0 {
+                    Some(Payload::Inline { value }) => Some(value),
+                    _ => None,
+                };
+                let text = text.filter(|text| {
+                    let is_there = text.trim().is_empty() || conversation.has_said(text);
+                    outcome.failure().is_some() && !is_there
+                });
+                if let Some(text) = text {
+                    conversation.add(None, vec![answer(text, false, generation)]);
+                    conversation.broke_off = conversation.last;
+                }
                 if is_told {
                     conversation.add(None, vec![Piece::Milestone(Milestone::Stopped)]);
+                    conversation.stop = conversation.last;
                 }
                 conversation.failure = outcome.failure().map(str::to_owned);
                 conversation.outcome = Some(outcome.clone());
@@ -1155,9 +1321,11 @@ impl Journal {
             .extend(untold.is_some().then(|| id.clone()).flatten());
         let is_hidden = was_hidden || untold.is_some();
         let conversation = self.of(agent);
+        (conversation.broke_off, conversation.stop) = (None, None);
         if is_answer {
             conversation.failure = None;
             conversation.add(id, answered(message.content, generation, has_pictures));
+            conversation.answer = conversation.last;
             change.spoke.push(agent.to_owned());
         } else {
             let piece = result.map(Piece::Milestone).or_else(|| asked(message));
@@ -1209,16 +1377,19 @@ fn note(text: String, is_error: bool) -> Piece {
     Piece::Note { text, is_error }
 }
 
-fn answered(content: Vec<Block>, generation: Option<u64>, has_pictures: bool) -> Vec<Piece> {
-    let answer = |text, is_thinking| Piece::Answer {
+fn answer(text: String, is_thinking: bool, generation: Option<u64>) -> Piece {
+    Piece::Answer {
         text,
         is_thinking,
         generation,
         picture: None,
-    };
+    }
+}
+
+fn answered(content: Vec<Block>, generation: Option<u64>, has_pictures: bool) -> Vec<Piece> {
     let pieces = content.into_iter().filter_map(|block| match block {
-        Block::Text { text } if !text.trim().is_empty() => Some(answer(text, false)),
-        Block::Thinking { text } if !text.trim().is_empty() => Some(answer(text, true)),
+        Block::Text { text } if !text.trim().is_empty() => Some(answer(text, false, generation)),
+        Block::Thinking { text } if !text.trim().is_empty() => Some(answer(text, true, generation)),
         Block::Call { id, name, input } => Some(Piece::Call(ToolCall { id, name, input })),
         Block::Picture { source } if has_pictures => Some(Piece::Answer {
             text: String::new(),
@@ -1593,6 +1764,91 @@ mod tests {
             words(&journal, ROOT),
             ["user:hello", "thinking:hm", "call:c1", "agent:done"]
         );
+    }
+
+    fn over(end: &Value, text: &str) -> Value {
+        let mut outcome = json!({ "turn_id": "t", "num_turns": 1 });
+        outcome
+            .as_object_mut()
+            .unwrap()
+            .extend(end.as_object().unwrap().clone());
+        let text = json!({ "storage": "inline", "value": text });
+        let result = json!({ "outcome": outcome, "text": text });
+        json!({ "t": "state", "d": { "agent": ROOT, "change": { "kind": "turn", "result": result } } })
+    }
+
+    fn stopped() -> Value {
+        over(&json!({ "reason": "user" }), "")
+    }
+
+    fn failed(text: &str) -> Value {
+        over(&json!({ "failure": { "user_message": "no" } }), text)
+    }
+
+    fn unsaid(thinking: &str, text: &str, call: Option<&str>, has_record: bool) -> Unsaid {
+        Unsaid {
+            text: text.to_owned(),
+            thinking: thinking.to_owned(),
+            coming: call
+                .map(|id| (id.to_owned(), "bash".to_owned()))
+                .into_iter()
+                .collect(),
+            has_record,
+        }
+    }
+
+    #[test_case(&[stopped()], unsaid("hm", "", None, false), &["thinking:hm", "Stopped"] ; "thoughts_before_a_stop")]
+    #[test_case(&[text("2", ASSISTANT, "half")], unsaid("hm", "half", Some("c"), true), &["thinking:hm", "agent:half", "call:c"] ; "thoughts_and_a_call_around_a_text")]
+    #[test_case(&[failed("half")], unsaid("hm", "half", None, false), &["thinking:hm", "agent:half"] ; "a_failure")]
+    #[test_case(&[text("2", ASSISTANT, EMPTY_ANSWER)], unsaid("hm", "", None, true), &["thinking:hm"] ; "thoughts_and_no_answer")]
+    #[test_case(&[text("2", ASSISTANT, "all")], unsaid("", "all", None, true), &["agent:all"] ; "nothing_that_is_there")]
+    fn what_no_record_says_stays_where_it_was_written(
+        records: &[Value],
+        unsaid: Unsaid,
+        expected: &[&str],
+    ) {
+        let first = text("1", "user", "go");
+        let mut journal = Journal::new(true);
+        for record in [&first].into_iter().chain(records) {
+            apply(&mut journal, record);
+        }
+        let before: Vec<String> = words(&journal, ROOT);
+        let change = journal.keep(ROOT, unsaid);
+        assert_eq!(words(&journal, ROOT)[1..], *expected);
+        let kept = change.kept.first().map_or(before.len(), |(_, kept)| *kept);
+        assert_eq!(words(&journal, ROOT)[..kept], before[..kept]);
+        for call in change.calls {
+            assert!(journal.has_ended(&call) && journal.outcome(&call).unwrap().is_error);
+        }
+
+        // Over a lost link too.
+        let mut anew = journal.anew();
+        for record in [&first].into_iter().chain(records) {
+            apply(&mut anew, record);
+        }
+        anew.takes_over(&journal);
+        assert_eq!(words(&anew, ROOT), words(&journal, ROOT));
+        // Until the user goes back to before that.
+        apply(
+            &mut anew,
+            &json!({ "t": "fork", "agent": ROOT, "target": null, "note_id": "9", "note": "back" }),
+        );
+        assert!(
+            !words(&anew, ROOT)
+                .iter()
+                .any(|kind| kind.starts_with("thinking"))
+        );
+    }
+
+    #[test_case("half", 2 ; "that_no_message_has")]
+    #[test_case("", 1 ; "without_one")]
+    #[test_case("go", 2 ; "that_only_the_user_said")]
+    fn a_text_of_a_turn_that_failed_is_shown(text_of_it: &str, expected: usize) {
+        let mut journal = journal([text("1", "user", "go")]);
+        for _ in 0..2 {
+            apply(&mut journal, &failed(text_of_it));
+        }
+        assert_eq!(journal.len(ROOT), expected);
     }
 
     #[test]

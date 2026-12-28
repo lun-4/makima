@@ -1,0 +1,5 @@
+        you  a question for the model
+        slow[thinking]> I should delete it
+        Cancelled
+        you  again
+        slow  that is all of it

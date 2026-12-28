@@ -109,6 +109,11 @@ impl Typewriter {
         self.visible_len < self.anim_target
     }
 
+    #[cfg(debug_assertions)]
+    pub fn text(&self) -> &str {
+        &self.buffer
+    }
+
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty()
     }

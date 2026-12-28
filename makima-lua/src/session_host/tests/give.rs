@@ -104,10 +104,7 @@ fn servers_rest_while_no_session_is_open() {
     let of_host = servers.clone();
     let fixture = Fixture::with(|ctx| ctx.mcp_handle = Some(of_host));
     let rests = || servers.reader().load().infos[0].status == McpServerStatus::Connecting;
-    let (one, other) = (
-        fixture.open(fixture.blank()),
-        fixture.open(fixture.blank()),
-    );
+    let (one, other) = (fixture.open(fixture.blank()), fixture.open(fixture.blank()));
     block_on_bounded(servers.ready());
 
     assert!(give(&fixture, one, true).unwrap().is_given);

@@ -1,10 +1,13 @@
 //! What an agent does right now, and why its last turn came to nothing.
 //!
 //! In: session events, and from the journal that an answer has a record now. Out:
-//! [`Live`](crate::view::Live) and [`Status`](crate::view::Status).
+//! [`Live`](crate::view::Live) and [`Status`](crate::view::Status), and what was written for nothing,
+//! as [`Unsaid`].
 //!
 //! - Whether an answer is complete and its record come in either order. It stays here until both are
-//!   there, the next one begins, or the agent rests.
+//!   there, or the next one begins.
+//! - Of one that broke off, the record may lack thoughts, text and calls, or none comes. So it stays
+//!   here until its turn has a record, and then all of it goes to the journal, which knows what it lacks.
 //! - A retry voids the text, thoughts and calls of that try.
 //! - After a lost link the text goes on behind a mark for what was missed.
 //! - After a stop, events up to the fence of `SESSION_CANCELLED` count for nothing.
@@ -28,21 +31,34 @@ use crate::{
 
 /// Stands for what was written while the link was gone. No worker says it again.
 const MISSED: &str = "…\n";
+const BETWEEN_THOUGHTS: &str = "\n\n";
 const FAILED: &str = "failed";
 const NOBODY_KNOWS: &str = "nobody knows why";
 
-const BETWEEN_THOUGHTS: &str = "\n\n";
 #[derive(Default)]
 struct Writing {
     text: String,
     thinking: String,
+    /// More of it is another thought.
+    has_thought: bool,
     /// The ids and names of calls that have no record yet, in the order they came.
     coming: Vec<(String, String)>,
     retry: Option<String>,
-    /// More of it is another thought.
-    has_thought: bool,
     /// All of the answer is here. Its record comes only after that, so it stays until then.
     is_complete: bool,
+    /// Its agent rests or was stopped, and the record of the turn is still to come.
+    is_left: bool,
+}
+
+/// What an agent wrote before its answer was over in another way than by a record of all that.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct Unsaid {
+    pub(crate) text: String,
+    pub(crate) thinking: String,
+    /// The ids and names of calls.
+    pub(crate) coming: Vec<(String, String)>,
+    /// The newest answer in the journal has some of it.
+    pub(crate) has_record: bool,
 }
 
 /// What the screen has.
@@ -68,8 +84,11 @@ pub(crate) struct Lives {
     /// What a screen has of them is of an answer that is over.
     voided: BTreeSet<String>,
     working: BTreeSet<String>,
-    /// The answer that they still write has a record already.
-    recorded_early: BTreeSet<String>,
+    /// The answer that they still write has a record already, and this is what they wrote before that.
+    recorded_early: BTreeMap<String, Writing>,
+    unsaid: Vec<(String, Unsaid)>,
+    /// Their turn has its record, and they did not begin anything since.
+    ended: BTreeSet<String>,
     /// They may have written something while the link was gone.
     missed: BTreeSet<String>,
     failures: BTreeMap<String, String>,
@@ -137,7 +156,10 @@ impl Lives {
             Happening::CallStarted { .. } | Happening::Compacting { .. } => self.sent(agent),
             Happening::AnswerDone { .. } => {
                 // An agent that rests has saved all that it wrote.
-                if self.recorded_early.remove(agent) || !self.is_working(agent) {
+                if self.recorded_early.contains_key(agent) {
+                    self.settle(agent, true);
+                    self.recorded_early.remove(agent);
+                } else if !self.is_working(agent) {
                     self.over(agent);
                 } else if let Some(writing) = self.writing.get_mut(agent) {
                     writing.is_complete = true;
@@ -164,7 +186,9 @@ impl Lives {
 
     fn goes_on(&mut self, agent: &str) -> &mut Writing {
         self.failures.remove(agent);
-        if self.is_complete(agent) {
+        if self.is_left(agent) {
+            self.settle(agent, false);
+        } else if self.is_complete(agent) {
             self.over(agent);
         }
         let writing = self.writing.entry(agent.to_owned()).or_default();
@@ -174,6 +198,45 @@ impl Lives {
 
     fn is_complete(&self, agent: &str) -> bool {
         self.writing.get(agent).is_some_and(|it| it.is_complete)
+    }
+
+    fn is_left(&self, agent: &str) -> bool {
+        self.writing.get(agent).is_some_and(|it| it.is_left)
+    }
+
+    /// What it wrote goes to the journal, which may have some of it.
+    fn settle(&mut self, agent: &str, has_record: bool) {
+        let early = self.recorded_early.get_mut(agent).map(mem::take);
+        let has_record = has_record || early.is_some();
+        let late = self.writing.get_mut(agent).map(mem::take);
+        self.over(agent);
+        let mut unsaid = Unsaid {
+            has_record,
+            ..Unsaid::default()
+        };
+        for written in early.into_iter().chain(late) {
+            unsaid.text += &written.text;
+            unsaid.thinking += &written.thinking;
+            unsaid.coming.extend(written.coming);
+        }
+        let is_blank = unsaid.text.trim().is_empty() && unsaid.thinking.trim().is_empty();
+        if !(is_blank && unsaid.coming.is_empty()) {
+            self.unsaid.push((agent.to_owned(), unsaid));
+        }
+    }
+
+    /// Nothing more comes of what it writes, unless a record did not come yet.
+    fn leave(&mut self, agent: &str) {
+        if self.recorded_early.contains_key(agent) || self.ended.contains(agent) {
+            self.settle(agent, false);
+        } else if let Some(writing) = self.writing.get_mut(agent) {
+            writing.is_left = true;
+        }
+    }
+
+    /// Since the last time, each with its agent.
+    pub(crate) fn take_unsaid(&mut self) -> Vec<(String, Unsaid)> {
+        mem::take(&mut self.unsaid)
     }
 
     /// What it wrote is in a record, or void.
@@ -198,9 +261,13 @@ impl Lives {
     /// After every record.
     pub(crate) fn recorded(&mut self, change: &Change) {
         for agent in &change.spoke {
-            // Also when nothing of it is here yet: all of its events may come behind it.
-            if !self.is_complete(agent) {
-                self.recorded_early.insert(agent.clone());
+            if self.is_complete(agent) || self.is_left(agent) {
+                self.settle(agent, true);
+            } else {
+                // Also when nothing of it is here yet: all of its events may come behind it.
+                let early = self.writing.get_mut(agent).map(mem::take);
+                let early = early.unwrap_or_default();
+                self.recorded_early.insert(agent.clone(), early);
             }
         }
         for agent in change.spoke.iter().chain(&change.turned) {
@@ -212,6 +279,10 @@ impl Lives {
         }
         for (agent, outcome) in &change.turns {
             self.ended(agent, outcome);
+            self.ended.insert(agent.clone());
+            if !self.recorded_early.contains_key(agent) {
+                self.settle(agent, false);
+            }
         }
     }
 
@@ -224,17 +295,17 @@ impl Lives {
     pub(crate) fn stands(&mut self, agent: &str, is_idle: bool) {
         if is_idle {
             self.working.remove(agent);
-            self.over(agent);
-        } else {
-            self.working.insert(agent.to_owned());
+            self.leave(agent);
+        } else if self.working.insert(agent.to_owned()) {
+            self.ended.remove(agent);
         }
     }
 
     /// `SESSION_CANCELLED`, unless it was refused.
     pub(crate) fn stopped(&mut self, agent: &str, fence: u64) {
         self.fences.insert(agent.to_owned(), fence);
+        self.leave(agent);
         self.recorded_early.remove(agent);
-        self.over(agent);
     }
 
     /// The user sent something, so what failed before is past.
@@ -514,6 +585,23 @@ mod tests {
         assert_eq!(show(&mut lives, ROOT), idle);
     }
 
+    #[test]
+    fn thoughts_that_come_in_parts_stay_apart() {
+        let thought = |text: &str| json!({ "type": "thinking_delta", "text": text });
+        let end = json!({ "type": "thinking_block_end" });
+        let events = [
+            &end,
+            &thought("on"),
+            &thought("e"),
+            &end,
+            &thought("two"),
+            &end,
+        ];
+        let mut lives = lives(&events.map(Value::clone));
+        let shown = show(&mut lives, ROOT).0.unwrap();
+        assert_eq!(shown.thinking, "one\n\ntwo");
+    }
+
     #[test_case(true ; "its_record_takes_its_place")]
     #[test_case(false ; "the_next_answer_takes_its_place")]
     fn an_answer_stays_until_its_record_is_there(has_record: bool) {
@@ -585,23 +673,6 @@ mod tests {
         let retry = json!({ "type": "retry", "attempt": 1, "message": "Busy" });
         hear(&mut lives, &[retry]);
         let retried = Live {
-    #[test]
-    fn thoughts_that_come_in_parts_stay_apart() {
-        let thought = |text: &str| json!({ "type": "thinking_delta", "text": text });
-        let end = json!({ "type": "thinking_block_end" });
-        let events = [
-            &end,
-            &thought("on"),
-            &thought("e"),
-            &end,
-            &thought("two"),
-            &end,
-        ];
-        let mut lives = lives(&events.map(Value::clone));
-        let shown = show(&mut lives, ROOT).0.unwrap();
-        assert_eq!(shown.thinking, "one\n\ntwo");
-    }
-
             retry: Some(RETRY.to_owned()),
             ..live(true, "")
         };

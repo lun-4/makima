@@ -912,6 +912,7 @@ impl Session {
                 self.calls.forget_drawn(&self.journal, &change);
                 self.items.recorded(&self.journal, &change);
                 self.conversations.recorded(&self.journal, &change);
+                self.keep_unsaid();
             }
             JOURNAL_SAVED => {
                 if let Some(SavedUpTo { ord, later }) = read(out, method, params) {
@@ -931,6 +932,7 @@ impl Session {
                         let change = self.journal.rests(&standing.agent);
                         self.calls.recorded(&change);
                     }
+                    self.keep_unsaid();
                     self.queue.stands(standing);
                 }
             }
@@ -995,6 +997,7 @@ impl Session {
                         self.lives.stopped(&agent, fence);
                         let change = self.journal.stopped(&agent);
                         self.calls.recorded(&change);
+                        self.keep_unsaid();
                     }
                     let mut back = Vec::new();
                     if let Some(reason) = outcome.refused {
@@ -1261,6 +1264,17 @@ impl Session {
         let change = journal.happened(&agent, &happened.event);
         self.calls.recorded(&change);
         self.calls.happened(journal, &agent, happened.event);
+        self.keep_unsaid();
+    }
+
+    /// What agents wrote for nothing stays on screen.
+    fn keep_unsaid(&mut self) {
+        for (agent, unsaid) in self.lives.take_unsaid() {
+            let change = self.journal.keep(&agent, unsaid);
+            self.calls.recorded(&change);
+            self.items.recorded(&self.journal, &change);
+            self.conversations.recorded(&self.journal, &change);
+        }
     }
 
     /// What came of a command.
