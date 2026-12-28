@@ -18,6 +18,7 @@ use crate::agent::RuntimeChannels;
 #[cfg(test)]
 use crate::agent::live::LiveSession;
 use crate::app::App;
+use crate::app::outbox::Outbox;
 use crate::command_runtime::CommandRuntime;
 use crate::components::arg_completion::ThemeCompletion;
 use crate::workers::{TabWorker, WorkerLink, WorkerSetup};
@@ -201,8 +202,9 @@ impl TabCtx {
             warnings,
             lease: _,
         } = opened;
-        let projection = client.projection()?;
-        let config = client.config(root).ok_or_else(|| eyre!(NO_CONFIG_ERR))?;
+        let outbox = Outbox::of(&client);
+        let projection = outbox.projection()?;
+        let config = outbox.config(root).ok_or_else(|| eyre!(NO_CONFIG_ERR))?;
         let mut app = App::prepare(
             config,
             &self.config,
@@ -229,7 +231,7 @@ impl TabCtx {
             live: LiveSession::of(self.host(), session_id),
         };
         let resumed = !app.is_blank();
-        handles.apply_to_app(&mut app);
+        handles.apply_to_app(&mut app, outbox);
         Ok(SessionRuntime::new(
             session_id,
             self.clone(),

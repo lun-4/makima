@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 
 use makima_agent::BufferSnapshot;
-use makima_lua::{CloseReason, Frontend, Leaving, Passed, ServedWorker};
+use makima_lua::{CloseReason, Frontend, Leaving, Passed, ServedWorker, StateNews};
 use makima_protocol::acp::SESSION_PROMPT;
 use test_case::test_case;
 
@@ -542,13 +542,63 @@ fn a_run_that_ended_while_the_link_was_away_is_over_and_rings_no_bell() {
         let runtime = &mut event_loop.sessions[0];
         while runtime.handles.events.try_line().is_ok() {}
         runtime.app.status = Status::Streaming;
-        for passed in [Passed::Lost, Passed::Back(1), Passed::Resumed] {
+        let root = runtime.handles.root;
+        let input = (*runtime.app.queue.input(root).unwrap()).clone();
+        // The worker tells again how its agents stand.
+        let stands = Passed::State(Box::new(StateNews::Input(input)));
+        for passed in [Passed::Lost, Passed::Back(1), stands, Passed::Resumed] {
             event_loop.handle_wake(Wake::Line(0, passed)).unwrap();
         }
         let runtime = &mut event_loop.sessions[0];
         assert_eq!(runtime.app.status, Status::Idle);
         assert!(runtime.notifications.pending_completion.is_none());
         assert!(!runtime.app.take_pending_bell());
+    });
+}
+
+fn posted(event_loop: &EventLoop<'_>, text: &str) -> Passed {
+    let event = json!({
+        "session_id": event_loop.sessions[0].id(),
+        "event": { "type": "post", "text": text, "level": "info" },
+    });
+    Passed::Event(Box::new(serde_json::from_value(event).unwrap()))
+}
+
+/// Nor the keys, the screen and the other tabs.
+#[test]
+fn a_burst_does_not_keep_the_loop() {
+    with_event_loop(|event_loop| {
+        while event_loop.go_on(0) {}
+        let events = event_loop.sessions[0].handles.events.clone();
+        for _ in 0..DRAIN_BUDGET {
+            events.pass_for_test(posted(event_loop, SENT));
+        }
+        event_loop.sessions[0].app.hear_lines();
+        events.pass_for_test(posted(event_loop, DRAFT));
+        assert!(event_loop.go_on(0));
+        assert!(event_loop.sessions[0].app.has_heard(), "one is left");
+        assert!(event_loop.go_on(0));
+        assert!(!event_loop.sessions[0].app.has_heard());
+        assert!(!event_loop.go_on(0));
+    });
+}
+
+/// Only then the memory that loading took is given back.
+#[test]
+fn a_session_is_loaded_once_its_bodies_are_drawn() {
+    with_event_loop(|event_loop| {
+        while event_loop.go_on(0) {}
+        assert!(event_loop.sessions[0].is_loaded());
+        let drawn = AgentEvent::ToolSnapshot {
+            call: "call".into(),
+            snapshot: BufferSnapshot::plain_text("drawn".into()),
+            theme_gen: None,
+        };
+        let events = &event_loop.sessions[0].handles.events;
+        events.pass_for_test(Passed::Drawn(Box::new(drawn)));
+        assert!(!event_loop.sessions[0].is_loaded());
+        while event_loop.go_on(0) {}
+        assert!(event_loop.sessions[0].is_loaded());
     });
 }
 

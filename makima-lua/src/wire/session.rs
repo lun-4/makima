@@ -92,6 +92,7 @@ use super::session_call::{
     Settled,
 };
 use super::shown::advance;
+use super::state_reader::StateNews;
 use super::{encode_error, encode_result};
 use crate::WARM_TOOL_CAP;
 use crate::orchestration::ModelListing;
@@ -1104,6 +1105,11 @@ impl SessionReceiver {
         }
     }
 
+    // TODO: the mirror goes with the typed calls, and with it that everything is there twice.
+    fn tell_state(&self, news: StateNews) {
+        let _ = self.lines.send(Passed::State(Box::new(news)));
+    }
+
     fn hand(&mut self, passed: Passed) {
         #[cfg(test)]
         self.read(&passed);
@@ -1112,6 +1118,7 @@ impl SessionReceiver {
 
     /// The replay that the last lines were of is complete.
     pub(super) fn caught_up(&self, result: SubscribeResult) -> Result<(), ReplicaError> {
+        self.tell_state(StateNews::CaughtUp(result));
         let caught_up = self.mirror.caught_up(result);
         let _ = self.lines.send(Passed::CaughtUp);
         caught_up
@@ -1239,6 +1246,7 @@ impl SessionReceiver {
 
     /// Answers what to ask for when the record does not fit.
     fn journal(&self, message: JournalMessage<Value, Value>) -> Option<SessionCall> {
+        self.tell_state(StateNews::Journal(message.clone()));
         let error = self
             .mirror
             .replica
@@ -1285,6 +1293,7 @@ impl SessionReceiver {
     }
 
     fn input(&mut self, state: InputState) {
+        self.tell_state(StateNews::Input(state.clone()));
         if let Some(parted) = &mut self.parted {
             parted.inputs.remove(&state.agent);
         }
@@ -1303,6 +1312,7 @@ impl SessionReceiver {
     }
 
     fn config(&mut self, state: ConfigState) {
+        self.tell_state(StateNews::Config(state.clone()));
         let ConfigState {
             session_id: _,
             agent,
@@ -1321,6 +1331,7 @@ impl SessionReceiver {
     }
 
     fn state(&self, state: SessionState) {
+        self.tell_state(StateNews::Session(state.clone()));
         *self.mirror.state.lock_unpoisoned() = Arc::new(state);
         self.wake();
     }
@@ -1452,8 +1463,9 @@ impl SessionReceiver {
             SESSION_CONFIG => self.config(read::<SESSION_CONFIG>(params)?),
             SESSION_STATE => self.state(read::<SESSION_STATE>(params)?),
             MODELS_LIST => {
-                *self.mirror.models.lock_unpoisoned() =
-                    Some(Arc::new(model_listing(read::<MODELS_LIST>(params)?)));
+                let models = Arc::new(model_listing(read::<MODELS_LIST>(params)?));
+                self.tell_state(StateNews::Models(Arc::clone(&models)));
+                *self.mirror.models.lock_unpoisoned() = Some(models);
                 self.wake();
             }
             SESSION_ADMITTED => self.calls.admitted(read::<SESSION_ADMITTED>(params)?),
@@ -1719,11 +1731,16 @@ impl SessionClient {
         let refreshed = self.0.mirror.replica.lock_unpoisoned().refresh(shown);
         refreshed.unwrap_or_else(|error| {
             tracing::error!(%error, "the session projection is behind");
-            if let Some(call) = self.0.mirror.mend(&self.0.session_id) {
-                self.call(Ok(call));
-            }
+            self.mend();
             true
         })
+    }
+
+    /// Asks for the journal from its beginning, if nobody did already: a record of it does not fit.
+    pub fn mend(&self) {
+        if let Some(call) = self.0.mirror.mend(&self.0.session_id) {
+            self.call(Ok(call));
+        }
     }
 
     /// Once what was loaded is drawn. Tells whether it was enough for that.

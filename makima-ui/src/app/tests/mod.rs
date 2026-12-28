@@ -4,7 +4,7 @@ use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
 use super::*;
-use crate::app::outbox::ForLoop;
+use crate::app::outbox::{ForLoop, Outbox};
 use crate::chat::{CANCELLED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED};
 use crate::click::{ClickTarget, PickerId, ScrollOwner, Surface};
 use crate::components::file_picker::EMPTY_DIR_MSG;
@@ -707,7 +707,8 @@ pub(crate) fn bind_root(app: &mut App, root: AgentRef) {
         app.lua_event_handle.clone(),
     ))
     .unwrap();
-    app.connect_session(client, root.id());
+    let outbox = Outbox::of(&client);
+    app.connect_session(client, outbox, root.id());
     app.hear_lines();
     app.fixture.stand_in.is_on = true;
     app.fixture.root = Some(root.clone());
@@ -2027,8 +2028,8 @@ fn auth_retry_type_then_enter(app: &mut App) -> Vec<Action> {
 pub(crate) struct Fixture {
     pub(crate) command_runtime: Arc<CommandRuntime>,
     pub(crate) journal: Option<Arc<SessionJournal>>,
-    /// Tells how agents stand while there is no `session_client`.
-    pub(crate) input: Option<SessionClient>,
+    /// Its session says how agents stand, although the app does not follow it.
+    pub(crate) has_say: bool,
     /// Parent of the children a fixture spawns.
     pub(crate) root: Option<AgentRef>,
     /// The app reads the journal of `root` instead of `journal`.
@@ -2055,7 +2056,7 @@ impl Fixture {
         Self {
             command_runtime,
             journal: None,
-            input: None,
+            has_say: false,
             root: None,
             follows_root: false,
             orchestration: None,
@@ -2959,7 +2960,7 @@ fn selected_agent(app: &App) -> AgentRef {
 /// From now on the agents say how they stand, as in a running session.
 fn follow_agents(app: &mut App) {
     app.fixture.follows_root = true;
-    app.fixture.input = app.queue.session().cloned();
+    app.fixture.has_say = true;
 }
 
 fn close_input_child(app: &mut App, info: &SubagentInfo) {

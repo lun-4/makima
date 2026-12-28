@@ -279,7 +279,7 @@ impl App {
         self.reset_ui_chrome();
         self.restore_display();
         self.restore_draft();
-        self.session_client = None;
+        self.follows_worker = false;
     }
 
     /// Asks for stored session {id} in place of this one.

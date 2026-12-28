@@ -9,13 +9,14 @@ use makima_agent::AgentId;
 use makima_lua::SessionClient;
 
 use crate::app::App;
+use crate::app::outbox::Outbox;
 
 #[cfg(test)]
 use self::live::LiveSession;
 
 /// A tab's end of its session.
 pub(crate) struct RuntimeChannels {
-    /// All the UI reads of the session: its projection and its events.
+    /// The way to the session. What comes over it goes through the outbox of the app.
     pub(crate) events: SessionClient,
     pub(crate) root: AgentId,
     /// What the worker has open, for tests that look past the client.
@@ -24,12 +25,12 @@ pub(crate) struct RuntimeChannels {
 }
 
 impl RuntimeChannels {
-    pub(crate) fn apply_to_app(&self, app: &mut App) {
+    pub(crate) fn apply_to_app(&self, app: &mut App, outbox: Outbox) {
         let root = self.root;
         app.chats[0].agent_id = Some(root);
         app.agent_chat_index.insert(root, 0);
-        app.session_client = Some(self.events.clone());
-        app.connect_session(self.events.clone(), root);
+        app.follows_worker = true;
+        app.connect_session(self.events.clone(), outbox, root);
         let bodies = self.events.body_sink();
         app.body_sink = Some(bodies.clone());
         for chat in &mut app.chats {

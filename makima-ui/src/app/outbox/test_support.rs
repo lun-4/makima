@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::iter;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -32,6 +33,16 @@ struct NearEnd {
     passed: flume::Receiver<Passed>,
     /// Comes only while the client waits for an answer.
     meanwhile: Arc<Mutex<VecDeque<Passed>>>,
+    /// Of the session that is there as well. It goes on to say how its agents stand.
+    session: Option<Box<dyn Lines>>,
+}
+
+impl NearEnd {
+    fn state(&self) -> Option<Passed> {
+        let session = self.session.as_ref()?;
+        let passed = iter::from_fn(|| session.try_next().ok());
+        passed.into_iter().find(|it| matches!(it, Passed::State(_)))
+    }
 }
 
 impl Lines for NearEnd {
@@ -44,7 +55,7 @@ impl Lines for NearEnd {
     }
 
     fn try_next(&self) -> Result<Passed, flume::TryRecvError> {
-        self.passed.try_recv()
+        self.state().map_or_else(|| self.passed.try_recv(), Ok)
     }
 
     fn next_soon(&self, _: Instant) -> Option<Passed> {
@@ -71,7 +82,12 @@ impl App {
         let (written, asked) = flume::unbounded();
         let (passed, heard) = flume::unbounded();
         let meanwhile = Arc::default();
+        let before = self.queue.outbox.take();
+        let (session, state) = before
+            .map(|outbox| (outbox.lines, outbox.state.into_inner()))
+            .unzip();
         let near = NearEnd {
+            session,
             written,
             passed: heard,
             meanwhile: Arc::clone(&meanwhile),
@@ -80,7 +96,7 @@ impl App {
             let _ = passed.send(Passed::Back(link));
         }
         let id = self.state.projection.id.to_string();
-        self.queue.outbox = Some(Outbox::new(id, Box::new(near)));
+        self.queue.outbox = Some(Outbox::new(id, Box::new(near), state.unwrap_or_default()));
         FarEnd {
             written: asked,
             passed,
@@ -92,7 +108,7 @@ impl App {
     /// Hears no more than one line, and gives it back.
     pub(crate) fn hear_next(&mut self) -> Option<Value> {
         let outbox = self.queue.outbox.as_ref()?;
-        let passed = outbox.lines.try_next().ok()?;
+        let passed = outbox.next_line(|lines| lines.try_next()).ok()?;
         let line = match &passed {
             Passed::Line(line) => serde_json::from_str(line).unwrap(),
             _ => Value::Null,

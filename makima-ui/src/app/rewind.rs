@@ -129,7 +129,7 @@ impl App {
     }
 
     pub(super) fn open_rewind(&mut self) -> Vec<Action> {
-        if self.session_client.is_none() {
+        if !self.follows_worker {
             self.notify(Notice::warn(NO_REWIND_SESSION));
             return vec![];
         }

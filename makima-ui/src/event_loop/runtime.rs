@@ -140,13 +140,13 @@ impl SessionRuntime {
     }
 
     pub(super) fn is_live(&self, agent: AgentId) -> bool {
-        let input = self.handles.events.input(agent);
+        let input = self.app.queue.input(agent);
         input.is_some_and(|input| input.lifecycle == AgentLifecycle::Live)
     }
 
     /// What {agent} runs as, unless it does not run.
     pub(super) fn live_activation(&self, agent: AgentId) -> Option<AgentIncarnation> {
-        let input = self.handles.events.input(agent)?;
+        let input = self.app.queue.input(agent)?;
         (input.lifecycle == AgentLifecycle::Live).then_some(activation(agent, input.incarnation?))
     }
 
@@ -263,12 +263,11 @@ impl SessionRuntime {
 
     /// The root as the worker described it last.
     fn root_input(&self) -> Option<Arc<InputState>> {
-        let handles = &self.handles;
-        handles.events.input(handles.root)
+        self.app.queue.input(self.handles.root)
     }
 
     pub(super) fn selected_input(&self) -> Option<Arc<InputState>> {
-        self.handles.events.input(self.app.selected_agent_id()?)
+        self.app.queue.input(self.app.selected_agent_id()?)
     }
 
     pub(super) fn queue_is_empty(&self) -> bool {

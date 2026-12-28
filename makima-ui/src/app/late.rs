@@ -165,7 +165,9 @@ mod tests {
     use makima_lua::{AskAnswer, Passed};
     use makima_protocol::acp::SESSION_PROMPT;
     use makima_protocol::ask::AnswerKey;
-    use makima_protocol::method::{COMMANDS_RUN, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE};
+    use makima_protocol::method::{
+        COMMANDS_RUN, PLAN_READ, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE,
+    };
     use makima_providers::ImageMediaType;
     use serde_json::json;
 
@@ -543,5 +545,31 @@ mod tests {
         let kept = app.session_projection();
         let texts = kept.draft(None).map(Draft::text);
         assert_eq!(texts.map(|text| text.matches(TEXT).count()), Some(1));
+    }
+
+    /// Something that goes on at the end of a tab may ask the worker, and hear more meanwhile.
+    #[test]
+    fn what_is_heard_while_a_tab_goes_is_not_lost() {
+        let mut app = test_app();
+        let worker = app.far_end();
+        send(&mut app, TEXT);
+        let prompt = worker.asked(SESSION_PROMPT).unwrap();
+        let agent = app.agent_in(None);
+        app.ask_later(
+            |calls| calls.read_plan(agent, true),
+            move |app, _| app.ask(|calls| calls.read_plan(agent, true), |_, _| {}),
+        );
+        let plan = worker.asked(PLAN_READ).unwrap();
+        worker.passes(settles(&app));
+        worker.refuses(plan, REFUSED);
+        worker.passes_meanwhile(settles(&app));
+        worker.refuses_meanwhile(prompt, REFUSED);
+        app.follow_lines();
+        app.follow_past_loop();
+        assert!(app.input_box.buffer.value().contains(TEXT));
+        for _ in 0..2 {
+            assert!(matches!(app.take_for_loop(), Some(ForLoop::Event(_))));
+        }
+        assert!(app.take_for_loop().is_none());
     }
 }

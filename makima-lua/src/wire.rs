@@ -46,6 +46,7 @@ mod socket_tests;
 mod splash;
 #[cfg(test)]
 mod splash_tests;
+mod state_reader;
 mod surface;
 #[cfg(test)]
 mod surface_tests;
@@ -99,6 +100,7 @@ pub use session_call::{CommandEvent, DroppedPrompt, Prompt};
 use socket::{Dialer, Way, WireLimits, WorkerServer};
 pub use socket::{Passage, WorkerAddress};
 pub use splash::SplashFeed;
+pub use state_reader::{StateNews, StateReader};
 pub use surface::{McpReader, Surfaces};
 use surface::{ModePush, Pushed, pushed, pushed_by_host};
 pub use views::FrontendSession;

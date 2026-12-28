@@ -10,7 +10,7 @@ use makima_lua::{Configured, Passed, PlanContent, RewindResult, UiAction};
 use makima_providers::provider::BoxFuture;
 
 use super::handoff::HandoffNews;
-use super::{EventLoop, Opening, SessionOpKind, SessionRuntime, WakeOperation};
+use super::{DRAIN_BUDGET, EventLoop, Opening, SessionOpKind, SessionRuntime, WakeOperation};
 
 /// What came of work off the loop, for the runtime of generation `runtime`.
 pub(super) enum InternalEvent {
@@ -55,8 +55,6 @@ pub(super) enum Wake {
     Ui(usize, UiAction),
     /// Of the worker, about its session.
     Line(usize, Passed),
-    /// Something the session shows changed without an event.
-    Changed(usize),
     Internal(InternalEvent),
 }
 
@@ -76,11 +74,10 @@ impl GlobalSource {
 pub(super) enum TabSource {
     Ui,
     Lines,
-    Changed,
 }
 
 impl TabSource {
-    const ALL: [Self; 3] = [Self::Ui, Self::Lines, Self::Changed];
+    const ALL: [Self; 2] = [Self::Ui, Self::Lines];
 }
 
 #[derive(Clone, Copy)]
@@ -98,7 +95,7 @@ impl EventLoop<'_> {
     /// each turn paints, and that goes at the pace of whatever runs.
     pub(super) fn next_wake(&mut self, timeout: Duration) -> Option<Wake> {
         let until = Instant::now() + timeout;
-        loop {
+        for _ in 0..DRAIN_BUDGET {
             let left = until.saturating_duration_since(Instant::now());
             match self.next_of_any(left)? {
                 Wake::Line(idx, print @ Passed::Buffer(_)) => {
@@ -107,6 +104,8 @@ impl EventLoop<'_> {
                 wake => return Some(wake),
             }
         }
+        // The rest is there at once in the next turn.
+        None
     }
 
     fn next_of_any(&mut self, timeout: Duration) -> Option<Wake> {
@@ -168,9 +167,6 @@ impl EventLoop<'_> {
                         let line = rt.handles.events.try_line().ok();
                         line.map(|line| Wake::Line(i, line))
                     }
-                    TabSource::Changed => {
-                        rt.handles.events.take_changed().then_some(Wake::Changed(i))
-                    }
                 }
             }
         }
@@ -209,13 +205,6 @@ impl EventLoop<'_> {
                                 Some(line) => Wake::Line(i, line),
                                 None => pending().await,
                             }
-                        })
-                    }
-                    Source::Session(i, TabSource::Changed) => {
-                        let events = &self.sessions[i].handles.events;
-                        Box::pin(async move {
-                            events.changed().await;
-                            Wake::Changed(i)
                         })
                     }
                 }

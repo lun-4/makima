@@ -99,9 +99,8 @@ impl MessageQueue {
         self.child_selected = child;
     }
 
-    pub(crate) fn set_session(&mut self, session: SessionClient, root: AgentId) {
-        let id = session.session_id().to_owned();
-        self.outbox = Some(Outbox::new(id, Box::new(session.clone())));
+    pub(crate) fn set_session(&mut self, session: SessionClient, outbox: Outbox, root: AgentId) {
+        self.outbox = Some(outbox);
         self.session = Some(session);
         self.root = Some(root);
     }
@@ -116,7 +115,7 @@ impl MessageQueue {
 
     /// How {agent} stands towards new input.
     pub(crate) fn input(&self, agent: AgentId) -> Option<Arc<InputState>> {
-        self.session.as_ref()?.input(agent)
+        self.outbox.as_ref()?.state().input(agent)
     }
 
     pub(crate) fn fence_cancelled_presentations(&mut self, run_id: u64) {

@@ -47,9 +47,14 @@ impl SessionRuntime {
             self.view_dirty = true;
         }
         // The worker does the same for what it loaded itself.
-        if !restoring && self.handles.events.is_empty() {
+        if self.is_loaded() {
             self.handles.events.release_load_memory();
         }
+    }
+
+    /// Whether everything that was loaded is drawn, bodies too.
+    pub(super) fn is_loaded(&self) -> bool {
+        !self.restoring && self.handles.events.is_quiet() && !self.app.has_heard()
     }
 }
 
@@ -166,7 +171,7 @@ impl PublishedViews {
                 Some(slot) => slot,
                 None => {
                     // The host drops a view whose agent it does not know.
-                    let input = runtime.handles.events.input(agent);
+                    let input = app.queue.input(agent);
                     if input.is_none_or(|input| input.lifecycle == AgentLifecycle::Removed) {
                         continue;
                     }

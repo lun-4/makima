@@ -43,6 +43,7 @@ use std::sync::Mutex;
 use crate::AppSession;
 use crate::agent::live::LiveSession;
 use crate::agent::shared_queue::QueueItem;
+use crate::app::outbox::Outbox;
 use crate::app::{EMPTY_PROMPT_ERR, Notification, Phase, SubmitOutcome};
 use crate::components::{SessionReplacementKind, Status};
 use makima_agent::AgentConfig;
@@ -810,7 +811,8 @@ pub(super) fn connect(
 /// Drops the client that {runtime} had.
 pub(super) fn show_client(runtime: &mut SessionRuntime, client: SessionClient) {
     runtime.handles.events = client;
-    runtime.handles.apply_to_app(&mut runtime.app);
+    let outbox = Outbox::of(&runtime.handles.events);
+    runtime.handles.apply_to_app(&mut runtime.app, outbox);
 }
 
 pub(super) fn open_client(

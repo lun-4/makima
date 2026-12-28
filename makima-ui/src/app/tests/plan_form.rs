@@ -1800,7 +1800,14 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
     }));
 
     assert_eq!(app.main_chat().in_progress_count(), 0);
-    let text = app.main_chat().last_message_text();
+    let output = app
+        .main_chat()
+        .messages()
+        .last()
+        .unwrap()
+        .tool_output
+        .clone();
+    let text = output.unwrap().as_text();
     assert!(
         text.contains(error_msg),
         "tool output should contain error: {text}"

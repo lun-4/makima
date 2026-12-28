@@ -63,9 +63,9 @@ impl App {
 
     pub(crate) fn refresh_session_projection(&mut self) -> bool {
         let known = self.state.projection.context_events().len();
-        let changed = match &self.session_client {
-            Some(client) => client.refresh(&mut self.state.projection),
-            None => self.refresh_from_fixture(),
+        let changed = match &mut self.queue.outbox {
+            Some(outbox) if self.follows_worker => outbox.refresh(&mut self.state.projection),
+            _ => self.refresh_from_fixture(),
         };
         if changed {
             self.follow_draft();
@@ -128,7 +128,7 @@ impl App {
     }
 
     pub(crate) fn set_title(&mut self, title: String) {
-        if self.session_client.is_some() {
+        if self.follows_worker {
             self.tell(|calls| calls.set_title(title));
             // Nobody answers it, but everything after it.
             self.ask(SessionCalls::sync, Self::on_told);

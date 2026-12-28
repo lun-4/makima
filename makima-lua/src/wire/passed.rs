@@ -16,6 +16,7 @@ use makima_protocol::rpc::RequestId;
 use makima_protocol::tool::ToolBufUpdate;
 
 use super::session_call::CommandEvent;
+use super::state_reader::StateNews;
 
 /// Each subscription has the ids up to the next multiple. Those below the first one are of the
 /// connection itself.
@@ -48,6 +49,8 @@ pub enum Passed {
     /// What a running call draws now. The same reader takes it.
     Buffer(Box<ToolBufUpdate>),
     Command(CommandEvent),
+    /// What the next line says of the state that a [`StateReader`](super::StateReader) keeps.
+    State(Box<StateNews>),
     /// A body that a plugin drew again, for this client alone. See
     /// [`SessionClient::body_sink`](super::SessionClient::body_sink).
     Drawn(Box<AgentEvent>),

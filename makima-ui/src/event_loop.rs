@@ -490,6 +490,10 @@ impl<'t> EventLoop<'t> {
             let timeout = paint_due.map_or(timeout, |due| {
                 timeout.min(due.saturating_duration_since(now))
             });
+            let timeout = match self.sessions.iter().any(|rt| rt.app.has_heard()) {
+                true => Duration::ZERO,
+                false => timeout,
+            };
             match self.next_wake(timeout) {
                 // Any event can change the screen, so paint after handling it
                 // rather than asking every handler to prove it did.
@@ -649,7 +653,7 @@ impl<'t> EventLoop<'t> {
 
     fn handle_wake(&mut self, wake: Wake) -> Result<()> {
         match &wake {
-            Wake::Line(index, _) | Wake::Changed(index) | Wake::Ui(index, _) => {
+            Wake::Line(index, _) | Wake::Ui(index, _) => {
                 if let Some(runtime) = self.sessions.get_mut(*index) {
                     runtime.view_dirty = true;
                 }
@@ -661,8 +665,6 @@ impl<'t> EventLoop<'t> {
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(i, action) => self.render_in(i, action),
-            // The loop reads the projection and the views before it draws.
-            Wake::Changed(_) => {}
             Wake::Line(i, line) => {
                 self.sessions[i].app.hear_line(line);
                 self.go_on(i);
@@ -673,14 +675,18 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Goes on with all that was heard of the session at {idx}, in the order in which its worker said it.
-    /// Tells whether there was anything.
+    /// Tells whether there was anything. A burst does not keep the other tabs, the keys and the screen
+    /// waiting: what is left over comes in the next turn.
     fn go_on(&mut self, idx: usize) -> bool {
         let generation = self.sessions[idx].generation;
-        let mut is_news = false;
-        // What came of an event may have closed a tab.
-        while let Some(idx) = self.runtime_position(generation) {
+        let mut is_news = self.sessions[idx].app.hear_some_lines(DRAIN_BUDGET);
+        for _ in 0..DRAIN_BUDGET {
+            // What came of an event may have closed the tab.
+            let Some(idx) = self.runtime_position(generation) else {
+                break;
+            };
             let app = &mut self.sessions[idx].app;
-            is_news |= app.hear_lines();
+            is_news |= app.go_on_with_heard();
             is_news |= app.take_late_answers();
             self.settle_approval(idx);
             let Some(news) = self.sessions[idx].app.take_for_loop() else {

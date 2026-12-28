@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use makima_domain::LockExt;
 use makima_domain::id::AgentId;
-use makima_lua::SessionClient;
 use makima_lua::orchestration::{ListedModel, ModelListing};
 use makima_providers::{ModelCapabilities, ModelId, ModelTier};
 
@@ -18,7 +17,7 @@ pub(crate) struct ModelFacts(Arc<Mutex<Facts>>);
 
 #[derive(Default)]
 struct Facts {
-    worker: Option<(SessionClient, Desk)>,
+    desk: Option<Desk>,
     list: Option<Arc<ModelListing>>,
     /// Until the next list.
     capabilities: HashMap<ModelId, Capabilities>,
@@ -32,8 +31,8 @@ enum Capabilities {
 }
 
 impl ModelFacts {
-    pub(crate) fn connect(&self, worker: SessionClient, desk: Desk) {
-        self.0.lock_unpoisoned().worker = Some((worker, desk));
+    pub(crate) fn connect(&self, desk: Desk) {
+        self.0.lock_unpoisoned().desk = Some(desk);
     }
 
     pub(crate) fn list(&self) -> Option<Arc<ModelListing>> {
@@ -76,11 +75,10 @@ impl ModelFacts {
         })
     }
 
-    /// Whether the worker sent another list since the last look.
-    pub(crate) fn take_list(&self) -> bool {
+    /// Whether {list} is another one than before.
+    pub(crate) fn take_list(&self, list: Option<Arc<ModelListing>>) -> bool {
         let mut facts = self.0.lock_unpoisoned();
-        let worker = facts.worker.as_ref();
-        let Some(list) = worker.and_then(|(worker, _)| worker.models()) else {
+        let Some(list) = list else {
             return false;
         };
         if facts
@@ -132,7 +130,7 @@ impl ModelFacts {
             Some(_) => return None,
             None => {}
         }
-        let (_, desk) = facts.worker.as_ref()?;
+        let desk = facts.desk.as_ref()?;
         let answer = desk.request(desk.calls().capabilities(model.clone()));
         facts
             .capabilities

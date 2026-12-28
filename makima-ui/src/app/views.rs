@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use makima_domain::LockExt;
 use makima_lua::{
     AgentLifecycle, AgentStatus, AgentView, DaemonStatus, DaemonView, InputPrefix, ModeView,
-    RetryView, SessionClient, SessionView, ShownConfig, StorageView, TurnStatus,
+    RetryView, SessionView, ShownConfig, StorageView, TurnStatus,
 };
 use makima_storage::store::StoreStatus;
 
@@ -105,7 +105,8 @@ impl App {
             &mut view.active_agent,
             self.chats[self.active_chat].agent_id,
         );
-        let shared = self.queue.session().map(SessionClient::state);
+        let outbox = self.queue.outbox.as_ref();
+        let shared = outbox.map(|outbox| outbox.state().session());
         view.yolo = shared.as_ref().is_some_and(|shared| shared.yolo);
         view.restricted = self.trust_question.is_some();
         let StorageView {

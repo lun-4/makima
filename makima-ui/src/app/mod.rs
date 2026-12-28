@@ -99,14 +99,15 @@ use makima_config::{ToolKey, UiConfig};
 use makima_domain::ThinkingRow;
 use makima_domain::add_cost;
 use makima_domain::{LockExt, ModelPolicy};
+use makima_lua::SessionEnd;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
     AgentLifecycle, AnswerKey, Approved, AskAnswer, AskNews, Asked, AskedFor, BarReader,
     BarSnapshot, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig,
     FrontendAnswer, FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader,
-    LuaPort, NoticeLevel, PlanChange, PlanContent, SessionClient, ShownConfig, Split,
-    StateSetParams, ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, TurnStatus,
-    Unanswered, WinCommand, WinEvent, WinView, activation, normalize_key,
+    LuaPort, NoticeLevel, PlanChange, PlanContent, ShownConfig, Split, StateSetParams, ToastEntry,
+    ToastEvent, ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinCommand,
+    WinEvent, WinView, activation, normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -453,7 +454,8 @@ pub struct App {
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
     pub(crate) models: ModelFacts,
     /// Feeds the projection; a fixture without one reads its own journal.
-    pub(crate) session_client: Option<SessionClient>,
+    /// Its session is one of a worker. A fixture has a journal of its own.
+    pub(crate) follows_worker: bool,
     /// What the session keeps of what is typed in each chat.
     drafts: Drafts<ImageSource>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
@@ -622,7 +624,7 @@ impl App {
             goes_to_daemon: None,
             theme_provider,
             models,
-            session_client: None,
+            follows_worker: false,
             drafts: Drafts::default(),
             image_paste_rx: vec![],
             stored_recents: Some(stored_recents),
@@ -652,7 +654,7 @@ impl App {
 
     /// What {agent} runs with, `None` for one that does not run now.
     pub(crate) fn agent_config(&self, agent: AgentId) -> Option<Arc<ShownConfig>> {
-        self.queue.session()?.config(agent)
+        self.queue.outbox.as_ref()?.state().config(agent)
     }
 
     pub(crate) fn focused_config(&self) -> Option<Arc<ShownConfig>> {
@@ -766,10 +768,10 @@ impl App {
 
     /// How {agent} stands. A fixture without a session has no say.
     fn agent_input(&self, agent: AgentId) -> Option<Arc<InputState>> {
-        let client = self.session_client.as_ref();
+        let has_say = self.follows_worker;
         #[cfg(test)]
-        let client = client.or(self.fixture.input.as_ref());
-        client?.input(agent)
+        let has_say = has_say || self.fixture.has_say;
+        self.queue.input(agent).filter(|_| has_say)
     }
 
     fn status_for_chat(&self, chat_idx: usize) -> &Status {
@@ -803,7 +805,7 @@ impl App {
         path: &Path,
         change: PlanChange,
     ) -> Result<(), String> {
-        let Some(agent) = agent.filter(|_| self.queue.session().is_some()) else {
+        let Some(agent) = agent.filter(|_| self.queue.outbox.is_some()) else {
             return Ok(());
         };
         let later = |app: &mut Self, changed| {
@@ -819,10 +821,10 @@ impl App {
     /// one of its own.
     fn plan_projection(&self) -> Arc<SessionJournalSnapshot> {
         #[cfg(test)]
-        if self.session_client.is_none()
-            && let Some(session) = self.queue.session()
+        if !self.follows_worker
+            && let Some(outbox) = &self.queue.outbox
         {
-            return session.projection().unwrap();
+            return outbox.projection().unwrap();
         }
         self.session_projection()
     }
@@ -2037,7 +2039,9 @@ impl App {
     }
 
     pub(crate) fn poll_models(&mut self) -> Dirty {
-        if self.models.take_list() {
+        let outbox = self.queue.outbox.as_ref();
+        let list = outbox.and_then(|outbox| outbox.state().models().cloned());
+        if self.models.take_list(list) {
             self.command_palette.refresh_model_arguments();
         }
         self.model_picker.set_agent(self.model_picker_agent());
@@ -2078,7 +2082,7 @@ impl App {
             return;
         }
         if purpose == ModelPickerPurpose::Session
-            && (self.selected_agent_id().is_some() || self.session_client.is_some())
+            && (self.selected_agent_id().is_some() || self.follows_worker)
         {
             self.close_model_picker();
             self.notify(Notice::error(CommandError::StaleTarget.to_string()));
@@ -4293,6 +4297,11 @@ impl App {
                 Cadence::after(self.defer_remaining()),
             ),
         ])
+    }
+
+    /// The worker stopped the session, and nothing of it is saved any more.
+    pub(crate) fn session_end(&self) -> Option<SessionEnd> {
+        self.queue.outbox.as_ref()?.state().session().ended.clone()
     }
 
     /// The commands of the user that go on.

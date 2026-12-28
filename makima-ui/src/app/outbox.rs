@@ -7,12 +7,15 @@
 //! says to it, then its event. The app goes on with it up to the next that is [for the event
 //! loop](ForLoop), so nothing overtakes anything, whether it was heard in the loop or while a key was handled.
 
+use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter;
 use std::mem;
+use std::sync::Arc;
 use std::time::Instant;
 
 use makima_agent::calls::RunningCalls;
+use makima_agent::journal::{ReplicaError, SessionJournalSnapshot};
 use makima_agent::{AgentEvent, Envelope};
 use makima_client::view::SessionPart;
 use makima_client::{
@@ -23,7 +26,7 @@ use makima_client::{
 use makima_domain::id::AgentId;
 use makima_lua::{
     AnswerKey, AskAnswer, AskNews, Asking, CommandEvent, EventReader, Passed, SessionCalls,
-    SessionClient, Telling, WORKER_GONE, asked,
+    SessionClient, ShownConfig, StateReader, Telling, WORKER_GONE, asked,
 };
 use makima_providers::{ImageMediaType, ImageSource};
 use serde_json::Value;
@@ -57,6 +60,9 @@ pub(super) trait Lines: Send {
     fn try_next(&self) -> Result<Passed, flume::TryRecvError>;
     /// For a caller that draws and waited since then.
     fn next_soon(&self, since: Instant) -> Option<Passed>;
+
+    /// A record does not fit, so the journal is needed from its beginning.
+    fn mend(&self) {}
 }
 
 impl Lines for SessionClient {
@@ -74,6 +80,10 @@ impl Lines for SessionClient {
 
     fn next_soon(&self, since: Instant) -> Option<Passed> {
         self.line_soon(since)
+    }
+
+    fn mend(&self) {
+        SessionClient::mend(self);
     }
 }
 
@@ -108,9 +118,13 @@ pub(crate) enum ForLoop {
 /// What the app does with the answer to something that it asked.
 type GoesOn = Box<dyn FnOnce(&mut App, Answer) + Send>;
 
-pub(super) struct Outbox {
+pub(crate) struct Outbox {
     lines: Box<dyn Lines>,
     session: Session,
+    /// What is read typed. It decides nothing that the session knows.
+    state: RefCell<StateReader>,
+    /// Lines that were taken in before their turn, as somebody [read the state](Self::state).
+    ahead: RefCell<VecDeque<Passed>>,
     out: Out,
     /// The number of the connection.
     link: u64,
@@ -147,7 +161,13 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
-    pub(super) fn new(session_id: String, lines: Box<dyn Lines>) -> Self {
+    /// With everything that came of the session until now.
+    pub(crate) fn of(client: &SessionClient) -> Self {
+        let id = client.session_id().to_owned();
+        Self::new(id, Box::new(client.clone()), StateReader::default())
+    }
+
+    fn new(session_id: String, lines: Box<dyn Lines>, state: StateReader) -> Self {
         let screen = Screen {
             word: Word::Session,
             is_rich: true,
@@ -161,6 +181,8 @@ impl Outbox {
         let mut outbox = Self {
             lines,
             session,
+            state: RefCell::new(state),
+            ahead: RefCell::default(),
             out: Out::default(),
             link: 0,
             is_over: false,
@@ -234,6 +256,45 @@ impl Outbox {
         self.heard.extend(news.into_iter().map(Heard::News));
     }
 
+    /// The state as of everything that came, also of lines that nobody heard yet. They keep their place.
+    pub(super) fn state(&self) -> RefMut<'_, StateReader> {
+        while let Ok(passed) = self.lines.try_next() {
+            self.put_ahead(passed);
+        }
+        self.state.borrow_mut()
+    }
+
+    /// What it says of the state counts at once.
+    fn put_ahead(&self, passed: Passed) {
+        let mut state = self.state.borrow_mut();
+        match passed {
+            Passed::State(news) => {
+                if let Err(error) = state.hear(*news) {
+                    tracing::error!(%error, "a journal record does not fit");
+                    self.lines.mend();
+                }
+                return;
+            }
+            Passed::Lost => state.lost(),
+            Passed::Resumed => state.resumed(),
+            _ => {}
+        }
+        self.ahead.borrow_mut().push_back(passed);
+    }
+
+    /// The next in its turn, if `next` has none that comes before it.
+    fn next_line(
+        &self,
+        next: impl Fn(&dyn Lines) -> Result<Passed, flume::TryRecvError>,
+    ) -> Result<Passed, flume::TryRecvError> {
+        loop {
+            if let Some(passed) = self.ahead.borrow_mut().pop_front() {
+                return Ok(passed);
+            }
+            self.put_ahead(next(&*self.lines)?);
+        }
+    }
+
     fn hear(&mut self, passed: Passed) {
         match passed {
             Passed::Line(line) => self.act(|session, turn, composer| {
@@ -256,6 +317,7 @@ impl Outbox {
                 }
             }
             Passed::Command(event) => self.leave(ForLoop::Command(event)),
+            Passed::State(_) => debug_assert!(false, "it is taken before its turn"),
             Passed::Drawn(event) => {
                 // Its row comes first.
                 self.collect();
@@ -303,6 +365,23 @@ impl Outbox {
         self.act(|session, turn, composer| session.lost(turn, composer, WORKER_GONE.to_owned()));
         self.flush();
         self.heard.push_back(Heard::Lost);
+    }
+
+    pub(crate) fn projection(&self) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
+        self.state().projection()
+    }
+
+    pub(crate) fn config(&self, agent: AgentId) -> Option<Arc<ShownConfig>> {
+        self.state().config(agent)
+    }
+
+    /// Brings `shown` up to date with what was heard, and tells whether it changed.
+    pub(super) fn refresh(&self, shown: &mut Arc<SessionJournalSnapshot>) -> bool {
+        self.state().refresh(shown).unwrap_or_else(|error| {
+            tracing::error!(%error, "the session projection is behind");
+            self.lines.mend();
+            true
+        })
     }
 
     /// What is new in the conversations.
@@ -433,9 +512,17 @@ impl Outbox {
 
     /// Whether there was anything but what calls print. That is painted at the pace of whatever runs.
     fn hear_all(&mut self) -> bool {
+        self.hear_some(usize::MAX)
+    }
+
+    /// As [`Self::hear_all`], with so many lines at most.
+    fn hear_some(&mut self, most: usize) -> bool {
         let mut is_news = false;
-        while !self.is_over {
-            match self.lines.try_next() {
+        for _ in 0..most {
+            if self.is_over {
+                break;
+            }
+            match self.next_line(|lines| lines.try_next()) {
                 Ok(passed) => {
                     is_news |= !matches!(passed, Passed::Buffer(_));
                     self.hear(passed);
@@ -458,9 +545,13 @@ impl Outbox {
         let since = Instant::now();
         self.flush();
         while !is_known(self) {
-            match self.lines.next_soon(since) {
-                Some(passed) => self.hear(passed),
-                None => {
+            let next = |lines: &dyn Lines| {
+                let next = lines.next_soon(since);
+                next.ok_or(flume::TryRecvError::Empty)
+            };
+            match self.next_line(next) {
+                Ok(passed) => self.hear(passed),
+                Err(_) => {
                     // It may be over.
                     self.hear_all();
                     return;
@@ -682,7 +773,10 @@ impl App {
     /// Takes one more line. Whoever does goes on with [all that is heard](Self::hear_lines) then.
     pub(crate) fn hear_line(&mut self, passed: Passed) {
         if let Some(outbox) = self.outbox() {
-            outbox.hear(passed);
+            outbox.put_ahead(passed);
+            while let Some(passed) = outbox.ahead.get_mut().pop_front() {
+                outbox.hear(passed);
+            }
         }
     }
 
@@ -693,15 +787,28 @@ impl App {
         self.show_asks() || is_news
     }
 
+    /// As [`Self::hear_lines`], with so many lines at most.
+    pub(crate) fn hear_some_lines(&mut self, most: usize) -> bool {
+        let is_news = self.outbox().is_some_and(|outbox| outbox.hear_some(most));
+        let goes_on = self.go_on_with_heard();
+        is_news || goes_on
+    }
+
+    /// Goes on with what was heard, up to the next that is for the loop.
+    pub(crate) fn go_on_with_heard(&mut self) -> bool {
+        let is_news = self.follow_outbox();
+        self.show_asks() || is_news
+    }
+
     /// The next that the event loop has a part in, if the app went on with everything before it.
     pub(crate) fn take_for_loop(&mut self) -> Option<ForLoop> {
         self.queue.outbox.as_mut()?.take_for_loop()
     }
 
-    /// Whether something waits until a key is handled.
+    /// Whether something was heard that nobody went on with yet.
     pub(crate) fn has_heard(&self) -> bool {
         let outbox = self.queue.outbox.as_ref();
-        outbox.is_some_and(|outbox| !outbox.heard.is_empty())
+        outbox.is_some_and(|it| !(it.heard.is_empty() && it.ahead.borrow().is_empty()))
     }
 
     fn show_asks(&mut self) -> bool {
@@ -756,12 +863,23 @@ impl App {
         let Some(outbox) = &mut self.queue.outbox else {
             return;
         };
-        let is_for_loop = |heard: &Heard| matches!(heard, Heard::ForLoop(_));
-        let (for_loop, others) = mem::take(&mut outbox.heard)
-            .into_iter()
-            .partition(is_for_loop);
-        outbox.heard = others;
-        self.follow_outbox();
+        let mut heard = mem::take(&mut outbox.heard);
+        let mut for_loop = VecDeque::new();
+        loop {
+            let is_for_loop = |heard: &Heard| matches!(heard, Heard::ForLoop(_));
+            let (later, now): (VecDeque<_>, _) = heard.into_iter().partition(is_for_loop);
+            for_loop.extend(later);
+            if let Some(outbox) = &mut self.queue.outbox {
+                outbox.heard = now;
+            }
+            self.follow_outbox();
+            // More may have been heard while something waited for the worker.
+            let outbox = self.queue.outbox.as_mut();
+            heard = outbox.map_or_else(VecDeque::new, |it| mem::take(&mut it.heard));
+            if heard.is_empty() {
+                break;
+            }
+        }
         if let Some(outbox) = &mut self.queue.outbox {
             outbox.heard = for_loop;
         }
@@ -793,12 +911,12 @@ impl App {
     }
 
     /// Everything that is asked of the worker goes this way from now on.
-    pub(crate) fn connect_session(&mut self, client: SessionClient, root: AgentId) {
-        self.queue.set_session(client.clone(), root);
+    pub(crate) fn connect_session(&mut self, client: SessionClient, outbox: Outbox, root: AgentId) {
+        self.queue.set_session(client, outbox, root);
         self.follow_lines();
         if let Some(desk) = self.desk().cloned() {
             self.command_palette.connect(desk.clone());
-            self.models.connect(client, desk.clone());
+            self.models.connect(desk.clone());
             self.login_picker.connect(desk);
         }
     }

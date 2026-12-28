@@ -18,8 +18,7 @@ impl SessionRuntime {
         if self.app.phase == Phase::Ended {
             return false;
         }
-        let state = self.handles.events.state();
-        let Some(end) = &state.ended else {
+        let Some(end) = self.app.session_end() else {
             return false;
         };
         let notice = match end {
