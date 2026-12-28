@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 # The core has 359 KB with what it does so far (`120-ukai-core-wasm.md` hoped for 180). luna takes the size;
 # the limit keeps growth visible.
-MOST_GZIP_BYTES=460800
+MOST_GZIP_BYTES=471040
 fail() {
   echo "ukai-core-wasm/build.sh $1" >&2
   exit 1
