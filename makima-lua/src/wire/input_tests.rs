@@ -50,7 +50,9 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::input::{NOT_CONFIGURABLE, REWIND_OVER, SessionInput, Shared};
+use super::session::SessionClient;
 use super::socket_tests::Cable;
+use super::typed_client::{SessionNews, TypedClient};
 use super::*;
 #[cfg(unix)]
 use crate::ShellNews;
@@ -58,8 +60,8 @@ use crate::plan_approval::NOT_SUBMITTED;
 use crate::test_support::{HANG_GUARD, hostless_handle};
 use crate::{
     Admission, AgentLifecycle, ConfigureChange, GoesIn, InputState, Interrupted, PlanChange,
-    PromptWhen, QueueEntryKind, SessionNews, SessionServices, SessionSource, SessionState,
-    TurnStatus, Unanswered,
+    PromptWhen, QueueEntryKind, SessionServices, SessionSource, SessionState, TurnStatus,
+    Unanswered,
 };
 
 const SESSION: &str = "session";
@@ -125,7 +127,7 @@ impl ActorBackend for GatedBackend {
 }
 
 struct Fixture {
-    client: SessionClient,
+    client: TypedClient,
     root: AgentRef,
     actor: AgentActorHandle,
     stream: flume::Sender<Envelope>,
@@ -176,7 +178,9 @@ impl Fixture {
         .unwrap();
         let (stream, raw) = flume::unbounded();
         let source = source(&root, raw).with_services(services);
-        let client = smol::block_on(port.open_for_test(SESSION.into(), source)).unwrap();
+        let client: TypedClient = smol::block_on(port.open_for_test(SESSION.into(), source))
+            .unwrap()
+            .into();
         Self {
             client,
             actor: root.actor().unwrap(),
@@ -241,8 +245,7 @@ impl Fixture {
             SessionNews::Agent(envelope) => *envelope,
             SessionNews::Ask(_) => panic!("nobody asked anything"),
             SessionNews::Command(_) => panic!("nobody ran a command"),
-            SessionNews::Dropped(_) => panic!("nothing was dropped"),
-            SessionNews::Root(_) => panic!("no child reported"),
+            SessionNews::Root => panic!("no child reported"),
             SessionNews::Resumed(_) => panic!("the connection was never lost"),
         }
     }
@@ -297,7 +300,7 @@ pub(super) fn in_time<T>(work: impl Future<Output = T>) -> T {
     }))
 }
 
-fn until(client: &SessionClient, agent: AgentId, done: impl Fn(&InputState) -> bool) {
+fn until(client: &TypedClient, agent: AgentId, done: impl Fn(&InputState) -> bool) {
     in_time(async {
         while !client.input(agent).is_some_and(|state| done(&state)) {
             client.changed().await;
@@ -488,7 +491,8 @@ fn a_prompt_behind_held_input_starts_nothing_and_releases_it() {
     let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(backend))).unwrap();
     let (_stream, raw) = flume::unbounded();
     let source = SessionSource::new(root.clone(), &SessionEventPump::new(raw));
-    let client = smol::block_on(SessionClient::direct(SESSION.into(), source)).unwrap();
+    let client =
+        TypedClient::from(smol::block_on(SessionClient::direct(SESSION.into(), source)).unwrap());
     client.prompt(typed(root.id(), FIRST)).unwrap();
     client
         .prompt(Prompt {
@@ -1169,7 +1173,8 @@ fn a_hold_counts_until_its_client_ends_it(another_looks: bool) {
     let port = holding.port().knowing(events, sessions);
     let fixture = Fixture::on(&port, SessionServices::default());
     leased.bind(&fixture);
-    let looking = another_looks.then(|| in_time(other.port().subscribe(SESSION.into())).unwrap());
+    let looking = another_looks
+        .then(|| TypedClient::from(in_time(other.port().subscribe(SESSION.into())).unwrap()));
     let (heard, read_facts) = controlled_tool(&fixture.root);
     let synced = || {
         for client in looking.iter().chain([&fixture.client]) {

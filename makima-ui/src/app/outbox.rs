@@ -26,7 +26,7 @@ use makima_client::{
 use makima_domain::id::AgentId;
 use makima_lua::{
     AnswerKey, AskAnswer, AskNews, Asking, CommandEvent, EventReader, Passed, SessionCalls,
-    SessionClient, ShownConfig, StateReader, Telling, WORKER_GONE, asked,
+    SessionClient, ShownConfig, StateNews, StateReader, Telling, WORKER_GONE, asked,
 };
 use makima_providers::{ImageMediaType, ImageSource};
 use serde_json::Value;
@@ -269,9 +269,12 @@ impl Outbox {
         let mut state = self.state.borrow_mut();
         match passed {
             Passed::State(news) => {
+                let is_loaded = matches!(*news, StateNews::CaughtUp(_));
                 if let Err(error) = state.hear(*news) {
-                    tracing::error!(%error, "a journal record does not fit");
-                    self.lines.mend();
+                    tracing::error!(%error, is_loaded, "a journal record does not fit");
+                    if !is_loaded {
+                        self.lines.mend();
+                    }
                 }
                 return;
             }

@@ -20,6 +20,7 @@ use makima_storage::store::{StoreError, StoreStatus, install};
 use makima_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use test_case::test_case;
 
+use super::typed_client::TypedClient;
 use super::{HostEnd, Loopback, LuaPort, UNKNOWN_SESSION};
 use crate::session_host::Refusal;
 use crate::session_host::tests::{Fixture, hold_next_claim};
@@ -85,8 +86,8 @@ impl Connected {
         block_on_bounded(self.port.close_session(id, reason)).map(drop)
     }
 
-    fn subscribe(&self, id: MakimaId) -> Result<super::SessionClient, String> {
-        block_on_bounded(self.port.subscribe(id.to_string()))
+    fn subscribe(&self, id: MakimaId) -> Result<TypedClient, String> {
+        block_on_bounded(self.port.subscribe(id.to_string())).map(TypedClient::from)
     }
 
     /// A stored session with one message.

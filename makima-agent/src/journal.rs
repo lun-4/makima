@@ -55,7 +55,7 @@ mod records;
 mod replica;
 pub use feed::{Cursor, Head, JournalMessage, JournalSubscription, Pace, SubscribeError};
 pub use records::{JournalRecord, JournalRecords};
-pub use replica::{JournalReplica, ReplicaError};
+pub use replica::{JournalPlace, JournalReplica, ReplicaError};
 #[cfg(test)]
 mod replica_tests;
 

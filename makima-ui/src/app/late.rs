@@ -160,14 +160,15 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use makima_agent::journal::Draft;
+    use makima_agent::journal::{Draft, JournalMessage};
     use makima_domain::id::MakimaId;
-    use makima_lua::{AskAnswer, Passed};
+    use makima_lua::{AskAnswer, Passed, StateNews};
     use makima_protocol::acp::SESSION_PROMPT;
     use makima_protocol::ask::AnswerKey;
     use makima_protocol::method::{
-        COMMANDS_RUN, PLAN_READ, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE,
+        COMMANDS_RUN, JOURNAL_REPLAY, PLAN_READ, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE,
     };
+    use makima_protocol::subscribe::SubscribeResult;
     use makima_providers::ImageMediaType;
     use serde_json::json;
 
@@ -571,5 +572,46 @@ mod tests {
             assert!(matches!(app.take_for_loop(), Some(ForLoop::Event(_))));
         }
         assert!(app.take_for_loop().is_none());
+    }
+
+    /// A record that does not fit is mended by the whole journal. If that does not load, it would not the next
+    /// time either.
+    #[test]
+    fn a_journal_that_does_not_load_is_not_asked_for_again() {
+        let mut app = test_app();
+        let worker = app.far_end();
+        let says = |news| worker.passes(Passed::State(Box::new(news)));
+        let unread = json!({ "t": "nothing" });
+        says(StateNews::Journal(JournalMessage::Live(unread.clone())));
+        app.follow_lines();
+        assert!(worker.asked(JOURNAL_REPLAY).is_some());
+        says(StateNews::Journal(JournalMessage::Start {
+            after_ord: None,
+        }));
+        let stored = JournalMessage::Stored {
+            ord: None,
+            record: unread,
+        };
+        says(StateNews::Journal(stored));
+        says(StateNews::CaughtUp(SubscribeResult::default()));
+        app.follow_lines();
+        assert!(worker.asked(JOURNAL_REPLAY).is_none());
+    }
+
+    /// Another client may be able to show it, and nobody else says so.
+    #[test]
+    fn an_ask_that_cannot_be_read_is_refused() {
+        const REQUEST: &str = "ask-1";
+        let mut app = test_app();
+        let worker = app.far_end();
+        let ask = AnswerKey {
+            agent_id: app.agent_in(None),
+            ask_id: MakimaId::generate(),
+        };
+        let session = app.state.projection.id.to_string();
+        worker.asks_unreadably(&session, REQUEST, &ask);
+        app.follow_lines();
+        assert!(worker.has_refusal(REQUEST));
+        assert!(!app.permission_active());
     }
 }

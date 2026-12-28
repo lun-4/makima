@@ -25,9 +25,10 @@ use serde_json::json;
 use test_case::test_case;
 
 use super::session::encode_journal;
+use super::typed_client::{SessionNews, TypedClient};
 use super::*;
 use crate::test_support::{HANG_GUARD, hostless_handle};
-use crate::{SessionNews, SessionSource, WARM_TOOL_CAP};
+use crate::{SessionSource, WARM_TOOL_CAP};
 
 const SESSION: &str = "session";
 const OTHER: &str = "other";
@@ -97,7 +98,8 @@ impl Fixture {
                 .unwrap();
         let (stream, raw) = flume::unbounded();
         let source = SessionSource::new(root.clone(), &SessionEventPump::new(raw));
-        let client = smol::block_on(self.port.open_for_test(id.into(), source)).unwrap();
+        let client =
+            TypedClient::from(smol::block_on(self.port.open_for_test(id.into(), source)).unwrap());
         Open {
             client,
             stream,
@@ -108,7 +110,7 @@ impl Fixture {
 }
 
 struct Open {
-    client: SessionClient,
+    client: TypedClient,
     stream: flume::Sender<Envelope>,
     root: AgentRef,
     _manager: AgentManagerHandle,
@@ -255,7 +257,7 @@ fn a_result_of_a_child_comes_between_the_answers() {
             AgentEvent::TurnComplete(_) => "complete",
             event => panic!("{event:?}"),
         },
-        SessionNews::Root(_) => "result",
+        SessionNews::Root => "result",
         _ => panic!("nothing else happened"),
     });
     let mut told: Vec<&str> = told.collect();

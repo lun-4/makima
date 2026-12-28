@@ -8,7 +8,6 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures_lite::future::{or, pending};
 use makima_agent::actor::ActorEvent;
-use makima_protocol::ask::AnswerKey;
 use makima_protocol::hello::ClientId;
 use makima_protocol::method::{REFERENCES_EXPAND, read};
 use makima_protocol::reference::{ExpandParams, Expansion};
@@ -16,7 +15,7 @@ use makima_protocol::rpc::{CodecError, Message, Notification, Request, RequestId
 
 use super::{ClientEnd, Link, SessionClient, SessionReceiver, SessionSources, SessionStream, ends};
 use crate::tool_calls::SessionSource;
-use crate::wire::asks::{AskAnswer, Asks, SessionAsks};
+use crate::wire::asks::{Asks, SessionAsks};
 use crate::wire::input::Shared;
 use crate::wire::passed::{asked_by, ids_after, is_passed};
 use crate::wire::session_call::{Outgoing, SessionCall};
@@ -79,9 +78,7 @@ impl DirectSession {
                     Message::Notification(notification) => notification.method.clone(),
                     Message::Request(_) | Message::Response(_) => String::new(),
                 };
-                if let Some(call) = deliver(&mut self.receiver, message, line.len())? {
-                    self.call(call)?;
-                }
+                deliver(&mut self.receiver, message, line.len())?;
                 if is_passed(&method) {
                     self.receiver.pass(line);
                 }
@@ -164,16 +161,16 @@ fn deliver(
     receiver: &mut SessionReceiver,
     message: Message,
     bytes: usize,
-) -> Result<Option<SessionCall>, CodecError> {
+) -> Result<(), CodecError> {
     match message {
         Message::Notification(Notification { method, params, .. }) => {
             receiver.on_notification(&method, params, bytes)
         }
         Message::Response(response) => {
             receiver.on_response(response);
-            Ok(None)
+            Ok(())
         }
-        Message::Request(_) => Ok(None),
+        Message::Request(_) => Ok(()),
     }
 }
 
@@ -225,7 +222,7 @@ impl SessionClient {
         source: SessionSource,
         host: Option<LuaPort>,
     ) -> Result<Self, String> {
-        let (mut receiver, inbound) = ends(session_id.clone());
+        let (mut receiver, inbound) = ends();
         let (sources, asks) = SessionSources::new(source).follow(
             &session_id,
             hub,
@@ -244,13 +241,11 @@ impl SessionClient {
         })
         .await
         .map_err(|error| error.to_string())?;
-        receiver
-            .caught_up(head)
-            .map_err(|error| error.to_string())?;
+        receiver.caught_up(head);
         let (calls, inbox) = flume::unbounded();
         Ok(Self(Arc::new(ClientEnd {
             session_id,
-            mirror: receiver.mirror(),
+            common: Arc::clone(&receiver.common),
             inbound,
             link: Box::new(DirectLink {
                 calls,
@@ -283,14 +278,6 @@ impl Link for DirectLink {
 
     fn last_id(&self) -> i64 {
         ids_after(ONLY_SUBSCRIPTION)
-    }
-
-    fn answer(&self, ask: AnswerKey, answer: AskAnswer) {
-        let mut direct = self.session.lock_blocking();
-        if let Some(line) = direct.receiver.answer(ask, answer) {
-            let line = line.expect("an answer encodes");
-            direct.respond(&line).expect("an answer decodes");
-        }
     }
 
     fn respond(&self, line: String) {

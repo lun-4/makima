@@ -13,7 +13,6 @@ use futures::future::BoxFuture;
 use makima_agent::AgentId;
 use makima_config::{ClockFormat, ToolOutputLines};
 use makima_domain::LockExt;
-use makima_protocol::ask::AnswerKey;
 use makima_protocol::files::FilesCancel;
 use makima_protocol::frontend::{
     Autocmd, ChatClosed, ClockFormatParams, SessionClosed, SessionRestored, VersionInfo,
@@ -39,7 +38,6 @@ use makima_protocol::ui::PickerEventParams;
 use makima_protocol::window::Size;
 use serde_json::Value;
 
-use super::asks::AskAnswer;
 use super::call::{BodySink, HostRequest, RestoreBatch, ToolClickRequest};
 use super::convert::{
     click_targets, wire_appearance, wire_click, wire_clock_format, wire_label, wire_notice,
@@ -208,12 +206,6 @@ pub(super) enum PortMessage {
         session_id: String,
         subscription: u64,
         call: SessionCall,
-    },
-    Answer {
-        session_id: String,
-        subscription: u64,
-        ask: AnswerKey,
-        answer: AskAnswer,
     },
     /// A line of the client of a session, for the connection with this number.
     Write {

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use makima_agent::journal::{Cursor, ReplicaError};
+use makima_agent::journal::Cursor;
 use makima_domain::id::MakimaId;
 use makima_protocol::method::{
     self, BAR, COMMANDS_LIST, EDITOR_SAVE, HINTS, JOURNAL_START, KEYMAPS, MCP_LIST, MODES_LIST,
@@ -24,7 +24,7 @@ use makima_protocol::rpc::{
     RequestId, Response, RpcError,
 };
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
-use makima_protocol::subscribe::{SessionParams, SubscribeParams, SubscribeResult};
+use makima_protocol::subscribe::{SessionParams, SubscribeParams};
 use makima_protocol::ui;
 use makima_protocol::window::{
     WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen, WindowResync,
@@ -44,7 +44,7 @@ use super::editor_copy::{self, EditorCopy};
 use super::link::{Outbound, Peer};
 use super::passed::{asked_by, is_passed};
 use super::port::{CallInbox, LuaPort, PortMessage};
-use super::session::{Mirror, SessionReceiver, Subscribing, named_session};
+use super::session::{SessionReceiver, Subscribing, named_session};
 use super::session_call::{Outgoing, Reply, SessionCall};
 use super::shown::ShownBuffer;
 use super::socket::{DialError, Dialer};
@@ -114,7 +114,7 @@ pub(super) struct Client {
     clicked: ClickedChats,
     last_request: i64,
     pending: HashMap<RequestId, Answer>,
-    subscribing: HashMap<RequestId, (Arc<Mirror>, Reply<()>)>,
+    subscribing: HashMap<RequestId, (u64, Reply<()>)>,
     /// By session id, with the number of the subscription that feeds it.
     sessions: HashMap<String, (u64, SessionReceiver)>,
     /// The open requests in lines that the clients of sessions wrote themselves.
@@ -374,9 +374,9 @@ impl Client {
     fn fail_requests(&mut self) {
         self.pending.clear();
         // Whoever subscribes learns that it failed.
-        for (_, (mirror, _)) in self.subscribing.drain() {
+        for (_, (failed, _)) in self.subscribing.drain() {
             self.sessions
-                .retain(|_, (_, receiver)| !Arc::ptr_eq(&receiver.mirror(), &mirror));
+                .retain(|_, (subscription, _)| *subscription != failed);
         }
         self.session_requests.clear();
         self.passed.clear();
@@ -512,11 +512,15 @@ impl Client {
     fn on_resumed(&mut self, resuming: Resuming, response: Response) {
         match resuming {
             Resuming::Subscribed(session) => {
-                if let Some((_, receiver)) = self.sessions.get(&session)
-                    && let Err(error) = caught_up(|head| receiver.caught_up(head), response)
-                {
-                    tracing::warn!(%error, session, "a session does not go on");
-                    self.end_session(&session);
+                let Some((_, receiver)) = self.sessions.get_mut(&session) else {
+                    return;
+                };
+                match response.into_result() {
+                    Ok(head) => receiver.caught_up(head),
+                    Err(error) => {
+                        tracing::warn!(%error, session, "a session does not go on");
+                        self.end_session(&session);
+                    }
                 }
             }
             Resuming::Settled(session) => {
@@ -658,20 +662,6 @@ impl Client {
                     self.call_session(&session_id, call)?;
                 }
             }
-            PortMessage::Answer {
-                session_id,
-                subscription,
-                ask,
-                answer,
-            } => {
-                let current = self.sessions.get_mut(&session_id);
-                if let Some((current, receiver)) = current
-                    && *current == subscription
-                    && let Some(line) = receiver.answer(ask, answer)
-                {
-                    self.send(line?);
-                }
-            }
             PortMessage::Write {
                 session_id,
                 subscription,
@@ -770,7 +760,7 @@ impl Client {
         } = subscribing;
         let id = self.next_request();
         let line = encode_subscribe(id.clone(), session_id.clone(), None, false)?;
-        self.subscribing.insert(id, (receiver.mirror(), reply));
+        self.subscribing.insert(id, (subscription, reply));
         if self.link != 0 {
             // Whoever writes lines has to name it, and only hears of those that come from now on.
             receiver.reconnected(self.link);
@@ -787,16 +777,11 @@ impl Client {
         params: Value,
         bytes: usize,
     ) -> Result<(), CodecError> {
-        let Some((session, (_, receiver))) = params["session_id"]
-            .as_str()
-            .and_then(|session| Some((session.to_owned(), self.sessions.get_mut(session)?)))
-        else {
+        let session = params["session_id"].as_str();
+        let Some((_, receiver)) = session.and_then(|session| self.sessions.get_mut(session)) else {
             return Ok(());
         };
-        match receiver.on_notification(method, params, bytes)? {
-            Some(call) => self.call_session(&session, call),
-            None => Ok(()),
-        }
+        receiver.on_notification(method, params, bytes)
     }
 
     fn call_session(&mut self, session: &str, call: SessionCall) -> Result<(), CodecError> {
@@ -818,18 +803,10 @@ impl Client {
     fn on_ask(&mut self, request: Request) -> Result<(), CodecError> {
         let id = request.id.clone();
         let session = named_session(&request.params).map(str::to_owned);
-        let mut early = None;
-        let asked = match session.and_then(|session| self.sessions.get_mut(&session)) {
-            Some((_, receiver)) => {
-                let asked = receiver.asked(request);
-                early = receiver.early_answer();
-                asked
-            }
+        let asked = match session.and_then(|session| self.sessions.get(&session)) {
+            Some((_, receiver)) => receiver.asked(request),
             None => Err(RpcError::no_client_attached()),
         };
-        if let Some(answer) = early {
-            self.send(answer?);
-        }
         if let Err(error) = asked {
             tracing::warn!(%error, "an ask is not shown");
             self.send(encode_error(id, error)?);
@@ -849,14 +826,16 @@ impl Client {
             }
         } else if let Some(edit) = self.saving.remove(id) {
             self.on_saved(edit, response);
-        } else if let Some((mirror, reply)) = self.subscribing.remove(id) {
+        } else if let Some((subscription, reply)) = self.subscribing.remove(id) {
+            let head = response.into_result().map_err(|error| error.message);
             // Somebody may have subscribed to the same session after that.
-            let mut receivers = self.sessions.values().map(|(_, receiver)| receiver);
-            let receiver = receivers.find(|it| Arc::ptr_eq(&it.mirror(), &mirror));
-            let _ = reply.send(match receiver {
-                Some(receiver) => caught_up(|head| receiver.caught_up(head), response),
-                None => caught_up(|head| mirror.caught_up(head), response),
-            });
+            let mut sessions = self.sessions.values_mut();
+            let receiver = sessions.find(|(current, _)| *current == subscription);
+            let _ = reply.send(head.map(|head| {
+                if let Some((_, receiver)) = receiver {
+                    receiver.caught_up(head);
+                }
+            }));
         } else if let Some(answer) = self.pending.remove(id) {
             answer(response.into_result());
         } else {
@@ -1326,16 +1305,6 @@ impl Client {
         }
         Ok(())
     }
-}
-
-fn caught_up(
-    catch_up: impl FnOnce(SubscribeResult) -> Result<(), ReplicaError>,
-    response: Response,
-) -> Result<(), String> {
-    let result = response
-        .into_result::<SubscribeResult>()
-        .map_err(|error| error.to_string())?;
-    catch_up(result).map_err(|error| error.to_string())
 }
 
 fn encode_subscribe(

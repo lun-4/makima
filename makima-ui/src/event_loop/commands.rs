@@ -42,7 +42,6 @@ impl EventLoop<'_> {
     pub(super) fn handle_command(&mut self, idx: usize, event: CommandEvent) {
         let runtime = &mut self.sessions[idx];
         match event {
-            CommandEvent::Ran(outcome) => runtime.app.show_command_outcome(outcome),
             CommandEvent::News(news) => {
                 runtime.app.hear_command_news(news);
                 runtime.follow_config();

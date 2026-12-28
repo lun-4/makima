@@ -26,8 +26,8 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{
-    JournalChange, JournalCommit, JournalMessage, JournalReplica, JournalSubscription,
-    SessionJournal, SessionJournalSnapshot,
+    JournalChange, JournalCommit, JournalMessage, JournalPlace, JournalReplica,
+    JournalSubscription, SessionJournal, SessionJournalSnapshot,
 };
 use crate::message_labels::{ConfigSeq, JournalMark, MessageConfigs};
 use crate::session::writer::{Record, SessionWriter, StoredSession};
@@ -431,6 +431,7 @@ fn cancelled(agent: AgentId, turn: TurnId) -> StoredTurnResult {
 }
 
 struct Subscriber {
+    place: JournalPlace,
     replica: JournalReplica,
     live: Option<JournalSubscription>,
     shown: Arc<SessionJournalSnapshot>,
@@ -456,6 +457,7 @@ fn crossed(message: JournalMessage) -> JournalMessage<Value, Value> {
 impl Subscriber {
     fn new() -> Self {
         Self {
+            place: JournalPlace::default(),
             replica: JournalReplica::default(),
             live: None,
             shown: SessionJournal::default().projection(),
@@ -463,14 +465,19 @@ impl Subscriber {
         }
     }
 
+    fn hear(&mut self, message: JournalMessage) {
+        let message = crossed(message);
+        self.place.follow(&message);
+        self.replica.receive(message).unwrap();
+    }
+
     /// Returns how many stored records were sent again.
     async fn attach(&mut self, journal: &Arc<SessionJournal>) -> usize {
         let mut replayed = 0;
-        let replica = &mut self.replica;
         let live = journal
-            .subscribe(replica.cursor(), &(), |message| {
+            .subscribe(self.place.cursor(), &(), |message| {
                 replayed += usize::from(matches!(message, JournalMessage::Stored { .. }));
-                replica.receive(crossed(message)).unwrap();
+                self.hear(message);
             })
             .await
             .unwrap();
@@ -479,17 +486,16 @@ impl Subscriber {
     }
 
     fn drain(&mut self) {
-        let Some(live) = &mut self.live else { return };
-        while let Some(message) = live.try_next() {
-            self.replica.receive(crossed(message)).unwrap();
+        while let Some(message) = self.live.as_mut().and_then(JournalSubscription::try_next) {
+            self.hear(message);
         }
     }
 
     async fn until_saved(&mut self) {
         self.drain();
-        while self.replica.cursor().is_none() {
+        while self.place.cursor().is_none() {
             let message = self.live.as_mut().unwrap().next().await;
-            self.replica.receive(crossed(message)).unwrap();
+            self.hear(message);
         }
     }
 
@@ -686,12 +692,12 @@ fn a_subscriber_of_an_unsaved_session_gets_a_cursor_with_the_first_save() {
         let mut fixture = Fixture::unsaved();
         let mut subscriber = Subscriber::new();
         subscriber.attach(&fixture.journal).await;
-        assert!(subscriber.replica.cursor().is_none());
+        assert!(subscriber.place.cursor().is_none());
         for title in [1, 2] {
             fixture.run(Op::Title(title)).await;
         }
         fixture.journal.flush().await.unwrap();
-        while subscriber.replica.cursor().is_none() {
+        while subscriber.place.cursor().is_none() {
             subscriber.until_saved().await;
         }
         subscriber.live = None;
@@ -711,7 +717,7 @@ fn a_void_cursor_starts_over(spoil: fn(&mut super::Cursor)) {
         subscriber.attach(&fixture.journal).await;
         fixture.run(Op::Title(1)).await;
         subscriber.until_saved().await;
-        let mut cursor = subscriber.replica.cursor().unwrap();
+        let mut cursor = subscriber.place.cursor().unwrap();
         spoil(&mut cursor);
         let mut fresh = JournalReplica::default();
         let mut starts = Vec::new();
@@ -770,13 +776,10 @@ fn an_unsaved_tail_is_not_a_cursor() {
         let mut gated = gated();
         let mut subscriber = Subscriber::new();
         subscriber.attach(&gated.fixture.journal).await;
-        assert!(subscriber.replica.cursor().is_some());
+        assert!(subscriber.place.cursor().is_some());
         gated.fixture.run(Op::Title(1)).await;
         subscriber.drain();
-        assert!(
-            subscriber.replica.cursor().is_none(),
-            "nothing is saved yet"
-        );
+        assert!(subscriber.place.cursor().is_none(), "nothing is saved yet");
         drop(gated.hold.take());
         subscriber.live = None;
         assert!(
@@ -836,7 +839,7 @@ fn a_session_that_cannot_be_saved_can_be_followed(error: StoreError) {
         };
         assert!(or(attached, given_up).await, "nobody can follow it");
         subscriber.assert_shows(&fixture.journal);
-        assert!(subscriber.replica.cursor().is_none(), "nothing is saved");
+        assert!(subscriber.place.cursor().is_none(), "nothing is saved");
         fixture.run(Op::Message { agent: 0, count: 1 }).await;
         subscriber.assert_shows(&fixture.journal);
 

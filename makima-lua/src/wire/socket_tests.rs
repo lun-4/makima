@@ -39,13 +39,14 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::client::TOO_LARGE;
+use super::typed_client::{SessionNews, TypedClient};
 use super::*;
 use crate::bundle::BUNDLE;
 use crate::session_host::tests::{Fixture, hold_next_claim};
 use crate::test_support::{HANG_GUARD, block_on_bounded, hostless_handle, poll_until};
 use crate::{
-    BuiltinAction, FloatConfig, NoticeLevel, SessionNews, SessionServices, SessionSource,
-    TurnStatus, WinCommand, WinEvent, WinView,
+    BuiltinAction, FloatConfig, NoticeLevel, SessionServices, SessionSource, TurnStatus,
+    WinCommand, WinEvent, WinView,
 };
 
 const LAPTOP: &str = "laptop";
@@ -378,7 +379,7 @@ impl Passage for Tunnel {
 }
 
 /// Whatever happened in the session meanwhile is there after this.
-fn wait_back(client: &SessionClient) {
+fn wait_back(client: &TypedClient) {
     poll_until("the session goes on", || {
         client.sync().recv_timeout(HANG_GUARD).ok()
     });
@@ -585,11 +586,13 @@ impl Agents {
     }
 }
 
-fn follow(frontend: &Frontend, session: &str) -> SessionClient {
-    block_on_bounded(frontend.port().subscribe(session.to_owned())).unwrap()
+fn follow(frontend: &Frontend, session: &str) -> TypedClient {
+    block_on_bounded(frontend.port().subscribe(session.to_owned()))
+        .unwrap()
+        .into()
 }
 
-fn next_ask(client: &SessionClient) -> AskNews {
+fn next_ask(client: &TypedClient) -> AskNews {
     loop {
         match block_on_bounded(client.next()).expect("the session goes on") {
             SessionNews::Ask(news) => return news,
@@ -599,7 +602,7 @@ fn next_ask(client: &SessionClient) -> AskNews {
     }
 }
 
-fn next_asked(client: &SessionClient) -> Asked {
+fn next_asked(client: &TypedClient) -> Asked {
     let AskNews::Asked(asked) = next_ask(client) else {
         panic!("expected a new ask");
     };
@@ -641,7 +644,7 @@ fn two_clients_of_a_session_hear_the_same_and_one_answer_counts() {
     clients[0].answer(on_laptop.key, AskAnswer::Permission(PermissionAnswer::Deny));
     settle(&laptop);
     settle(&phone);
-    assert!(clients.iter().all(SessionClient::is_empty));
+    assert!(clients.iter().all(TypedClient::is_empty));
 }
 
 #[test_case(true ; "while_another_one_looks")]
@@ -692,7 +695,8 @@ fn an_answer_counts_although_the_connection_was_lost(on_its_way: bool) {
     }
     cable.plug_in();
 
-    assert_allowed(&pending);
+    let answer = block_on_bounded(client.hears_until(pending.recv())).unwrap();
+    assert_eq!(answer, PermissionAnswer::AllowOnce.encode());
     assert!(matches!(next_ask(&client), AskNews::Withdrawn(key) if key == gone.key));
     let resumed = block_on_bounded(client.next()).unwrap();
     assert!(matches!(resumed, SessionNews::Resumed(_)));
@@ -710,7 +714,7 @@ fn a_client_sees_what_a_running_call_prints(comes_back: bool) {
     let cable = Cable::to(address.port);
     let phone = cable.connect(&address, PHONE);
     let client = follow(&phone, SESSION);
-    let next_buffer = |client: &SessionClient| loop {
+    let next_buffer = |client: &TypedClient| loop {
         match block_on_bounded(client.next()).expect("the session goes on") {
             SessionNews::Agent(envelope) => match envelope.event {
                 AgentEvent::LiveToolBuf { call, body } => return (call.id, body),
@@ -766,9 +770,9 @@ fn a_client_sees_what_a_running_call_prints(comes_back: bool) {
     };
     let (id, shown) = shown;
     assert_eq!(id, CALL);
-    wait_for_line(&shown, "second");
+    wait_for_print(&client, &shown, "second");
     running.append(line("third"));
-    wait_for_line(&shown, "third");
+    wait_for_print(&client, &shown, "third");
     client.sync().recv_timeout(HANG_GUARD).unwrap();
     assert!(
         client.is_empty(),
@@ -831,7 +835,7 @@ fn new_session() -> OpenParams {
     }
 }
 
-fn posts(client: &SessionClient) -> Vec<String> {
+fn posts(client: &TypedClient) -> Vec<String> {
     let projection = client.projection().unwrap();
     projection
         .posts
@@ -1359,7 +1363,9 @@ fn a_session_opens_although_its_client_was_killed_meanwhile() {
 
     let laptop = sessions.served.connect(LAPTOP);
     let client = poll_until("the session opens", || {
-        block_on_bounded(laptop.port().subscribe(id.to_string())).ok()
+        block_on_bounded(laptop.port().subscribe(id.to_string()))
+            .ok()
+            .map(TypedClient::from)
     });
     assert_eq!(client.projection().unwrap().id, id);
     let stored = OpenParams {
@@ -1702,6 +1708,14 @@ fn next_window(frontend: &Frontend) -> Window {
 
 fn line(text: &str) -> SnapshotLine {
     SnapshotLine::plain(text.into())
+}
+
+/// As [`wait_for_line`], for what comes through a session.
+fn wait_for_print(client: &TypedClient, buf: &SharedBuf, text: &str) {
+    poll_until("the print", || {
+        client.is_empty();
+        (buf.read().last() == Some(&line(text))).then_some(())
+    });
 }
 
 fn wait_for_line(buf: &SharedBuf, text: &str) {

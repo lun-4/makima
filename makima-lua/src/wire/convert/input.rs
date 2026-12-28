@@ -10,14 +10,16 @@ use makima_agent::{
     TurnTicket,
 };
 use makima_protocol::acp::{
-    ContentBlock, McpPrompt, PromptMeta, PromptOrigin, PromptParams, PromptResult,
-    PromptResultMeta, PromptWhen, StopReason,
+    ContentBlock, McpPrompt, PromptOrigin, PromptResult, PromptResultMeta, PromptWhen, StopReason,
 };
+#[cfg(test)]
+use makima_protocol::acp::{PromptMeta, PromptParams};
 use makima_protocol::input::{AgentLifecycle, Incarnation, InputState, TurnStatus};
 use makima_protocol::queue::{GoesIn, QueueEntry, QueueEntryId, QueueEntryKind, QueueRemoveResult};
 use makima_protocol::rpc::{INTERNAL_ERROR, RpcError};
 
-use crate::wire::Prompt;
+#[cfg(test)]
+use crate::wire::session_call::Prompt;
 
 pub(in crate::wire) fn wire_lifecycle(lifecycle: GraphLifecycle) -> AgentLifecycle {
     match lifecycle {
@@ -177,6 +179,7 @@ pub(crate) fn wire_content(text: String, images: Vec<ImageSource>) -> Vec<Conten
     text.into_iter().chain(images).collect()
 }
 
+#[cfg(test)]
 pub(in crate::wire) fn wire_prompt(session_id: String, prompt: Prompt) -> PromptParams {
     let Prompt {
         agent,

@@ -2848,7 +2848,6 @@ impl App {
 
     fn hear(&mut self, session: &SessionClient, news: ForLoop, actions: &mut Vec<Action>) {
         match news {
-            ForLoop::Command(CommandEvent::Ran(outcome)) => self.show_command_outcome(outcome),
             ForLoop::Command(CommandEvent::News(news)) => self.hear_command_news(news),
             ForLoop::Command(CommandEvent::Frontend(request, asked)) => {
                 let answer = self.execute_frontend_request(asked);

@@ -34,7 +34,6 @@ use serde_json::{Error, Value, json};
 
 use super::convert::ask::{OPTIONS, agent_key, permission_answer, permission_result, wire_key};
 use super::convert::event::{subagent_info, wire_subagent};
-use super::{encode_error, encode_result};
 use crate::session_commands::FrontendReply;
 use crate::tool_calls::SessionSource;
 use broker::AskBroker;
@@ -571,15 +570,6 @@ pub enum AskAnswer {
 }
 
 impl AskAnswer {
-    pub(super) fn encode(self, id: RequestId) -> Result<String, CodecError> {
-        match self {
-            Self::Permission(answer) => encode_result(id, &permission_result(answer)),
-            Self::Answers(answer) => encode_result(id, &QuestionResult { answer }),
-            Self::LoggedIn => encode_result(id, &()),
-            Self::Unshowable(error) => encode_error(id, RpcError::new(UNSHOWABLE_CODE, error)),
-        }
-    }
-
     /// The result in JSON, or the code and the text of an error.
     pub fn into_result(self) -> Result<String, (i64, String)> {
         let result = match self {

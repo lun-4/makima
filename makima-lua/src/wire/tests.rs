@@ -21,6 +21,7 @@ use serde_json::{Value, from_value, json};
 use test_case::test_case;
 
 use super::link::raw;
+use super::typed_client::TypedClient;
 use super::*;
 use crate::runtime::Request;
 use crate::test_support::{HANG_GUARD, block_on_bounded, hostless_handle};
@@ -1030,7 +1031,7 @@ fn a_new_subscription_hears_nothing_of_the_one_before() {
         to_client.send(line).unwrap();
     }
 
-    let session = subscribing.join().unwrap().unwrap();
+    let session = TypedClient::from(subscribing.join().unwrap().unwrap());
     assert!(block_on_bounded(session.next()).is_some());
     let synced = port.sync().unwrap();
     let line: String = from_client.recv_timeout(HANG_GUARD).unwrap();

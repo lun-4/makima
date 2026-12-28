@@ -69,7 +69,7 @@ impl App {
             config: &self.ui_config,
             themes: &self.theme_provider,
         };
-        if !session.is_even() || outbox.session.is_asking() {
+        if !session.is_quiet() || outbox.session.is_asking() {
             return;
         }
         let written = &mut outbox.drawn.written;

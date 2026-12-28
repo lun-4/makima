@@ -42,6 +42,8 @@ pub enum ReplicaError {
     State(#[from] StateFoldError),
     #[error("journal record does not decode: {0}")]
     Record(#[from] serde_json::Error),
+    #[error("the journal was not loaded: {0}")]
+    NotLoaded(String),
     #[error("a journal starts with its header, and only there")]
     MisplacedHeader,
 }
@@ -61,6 +63,56 @@ impl ReplicaRecord {
     }
 }
 
+/// Where a client is in the journal that the worker tells.
+#[derive(Default)]
+pub struct JournalPlace {
+    /// A whole journal is on its way.
+    is_replaying: bool,
+    log_version: Option<u32>,
+    /// The ord of the next record, `None` without a store.
+    next_ord: Option<u64>,
+    saved: Option<u64>,
+}
+
+impl JournalPlace {
+    pub fn follow<R, S>(&mut self, message: &JournalMessage<R, S>) {
+        match message {
+            JournalMessage::Start { after_ord } => {
+                self.saved = *after_ord;
+                self.next_ord = after_ord.map(|ord| ord + 1);
+                self.is_replaying = after_ord.is_none();
+            }
+            JournalMessage::Stored { ord, .. } => {
+                self.saved = *ord;
+                self.next_ord = ord.map(|ord| ord + 1);
+            }
+            JournalMessage::CaughtUp(Head {
+                log_version,
+                next_ord,
+            }) => {
+                self.is_replaying = false;
+                self.log_version = *log_version;
+                self.next_ord = *next_ord;
+            }
+            JournalMessage::Live(_) => self.next_ord = self.next_ord.map(|ord| ord + 1),
+            JournalMessage::Saved { ord, later } => {
+                self.saved = Some(*ord);
+                self.next_ord = Some(ord + 1 + later);
+            }
+        }
+    }
+
+    /// Where to go on after the connection was lost. `None` starts over: a
+    /// record that was not saved may never be, or land under another ord.
+    pub fn cursor(&self) -> Option<Cursor> {
+        let after_ord = self.saved?;
+        (!self.is_replaying && self.next_ord == Some(after_ord + 1)).then_some(Cursor {
+            after_ord,
+            log_version: self.log_version,
+        })
+    }
+}
+
 pub struct JournalReplica {
     snapshot: Arc<SessionJournalSnapshot>,
     /// Whether nobody was shown `snapshot` yet.
@@ -69,10 +121,6 @@ pub struct JournalReplica {
     replay: Option<Vec<Value>>,
     /// Received, and applied once somebody looks.
     pending: Vec<ReplicaRecord>,
-    log_version: Option<u32>,
-    /// The ord of the next record, `None` without a store.
-    next_ord: Option<u64>,
-    saved: Option<u64>,
 }
 
 impl Default for JournalReplica {
@@ -82,9 +130,6 @@ impl Default for JournalReplica {
             fresh: false,
             replay: None,
             pending: Vec::new(),
-            log_version: None,
-            next_ord: None,
-            saved: None,
         }
     }
 }
@@ -93,27 +138,18 @@ impl JournalReplica {
     pub fn receive(&mut self, message: JournalMessage<Value, Value>) -> Result<(), ReplicaError> {
         match message {
             JournalMessage::Start { after_ord } => {
-                self.saved = after_ord;
-                self.next_ord = after_ord.map(|ord| ord + 1);
                 if after_ord.is_none() {
                     self.replay = Some(Vec::new());
                     self.pending.clear();
                 }
             }
-            JournalMessage::Stored { ord, record } => {
-                self.saved = ord;
-                self.next_ord = ord.map(|ord| ord + 1);
-                match &mut self.replay {
-                    Some(replay) => replay.push(record),
-                    None => self
-                        .pending
-                        .push(ReplicaRecord::decode(decode_log_record(record))?),
-                }
-            }
-            JournalMessage::CaughtUp(Head {
-                log_version,
-                next_ord,
-            }) => {
+            JournalMessage::Stored { ord: _, record } => match &mut self.replay {
+                Some(replay) => replay.push(record),
+                None => self
+                    .pending
+                    .push(ReplicaRecord::decode(decode_log_record(record))?),
+            },
+            JournalMessage::CaughtUp(_) => {
                 if let Some(records) = self.replay.take() {
                     let session: StoredSession = load_values(records, REPLAY_NAME)?;
                     self.snapshot = SessionJournal::from_session(&session)?.projection();
@@ -126,29 +162,11 @@ impl JournalReplica {
                     snapshot.seq = state.chain(agents).max().unwrap_or_default();
                     self.fresh = true;
                 }
-                self.log_version = log_version;
-                self.next_ord = next_ord;
             }
-            JournalMessage::Live(record) => {
-                self.next_ord = self.next_ord.map(|ord| ord + 1);
-                self.pending.push(ReplicaRecord::decode(record)?);
-            }
-            JournalMessage::Saved { ord, later } => {
-                self.saved = Some(ord);
-                self.next_ord = Some(ord + 1 + later);
-            }
+            JournalMessage::Live(record) => self.pending.push(ReplicaRecord::decode(record)?),
+            JournalMessage::Saved { .. } => {}
         }
         Ok(())
-    }
-
-    /// Where to go on after the connection was lost. `None` starts over: a
-    /// record that was not saved may never be, or land under another ord.
-    pub fn cursor(&self) -> Option<Cursor> {
-        let after_ord = self.saved?;
-        (self.replay.is_none() && self.next_ord == Some(after_ord + 1)).then_some(Cursor {
-            after_ord,
-            log_version: self.log_version,
-        })
     }
 
     pub fn projection(&mut self) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {

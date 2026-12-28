@@ -18,9 +18,11 @@ use test_case::test_case;
 
 use super::asks::Asks;
 use super::input_tests::{Lines, in_time, request};
+use super::session::SessionClient;
+use super::typed_client::{SessionNews, TypedClient};
 use super::*;
 use crate::test_support::hostless_handle;
-use crate::{AnswerKey, SessionNews, SessionServices, SessionSource};
+use crate::{AnswerKey, SessionServices, SessionSource};
 
 const SESSION: &str = "session";
 const CALL: &str = "call";
@@ -67,8 +69,10 @@ impl Session {
         })
     }
 
-    fn open(&self, port: &LuaPort) -> SessionClient {
-        in_time(port.open_for_test(SESSION.into(), self.source())).unwrap()
+    fn open(&self, port: &LuaPort) -> TypedClient {
+        in_time(port.open_for_test(SESSION.into(), self.source()))
+            .unwrap()
+            .into()
     }
 
     fn send(&self, event: AgentEvent, subagent: Option<SubagentInfo>) {
@@ -169,18 +173,18 @@ impl Host {
     }
 }
 
-fn next_ask(client: &SessionClient) -> AskNews {
+fn next_ask(client: &TypedClient) -> AskNews {
     match in_time(client.next()).unwrap() {
         SessionNews::Ask(news) => news,
         SessionNews::Agent(envelope) => panic!("{NOT_ASKED}, got {:?}", envelope.event),
         SessionNews::Command(event) => panic!("{NOT_ASKED}, got {event:?}"),
-        SessionNews::Dropped(_) | SessionNews::Root(_) | SessionNews::Resumed(_) => {
+        SessionNews::Root | SessionNews::Resumed(_) => {
             panic!("{NOT_ASKED}")
         }
     }
 }
 
-fn next_asked(client: &SessionClient) -> Asked {
+fn next_asked(client: &TypedClient) -> Asked {
     match next_ask(client) {
         AskNews::Asked(asked) => *asked,
         AskNews::Answered(answered) => panic!("{NOT_ASKED}, got {answered:?}"),
@@ -226,8 +230,7 @@ fn an_ask_reaches_the_client_and_its_answer_the_agent(wire: bool, kind: Kind) {
             }
             SessionNews::Ask(_)
             | SessionNews::Command(_)
-            | SessionNews::Dropped(_)
-            | SessionNews::Root(_)
+            | SessionNews::Root
             | SessionNews::Resumed(_) => {
                 panic!("{NOT_ASKED}")
             }
@@ -374,8 +377,8 @@ fn an_ask_that_a_client_cannot_show_stays_open() {
 /// Two clients of one worker. The laptop's link looks after the asks.
 struct Pair {
     session: Session,
-    laptop: SessionClient,
-    phone: SessionClient,
+    laptop: TypedClient,
+    phone: TypedClient,
 }
 
 impl Pair {
@@ -384,7 +387,7 @@ impl Pair {
         let connect = |client, name| {
             let source = session.source();
             let link = SessionClient::direct_as(client, name, &hub, SESSION.into(), source);
-            smol::block_on(link).unwrap()
+            TypedClient::from(smol::block_on(link).unwrap())
         };
         let laptop = connect(LAPTOP, LAPTOP_NAME);
         let phone = connect(PHONE, PHONE_NAME);

@@ -35,6 +35,8 @@ pub enum StateNews {
 #[derive(Default)]
 pub struct StateReader {
     replica: JournalReplica,
+    /// Why the last replay gave nothing.
+    not_loaded: Option<String>,
     inputs: HashMap<AgentId, Arc<InputState>>,
     configs: HashMap<AgentId, Arc<ShownConfig>>,
     session: Arc<SessionState>,
@@ -49,7 +51,8 @@ struct Unconfirmed {
 }
 
 impl StateReader {
-    /// Fails if a record does not fit. Then the journal is needed from its beginning.
+    /// Fails if a record does not fit. Then the journal is needed from its beginning, unless it was the end of
+    /// a replay, which would fail again.
     pub fn hear(&mut self, news: StateNews) -> Result<(), ReplicaError> {
         match news {
             StateNews::Journal(message) => return self.replica.receive(message),
@@ -57,10 +60,12 @@ impl StateReader {
                 log_version,
                 next_ord,
             }) => {
-                return self.replica.receive(JournalMessage::CaughtUp(Head {
+                let loaded = self.replica.receive(JournalMessage::CaughtUp(Head {
                     log_version,
                     next_ord,
                 }));
+                self.not_loaded = loaded.as_ref().err().map(ToString::to_string);
+                return loaded;
             }
             StateNews::Input(input) => {
                 if let Some(unconfirmed) = &mut self.unconfirmed {
@@ -111,6 +116,9 @@ impl StateReader {
     }
 
     pub fn projection(&mut self) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
+        if let Some(error) = &self.not_loaded {
+            return Err(ReplicaError::NotLoaded(error.clone()));
+        }
         self.replica.projection()
     }
 
@@ -131,5 +139,33 @@ impl StateReader {
     /// `None` until the worker said so.
     pub fn models(&self) -> Option<&Arc<ModelListing>> {
         self.models.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const HEAD: SubscribeResult = SubscribeResult {
+        log_version: None,
+        next_ord: None,
+    };
+
+    /// An empty session in its place would look as if all was gone.
+    #[test]
+    fn a_journal_that_does_not_load_is_no_empty_session() {
+        let mut state = StateReader::default();
+        let start = || StateNews::Journal(JournalMessage::Start { after_ord: None });
+        state.hear(start()).unwrap();
+        let record = json!({ "t": "nothing" });
+        let stored = JournalMessage::Stored { ord: None, record };
+        state.hear(StateNews::Journal(stored)).unwrap();
+        assert!(state.hear(StateNews::CaughtUp(HEAD)).is_err());
+        for _ in 0..2 {
+            let shown = state.projection();
+            assert!(matches!(shown, Err(ReplicaError::NotLoaded(_))));
+        }
     }
 }

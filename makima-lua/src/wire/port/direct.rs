@@ -111,7 +111,6 @@ impl Route for DirectRoute {
             PortMessage::Splash(_)
             | PortMessage::Subscribe(_)
             | PortMessage::Session { .. }
-            | PortMessage::Answer { .. }
             | PortMessage::Write { .. }
             | PortMessage::Respond(_)
             | PortMessage::Unsubscribe { .. } => {

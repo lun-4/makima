@@ -53,6 +53,8 @@ mod surface_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod typed_client;
+#[cfg(test)]
 mod usage_tests;
 mod views;
 mod worker;
@@ -95,8 +97,10 @@ use link::{Connection, Peer, in_process};
 pub use passed::Passed;
 pub use patience::{Late, Unanswered};
 pub use port::LuaPort;
-pub use session::{Removed, SessionClient, SessionNews, WORKER_GONE};
-pub use session_call::{CommandEvent, DroppedPrompt, Prompt};
+pub use session::{SessionClient, WORKER_GONE};
+pub use session_call::CommandEvent;
+#[cfg(test)]
+use session_call::Prompt;
 use socket::{Dialer, Way, WireLimits, WorkerServer};
 pub use socket::{Passage, WorkerAddress};
 pub use splash::SplashFeed;

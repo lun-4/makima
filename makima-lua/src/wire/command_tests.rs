@@ -28,6 +28,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::input_tests::in_time;
+use super::typed_client::TypedClient;
 use super::*;
 use crate::orchestration::{AgentOrchestration, ModelCatalog, ModelListing, TrustedTarget};
 use crate::session_commands::PreparedCommands;
@@ -89,7 +90,7 @@ impl CommandBehavior for Nothing {
 }
 
 struct Fixture {
-    client: SessionClient,
+    client: TypedClient,
     root: AgentRef,
     asked: flume::Receiver<String>,
     release: flume::Sender<()>,
@@ -192,7 +193,9 @@ impl Fixture {
                 ..Default::default()
             },
         );
-        let client = in_time(port.open_for_test(SESSION.into(), source)).unwrap();
+        let client: TypedClient = in_time(port.open_for_test(SESSION.into(), source))
+            .unwrap()
+            .into();
         Self {
             client,
             root,

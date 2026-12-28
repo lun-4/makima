@@ -408,7 +408,6 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
             pump_until(event_loop, |event_loop| {
                 provider.root_requests.load(Ordering::SeqCst) == initial_calls + 1
                     && manager.prepare_idle_subtree(root).is_ok()
-                    && event_loop.sessions[index].handles.events.is_empty()
                     && event_loop.sessions[index].app.status == Status::Idle
             });
             let preparation = hold_preparation(event_loop);

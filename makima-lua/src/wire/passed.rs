@@ -49,6 +49,9 @@ pub enum Passed {
     /// What a running call draws now. The same reader takes it.
     Buffer(Box<ToolBufUpdate>),
     Command(CommandEvent),
+    /// What the root agent did besides. Nobody follows that but tests of the worker.
+    #[cfg(test)]
+    Root,
     /// What the next line says of the state that a [`StateReader`](super::StateReader) keeps.
     State(Box<StateNews>),
     /// A body that a plugin drew again, for this client alone. See

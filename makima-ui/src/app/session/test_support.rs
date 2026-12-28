@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use makima_agent::journal::SessionJournal;
+use makima_agent::journal::{ReplicaError, SessionJournal, SessionJournalSnapshot};
 use makima_agent::permissions::{PermissionManager, PermissionSnapshot};
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::{AgentActorHandle, AgentConfig};
@@ -50,6 +50,11 @@ impl makima_providers::provider::Provider for DetachedProvider {
 }
 
 impl App {
+    /// With all that the worker said until now.
+    pub(crate) fn heard_projection(&self) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
+        self.queue.outbox.as_ref().unwrap().projection()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         model: &Model,

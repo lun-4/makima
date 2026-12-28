@@ -3539,9 +3539,8 @@ impl App {
     }
 
     pub(crate) fn is_yolo(&self) -> bool {
-        self.queue
-            .session()
-            .is_some_and(|session| session.state().yolo)
+        let outbox = self.queue.outbox.as_ref();
+        outbox.is_some_and(|outbox| outbox.state().session().yolo)
     }
 
     pub(crate) fn announce_yolo(&mut self, enabled: bool) {
