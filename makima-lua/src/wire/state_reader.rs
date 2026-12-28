@@ -20,9 +20,13 @@ use serde_json::Value;
 use super::config::ShownConfig;
 use crate::orchestration::ModelListing;
 
+const UNREAD: &str = "a record could not be read";
+
 /// What a line says of that state.
 pub enum StateNews {
     Journal(JournalMessage<Value, Value>),
+    /// There was a record that nobody could read.
+    Unread,
     /// Every record is here up to the live ones.
     CaughtUp(SubscribeResult),
     Input(Box<InputState>),
@@ -36,6 +40,8 @@ pub struct StateReader {
     replica: JournalReplica,
     /// Why the last replay gave nothing.
     not_loaded: Option<String>,
+    /// It is without a record.
+    has_gap: bool,
     inputs: HashMap<AgentId, Arc<InputState>>,
     configs: HashMap<AgentId, Arc<ShownConfig>>,
     session: Arc<SessionState>,
@@ -54,7 +60,14 @@ impl StateReader {
     /// a replay, which would fail again.
     pub fn hear(&mut self, news: StateNews) -> Result<(), ReplicaError> {
         match news {
-            StateNews::Journal(message) => return self.replica.receive(message),
+            StateNews::Journal(message) => {
+                self.has_gap &= !matches!(message, JournalMessage::Start { after_ord: None });
+                return self.replica.receive(message);
+            }
+            StateNews::Unread => {
+                self.has_gap = true;
+                self.not_loaded = Some(UNREAD.to_owned());
+            }
             StateNews::CaughtUp(SubscribeResult {
                 log_version,
                 next_ord,
@@ -63,7 +76,8 @@ impl StateReader {
                     log_version,
                     next_ord,
                 }));
-                self.not_loaded = loaded.as_ref().err().map(ToString::to_string);
+                let error = loaded.as_ref().err().map(ToString::to_string);
+                self.not_loaded = error.or_else(|| self.has_gap.then(|| UNREAD.to_owned()));
                 return loaded;
             }
             StateNews::Input(input) => {
@@ -150,6 +164,9 @@ impl StateReader {
 
 #[cfg(test)]
 mod tests {
+    use makima_agent::session::writer::StoredSession;
+    use makima_providers::ModelId;
+    use makima_storage::sessions::full_records;
     use serde_json::json;
 
     use super::*;
@@ -172,6 +189,27 @@ mod tests {
         for _ in 0..2 {
             let shown = state.projection();
             assert!(matches!(shown, Err(ReplicaError::NotLoaded(_))));
+        }
+    }
+
+    /// What comes after it may well fit, and the session would be behind without a word.
+    #[test]
+    fn a_journal_with_a_gap_is_not_loaded_until_all_of_it_is_there() {
+        let mut state = StateReader::default();
+        let start = |after_ord| StateNews::Journal(JournalMessage::Start { after_ord });
+        let session = StoredSession::new(ModelId::new("mock", "model"), "/");
+        let records = full_records(&session).unwrap();
+        state.hear(StateNews::Unread).unwrap();
+        assert!(!state.is_loaded());
+        for (after_ord, is_loaded) in [(Some(1), false), (None, true)] {
+            state.hear(start(after_ord)).unwrap();
+            for record in records.iter().filter(|_| after_ord.is_none()) {
+                let record = serde_json::from_str(&record.payload).unwrap();
+                let stored = JournalMessage::Stored { ord: None, record };
+                state.hear(StateNews::Journal(stored)).unwrap();
+            }
+            state.hear(StateNews::CaughtUp(HEAD)).unwrap();
+            assert_eq!(state.is_loaded(), is_loaded);
         }
     }
 }

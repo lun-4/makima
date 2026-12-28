@@ -18,10 +18,10 @@ use makima_domain::id::SessionRef;
 use makima_providers::login::{AuthState, AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ApiPrice, ConversationEnd, Invocation, Message, Model, ModelDefaults, ModelInfo,
-    ModelSettings, ModelTiers, PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry,
-    ProviderUsage, RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RetryKind,
-    StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    AgentError, ApiPrice, ContentBlock, ConversationEnd, Invocation, Message, Model, ModelDefaults,
+    ModelInfo, ModelSettings, ModelTiers, PreparedProvider, ProviderBackend, ProviderEvent,
+    ProviderRegistry, ProviderUsage, RegisteredProvider, RequestDelivery, RequestDeliveryMarker,
+    RetryKind, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
 use makima_storage::auth::load_credentials;
 use mlua::{
@@ -30,7 +30,7 @@ use mlua::{
 };
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tracing::warn;
 
 use crate::api::env::{host_providers_file, host_state_dir};
@@ -46,6 +46,9 @@ const NO_STREAM: &str = "provider instance has no stream function";
 const DELIVERY_MARKER_FIELD: &str = "request_delivery_marker";
 pub(crate) const DELIVERY_MARKER_AUTO: &str = "auto";
 pub(crate) const DELIVERY_MARKER_MANUAL: &str = "manual";
+/// Each reader of a session stops at 128 levels, and a record, its group and a line of the wire are around
+/// an input. A deeper one would leave a session that nobody opens again.
+const MOST_INPUT_LEVELS: usize = 100;
 const DEFAULT_KEY_COUNT: usize = 1;
 const LOGIN_INCOMPLETE: &str = "login did not complete";
 /// The `kind` of an error only the user can fix, which the host never retries.
@@ -164,6 +167,27 @@ async fn invoke<T: Send + 'static>(
         .recv_async()
         .await
         .map_err(|_| config_error(HOST_STOPPED))?
+}
+
+/// An input that no journal can keep counts as one that is no JSON: the call has none.
+fn bound_inputs(content: &mut [ContentBlock]) {
+    for block in content {
+        if let ContentBlock::ToolUse { name, input, .. } = block
+            && is_deeper(input, MOST_INPUT_LEVELS)
+        {
+            warn!(tool = name, "an input is nested too deeply");
+            *input = Value::Object(Map::new());
+        }
+    }
+}
+
+fn is_deeper(value: &Value, levels: usize) -> bool {
+    let is_too_deep = |value: &Value| levels == 0 || is_deeper(value, levels - 1);
+    match value {
+        Value::Array(items) => levels == 0 || items.iter().any(is_too_deep),
+        Value::Object(items) => levels == 0 || items.values().any(is_too_deep),
+        _ => false,
+    }
 }
 
 fn config_error(message: impl Into<String>) -> AgentError {
@@ -915,7 +939,8 @@ impl Provider for LuaProvider {
                 let Some(result) = result else {
                     return Ok(Err(config_error(NO_STREAM)));
                 };
-                let result: StreamResult = from_lua(result)?;
+                let mut result: StreamResult = from_lua(result)?;
+                bound_inputs(&mut result.message.content);
                 if manual && !delivery.is_delivered() {
                     warn!(
                         provider = %provider_id,
@@ -998,6 +1023,7 @@ mod tests {
 
     use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
 
@@ -1009,6 +1035,17 @@ mod tests {
     fn write_section(dir: &TempDir, base_url: &str) {
         let file = format!("[{PROVIDER}]\nbase_url = \"{base_url}\"\n");
         fs::write(dir.path().join(PROVIDERS_FILE), file).unwrap();
+    }
+
+    #[test_case(MOST_INPUT_LEVELS, true ; "as_deep_as_a_journal_can_keep")]
+    #[test_case(MOST_INPUT_LEVELS + 1, false ; "deeper")]
+    fn an_input_stays_that_is(levels: usize, stays: bool) {
+        let nested = format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+        let input: Value = serde_json::from_str(&nested).unwrap();
+        let mut content = [ContentBlock::tool_use("call", "tool", input.clone())];
+        bound_inputs(&mut content);
+        let expected = if stays { input } else { json!({}) };
+        assert_eq!(content, [ContentBlock::tool_use("call", "tool", expected)]);
     }
 
     #[test]

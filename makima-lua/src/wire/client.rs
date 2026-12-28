@@ -20,8 +20,8 @@ use makima_protocol::method::{
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
-    CodecError, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Message, Notification, Request,
-    RequestId, Response, RpcError,
+    CodecError, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Message, Notification, Outline,
+    Request, RequestId, Response, RpcError,
 };
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
 use makima_protocol::subscribe::{SessionParams, SubscribeParams};
@@ -851,8 +851,38 @@ impl Client {
             .try_for_each(|message| self.on_port_message(message))
     }
 
+    /// The other sessions go on. The client of the session reads deeper than this one, so it gets the line,
+    /// and whoever waits for an answer gets one.
+    fn on_unreadable(&mut self, line: &str, error: &CodecError) -> Result<(), CodecError> {
+        let outline = Outline::of(line).unwrap_or_default();
+        let method = outline.method.as_deref();
+        tracing::error!(%error, method, bytes = line.len(), "a line of the worker is not read");
+        let session = outline
+            .session_id()
+            .filter(|_| method.is_some_and(is_passed));
+        let receiver = session.and_then(|session| self.sessions.get_mut(session));
+        match (receiver, outline.id, method) {
+            (Some((_, receiver)), _, Some(method)) => receiver.pass_unread(method, line),
+            (None, Some(id), Some(_)) => {
+                let error = RpcError::new(INVALID_PARAMS, error.to_string());
+                self.send(encode_error(id, error)?);
+            }
+            (_, Some(id), None) if asked_by(&id).is_some() => self.pass_answer(&id, line),
+            (_, Some(id), None) => {
+                let error = RpcError::new(INTERNAL_ERROR, error.to_string());
+                self.on_response(Response::error(Some(id), error));
+            }
+            (_, None, _) => {}
+        }
+        Ok(())
+    }
+
     async fn on_line(&mut self, line: &str) -> Result<(), CodecError> {
-        match Message::decode(line)? {
+        let message = match Message::decode(line) {
+            Ok(message) => message,
+            Err(error) => return self.on_unreadable(line, &error),
+        };
+        match message {
             Message::Notification(notification) => {
                 let method = notification.method.clone();
                 let session = named_session(&notification.params);

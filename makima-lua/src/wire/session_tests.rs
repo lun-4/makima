@@ -627,3 +627,31 @@ fn records_without_an_event_wake_the_frontend_once() {
     let _ = open.client.sync().recv();
     assert!(!open.client.take_changed(), "the frontend typed it");
 }
+
+fn nested(levels: usize) -> serde_json::Value {
+    let text = format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+    serde_json::from_str(&text).expect("a provider reads this input")
+}
+
+/// A line that does not decode must not end the client of the other sessions.
+#[test_case(100 ; "100_levels")]
+#[test_case(122 ; "122_levels")]
+#[test_case(126 ; "126_levels")]
+fn deep_input_costs_only_itself(levels: usize) {
+    let fixture = Fixture::new(true);
+    let (one, other) = (fixture.open(SESSION), fixture.open(OTHER));
+    let start = events().into_iter().find_map(|event| match event {
+        AgentEvent::ToolStart(start) => Some(start),
+        _ => None,
+    });
+    let mut start = start.unwrap();
+    start.raw_input = Some(nested(levels));
+    one.send(AgentEvent::ToolStart(start));
+    other.send(AgentEvent::Nudge);
+    let next = or(other.client.next(), async {
+        smol::Timer::after(HANG_GUARD).await;
+        None
+    });
+    let next = smol::block_on(next);
+    assert!(next.is_some(), "the other session ended with it");
+}

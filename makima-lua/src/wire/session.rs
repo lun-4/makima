@@ -968,6 +968,14 @@ impl SessionReceiver {
         }
     }
 
+    /// As [`Self::pass`], for a line that is only read there.
+    pub(super) fn pass_unread(&mut self, method: &str, line: &str) {
+        if self.started && method == JOURNAL {
+            self.tell_state(StateNews::Unread);
+        }
+        self.pass(line);
+    }
+
     fn tell_state(&self, news: StateNews) {
         self.hand(Passed::State(Box::new(news)));
     }

@@ -203,6 +203,31 @@ impl Message {
     }
 }
 
+/// What a line is about that is no [`Message`] for this end, as when it is nested too deeply to be read.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Outline {
+    pub id: Option<RequestId>,
+    pub method: Option<String>,
+    params: OutlineParams,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OutlineParams {
+    session_id: Option<String>,
+}
+
+impl Outline {
+    pub fn of(line: &str) -> Result<Self, CodecError> {
+        Ok(serde_json::from_str(line)?)
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.params.session_id.as_deref()
+    }
+}
+
 #[derive(Deserialize)]
 struct RawMessage {
     jsonrpc: JsonRpc,
@@ -268,8 +293,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        INVALID_REQUEST, LINE_END, Message, NOT_A_MESSAGE, Notification, RESULT_AND_ERROR, Request,
-        RequestId, Response, RpcError,
+        INVALID_REQUEST, LINE_END, Message, NOT_A_MESSAGE, Notification, Outline, RESULT_AND_ERROR,
+        Request, RequestId, Response, RpcError,
     };
 
     const METHOD: &str = "_makima/test";
@@ -293,6 +318,20 @@ mod tests {
             None,
             RpcError::new(INVALID_REQUEST, METHOD),
         ))
+    }
+
+    #[test]
+    fn a_line_that_is_nested_too_deeply_still_says_what_it_is_about() {
+        const DEPTH: usize = 1000;
+        let deep = format!("{}{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"{METHOD}","params":{{"a":{deep},"session_id":"s"}}}}"#
+        );
+        assert!(Message::decode(&line).is_err());
+        let outline = Outline::of(&line).unwrap();
+        assert_eq!(outline.id, Some(RequestId::Number(7)));
+        assert_eq!(outline.method.as_deref(), Some(METHOD));
+        assert_eq!(outline.session_id(), Some("s"));
     }
 
     #[test_case(request() ; "request_with_a_line_end_in_its_text")]
