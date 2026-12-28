@@ -384,6 +384,7 @@ fn read(records: &[Value]) -> Value {
     })
 }
 
+#[cfg_attr(not(feature = "comparisons"), ignore = "it needs node")]
 #[test]
 fn random_journals_read_as_in_typescript() {
     let journals = journals();
@@ -460,6 +461,7 @@ fn recorded(value: &Value, found: &mut Vec<Value>) {
 }
 
 /// The type that writes journals has every field that the core reads.
+#[cfg_attr(not(feature = "comparisons"), ignore = "it needs recordings")]
 #[test]
 fn records_are_read_as_written() {
     type Written = SessionRecord<Value, Value, Value>;

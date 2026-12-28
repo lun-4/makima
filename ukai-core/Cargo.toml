@@ -20,6 +20,8 @@ serde_json = { workspace = true }
 ukai-protocol = { workspace = true }
 
 [dev-dependencies]
+# Has its tests read what is beside this crate, whenever this one is tested too.
+makima-client = { workspace = true, features = ["comparisons"] }
 makima-storage = { workspace = true }
 proptest = { workspace = true }
 test-case = { workspace = true }

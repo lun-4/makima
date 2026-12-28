@@ -6,6 +6,10 @@ rust-version.workspace = true
 description = "What a client does with one open session, without any I/O"
 license.workspace = true
 
+[features]
+# Tests that compare it with others: they need node, and the recordings of a crate that is not of makima.
+comparisons = []
+
 [dependencies]
 makima-domain = { workspace = true }
 makima-json = { workspace = true }
