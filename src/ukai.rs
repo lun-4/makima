@@ -18,6 +18,9 @@ use crate::cmd::{startup_cwd, subcmd};
 const NAME: &str = "ukai";
 const BELOW_MAKIMA: &str = "makima ukai";
 const ONE_RUN_FLAGS: [&str; 2] = ["--yolo", "--trust"];
+/// Of the flags for sessions, those that count for a command of ukai too.
+const UKAI_FLAGS: [&str; 2] = ["--no-plugins", "--no-jit"];
+const NOT_FOR_UKAI: &str = "ukai does not take these, its threads run without them:";
 const DAEMON_MOVED: &str = "`makima daemon` is gone; run `makima ukai daemon`, and `makima ukai enroll` or `makima ukai revoke` for its other commands";
 
 #[derive(Subcommand)]
@@ -73,9 +76,12 @@ pub fn run_as(arguments: &[OsString]) -> Option<Result<()>> {
 /// Runs a command that came after flags of makima.
 pub fn run(command: Command, cli: &Cli) -> Result<()> {
     match command {
-        Command::Ukai { arguments } => ukai_cli::run(
-            arguments,
-            Program {
+        Command::Ukai { arguments } => {
+            let dropped = dropped_flags(cli);
+            if !dropped.is_empty() {
+                eprintln!("{NOT_FOR_UKAI} {}", dropped.join(", "));
+            }
+            let program = Program {
                 name: BELOW_MAKIMA,
                 config,
                 config_flags: ConfigFlags {
@@ -83,10 +89,18 @@ pub fn run(command: Command, cli: &Cli) -> Result<()> {
                     no_jit: cli.no_jit,
                 },
                 storage_server: cli.storage_server.clone(),
-            },
-        ),
+            };
+            ukai_cli::run(arguments, program)
+        }
         Command::Daemon { .. } => bail!(DAEMON_MOVED),
     }
+}
+
+/// What the user may take for in force in the threads, such as a tool that they do not allow.
+fn dropped_flags(cli: &Cli) -> Vec<String> {
+    let mut dropped = cli.session_flags();
+    dropped.retain(|flag| !UKAI_FLAGS.contains(&flag.as_str()));
+    dropped
 }
 
 fn config(flags: ConfigFlags) -> Result<makima_config::Config> {
@@ -160,6 +174,13 @@ mod tests {
     fn a_session_keeps_what_restricts_it(given: &[&str], expected: &[&str]) {
         let cli = Cli::parse_from(["makima"].iter().chain(given));
         assert_eq!(lasting_args(&cli), expected);
+    }
+
+    #[test_case(&["--disallowed-tools=bash,write", "--yolo", "--model=a/b"], &["--model", "--yolo", "--disallowed-tools"] ; "for_sessions")]
+    #[test_case(&["--no-jit", "--no-plugins", "--storage-server=off"], &[] ; "for_ukai_too")]
+    fn flags_that_ukai_does_not_take_are_named(given: &[&str], expected: &[&str]) {
+        let cli = Cli::parse_from(["makima"].iter().chain(given).chain(&["ukai", "nodes"]));
+        assert_eq!(dropped_flags(&cli), expected);
     }
 
     #[test_case(&["--yolo", "--no-jit"], &["--yolo"] ; "yolo")]
