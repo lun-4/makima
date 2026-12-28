@@ -94,9 +94,23 @@ impl SessionHost {
             }
         });
         closing.await?;
+        self.rest_servers().await;
         Ok(Given {
             is_given: true,
             ..Given::default()
         })
+    }
+
+    /// Some servers can only run once, and the next owner of the session starts its own.
+    async fn rest_servers(&self) {
+        let ctx = self.0.ctx.as_ref();
+        let resting = ctx.and_then(|ctx| ctx.mcp_handle.as_ref()).and_then(|mcp| {
+            // A session that is published after this has them begin again.
+            let runtimes = self.0.runtimes.lock_unpoisoned();
+            runtimes.is_empty().then(|| mcp.rest())
+        });
+        if let Some(resting) = resting {
+            resting.await;
+        }
     }
 }

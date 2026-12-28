@@ -281,9 +281,7 @@ impl SessionHost {
         open: impl FnOnce(&Self) -> Result<OpenedSession, Refusal> + Send + 'static,
     ) -> BoxFuture<'static, Result<OpenedSession, Refusal>> {
         // After a reload, those of the worker before this one are gone by now.
-        if let Some(mcp) = self.0.ctx.as_ref().and_then(|ctx| ctx.mcp_handle.as_ref()) {
-            mcp.send(McpCommand::Begin);
-        }
+        self.begin_servers();
         let (reply, opened) = flume::bounded(1);
         let host = self.clone();
         let mut tasks = self.0.tasks.lock_unpoisoned();
@@ -307,6 +305,12 @@ impl SessionHost {
                 .await
                 .unwrap_or_else(|_| Err(OPEN_PANICKED.into()))
         })
+    }
+
+    fn begin_servers(&self) {
+        if let Some(mcp) = self.0.ctx.as_ref().and_then(|ctx| ctx.mcp_handle.as_ref()) {
+            mcp.send(McpCommand::Begin);
+        }
     }
 
     fn open_blocking(&self, params: OpenParams) -> Result<OpenedSession, Refusal> {
@@ -625,6 +629,8 @@ impl SessionHost {
         self.serve_runtime(&runtime);
         let mut runtimes = self.0.runtimes.lock_unpoisoned();
         runtimes.insert(runtime.id(), runtime);
+        // They may have been told to rest since this session began to open.
+        self.begin_servers();
         Ok(opened)
     }
 

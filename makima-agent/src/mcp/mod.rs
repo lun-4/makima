@@ -511,6 +511,11 @@ pub enum McpCommand {
     Reconnect {
         server: String,
     },
+    /// Stops every server until the next [`Self::Begin`]. {ready} is dropped once they are up again.
+    Rest {
+        ack: flume::Sender<()>,
+        ready: flume::Sender<Infallible>,
+    },
     /// Drain every running transport and stop the loop. The loop sends `()` on `ack` once
     /// every shutdown has finished, so callers can wait with a timeout.
     Shutdown {
@@ -521,7 +526,7 @@ pub enum McpCommand {
 impl McpCommand {
     /// Whoever turns a server on or off wants them to run.
     fn begins(&self) -> bool {
-        !matches!(self, Self::Shutdown { .. })
+        !matches!(self, Self::Shutdown { .. } | Self::Rest { .. })
     }
 }
 
@@ -535,7 +540,8 @@ pub struct McpHandle {
     defer_tools: usize,
     /// Nothing is ever sent on it. `run` drops the sender once the first
     /// connect pass has published, and that disconnect is the signal.
-    ready_rx: flume::Receiver<Infallible>,
+    /// Another one once the servers [rested](Self::rest).
+    ready_rx: Arc<ArcSwap<flume::Receiver<Infallible>>>,
 }
 
 /// One session's view of MCP: the shared handle plus the deferred tools
@@ -813,7 +819,8 @@ impl McpHandle {
     /// before building a request's tool list, or an early prompt ships without
     /// the MCP tools.
     pub async fn ready(&self) {
-        let _ = self.ready_rx.recv_async().await;
+        let ready = self.ready_rx.load_full();
+        let _ = ready.recv_async().await;
     }
 
     pub fn spawn_oauth_for_needs_auth(&self) {
@@ -927,23 +934,36 @@ impl McpHandle {
             })
     }
 
+    /// Whatever is sent from now on comes after it, whether anybody waits or not.
+    pub fn rest(&self) -> impl Future<Output = ()> + Send + use<> {
+        let (ready, ready_rx) = flume::bounded(0);
+        self.ready_rx.store(Arc::new(ready_rx));
+        let (ack, ended) = flume::bounded(1);
+        self.send(McpCommand::Rest { ack, ready });
+        wait_for_end(ended)
+    }
+
     pub async fn shutdown(&self) {
-        let (ack_tx, ack_rx) = flume::bounded(1);
-        self.send(McpCommand::Shutdown { ack: ack_tx });
-        let finished = futures_lite::future::or(
-            async {
-                let _ = ack_rx.recv_async().await;
-                true
-            },
-            async {
-                smol::Timer::after(MCP_SHUTDOWN_TIMEOUT).await;
-                false
-            },
-        )
-        .await;
-        if !finished {
-            warn!("MCP shutdown timed out after {MCP_SHUTDOWN_TIMEOUT:?}");
-        }
+        let (ack, ended) = flume::bounded(1);
+        self.send(McpCommand::Shutdown { ack });
+        wait_for_end(ended).await;
+    }
+}
+
+async fn wait_for_end(ended: flume::Receiver<()>) {
+    let finished = futures_lite::future::or(
+        async {
+            let _ = ended.recv_async().await;
+            true
+        },
+        async {
+            smol::Timer::after(MCP_SHUTDOWN_TIMEOUT).await;
+            false
+        },
+    )
+    .await;
+    if !finished {
+        warn!("MCP shutdown timed out after {MCP_SHUTDOWN_TIMEOUT:?}");
     }
 }
 
@@ -1050,7 +1070,7 @@ fn prepare_with_config(config: McpConfig, commands: Option<CommandRegistry>) -> 
         published: Arc::clone(&published),
         changed: Arc::clone(&inner.changed),
         defer_tools,
-        ready_rx,
+        ready_rx: Arc::new(ArcSwap::from_pointee(ready_rx)),
     };
 
     info!(total = inner.entries.len(), "MCP servers connecting");
@@ -1113,6 +1133,18 @@ async fn run(
             }
             Step::Command(McpCommand::Reconnect { server }) => {
                 handle_reconnect(&mut inner, &published, &connected_tx, &server).await;
+            }
+            Step::Command(McpCommand::Rest { ack, ready: again }) => {
+                has_begun = false;
+                ready = Some(again);
+                for entry in &mut inner.entries {
+                    let old = entry.clear_connection();
+                    if entry.status != McpServerStatus::Disabled && entry.config.is_some() {
+                        entry.status = McpServerStatus::Connecting;
+                    }
+                    shutdown_transport(old).await;
+                }
+                let _ = ack.try_send(());
             }
             Step::Command(McpCommand::Shutdown { ack: tx }) => {
                 ack = Some(tx);
@@ -1607,7 +1639,7 @@ pub mod test_support {
         let (cmd_tx, commands) = flume::unbounded();
         let (ready, ready_rx) = flume::bounded(0);
         session.handle.cmd_tx = cmd_tx;
-        session.handle.ready_rx = ready_rx;
+        session.handle.ready_rx = Arc::new(ArcSwap::from_pointee(ready_rx));
         session.handle.defer_tools = usize::MAX;
         let target = Arc::clone(&session.handle.published);
         let changed = Arc::clone(&session.handle.changed);
@@ -1727,7 +1759,7 @@ pub mod test_support {
                 published,
                 changed: Arc::clone(&inner.changed),
                 defer_tools: 0,
-                ready_rx: flume::bounded(0).1,
+                ready_rx: Arc::new(ArcSwap::from_pointee(flume::bounded(0).1)),
             },
             &[],
         )

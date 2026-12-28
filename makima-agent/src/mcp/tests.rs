@@ -303,7 +303,7 @@ fn setup_with_defer(
         published,
         changed: Arc::default(),
         defer_tools,
-        ready_rx: flume::bounded(0).1,
+        ready_rx: Arc::new(ArcSwap::from_pointee(flume::bounded(0).1)),
     };
     (inner, McpSession::new(handle, &[]))
 }
@@ -730,6 +730,37 @@ fn ready_settles_every_server_status() {
         assert!(failed("unparseable-srv"));
         assert!(failed("unspawnable-srv"));
         assert_eq!(*status("disabled-srv"), McpServerStatus::Disabled);
+    });
+}
+
+#[test]
+fn servers_rest_until_somebody_begins_again() {
+    smol::block_on(async {
+        let mut disabled = stdio_raw(&["unused-disabled-cmd"]);
+        disabled.enabled = false;
+        let config = make_config(vec![
+            ("disabled-srv", disabled),
+            ("unspawnable-srv", stdio_raw(&[MISSING_PROGRAM])),
+        ]);
+        let handle = start_with_config(config).unwrap();
+        handle.ready().await;
+        let is_waiting = |handle: &McpHandle| {
+            let infos = &handle.reader().load().infos;
+            let mut statuses = infos.iter().map(|info| (&*info.name, &info.status));
+            assert!(statuses.any(|it| it == ("disabled-srv", &McpServerStatus::Disabled)));
+            let waits = |info: &McpServerInfo| info.status == McpServerStatus::Connecting;
+            infos.iter().any(waits)
+        };
+        assert!(!is_waiting(&handle));
+
+        handle.rest().await;
+        assert!(is_waiting(&handle));
+        let ready = futures_lite::future::poll_once(handle.ready()).await;
+        assert!(ready.is_none(), "a message would go without the tools");
+
+        handle.send(McpCommand::Begin);
+        handle.ready().await;
+        assert!(!is_waiting(&handle));
     });
 }
 
