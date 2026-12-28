@@ -325,6 +325,7 @@ impl TypedClient {
         self.typed().news.is_empty()
     }
 
+    #[cfg_attr(not(unix), expect(dead_code, reason = "only tests of unix shells use it"))]
     pub(super) async fn next_shell(&self) -> Option<ShellNewsParams> {
         self.until(|typed| typed.shell.pop_front()).await
     }
@@ -451,6 +452,7 @@ impl TypedClient {
 
     /// Runs {command} for the user where {agent} works. What it prints comes
     /// as news under {id}.
+    #[cfg_attr(not(unix), expect(dead_code, reason = "only tests of unix shells use it"))]
     pub(super) fn run_shell(&self, agent: AgentId, id: String, command: String, visible: bool) {
         self.typed().shells.insert(id.clone());
         self.notify::<SHELL_RUN>(&ShellParams {
@@ -462,6 +464,7 @@ impl TypedClient {
         });
     }
 
+    #[cfg_attr(not(unix), expect(dead_code, reason = "only tests of unix shells use it"))]
     pub(super) fn cancel_shell(&self, id: String) {
         let session_id = self.session_id().to_owned();
         self.notify::<SHELL_CANCEL>(&ShellCancel { session_id, id });
