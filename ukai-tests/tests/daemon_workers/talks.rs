@@ -501,6 +501,7 @@ fn plan(scenario: &'static str) -> Talk {
     turn.call("write", &plan);
     talk.next_turn().finish("it is written");
     talk.tui.wait_for_text("Plan complete");
+    talk.tui.wait_for_frame(TOO_EARLY, false);
     talk.compare("written");
     talk
 }

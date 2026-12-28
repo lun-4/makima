@@ -29,7 +29,7 @@ use super::session_layout::SessionLayout;
 use crate::click::{ClickTarget, HitTarget, ScrollOwner, Surface};
 use crate::theme;
 
-const SOON: &str = "one moment...";
+pub const SOON: &str = "one moment...";
 
 pub enum MenuKey {
     /// It was for the menu, which stays.

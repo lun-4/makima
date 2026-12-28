@@ -4,6 +4,7 @@ use crate::app::Notification;
 use crate::app::view::QUESTION_WAITS;
 use crate::components::ToolStatus;
 use crate::components::front::PAUSE_TO_ANSWER;
+use crate::components::session_screen::SOON;
 use makima_agent::CallRef;
 use makima_lua::BarScope;
 use test_case::test_case;
@@ -222,6 +223,23 @@ fn a_plan_waits_below_a_list() {
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(!app.plan_approval_pending, "{}", actions.len());
     assert!(!app.theme_picker.is_open() && app.plan_form.is_visible());
+}
+
+/// The keys do nothing then, so the user has to see why.
+#[test]
+fn what_comes_up_says_that_it_takes_nothing_yet() {
+    let mut plan = test_app();
+    set_root_mode(&mut plan, Mode::Plan);
+    plan.state.plan = PlanState::Drafting("test-plan.md".into());
+    plan.plan_form.on_plan_ready();
+    let mut permission = test_app();
+    permission.ask_user(bash_perm_demand());
+    for mut app in [plan, permission] {
+        let _ = app.follow_asks();
+        assert!(rendered(&mut app).contains(SOON));
+        app.pause();
+        assert!(!rendered(&mut app).contains(SOON));
+    }
 }
 
 /// A letter for the filter of `/history` allowed a command.

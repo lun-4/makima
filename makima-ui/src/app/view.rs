@@ -190,6 +190,7 @@ impl App {
                 .surface(Surface::Plan, layout.bottom, false);
             let hits = self.plan_form.view(frame, layout.bottom, &model);
             self.absorb_hits(hits);
+            self.render_soon(frame, layout.bottom);
         } else if layout.bottom.height > 0 {
             let queue_entries = self.queue.panel_entries();
             self.screen
