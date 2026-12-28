@@ -28,6 +28,9 @@ use crate::{
     },
 };
 
+#[cfg(any(test, feature = "saved"))]
+use crate::saved::Saved;
+
 /// Of `makima_domain::calls::ChildCalls`.
 const MADE_IS_RESULT: &str = "result";
 const SUMMARIZED: &str = "Everything above was summarized for the model.";
@@ -95,6 +98,16 @@ impl Piece {
             }
         }
     }
+}
+
+/// A call as the model made it.
+#[derive(Clone, Copy, Debug)]
+pub struct ModelCall<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub input: &'a Raw,
+    /// Whether it failed, and what the model was told.
+    pub outcome: Option<(bool, &'a str)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -209,6 +222,8 @@ pub(crate) struct Change {
     pub(crate) calls: Vec<String>,
     /// Agents that went back, with how many items are as they were.
     pub(crate) kept: Vec<(String, usize)>,
+    /// Agents that the user, or a turn that never ran, took back to an earlier message.
+    pub(crate) went_back: Vec<String>,
     /// Agents whose turn ended.
     pub(crate) turns: Vec<(String, TurnOutcome)>,
 }
@@ -532,6 +547,9 @@ impl Conversation {
 #[derive(Default)]
 pub(crate) struct Journal {
     has_milestones: bool,
+    /// Only for a holder that [has all of it](Self::keeping_all).
+    #[cfg(any(test, feature = "saved"))]
+    saved: Option<Box<Saved>>,
     compactions: Compactions,
     /// The main agent.
     root: Option<String>,
@@ -580,6 +598,34 @@ pub(crate) struct Journal {
     context_size: u32,
 }
 
+#[cfg(any(test, feature = "saved"))]
+impl Journal {
+    pub(crate) fn keeping_all(self) -> Self {
+        Self {
+            saved: Some(Box::default()),
+            ..self
+        }
+    }
+
+    pub(crate) fn saved(&self) -> Option<&Saved> {
+        self.saved.as_deref()
+    }
+
+    /// Keeps what else is in a record.
+    pub(crate) fn save(&mut self, out: &mut Out, record: Raw) {
+        if let Some(saved) = &mut self.saved {
+            saved.read(out, record);
+        }
+    }
+
+    /// There was a record that nobody could read.
+    pub(crate) fn save_gap(&mut self) {
+        if let Some(saved) = &mut self.saved {
+            saved.has_gap();
+        }
+    }
+}
+
 impl Journal {
     /// `has_milestones` as in [`Screen`](crate::Screen).
     pub(crate) fn new(has_milestones: bool) -> Self {
@@ -589,6 +635,27 @@ impl Journal {
         }
     }
 
+    pub(crate) fn calls_of<'a>(
+        &'a self,
+        agent: &str,
+    ) -> impl Iterator<Item = ModelCall<'a>> + use<'a> {
+        let shown = self.conversation(agent).into_iter();
+        let shown = shown.flat_map(|it| it.shown.iter().rev().map(|place| &it.pieces[*place]));
+        let calls = shown.filter_map(|piece| match piece {
+            Piece::Call(call) => Some(call),
+            _ => None,
+        });
+        calls.map(move |ToolCall { id, name, input }| ModelCall {
+            id,
+            name,
+            input,
+            outcome: self
+                .outcomes
+                .get(id)
+                .map(|it| (it.is_error, it.content.as_str())),
+        })
+    }
+
     /// Before there is any record. What only this client has [comes over](Self::takes_over) later.
     pub(crate) fn anew(&self) -> Self {
         let known = self.conversations.iter().flat_map(|it| it.known.keys());
@@ -596,6 +663,8 @@ impl Journal {
             told_before: known.filter(|_| !self.untold.is_empty()).cloned().collect(),
             untold: self.untold.clone(),
             hidden: self.hidden.clone(),
+            #[cfg(any(test, feature = "saved"))]
+            saved: self.saved.as_deref().map(|saved| Box::new(saved.anew())),
             ..Self::new(self.has_milestones)
         }
     }
@@ -1100,6 +1169,7 @@ impl Journal {
                 note_id,
                 note,
             } => {
+                change.went_back.push(agent.clone());
                 let has_milestones = self.has_milestones;
                 let conversation = self.of(&agent);
                 conversation.failure = None;

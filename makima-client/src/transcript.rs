@@ -20,13 +20,14 @@ const USER: &str = "user";
 const OBSERVATION: &str = "observation";
 const TEXT: &str = "text";
 
+#[derive(Clone)]
 struct Moment {
     before: Option<usize>,
     message: Raw,
 }
 
 /// Of one agent.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Messages {
     moments: Vec<Moment>,
     known: BTreeMap<String, usize>,
@@ -64,7 +65,7 @@ impl Messages {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Transcript {
     root: Option<String>,
     is_root_sure: bool,
@@ -119,9 +120,9 @@ impl Spent {
 }
 
 impl Transcript {
-    /// A record as the daemon reads it out, in their order.
-    pub fn read(&mut self, out: &mut Out, record: &str) {
-        self.take(out, Maybe(from_str(record).ok()));
+    /// A record as the daemon reads it out, in their order. Tells whether it could be read.
+    pub fn read(&mut self, out: &mut Out, record: &str) -> bool {
+        self.take(out, Maybe(from_str(record).ok()))
     }
 
     /// Absent until the session has one of its own.
@@ -136,6 +137,30 @@ impl Transcript {
         });
         let messages = self.root.as_ref().and_then(|root| self.agents.get(root));
         json(&messages.map_or_else(Vec::new, |messages| messages.newest(most)))
+    }
+
+    /// All that the model of an agent gets, the oldest first.
+    #[must_use]
+    pub fn of_agent(&self, agent: &str) -> Vec<&Raw> {
+        let messages = self.agents.get(agent);
+        messages.map_or_else(Vec::new, |messages| messages.newest(usize::MAX))
+    }
+
+    #[must_use]
+    pub fn has_messages(&self) -> bool {
+        self.agents.values().any(|messages| messages.last.is_some())
+    }
+
+    /// The main agent, or whoever spoke first until a record names it.
+    #[must_use]
+    pub fn root(&self) -> Option<&str> {
+        self.root.as_deref()
+    }
+
+    /// Of all agents, if the prices are known.
+    #[must_use]
+    pub fn cost(&self) -> Option<f64> {
+        cost_of(&self.models)
     }
 
     /// Of all agents, in JSON, in the shape of `usage` in `makima.session.read`.
@@ -174,15 +199,18 @@ impl Transcript {
         json(&Usage { total, models })
     }
 
-    fn take(&mut self, out: &mut Out, record: Maybe<Told>) {
+    fn take(&mut self, out: &mut Out, record: Maybe<Told>) -> bool {
         let Maybe(Some(record)) = record else {
-            return out.log(UNREADABLE.to_owned());
+            out.log(UNREADABLE.to_owned());
+            return false;
         };
         match record {
             Told::Group { records } => {
+                let mut are_read = true;
                 for record in records {
-                    self.take(out, record);
+                    are_read &= self.take(out, record);
                 }
+                return are_read;
             }
             Told::Agent { agent } => {
                 if agent.parent.is_none() && !self.is_root_sure {
@@ -247,6 +275,7 @@ impl Transcript {
             }
             Told::Unknown => {}
         }
+        true
     }
 
     /// Until a record names the main agent, it is whoever spoke first.

@@ -188,7 +188,7 @@ record! {
 
 record! {
     /// Of `makima_domain::StoredTokenUsage`, with its model.
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) struct ModelSpent {
         pub(crate) provider: String,
         pub(crate) id: String,

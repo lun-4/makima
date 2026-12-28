@@ -9,6 +9,8 @@ license.workspace = true
 [features]
 # Tests that compare it with others: they need node, and the recordings of a crate that is not of makima.
 comparisons = []
+# For a holder that draws from what is saved itself. The page of ukai does not, and has no code for it.
+saved = []
 
 [dependencies]
 makima-domain = { workspace = true }

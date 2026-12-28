@@ -30,6 +30,8 @@ mod lines;
 mod live;
 mod out;
 mod queue;
+#[cfg(any(test, feature = "saved"))]
+mod saved;
 mod session;
 mod setup;
 mod surfaces;
@@ -40,6 +42,9 @@ mod values;
 pub mod view;
 mod wire;
 mod writers;
+
+#[cfg(any(test, feature = "saved"))]
+pub use self::saved::{Draft, Saved, SavedCall};
 
 #[cfg(test)]
 #[path = "../tests/journal/journals.rs"]
@@ -53,6 +58,7 @@ pub use self::{
     connection::{Call, Connection, Heard, NOT_HERE, Question, notification, refusal_of_unknown},
     drafts::{Chat, Departed, Drafts, NewDraft, Whereabouts},
     field::{Candidate, Writing},
+    journal::ModelCall,
     lines::Lines,
     out::{Effect, FieldNews, Go, Notice, Out, Reply, Why, decode},
     queue::Unsettled,

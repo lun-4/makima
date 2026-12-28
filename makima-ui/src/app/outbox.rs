@@ -1126,7 +1126,7 @@ impl App {
                     self.chats[chat].settle_sent();
                 }
             }
-            FieldNews::ShellLost { .. } => {}
+            FieldNews::ShellLost { .. } | FieldNews::WentBack { .. } => {}
         }
     }
 

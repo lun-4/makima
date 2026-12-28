@@ -87,6 +87,8 @@ pub enum FieldNews {
     },
     /// Nobody will hear more of it.
     ShellLost { id: String },
+    /// The agent goes on from an earlier message, whoever took it there.
+    WentBack { agent: String },
 }
 
 /// Why something did not arrive, or did not stay.

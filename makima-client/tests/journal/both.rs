@@ -16,11 +16,16 @@ use std::{
 
 use makima_agent::{
     ToolOutput,
-    journal::{Head, JournalMessage, JournalPlace, JournalReplica, SessionJournalSnapshot},
+    journal::{
+        Draft as TypedDraft, Head, JournalMessage, JournalPlace, JournalReplica,
+        SessionJournalSnapshot,
+    },
     message_labels::MessageConfigs,
 };
 use makima_domain::id::{AgentId, MakimaId, RANDOM_BYTES, TurnId};
+use makima_json::from_str;
 use makima_providers::{ContentBlock, Message as Typed, Role, TokenUsage};
+use makima_storage::calls::{CallOp, SavedCall};
 use makima_storage::plans::{PLAN_STATE_KEY, PlanSlot};
 use makima_storage::session_state::{StateChange, StoredCallOp};
 use makima_storage::sessions::{
@@ -37,7 +42,7 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::{Config, Conversation, Cursor, Journal, Piece};
-use crate::{out::Out, transcript::Transcript, wire::OutputLines};
+use crate::{out::Out, saved::Draft, values::Raw, wire::OutputLines};
 
 const JOURNALS: usize = 1_000;
 const MOST_STEPS: usize = 40;
@@ -80,7 +85,6 @@ struct Client {
     journal: Journal,
     coming: Option<Journal>,
     cursor: Cursor,
-    transcript: Transcript,
     /// The messages that came with a compaction. They are not shown again.
     kept: BTreeSet<String>,
     /// What the model is told of rewinds. Here these are posts, and there only messages.
@@ -127,9 +131,6 @@ impl Client {
             JournalMessage::Start { after_ord } => {
                 self.cursor.started(*after_ord);
                 self.coming = after_ord.is_none().then(|| self.journal.anew());
-                if after_ord.is_none() {
-                    self.transcript = Transcript::default();
-                }
             }
             JournalMessage::Stored { record, .. } | JournalMessage::Live(record) => {
                 let ord = match news {
@@ -142,7 +143,7 @@ impl Client {
                 let text = record.to_string();
                 let journal = self.coming.as_mut().unwrap_or(&mut self.journal);
                 journal.read(&mut Out::default(), &text);
-                self.transcript.read(&mut Out::default(), &text);
+                journal.save(&mut Out::default(), from_str(&text).unwrap());
             }
             JournalMessage::CaughtUp(head) => {
                 self.cursor.caught_up(head.log_version, head.next_ord);
@@ -265,9 +266,54 @@ fn own_facts(client: &Client) -> Facts {
     fact("title".into(), json!(journal.title()));
     fact("cost".into(), cost(journal.cost()));
     fact("cursor".into(), json!(client.cursor.after()));
-    let usage: Value = serde_json::from_str(&client.transcript.usage()).unwrap();
+    let saved = journal.saved().unwrap();
+    let read = |raw: &Raw| serde_json::from_str::<Value>(raw.text()).unwrap();
+    let transcript = saved.transcript();
+    fact("saved title".into(), json!(saved.title()));
+    fact("saved root".into(), json!(saved.root()));
+    fact("saved folder".into(), json!(saved.cwd()));
+    fact("saved cost".into(), cost(transcript.cost()));
+    fact("content".into(), json!(saved.has_content(PLAN_STATE_KEY)));
+    let plans = saved.plugin(PLAN_STATE_KEY);
+    fact(
+        "plans".into(),
+        json!(plans.map(|it| read(it)["value"].take())),
+    );
+    fact("draft".into(), json!(saved.draft(None).map(draft_of)));
+    let configs = saved.configs().map(|(id, raw)| (id.to_owned(), read(raw)));
+    let configs: BTreeMap<String, Value> = configs.collect();
+    for record in saved.agents() {
+        let record = read(record);
+        let agent = record["id"].as_str().unwrap().to_owned();
+        let messages = transcript.of_agent(&agent).into_iter();
+        let messages: Vec<Typed> = messages
+            .map(|raw| serde_json::from_str(raw.text()).unwrap())
+            .collect();
+        fact(named(&agent, "saved messages"), json!(messages));
+        let draft = saved.draft(Some(&agent)).map(draft_of);
+        fact(named(&agent, "saved draft"), json!(draft));
+        fact(
+            named(&agent, "saved size"),
+            json!(saved.context_size(&agent)),
+        );
+        fact(named(&agent, "saved turn"), json!(saved.last_turn(&agent)));
+        let config = configs.get(&agent).cloned();
+        let config = config.map(|it| serde_json::from_value::<StateChange>(it).unwrap());
+        fact(named(&agent, "saved config"), json!(config));
+        fact(named(&agent, "record"), record);
+    }
+    for id in saved.calls() {
+        let call = saved.call(id).unwrap();
+        let made: Vec<&str> = saved.made_by(id).collect();
+        fact(named(id, "saved calls"), json!(made));
+        let op = |raw: &Raw| serde_json::from_str::<CallOp<ToolOutput>>(raw.text()).unwrap();
+        let ops = [&call.start, &call.end].map(|raw| raw.as_ref().map(op));
+        let output = call.output.as_ref().map(read);
+        fact(named(id, "saved ops"), json!([ops, output]));
+    }
+    let usage: Value = serde_json::from_str(&transcript.usage()).unwrap();
     fact("usage".into(), rounded(usage));
-    let sent: Vec<Typed> = serde_json::from_str(&client.transcript.messages(None)).unwrap();
+    let sent: Vec<Typed> = serde_json::from_str(&transcript.messages(None)).unwrap();
     fact("model messages".into(), json!(sent));
     for conversation in &journal.conversations {
         let agent = &conversation.agent;
@@ -411,6 +457,12 @@ fn typed_facts(client: &mut TypedClient) -> Result<Facts, String> {
     fact("title".into(), json!(title));
     fact("cost".into(), cost(snapshot.usage().cost));
     fact("usage".into(), typed_usage(&snapshot));
+    fact("saved title".into(), json!(title));
+    fact("saved root".into(), json!(root));
+    fact("saved folder".into(), json!(snapshot.cwd()));
+    fact("saved cost".into(), cost(snapshot.usage().cost));
+    fact("content".into(), json!(snapshot.has_content()));
+    fact("draft".into(), json!(snapshot.draft(None).map(typed_draft)));
     fact(
         "cursor".into(),
         json!(client.place.cursor().map(|it| it.after_ord)),
@@ -421,6 +473,7 @@ fn typed_facts(client: &mut TypedClient) -> Result<Facts, String> {
         .scopes
         .get(&None)
         .and_then(|it| it.plugins.get(PLAN_STATE_KEY));
+    fact("plans".into(), json!(plans.and_then(|it| it.value.clone())));
     let plans = plans.and_then(|it| serde_json::from_value::<PlanSlot>(it.value.clone()?).ok());
     let plans = plans.unwrap_or_default();
     let mut outcomes = BTreeMap::new();
@@ -479,11 +532,18 @@ fn typed_facts(client: &mut TypedClient) -> Result<Facts, String> {
         let scope = view.scopes.get(&Some(agent));
         let config = scope.and_then(|it| it.config.as_ref());
         fact(named(agent, "config"), json!(config.map(typed_config)));
+        let whole = config.map(|it| StateChange::Config(it.clone()));
+        fact(named(agent, "saved config"), json!(whole));
+        fact(named(agent, "record"), json!(record));
+        fact(named(agent, "saved messages"), json!(*history.messages));
+        let draft = snapshot.draft(Some(agent)).map(typed_draft);
+        fact(named(agent, "saved draft"), json!(draft));
         let last = scope.and_then(|it| it.last_run());
         let saved = snapshot.seed_meta().context_size;
         let without = if root == Some(agent) { saved } else { 0 };
         let size = last.map_or(without, |(_, it)| it.outcome.context_size);
         fact(named(agent, "context"), json!(size));
+        fact(named(agent, "saved size"), json!(size));
         let ended = last.map(|(turn, it)| {
             let outcome = serde_json::to_value(&it.outcome).unwrap();
             json!([
@@ -497,7 +557,9 @@ fn typed_facts(client: &mut TypedClient) -> Result<Facts, String> {
             let ended = scope.results.iter().map(|(turn, _)| turn);
             scope.admitted.keys().chain(ended)
         });
-        fact(named(agent, "last turn"), json!(turns.max()));
+        let newest = turns.max();
+        fact(named(agent, "last turn"), json!(newest));
+        fact(named(agent, "saved turn"), json!(newest));
         let plan = plans.get(&agent);
         let plan = plan.map(|it| json!([it.written, it.staged_model, it.model_picked]));
         fact(named(agent, "plan"), json!(plan));
@@ -526,6 +588,10 @@ fn typed_facts(client: &mut TypedClient) -> Result<Facts, String> {
         let saved = snapshot.calls.get(&call);
         let made: Vec<&str> = snapshot.calls.children(&call).map(|(id, _)| id).collect();
         fact(named(&call, "made calls"), json!(made));
+        if let Some(saved) = saved {
+            fact(named(&call, "saved calls"), json!(made));
+            fact(named(&call, "saved ops"), typed_ops(saved));
+        }
         let end = saved.and_then(|it| it.end.as_ref());
         if let Some(end) = end.filter(|_| saved.is_some_and(|it| it.start.is_some())) {
             let lines = end.output.as_deref().map_or(0, lines_of);
@@ -547,6 +613,30 @@ fn typed_facts(client: &mut TypedClient) -> Result<Facts, String> {
     }
     fact("jobs".into(), json!(jobs));
     Ok(facts)
+}
+
+fn draft_of(draft: &Draft) -> Value {
+    let pictures = draft.pictures().iter();
+    let pictures = pictures.map(|raw| serde_json::from_str(raw.text()).unwrap());
+    json!([draft.text(), pictures.collect::<Vec<Value>>()])
+}
+
+fn typed_draft(draft: &TypedDraft) -> Value {
+    json!([draft.text(), draft.images()])
+}
+
+fn typed_ops(call: &SavedCall<ToolOutput>) -> Value {
+    let start = call.start.clone().map(CallOp::<ToolOutput>::Opened);
+    let end = call.end.as_ref();
+    let Some(start) = start else {
+        return json!([[null, null], end.and_then(|end| end.output.clone())]);
+    };
+    let end = end.map(|end| {
+        let mut op = json!(end);
+        op["op"] = "ended".into();
+        op
+    });
+    json!([[start, end], null])
 }
 
 fn typed_config(it: &makima_storage::session_state::StoredAgentConfig) -> Value {
@@ -610,7 +700,7 @@ fn differences(own: &Facts, typed: &Facts) -> Differences {
 fn compare(news: &[News]) -> Differences {
     let (mut own, mut typed) = (
         Client {
-            journal: Journal::new(true),
+            journal: Journal::new(true).keeping_all(),
             ..Client::default()
         },
         TypedClient::default(),

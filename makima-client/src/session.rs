@@ -56,7 +56,7 @@ use crate::{
     conversations::{Conversations, Named},
     dialogs::{Asked, Dialogs, Do, Scene},
     items::Items,
-    journal::{Cursor, Journal},
+    journal::{Cursor, Journal, ModelCall},
     live::Lives,
     out::{Effect, FieldNews, Go, Notice, Out, Reply, Why, json, read},
     queue::{Queue, Unsettled, Waits, Way},
@@ -76,6 +76,9 @@ use crate::{
     },
     writers::Writer,
 };
+
+#[cfg(any(test, feature = "saved"))]
+use crate::saved::{RawEntry, Saved};
 
 /// How long a worker may take to show that it is alive after the device woke up.
 const ALIVE_LIMIT: Duration = Duration::from_secs(4);
@@ -315,6 +318,36 @@ pub struct Session {
     /// Requests that somebody outside waits for.
     asked: Vec<QuestionId>,
     told: Told,
+}
+
+#[cfg(any(test, feature = "saved"))]
+impl Session {
+    /// For a holder that wants everything that is [`Saved`]. That is large.
+    #[must_use]
+    pub fn keeping_all(self) -> Self {
+        Self {
+            journal: self.journal.keeping_all(),
+            ..self
+        }
+    }
+
+    /// All that is saved, for a holder that has it [kept](Self::keeping_all). Without the replay that is on
+    /// its way.
+    #[must_use]
+    pub fn saved(&self) -> Option<&Saved> {
+        self.journal.saved()
+    }
+
+    fn keep(&mut self, out: &mut Out, params: &Raw) {
+        let journal = self.coming.as_mut().unwrap_or(&mut self.journal);
+        if journal.saved().is_none() {
+            return;
+        }
+        match read(out, JOURNAL, params) {
+            Some(RawEntry { record }) => journal.save(out, record),
+            None => journal.save_gap(),
+        }
+    }
 }
 
 impl Session {
@@ -810,6 +843,11 @@ impl Session {
         self.lives.ready();
     }
 
+    /// Each call that the model of this agent made, the newest first.
+    pub fn calls_of<'a>(&'a self, agent: &str) -> impl Iterator<Item = ModelCall<'a>> + use<'a> {
+        self.journal.calls_of(agent)
+    }
+
     fn ask_history(&mut self, turn: &mut Turn<'_>) {
         let limit = MOST_RECALLED;
         let call = Call::new(STATE_GET, &HistoryOf::InputHistory { limit });
@@ -893,6 +931,10 @@ impl Session {
         params: &Raw,
     ) {
         let out = &mut *turn.out;
+        #[cfg(any(test, feature = "saved"))]
+        if method == JOURNAL {
+            self.keep(out, params);
+        }
         match method {
             JOURNAL_START => {
                 if let Some(ReplayStart { after_ord }) = read(out, method, params) {
@@ -915,6 +957,12 @@ impl Session {
                     return;
                 }
                 let change = self.journal.apply(out, record);
+                if self.has_fields {
+                    for agent in &change.went_back {
+                        let agent = agent.clone();
+                        out.field_news(FieldNews::WentBack { agent });
+                    }
+                }
                 self.lives.recorded(&change);
                 self.calls.recorded(&change);
                 self.calls.forget_drawn(&self.journal, &change);
@@ -2641,6 +2689,12 @@ mod tests {
             assert!(self.session.is_ready());
         }
 
+        fn hears(&mut self, method: &str, params: &Value) {
+            let line = json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string();
+            let mut composer = Composer::new(iter::empty());
+            self.does(|session, turn| session.hear(turn, &mut composer, line.as_bytes()));
+        }
+
         fn lines(&mut self) -> Vec<Value> {
             let lines = self
                 .out
@@ -2659,6 +2713,59 @@ mod tests {
             lines.retain(|line| line["method"] == method);
             lines.iter_mut().map(|line| line["params"].take()).collect()
         }
+    }
+
+    fn titled(title: &str) -> Value {
+        json!({ "live": true, "record": { "t": "title", "title": title } })
+    }
+
+    /// Whoever draws from it or gives it to plugins would find an empty session.
+    #[test]
+    fn what_is_saved_stays_until_a_replay_is_complete() {
+        let mut holder = Holder::new(Word::Session);
+        holder.session = holder.session.keeping_all();
+        holder.connect();
+        let title = |holder: &Holder| holder.session.saved().unwrap().title().map(str::to_owned);
+        holder.hears(JOURNAL, &titled(TITLE));
+        holder.hears(JOURNAL_START, &json!({}));
+        assert_eq!(title(&holder).as_deref(), Some(TITLE));
+        let version = holder.session.saved().unwrap().version();
+        holder.session.catches_up();
+        assert_eq!(title(&holder), None);
+        assert_ne!(holder.session.saved().unwrap().version(), version);
+    }
+
+    #[test_case(&json!({ "live": true }) ; "without_a_record")]
+    #[test_case(&json!({ "live": true, "record": { "t": "from_the_future" } }) ; "of_an_unknown_kind")]
+    fn a_record_that_is_lost_is_known_until_all_came_again(entry: &Value) {
+        let mut holder = Holder::new(Word::Session);
+        holder.session = holder.session.keeping_all();
+        holder.connect();
+        let is_unread = |holder: &Holder| holder.session.saved().unwrap().is_unread();
+        holder.hears(JOURNAL, entry);
+        assert!(is_unread(&holder));
+        holder.hears(JOURNAL_START, &json!({ "after_ord": 1 }));
+        holder.session.catches_up();
+        assert!(is_unread(&holder), "only what is new came");
+        holder.hears(JOURNAL_START, &json!({}));
+        holder.session.catches_up();
+        assert!(!is_unread(&holder));
+    }
+
+    /// No event tells of a rewind, and another client may have made it.
+    #[test]
+    fn a_holder_with_fields_hears_who_went_back() {
+        const AGENT: &str = "agent";
+        let mut holder = Holder::new(Word::Session);
+        holder.session = holder.session.without_fields();
+        holder.connect();
+        let fork = json!({ "t": "fork", "agent": AGENT, "target": null, "note_id": "n" });
+        holder.hears(JOURNAL, &json!({ "live": true, "record": fork }));
+        let agent = AGENT.to_owned();
+        assert_eq!(
+            holder.out.take_field_news(),
+            [FieldNews::WentBack { agent }]
+        );
     }
 
     /// Else an agent goes on by itself before the holder can say it.
