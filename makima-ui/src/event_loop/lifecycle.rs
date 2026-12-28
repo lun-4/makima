@@ -514,6 +514,7 @@ impl EventLoop<'_> {
             &mut self.focused,
             next,
         );
+        self.sync_front();
     }
 
     /// Focuses a session that a tab has, or opens a stored one: in place when

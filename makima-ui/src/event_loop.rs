@@ -18,7 +18,7 @@ use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
 use crate::app::outbox::{ForLoop, Room};
-use crate::app::{App, Msg, Notice, OtherToast, QuestionId};
+use crate::app::{App, Msg, Notice, OtherToast};
 use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::{Action, ExitRequest};
@@ -226,9 +226,6 @@ pub(crate) struct EventLoop<'t> {
     focused: usize,
     session_picker: bool,
     last_focused: Option<MakimaId>,
-    /// The session and the question in it that had the keys in the last frame,
-    /// and since when. `None` also after an ignored Enter, until the next frame.
-    drawn_question: Option<((MakimaId, QuestionId), Instant)>,
     terminal_focused: bool,
     notifier: Option<terminal::TerminalNotifier>,
     own: OwnWorker,
@@ -346,7 +343,6 @@ impl<'t> EventLoop<'t> {
             focused: 0,
             session_picker: false,
             last_focused: None,
-            drawn_question: None,
             terminal_focused: false,
             notifier,
             own,
@@ -610,7 +606,6 @@ impl<'t> EventLoop<'t> {
             color_compat::downgrade_if_needed(f.buffer_mut());
         })?;
         self.sessions[self.focused].app.run_errands();
-        self.note_drawn_question();
         Ok(())
     }
 
@@ -739,6 +734,7 @@ impl<'t> EventLoop<'t> {
     /// still drain their floats, or a plugin writing to a window nobody is
     /// looking at would lose the output.
     fn tick(&mut self) -> Dirty {
+        self.sync_front();
         let mut dirty = Dirty::NO;
         let now = Instant::now();
         let mut login_actions: Vec<(usize, Vec<Action>)> = Vec::new();

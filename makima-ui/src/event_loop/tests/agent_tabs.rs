@@ -22,7 +22,6 @@ use super::windows::click;
 use super::*;
 use crate::app::App;
 use crate::components::key;
-use crate::event_loop::input::ENTER_PAUSE;
 use crate::input::InputReader;
 
 const PROMPTS: [&str; 2] = ["delete the first?", "delete the second?"];
@@ -30,8 +29,6 @@ const ANSWER: &str = "Go ahead";
 const OTHER_ANSWER: &str = "Leave it";
 const SUBMIT_KEY: &str = "Enter";
 const SUBMIT_LABEL: &str = "submit";
-/// Longer than any test, so that a moment this far ahead stays in the future.
-const STOPPED: Duration = Duration::from_secs(3600);
 const QUESTION: &str = "question";
 const BATCH: &str = "batch";
 const SCRIPT: &str = "code_execution";
@@ -319,7 +316,7 @@ fn a_question_held_back_by_typing_is_announced_from_the_background() {
             let _question = ask(event_loop);
             assert_eq!(status(event_loop, 0), STATUS_IDLE);
 
-            event_loop.sessions[0].app.forget_last_input();
+            event_loop.sessions[0].app.pause();
             let _ = event_loop.tick();
 
             assert_eq!(status(event_loop, 0), STATUS_NEEDS_INPUT);
@@ -411,23 +408,12 @@ fn ask_in(event_loop: &mut EventLoop<'_>, tab: usize) -> PluginWindow {
     open_window(event_loop, tab, config)
 }
 
-/// Draws a frame, from which on no time passes, however slow the machine is.
-fn draw_and_stop_the_clock(event_loop: &mut EventLoop<'_>) {
-    event_loop.paint().unwrap();
-    event_loop.drawn_question.as_mut().unwrap().1 = Instant::now() + STOPPED;
-}
-
-/// As if the last frame was drawn long enough ago for an Enter.
-fn let_the_pause_pass(event_loop: &mut EventLoop<'_>) {
-    if let Some((_, since)) = &mut event_loop.drawn_question {
-        *since = Instant::now() - ENTER_PAUSE;
-    }
-}
-
-/// Until an Enter answers what is on screen.
+/// Until what is on screen takes answers, unless the user writes.
 pub(super) fn read_the_screen(event_loop: &mut EventLoop<'_>) {
+    event_loop.sync_front();
     event_loop.paint().unwrap();
-    let_the_pause_pass(event_loop);
+    let focused = event_loop.focused;
+    event_loop.sessions[focused].app.read_asks();
 }
 
 fn ask_behind_another_tab(event_loop: &mut EventLoop<'_>) -> PluginWindow {
@@ -470,6 +456,7 @@ fn pick_a_subagent_in_the_task_list(event_loop: &mut EventLoop<'_>) -> PluginWin
     let question = ask(event_loop);
     press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
     assert!(!event_loop.sessions[0].app.is_main_chat());
+    event_loop.sessions[0].app.stop_writing();
     question
 }
 
@@ -488,8 +475,7 @@ fn ask_while_the_user_types(event_loop: &mut EventLoop<'_>) -> PluginWindow {
     keep_typing(event_loop);
     let question = ask_while_idle(event_loop);
     read_the_screen(event_loop);
-    event_loop.sessions[0].app.forget_last_input();
-    let _ = event_loop.tick();
+    event_loop.sessions[0].app.stop_writing();
     question
 }
 
@@ -550,14 +536,10 @@ fn only_an_enter_after_the_pause_answers(event_loop: &mut EventLoop<'_>, questio
     press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
     assert!(question.keys().is_empty(), "before the first frame");
 
-    draw_and_stop_the_clock(event_loop);
+    event_loop.paint().unwrap();
     press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
     assert!(question.keys().is_empty(), "right after the first frame");
     assert!(event_loop.sessions[0].app.question_active());
-
-    let_the_pause_pass(event_loop);
-    press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(question.keys().is_empty(), "a repeated Enter");
 
     read_the_screen(event_loop);
     for _ in 0..2 {
@@ -602,9 +584,7 @@ fn a_second_enter_in_a_list_above_a_question_does_not_answer() {
         |event_loop, _, _| {
             press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
             turn_until(event_loop, |event_loop| lists_sessions(event_loop, 0));
-            event_loop.sessions[0].app.forget_last_input();
             let question = ask_while_idle(event_loop);
-            assert!(!event_loop.sessions[0].app.question_active());
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
             turn_until(event_loop, |event_loop| {
                 !lists_sessions(event_loop, 0) && event_loop.sessions[0].app.question_active()
@@ -648,9 +628,9 @@ fn an_enter_answers_right_after_a_change_of_the_chat(change: fn(&mut EventLoop<'
     );
 }
 
-/// As if the user went on typing in the first tab, for as long as the test runs.
+/// The user goes on typing in the first tab.
 fn keep_typing(event_loop: &mut EventLoop<'_>) {
-    event_loop.sessions[0].app.last_input = Some(Instant::now() + STOPPED);
+    event_loop.sessions[0].app.keep_writing();
 }
 
 /// Opens the session list over a question that waits for the user to stop
@@ -685,8 +665,7 @@ fn a_held_question_does_not_take_the_keys_of_a_closed_session_list() {
             assert!(question.keys().is_empty());
             assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), "no");
 
-            event_loop.sessions[0].app.forget_last_input();
-            let _ = event_loop.tick();
+            event_loop.sessions[0].app.pause();
             press(event_loop, KeyCode::Down, KeyModifiers::NONE);
             assert_eq!(question.keys(), ["down"], "the pause gave it the keys");
         },
@@ -713,11 +692,12 @@ fn a_held_question_gets_no_enter_after_a_round_trip_through_the_session_list() {
     );
 }
 
+/// asks-10: the user may have meant it for the other tab.
 #[test_case(KeyCode::Down, KeyModifiers::NONE, "down" ; "arrow")]
 #[test_case(KeyCode::Char('2'), KeyModifiers::NONE, "2" ; "number")]
 #[test_case(KeyCode::Esc, KeyModifiers::NONE, "esc" ; "escape")]
 #[test_case(KeyCode::Enter, KeyModifiers::SHIFT, "shift+enter" ; "newline")]
-fn other_keys_reach_a_question_right_after_a_switch(
+fn keys_reach_a_question_a_moment_after_a_switch(
     code: KeyCode,
     modifiers: KeyModifiers,
     key: &str,
@@ -728,7 +708,10 @@ fn other_keys_reach_a_question_right_after_a_switch(
         |_| {},
         |event_loop, _, _| {
             let question = switch_to_its_tab(event_loop);
-            draw_and_stop_the_clock(event_loop);
+            event_loop.paint().unwrap();
+            press(event_loop, code, modifiers);
+            assert!(question.keys().is_empty());
+            event_loop.sessions[0].app.pause();
             press(event_loop, code, modifiers);
             assert_eq!(question.keys(), [key]);
         },
@@ -736,14 +719,14 @@ fn other_keys_reach_a_question_right_after_a_switch(
 }
 
 #[test]
-fn a_click_answers_a_question_right_after_a_switch() {
+fn a_click_answers_a_question_after_a_switch() {
     with_tabs(
         2,
         &[],
         |_| {},
         |event_loop, _, _| {
             let question = switch_to_its_tab(event_loop);
-            draw_and_stop_the_clock(event_loop);
+            read_the_screen(event_loop);
             let screen = draw_sized(&mut event_loop.sessions[0].app, SCREEN.0, SCREEN.1);
             let (x, y) = (0..SCREEN.1)
                 .find_map(|y| {
@@ -793,7 +776,7 @@ fn each_question_of_the_tool_takes_an_enter_after_its_own_pause() {
                 press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
                 assert!(shows(&mut event_loop.sessions[0].app, prompt), "{prompt}");
 
-                draw_and_stop_the_clock(event_loop);
+                event_loop.paint().unwrap();
                 press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
                 assert!(shows(&mut event_loop.sessions[0].app, prompt), "{prompt}");
 
@@ -806,7 +789,7 @@ fn each_question_of_the_tool_takes_an_enter_after_its_own_pause() {
 }
 
 #[test]
-fn a_permission_prompt_takes_its_keys_right_after_a_switch() {
+fn a_permission_prompt_takes_its_keys_a_moment_after_a_switch() {
     with_tabs(
         2,
         &[],
@@ -824,6 +807,7 @@ fn a_permission_prompt_takes_its_keys_right_after_a_switch() {
 
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
             assert!(event_loop.sessions[0].app.permission_active());
+            read_the_screen(event_loop);
             press(event_loop, KeyCode::Char('y'), KeyModifiers::NONE);
             assert!(!event_loop.sessions[0].app.permission_active());
         },
@@ -858,8 +842,8 @@ fn a_second_enter_in_the_session_list_does_not_answer() {
             turn_until(event_loop, |event_loop| event_loop.focused == 0);
 
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
-            press(event_loop, KeyCode::Down, KeyModifiers::NONE);
             read_the_screen(event_loop);
+            press(event_loop, KeyCode::Down, KeyModifiers::NONE);
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
 
             serve_until(event_loop, actions, |_| !answered.is_empty());

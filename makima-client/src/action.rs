@@ -60,6 +60,11 @@ pub enum SessionAction {
     StopAsker {
         ask: String,
     },
+    /// What the agents ask waits until the next message, so that the user can write first. The screen hides
+    /// it meanwhile.
+    PutOff,
+    /// The user wants to answer what they put off.
+    TakeUp,
     /// Let the call that runs go on in the background.
     Background,
     DeleteQueued {

@@ -183,7 +183,7 @@ fn confirmed_local_builtin_leaves_pending_images_in_the_input() {
 }
 
 #[test_case(
-    |app: &mut App| { set_root_mode(app, Mode::Plan); app.state.plan = PlanState::Drafting("test-plan.md".into()); app.plan_form.on_plan_ready(); },
+    |app: &mut App| { set_root_mode(app, Mode::Plan); app.state.plan = PlanState::Drafting("test-plan.md".into()); app.plan_form.on_plan_ready(); app.read_asks(); },
     ""
     ; "consumed_by_plan_form"
 )]

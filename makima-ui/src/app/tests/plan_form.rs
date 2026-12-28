@@ -119,7 +119,6 @@ fn a_repeated_plan_submit_leaves_the_form_open(between: fn(&mut App, &Path), ope
     app.sync_focused_plan_form();
     assert_eq!(app.plan_form.is_visible(), open_between);
 
-    app.last_input = None;
     submit_plan_file(&mut app);
     app.sync_focused_plan_form();
     assert!(app.plan_form.is_visible());
@@ -174,14 +173,13 @@ fn a_repeated_plan_submit_waits_until_the_user_stops_typing() {
     app.sync_focused_plan_form();
     type_text(&mut app, TYPED[1]);
     let _ = app.tick();
-    assert!(!app.plan_form.is_visible());
+    assert!(!app.plan_form_active());
     assert!(!app.plan_form.parallel());
     assert_eq!(app.input_box.buffer.value(), TYPED.concat());
     assert!(app.cadence().frame().is_some(), "wakes up to open the form");
 
-    app.last_input = Some(Instant::now() - IDLE_AGE);
-    assert_eq!(app.tick(), Dirty::YES);
-    assert!(app.plan_form.is_visible());
+    app.pause();
+    assert!(app.plan_form_active());
 }
 
 #[test]
@@ -237,6 +235,7 @@ fn submit_to_worker(app: &mut App, submission: Vec<Action>) {
     let session = app.queue.session().unwrap();
     let read = smol::block_on(session.carry(session.calls().read_plan(agent, true)));
     app.show_submitted_plan(agent, read);
+    app.read_asks();
 }
 
 /// Submits the root's plan, which the worker reads as {read}.
@@ -874,11 +873,12 @@ fn open_session_model_picker_keeps_keys_when_plan_form_appears() {
     assert!(app.plan_form.is_visible());
 }
 
+/// What came up by itself does not take the keys of a list, and the help is above the list.
 #[test_case(BlockingSurface::Permission ; "permission")]
 #[test_case(BlockingSurface::Question ; "question")]
 #[test_case(BlockingSurface::Help ; "help")]
 #[test_case(BlockingSurface::Float ; "float")]
-fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
+fn plan_picker_yields_only_to_the_help(surface: BlockingSurface) {
     const MODEL: &str = "zai/glm-5";
     let (_tmp, mut app, _target) = model_options_app(false, true);
     assert_ne!(app.root_config().model.id, model_id(MODEL));
@@ -891,14 +891,9 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
     assert_eq!(app.model_picker.highlighted_model(), Some(&model_id(MODEL)));
     let (event_tx, event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    let forwards_to_float = matches!(surface, BlockingSurface::Question | BlockingSurface::Float);
     match surface {
         BlockingSurface::Permission => {
-            app.permission_prompt.open(
-                makima_config::ToolKey::native("bash"),
-                vec!["execute".into()],
-            );
-            app.active_input = Some(InputKind::Permission);
+            open_permission(&mut app, PERM_TOOL);
         }
         BlockingSurface::Help => app.help_modal.toggle(),
         BlockingSurface::Question | BlockingSurface::Float => {
@@ -907,33 +902,28 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
                 needs_input: question,
                 ..makima_lua::FloatConfig::default()
             };
-            app.screen.floats.open(
-                Arc::new(makima_agent::SharedBuf::new()),
-                config,
-                true,
-                event_tx,
-                cmd_rx,
-            );
-            if question {
-                app.active_input = Some(InputKind::Question);
-            }
+            let buf = Arc::new(makima_agent::SharedBuf::new());
+            app.handle_open_win(buf, config, true, event_tx, cmd_rx);
+            app.read_asks();
         }
     }
     let contexts = app.active_keybind_contexts();
-    assert!(!contexts.contains(&KeybindContext::ModelPicker));
+    let is_help = matches!(surface, BlockingSurface::Help);
+    assert_eq!(contexts.contains(&KeybindContext::ModelPicker), !is_help);
     assert!(!contexts.contains(&KeybindContext::FormInput));
-    assert!(app.update(Msg::Key(key(KeyCode::Char('x')))).is_empty());
-    app.route_paste("no-such-model");
-    assert!(app.model_picker.is_open());
-    assert!(app.plan_form.implementation_selection().is_empty());
-    if forwards_to_float {
-        assert!(event_rx.try_recv().is_ok());
+    if is_help {
+        assert!(app.update(Msg::Key(key(KeyCode::Char('x')))).is_empty());
+        app.route_paste("no-such-model");
+        assert!(app.model_picker.is_open());
+        assert!(app.plan_form.implementation_selection().is_empty());
+        app.help_modal.close();
     }
-    app.help_modal.close();
-    app.permission_prompt.close();
-    app.screen.floats.close_all();
-    app.active_input = None;
     app.press_enter();
+    assert!(
+        !event_rx
+            .try_iter()
+            .any(|event| matches!(event, makima_lua::WinEvent::Key { .. }))
+    );
     assert_eq!(
         app.plan_form.implementation_selection(),
         &model_selection(Some(MODEL), None, None)
@@ -1817,11 +1807,7 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
 #[test]
 fn ctrl_c_denies_permission_prompt() {
     let mut app = test_app();
-    app.permission_prompt.open(
-        makima_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-    );
-    app.active_input = Some(InputKind::Permission);
+    open_permission(&mut app, PERM_TOOL);
     assert!(app.permission_prompt.is_open());
 
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
@@ -1843,14 +1829,13 @@ fn attention_float_marks_app_as_awaiting_input_until_close() {
     let (event_tx, _event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
 
-    let active = app.handle_open_win(buf, config, true, event_tx, cmd_rx);
-    assert!(active, "an idle input demand activates immediately");
+    app.handle_open_win(buf, config, true, event_tx, cmd_rx);
     assert!(app.question_active());
     assert!(app.awaiting_input());
 
     cmd_tx.send(makima_lua::WinCommand::Close).unwrap();
     let _ = app.screen.floats.tick();
-    app.reconcile_active();
+    let _ = app.follow_asks();
     assert!(!app.awaiting_input());
 }
 
@@ -1974,7 +1959,7 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
     open_split_window(&mut app, makima_lua::Split::Above);
     app.permission_prompt
         .open(makima_config::ToolKey::native("bash"), vec!["ls".into()]);
-    app.active_input = Some(InputKind::Permission);
+    app.read_asks();
 
     let (_msg, _bottom, _status, _input, splits) = app.layout_geometry(TEST_AREA);
     assert!(
@@ -2186,7 +2171,6 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                         }
                         app.input_box.set_input("shared draft\nsecond line".into());
                         with_image(&mut app);
-                        app.last_input = None;
                         match surface {
                             RenderSurface::Draft => {}
                             RenderSurface::Panel => {
@@ -2205,23 +2189,20 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                                 );
                             }
                             RenderSurface::Permission => {
-                                let mut demand = bash_perm_demand();
                                 let asker = app.chats[app.active_chat].agent_id.unwrap();
-                                demand.perm.as_mut().unwrap().ask =
-                                    shown_key(&AnswerRouter::default().register(asker));
-                                assert!(!app.begin_input_demand(demand));
+                                let demand = permission_of(asker, PERM_SCOPE.into());
+                                ask_and_read(&mut app, demand);
                                 assert!(app.permission_active());
                             }
                             RenderSurface::Question => {
-                                let (active, _events, _commands) =
-                                    open_question_win(&mut app, true);
-                                assert!(active);
+                                let _window = open_question_win(&mut app, true);
                                 assert!(app.question_active());
                             }
                             RenderSurface::Plan => {
                                 set_root_mode(&mut app, Mode::Plan);
                                 app.state.plan = PlanState::Drafting("matrix-plan.md".into());
                                 app.plan_form.on_plan_ready();
+                                app.read_asks();
                                 assert!(app.plan_form_active());
                             }
                         }

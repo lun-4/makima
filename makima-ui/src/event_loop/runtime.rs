@@ -249,7 +249,7 @@ impl SessionRuntime {
     /// on: this client leaves with the run, or a plugin's window waits for the
     /// user.
     pub(super) fn sync_hold(&mut self) {
-        let held = self.app.exit_on_done || self.app.question_window_active();
+        let held = self.app.exit_on_done || self.app.asks_in_window();
         if mem::replace(&mut self.held, held) != held {
             self.handles.events.hold(held);
         }
@@ -302,7 +302,7 @@ pub(super) fn tick_session(app: &mut App, focused: bool, now: Instant) -> (Dirty
         dirty |= app.tick_at(now);
     } else {
         dirty |= app.screen.floats.tick();
-        dirty |= app.promote_deferred_if_ready();
+        dirty |= app.follow_asks();
         dirty |= app.tick_edge_scroll();
         dirty |= app.tick_error_expiry();
         dirty |= app.poll_image_paste();

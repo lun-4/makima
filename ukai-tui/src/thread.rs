@@ -1,6 +1,7 @@
 //! A thread on screen. The core follows it and decides everything in it; this draws its views, and
 //! says what keys and clicks mean. What there is to do outside of here comes out as a [`Want`].
 
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::{Value, json};
 use ukai_core_host::view::{
     Agent, Answers, Ask, Draft, Field, MOMENT, SessionLink, SessionPart, Setup, Status, Waiting,
@@ -27,6 +28,7 @@ use ukai_core_host::{ComposeAction, PermissionChoice, SessionAction};
 use makima_ui::animation::{SPINNER_FRAME, animation_elapsed_ms, spinner_str};
 use makima_ui::click::{ClickTarget, ScrollOwner, Surface};
 use makima_ui::components::bar;
+use makima_ui::components::front::{Front, Kind, OnTop, PAUSE_TO_ANSWER};
 use makima_ui::components::hint_line;
 use makima_ui::components::input::{InputAction, InputBox, Placeholder};
 use makima_ui::components::keybindings::{KEYBINDS, ResolvedLabel, key, key_display};
@@ -69,8 +71,6 @@ const BACK_HINT: &str = "threads";
 const NOT_CONNECTED: &str = "not connected for";
 const GOES_ON: &str = "Goes on by itself.";
 const OPENING: &str = "opening...";
-const SOON: &str = "one moment...";
-const PAUSE_TO_ANSWER: &str = " The agent waits for you. Pause, and you can answer.";
 const TRY_AGAIN: &[(&str, &str)] = &[("Enter", "try again"), ("Esc", "stop the turn")];
 const DEFERRED: &str = " answer what the agent asks";
 const FAILED_ROWS: u16 = 6;
@@ -131,11 +131,9 @@ pub(super) enum Want {
     Appear,
 }
 
-/// What has the keys, the wheel and what is pasted. The later ones are drawn below the earlier ones,
-/// but for a permission, which goes before the windows of plugins as in the sessions of makima.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Front {
-    Menu,
+/// What a session of makima has not, or not in the same way. The later ones are drawn below the earlier ones.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Over {
     Themes,
     Search,
     /// Any but a plan.
@@ -143,11 +141,6 @@ enum Front {
     List,
     Tasks,
     Picker,
-    /// A permission or a question. Of the windows, only one that stands free goes before a question.
-    Ask,
-    Window,
-    Plan,
-    Field,
 }
 
 /// Tells what lies above a session from what lay there before.
@@ -198,9 +191,6 @@ pub(super) struct Open {
     answers: Answers,
     /// The user writes first.
     is_deferred: bool,
-    /// The last Enter that came too early for an answer, or when what was above the ask went. A
-    /// terminal does not tell a held key from a new press.
-    early_enter: Option<Instant>,
     /// When Esc was pressed last, or something closed that it could be for.
     escaped: Option<Instant>,
     status: Status,
@@ -313,7 +303,6 @@ impl Open {
             asking: None,
             answers: Answers::default(),
             is_deferred: false,
-            early_enter: None,
             escaped: None,
             status: Status::default(),
             waiting: Waiting::default(),
@@ -345,7 +334,7 @@ impl Open {
     }
 
     pub(super) fn take_wants(&mut self) -> Vec<Want> {
-        std::mem::take(&mut self.wants)
+        mem::take(&mut self.wants)
     }
 
     pub(super) fn is_read_only(&self) -> bool {
@@ -418,7 +407,7 @@ impl Open {
                 let is_same = asks.first() == self.asks.first();
                 if !is_same {
                     self.asking = asks.first().map(asking);
-                    self.is_deferred &= !asks.is_empty();
+                    self.is_deferred = false;
                 }
                 self.asks = asks;
             }
@@ -479,7 +468,7 @@ impl Open {
                 self.open_menu(&action, anchor, true);
             }
             None => {
-                if std::mem::take(&mut self.is_plugins_menu) {
+                if mem::take(&mut self.is_plugins_menu) {
                     self.screen.menu.close();
                 }
                 self.list.take_if(|list| list.is_plugins);
@@ -853,7 +842,7 @@ impl Open {
         let was_covered = self.is_ask_covered();
         act(self);
         if was_covered && !self.is_ask_covered() {
-            self.pause_enter();
+            self.screen.pause_enter();
         }
     }
 
@@ -867,64 +856,67 @@ impl Open {
         self.escaped = at;
     }
 
-    /// From now on an Enter answers only after a moment.
     pub(super) fn pause_enter(&mut self) {
-        self.early_enter = Some(Instant::now());
+        self.screen.pause_enter();
     }
 
     #[cfg(test)]
     pub(super) fn early_enter(&self) -> Option<Instant> {
-        self.early_enter
+        self.screen.early_enter
     }
 
     #[cfg(test)]
     pub(super) fn set_early_enter(&mut self, at: Option<Instant>) {
-        self.early_enter = at;
+        self.screen.early_enter = at;
     }
 
-    /// Asks and the plan count once they take answers. Until then the keys go where they would have
-    /// gone.
-    fn front(&self) -> Front {
-        if let Some(above) = self.above_all() {
-            return above;
-        }
-        let takes = self.answers == Answers::Taken;
-        if takes && self.asking.is_some() && !self.is_deferred && !self.is_ask_covered() {
-            Front::Ask
-        } else if self.screen.floats.is_focused() {
-            Front::Window
-        } else if takes && self.has_plan() {
-            Front::Plan
-        } else {
-            Front::Field
+    fn on_top(&self) -> OnTop<Over> {
+        let asking = self.asking.as_ref().filter(|_| !self.is_deferred);
+        let floats = &self.screen.floats;
+        OnTop {
+            menu: self.screen.menu.is_open(),
+            above: self.over(),
+            ask: asking.map(|asking| match asking {
+                Asking::Permission { .. } => Kind::Permission,
+                Asking::Question(_) | Asking::Other(_) => Kind::Question,
+            }),
+            popup: floats.popup_focused(),
+            window: floats.is_focused(),
+            plan: self.has_plan(),
+            takes_answers: self.answers == Answers::Taken,
         }
     }
 
-    /// What is above everything else, windows of plugins too.
-    fn above_all(&self) -> Option<Front> {
+    fn front(&self) -> Front<Over> {
+        self.on_top().front()
+    }
+
+    /// What is above everything else but a menu, windows of plugins too.
+    fn over(&self) -> Option<Over> {
         let is_open = [
-            (self.screen.menu.is_open(), Front::Menu),
-            (self.theme_picker.is_open(), Front::Themes),
-            (self.screen.search.is_open(), Front::Search),
-            (self.dialog.is_some() && !self.has_plan(), Front::Dialog),
-            (self.list.is_some(), Front::List),
-            (self.tasks.is_some(), Front::Tasks),
-            (!self.surfaces.pickers.is_empty(), Front::Picker),
+            (self.theme_picker.is_open(), Over::Themes),
+            (self.screen.search.is_open(), Over::Search),
+            (self.dialog.is_some() && !self.has_plan(), Over::Dialog),
+            (self.list.is_some(), Over::List),
+            (self.tasks.is_some(), Over::Tasks),
+            (!self.surfaces.pickers.is_empty(), Over::Picker),
         ];
         let mut is_open = is_open.into_iter();
-        is_open.find_map(|(is_open, front)| is_open.then_some(front))
+        is_open.find_map(|(is_open, over)| is_open.then_some(over))
     }
 
     /// The uppermost of what a click beside it may close.
     fn above(&self) -> Option<Above> {
-        match self.above_all()? {
-            Front::Themes => Some(Above::Themes),
-            Front::Search => Some(Above::Search),
-            Front::Dialog => self.dialog.as_ref().map(|it| Above::Dialog(it.id())),
-            Front::List => self.list.as_ref().map(|it| Above::List(it.of)),
-            Front::Tasks => Some(Above::Tasks),
-            Front::Picker => self.surfaces.pickers.last().map(|it| Above::Picker(it.id)),
-            Front::Menu | Front::Ask | Front::Window | Front::Plan | Front::Field => None,
+        if self.screen.menu.is_open() {
+            return None;
+        }
+        match self.over()? {
+            Over::Themes => Some(Above::Themes),
+            Over::Search => Some(Above::Search),
+            Over::Dialog => self.dialog.as_ref().map(|it| Above::Dialog(it.id())),
+            Over::List => self.list.as_ref().map(|it| Above::List(it.of)),
+            Over::Tasks => Some(Above::Tasks),
+            Over::Picker => self.surfaces.pickers.last().map(|it| Above::Picker(it.id)),
         }
     }
 
@@ -948,29 +940,32 @@ impl Open {
 
     /// Whether the keys belong to something above the ask or the plan.
     fn is_ask_covered(&self) -> bool {
-        let floats = &self.screen.floats;
-        let is_below_a_window = match &self.asking {
-            Some(Asking::Permission { .. }) => false,
-            Some(_) => floats.popup_focused(),
-            None => self.has_plan() && floats.is_focused(),
-        };
-        is_below_a_window
-            || self.above_all().is_some() && (self.asking.is_some() || self.has_plan())
+        (self.asking.is_some() || self.has_plan()) && self.on_top().is_covered()
     }
 
-    /// Whether this is an Enter that was hardly meant for what is asked, like the repeats of one that
-    /// was held before that came up. Each begins the moment again.
+    /// The user writes first, or answers after all.
+    fn toggle_deferred(&mut self) {
+        if self.asking.is_some() {
+            self.is_deferred = !self.is_deferred;
+            self.act(match self.is_deferred {
+                true => SessionAction::PutOff,
+                false => SessionAction::TakeUp,
+            });
+            self.comes_back();
+        }
+    }
+
+    /// Until the core says when it takes answers.
+    fn comes_back(&mut self) {
+        if !self.is_deferred {
+            self.answers = Answers::Early;
+        }
+    }
+
     fn is_enter_early(&mut self, key: KeyEvent) -> bool {
         let is_asked = self.asks_now().is_some() || self.has_plan();
-        if key.code != KeyCode::Enter || !key.modifiers.is_empty() || !is_asked {
-            return false;
-        }
-        let is_taken = self.answers == Answers::Taken;
-        let is_early = !is_taken || self.early_enter.is_some_and(|at| at.elapsed() < MOMENT);
-        if is_early {
-            self.pause_enter();
-        }
-        is_early && is_taken
+        let takes_answers = self.answers == Answers::Taken;
+        is_asked && !self.is_ask_covered() && self.screen.is_enter_early(key, takes_answers)
     }
 
     /// The ask that is on screen, in place of the field.
@@ -991,7 +986,8 @@ impl Open {
     }
 
     fn is_covered(&self) -> bool {
-        self.above_all().is_some() || self.screen.floats.is_focused()
+        let on_top = self.on_top();
+        on_top.menu || on_top.above.is_some() || on_top.window
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -1010,24 +1006,23 @@ impl Open {
             return self.wants.push(Want::Leave);
         }
         if key::DEFER_INPUT.matches(key) && self.asking.is_some() {
-            self.is_deferred = !self.is_deferred;
-            return;
+            return self.toggle_deferred();
         }
-        if !self.is_ask_covered() && self.is_enter_early(key) {
+        if self.is_enter_early(key) {
             return;
         }
         let front = self.front();
         match front {
-            Front::Ask => return self.answer_key(key),
+            Front::Permission | Front::Question => return self.answer_key(key),
             Front::Menu => return self.menu_key(key),
-            Front::Themes => {
+            Front::Above(Over::Themes) => {
                 self.theme_picker.handle_key(key);
                 return;
             }
-            Front::Search => return self.screen.search_key(key, &mut self.talk.panel),
-            Front::List => return self.list_key(key),
-            Front::Tasks => return self.tasks_key(key),
-            Front::Picker => {
+            Front::Above(Over::Search) => return self.screen.search_key(key, &mut self.talk.panel),
+            Front::Above(Over::List) => return self.list_key(key),
+            Front::Above(Over::Tasks) => return self.tasks_key(key),
+            Front::Above(Over::Picker) => {
                 let Some(picker) = self.surfaces.pickers.last_mut() else {
                     return;
                 };
@@ -1036,12 +1031,12 @@ impl Open {
                 self.wants.extend(act.map(Want::Act));
                 return self.wants.extend(question.map(Want::Say));
             }
-            Front::Dialog | Front::Window | Front::Plan | Front::Field => {}
+            Front::Above(Over::Dialog) | Front::Window | Front::Plan | Front::Field => {}
         }
         if key::SEARCH.matches(key) {
             return self.open_search();
         }
-        if matches!(front, Front::Dialog | Front::Plan) {
+        if matches!(front, Front::Above(Over::Dialog) | Front::Plan) {
             let act = self.dialog.as_mut().and_then(|it| it.handle_key(key));
             return self.wants.extend(act.map(Want::Act));
         }
@@ -1120,7 +1115,7 @@ impl Open {
 
     fn close_menu(&mut self) {
         self.screen.menu.close();
-        if std::mem::take(&mut self.is_plugins_menu) {
+        if mem::take(&mut self.is_plugins_menu) {
             self.act(close(MENU, ONLY));
         }
     }
@@ -1378,6 +1373,9 @@ impl Open {
             _ => {
                 self.talk.panel.enable_auto_scroll();
                 self.compose(ComposeAction::Send);
+                if mem::take(&mut self.is_deferred) {
+                    self.comes_back();
+                }
             }
         }
     }
@@ -1396,32 +1394,32 @@ impl Open {
     fn paste(&mut self, text: &str) {
         match self.front() {
             Front::Menu => {}
-            Front::Themes => {
+            Front::Above(Over::Themes) => {
                 self.theme_picker.handle_paste(text);
             }
-            Front::Search => {
+            Front::Above(Over::Search) => {
                 self.screen.paste_into_search(text, &mut self.talk.panel);
             }
-            Front::Dialog | Front::Plan => {
+            Front::Above(Over::Dialog) | Front::Plan => {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.paste(text);
                 }
             }
-            Front::List => {
+            Front::Above(Over::List) => {
                 if let Some(list) = &mut self.list {
                     list.picker.handle_paste(text);
                 }
             }
-            Front::Tasks => {
+            Front::Above(Over::Tasks) => {
                 let act = self.tasks.as_mut().and_then(|list| list.paste(text));
                 self.wants.extend(act.map(Want::Act));
             }
-            Front::Picker => {
+            Front::Above(Over::Picker) => {
                 if let Some(picker) = self.surfaces.pickers.last_mut() {
                     picker.list.handle_paste(text);
                 }
             }
-            Front::Ask => match &mut self.asking {
+            Front::Permission | Front::Question => match &mut self.asking {
                 Some(Asking::Permission { prompt, .. }) => {
                     prompt.handle_paste(text);
                 }
@@ -1488,35 +1486,35 @@ impl Open {
     }
 
     fn scroll_above(&mut self, rows: i32) {
-        match self.above_all() {
-            Some(Front::Search) => self.screen.search.scroll(rows),
-            Some(Front::Dialog) => {
+        match self.over() {
+            Some(Over::Search) => self.screen.search.scroll(rows),
+            Some(Over::Dialog) => {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.wheel(rows);
                 }
             }
-            Some(Front::List) => {
+            Some(Over::List) => {
                 if let Some(list) = &mut self.list {
                     list.picker.scroll(rows);
                 }
             }
-            Some(Front::Tasks) => {
+            Some(Over::Tasks) => {
                 if let Some(list) = &mut self.tasks {
                     list.scroll(rows);
                 }
             }
-            Some(Front::Picker) => {
+            Some(Over::Picker) => {
                 if let Some(picker) = self.surfaces.pickers.last_mut() {
                     picker.list.scroll(rows);
                 }
             }
-            _ => {}
+            Some(Over::Themes) | None => {}
         }
     }
 
     /// The pointer is not in `self` meanwhile.
     fn point<T>(&mut self, act: impl FnOnce(&mut Pointer, &mut Self) -> T) -> T {
-        let mut pointer = std::mem::take(&mut self.screen.pointer);
+        let mut pointer = mem::take(&mut self.screen.pointer);
         let done = act(&mut pointer, self);
         self.screen.pointer = pointer;
         done
@@ -1585,7 +1583,7 @@ impl Open {
                 self.wants.extend(act.map(Want::Act));
             }
             ClickTarget::KeyHint(key) if self.front() == Front::Plan => self.handle_key(key),
-            ClickTarget::DeferInput => self.is_deferred = !self.is_deferred,
+            ClickTarget::DeferInput => self.toggle_deferred(),
             ClickTarget::MenuRow(row) => {
                 let action = self.screen.menu.click_row(usize::from(row));
                 self.do_menu(action);
@@ -1935,12 +1933,9 @@ impl Open {
         self.draw_soon(frame, area);
     }
 
-    /// In place of the keys that count in a moment.
     fn draw_soon(&self, frame: &mut Frame, area: Rect) {
-        if self.answers == Answers::Early && !area.is_empty() {
-            let last = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-            frame.render_widget(Clear, last);
-            frame.render_widget(Span::styled(SOON, theme::current().tool_dim), last);
+        if self.answers == Answers::Early {
+            SessionScreen::draw_soon(frame, area);
         }
     }
 
@@ -2020,7 +2015,7 @@ impl Beneath for Open {
         let is_asked = matches!(self.asking, Some(Asking::Question(_)))
             && !self.is_deferred
             && self.answers != Answers::Writing;
-        let is_above = self.above_all().is_some_and(|front| front != Front::Menu);
+        let is_above = !self.screen.menu.is_open() && self.over().is_some();
         Cover {
             is_modal: is_above || is_asked,
             is_any: self.is_covered() || is_asked,

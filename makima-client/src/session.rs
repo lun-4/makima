@@ -298,6 +298,8 @@ pub struct Session {
     conversations: Conversations,
     asks: Asks,
     attention: Attention,
+    /// The user put off this ask, until the next message.
+    put_off: Option<String>,
     queue: Queue,
     commands: Commands,
     workplaces: BTreeMap<String, Workplace>,
@@ -343,6 +345,7 @@ impl Session {
             conversations: Conversations::default(),
             asks: Asks::default(),
             attention: Attention::default(),
+            put_off: None,
             queue: Queue::default(),
             commands: Commands::new(screen.themes.clone()),
             workplaces: BTreeMap::new(),
@@ -380,6 +383,7 @@ impl Session {
         self.stopped_by = None;
         self.told = Told::default();
         self.attention = Attention::default();
+        self.put_off = None;
         self.items.opens();
         self.lives.opens();
         self.calls.opens();
@@ -539,8 +543,12 @@ impl Session {
             self.ask_around(turn);
             self.follow_plan(turn, composer);
         }
+        let ask = self.asks.first();
+        self.put_off
+            .take_if(|put_off| ask != Some(put_off.as_str()));
         let raised = Raised {
-            ask: self.asks.first().map(str::to_owned),
+            // It comes up anew once it is wanted again.
+            ask: ask.filter(|_| self.put_off.is_none()).map(str::to_owned),
             has_plan: self.dialogs.has_raised_plan(),
             is_covered: self.surfaces.has_the_keys() || self.dialogs.has_other_than_plan(),
         };
@@ -1104,6 +1112,7 @@ impl Session {
     fn do_todos(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
         for todo in self.surfaces.take_todos() {
             match todo {
+                Todo::Writes => self.attention.wrote(turn.now),
                 Todo::Tell(call) => self.notify(turn, &call),
                 Todo::Save(call) => {
                     self.ask(turn, &call, About::Saved);
@@ -1709,6 +1718,14 @@ impl Session {
                 if !self.attention.takes_answers(turn.now) => {}
             SessionAction::Dialog { .. }
                 if self.dialogs.has_raised_plan() && !self.attention.takes_answers(turn.now) => {}
+            SessionAction::PutOff => {
+                self.put_off = self.asks.first().map(str::to_owned);
+            }
+            SessionAction::TakeUp => {
+                self.put_off = None;
+                // The user wants to answer now.
+                self.attention.sent(turn.now);
+            }
             SessionAction::StopAsker { ask } => {
                 if let Some(agent) = self.asks.asker(&ask).map(str::to_owned) {
                     self.stop(turn, composer, &agent);
@@ -1871,7 +1888,10 @@ impl Session {
             | ComposeAction::Take { .. }
             | ComposeAction::Highlight { .. }
             | ComposeAction::Recall { .. } => self.attention.wrote(turn.now),
-            ComposeAction::Send => self.attention.sent(turn.now),
+            ComposeAction::Send => {
+                self.put_off = None;
+                self.attention.sent(turn.now);
+            }
             _ => {}
         }
         match act {

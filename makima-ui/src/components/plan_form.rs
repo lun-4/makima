@@ -85,12 +85,12 @@ enum Visibility {
     Shown,
     Hidden,
     UserDismissed,
-    /// The user closed the form, and a plan was submitted while they typed.
-    Waiting,
 }
 
 pub struct PlanForm {
     visibility: Visibility,
+    /// It opened by itself.
+    came_up: bool,
     selected: usize,
     parallel: bool,
     implementation_selection: ModelSelectionPatch,
@@ -113,6 +113,7 @@ impl PlanForm {
     pub fn new() -> Self {
         Self {
             visibility: Visibility::Hidden,
+            came_up: false,
             selected: 0,
             parallel: false,
             implementation_selection: ModelSelectionPatch::default(),
@@ -145,36 +146,30 @@ impl PlanForm {
         self.visibility == Visibility::Shown
     }
 
-    pub(crate) fn open(&mut self) {
+    pub(crate) fn came_up(&self) -> bool {
+        self.came_up
+    }
+
+    fn open(&mut self) {
         self.visibility = Visibility::Shown;
+        self.came_up = false;
         self.selected = 0;
     }
 
     pub fn on_plan_ready(&mut self) {
         if !self.closed_by_user() {
-            self.open();
+            self.on_plan_submitted();
         }
     }
 
-    /// Opens the form also when the user closed it, but then not while they are
-    /// {typing}: the form takes the keys.
-    pub(crate) fn on_plan_submitted(&mut self, typing: bool) {
-        if typing && self.closed_by_user() {
-            self.visibility = Visibility::Waiting;
-        } else {
-            self.open();
-        }
-    }
-
-    pub(crate) fn is_waiting(&self) -> bool {
-        self.visibility == Visibility::Waiting
+    /// Opens the form also when the user closed it.
+    pub(crate) fn on_plan_submitted(&mut self) {
+        self.open();
+        self.came_up = true;
     }
 
     fn closed_by_user(&self) -> bool {
-        matches!(
-            self.visibility,
-            Visibility::UserDismissed | Visibility::Waiting
-        )
+        self.visibility == Visibility::UserDismissed
     }
 
     pub(crate) fn restore_ready(&mut self, ready: bool) {

@@ -354,7 +354,14 @@ impl FloatManager {
     /// True when a below-split input window (the ask form) is live. Mirrors
     /// the `visible` gate so a hidden window does not count.
     pub fn below_is_input(&self) -> bool {
-        self.windows.iter().any(|w| w.visible && w.is_form())
+        self.form().is_some()
+    }
+
+    pub fn form(&self) -> Option<u32> {
+        let mut windows = self.windows.iter();
+        windows
+            .find(|w| w.visible && w.is_form())
+            .map(|window| window.id)
     }
 
     pub fn focused_form(&self) -> Option<u32> {
@@ -365,8 +372,8 @@ impl FloatManager {
     /// Promotes the below-split input window to focused (used on deferral
     /// promotion). No-op if none exists.
     pub fn focus_input_window(&mut self) {
-        if let Some(w) = self.windows.iter().find(|w| w.visible && w.is_form()) {
-            self.focused_id = Some(w.id);
+        if let Some(form) = self.form() {
+            self.focused_id = Some(form);
             self.focused_rect = None;
         }
     }

@@ -122,6 +122,8 @@ const WAITS: &str =
 /// What there is to do outside of here.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Todo {
+    /// The user writes in a window.
+    Writes,
     /// A notice to the worker.
     Tell(Call),
     /// A request, whose answer goes to [`Surfaces::saved`].
@@ -467,11 +469,24 @@ tagged! {
     }
 }
 
+/// Whether a `makima_protocol::key::KeyEvent` writes or takes away a letter, and does not move, choose or
+/// close.
+fn writes(key: &Raw) -> bool {
+    const WRITING: [&str; 3] = ["{\"char\"", "\"backspace\"", "\"delete\""];
+    let code = key
+        .text()
+        .split_once("\"code\":")
+        .map_or("", |(_, code)| code);
+    WRITING.iter().any(|start| code.starts_with(start))
+}
+
 tagged! {
     /// In a window.
     enum Handled by "type" {
         "close" => Close,
         "scroll" => Scroll,
+        "key" => Key { key: Raw },
+        "paste" => Paste,
     }
 }
 
@@ -1049,7 +1064,9 @@ impl Surfaces {
                             window.hears_until = Some(now.after(HEARD_LIMIT));
                         }
                     }
-                    Some(Handled::Unknown) | None => {}
+                    Some(Handled::Key { key }) if writes(&key) => self.todos.push(Todo::Writes),
+                    Some(Handled::Paste) => self.todos.push(Todo::Writes),
+                    Some(Handled::Key { .. } | Handled::Unknown) | None => {}
                 }
             }
             PICKER => {
@@ -1944,13 +1961,32 @@ mod tests {
         worker.user(WINDOW, WIN, &event);
         let win = WindowId(WIN);
         let expected = tell(WIN_EVENT, &WindowEventParams { win, event });
-        assert_eq!(worker.todos(), [expected]);
+        assert_eq!(worker.todos(), [expected, Todo::Writes]);
 
         let event = UserEvent::Close;
         worker.user(WINDOW, WIN, &event);
         assert!(worker.names().is_empty());
         let expected = tell(WIN_EVENT, &WindowEventParams { win, event });
         assert_eq!(worker.todos(), [expected]);
+    }
+
+    #[test_case(KeyCode::Char('y'), true ; "a_letter")]
+    #[test_case(KeyCode::Char('{'), true ; "a_brace")]
+    #[test_case(KeyCode::Backspace, true ; "backspace")]
+    #[test_case(KeyCode::F(5), false ; "a_function_key")]
+    #[test_case(KeyCode::Down, false ; "an_arrow")]
+    #[test_case(KeyCode::Enter, false ; "enter")]
+    fn a_key_in_a_window_may_be_writing(code: KeyCode, writes: bool) {
+        let mut worker = Worker::new(true);
+        worker.says(WIN_OPEN, &window());
+        let key = KeyEvent {
+            code,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        worker.user(WINDOW, WIN, &UserEvent::Key { key });
+        assert_eq!(worker.todos().contains(&Todo::Writes), writes);
     }
 
     /// Over a network the plugin moves its cursor for a while before it knows.

@@ -1431,7 +1431,7 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
     let auth = register_answer(&app, child_id);
 
     if deferred {
-        keep_typing(&mut app);
+        app.keep_writing();
     }
     ask(
         &mut app,
@@ -1445,13 +1445,10 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
     );
     ask(&mut app, permission_request_event(root.key()), None);
     if deferred {
-        assert_eq!(app.input_queue.len(), 2);
-        assert!(!app.permission_prompt.is_open());
-        app.last_input = None;
-    } else {
-        assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&child)));
-        assert_eq!(app.input_queue.len(), 1);
+        assert!(!app.permission_active());
     }
+    assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&child)));
+    assert_eq!(app.asks.waiting.len(), 1);
 
     app.update(Msg::Agent(Box::new(Envelope {
         event: AgentEvent::SubagentClosed,
@@ -1461,9 +1458,10 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
     drop((child, auth));
     deliver_news(&mut app);
 
+    app.pause();
     assert!(app.permission_active());
     assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&root)));
-    assert!(app.input_queue.is_empty());
+    assert!(app.asks.waiting.is_empty());
     assert!(app.pending_auth.is_empty());
 
     app.update(Msg::Key(key(KeyCode::Char('y'))));

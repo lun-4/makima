@@ -7,6 +7,7 @@ pub mod event_rows;
 pub(crate) mod file_completion;
 pub(crate) mod file_picker;
 mod file_walker;
+pub mod front;
 pub(crate) mod help_modal;
 pub mod input;
 pub mod keybindings;

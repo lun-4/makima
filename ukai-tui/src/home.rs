@@ -23,7 +23,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use smol::Timer;
-use ukai_core_host::view::{Contact, MOMENT, Project, ProjectCopy, StartQuestion, ThreadState};
+use ukai_core_host::view::{
+    Contact, MOMENT, PAUSE, Project, ProjectCopy, StartQuestion, ThreadState,
+};
 use ukai_core_host::{
     Action, ComposeAction, NewThreadAction, QuestionId, Raw, RevokeAction, SessionAction,
     SourceAnswer,
@@ -34,7 +36,7 @@ use ukai_protocol::{
 use unicode_width::UnicodeWidthStr;
 
 use makima_ui::animation::SPINNER_FRAME;
-use makima_ui::app::{INPUT_DEFER, pasted_lines};
+use makima_ui::app::pasted_lines;
 use makima_ui::clipboard::{ClipboardState, CopyResult};
 use makima_ui::components::keybindings::key;
 use makima_ui::components::list_picker::PickerAction;
@@ -567,7 +569,7 @@ impl Home {
     fn is_writing(&self) -> bool {
         let thread = self.thread.as_ref();
         thread.is_some_and(|thread| !thread.is_read_only())
-            && self.wrote.is_some_and(|at| at.elapsed() < INPUT_DEFER)
+            && self.wrote.is_some_and(|at| at.elapsed() < PAUSE)
     }
 
     /// Takes a box back that came up under this very key.

@@ -178,15 +178,15 @@ fn model_footer_enter_does_not_answer_active_permission_confirmation() {
         model_id(MODEL_SPEC_GLM4),
         model_id(MODEL_SPEC_GPT9),
     ])));
-    app.run_builtin(BuiltinAction::ModelPicker);
     let answer = register_root_answer(&mut app);
     app.permission_prompt.open_request(
         shown_key(&answer),
         makima_config::ToolKey::native(PERM_TOOL),
         vec![PERM_SCOPE.into()],
     );
-    app.active_input = Some(InputKind::Permission);
+    app.read_asks();
     assert!(app.update(Msg::Key(key(KeyCode::Char('a')))).is_empty());
+    app.run_builtin(BuiltinAction::ModelPicker);
     render_app(&mut app, TEST_AREA.width, TEST_AREA.height);
     let target = ClickTarget::KeyHint(key(KeyCode::Enter));
     let (x, y) = hit_center(&app, target);

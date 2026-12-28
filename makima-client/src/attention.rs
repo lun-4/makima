@@ -11,23 +11,20 @@
 //!
 //! What was there for a moment stays as it is: writing beside it changes nothing any more.
 
-use std::{mem, time::Duration};
+use std::mem;
 
 use crate::{
     time::Time,
-    view::{Answers, MOMENT, SessionPart},
+    view::{Answers, MOMENT, PAUSE, SessionPart},
 };
 
-/// As the sessions of makima wait for the user.
-const PAUSE: Duration = Duration::from_secs(2);
-
 /// What is on screen that the user did not call for.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub(crate) struct Raised {
-    pub(crate) ask: Option<String>,
-    pub(crate) has_plan: bool,
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Raised {
+    pub ask: Option<String>,
+    pub has_plan: bool,
     /// Something else is above that. Once it is gone, that comes up under the finger too.
-    pub(crate) is_covered: bool,
+    pub is_covered: bool,
 }
 
 impl Raised {
@@ -37,7 +34,7 @@ impl Raised {
 }
 
 #[derive(Default)]
-pub(crate) struct Attention {
+pub struct Attention {
     raised: Raised,
     answers: Answers,
     /// When that changes.
@@ -50,7 +47,8 @@ pub(crate) struct Attention {
 }
 
 impl Attention {
-    pub(crate) fn wrote(&mut self, now: Time) {
+    /// In the field, or in a window of a plugin.
+    pub fn wrote(&mut self, now: Time) {
         self.writes_until = Some(now.after(PAUSE));
         if self.answers != Answers::Taken {
             self.begin(now);
@@ -58,14 +56,14 @@ impl Attention {
     }
 
     /// That was the last word.
-    pub(crate) fn sent(&mut self, now: Time) {
+    pub fn sent(&mut self, now: Time) {
         self.writes_until = None;
         if self.answers == Answers::Writing {
             self.begin(now);
         }
     }
 
-    pub(crate) fn raise(&mut self, now: Time, raised: Raised) {
+    pub fn raise(&mut self, now: Time, raised: Raised) {
         if self.raised == raised {
             return;
         }
@@ -86,13 +84,13 @@ impl Attention {
         };
     }
 
-    pub(crate) fn takes_answers(&mut self, now: Time) -> bool {
+    pub fn takes_answers(&mut self, now: Time) -> bool {
         self.late(now);
         self.answers == Answers::Taken
     }
 
     /// Whether an Escape stops the agent. One that is held begins the moment again.
-    pub(crate) fn takes_escape(&mut self, now: Time) -> bool {
+    pub fn takes_escape(&mut self, now: Time) -> bool {
         let is_early = self.escapes_from.is_some_and(|from| from > now);
         if is_early {
             self.escapes_from = Some(now.after(MOMENT));
@@ -100,11 +98,18 @@ impl Attention {
         !is_early
     }
 
-    pub(crate) fn deadline(&self) -> Option<Time> {
+    /// As of the last time that something was told or [late](Self::late).
+    #[must_use]
+    pub fn answers(&self) -> Answers {
+        self.answers
+    }
+
+    #[must_use]
+    pub fn deadline(&self) -> Option<Time> {
         self.until
     }
 
-    pub(crate) fn late(&mut self, now: Time) {
+    pub fn late(&mut self, now: Time) {
         if self.until.is_none_or(|until| until > now) {
             return;
         }

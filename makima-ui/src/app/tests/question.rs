@@ -1,6 +1,7 @@
 use super::input_demand::{keys_in, open_popup};
 use super::*;
 use crate::app::view::QUESTION_WAITS;
+use crate::components::front::Front;
 use makima_lua::{Answered, AskNews};
 use serde_json::from_str;
 use test_case::test_case;
@@ -55,11 +56,12 @@ fn a_popup_over_the_form_has_the_keys_until_it_closes() {
     app.update(Msg::Paste("pasted".into()));
     assert!(pending.try_recv().is_err(), "the popup has the keys");
     assert_eq!(keys_in(&popup_events), 3);
-    assert_eq!(app.question_with_keys(), None);
+    assert_eq!(app.front(), Front::Window);
 
     popup.send(makima_lua::WinCommand::Close).unwrap();
     let _ = app.tick();
-    assert!(app.question_with_keys().is_some());
+    app.pause();
+    assert_eq!(app.front(), Front::Question);
     press(&mut app, &[KeyCode::Esc]);
     assert!(pending.try_recv().is_ok());
 }
@@ -77,7 +79,7 @@ fn find(app: &mut App, text: &str) -> (u16, u16) {
 }
 
 fn idle_tick(app: &mut App) {
-    stop_typing(app);
+    app.pause();
     let _ = app.tick();
 }
 
@@ -121,7 +123,7 @@ fn a_question_waits_until_the_focused_popup_closes() {
     let pending = ask_colour(&mut app, false);
     assert!(app.take_pending_bell(), "the user may be away");
     idle_tick(&mut app);
-    assert!(!app.question_active() && app.awaiting_input());
+    assert!(app.awaiting_input());
     find(&mut app, QUESTION_WAITS);
     press(&mut app, &[KeyCode::Esc]);
     assert_eq!(keys_in(&popup_events), 1);
@@ -153,7 +155,7 @@ fn an_open_question_takes_the_keyboard_and_asks_for_attention() {
 #[test]
 fn a_question_asked_while_the_user_types_waits_until_they_pause() {
     let mut app = test_app();
-    keep_typing(&mut app);
+    app.keep_writing();
     let _pending = ask_colour(&mut app, false);
     assert!(!app.question_active());
     assert!(!app.awaiting_input());
@@ -174,12 +176,13 @@ fn a_deferred_question_keeps_what_was_typed() {
     app.update(Msg::Paste(OWN.into()));
     app.update(Msg::Key(alt_m()));
     assert!(!app.question_active());
-    assert!(app.held_input_pending());
+    assert!(app.is_put_off());
     assert!(!rendered(&mut app).contains(QUESTION));
     idle_tick(&mut app);
     assert!(!app.question_active(), "it waits for the user");
     app.update(Msg::Key(alt_m()));
     assert!(app.question_active());
+    app.pause();
     press(&mut app, &[KeyCode::Enter]);
     assert_eq!(answer_to(&pending), json!({ "answers": [[OWN]] }));
 }
@@ -252,7 +255,7 @@ fn an_ask_that_is_over_closes(kind: Kind, deferred: bool) {
         if deferred {
             app.update(Msg::Key(alt_m()));
         }
-        assert_eq!(app.any_input_active(), !deferred);
+        assert_eq!(app.awaiting_input(), !deferred);
         if elsewhere {
             app.update(Msg::Ask(AskNews::Answered(Answered {
                 session_id: app.session_projection().id.to_string(),
@@ -263,9 +266,9 @@ fn an_ask_that_is_over_closes(kind: Kind, deferred: bool) {
             drop(pending);
             deliver_news(&mut app);
         }
-        assert!(!app.any_input_active());
-        assert!(app.input_queue.is_empty());
-        assert!(!app.held_input_pending());
+        assert!(!app.awaiting_input());
+        assert!(app.asks.waiting.is_empty());
+        assert!(!app.is_put_off());
         let notice = elsewhere.then(|| format!("answered on {OTHER_CLIENT}"));
         assert_eq!(app.last_notice(), notice.as_deref());
     }
@@ -277,10 +280,10 @@ fn an_ask_that_is_over_closes(kind: Kind, deferred: bool) {
 fn an_ask_closes_when_nobody_can_take_the_answer(kind: Kind) {
     let mut app = test_app();
     let _pending = ask_kind(&mut app, kind);
-    assert!(app.any_input_active());
+    assert!(app.awaiting_input());
     app.worker_lost();
-    assert!(!app.any_input_active());
-    assert!(app.input_queue.is_empty());
+    assert!(!app.awaiting_input());
+    assert!(app.asks.waiting.is_empty());
 }
 
 /// The child goes on while the root stops, and it waits for good without an
@@ -304,6 +307,7 @@ fn a_child_permission_survives_a_root_cancel(deferred: bool) {
     idle_tick(&mut app);
     if !app.permission_active() {
         app.update(Msg::Key(alt_m()));
+        app.pause();
     }
     assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&child)));
     press(&mut app, &[KeyCode::Char('y')]);
@@ -311,15 +315,14 @@ fn a_child_permission_survives_a_root_cancel(deferred: bool) {
         child.try_recv().unwrap(),
         PermissionAnswer::AllowOnce.encode()
     );
-    assert!(app.input_queue.is_empty());
+    assert!(app.asks.waiting.is_empty());
 }
 
 #[test]
 fn a_plugin_window_waits_behind_the_question() {
     let mut app = test_app();
     let pending = ask_colour(&mut app, false);
-    let (active, events, _commands) = open_question_win(&mut app, true);
-    assert!(!active);
+    let (events, _commands) = open_question_win(&mut app, true);
     find(&mut app, QUESTION);
     press(&mut app, &[KeyCode::Enter]);
     assert_eq!(answer_to(&pending), json!({ "answers": [[FIRST]] }));
@@ -330,7 +333,7 @@ fn a_plugin_window_waits_behind_the_question() {
     assert!(
         events
             .drain()
-            .any(|event| matches!(event, WinEvent::Key { .. }))
+            .any(|event| matches!(event, makima_lua::WinEvent::Key { .. }))
     );
 }
 
@@ -339,7 +342,7 @@ fn a_question_that_cannot_be_shown_is_left_for_another_client() {
     let mut app = test_app();
     let pending = register_root_answer(&mut app);
     ask(&mut app, question_event(&pending, json!([])), None);
-    assert!(!app.any_input_active());
+    assert!(!app.awaiting_input());
     assert!(app.last_notice().unwrap().starts_with(UNSHOWABLE_QUESTION));
     assert!(pending.is_empty());
 }

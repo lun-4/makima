@@ -2107,7 +2107,9 @@ fn ask(app: &mut App, event: AgentEvent, subagent: Option<SubagentInfo>) -> Vec<
             identity: None,
         })
         .unwrap();
-    deliver_news(app)
+    let actions = deliver_news(app);
+    app.read_asks();
+    actions
 }
 
 /// Hands the app what its session has for it.
@@ -2197,6 +2199,7 @@ fn ready_root_plan(app: &mut App, path: &str) {
     makima_agent::plan_state::set_written(&root, Path::new(path), true).unwrap();
     app.state.plan = PlanState::Ready(path.into());
     app.plan_form.on_plan_ready();
+    app.read_asks();
 }
 
 fn commit_target_plan_path(app: &mut App, target: &AgentRef, path: &str, root: bool) {
@@ -2235,6 +2238,7 @@ fn focus_chat(app: &mut App, index: usize, target: &AgentRef) {
     app.active_chat = index;
     bind_actor_target(app, target.clone());
     app.sync_focused_queue();
+    app.read_asks();
 }
 
 struct StagedForms {
@@ -2250,6 +2254,7 @@ fn stage_root_and_child_forms(app: &mut App) -> StagedForms {
     app.sync_focused_queue();
     let root_stage = model_selection(None, Some(ThinkingConfig::Off), Some(false));
     app.stage_plan_selection(root_stage.clone());
+    app.read_asks();
     app.update(Msg::Key(key(KeyCode::Char(' '))));
     let root = selected_agent(app);
     let (child, child_input) =
@@ -2266,6 +2271,7 @@ fn stage_root_and_child_forms(app: &mut App) -> StagedForms {
     makima_agent::plan_state::set_written(&child, Path::new(PLAN_OPTIONS_CHILD_PATH), true)
         .unwrap();
     app.plan_form.on_plan_ready();
+    app.read_asks();
     let child_stage = model_selection(None, Some(ThinkingConfig::Adaptive), Some(true));
     app.stage_plan_selection(child_stage.clone());
     app.update(Msg::Key(key(KeyCode::Char(' '))));
@@ -2369,9 +2375,11 @@ fn plan_app() -> App {
         answers: Default::default(),
     }))));
     app.update(done_event());
+    app.read_asks();
     app
 }
 
+#[derive(Clone, Copy)]
 enum BlockingSurface {
     Permission,
     Question,
@@ -2991,18 +2999,31 @@ const PERM_TOOL: &str = "bash";
 const PERM_SCOPE: &str = "execute";
 const QUESTION_TEXT: &str = "QUESTIONLINE";
 
-fn bash_perm_demand() -> InputDemand {
-    InputDemand {
-        kind: InputKind::Permission,
-        blocked_by_modal: false,
-        hold_until_submit: false,
-        perm: Some(PermissionPayload {
-            ask: shown_key(&AnswerRouter::default().register(AgentId::generate())),
-            tool: makima_config::ToolKey::native(PERM_TOOL),
-            scopes: vec![PERM_SCOPE.into()],
-        }),
-        question: None,
+fn bash_perm_demand() -> Demand {
+    permission_of(AgentId::generate(), PERM_SCOPE.into())
+}
+
+fn permission_of(agent: AgentId, scope: String) -> Demand {
+    Demand::Permission {
+        ask: shown_key(&AnswerRouter::default().register(agent)),
+        tool: makima_config::ToolKey::native(PERM_TOOL),
+        scopes: vec![scope],
     }
+}
+
+/// Something is asked, and the user has read it unless they write.
+fn ask_and_read(app: &mut App, demand: Demand) {
+    app.ask_user(demand);
+    app.read_asks();
+}
+
+/// As a prompt that is there for a while.
+fn open_permission(app: &mut App, tool: &str) {
+    app.permission_prompt.open(
+        makima_config::ToolKey::native(tool),
+        vec![PERM_SCOPE.into()],
+    );
+    app.read_asks();
 }
 
 fn below_input_config(height: u16) -> makima_lua::FloatConfig {
@@ -3015,20 +3036,20 @@ fn below_input_config(height: u16) -> makima_lua::FloatConfig {
 }
 
 /// Opens a below+needs_input question window through the shared `handle_open_win`
-/// path. Returns whether it went active, plus the window's event/command channels.
+/// path. Returns the window's event/command channels. The user has read it unless they write.
 fn open_question_win(
     app: &mut App,
     focus: bool,
 ) -> (
-    bool,
     flume::Receiver<makima_lua::WinEvent>,
     flume::Sender<makima_lua::WinCommand>,
 ) {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     let (event_tx, event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    let active = app.handle_open_win(buf, below_input_config(4), focus, event_tx, cmd_rx);
-    (active, event_rx, cmd_tx)
+    app.handle_open_win(buf, below_input_config(4), focus, event_tx, cmd_rx);
+    app.read_asks();
+    (event_rx, cmd_tx)
 }
 
 fn app_with_tall_model_picker() -> App {
@@ -3055,19 +3076,6 @@ const RENDER_AREA: Rect = Rect {
     width: 80,
     height: 24,
 };
-/// `last_input` age that puts the app past the 2s deferral window (idle).
-const IDLE_AGE: Duration = Duration::from_secs(3);
-
-/// The user types for as long as the test runs, however slow that is: no time has passed since a
-/// later instant. A key that the test presses ends it.
-fn keep_typing(app: &mut App) {
-    app.last_input = Some(Instant::now() + SETTLE_TIMEOUT);
-}
-
-fn stop_typing(app: &mut App) {
-    app.last_input = Some(Instant::now() - IDLE_AGE);
-}
-
 fn rendered_area(app: &mut App) -> Vec<String> {
     rendered_rows(app, RENDER_AREA.width, RENDER_AREA.height)
 }

@@ -704,7 +704,6 @@ fn event_loop_on<'t>(
         focused: 0,
         session_picker: false,
         last_focused: None,
-        drawn_question: None,
         terminal_focused: true,
         notifier: None,
         own: same_worker(&ctx),

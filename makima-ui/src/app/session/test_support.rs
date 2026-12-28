@@ -17,6 +17,7 @@ use makima_providers::Model;
 use makima_storage::StateDir;
 
 use crate::AppSession;
+use crate::app::asked::Asks;
 use crate::app::session_state::SessionState;
 use crate::app::{App, Notice, Status};
 use crate::chat::Chat;
@@ -201,8 +202,7 @@ impl App {
         self.close_all_overlays();
         self.permission_prompt.close();
         self.question = None;
-        self.input_queue.clear();
-        self.active_input = None;
+        self.asks = Asks::default();
         self.pending_auth.clear();
         self.fixture.notices.clear();
         self.task_picker_original = None;

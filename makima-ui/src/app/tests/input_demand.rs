@@ -3,6 +3,7 @@ use super::*;
 use crate::app::Notification;
 use crate::app::view::QUESTION_WAITS;
 use crate::components::ToolStatus;
+use crate::components::front::PAUSE_TO_ANSWER;
 use makima_agent::CallRef;
 use makima_lua::BarScope;
 use test_case::test_case;
@@ -17,77 +18,7 @@ const MAIN_NAMED: &str = "agent ";
 const MODEL_NAMED: &str = "agent named by the model: ";
 const BOTTOM_BAR_HANDLE: u32 = 1;
 const BOTTOM_BAR_TEXT: &str = "BOTTOMBAR";
-
-#[test]
-fn permission_deferred_while_typing() {
-    let mut app = test_app();
-    keep_typing(&mut app);
-    let defer = app.begin_input_demand(bash_perm_demand());
-    assert!(defer, "demand queued while typing");
-    assert_eq!(app.input_queue.len(), 1);
-    assert!(!app.permission_active());
-    assert!(
-        !app.permission_prompt.is_open(),
-        "queued prompt is not opened (no overlay side effects)"
-    );
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert!(
-        !app.permission_prompt.is_open(),
-        "deferred prompt is not answered by typing"
-    );
-    assert_eq!(app.input_queue.len(), 1, "deferred demand survives the key");
-}
-
-#[test]
-fn permission_promotes_after_idle() {
-    let mut app = test_app();
-    keep_typing(&mut app);
-    assert!(app.begin_input_demand(bash_perm_demand()));
-    stop_typing(&mut app);
-    let _ = app.tick();
-    assert!(
-        app.input_queue.is_empty(),
-        "queue drained on idle promotion"
-    );
-    assert!(app.permission_active(), "permission promoted and opened");
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert!(
-        !app.permission_prompt.is_open(),
-        "y answers the active prompt"
-    );
-}
-
-#[test]
-fn permission_promotes_on_modal_close() {
-    let mut app = test_app();
-    app.run_builtin(BuiltinAction::ModelPicker);
-    assert!(app.has_modal_overlay());
-    keep_typing(&mut app);
-    let mut demand = bash_perm_demand();
-    demand.blocked_by_modal = true;
-    assert!(app.begin_input_demand(demand));
-    app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(
-        app.input_queue.is_empty(),
-        "demand promoted when the modal closed"
-    );
-    assert!(app.permission_active());
-}
-
-#[test]
-fn permission_immediate_when_idle() {
-    let mut app = test_app();
-    app.last_input = None;
-    let defer = app.begin_input_demand(bash_perm_demand());
-    assert!(!defer, "idle demand activates immediately");
-    assert!(app.input_queue.is_empty());
-    assert!(app.permission_active());
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert!(
-        !app.permission_prompt.is_open(),
-        "y answers the active prompt"
-    );
-}
+const PROMPT_TITLE: &str = "Permission Required";
 
 /// An open prompt of the agent in chat {asker} called {name}, seen from the
 /// chat {viewed}, as {width} by {height} cells show it.
@@ -96,9 +27,7 @@ fn asked_by(asker: usize, name: &str, viewed: usize, (width, height): (u16, u16)
     app.active_chat = viewed;
     app.chats[asker].name = name.into();
     let agent = app.chats[asker].agent_id.unwrap();
-    let mut demand = bash_perm_demand();
-    demand.perm.as_mut().unwrap().ask = shown_key(&AnswerRouter::default().register(agent));
-    assert!(!app.begin_input_demand(demand));
+    ask_and_read(&mut app, permission_of(agent, PERM_SCOPE.into()));
     rendered_rows(&mut app, width, height)
 }
 
@@ -168,7 +97,7 @@ fn agent_name_is_cut_only_when_the_row_is_full(length: usize, shown: usize) {
 fn tiny_terminal_draws_no_mark_outside_the_prompt() {
     for (width, height) in [(80, 1), (80, 2), (80, 3), (80, 4), (80, 5), (3, 24), (1, 1)] {
         let mut app = test_app();
-        assert!(!app.begin_input_demand(bash_perm_demand()));
+        ask_and_read(&mut app, bash_perm_demand());
         let rows = rendered_rows(&mut app, width, height);
         let outside = rows
             .iter()
@@ -181,9 +110,8 @@ fn tiny_terminal_draws_no_mark_outside_the_prompt() {
 fn wheel_scrolls_a_request_that_does_not_fit() {
     const TAIL: &str = "tail-of-the-command";
     let mut app = test_app();
-    let mut demand = bash_perm_demand();
-    demand.perm.as_mut().unwrap().scopes = vec![format!("{}{TAIL}", "word ".repeat(1_000))];
-    assert!(!app.begin_input_demand(demand));
+    let command = format!("{}{TAIL}", "word ".repeat(1_000));
+    ask_and_read(&mut app, permission_of(AgentId::generate(), command));
     let rows = rendered_rows(&mut app, 80, 24);
     assert!(!rows.concat().contains(TAIL), "{rows:#?}");
 
@@ -197,97 +125,158 @@ fn wheel_scrolls_a_request_that_does_not_fit() {
     assert!(rows.concat().contains(TAIL), "{rows:#?}");
 }
 
-#[test]
-fn permission_drawn_on_top_of_model_picker() {
-    let mut app = app_with_tall_model_picker();
-    app.permission_prompt.open(
-        makima_config::ToolKey::native(PERM_TOOL),
-        vec![PERM_SCOPE.into()],
-    );
-    app.active_input = Some(InputKind::Permission);
-    assert!(app.permission_active());
-
-    let (_msg, bottom, _status, _input, _splits) = app.layout_geometry(RENDER_AREA);
-    assert!(
-        bottom.height > 0,
-        "active permission reserves the bottom area"
-    );
-
-    let both_rows = rendered_area(&mut app);
-    let both_bottom: String =
-        both_rows[bottom.y as usize..(bottom.y + bottom.height) as usize].join("");
-    assert!(
-        both_bottom.contains("Permission Required"),
-        "permission painted on top in the bottom area"
-    );
-    assert!(
-        both_bottom.contains("defer"),
-        "Alt+M defer hint is shown on the active prompt"
-    );
-
-    app.permission_prompt.close();
-    app.active_input = None;
-    let picker_rows = rendered_area(&mut app);
-    let picker_bottom: String =
-        picker_rows[bottom.y as usize..(bottom.y + bottom.height) as usize].join("");
-    assert!(
-        picker_bottom.contains("model-"),
-        "picker content occupies the overlap without the prompt"
-    );
-    assert!(
-        !both_bottom.contains("model-"),
-        "permission painted over the picker in the overlap"
-    );
+fn press(app: &mut App, code: KeyCode) {
+    app.update(Msg::Key(key(code)));
 }
 
-#[test]
-fn permission_hidden_while_deferred() {
-    let mut app = test_app();
-    let (_msg, _bottom, _status, baseline_input, _splits) = app.layout_geometry(RENDER_AREA);
-    keep_typing(&mut app);
-    app.begin_input_demand(bash_perm_demand());
-    let text = rendered(&mut app);
-    assert!(
-        !text.contains("Permission Required"),
-        "deferred prompt is not drawn"
-    );
-    let (_m, _b, _s, input, _sp) = app.layout_geometry(RENDER_AREA);
-    assert!(input.height > 0, "input box visible");
-    assert_eq!(
-        input.height, baseline_input.height,
-        "deferred prompt reserves no bottom area"
-    );
-}
-
-#[test]
-fn question_float_deferred_then_promoted() {
-    let mut app = test_app();
-    keep_typing(&mut app);
-    let (active, event_rx, _cmd_tx) = open_question_win(&mut app, true);
-    assert!(!active, "queued while busy");
-    assert!(
-        !app.screen.floats.is_focused(),
-        "a deferred question float takes no focus"
-    );
-    assert_eq!(app.input_queue.len(), 1);
-    assert!(!app.question_active());
-
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert!(
-        event_rx.try_recv().is_err(),
-        "deferred float does not receive keys"
-    );
-
-    stop_typing(&mut app);
+fn close(app: &mut App, window: &flume::Sender<makima_lua::WinCommand>) {
+    window.send(makima_lua::WinCommand::Close).unwrap();
     let _ = app.tick();
-    assert!(
-        app.screen.floats.is_focused(),
-        "focus_input_window ran on promotion"
-    );
-    assert!(app.question_active());
+}
 
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert!(event_rx.try_recv().is_ok(), "promoted float receives keys");
+#[test]
+fn a_permission_shows_once_the_user_stops_writing() {
+    let mut app = test_app();
+    let (_, _, _, empty, _) = app.layout_geometry(RENDER_AREA);
+    app.keep_writing();
+    ask_and_read(&mut app, bash_perm_demand());
+    let screen = rendered(&mut app);
+    assert!(!screen.contains(PROMPT_TITLE), "{screen}");
+    assert!(screen.contains(PAUSE_TO_ANSWER.trim()), "{screen}");
+    let (_, _, _, input, _) = app.layout_geometry(RENDER_AREA);
+    assert_eq!(input.height, empty.height, "the field stays");
+    assert!(!app.any_overlay_open() && !app.has_modal_overlay());
+    let zone = app.screen.pointer.zones.zone_at(input.y + 1, input.x + 1);
+    assert_eq!(zone.unwrap().zone, SelectionZone::Input);
+
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.input_box.buffer.value(), "y");
+    assert!(app.permission_prompt.is_open(), "it was not answered");
+
+    app.pause();
+    assert!(app.permission_active());
+    press(&mut app, KeyCode::Char('y'));
+    assert!(!app.permission_prompt.is_open());
+}
+
+/// asks-10
+#[test]
+fn what_comes_up_takes_nothing_for_a_moment() {
+    let mut app = test_app();
+    app.ask_user(bash_perm_demand());
+    assert!(app.permission_active(), "it shows at once");
+    assert!(app.cadence().frame().is_some(), "wakes up for its end");
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app.permission_prompt.is_open());
+    assert_eq!(app.input_box.buffer.value(), "y", "it was for the field");
+    assert!(!app.permission_active(), "the user writes");
+}
+
+#[test]
+fn an_enter_that_is_held_answers_nothing() {
+    let mut app = test_app();
+    app.ask_user(Demand::Permission {
+        ask: shown_key(&AnswerRouter::default().register(AgentId::generate())),
+        tool: makima_config::ToolKey::native(PERM_TOOL),
+        scopes: Vec::new(),
+    });
+    press(&mut app, KeyCode::Enter);
+    app.asks.pass(makima_client::view::MOMENT);
+    // For a session of the allowed kind it takes an Enter to confirm.
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.permission_prompt.is_open());
+    app.read_asks();
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.permission_prompt.is_open());
+}
+
+/// asks-11: what the user opened keeps the keys, whatever comes up meanwhile and however long that is there.
+#[test_case(|app| { app.run_builtin(BuiltinAction::ModelPicker); }, |app| app.model_picker.is_open() ; "a_list")]
+#[test_case(|app| { app.run_builtin(BuiltinAction::Search); }, |app| app.screen.search.is_open() ; "the_search")]
+#[test_case(|app| { app.run_builtin(BuiltinAction::Help); }, |app| app.help_modal.is_open() ; "the_help")]
+fn a_permission_waits_below_what_the_user_opened(open: fn(&mut App), is_open: fn(&App) -> bool) {
+    let mut app = test_app();
+    open(&mut app);
+    ask_and_read(&mut app, bash_perm_demand());
+    press(&mut app, KeyCode::Char('y'));
+    assert!(is_open(&app) && app.permission_prompt.is_open());
+
+    press(&mut app, KeyCode::Esc);
+    assert!(!is_open(&app));
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app.permission_prompt.is_open(), "it just came up anew");
+    app.pause();
+    press(&mut app, KeyCode::Char('y'));
+    assert!(!app.permission_prompt.is_open());
+}
+
+/// With `/theme` open, Down and Enter began to implement a plan.
+#[test]
+fn a_plan_waits_below_a_list() {
+    let mut app = test_app();
+    app.theme_picker.open();
+    set_root_mode(&mut app, Mode::Plan);
+    ready_root_plan(&mut app, "test-plan.md");
+    press(&mut app, KeyCode::Down);
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(!app.plan_approval_pending, "{}", actions.len());
+    assert!(!app.theme_picker.is_open() && app.plan_form.is_visible());
+}
+
+/// A letter for the filter of `/history` allowed a command.
+#[test]
+fn a_permission_waits_while_the_user_writes_in_a_window() {
+    let mut app = test_app();
+    let (events, window) = open_popup(&mut app);
+    press(&mut app, KeyCode::Char('q'));
+    ask_and_read(&mut app, bash_perm_demand());
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(keys_in(&events), 2);
+    assert!(app.permission_prompt.is_open() && !app.permission_active());
+
+    app.pause();
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(keys_in(&events), 0, "a permission goes before a window");
+    assert!(!app.permission_prompt.is_open());
+    close(&mut app, &window);
+}
+
+#[test]
+fn a_list_is_drawn_above_a_permission() {
+    let mut app = app_with_tall_model_picker();
+    open_permission(&mut app, PERM_TOOL);
+    let (_, bottom, _, _, _) = app.layout_geometry(RENDER_AREA);
+    let rows = rendered_area(&mut app);
+    let covered = rows[bottom.y as usize..bottom.bottom() as usize].concat();
+    assert!(covered.contains("model-"), "{covered}");
+}
+
+/// On a small terminal they overlap.
+#[test]
+fn a_permission_is_drawn_above_a_window() {
+    let mut app = test_app();
+    let _window = open_popup(&mut app);
+    open_permission(&mut app, PERM_TOOL);
+    let (_, bottom, _, _, _) = app.layout_geometry(RENDER_AREA);
+    let rows = rendered_area(&mut app);
+    let prompt = rows[bottom.y as usize..bottom.bottom() as usize].concat();
+    assert!(prompt.contains(PROMPT_TITLE) && prompt.contains("defer"));
+}
+
+#[test]
+fn a_question_in_a_window_gets_the_focus_once_the_user_stops_writing() {
+    let mut app = test_app();
+    app.keep_writing();
+    let (events, _window) = open_question_win(&mut app, true);
+    assert!(!app.question_active() && !app.screen.floats.is_focused());
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(keys_in(&events), 0);
+
+    app.pause();
+    assert!(app.question_active() && app.screen.floats.is_focused());
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(keys_in(&events), 1);
 }
 
 /// How many keys a window got since the last call.
@@ -300,367 +289,206 @@ pub(super) fn keys_in(events: &flume::Receiver<makima_lua::WinEvent>) -> usize {
 
 /// The keys belong to the window the user is in, so Esc or Enter meant for it
 /// must not dismiss or answer a question that arrives meanwhile.
-#[test_case(None ; "arrives_while_idle")]
-#[test_case(Some(Duration::ZERO) ; "arrives_while_typing")]
-fn a_question_waits_until_the_focused_popup_closes(since_input: Option<Duration>) {
+#[test_case(false ; "arrives_while_idle")]
+#[test_case(true ; "arrives_while_typing")]
+fn a_question_waits_until_the_focused_popup_closes(writes: bool) {
     let mut app = test_app();
     app.ui_config.bell.ask = true;
     let (popup_events, popup) = open_popup(&mut app);
-    app.last_input = since_input.map(|age| Instant::now() - age);
-
-    let (active, form_events, _form) = open_question_win(&mut app, true);
-    assert!(!active);
+    if writes {
+        app.keep_writing();
+    }
+    let (form_events, _form) = open_question_win(&mut app, true);
+    app.pause();
     assert!(app.take_pending_bell(), "the user may be away");
-    app.last_input = Some(Instant::now() - IDLE_AGE);
-    let _ = app.tick();
-    assert!(!app.question_active(), "idle time does not end the wait");
     assert!(rendered(&mut app).contains(QUESTION_WAITS));
     assert!(app.awaiting_input());
     assert_eq!(app.attention(), Some(Notification::QuestionRequested));
-    app.update(Msg::Key(key(KeyCode::Esc)));
+    press(&mut app, KeyCode::Esc);
     assert_eq!(keys_in(&popup_events), 1);
     assert_eq!(keys_in(&form_events), 0);
 
-    popup.send(makima_lua::WinCommand::Close).unwrap();
-    let _ = app.tick();
+    close(&mut app, &popup);
     assert!(app.question_active());
     assert!(!rendered(&mut app).contains(QUESTION_WAITS));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(keys_in(&form_events), 0, "it just came up anew");
+    app.pause();
+    press(&mut app, KeyCode::Enter);
     assert_eq!(keys_in(&form_events), 1);
 }
 
 /// Neither ends with the clock, and a due deadline would spin the event loop.
 #[test_case(false ; "behind_a_popup")]
-#[test_case(true ; "held_with_alt_m")]
-fn a_question_that_waits_for_the_user_sets_no_deadline(held: bool) {
+#[test_case(true ; "put_off")]
+fn a_question_that_waits_for_the_user_sets_no_deadline(put_off: bool) {
     let mut app = test_app();
-    let _popup = (!held).then(|| open_popup(&mut app));
+    let _popup = (!put_off).then(|| open_popup(&mut app));
     let _form = open_question_win(&mut app, true);
-    if held {
+    if put_off {
         app.update(Msg::Key(alt_m()));
     }
-    app.last_input = Some(Instant::now() - IDLE_AGE);
-    assert_eq!(app.input_queue.len(), 1);
+    app.pause();
     assert_ne!(app.cadence().frame(), Some(Duration::ZERO));
 }
 
 #[test]
-fn question_drawn_on_top_when_active() {
+fn a_question_in_a_window_is_drawn_below_a_list() {
     let mut app = app_with_tall_model_picker();
     let buf = Arc::new(makima_agent::SharedBuf::new());
     buf.append(makima_agent::SnapshotLine::plain(QUESTION_TEXT.into()));
-    let config = below_input_config(8);
     let (event_tx, _event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    app.screen.floats.open(buf, config, true, event_tx, cmd_rx);
-    app.active_input = Some(InputKind::Question);
-    assert!(app.question_active());
+    app.handle_open_win(buf, below_input_config(8), true, event_tx, cmd_rx);
+    app.read_asks();
+    let (_, _, _, _, splits) = app.layout_geometry(RENDER_AREA);
+    let below = splits.rect(makima_lua::Split::Below).unwrap();
+    let below = below.y as usize..below.bottom() as usize;
+    let covered = rendered_area(&mut app)[below.clone()].concat();
+    assert!(covered.contains("Enter confirm"), "{covered}");
 
-    let (_msg, _bottom, _status, _input, splits) = app.layout_geometry(RENDER_AREA);
-    let below = splits
-        .rect(makima_lua::Split::Below)
-        .expect("active question split reserves space");
-
-    let both_rows = rendered_area(&mut app);
-    let both_below: String =
-        both_rows[below.y as usize..(below.y + below.height) as usize].join("");
+    app.model_picker.close();
+    app.read_asks();
+    let shown = rendered_area(&mut app)[below].concat();
     assert!(
-        both_below.contains(QUESTION_TEXT),
-        "question painted on top in the below split"
-    );
-    assert!(
-        both_below.contains("defer"),
-        "Alt+M defer hint is shown on the active question float"
-    );
-
-    app.screen.floats.close_all();
-    app.active_input = None;
-    let picker_rows = rendered_area(&mut app);
-    let picker_below: String =
-        picker_rows[below.y as usize..(below.y + below.height) as usize].join("");
-    let overwritten_row = (below.y..below.y + below.height).find(|&row| {
-        let row = row as usize;
-        !picker_rows[row].trim().is_empty() && picker_rows[row] != both_rows[row]
-    });
-    assert!(
-        overwritten_row.is_some(),
-        "question replaces nonempty picker content in the overlap"
-    );
-    assert!(
-        !picker_below.contains(QUESTION_TEXT),
-        "question content disappears without the question float"
+        shown.contains(QUESTION_TEXT) && shown.contains("defer"),
+        "{shown}"
     );
 }
 
 #[test]
-fn bell_deferred_until_idle_promotion() {
+fn the_bell_rings_when_something_that_is_asked_shows() {
     let mut app = streaming_app();
-    keep_typing(&mut app);
+    app.keep_writing();
     let answer = register_root_answer(&mut app);
     let actions = ask(&mut app, permission_request_event(answer.key()), None);
-    assert!(
-        actions.iter().all(|a| !matches!(a, Action::Bell)),
-        "no Action::Bell on arrival while deferred"
-    );
-    assert!(
-        !app.take_pending_bell(),
-        "no bell on arrival while deferred"
-    );
-    assert_eq!(app.input_queue.len(), 1);
-    stop_typing(&mut app);
-    let _ = app.tick();
-    assert!(app.permission_active());
-    assert!(app.take_pending_bell(), "bell fires on idle promotion");
+    assert!(actions.iter().all(|it| !matches!(it, Action::Bell)));
+    assert!(!app.take_pending_bell());
+    app.pause();
+    assert!(app.permission_active() && app.take_pending_bell());
+    app.pause();
+    assert!(!app.take_pending_bell(), "once");
 }
 
+/// Also below a list: the user may look away from it.
 #[test]
-fn bell_deferred_until_modal_close_promotion() {
-    let mut app = test_app();
+fn the_bell_rings_for_a_permission_below_a_list() {
+    let mut app = streaming_app();
     app.run_builtin(BuiltinAction::ModelPicker);
-    keep_typing(&mut app);
-    app.status = Status::Streaming;
-    app.run_id = 1;
     let answer = register_root_answer(&mut app);
-    let actions = ask(&mut app, permission_request_event(answer.key()), None);
-    assert!(
-        actions.iter().all(|a| !matches!(a, Action::Bell)),
-        "no Action::Bell on arrival behind a modal"
-    );
-    assert!(
-        !app.take_pending_bell(),
-        "no bell on arrival while deferred behind a modal"
-    );
-    assert_eq!(app.input_queue.len(), 1);
-    app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(app.permission_active(), "promoted when the modal closed");
-    assert!(
-        app.take_pending_bell(),
-        "bell fires on modal-close promotion"
-    );
+    ask(&mut app, permission_request_event(answer.key()), None);
+    assert!(app.take_pending_bell());
 }
 
 #[test]
-fn active_surface_survives_typing_ticks() {
+fn writing_does_not_hide_a_question_that_is_there() {
     let mut app = test_app();
-    let (active, _event_rx, _cmd_tx) = open_question_win(&mut app, true);
-    assert!(active, "idle question activates immediately");
+    let (_events, _window) = open_question_win(&mut app, true);
+    app.keep_writing();
+    let _ = app.tick();
+    assert!(app.question_active() && app.screen.floats.is_focused());
+}
+
+/// It asks nothing, so it never waits, and the plan stays as it is.
+#[test_case(makima_lua::Split::Below, true ; "below")]
+#[test_case(makima_lua::Split::Panel, false ; "panel")]
+#[test_case(makima_lua::Split::None, true ; "popup")]
+fn a_window_that_asks_nothing_opens_at_once(split: makima_lua::Split, focus: bool) {
+    let mut app = test_app();
+    app.keep_writing();
+    set_root_mode(&mut app, Mode::Plan);
+    app.state.plan = PlanState::Ready(PathBuf::from("test-plan.md"));
+    let buf = Arc::new(makima_agent::SharedBuf::new());
+    let config = makima_lua::FloatConfig {
+        split,
+        height: makima_lua::Dimension::Abs(4),
+        ..makima_lua::FloatConfig::default()
+    };
+    let (event_tx, _event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
+    let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
+    app.handle_open_win(buf, config, focus, event_tx, cmd_rx);
+    assert_eq!(app.screen.floats.is_focused(), focus);
+    assert!(!app.awaiting_input() && !app.take_pending_bell());
+    assert!(app.state.plan.is_ready());
+}
+
+#[test]
+fn one_ask_shows_after_the_other() {
+    let mut app = test_app();
+    app.keep_writing();
+    app.ask_user(bash_perm_demand());
+    let (_events, _window) = open_question_win(&mut app, true);
+    assert!(!app.screen.floats.is_focused() && !app.take_pending_bell());
+
+    app.pause();
+    assert!(app.permission_active() && !app.question_active());
+    press(&mut app, KeyCode::Char('y'));
     assert!(app.question_active());
-    keep_typing(&mut app);
-    for _ in 0..3 {
-        app.update(Msg::Key(key(KeyCode::Char('a'))));
-        let _ = app.tick();
-    }
-    assert!(
-        app.question_active(),
-        "active surface is not re-deferred by typing ticks"
-    );
-    assert!(
-        app.screen.floats.is_focused(),
-        "focus retained across ticks"
-    );
-    assert!(
-        app.input_queue.is_empty(),
-        "active surface is not re-queued"
-    );
-}
-
-#[test]
-fn non_input_window_not_deferred() {
-    fn open_non_input(split: makima_lua::Split, focus: bool) -> App {
-        let mut app = test_app();
-        keep_typing(&mut app);
-        // Plan mode with a ready plan: `transition_plan(InteractivePrompt)`
-        // would flip it back to drafting, so a ready plan afterwards proves the
-        // non-input path never invokes it.
-        set_root_mode(&mut app, Mode::Plan);
-        app.state.plan = PlanState::Ready(PathBuf::from("test-plan.md"));
-        let buf = Arc::new(makima_agent::SharedBuf::new());
-        let config = makima_lua::FloatConfig {
-            split,
-            height: makima_lua::Dimension::Abs(4),
-            ..makima_lua::FloatConfig::default()
-        };
-        let (event_tx, _event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
-        let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-        let active = app.handle_open_win(buf, config, focus, event_tx, cmd_rx);
-        assert!(active, "non-input window is never deferred");
-        assert!(app.input_queue.is_empty(), "queue untouched");
-        assert!(!app.take_pending_bell(), "no bell for a non-input window");
-        assert!(
-            app.state.plan.is_ready(),
-            "non-input window does not trigger transition_plan"
-        );
-        app
-    }
-
-    let below = open_non_input(makima_lua::Split::Below, true);
-    assert!(
-        below.screen.floats.is_focused(),
-        "tool-output below split keeps focus"
-    );
-    let panel = open_non_input(makima_lua::Split::Panel, false);
-    assert!(
-        !panel.screen.floats.is_focused(),
-        "panel with focus=false stays unfocused"
-    );
-    let popup = open_non_input(makima_lua::Split::None, true);
-    assert!(
-        popup.screen.floats.is_focused(),
-        "centered popup keeps focus"
-    );
-}
-
-#[test]
-fn second_demand_enqueues_not_zombie() {
-    let mut app = test_app();
-    keep_typing(&mut app);
-    app.begin_input_demand(bash_perm_demand());
-    let (active, _event_rx, _cmd_tx) = open_question_win(&mut app, true);
-    assert!(!active, "second demand queues while the first is queued");
-    assert_eq!(app.input_queue.len(), 2);
-    assert!(matches!(app.input_queue[0].kind, InputKind::Permission));
-    assert!(matches!(app.input_queue[1].kind, InputKind::Question));
-    assert!(!app.permission_active());
-    assert!(!app.question_active());
-    assert!(
-        !app.screen.floats.is_focused(),
-        "queued question float is not focused"
-    );
-    assert!(!app.permission_prompt.is_open());
-    assert!(
-        !app.take_pending_bell(),
-        "no zombie bell on the second arrival"
-    );
-
-    stop_typing(&mut app);
-    let _ = app.tick();
-    assert!(app.permission_active(), "head permission promotes first");
-    assert_eq!(app.input_queue.len(), 1, "question still queued");
-
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert!(!app.permission_active(), "answering closes the permission");
-    stop_typing(&mut app);
-    let _ = app.tick();
-    assert!(
-        app.question_active(),
-        "question promotes after the permission resolves"
-    );
-    assert!(app.input_queue.is_empty());
-}
-
-#[test]
-fn queued_permission_no_overlay_side_effects() {
-    let mut app = test_app();
-    keep_typing(&mut app);
-    app.begin_input_demand(bash_perm_demand());
-    assert!(
-        !app.any_overlay_open(),
-        "queued prompt does not count as an overlay"
-    );
-    assert!(!app.permission_prompt.is_open());
-    assert!(!app.has_modal_overlay(), "no modal blocks input clicks");
-    let (_msg, _bottom, _status, input, _splits) = app.layout_geometry(RENDER_AREA);
-    assert!(input.height > 0, "input box present");
-    let _ = rendered(&mut app);
-    let zone = app
-        .screen
-        .pointer
-        .zones
-        .zone_at(input.y + 1, input.x + 1)
-        .expect("input position has a zone");
-    assert_eq!(
-        zone.zone,
-        SelectionZone::Input,
-        "Input zone is not shadowed by an Overlay while a permission is queued"
-    );
-}
-
-#[test]
-fn alt_m_when_nothing_active_is_noop() {
-    let mut app = test_app();
-    app.last_input = None;
-    let actions = app.update(Msg::Key(alt_m()));
-    assert!(actions.is_empty(), "Alt+M is consumed without side effects");
-    assert!(app.input_queue.is_empty());
-    assert!(!app.permission_active());
-    assert!(!app.question_active());
-}
-
-#[test]
-fn alt_m_defers_active_permission_until_submit() {
-    let mut app = test_app();
-    app.last_input = None;
-    assert!(
-        !app.begin_input_demand(bash_perm_demand()),
-        "idle demand activates immediately"
-    );
-    assert!(app.permission_active());
-
-    app.update(Msg::Key(alt_m()));
-    assert!(!app.permission_active(), "Alt+M hides the active prompt");
-    assert!(!app.permission_prompt.is_open(), "prompt closed on defer");
-    assert_eq!(app.input_queue.len(), 1, "deferred demand is queued");
-    assert!(
-        app.input_queue[0].hold_until_submit,
-        "manual defer holds until submit"
-    );
-
-    // The 2s idle timer must NOT release a manual hold.
-    stop_typing(&mut app);
-    let _ = app.tick();
-    assert!(!app.permission_active(), "hold ignores the idle timer");
-    assert!(!app.permission_prompt.is_open(), "prompt still hidden");
-    assert_eq!(app.input_queue.len(), 1);
-
-    // Typing in the freed input box must not answer the deferred prompt.
-    app.update(Msg::Key(key(KeyCode::Char('h'))));
-    assert!(
-        !app.permission_prompt.is_open(),
-        "typing does not misanswer"
-    );
-
-    // Submitting the focused input box releases the hold and re-promotes.
-    let actions = app.handle_submit(Submission::empty());
-    assert!(actions.is_empty(), "empty submit yields nothing");
-    assert!(app.submit_released, "submit arms the release");
-    let _ = app.promote_deferred_if_ready();
-    assert!(app.input_queue.is_empty());
-    assert!(app.permission_active(), "prompt re-promotes after submit");
-}
-
-#[test]
-fn alt_m_defers_active_question_until_submit() {
-    let mut app = test_app();
-    app.last_input = None;
-    let (active, _event_rx, _cmd_tx) = open_question_win(&mut app, true);
-    assert!(active, "idle question activates immediately");
-    assert!(app.question_active());
+    assert!(!app.screen.floats.is_focused(), "not under a finger");
+    app.pause();
     assert!(app.screen.floats.is_focused());
+}
+
+#[test]
+fn alt_m_does_nothing_without_an_ask() {
+    let mut app = test_app();
+    assert!(app.update(Msg::Key(alt_m())).is_empty());
+    assert!(!app.is_put_off());
+}
+
+#[derive(Clone, Copy)]
+enum ComesBack {
+    WithAltM,
+    WithTheNextMessage,
+}
+
+/// What was typed for the model stays, as it was typed for this very prompt.
+#[test_case(ComesBack::WithAltM ; "with_alt_m")]
+#[test_case(ComesBack::WithTheNextMessage ; "with_the_next_message")]
+fn a_permission_that_was_put_off_comes_back(how: ComesBack) {
+    let mut app = test_app();
+    ask_and_read(&mut app, bash_perm_demand());
+    for code in ['n', 'n', 'o'] {
+        press(&mut app, KeyCode::Char(code));
+    }
+    let row = |app: &mut App| {
+        let rows = rendered_area(app);
+        rows.into_iter().find(|row| row.contains("guide"))
+    };
+    let typed = row(&mut app).expect("the advice is on screen");
 
     app.update(Msg::Key(alt_m()));
-    assert!(!app.question_active(), "Alt+M defers the question float");
-    assert!(
-        !app.screen.floats.is_focused(),
-        "float releases focus on defer"
-    );
-    assert_eq!(app.input_queue.len(), 1);
-    assert!(app.input_queue[0].hold_until_submit);
+    app.pause();
+    assert!(!app.permission_active() && app.is_put_off());
+    assert!(!app.awaiting_input());
+    press(&mut app, KeyCode::Char('h'));
+    assert_eq!(app.input_box.buffer.value(), "h");
 
-    // The 2s idle timer must NOT release a manual hold either.
-    stop_typing(&mut app);
+    match how {
+        ComesBack::WithAltM => {
+            app.update(Msg::Key(alt_m()));
+        }
+        ComesBack::WithTheNextMessage => {
+            app.press_enter();
+        }
+    }
     let _ = app.tick();
-    assert!(!app.question_active(), "hold ignores the idle timer");
-    assert!(!app.screen.floats.is_focused(), "float stays unfocused");
-    assert_eq!(app.input_queue.len(), 1);
+    assert!(app.permission_active() && !app.is_put_off());
+    app.pause();
+    assert_eq!(row(&mut app).unwrap(), typed);
+}
+
+#[test]
+fn a_question_in_a_window_that_was_put_off_comes_back_with_the_focus() {
+    let mut app = test_app();
+    let (_events, _window) = open_question_win(&mut app, true);
+    app.update(Msg::Key(alt_m()));
+    app.pause();
+    assert!(!app.question_active() && !app.screen.floats.is_focused());
 
     let _ = app.handle_submit(Submission::empty());
-    let _ = app.promote_deferred_if_ready();
-    assert!(app.input_queue.is_empty());
-    assert!(app.question_active(), "float re-promotes after submit");
-    assert!(
-        app.screen.floats.is_focused(),
-        "focus restored on question promotion"
-    );
+    app.pause();
+    assert!(app.question_active() && app.screen.floats.is_focused());
 }
 
 /// Opens a focused centered popup and returns what its plugin holds.
@@ -674,124 +502,62 @@ pub(super) fn open_popup(
     let (cmd_tx, cmd_rx) = flume::bounded(8);
     let buf = Arc::new(makima_agent::SharedBuf::new());
     let config = makima_lua::FloatConfig::default();
-    assert!(app.handle_open_win(buf, config, true, event_tx, cmd_rx));
+    app.handle_open_win(buf, config, true, event_tx, cmd_rx);
     (event_rx, cmd_tx)
 }
 
 /// Enter in a form submits its first option, so a form nobody sees must never
 /// get the keys.
 #[test]
-fn closing_a_popup_never_focuses_a_held_question() {
+fn closing_a_popup_never_focuses_a_question_that_was_put_off() {
     let mut app = test_app();
-    let (active, form_events, _form) = open_question_win(&mut app, true);
-    assert!(active);
+    let (events, _window) = open_question_win(&mut app, true);
     app.update(Msg::Key(alt_m()));
     let (_popup_events, popup) = open_popup(&mut app);
     assert!(app.screen.floats.is_focused());
 
-    popup.send(makima_lua::WinCommand::Close).unwrap();
-    let _ = app.tick();
-    app.update(Msg::Key(key(KeyCode::Char('h'))));
-
-    assert!(form_events.is_empty(), "the hidden form got a key");
+    close(&mut app, &popup);
+    app.pause();
+    press(&mut app, KeyCode::Char('h'));
+    assert!(events.is_empty(), "the hidden form got a key");
     assert_eq!(app.input_box.buffer.value(), "h");
-    assert!(app.held_input_pending(), "the question is still held");
+    assert!(app.is_put_off());
 }
 
 #[test]
-fn closing_a_popup_gives_the_keys_back_to_the_active_question() {
+fn closing_a_popup_gives_the_keys_back_to_the_question() {
     let mut app = test_app();
-    let (active, form_events, _form) = open_question_win(&mut app, true);
-    assert!(active);
+    let (events, _window) = open_question_win(&mut app, true);
     let (_popup_events, popup) = open_popup(&mut app);
-    app.update(Msg::Key(key(KeyCode::Char('h'))));
-    assert!(form_events.is_empty(), "the popup has the keys");
+    press(&mut app, KeyCode::Down);
+    assert!(events.is_empty(), "the popup has the keys");
 
-    popup.send(makima_lua::WinCommand::Close).unwrap();
-    let _ = app.tick();
-    app.update(Msg::Key(key(KeyCode::Char('h'))));
-
-    assert_eq!(form_events.len(), 1);
+    close(&mut app, &popup);
+    app.pause();
+    press(&mut app, KeyCode::Down);
+    assert_eq!(events.len(), 1);
 }
 
 #[test]
-fn alt_m_toggles_back_to_the_held_permission() {
-    let mut app = test_app();
-    app.last_input = None;
-    assert!(!app.begin_input_demand(bash_perm_demand()));
-    assert!(app.permission_active());
-
-    app.update(Msg::Key(alt_m()));
-    assert!(!app.permission_active());
-    assert!(app.held_input_pending(), "held demand reports pending");
-
-    let actions = app.update(Msg::Key(alt_m()));
-    assert!(actions.is_empty(), "toggle yields no agent actions");
-    assert!(
-        app.permission_active(),
-        "second Alt+M restores the held prompt"
-    );
-    assert!(app.input_queue.is_empty());
-    assert!(!app.held_input_pending());
-}
-
-#[test]
-fn alt_m_toggle_ignores_auto_deferred_head() {
-    // An auto-deferral (typing window) at the head promotes via the idle
-    // timer; Alt+M must not force it, nor reach past FIFO order.
-    let mut app = test_app();
-    keep_typing(&mut app);
-    assert!(app.begin_input_demand(bash_perm_demand()));
-    assert!(!app.held_input_pending());
-
-    app.update(Msg::Key(alt_m()));
-    assert!(
-        !app.permission_active(),
-        "auto-deferred head is not promoted by Alt+M"
-    );
-    assert_eq!(app.input_queue.len(), 1);
-
-    stop_typing(&mut app);
-    let _ = app.tick();
-    assert!(app.permission_active(), "idle timer still releases it");
-}
-
-#[test]
-fn defer_hint_pins_above_the_bottom_bar_until_restored() {
-    let hint_row = |rows: &[String]| rows[RENDER_AREA.height as usize - 2].clone();
-
+fn the_hint_of_what_was_put_off_is_above_the_bottom_bar_until_it_comes_back() {
+    let hint_row = |app: &mut App| rendered_area(app)[RENDER_AREA.height as usize - 2].clone();
     let mut app = test_app();
     show_bar(
         &mut app,
         vec![entry(BOTTOM_BAR_HANDLE, BOTTOM_BAR_TEXT, BarScope::Global)],
     );
-    app.last_input = None;
-    assert!(!app.begin_input_demand(bash_perm_demand()));
-    let baseline = rendered_area(&mut app);
-    assert!(
-        !hint_row(&baseline).contains("Undefer"),
-        "no hint while the prompt is active"
-    );
+    ask_and_read(&mut app, bash_perm_demand());
+    assert!(!hint_row(&mut app).contains("Undefer"));
 
     app.update(Msg::Key(alt_m()));
-    let deferred = rendered_area(&mut app);
-    let row = hint_row(&deferred);
-    assert!(
-        row.contains("Undefer pending model input"),
-        "hint appears once the demand is deferred"
-    );
-    assert!(
-        row.starts_with('('),
-        "the hint sits flush with the left edge: {row:?}"
-    );
-    assert!(deferred.last().unwrap().contains(BOTTOM_BAR_TEXT));
+    let row = hint_row(&mut app);
+    assert!(row.contains("Undefer pending model input"));
+    assert!(row.starts_with('('), "flush with the left edge: {row:?}");
+    let rows = rendered_area(&mut app);
+    assert!(rows.last().unwrap().contains(BOTTOM_BAR_TEXT));
 
     app.update(Msg::Key(alt_m()));
-    let restored = rendered_area(&mut app);
-    assert!(
-        !hint_row(&restored).contains("Undefer"),
-        "hint clears once the demand is restored"
-    );
+    assert!(!hint_row(&mut app).contains("Undefer"));
 }
 
 #[test]
@@ -1005,36 +771,31 @@ fn selecting_a_background_task_row_renders_its_chat() {
 #[derive(Clone, Copy)]
 enum Prompt {
     Open,
-    /// Until the user stops typing.
-    Queued,
-    /// By the user, until the next submit.
+    /// Until the user stops writing.
+    HeldBack,
+    /// By the user, until the next message.
     PutOff,
 }
 
 /// The run that asked can be gone by then, as after a cancel.
 #[test_case(Prompt::PutOff ; "put_off")]
 #[test_case(Prompt::Open ; "open")]
-#[test_case(Prompt::Queued ; "queued")]
+#[test_case(Prompt::HeldBack ; "held_back")]
 fn a_withdrawn_prompt_goes_and_the_next_one_stays(prompt: Prompt) {
     let mut app = streaming_app();
-    if matches!(prompt, Prompt::Queued) {
-        app.last_input = Some(Instant::now());
+    if matches!(prompt, Prompt::HeldBack) {
+        app.keep_writing();
     }
-    let (gone, stays) = (bash_perm_demand(), bash_perm_demand());
-    let ask_of = |demand: &InputDemand| demand.perm.as_ref().unwrap().ask;
-    let (gone_ask, stays_ask) = (ask_of(&gone), ask_of(&stays));
-    app.begin_input_demand(gone);
+    ask_and_read(&mut app, bash_perm_demand());
+    let gone = app.permission_prompt.answer_key().unwrap();
     if matches!(prompt, Prompt::PutOff) {
-        assert!(app.defer_active_input());
+        app.update(Msg::Key(alt_m()));
     }
-    app.begin_input_demand(stays);
-
-    app.update(Msg::Ask(AskNews::Withdrawn(gone_ask)));
-    app.last_input = None;
-    let _ = app.tick();
-    assert!(app.input_queue.is_empty());
-    assert!(app.permission_active());
-    assert_eq!(app.permission_prompt.answer_key(), Some(stays_ask));
+    app.ask_user(bash_perm_demand());
+    app.update(Msg::Ask(AskNews::Withdrawn(gone)));
+    app.pause();
+    assert!(app.permission_active() && app.asks.waiting.is_empty());
+    assert_ne!(app.permission_prompt.answer_key(), Some(gone));
 }
 
 /// What the turn that made a call does after the call moved.

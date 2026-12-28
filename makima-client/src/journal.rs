@@ -23,8 +23,8 @@ use crate::{
     view::{Agent, Milestone},
     wire::{
         AgentRecord, Before, Block, CallOp, Change as StateChange, Delivery, Happening, JobCall,
-        JobResult, Maybe, Message, ModeName, ModelName, OutputLines, Payload, Picture, PlanEntry,
-        Post, Record, Thinking, TurnOutcome, cost_of,
+        JobResult, Maybe, Message, ModeName, ModelName, OutputLines, Picture, PlanEntry, Post,
+        Record, Thinking, TurnOutcome, cost_of,
     },
 };
 
@@ -1149,10 +1149,7 @@ impl Journal {
                 let conversation = self.of(&agent);
                 (conversation.broke_off, conversation.stop) = (None, None);
                 // No message has what a model wrote before it failed.
-                let text = match result.text.0 {
-                    Some(Payload::Inline { value }) => Some(value),
-                    _ => None,
-                };
+                let text = result.text.0.and_then(|text| text.value.0);
                 let text = text.filter(|text| {
                     let is_there = text.trim().is_empty() || conversation.has_said(text);
                     outcome.failure().is_some() && !is_there

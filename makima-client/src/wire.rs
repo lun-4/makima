@@ -462,13 +462,12 @@ record! {
     }
 }
 
-tagged! {
+record! {
     /// Of `makima_storage::session_state::StoredPayload`.
     #[derive(Debug, Eq, PartialEq)]
-    pub(crate) enum Payload by "storage" {
-        "inline" => Inline { value: String },
-        // A long one is in a file of its own.
-        "offloaded" => Offloaded,
+    pub(crate) struct Payload {
+        /// Says where it is, if it is a long one.
+        pub(crate) value: Maybe<String>,
     }
 }
 

@@ -166,6 +166,8 @@ export type SessionAction =
   | "stop"
   | "escape"
   | { stop_asker: { ask: string } }
+  | "put_off"
+  | "take_up"
   | "background"
   | { delete_queued: { id: string } }
   | { edit_queued: { id: string } }
@@ -246,7 +248,7 @@ export type Item =
   | { agent: { text: string; writer: string | null; pictures: number } }
   | { thinking: { text: string; writer: string | null } }
   | { note: { text: string; is_error: boolean } }
-  | { tool: { call: string; name: string; header: string; state: ToolState; lines: Array<string>; duration_ms: number | null; annotation: string | null; output_lines: number; made: Array<MadeCall>; shows_made: boolean; spent: Spent | null } }
+  | { tool: { call: string; name: string; header: string; state: ToolState; lines: Array<string>; duration_ms: number | null; annotation: string | null; output_lines: number; made: Array<MadeCall>; made_before: number; shows_made: boolean; spent: Spent | null } }
   | { milestone: Milestone };
 
 export type Milestone =
@@ -261,7 +263,7 @@ export type Spent = { used: Used | null; noted: string | null; model: string | n
 
 export type Used = { input: number; output: number; cost: number | null; is_total: boolean };
 
-export type MadeCall = { call: string; depth: number; name: string; header: string; state: ToolState; annotation: string | null; output_lines: number; shows_made: boolean; spent: Spent | null };
+export type MadeCall = { call: string; depth: number; name: string; header: string; state: ToolState; annotation: string | null; output_lines: number; made_before: number; shows_made: boolean; spent: Spent | null };
 
 export type ToolState =
   | "running"

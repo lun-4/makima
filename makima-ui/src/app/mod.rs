@@ -3,6 +3,7 @@
 //! `run_id` invalidates in-flight agent events. Only `record_run_start` and
 //! the cancel fence write it. Everything else only reads it.
 
+pub(crate) mod asked;
 mod composer;
 mod image_paste;
 pub(crate) mod late;
@@ -47,6 +48,7 @@ use crate::components::file_completion::{
     CompletionAction, CompletionItem, FileCompletionMenu, at_token_query, at_token_range,
 };
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
+use crate::components::front::{Front, Kind};
 use crate::components::help_modal::HelpModal;
 use crate::components::input::{InputAction, InputBox, ParkedInput, Submission};
 use crate::components::keybindings::key;
@@ -56,7 +58,7 @@ use crate::components::lua_picker::{LuaPicker, LuaPickerAction};
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::menu::{MenuAction, MenuItem, MenuKind};
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
-use crate::components::permission_prompt::{Asker, PermissionPrompt};
+use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::picker::Picker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::pointer::MIDDLE_SCROLL_INTERVAL;
@@ -90,7 +92,7 @@ use makima_agent::plan_state;
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentMode, CompactionStatus, Envelope,
-    ImageSource, RetryInfo, SharedBuf, SubagentInfo, ToolDoneEvent, TurnCancellationReason,
+    ImageSource, RetryInfo, SubagentInfo, ToolDoneEvent, TurnCancellationReason,
 };
 use makima_client::Drafts;
 use makima_commands::{CommandError, SlashClass, classify_input};
@@ -103,11 +105,11 @@ use makima_lua::SessionEnd;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
     AgentLifecycle, AnswerKey, Approved, AskAnswer, AskNews, Asked, AskedFor, BarReader,
-    BarSnapshot, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig,
-    FrontendAnswer, FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader,
-    LuaPort, NoticeLevel, PlanChange, PlanContent, ShownConfig, Split, StateSetParams, ToastEntry,
-    ToastEvent, ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinCommand,
-    WinEvent, WinView, activation, normalize_key,
+    BarSnapshot, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FrontendAnswer,
+    FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
+    NoticeLevel, PlanChange, PlanContent, ShownConfig, StateSetParams, ToastEntry, ToastEvent,
+    ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinView, activation,
+    normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -135,6 +137,7 @@ use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
 #[cfg(test)]
 pub(crate) use queue::QueuedMessage;
 
+use asked::{Asks, Demand, Over};
 #[cfg(test)]
 pub(crate) use composer::{DRAFT_CARRIED, NOT_KEPT, REPLACED};
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
@@ -184,10 +187,6 @@ const TRUSTED_PREFIX: &str = "Trusted this folder: ";
 const MISSING_TOOL_COMPLETION: &str = "Tool did not report completion before the turn ended";
 
 const NOTIFICATION_PREVIEW_CHARS: usize = 120;
-
-/// A tool-call demand that needs the user's input is held this long after the
-/// last keystroke before it steals focus, so it does not interrupt mid-typing.
-pub const INPUT_DEFER: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Notification {
@@ -289,55 +288,10 @@ pub enum Msg {
     Ask(AskNews),
 }
 
-/// The two input-demanding surfaces that can be deferred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InputKind {
-    Permission,
-    Question,
-}
-
-/// A queued permission request's payload; lives in the queue so the prompt is
-/// not opened (and does not contaminate overlay state) until activation.
-#[derive(Debug, Clone)]
-pub(crate) struct PermissionPayload {
-    ask: AnswerKey,
-    tool: ToolKey,
-    scopes: Vec<String>,
-}
-
 /// The form of the `question` tool, with what the user filled in so far.
 pub(crate) struct OpenQuestion {
     ask: AnswerKey,
     form: QuestionForm,
-}
-
-/// Tells one question of a session from the next.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum QuestionId {
-    /// Of the `question` tool.
-    Asked(AnswerKey),
-    /// A plugin asks in a window of its own.
-    Window(u32),
-}
-
-/// One entry in the input-arbitration queue. FIFO: only the head can activate.
-pub(crate) struct InputDemand {
-    kind: InputKind,
-    blocked_by_modal: bool,
-    /// Alt+M manual deferral: held until the next submit instead of the 2s
-    /// idle timer. Auto-deferrals keep this `false`.
-    hold_until_submit: bool,
-    perm: Option<PermissionPayload>,
-    /// `None` when a plugin's own window asks.
-    question: Option<Box<OpenQuestion>>,
-}
-
-impl InputDemand {
-    /// `None` when a plugin's own window asks.
-    fn ask(&self) -> Option<AnswerKey> {
-        let question = self.question.as_ref().map(|question| question.ask);
-        self.perm.as_ref().map(|perm| perm.ask).or(question)
-    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -380,7 +334,7 @@ pub struct App {
     pub(super) file_picker: FilePickerModal,
     pub(super) file_completion: FileCompletionMenu,
     pub(super) permission_prompt: PermissionPrompt,
-    /// The form on screen. A deferred one waits in `input_queue`.
+    /// The form on screen. Others wait in `asks`.
     pub(super) question: Option<Box<OpenQuestion>>,
     pub(super) plan_form: PlanForm,
     /// Whose plan form and input are up, `None` for the main chat. Follows
@@ -415,17 +369,9 @@ pub struct App {
     pub(super) screen: SessionScreen,
     pub(super) clipboard: ClipboardState,
     pub(super) last_esc: Option<Instant>,
-    /// Last user keystroke/paste; `None` until the first. Drives input deferral.
-    pub(super) last_input: Option<Instant>,
-    /// The input surface currently shown/focused (`None` when nothing is live).
-    pub(super) active_input: Option<InputKind>,
-    /// Pending input demands in arrival order; the head promotes when idle.
-    pub(super) input_queue: VecDeque<InputDemand>,
-    /// Bell owed by a promotion/arrival; drained by the event loop after tick.
+    asks: Asks,
+    /// The event loop rings it, and takes it with that.
     pub(super) pending_bell: bool,
-    /// Armed by a keyboard submit (main or subagent input) to release a manual
-    /// Alt+M hold; consumed by the next promotion pass.
-    pub(super) submit_released: bool,
     /// The user sent a command that ends this session, and the worker did not say so yet.
     pub(super) is_resetting: bool,
     pub(crate) pending_dirty: Dirty,
@@ -584,11 +530,8 @@ impl App {
             screen: SessionScreen::default(),
             clipboard: ClipboardState::new(),
             last_esc: None,
-            last_input: None,
-            active_input: None,
-            input_queue: VecDeque::new(),
+            asks: Asks::default(),
             pending_bell: false,
-            submit_released: false,
             is_resetting: false,
             trust_question: None,
             goes_to_daemon: None,
@@ -957,10 +900,6 @@ impl App {
             && self.loaded_chat == key
     }
 
-    fn plan_form_active(&self) -> bool {
-        self.focused_plan_path().is_some() && self.plan_form.is_visible()
-    }
-
     /// Puts `model` first in the picker now and has the worker store it.
     pub(crate) fn record_recent_model(&mut self, model: &ModelId) {
         let recents = iter::once(model.clone())
@@ -1079,7 +1018,8 @@ impl App {
         if self.status != Status::Streaming && self.plan_form_active() {
             return Some(Notification::PlanReady);
         }
-        (self.question_active() || self.question_waits()).then_some(Notification::QuestionRequested)
+        self.question_active()
+            .then_some(Notification::QuestionRequested)
     }
 
     pub fn tick_error_expiry(&mut self) -> Dirty {
@@ -1128,6 +1068,7 @@ impl App {
 
     pub fn update(&mut self, msg: Msg) -> Vec<Action> {
         self.sync_focused_queue();
+        self.update_asks();
         match &msg {
             Msg::Key(key) if key.kind == CrosstermKeyEventKind::Release => return vec![],
             Msg::Key(key) => {
@@ -1145,12 +1086,9 @@ impl App {
             _ => {}
         }
         let actions = match msg {
-            Msg::Key(key) => {
-                self.last_input = Some(Instant::now());
-                self.handle_key(key)
-            }
+            Msg::Key(key) if self.is_enter_early(key) => vec![],
+            Msg::Key(key) => self.handle_key(key),
             Msg::Paste(text) => {
-                self.last_input = Some(Instant::now());
                 self.route_paste(&pasted_lines(&text));
                 vec![]
             }
@@ -1175,13 +1113,10 @@ impl App {
             }
         };
         self.sync_loaded_chat();
-        // A modal-closing key or an answered permission yields the next demand
-        // immediately, rather than waiting for the next 100ms tick.
-        let dirty = self.promote_deferred_if_ready();
-        self.pending_dirty |= dirty;
-        if self.has_modal_overlay() || self.permission_active() {
+        if self.over().is_some() {
             self.screen.menu.close();
         }
+        self.update_asks();
         self.check_pointer();
         actions
     }
@@ -1277,7 +1212,6 @@ impl App {
         if let Some(answer) = answer
             && let Some(question) = self.question.take()
         {
-            self.active_input = None;
             self.answer(question.ask, AskAnswer::Answers(answer));
         }
     }
@@ -1285,12 +1219,12 @@ impl App {
     pub(super) fn dispatch_click(&mut self, target: ClickTarget, pos: Position) -> Vec<Action> {
         match target {
             ClickTarget::DeferInput => {
-                self.toggle_defer_input();
+                self.toggle_put_off();
                 vec![]
             }
             ClickTarget::KeyHint(key) => match self.screen.pointer.hits.surface_at(pos) {
                 Some(Surface::Picker(picker)) => self.handle_picker_key(picker, key),
-                Some(Surface::Plan) => self.handle_key(key),
+                Some(Surface::Plan) if self.front() == Front::Plan => self.handle_key(key),
                 _ => vec![],
             },
             ClickTarget::PickerInput(picker) => {
@@ -1321,17 +1255,23 @@ impl App {
                 vec![]
             }
             ClickTarget::PermissionHint { row, cell } => {
-                if let Some(answer) = self.permission_prompt.click_hint(row, cell) {
+                if self.takes_click_on(Kind::Permission)
+                    && let Some(answer) = self.permission_prompt.click_hint(row, cell)
+                {
                     self.answer_permission(answer);
                 }
                 vec![]
             }
             ClickTarget::PermissionGuidance => {
-                self.permission_prompt.click_guidance(pos);
+                if self.takes_click_on(Kind::Permission) {
+                    self.permission_prompt.click_guidance(pos);
+                }
                 vec![]
             }
             ClickTarget::Question => {
-                self.act_on_question(|form| form.click(pos));
+                if self.takes_click_on(Kind::Question) {
+                    self.act_on_question(|form| form.click(pos));
+                }
                 vec![]
             }
             ClickTarget::CompletionRow { grid, index } => {
@@ -1348,7 +1288,10 @@ impl App {
                 }
             }
             ClickTarget::PlanRow(row) => {
-                if !self.plan_approval_pending && self.plan_form.select_row(row as usize) {
+                if self.front() == Front::Plan
+                    && !self.plan_approval_pending
+                    && self.plan_form.select_row(row as usize)
+                {
                     self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
                 } else {
                     vec![]
@@ -1813,52 +1756,49 @@ impl App {
     }
 
     fn dispatch_overlay(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
-        // Alt+M hides the active permission/ask surface and returns focus to
-        // the input box; pressed again while a demand is held it restores it.
-        // It is still consumed when neither side of the toggle applies.
+        // It is consumed also when nothing is asked.
         if key::DEFER_INPUT.matches(key) {
-            self.toggle_defer_input();
+            self.toggle_put_off();
             return Some(vec![]);
         }
 
-        if self.phase.is_rewinding() {
-            return Some(vec![]);
-        }
-        if self.rewind_picker.is_open() {
-            return Some(self.handle_rewind_key(key));
-        }
-
-        if self.permission_active() {
-            if let Some(answer) = self.permission_prompt.handle_key(key) {
-                self.answer_permission(answer);
+        let front = self.front();
+        match front {
+            Front::Menu => {
+                let action = match self.screen.menu_key(key) {
+                    MenuKey::Taken => return Some(vec![]),
+                    MenuKey::Chosen(action) => Some(action),
+                    MenuKey::Closes => None,
+                    MenuKey::Passes => {
+                        self.screen.menu.close();
+                        return self.dispatch_overlay(key);
+                    }
+                };
+                self.screen.menu.close();
+                return Some(action.map_or_else(Vec::new, |action| self.apply_menu_action(action)));
             }
-            return Some(vec![]);
-        }
-
-        if self.screen.menu.is_open() && !self.has_modal_overlay() {
-            let action = match self.screen.menu_key(key) {
-                MenuKey::Taken => return Some(vec![]),
-                MenuKey::Chosen(action) => Some(action),
-                MenuKey::Closes => None,
-                MenuKey::Passes => {
-                    self.screen.menu.close();
-                    return self.dispatch_overlay(key);
+            Front::Above(Over::Rewinding) => return Some(vec![]),
+            Front::Above(Over::Help) => {
+                self.help_modal.handle_key(key);
+                return Some(vec![]);
+            }
+            Front::Above(Over::Picker(picker)) => return Some(self.handle_picker_key(picker, key)),
+            Front::Permission => {
+                if let Some(answer) = self.permission_prompt.handle_key(key) {
+                    self.answer_permission(answer);
                 }
-            };
-            self.screen.menu.close();
-            return Some(action.map_or_else(Vec::new, |action| self.apply_menu_action(action)));
-        }
-
-        if self.help_modal.is_open() {
-            self.help_modal.handle_key(key);
-            return Some(vec![]);
-        }
-        if self.form_has_keys() {
-            self.act_on_question(|form| form.handle_key(key));
-            return Some(vec![]);
-        }
-        if self.screen.floats.is_focused() && self.screen.floats.handle_key(key) {
-            return Some(vec![]);
+                return Some(vec![]);
+            }
+            Front::Question if self.question.is_some() => {
+                self.act_on_question(|form| form.handle_key(key));
+                return Some(vec![]);
+            }
+            Front::Question if self.screen.floats.handle_key(key) => return Some(vec![]),
+            Front::Window if self.screen.floats.handle_key(key) => {
+                self.wrote_in_window(key);
+                return Some(vec![]);
+            }
+            Front::Question | Front::Window | Front::Plan | Front::Field => {}
         }
 
         if self.plan_approval_pending {
@@ -1869,12 +1809,8 @@ impl App {
             });
         }
 
-        if self.model_picker.is_open() && self.plan_form_active() {
-            return Some(self.handle_model_picker_key(key));
-        }
-
         // plan_form is non-modal: Passthrough falls through to the rest of dispatch
-        if self.plan_form_active() {
+        if front == Front::Plan {
             let model = self.focused_model();
             let before = self.plan_form.implementation_selection().clone();
             self.plan_form.clear_model_if_current(&model);
@@ -1887,22 +1823,6 @@ impl App {
             if action != PlanFormAction::Passthrough {
                 return Some(self.handle_plan_form_action(action));
             }
-        }
-
-        if self.lua_picker.is_open() {
-            return Some(self.handle_picker_key(PickerId::Lua, key));
-        }
-
-        if !self.permission_active() && self.screen.floats.handle_key(key) {
-            return Some(vec![]);
-        }
-
-        if self.screen.search.is_open() {
-            return Some(self.handle_picker_key(PickerId::Search, key));
-        }
-
-        if self.file_picker.is_open() {
-            return Some(self.handle_picker_key(PickerId::File, key));
         }
 
         if self.queue.lost_focus() {
@@ -1927,13 +1847,6 @@ impl App {
                 _ => {}
             }
             return Some(vec![]);
-        }
-
-        let open = PickerId::KEY_ORDER
-            .into_iter()
-            .find(|id| self.picker(*id).is_open());
-        if let Some(picker) = open {
-            return Some(self.handle_picker_key(picker, key));
         }
 
         if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
@@ -2131,9 +2044,8 @@ impl App {
         if key.is_none() {
             self.state.plan.mark_ready();
         }
-        let typing = self.loaded_chat == key && self.is_busy();
         if let Some((form, _)) = self.plan_form_entry(key) {
-            form.on_plan_submitted(typing);
+            form.on_plan_submitted();
         }
         if let Some(chat) = self
             .chats
@@ -2450,6 +2362,9 @@ impl App {
 
     fn handle_input_action(&mut self, action: InputAction) -> Vec<Action> {
         let streaming = self.focused_streaming();
+        if matches!(action, InputAction::PaletteSync(_)) {
+            self.wrote();
+        }
         match action {
             InputAction::Submit(sub) => {
                 self.file_completion.close();
@@ -2811,9 +2726,7 @@ impl App {
     }
 
     pub(crate) fn handle_submit(&mut self, sub: Submission) -> Vec<Action> {
-        // Any main-input submit releases a manual Alt+M hold, so the deferred
-        // panel re-promotes once the user has placed their message.
-        self.submit_released = true;
+        self.turn_to_asks();
         if let Some(ask) = self.pending_auth.pop_front() {
             self.answer(ask, AskAnswer::LoggedIn);
             return vec![];
@@ -2933,10 +2846,7 @@ impl App {
         self.run_id = fence;
         self.queue.fence_cancelled_presentations(fence);
         self.close_all_overlays();
-        // An ask goes once its agent gave it up. The children still wait for
-        // theirs.
-        self.input_queue.retain(|demand| demand.ask().is_some());
-        self.reconcile_active();
+        self.forget_windows();
         self.main_chat().show_cancel_notice(CANCELLED_TEXT, fence);
         if !has_turn {
             self.main_chat().settle_sent();
@@ -3354,16 +3264,15 @@ impl App {
             AskNews::Asked(asked) => self.show_ask(*asked),
             AskNews::Answered(answered) => {
                 let ask = answered.ask;
-                let was_open = self.permission_prompt.answer_key() == Some(ask)
-                    || self.question.as_ref().is_some_and(|open| open.ask == ask)
-                    || self.input_queue.iter().any(|open| open.ask() == Some(ask));
-                self.drop_ask(ask);
+                let was_open = self.drop_ask(ask);
                 self.notify(match was_open {
                     true => Notice::info(answered.to_string()),
                     false => Notice::warn(format!("{answered} {ANSWERED_BEFORE}")),
                 });
             }
-            AskNews::Withdrawn(ask) => self.drop_ask(ask),
+            AskNews::Withdrawn(ask) => {
+                self.drop_ask(ask);
+            }
         }
     }
 
@@ -3382,24 +3291,14 @@ impl App {
         self.chats[chat].retry_info = None;
         match question {
             AskedFor::Permission { tool, scopes } => {
-                let demand = InputDemand {
-                    kind: InputKind::Permission,
-                    blocked_by_modal: self.has_modal_overlay(),
-                    hold_until_submit: false,
-                    perm: Some(PermissionPayload { ask, tool, scopes }),
-                    question: None,
-                };
-                let defer = self.begin_input_demand(demand);
-                if !defer && self.ui_config.bell.permission {
-                    self.pending_bell = true;
-                }
+                self.ask_user(Demand::Permission { ask, tool, scopes });
             }
             AskedFor::Answers(questions) => match QuestionForm::new(
                 &questions,
                 is_subagent.then(|| self.chats[chat].name.as_str()),
             ) {
                 Ok(form) => {
-                    self.begin_question(Some(Box::new(OpenQuestion { ask, form })));
+                    self.ask_user(Demand::Question(Box::new(OpenQuestion { ask, form })));
                 }
                 Err(error) => {
                     self.notify(Notice::error(format!("{UNSHOWABLE_QUESTION}: {error}")));
@@ -3415,81 +3314,6 @@ impl App {
                 }
             }
         }
-    }
-
-    /// Nobody is there to take an answer. The agents ask again once the session
-    /// goes on.
-    fn close_asks(&mut self) {
-        let waiting = self.input_queue.iter().filter_map(InputDemand::ask);
-        let open = self.question.as_ref().map(|question| question.ask);
-        let asks: Vec<_> = waiting
-            .chain(open)
-            .chain(self.permission_prompt.answer_key())
-            .collect();
-        for ask in asks {
-            self.drop_ask(ask);
-        }
-    }
-
-    /// Nobody waits for the user to answer {ask} any more.
-    fn drop_ask(&mut self, ask: AnswerKey) {
-        self.pending_auth.retain(|pending| *pending != ask);
-        self.input_queue.retain(|demand| demand.ask() != Some(ask));
-        if self.permission_prompt.answer_key() == Some(ask) {
-            self.permission_prompt.close();
-            self.pending_dirty |= Dirty::YES;
-        }
-        // Cleared here, or a plugin's window that queues would pass for it.
-        if self
-            .question
-            .take_if(|question| question.ask == ask)
-            .is_some()
-        {
-            self.active_input = None;
-        }
-        self.reconcile_active();
-        let dirty = self.promote_deferred_if_ready();
-        self.pending_dirty |= dirty;
-    }
-
-    /// Asks {question}, or what a plugin's own window asks. False when it had
-    /// to queue.
-    fn begin_question(&mut self, question: Option<Box<OpenQuestion>>) -> bool {
-        let defer = self.begin_input_demand(InputDemand {
-            kind: InputKind::Question,
-            blocked_by_modal: self.has_modal_overlay(),
-            hold_until_submit: false,
-            perm: None,
-            question,
-        });
-        if !defer {
-            self.transition_plan(PlanTrigger::InteractivePrompt);
-        }
-        if (!defer || self.question_waits()) && self.ui_config.bell.ask {
-            self.pending_bell = true;
-        }
-        !defer
-    }
-
-    /// Shared `UiAction::OpenWin` path. Returns `true` when the window went
-    /// active immediately, `false` when an input demand was queued. Non-input
-    /// windows (tool output, panels, centered popups) always return `true`
-    /// and keep their original focus.
-    pub(crate) fn handle_open_win(
-        &mut self,
-        buf: Arc<SharedBuf>,
-        config: FloatConfig,
-        focus: bool,
-        event_tx: flume::Sender<WinEvent>,
-        cmd_rx: flume::Receiver<WinCommand>,
-    ) -> bool {
-        let is_input_demand = config.needs_input && config.split == Split::Below;
-        let active = !is_input_demand || self.begin_question(None);
-        let open_focus = if is_input_demand { active } else { focus };
-        self.screen
-            .floats
-            .open(buf, config, open_focus, event_tx, cmd_rx);
-        active
     }
 
     /// The chat that draws the call {id}, which any agent can have made.
@@ -3703,300 +3527,25 @@ impl App {
     }
 
     fn overlays(&self) -> impl Iterator<Item = &dyn Overlay> {
-        let others: [&dyn Overlay; 3] = [
-            &self.help_modal,
-            &self.screen.floats,
-            &self.permission_prompt,
-        ];
+        let others: [&dyn Overlay; 2] = [&self.help_modal, &self.screen.floats];
         let pickers = PickerId::DRAW_ORDER
             .into_iter()
             .map(move |id| self.picker(id) as &dyn Overlay);
         others.into_iter().chain(pickers)
     }
 
-    /// Last user keystroke/paste is recent enough that stealing focus would
-    /// interrupt mid-typing.
-    pub(crate) fn is_busy(&self) -> bool {
-        self.last_input.is_some_and(|t| t.elapsed() < INPUT_DEFER)
-    }
-
-    /// Clears a stale `active_input` once the active surface closed on its own
-    /// (permission answered, question float dismissed). Called before any
-    /// promotion check so the queue head can become promotable.
-    pub(crate) fn reconcile_active(&mut self) {
-        match self.active_input {
-            Some(InputKind::Permission) if !self.permission_prompt.is_open() => {
-                self.active_input = None;
-            }
-            Some(InputKind::Question) if !self.question_active() => {
-                self.active_input = None;
-            }
-            _ => {}
-        }
-    }
-
-    /// The agent behind the open permission prompt, unless its chat is the one
-    /// on screen.
-    pub(super) fn permission_asker(&self) -> Option<Asker> {
-        let chat = self.chat_of(self.permission_prompt.answer_key()?.agent_id)?;
-        (chat != self.resolve_render_chat()).then(|| Asker {
-            name: self.chats[chat].name.clone(),
-            named_by_model: chat != 0,
-        })
-    }
-
-    pub(crate) fn permission_active(&self) -> bool {
-        self.active_input == Some(InputKind::Permission) && self.permission_prompt.is_open()
-    }
-
-    pub(crate) fn question_active(&self) -> bool {
-        self.form_active() || self.question_window_active()
-    }
-
-    /// The `question` tool's form is open, in place of the input box.
-    pub(crate) fn form_active(&self) -> bool {
-        self.active_input == Some(InputKind::Question) && self.question.is_some()
-    }
-
-    /// A popup that opened over the form goes before it.
-    fn form_has_keys(&self) -> bool {
-        self.form_active() && !self.screen.floats.popup_focused()
-    }
-
-    /// A plugin's own below-split input window has the keyboard.
-    pub(crate) fn question_window_active(&self) -> bool {
-        self.active_input == Some(InputKind::Question)
-            && self.question.is_none()
-            && self.screen.floats.below_is_input()
-    }
-
-    /// The question that gets the next key. `None` when what
-    /// [`Self::dispatch_overlay`] asks first gets it.
-    pub(crate) fn question_with_keys(&self) -> Option<QuestionId> {
-        let asked_first =
-            self.phase.is_rewinding() || self.rewind_picker.is_open() || self.help_modal.is_open();
-        if asked_first || !self.question_active() {
-            return None;
-        }
-        match &self.question {
-            Some(question) => self
-                .form_has_keys()
-                .then_some(QuestionId::Asked(question.ask)),
-            None => self.screen.floats.focused_form().map(QuestionId::Window),
-        }
-    }
-
-    pub(crate) fn any_input_active(&self) -> bool {
-        self.permission_active() || self.question_active()
-    }
-
-    /// A question never takes the keys from a popup the user is in: Esc or
-    /// Enter meant for the popup would dismiss or answer it.
-    fn waits_for_popup(&self, kind: InputKind) -> bool {
-        kind == InputKind::Question && self.screen.floats.popup_focused()
-    }
-
-    /// A question shows as soon as the focused popup closes.
-    pub(crate) fn question_waits(&self) -> bool {
-        self.input_queue
-            .iter()
-            .any(|demand| !demand.hold_until_submit && self.waits_for_popup(demand.kind))
-    }
-
-    /// Time until the deferral window (2s after the last keystroke) elapses.
-    pub(crate) fn defer_remaining(&self) -> Duration {
-        self.last_input
-            .map(|t| INPUT_DEFER.saturating_sub(t.elapsed()))
-            .unwrap_or(Duration::ZERO)
-    }
-
-    /// The single arbitration entry point. Returns `true` when the demand was
-    /// queued (caller must not open/ring/transition); `false` when it went
-    /// active immediately. The prompt and the form are opened here on the
-    /// active path; a plugin's window is opened by the caller.
-    pub(crate) fn begin_input_demand(&mut self, demand: InputDemand) -> bool {
-        if self.is_busy()
-            || self.any_input_active()
-            || !self.input_queue.is_empty()
-            || self.waits_for_popup(demand.kind)
-        {
-            self.input_queue.push_back(demand);
-            return true;
-        }
-        self.active_input = Some(demand.kind);
-        self.question = demand.question;
-        if let Some(perm) = demand.perm {
-            self.permission_prompt
-                .open_request(perm.ask, perm.tool, perm.scopes);
-        }
-        false
-    }
-
-    /// Pops the queue head and activates it once the user is idle or the modal
-    /// that was blocking it has closed. Idempotent; sets `pending_bell` on a
-    /// promotion (the event loop drains it).
-    pub(crate) fn promote_deferred_if_ready(&mut self) -> Dirty {
-        self.reconcile_active();
-        if self.question_window_active() && !self.screen.floats.is_focused() {
-            self.screen.floats.focus_input_window();
-        }
-        if self.any_input_active() {
-            return Dirty::NO;
-        }
-        // A submit arms the release once, even for the auto-idle path; consume
-        // it here so it cannot leak into later promotions.
-        let released = mem::take(&mut self.submit_released);
-        while let Some((kind, is_ask, blocked_by_modal, hold_until_submit)) =
-            self.input_queue.front().map(|d| {
-                let is_ask = d.ask().is_some();
-                (d.kind, is_ask, d.blocked_by_modal, d.hold_until_submit)
-            })
-        {
-            // A queued window that already closed is stale: drop it.
-            if !is_ask && !self.screen.floats.below_is_input() {
-                self.input_queue.pop_front();
-                continue;
-            }
-            // An Alt+M hold ignores the idle/blocking-modal timers and waits
-            // for the user's next submit.
-            let ready = if hold_until_submit {
-                released
-            } else {
-                !self.waits_for_popup(kind)
-                    && (!self.is_busy() || (blocked_by_modal && !self.has_modal_overlay()))
-            };
-            if !ready {
-                return Dirty::NO;
-            }
-            let d = self.input_queue.pop_front().expect("front checked above");
-            return self.activate_deferred_input(d);
-        }
-        Dirty::NO
-    }
-
-    fn activate_deferred_input(&mut self, d: InputDemand) -> Dirty {
-        self.active_input = Some(d.kind);
-        let bell = match d.kind {
-            InputKind::Permission => {
-                if let Some(perm) = d.perm {
-                    self.permission_prompt
-                        .open_request(perm.ask, perm.tool, perm.scopes);
-                }
-                self.ui_config.bell.permission
-            }
-            InputKind::Question => {
-                self.question = d.question;
-                if self.question.is_none() {
-                    self.screen.floats.focus_input_window();
-                }
-                self.transition_plan(PlanTrigger::InteractivePrompt);
-                self.ui_config.bell.ask
-            }
-        };
-        if bell {
-            self.pending_bell = true;
-        }
-        Dirty::YES
-    }
-
-    /// Alt+M toggles: defer the active input surface, or restore one this key
-    /// deferred earlier (a hold-until-submit demand at the queue head).
-    pub(crate) fn toggle_defer_input(&mut self) -> bool {
-        if self.defer_active_input() {
-            return true;
-        }
-        if !self
-            .input_queue
-            .front()
-            .is_some_and(|d| d.hold_until_submit)
-        {
-            return false;
-        }
-        // Arm the submit release so `promote_deferred_if_ready` treats the held
-        // head as ready regardless of idle/modal timers.
-        self.submit_released = true;
-        let dirty = self.promote_deferred_if_ready();
-        self.pending_dirty |= dirty;
-        true
-    }
-
-    /// Alt+M: hide the active input surface and hold it until the user's next
-    /// submit (instead of the 2s idle timer). Returns `false` when nothing was
-    /// active. The surface is re-promoted by `promote_deferred_if_ready` once
-    /// `submit_released` is armed by a keyboard submit.
-    pub(crate) fn defer_active_input(&mut self) -> bool {
-        if self.permission_active() {
-            let demand = InputDemand {
-                kind: InputKind::Permission,
-                blocked_by_modal: false,
-                hold_until_submit: true,
-                perm: Some(self.active_permission_payload()),
-                question: None,
-            };
-            self.permission_prompt.close();
-            self.active_input = None;
-            self.input_queue.push_back(demand);
-            return true;
-        }
-        if self.question_active() {
-            let question = self.question.take();
-            if question.is_none() {
-                self.screen.floats.release_focus();
-            }
-            self.active_input = None;
-            self.input_queue.push_back(InputDemand {
-                kind: InputKind::Question,
-                blocked_by_modal: false,
-                hold_until_submit: true,
-                perm: None,
-                question,
-            });
-            return true;
-        }
-        false
-    }
-
-    /// Snapshots the open permission prompt into a queueable payload. Only
-    /// called while `permission_active()`, so the prompt is guaranteed open.
-    fn active_permission_payload(&self) -> PermissionPayload {
-        match &self.permission_prompt {
-            PermissionPrompt::Open {
-                ask, tool, scopes, ..
-            } => PermissionPayload {
-                ask: *ask,
-                tool: tool.clone(),
-                scopes: scopes.clone(),
-            },
-            PermissionPrompt::Closed => unreachable!("permission_active requires an open prompt"),
-        }
-    }
-
-    /// Drains the bell owed by a promotion/arrival. The event loop rings it.
     pub fn take_pending_bell(&mut self) -> bool {
         mem::take(&mut self.pending_bell)
     }
 
-    /// A below-split input window that is *not* the active surface (queued).
-    pub(crate) fn below_input_hidden(&self) -> bool {
-        self.screen.floats.below_is_input() && !self.question_window_active()
-    }
-
-    /// A manually deferred (Alt+M) input demand is waiting in the queue.
-    pub(crate) fn held_input_pending(&self) -> bool {
-        self.input_queue.iter().any(|d| d.hold_until_submit)
-    }
-
     pub fn any_overlay_open(&self) -> bool {
-        self.form_active() || self.overlays().any(|o| o.is_open())
+        self.permission_active() || self.form_active() || self.overlays().any(|o| o.is_open())
     }
 
     /// True when the agent is parked on user input. Drives the `needs_input`
     /// session status.
     pub(crate) fn awaiting_input(&self) -> bool {
-        self.permission_active()
-            || !self.pending_auth.is_empty()
-            || self.question_active()
-            || self.question_waits()
+        self.permission_active() || !self.pending_auth.is_empty() || self.question_active()
     }
 
     /// True when a plugin window or list that an agent opened has the keys.
@@ -4112,10 +3661,8 @@ impl App {
                 serde_json::json!({}),
             );
         }
-        // `float_mgr.tick` above may have closed the active question float; the
-        // promote call reconciles that, then pops the queue head when idle.
-        dirty |= self.promote_deferred_if_ready();
-        dirty |= self.open_waiting_plan_form();
+        // `floats.tick` above may have closed the window that asked.
+        dirty |= self.follow_asks();
         dirty |= self.tick_middle_scroll_at(now);
         dirty
     }
@@ -4123,14 +3670,6 @@ impl App {
     /// Stops the splash until the next frame draws it again.
     pub(crate) fn hide_splash(&mut self) {
         self.chats.iter_mut().for_each(Chat::hide_splash);
-    }
-
-    fn open_waiting_plan_form(&mut self) -> Dirty {
-        if !self.plan_form.is_waiting() || self.is_busy() {
-            return Dirty::NO;
-        }
-        self.plan_form.open();
-        Dirty::YES
     }
 
     fn tick_chats(&mut self) -> Dirty {
@@ -4198,19 +3737,7 @@ impl App {
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
             Cadence::when(self.input_box.awaits_files(), Cadence::PENDING),
-            // Wake precisely at the 2s idle mark to promote a queued demand,
-            // unless its head waits for the user rather than the clock.
-            Cadence::when(
-                !self.any_input_active()
-                    && self.input_queue.front().is_some_and(|demand| {
-                        !demand.hold_until_submit && !self.waits_for_popup(demand.kind)
-                    }),
-                Cadence::after(self.defer_remaining()),
-            ),
-            Cadence::when(
-                self.plan_form.is_waiting(),
-                Cadence::after(self.defer_remaining()),
-            ),
+            self.asks_cadence(),
         ])
     }
 
@@ -4236,53 +3763,43 @@ impl App {
     }
 
     fn route_paste(&mut self, text: &str) {
-        if self.phase.is_rewinding() {
-            return;
-        }
-        if self.rewind_picker.handle_paste(text) {
-            return;
-        }
-        if self.permission_active() {
-            self.permission_prompt.handle_paste(text);
-            return;
-        }
-        if self.help_modal.is_open() {
-            return;
-        }
-        if self.form_has_keys() {
-            if let Some(question) = &mut self.question {
-                question.form.handle_paste(text);
+        match self.front() {
+            Front::Menu => {
+                self.screen.menu.close();
+                return self.route_paste(text);
             }
-            return;
-        }
-        if self.screen.floats.is_focused() {
-            self.screen.floats.handle_paste(text);
-            return;
-        }
-        if self.plan_approval_pending {
-            return;
-        }
-        if self.model_picker.is_open() && self.plan_form_active() {
-            self.model_picker.handle_paste(text);
-            return;
-        }
-        if self.plan_form_active() {
-            return;
-        }
-        if self.lua_picker.handle_paste(text) {
-            return;
-        }
-        if self.screen.floats.handle_paste(text) {
-            return;
-        }
-        let panel = self.chats[self.active_chat].panel_mut();
-        if self.screen.paste_into_search(text, panel) {
-            return;
-        }
-        for id in PickerId::PASTE_ORDER {
-            if self.picker_mut(id).handle_paste(text) {
+            Front::Above(Over::Rewinding | Over::Help) => return,
+            Front::Above(Over::Picker(PickerId::Search)) => {
+                let panel = self.chats[self.active_chat].panel_mut();
+                self.screen.paste_into_search(text, panel);
                 return;
             }
+            Front::Above(Over::Picker(picker)) => {
+                self.picker_mut(picker).handle_paste(text);
+                return;
+            }
+            Front::Permission => {
+                self.permission_prompt.handle_paste(text);
+                return;
+            }
+            Front::Question => {
+                match &mut self.question {
+                    Some(question) => {
+                        question.form.handle_paste(text);
+                    }
+                    None => {
+                        self.screen.floats.handle_paste(text);
+                    }
+                }
+                return;
+            }
+            Front::Window => {
+                self.screen.floats.handle_paste(text);
+                return self.wrote();
+            }
+            Front::Plan => return,
+            Front::Field if self.plan_approval_pending => return,
+            Front::Field => self.wrote(),
         }
         if self.input_wake_pending() || self.attach_pasted_images(text) {
             return;

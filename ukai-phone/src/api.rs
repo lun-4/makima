@@ -319,6 +319,8 @@ pub enum ThreadAction {
     StopAsker {
         ask: String,
     },
+    PutOff,
+    TakeUp,
     Background,
     DeleteQueued {
         id: String,

@@ -321,10 +321,8 @@ fn scrollbar_render_invalidates_stale_drag(change: u8) {
     }
 }
 
-#[test_case(0; "permission")]
-#[test_case(1; "question")]
-#[test_case(2; "upper_help_modal")]
-fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
+#[test]
+fn the_help_blocks_a_covered_picker_and_the_wheel() {
     let mut app = app_with_tall_model_picker();
     let mut top_bar = entry(TOP_BAR_ITEM, TOP_BAR_TEXT, BarScope::Global);
     top_bar.item.bar = BarRow::Top;
@@ -343,31 +341,9 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
                 .map(|rect| (target, rect))
         })
         .collect();
-    match surface {
-        0 => {
-            app.permission_prompt.open(
-                makima_config::ToolKey::native(PERM_TOOL),
-                vec![PERM_SCOPE.into()],
-            );
-            app.active_input = Some(InputKind::Permission);
-        }
-        1 => {
-            let buf = Arc::new(makima_agent::SharedBuf::new());
-            let (event_tx, _event_rx) = flume::bounded(8);
-            let (_cmd_tx, cmd_rx) = flume::bounded(8);
-            app.screen
-                .floats
-                .open(buf, below_input_config(16), true, event_tx, cmd_rx);
-            app.active_input = Some(InputKind::Question);
-        }
-        _ => app.help_modal.toggle(),
-    }
+    app.help_modal.toggle();
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
-    let upper = match surface {
-        0 => Surface::Permission,
-        1 => Surface::Float(0),
-        _ => Surface::Help,
-    };
+    let upper = Surface::Help;
     let upper_rect = app
         .screen
         .pointer
@@ -383,10 +359,7 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
         })
         .find(|&(_, pos)| {
             upper_rect.contains(pos)
-                && (app.screen.pointer.hits.target_at(pos) == Some(ClickTarget::Surface(upper))
-                    || (surface == 1
-                        && app.screen.pointer.hits.target_at(pos)
-                            == Some(ClickTarget::WindowContent(0))))
+                && app.screen.pointer.hits.target_at(pos) == Some(ClickTarget::Surface(upper))
         })
         .expect("upper surface has an opaque blank area over a picker row");
     let picker_offset = app.scroll_line(ScrollOwner::Picker(PickerId::Model));
@@ -501,7 +474,6 @@ fn wheel_scrolls_exposed_transcript_without_changing_modal(surface: u8) {
     assert!(app.screen.pointer.selection.is_none());
 }
 
-#[test_case(ScrollbarFixture::Model; "lower_picker")]
 #[test_case(ScrollbarFixture::Input; "input")]
 #[test_case(ScrollbarFixture::Split; "passive_split")]
 fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: ScrollbarFixture) {
@@ -537,7 +509,6 @@ fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: Scrollb
             .find(|&pos| app.screen.pointer.hits.scroll_surface_at(pos).is_none())
     } else {
         let lower = match owner {
-            ScrollOwner::Picker(picker) => Surface::Picker(picker),
             ScrollOwner::Float(id) => Surface::Float(id),
             _ => unreachable!(),
         };
@@ -651,11 +622,7 @@ fn outside_click_closes_only_a_window_that_asks_for_it(asks: bool) {
 #[test]
 fn click_permission_hint_answers() {
     let mut app = test_app();
-    app.permission_prompt.open(
-        makima_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-    );
-    app.active_input = Some(crate::app::InputKind::Permission);
+    open_permission(&mut app, PERM_TOOL);
     render_app(&mut app, 100, 40);
     click_target(&mut app, ClickTarget::PermissionHint { row: 0, cell: 0 });
     assert!(!app.permission_prompt.is_open());
@@ -1167,9 +1134,7 @@ fn middle_scroll_async_overlay_prevents_final_motion() {
     let now = Instant::now();
     app.screen.pointer.middle.as_mut().unwrap().move_to(0, now);
     let before = app.chats[0].scroll_top();
-    app.last_input = Some(now);
-    assert!(app.begin_input_demand(bash_perm_demand()));
-    app.last_input = Some(now - IDLE_AGE);
+    ask_and_read(&mut app, bash_perm_demand());
     let _ = app.tick_at(now + Duration::from_millis(100));
     assert!(app.permission_active());
     assert!(app.screen.pointer.middle.is_none());

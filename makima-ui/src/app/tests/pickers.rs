@@ -116,15 +116,9 @@ fn enter_right_after_a_file_query_puts_the_match_into_the_input() {
 }
 
 #[test]
-fn every_picker_is_in_every_order() {
-    for order in [
-        PickerId::DRAW_ORDER,
-        PickerId::KEY_ORDER,
-        PickerId::PASTE_ORDER,
-    ] {
-        for id in PickerId::VARIANTS {
-            assert!(order.contains(id), "{id:?} is not in {order:?}");
-        }
+fn every_picker_is_in_the_order() {
+    for id in PickerId::VARIANTS {
+        assert!(PickerId::DRAW_ORDER.contains(id), "{id:?}");
     }
 }
 

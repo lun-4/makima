@@ -638,6 +638,7 @@ mod tests {
             worker.loses();
             app.hear_lines();
         }
+        app.pause();
         // The first option of the question.
         app.update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
         assert_eq!(worker.has_answer(ASKED), on_its_way);
@@ -646,7 +647,7 @@ mod tests {
         worker.asks(&session, AGAIN, &ask);
         app.hear_lines();
         assert!(worker.has_answer(AGAIN));
-        assert!(!app.form_active() && !app.question_waits());
+        assert!(!app.awaiting_input());
     }
 
     /// Another client may be able to show it, and nobody else says so.

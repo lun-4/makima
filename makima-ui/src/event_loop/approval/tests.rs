@@ -1265,6 +1265,7 @@ fn choose_form_row(event_loop: &mut EventLoop<'_>, index: usize, row: usize, par
     for _ in 0..row {
         press(event_loop, components::key(KeyCode::Down));
     }
+    event_loop.sessions[index].app.read_asks();
     press(event_loop, components::key(KeyCode::Enter));
 }
 

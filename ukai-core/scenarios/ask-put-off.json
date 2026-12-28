@@ -1,0 +1,27 @@
+{
+  "about": "an ask that the user put off comes up anew when they want it, and after the next message",
+  "behaviour": ["asks-10"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-1", "method": "session/request_permission", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "toolCall": {"toolCallId": "call_1", "title": "bash echo one echo two"}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow for the rest of this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject from now on", "kind": "reject_always"}], "_meta": {"ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7Wjmrbk8ZCWNJAB3wB"}, "tool": "bash", "scopes": ["echo one", "echo two"]}}}},
+    {"wait": 450},
+    {"see": {"thread": {"answers": "taken"}}},
+    {"user": "put_off"},
+    {"user": "type", "text": "first this"},
+    {"user": "take_up"},
+    {"see": {"thread": {"asks": [{"kind": "permission"}], "answers": "early"}}},
+    {"wait": 450},
+    {"see": {"thread": {"answers": "taken"}}},
+    {"user": "put_off"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-2", "method": "session/request_permission", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "toolCall": {"toolCallId": "call_1", "title": "bash echo one echo two"}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow for the rest of this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject from now on", "kind": "reject_always"}], "_meta": {"ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7Wjmrbk8ZCWNJAB3wC"}, "tool": "bash", "scopes": ["echo one", "echo two"]}}}},
+    {"user": "send"},
+    {"on": "thread", "expect": {"method": "session/prompt"}},
+    {"see": {"thread": {"asks": [{"kind": "permission"}, {"kind": "permission"}], "answers": "early"}}},
+    {"user": "answer", "permission": "allow_once", "at_once": true},
+    {"on": "thread", "never": {"id": "ask-1"}},
+    {"wait": 450},
+    {"user": "answer", "permission": "allow_once"},
+    {"on": "thread", "expect": {"id": "ask-1"}}
+  ]
+}

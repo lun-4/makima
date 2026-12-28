@@ -412,6 +412,8 @@ impl Client {
             "attach" => self.attach(&step["image"]),
             "stop" => self.in_thread(SessionAction::Stop),
             "escape" => self.in_thread(SessionAction::Escape),
+            "put_off" => self.in_thread(SessionAction::PutOff),
+            "take_up" => self.in_thread(SessionAction::TakeUp),
             "edit_queued" => {
                 let id = step["entry"].to_string();
                 self.in_thread(SessionAction::EditQueued { id })

@@ -122,8 +122,6 @@ impl UiSink for Tab<'_, '_> {
                 if focus && asker.is_some() {
                     app.screen.floats.await_newest();
                 }
-                // An active (non-deferred) ask rings now; a deferred one rings
-                // on promotion. Draining here keeps the active path immediate.
                 if app.take_pending_bell() {
                     terminal::ring_bell();
                 }

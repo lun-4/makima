@@ -10,6 +10,8 @@ use crate::{action::PermissionChoice, time::Time, values::Raw};
 
 /// How long something has to be on screen before the user can mean an answer to it.
 pub const MOMENT: Duration = Duration::from_millis(450);
+/// The user has stopped writing after that.
+pub const PAUSE: Duration = Duration::from_secs(2);
 
 /// A field that the core may write into. The screen replaces what it has only when `revision` is
 /// another one.

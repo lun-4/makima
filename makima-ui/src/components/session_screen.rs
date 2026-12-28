@@ -5,11 +5,15 @@
 //! It knows neither a worker nor the core. What is for these comes back to the holder: a [`Hit`], a
 //! [`MenuKey`], an answer of the form or prompt that it gave to [`SessionScreen::draw_ask`].
 
+use std::time::Instant;
+
 use crossterm::event::{KeyCode, KeyEvent};
+use makima_client::view::MOMENT;
 use makima_lua::Split;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::text::Span;
 use ratatui::widgets::{Block, Clear};
 
 use super::lua_float::FloatManager;
@@ -24,6 +28,8 @@ use super::search_modal::{SearchAction, SearchModal};
 use super::session_layout::SessionLayout;
 use crate::click::{ClickTarget, HitTarget, ScrollOwner, Surface};
 use crate::theme;
+
+const SOON: &str = "one moment...";
 
 pub enum MenuKey {
     /// It was for the menu, which stays.
@@ -48,6 +54,9 @@ pub struct SessionScreen {
     pub pointer: Pointer,
     /// The row that the search found is marked. ukai does that, and makima only goes there.
     pub marks_found: bool,
+    /// The last Enter that came too early for an answer, or when what was above the ask went. A terminal
+    /// does not tell a held key from a new press.
+    pub early_enter: Option<Instant>,
 }
 
 impl Default for SessionScreen {
@@ -58,12 +67,32 @@ impl Default for SessionScreen {
             search: SearchModal::new(),
             pointer: Pointer::default(),
             marks_found: false,
+            early_enter: None,
         }
     }
 }
 
 impl SessionScreen {
     // Keys
+
+    /// From now on an Enter answers only after a moment.
+    pub fn pause_enter(&mut self) {
+        self.early_enter = Some(Instant::now());
+    }
+
+    /// Whether this is an Enter that was hardly meant for what is asked, like the repeats of one that was
+    /// held before that came up. Each begins the moment again. Only for a holder in which something that
+    /// came up by itself is uncovered.
+    pub fn is_enter_early(&mut self, key: KeyEvent, takes_answers: bool) -> bool {
+        if key.code != KeyCode::Enter || !key.modifiers.is_empty() {
+            return false;
+        }
+        let is_early = !takes_answers || self.early_enter.is_some_and(|at| at.elapsed() < MOMENT);
+        if is_early {
+            self.pause_enter();
+        }
+        is_early && takes_answers
+    }
 
     pub fn menu_key(&mut self, key: KeyEvent) -> MenuKey {
         match key.code {
@@ -201,7 +230,16 @@ impl SessionScreen {
         self.pointer.absorb(hits, None);
     }
 
-    /// Covers what is there, as a list may lie below it.
+    /// In place of the keys that count in a moment.
+    pub fn draw_soon(frame: &mut Frame, area: Rect) {
+        if !area.is_empty() {
+            let last = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            frame.render_widget(Clear, last);
+            frame.render_widget(Span::styled(SOON, theme::current().tool_dim), last);
+        }
+    }
+
+    /// Covers what is there, as a window may lie below it.
     pub fn draw_ask(&mut self, frame: &mut Frame, area: Rect, ask: AskOnScreen<'_>) {
         match ask {
             AskOnScreen::Permission(prompt, asker) => {
