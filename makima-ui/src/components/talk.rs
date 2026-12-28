@@ -803,6 +803,7 @@ fn message_of(item: &Item) -> DisplayMessage {
             annotation,
             output_lines,
             made,
+            made_before,
             shows_made,
             spent,
             ..
@@ -811,6 +812,7 @@ fn message_of(item: &Item) -> DisplayMessage {
             show_spent(&mut message, spent.as_ref());
             message.children = shows_made.then_some(ChildCalls::Result);
             message.calls = calls_of(made, 0).0;
+            message.calls_before = *made_before as usize;
             if call.starts_with(SHELL_ID_PREFIX) {
                 let input = ToolInput::Code {
                     language: name.as_str().into(),
@@ -884,6 +886,7 @@ fn calls_of(made: &[MadeCall], depth: u32) -> (Vec<DisplayMessage>, usize) {
         message.children = call.shows_made.then_some(ChildCalls::Result);
         let (deeper, count) = calls_of(&made[at + 1..], depth + 1);
         message.calls = deeper;
+        message.calls_before = call.made_before as usize;
         calls.push(message);
         at += 1 + count;
     }
@@ -917,6 +920,7 @@ mod tests {
             annotation: None,
             output_lines: 0,
             made: Vec::new(),
+            made_before: 0,
             shows_made: false,
             spent: None,
         }

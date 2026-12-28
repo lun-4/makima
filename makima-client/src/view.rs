@@ -147,6 +147,8 @@ pub enum Item {
         /// The calls that it made, and that those made, in the order they were made. Each stands
         /// before those that it made itself. Of very many only the newest.
         made: Vec<MadeCall>,
+        /// How many it made before the first of those.
+        made_before: u32,
         /// They are what it has to show, and its own body is not.
         shows_made: bool,
         /// Only for a screen that [has milestones](crate::Screen::has_milestones).
@@ -232,6 +234,7 @@ pub struct MadeCall {
     pub state: ToolState,
     pub annotation: Option<String>,
     pub output_lines: u32,
+    pub made_before: u32,
     pub shows_made: bool,
     pub spent: Option<Spent>,
 }
@@ -527,9 +530,11 @@ mod tests {
                         state: ToolState::Done,
                         annotation: None,
                         output_lines: 0,
+                        made_before: 0,
                         shows_made: false,
                         spent: None,
                     }],
+                    made_before: 50,
                     shows_made: true,
                     spent: Some(Spent::default()),
                 }],

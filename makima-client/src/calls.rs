@@ -668,6 +668,10 @@ impl Calls {
                 true => self.made(journal, &call.id),
                 false => Vec::new(),
             },
+            made_before: match self.has_milestones {
+                true => left_out(journal, &call.id, MADE_ROWS),
+                false => 0,
+            },
             shows_made: journal.shows_made(&call.id),
             state: match has_failed {
                 _ if !self.is_over(journal, &call.id) => ToolState::Running,
@@ -692,6 +696,7 @@ impl Calls {
         let is_over = self.is_over(journal, call);
         let mut left: Vec<(u32, &Made, bool)> = newest.map(|it| (0, it, is_over)).collect();
         while let Some((depth, made, is_left)) = left.pop() {
+            let room = MADE_ROWS.saturating_sub(found.len() + 1 + left.len());
             let is_left = is_left && !journal.is_job(&made.call);
             let unseen = Seen::default();
             let seen = self.seen.get(&made.call).unwrap_or(&unseen);
@@ -711,10 +716,10 @@ impl Calls {
                 },
                 annotation,
                 output_lines: output_lines(journal, &made.call),
+                made_before: left_out(journal, &made.call, room),
                 shows_made: journal.shows_made(&made.call),
                 spent: self.spent(journal, &made.call),
             });
-            let room = MADE_ROWS.saturating_sub(found.len() + left.len());
             let deeper = journal.made_by(&made.call).rev().take(room);
             let is_over = is_left || made.has_failed.is_some();
             left.extend(deeper.map(|it| (depth + 1, it, is_over)));
@@ -796,6 +801,12 @@ fn output_lines(journal: &Journal, call: &str) -> u32 {
     let end = journal.end(call).filter(|_| !journal.is_job(call));
     let end = end.filter(|end| end.annotation.is_none());
     end.map_or(0, |end| end.lines)
+}
+
+/// How many calls this one made besides the newest that there is room for.
+fn left_out(journal: &Journal, call: &str, room: usize) -> u32 {
+    let count = journal.made_by(call).count().saturating_sub(room);
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// What a call that runs shows without a body: what it prints, or else the calls that it made.
@@ -1194,6 +1205,11 @@ mod tests {
         let ends = [made.first(), made.last()].map(|made| made.unwrap().call.clone());
         assert_eq!(made.len(), MADE_ROWS);
         assert_eq!(ends, ["1".to_owned(), MADE_ROWS.to_string()]);
+        let piece = journal.pieces(AGENT, 0).next().unwrap();
+        let Item::Tool { made_before, .. } = calls.item(&journal, piece) else {
+            panic!("a call is no other item");
+        };
+        assert_eq!(made_before, 1);
     }
 
     #[test]
@@ -1446,22 +1462,6 @@ mod tests {
         assert_eq!(body(&mut calls, &journal), None);
     }
 
-    /// Once more, as the plugin may have been slow only then.
-    #[test]
-    fn a_call_that_no_plugin_headed_in_time_is_asked_about_again_once() {
-        const NOTE: &str = "3 matches";
-        let mut calls = Calls::new(true, true);
-        let late = json!({ "id": CALL, "text": "grep", "annotation": NOTE, "is_late": true });
-        let late = json!({ "headers": [late] }).to_string();
-        let none = || from_str(&late).unwrap();
-        let mut asked = calls.ask_headers(SESSION, [CALL.to_owned()].into_iter());
-        for _ in 1..MOST_HEADER_ASKS {
-            let late = calls.headed(asked.unwrap().0, none());
-            assert_eq!(late, [CALL]);
-            asked = calls.ask_headers(SESSION, late.into_iter());
-        }
-        assert!(calls.headed(asked.unwrap().0, none()).is_empty());
-        let seen = &calls.seen[CALL];
     #[test_case(true ; "of_a_call_that_somebody_looks_at")]
     #[test_case(false ; "of_a_call_that_nobody_looks_at")]
     fn what_was_drawn_goes_once_the_outcome_is_there(is_seen: bool) {
@@ -1481,6 +1481,22 @@ mod tests {
         assert_eq!(body(&mut calls, &journal).unwrap().0, "the result");
     }
 
+    /// Once more, as the plugin may have been slow only then.
+    #[test]
+    fn a_call_that_no_plugin_headed_in_time_is_asked_about_again_once() {
+        const NOTE: &str = "3 matches";
+        let mut calls = Calls::new(true, true);
+        let late = json!({ "id": CALL, "text": "grep", "annotation": NOTE, "is_late": true });
+        let late = json!({ "headers": [late] }).to_string();
+        let none = || from_str(&late).unwrap();
+        let mut asked = calls.ask_headers(SESSION, [CALL.to_owned()].into_iter());
+        for _ in 1..MOST_HEADER_ASKS {
+            let late = calls.headed(asked.unwrap().0, none());
+            assert_eq!(late, [CALL]);
+            asked = calls.ask_headers(SESSION, late.into_iter());
+        }
+        assert!(calls.headed(asked.unwrap().0, none()).is_empty());
+        let seen = &calls.seen[CALL];
         assert_eq!(
             seen.header, None,
             "its row says more than the name of the tool"

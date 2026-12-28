@@ -280,6 +280,8 @@ pub struct DisplayMessage {
     pub label: Option<Arc<str>>,
     /// The calls this one made, in the order it made them.
     pub calls: Vec<DisplayMessage>,
+    /// How many it made before those, which no row has.
+    pub calls_before: usize,
     /// What those are to its tool.
     pub children: Option<ChildCalls>,
     /// The host ended the call before its tool could answer.
@@ -315,6 +317,7 @@ impl DisplayMessage {
             thinking_collapsed: false,
             label: None,
             calls: Vec::new(),
+            calls_before: 0,
             children: None,
             cut_short: false,
             live_body: None,

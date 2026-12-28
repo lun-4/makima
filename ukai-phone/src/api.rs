@@ -694,6 +694,8 @@ pub enum Item {
         shows_made: bool,
         #[uniffi(default = None)]
         spent: Option<Spent>,
+        #[uniffi(default = 0)]
+        made_before: u32,
     },
     Milestone(Milestone),
 }
@@ -757,6 +759,8 @@ pub struct MadeCall {
     pub shows_made: bool,
     #[uniffi(default = None)]
     pub spent: Option<Spent>,
+    #[uniffi(default = 0)]
+    pub made_before: u32,
 }
 
 #[uniffi::remote(Enum)]
