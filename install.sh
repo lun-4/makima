@@ -146,10 +146,11 @@ main() {
 
     dest="${INSTALL_DIR}/${bin_name}"
     second="${INSTALL_DIR}/${second_name}"
-    # An older release has none, and what somebody else put there stays.
+    # An older release has none, and what somebody else put there stays, also a link to something else.
     has_second=""
     if [ -e "${tmp}/${second_name}" ]; then
-        if is_windows || [ -L "${second}" ] || [ ! -e "${second}" ]; then
+        leads_to="$(readlink "${second}" 2>/dev/null || true)"
+        if is_windows || [ "${leads_to##*/}" = "${bin_name}" ] || { [ -z "${leads_to}" ] && [ ! -e "${second}" ]; }; then
             has_second=1
         else
             echo "warning: ${second} is another program and stays; use '${BINARY} ukai' instead" >&2
