@@ -2860,6 +2860,7 @@ impl App {
     /// In the transcript, which nobody else has to draw.
     fn say_without_worker(&mut self, text: &str) {
         for chat in &mut self.chats {
+            chat.settle_written();
             say_in(chat, text);
         }
         self.pending_dirty |= Dirty::YES;
@@ -3008,7 +3009,7 @@ impl App {
     }
 
     /// Shows that the work of the agent on screen was cut. {fence} is the last presentation of it.
-    fn stopped(&mut self, fence: u64) {
+    fn stopped(&mut self, fence: u64, has_turn: bool) {
         self.active_chat().cancel_in_progress();
         self.active_chat().retry_info = None;
         self.queue.unfocus();
@@ -3022,7 +3023,10 @@ impl App {
         // theirs.
         self.input_queue.retain(|demand| demand.ask().is_some());
         self.reconcile_active();
-        self.main_chat().show_cancel_notice(CANCELLED_TEXT);
+        self.main_chat().show_cancel_notice(CANCELLED_TEXT, fence);
+        if !has_turn {
+            self.main_chat().settle_sent();
+        }
         self.status = Status::Idle;
     }
 
@@ -3185,7 +3189,9 @@ impl App {
                 && self.status == Status::Idle
             {
                 self.rewind_chat(0, *context_size);
-                self.main_chat().show_cancel_notice(CANCELLED_TEXT);
+                let presentation = presentation.unwrap_or_default();
+                self.main_chat()
+                    .show_cancel_notice(CANCELLED_TEXT, presentation);
             }
             return vec![];
         }

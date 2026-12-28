@@ -15,11 +15,7 @@
 //!   opened again before that, it can go on over a link of its own.
 //! - A screen that opens a session begins with [`SessionLink::Opening`] and nothing else.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    iter, mem,
-    time::Duration,
-};
+use std::{collections::BTreeMap, iter, mem, time::Duration};
 
 use makima_domain::shell::shell_message_start;
 use makima_json::from_str;
@@ -88,7 +84,8 @@ const STOP_LIMIT: Duration = Duration::from_secs(30);
 const UNCONFIRMED: &str = "The machine did not confirm the stop";
 /// Why nothing can be sent while there is no link.
 pub const NOT_CONNECTED: &str = "not connected";
-const IDLE: &str = "idle";
+pub(crate) const IDLE: &str = "idle";
+pub(crate) const RUNNING: &str = "running";
 /// How long a notice may be, in characters, that goes by itself.
 const READ_AT_ONCE: usize = 100;
 /// A message joins the turn that runs.
@@ -310,8 +307,8 @@ pub struct Session {
     tasks: Tasks,
     /// Commands of the user that run, each with the agent that they are beside.
     shells: BTreeMap<String, String>,
-    /// Agents that the user stopped, and that the worker said nothing about yet.
-    stopping: BTreeSet<String>,
+    /// Agents that the user stopped, and that the worker said nothing about yet. Whether a turn ran.
+    stopping: BTreeMap<String, bool>,
     last_shell: u32,
     /// Requests that somebody outside waits for.
     asked: Vec<QuestionId>,
@@ -354,7 +351,7 @@ impl Session {
             dialogs,
             tasks: Tasks::default(),
             shells: BTreeMap::new(),
-            stopping: BTreeSet::new(),
+            stopping: BTreeMap::new(),
             last_shell: 0,
             asked: Vec::new(),
             told: Told::default(),
@@ -991,7 +988,7 @@ impl Session {
                     dropped,
                 }) = read(out, method, params)
                 {
-                    let is_own = self.stopping.remove(&agent);
+                    let stopping = self.stopping.remove(&agent);
                     self.stopped_by.take_if(|_| self.stopping.is_empty());
                     if let Some(fence) = outcome.fence {
                         self.lives.stopped(&agent, fence);
@@ -1003,10 +1000,13 @@ impl Session {
                         out.notice(reason, true);
                         back = self.queue.goes_on(&agent);
                     }
-                    if self.has_fields && is_own {
+                    if let Some(has_turn) = stopping.filter(|_| self.has_fields) {
                         if let Some(fence) = outcome.fence {
-                            let agent = agent.clone();
-                            out.field_news(FieldNews::Stopped { agent, fence });
+                            out.field_news(FieldNews::Stopped {
+                                agent: agent.clone(),
+                                fence,
+                                has_turn,
+                            });
                         }
                         back.extend(dropped.into_iter().filter_map(message_of));
                         self.comes_back(turn, composer, &agent, back, Why::Dropped);
@@ -2205,7 +2205,7 @@ impl Session {
     /// Whether the user stopped this agent, and the worker did not say yet what came of it.
     #[must_use]
     pub fn is_stopping(&self, agent: &str) -> bool {
-        self.stopping.contains(agent)
+        self.stopping.contains_key(agent)
     }
 
     fn remove(&mut self, turn: &mut Turn<'_>, agent: &str, id: &Raw, about: About) -> Option<i64> {
@@ -2263,7 +2263,8 @@ impl Session {
             },
         };
         self.notify(turn, &Call::new(SESSION_CANCEL, &cancel));
-        self.stopping.insert(agent.to_owned());
+        let has_turn = self.queue.has_turn(agent);
+        self.stopping.insert(agent.to_owned(), has_turn);
     }
 
     // Time and the screen
@@ -2395,6 +2396,13 @@ impl Session {
         let (item, picture) = (item as usize, picture as usize);
         let picture = self.journal.picture(agent, item, picture)?;
         Some((&picture.media_type, &picture.data))
+    }
+
+    /// If the agent does nothing and nothing waits that the user sees as sent, the last presentation of
+    /// its work. Every record of that was heard before.
+    #[must_use]
+    pub fn rests_at(&self, agent: &str) -> Option<u64> {
+        self.queue.rests_at(agent)
     }
 
     /// All that a command of the user said so far, and whether it is over. Its [`Item`](crate::view::Item)

@@ -50,7 +50,7 @@ fn shown(messages: &[Message], calls: SavedCalls<ToolOutput>) -> Vec<DisplayMess
 #[test]
 fn a_prompt_of_images_alone_is_shown_once_it_is_sent() {
     let mut app = test_app();
-    app.main_chat().show_sent(String::new(), vec![image()]);
+    app.main_chat().show_sent(String::new(), vec![image()], 1);
     let message = app.chats[0].message_at(0).unwrap();
     assert_eq!(message.role, DisplayRole::User);
     assert_eq!(message.text, IMAGE_PLACEHOLDER);

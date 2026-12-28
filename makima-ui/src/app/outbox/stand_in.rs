@@ -11,7 +11,8 @@ use makima_agent::{AgentEvent, AgentId, Envelope, SubagentInfo, ToolDoneEvent, T
 use makima_domain::id::MakimaId;
 use makima_lua::Passed;
 use makima_lua::test_support::event_line;
-use makima_protocol::method::{JOURNAL, JOURNAL_START};
+use makima_protocol::input::TurnStatus;
+use makima_protocol::method::{JOURNAL, JOURNAL_START, SESSION_INPUT};
 use makima_providers::{ImageSource, Message};
 use makima_storage::sessions::full_records;
 use serde::Serialize;
@@ -28,6 +29,8 @@ pub(crate) struct StandIn {
     pub(crate) is_on: bool,
     /// A real journal has the records.
     pub(crate) has_journal: bool,
+    /// Records that the worker saves later, if it is late.
+    late: Option<Vec<Value>>,
     /// What an agent said since its last record.
     said: HashMap<AgentId, Vec<Value>>,
     known: HashSet<AgentId>,
@@ -279,10 +282,35 @@ impl App {
             self.hear_lines();
             return;
         }
+        if let Some(late) = &mut self.fixture.stand_in.late {
+            return late.extend(records);
+        }
         for record in records {
             self.hear_record(&record);
             self.fixture.stand_in.records.push(record);
         }
+    }
+
+    /// Events come before the records about them from now on, until it
+    /// [catches up](Self::stand_in_catches_up).
+    pub(crate) fn stand_in_is_late(&mut self) {
+        self.fixture.stand_in.late = Some(Vec::new());
+    }
+
+    pub(crate) fn stand_in_catches_up(&mut self) {
+        let late = self.fixture.stand_in.late.take();
+        self.hear_new_records(late.unwrap_or_default());
+        self.follow_outbox();
+    }
+
+    /// What the main agent does, as of the last presentation that it gave out.
+    pub(crate) fn stand_in_stands(&mut self, status: TurnStatus, presentation: u64) {
+        while self.hear_lines() {}
+        let agent = self.queue.root();
+        let params = json!({ "session_id": self.session_key, "agent": agent, "lifecycle": "live",
+            "status": status, "presentation": presentation });
+        self.hear_from_stand_in(SESSION_INPUT, &params);
+        self.follow_outbox();
     }
 
     /// Of a run that the user stopped, or that another one replaced. Only what it had taken is saved.

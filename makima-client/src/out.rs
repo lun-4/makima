@@ -71,8 +71,13 @@ pub enum FieldNews {
     Withdrawn { id: String },
     /// What came of a command, as a `makima_protocol::command::CommandOutcome`.
     Ran { outcome: Raw },
-    /// The user stopped the agent. What it did up to this presentation is over.
-    Stopped { agent: String, fence: u64 },
+    /// The user stopped the agent. What it did up to this presentation is over. If it `has_turn`, the
+    /// conversation says that it was stopped, in a moment or already.
+    Stopped {
+        agent: String,
+        fence: u64,
+        has_turn: bool,
+    },
     /// A command of the user runs beside the agent, under this id.
     ShellRuns {
         id: String,

@@ -260,6 +260,10 @@ impl Outbox {
         Some(ImageSource::new(media_type, data.into()))
     }
 
+    pub(super) fn rests_at(&self, agent: AgentId) -> Option<u64> {
+        self.session.rests_at(&agent.to_string())
+    }
+
     pub(super) fn shell_said(&self, call: &str) -> Option<(&str, bool)> {
         self.session.shell_said(call)
     }
@@ -754,8 +758,11 @@ impl App {
                     let outbox = self.queue.outbox.as_ref();
                     let images = outbox.and_then(|outbox| outbox.images.get(&number).cloned());
                     self.record_run_start(presentation);
-                    self.main_chat()
-                        .show_sent(text.clone(), images.clone().unwrap_or_default());
+                    self.main_chat().show_sent(
+                        text.clone(),
+                        images.clone().unwrap_or_default(),
+                        presentation,
+                    );
                     #[cfg(test)]
                     self.stand_in_starts(&text, &images.unwrap_or_default());
                 }
@@ -783,10 +790,14 @@ impl App {
                     Ok(outcome) => self.show_command_outcome(Ok(outcome)),
                     Err(error) => tracing::warn!(%error, "the end of a command is unknown"),
                 },
-                FieldNews::Stopped { agent, fence } => {
+                FieldNews::Stopped {
+                    agent,
+                    fence,
+                    has_turn,
+                } => {
                     let agent = agent_of(&agent);
                     if agent.is_some() && self.selected_agent_id() == agent {
-                        self.stopped(fence);
+                        self.stopped(fence, has_turn);
                     }
                 }
                 FieldNews::ShellRuns {

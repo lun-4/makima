@@ -24,6 +24,7 @@ use makima_protocol::queue::{
 use crate::{
     composer::{Message, Picture},
     drafts::Whereabouts,
+    session::{IDLE, RUNNING},
     time::Time,
     values::Raw,
     view::{MOMENT, Queued, SessionPart, Waiting},
@@ -282,6 +283,20 @@ impl Queue {
             }
         }
         self.standings.insert(standing.agent.clone(), standing);
+    }
+
+    /// Whether a turn runs, and no compaction of its own, as far as is known.
+    pub(crate) fn has_turn(&self, agent: &str) -> bool {
+        let standing = self.standings.get(agent);
+        standing.is_none_or(|it| it.status == RUNNING)
+    }
+
+    pub(crate) fn rests_at(&self, agent: &str) -> Option<u64> {
+        let standing = self.standings.get(agent)?;
+        let waits =
+            |it: &Queueing| matches!(it, Queueing::Message { is_displayed, .. } if *is_displayed);
+        let rests = standing.status == IDLE && !standing.queue.iter().any(waits);
+        rests.then_some(standing.presentation)
     }
 
     /// Whether it takes nothing until it is woken.

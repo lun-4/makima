@@ -59,6 +59,13 @@ struct OwnRow {
     message: DisplayMessage,
 }
 
+/// A prompt or a stop that the conversation has in a moment.
+struct EarlyRow {
+    /// Once its agent rests after this presentation, the conversation has all that it will get of it.
+    presentation: u64,
+    message: DisplayMessage,
+}
+
 /// The panel has the items with the rows of the holder among them, then those that are `early`, and
 /// then what is `written`.
 pub struct Talk {
@@ -70,8 +77,8 @@ pub struct Talk {
     known: usize,
     /// In the order of their places.
     own: Vec<OwnRow>,
-    /// Prompts and stops that the conversation has in a moment, the oldest first.
-    early: Vec<DisplayMessage>,
+    /// The oldest first.
+    early: Vec<EarlyRow>,
     /// Of the answer that the model still writes, once it has a call in it. Only for a holder that
     /// shows calls as rows from [their names](Self::coming) on.
     written: Vec<DisplayMessage>,
@@ -133,8 +140,8 @@ impl Talk {
 
     /// Behind everything there is.
     pub fn push_own(&mut self, message: DisplayMessage) {
-        if !self.early.is_empty() {
-            return self.push_early(message);
+        if let Some(row) = self.early.last() {
+            return self.push_early(message, row.presentation);
         }
         let end = self.end();
         self.own.push(OwnRow {
@@ -147,43 +154,81 @@ impl Talk {
         }
     }
 
-    /// As [`Self::push_own`], for a prompt or a stop that the conversation has in a moment. Its item takes
-    /// the place of this row.
-    pub fn push_early(&mut self, message: DisplayMessage) {
-        self.early.push(message);
+    /// As [`Self::push_own`], for a prompt or a stop of this presentation. Its item takes the place of this
+    /// row. If none comes it stays where it is once its agent [rests](Self::rests).
+    pub fn push_early(&mut self, message: DisplayMessage, presentation: u64) {
+        self.early.push(EarlyRow {
+            presentation,
+            message,
+        });
         self.lay(self.items.len(), Vec::new());
     }
 
     /// The conversation does not get them any more. They stay where they are.
     pub fn settle_early(&mut self) {
-        for message in mem::take(&mut self.early) {
-            self.push_own(message);
+        self.settle(self.early.len(), None);
+    }
+
+    /// The agent does nothing after this presentation, and everything about it is here.
+    pub fn rests(&mut self, presentation: u64) {
+        let rows = self.early.iter();
+        let count = rows.take_while(|row| row.presentation <= presentation);
+        self.settle(count.count(), None);
+    }
+
+    /// So many of the oldest rows stay in front of the item with this number, or behind all there are.
+    fn settle(&mut self, count: usize, before: Option<usize>) {
+        let end = Some(self.end()).filter(|end| *end > 0);
+        let before = before.or(end);
+        let rows = self.early.drain(..count);
+        self.own
+            .extend(rows.map(|EarlyRow { message, .. }| OwnRow { before, message }));
+    }
+
+    /// What is written now stays as it is, as nobody goes on with it.
+    pub fn settle_written(&mut self) {
+        self.settle_early();
+        let before = self.panel.message_count();
+        self.panel.flush();
+        let new = self.panel.messages().iter().skip(before).cloned();
+        self.written.extend(new);
+        self.coming.clear();
+        let written = mem::take(&mut self.written);
+        self.lay(self.items.len(), Vec::new());
+        for mut row in written {
+            if let DisplayRole::Tool(tool) = &mut row.role {
+                tool.status = ToolStatus::Error;
+            }
+            self.push_own(row);
         }
+    }
+
+    /// Whether a stop is the last thing that happened.
+    pub fn ends_with_stop(&self) -> bool {
+        let last = self.items.last();
+        self.early.is_empty() && matches!(last, Some(Item::Milestone(Milestone::Stopped)))
     }
 
     /// No prompt is on its way.
     pub fn forget_early_prompts(&mut self) {
         let known = self.early.len();
-        self.early.retain(|row| row.role != DisplayRole::User);
+        self.early
+            .retain(|row| row.message.role != DisplayRole::User);
         if self.early.len() < known {
             self.lay(self.items.len(), Vec::new());
         }
     }
 
-    /// Older rows than the one that an item stands for now are
-    /// in front of it for good.
+    /// Older rows than the one that an item stands for now are in front of it for good.
     fn replace_early(&mut self, from: usize, items: &[Item]) {
         let known = mem::replace(&mut self.known, self.first + from + items.len());
         let all = (self.first + from..).zip(items);
         for (index, item) in all.skip_while(|(index, _)| *index < known) {
-            let Some(place) = self.early.iter().position(|row| stands_for(item, row)) else {
-                continue;
-            };
-            let older = self.early.drain(..=place).take(place);
-            self.own.extend(older.map(|message| OwnRow {
-                before: Some(index),
-                message,
-            }));
+            let rows = self.early.iter().map(|row| &row.message);
+            if let Some(place) = rows.clone().position(|row| stands_for(item, row)) {
+                self.settle(place, Some(index));
+                self.early.remove(0);
+            }
         }
     }
 
@@ -265,7 +310,8 @@ impl Talk {
             }
         }
         all.extend(self.own[own..].iter().map(own_message));
-        all.extend(self.early.iter().chain(&self.written).cloned());
+        let early = self.early.iter().map(|row| &row.message);
+        all.extend(early.chain(&self.written).cloned());
         self.panel.rewrite(start, all);
     }
 
@@ -815,8 +861,16 @@ mod tests {
         talk
     }
 
+    fn stop() -> DisplayMessage {
+        event_rows::cancelled()
+    }
+
     fn prompt(text: &str) -> DisplayMessage {
         DisplayMessage::new(DisplayRole::User, text.to_owned())
+    }
+
+    fn stopped() -> Item {
+        Item::Milestone(Milestone::Stopped)
     }
 
     fn thinks(text: &str) -> Item {
@@ -824,6 +878,39 @@ mod tests {
             text: text.to_owned(),
             writer: None,
         }
+    }
+
+    #[test_case(2, 3 ; "that_still_works")]
+    #[test_case(3, 2 ; "that_rests")]
+    fn a_stop_stays_in_front_of_what_comes_from_an_agent(rests_at: u64, place: usize) {
+        let mut talk = talk();
+        talk.push_early(stop(), 3);
+        talk.rests(rests_at);
+        talk.show(13, 12, vec![user("next")]);
+        assert_eq!(talk.panel.messages()[place].text, stop().text);
+        assert_eq!(talk.panel.message_count(), 4);
+    }
+
+    #[test]
+    fn the_end_of_what_was_stopped_goes_in_front_of_the_stop() {
+        let mut talk = talk();
+        talk.push_early(stop(), 3);
+        talk.show(14, 12, vec![thinks("half a tho"), stopped()]);
+        assert_eq!(texts(&talk)[2..], ["half a tho", &*stop().text]);
+        assert!(talk.ends_with_stop());
+    }
+
+    /// The first one never ran.
+    #[test]
+    fn a_prompt_that_is_sent_again_takes_the_place_of_the_second_one() {
+        let mut talk = talk();
+        talk.push_early(prompt("go"), 1);
+        talk.push_early(stop(), 1);
+        talk.rests(1);
+        talk.push_early(prompt("go"), 2);
+        talk.show(14, 12, vec![user("go"), thinks("well")]);
+        let expected = ["go", &*stop().text, "go", "well"];
+        assert_eq!(texts(&talk)[2..], expected);
     }
 
     fn writes(text: &str, thinking: &str, is_anew: bool) -> Live {
@@ -835,6 +922,16 @@ mod tests {
             coming: Vec::new(),
             retry: None,
         }
+    }
+
+    #[test]
+    fn what_was_written_until_the_worker_went_is_a_row() {
+        let mut talk = talk().with_coming_rows();
+        talk.live(&writes("half an ans", "", false));
+        talk.settle_written();
+        talk.push_own(prompt("it is gone"));
+        assert_eq!(texts(&talk)[2..], ["half an ans", "it is gone"]);
+        assert!(talk.panel.streaming_text.is_empty());
     }
 
     fn is_folded(talk: &Talk, index: usize) -> bool {

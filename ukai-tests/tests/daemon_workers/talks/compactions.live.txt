@@ -7,5 +7,7 @@ done    compact  Context compacted (summary, 11 → 10 tokens) (1 lines)
 failed  compact  Compaction failed: API error (400): {"error":{"message":"the model is on holiday"}}
 failed  compact  Compaction cancelled
         Cancelled
+done    compact  Context compacted (summary, 14 → 9 tokens) (1 lines)
+        another summary
         you  still there
         slow  that is all of it

@@ -367,7 +367,7 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
     );
     let before = app.main_chat().message_count();
     if cancel {
-        app.handle_cancel();
+        stop_before_the_records(&mut app, SECOND_RUN);
     }
     for message in buffered {
         app.update(message);
@@ -390,6 +390,11 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
         assert_eq!(app.main_chat().last_message_text(), "response b");
         assert_eq!(app.status, Status::Idle);
     }
+}
+
+/// What the turn took in is saved only after the stop was answered.
+fn stop_before_the_records(app: &mut App, last_run: u64) {
+    app.stopped(last_run + 1, true);
 }
 
 fn shown_from(app: &mut App, start: usize) -> Vec<String> {
@@ -420,10 +425,10 @@ fn a_message_that_joined_a_cancelled_run_is_shown(reloaded: bool, expected: &[&s
     };
     app.run_id = RUN_ID;
     let before = app.main_chat().message_count();
-    app.main_chat().show_sent(FIRST.into(), Vec::new());
+    app.main_chat().show_sent(FIRST.into(), Vec::new(), 1);
     app.update(consumed(FIRST, true));
-    app.handle_cancel();
-    app.main_chat().show_sent(NEXT.into(), Vec::new());
+    stop_before_the_records(&mut app, RUN_ID);
+    app.main_chat().show_sent(NEXT.into(), Vec::new(), 1);
     if reloaded {
         app.redraw_session();
     }
@@ -980,6 +985,58 @@ fn writes_half() -> App {
     let mut app = streaming_app();
     app.update(agent_msg(AgentEvent::TextDelta { text: HALF.into() }));
     app
+}
+
+/// Nobody goes on with it, so it is a row, and nothing has to be painted again and again.
+#[test]
+fn half_an_answer_stands_above_the_reason_why_it_ended() {
+    let mut app = writes_half();
+    app.worker_lost();
+    let rows = app.chats[0].messages();
+    assert_eq!(rows[rows.len() - 2].text, HALF);
+    assert_eq!(rows.last().unwrap().role, DisplayRole::Error);
+    assert!(app.chats[0].streaming_text_is_empty());
+    assert_eq!(app.chats[0].cadence(), Cadence::IDLE);
+}
+
+/// A compaction leaves none, nor does a turn that ended before the worker heard of the stop.
+#[test_case(TurnStatus::Compacting ; "at_once")]
+#[test_case(TurnStatus::Running ; "once_the_agent_rests")]
+fn a_stop_without_a_record_stays_in_front_of_what_comes_later(status: TurnStatus) {
+    let mut app = streaming_app();
+    app.update(agent_msg(AgentEvent::QueueItemConsumed {
+        text: HALF.into(),
+        images: Vec::new(),
+        mcp_startup_notice: None,
+        already_displayed: false,
+    }));
+    app.stand_in_stands(status, app.run_id);
+    cancel_app(&mut app);
+    assert_eq!(app.chats[0].last_message_text(), CANCELLED_TEXT);
+    if status == TurnStatus::Running {
+        app.stand_in_stands(TurnStatus::Idle, app.run_id);
+    }
+    const LATER: &str = "comes later";
+    app.update(agent_msg(AgentEvent::Post(Post {
+        text: LATER.into(),
+        level: PostLevel::Info,
+        agent: None,
+    })));
+    assert_eq!(app.chats[0].last_message_text(), LATER);
+}
+
+#[test]
+fn a_call_that_ends_before_its_record_comes_is_drawn_once() {
+    let mut app = streaming_app();
+    let call = CallRef::outermost("call");
+    app.stand_in_is_late();
+    app.update(agent_msg(tool_start_with(&call, BASH_TOOL_NAME, None)));
+    let done = ToolDoneEvent::failed(call, BASH_TOOL_NAME, HALF);
+    app.update(agent_msg(AgentEvent::ToolDone(Box::new(done))));
+    app.stand_in_catches_up();
+    assert_eq!(app.chats[0].in_progress_count(), 0);
+    let screen = rendered(&mut app);
+    assert_eq!(screen.matches(HALF).count(), 1, "{screen}");
 }
 
 #[test_case(cancel_app ; "stop")]

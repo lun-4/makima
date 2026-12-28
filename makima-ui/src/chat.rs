@@ -621,16 +621,28 @@ impl Chat {
     }
 
     /// What the user just sent, until the conversation has it.
-    pub(crate) fn show_sent(&mut self, text: String, images: Vec<ImageSource>) {
+    pub(crate) fn show_sent(&mut self, text: String, images: Vec<ImageSource>, presentation: u64) {
         let message = DisplayMessage::with_images(DisplayRole::User, text, images);
-        self.talk.push_early(message);
+        self.talk.push_early(message, presentation);
         self.enable_auto_scroll();
     }
 
-    /// Until the conversation has it, if it ever does: nothing has to have run.
-    pub fn show_cancel_notice(&mut self, text: &str) {
-        let message = DisplayMessage::new(DisplayRole::Error, text.into());
-        self.talk.push_early(message);
+    /// Until the conversation has it, if it ever does: nothing has to have run. It may be there already.
+    pub fn show_cancel_notice(&mut self, text: &str, presentation: u64) {
+        if !self.talk.ends_with_stop() {
+            let message = DisplayMessage::new(DisplayRole::Error, text.into());
+            self.talk.push_early(message, presentation);
+        }
+    }
+
+    /// See [`Talk::rests`].
+    pub(crate) fn rests(&mut self, presentation: u64) {
+        self.talk.rests(presentation);
+    }
+
+    /// Nobody goes on with what the agent writes.
+    pub(crate) fn settle_written(&mut self) {
+        self.talk.settle_written();
     }
 
     pub fn message_count(&self) -> usize {

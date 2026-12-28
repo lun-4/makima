@@ -325,7 +325,17 @@ impl App {
             outbox.follow_conversations(root);
         }
         let chats = 0..self.chats.len();
-        Dirty::any(chats.map(|index| self.go_on_in(index, true)))
+        let dirty = Dirty::any(chats.map(|index| self.go_on_in(index, true)));
+        if let Some(outbox) = &self.queue.outbox {
+            let root = self.queue.root();
+            for (index, chat) in self.chats.iter_mut().enumerate() {
+                let agent = root.filter(|_| index == 0).or(chat.agent_id);
+                if let Some(presentation) = agent.and_then(|it| outbox.rests_at(it)) {
+                    chat.rests(presentation);
+                }
+            }
+        }
+        dirty
     }
 
     /// Asks for the bodies of saved calls if it `asks`, unless somebody does that for all calls after it.

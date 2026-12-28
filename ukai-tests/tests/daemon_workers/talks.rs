@@ -366,6 +366,7 @@ fn compactions() {
     talk.tui.type_keys(ESCAPE_TWICE);
     talk.tui.wait_for_text("Compaction cancelled");
     drop(turn);
+    talk.answered("/compact", "another summary");
     talk.ask("still there").finish(DONE);
     talk.compare_both();
 }
