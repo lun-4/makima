@@ -622,3 +622,17 @@ fn edit_output(path: &str) -> ToolOutput {
         summary: String::new(),
     }
 }
+
+/// Plugins would do the work of opening a session twice.
+#[test]
+fn bodies_of_an_agent_are_asked_for_once() {
+    const CALL: &str = "t1";
+    let mut app = test_app();
+    let root = bind_test_session_root(&mut app);
+    let child = AgentId::generate();
+    register_restored_child(&mut app, child, root, TASK_ID, "scout");
+    let call = tool_use_pair("bash", json!({ "command": "ls" }), "a", false);
+    commit_fixture_history(&mut app, child, HistorySnapshot::new(call));
+    app.redraw_session();
+    assert_eq!(app.chats[1].asked_bodies(), [CALL]);
+}

@@ -264,13 +264,12 @@ impl App {
                 chat.take_items(known);
                 chat.clear_own_rows();
             }
-            self.chats.push(chat);
-            self.give_items_to(idx);
-        }
-
-        for chat in &mut self.chats {
             chat.set_restore_agent(chat.agent_id);
+            self.chats.push(chat);
+            let _ = self.go_on_in(idx, false);
         }
+        let main = &mut self.chats[0];
+        main.set_restore_agent(main.agent_id);
 
         let projection = self.session_projection();
         self.chats[0].clear_own_rows();
@@ -315,7 +314,7 @@ impl App {
 
     /// The conversation of a new chat, as far as it is here already.
     pub(super) fn give_items_to(&mut self, index: usize) {
-        let dirty = self.go_on_in(index);
+        let dirty = self.go_on_in(index, true);
         self.pending_dirty |= dirty;
     }
 
@@ -326,10 +325,11 @@ impl App {
             outbox.follow_conversations(root);
         }
         let chats = 0..self.chats.len();
-        Dirty::any(chats.map(|index| self.go_on_in(index)))
+        Dirty::any(chats.map(|index| self.go_on_in(index, true)))
     }
 
-    fn go_on_in(&mut self, index: usize) -> Dirty {
+    /// Asks for the bodies of saved calls if it `asks`, unless somebody does that for all calls after it.
+    fn go_on_in(&mut self, index: usize, asks: bool) -> Dirty {
         let chat = &self.chats[index];
         let agent = chat.agent_id.filter(|_| index > 0);
         let is_nameless = index > 0 && agent.is_none();
@@ -343,7 +343,7 @@ impl App {
         let dirty = Dirty::from(!parts.is_empty());
         for (part, was_saved) in parts {
             let commands = commands_in(&part);
-            self.show_part(index, part, was_saved);
+            self.show_part(index, part, was_saved && asks);
             for command in commands {
                 let outbox = self.queue.outbox.as_ref();
                 if let Some((said, is_over)) = outbox.and_then(|it| it.shell_said(&command)) {

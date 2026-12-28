@@ -199,6 +199,11 @@ impl Chat {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn asked_bodies(&self) -> Vec<String> {
+        self.talk.panel.asked_bodies.borrow().clone()
+    }
+
     pub(crate) fn has_unknown_calls(&self, part: &SessionPart) -> bool {
         let SessionPart::Items { items, .. } = part else {
             return false;

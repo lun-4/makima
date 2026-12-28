@@ -36,6 +36,8 @@ use makima_config::{ClockFormat, DEFAULT_THINKING_LINES, ToolOutputLines, UiConf
 use makima_storage::version;
 use ratatui_image::picker::Picker;
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::ops::Range;
@@ -167,6 +169,9 @@ pub struct MessagesPanel {
     /// only bumps when colors actually land.
     rebake_requested: HashMap<String, u64>,
     prompt_progress: Option<PromptProgress>,
+    /// The calls whose bodies were asked for, whether anybody was there or not.
+    #[cfg(test)]
+    pub asked_bodies: RefCell<Vec<String>>,
     /// The (agent, labels version, message count) the labels were last
     /// applied for.
     /// The row of the latest cancel notice, for the input that the cancelled
@@ -249,6 +254,8 @@ impl MessagesPanel {
             last_splash_area: Rect::default(),
             rebake_requested: HashMap::new(),
             prompt_progress: None,
+            #[cfg(test)]
+            asked_bodies: RefCell::default(),
             cancel_notice: None,
         }
     }
@@ -1847,6 +1854,8 @@ impl MessagesPanel {
 
     /// Without a worker there is nobody to ask.
     fn request_body(&self, request: ToolBodyRequest, batch: Option<Arc<RestoreBatch>>) {
+        #[cfg(test)]
+        self.asked_bodies.borrow_mut().push(request.id.clone());
         if let Some((port, sink)) = self.lua_event_handle.as_ref().zip(self.body_sink.clone()) {
             port.request_tool_body(request, sink, batch);
         }
