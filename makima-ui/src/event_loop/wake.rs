@@ -1,6 +1,6 @@
 use std::future::{pending, poll_fn};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
 use futures_lite::future::or;
@@ -94,8 +94,22 @@ impl EventLoop<'_> {
     /// and periodic polls keep running. `Duration::ZERO` drains whatever is
     /// already pending. Sources take turns, starting after the last one that
     /// woke, so a busy one cannot starve the rest. A stop request ends the wait
-    /// too; the loop looks for it on every turn.
+    /// too; the loop looks for it on every turn. What a call prints wakes nobody:
+    /// each turn paints, and that goes at the pace of whatever runs.
     pub(super) fn next_wake(&mut self, timeout: Duration) -> Option<Wake> {
+        let until = Instant::now() + timeout;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.next_of_any(left)? {
+                Wake::Line(idx, print @ Passed::Buffer(_)) => {
+                    self.sessions[idx].app.hear_line(print);
+                }
+                wake => return Some(wake),
+            }
+        }
+    }
+
+    fn next_of_any(&mut self, timeout: Duration) -> Option<Wake> {
         let sources = self.wake_sources();
         let count = sources.len();
         let ready = (0..count).find_map(|offset| {

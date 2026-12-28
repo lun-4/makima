@@ -431,20 +431,23 @@ impl Outbox {
         }
     }
 
-    /// Whether there was anything.
+    /// Whether there was anything but what calls print. That is painted at the pace of whatever runs.
     fn hear_all(&mut self) -> bool {
         let mut is_news = false;
         while !self.is_over {
             match self.lines.try_next() {
-                Ok(passed) => self.hear(passed),
+                Ok(passed) => {
+                    is_news |= !matches!(passed, Passed::Buffer(_));
+                    self.hear(passed);
+                }
                 Err(flume::TryRecvError::Empty) => break,
                 Err(flume::TryRecvError::Disconnected) => {
                     self.is_over = true;
                     self.let_go();
                     self.flush();
+                    is_news = true;
                 }
             }
-            is_news = true;
         }
         self.run_errands();
         is_news

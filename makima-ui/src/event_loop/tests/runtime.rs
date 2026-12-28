@@ -506,7 +506,7 @@ fn replacement_restore_effects_activate_once_after_publication() {
             assert!(runtime.app.is_shown());
             assert!(runtime.app.chats[0].has_tool(TOOL_ID));
             while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
-                let _ = event_loop.handle_wake(wake).unwrap();
+                event_loop.handle_wake(wake).unwrap();
             }
             // The next turn goes on with what was heard while the tab waited for an answer.
             let _ = event_loop.tick();

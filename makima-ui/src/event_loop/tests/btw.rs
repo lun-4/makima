@@ -209,7 +209,7 @@ impl Tui<'_, '_> {
             self.event_loop.sync_orchestration();
             let _ = self.event_loop.tick();
             while let Some(wake) = self.event_loop.next_wake(Duration::ZERO) {
-                let _ = self.event_loop.handle_wake(wake).unwrap();
+                self.event_loop.handle_wake(wake).unwrap();
             }
             self.event_loop.settle_frame(true, false);
             let frame = draw(&mut self.event_loop.sessions[0].app, WIDTH);

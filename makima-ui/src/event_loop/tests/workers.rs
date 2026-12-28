@@ -3,7 +3,8 @@
 
 use std::convert::Infallible;
 
-use makima_lua::{CloseReason, Frontend, Leaving, ServedWorker};
+use makima_agent::BufferSnapshot;
+use makima_lua::{CloseReason, Frontend, Leaving, Passed, ServedWorker};
 use makima_protocol::acp::SESSION_PROMPT;
 use test_case::test_case;
 
@@ -542,7 +543,7 @@ fn a_run_that_ended_while_the_link_was_away_is_over_and_rings_no_bell() {
         while runtime.handles.events.try_line().is_ok() {}
         runtime.app.status = Status::Streaming;
         for passed in [Passed::Lost, Passed::Back(1), Passed::Resumed] {
-            let _ = event_loop.handle_wake(Wake::Line(0, passed)).unwrap();
+            event_loop.handle_wake(Wake::Line(0, passed)).unwrap();
         }
         let runtime = &mut event_loop.sessions[0];
         assert_eq!(runtime.app.status, Status::Idle);
@@ -551,25 +552,35 @@ fn a_run_that_ended_while_the_link_was_away_is_over_and_rings_no_bell() {
     });
 }
 
-/// A call that prints a lot is not painted more often for that.
+/// Each turn of the loop paints, so a call that prints a lot would be painted as often as it prints.
 #[test]
-fn what_a_call_prints_owes_no_frame() {
+fn what_a_call_prints_wakes_nobody() {
     with_event_loop(|event_loop| {
+        let (_input_tx, input_rx) = flume::unbounded();
+        event_loop.input = InputReader::from_receiver(input_rx);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
         let runtime = &mut event_loop.sessions[0];
-        while runtime.app.hear_lines() || runtime.app.take_for_loop().is_some() {}
-        runtime.view_dirty = false;
-        let print = json!({
+        let print = AgentEvent::ToolSnapshot {
+            call: "call".into(),
+            snapshot: BufferSnapshot::plain_text("drawn".into()),
+            theme_gen: None,
+        };
+        let update = json!({
             "session_id": runtime.id(),
             "id": "call",
             "part": "body",
             "update": { "type": "snapshot", "version": 1, "lines": [] },
         });
-        let print = Passed::Buffer(Box::new(serde_json::from_value(print).unwrap()));
-        assert_eq!(
-            event_loop.handle_wake(Wake::Line(0, print)).unwrap(),
-            Dirty::NO
-        );
-        assert!(!event_loop.sessions[0].view_dirty);
+        let events = &runtime.handles.events;
+        events.pass_for_test(Passed::Buffer(Box::new(
+            serde_json::from_value(update).unwrap(),
+        )));
+        assert!(event_loop.next_wake(Duration::ZERO).is_none());
+        let events = &event_loop.sessions[0].handles.events;
+        events.pass_for_test(Passed::Drawn(Box::new(print)));
+        assert!(event_loop.next_wake(Duration::ZERO).is_some());
     });
 }
 
@@ -605,7 +616,7 @@ fn a_tab_that_missed_events_draws_its_session_again(child: bool) {
         runtime.app.refresh_session_projection();
 
         for _ in 0..2 {
-            let _ = event_loop
+            event_loop
                 .handle_wake(Wake::Line(0, Passed::Resumed))
                 .unwrap();
             let app = &event_loop.sessions[0].app;

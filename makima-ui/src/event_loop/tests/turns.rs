@@ -163,7 +163,7 @@ fn settle_goal_turn(event_loop: &mut EventLoop<'_>, actor: &AgentActorHandle, tu
                 panic!("root did not settle");
             },
         ));
-        let _ = event_loop.handle_wake(wake).unwrap();
+        event_loop.handle_wake(wake).unwrap();
         if actor.snapshot().active_turn.is_none()
             && event_loop.sessions[0].handles.events.is_quiet()
             && event_loop.sessions[0].quiescent()
@@ -803,9 +803,9 @@ fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
             event_loop.next_wake(Duration::ZERO).unwrap()
         };
         assert!(matches!(&wake, Wake::Line(0, _)));
-        let _ = event_loop.handle_wake(wake).unwrap();
+        event_loop.handle_wake(wake).unwrap();
         while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
-            let _ = event_loop.handle_wake(wake).unwrap();
+            event_loop.handle_wake(wake).unwrap();
         }
         assert!(!event_loop.sessions[0].notifications.waiting_for_drain());
     });
@@ -1767,7 +1767,7 @@ fn run_until(event_loop: &mut EventLoop<'_>, mut done: impl FnMut(&EventLoop<'_>
         match event_loop.next_wake(Duration::ZERO) {
             // The harness has no terminal.
             Some(Wake::InputGone) | None => std::thread::yield_now(),
-            Some(wake) => drop(event_loop.handle_wake(wake).unwrap()),
+            Some(wake) => event_loop.handle_wake(wake).unwrap(),
         }
         let _ = event_loop.tick();
     }

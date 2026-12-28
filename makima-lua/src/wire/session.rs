@@ -1850,6 +1850,12 @@ impl SessionClient {
         .await;
     }
 
+    #[cfg(debug_assertions)]
+    pub fn pass_for_test(&self, passed: Passed) {
+        let lines = self.0.inbound.bodies.upgrade();
+        lines.expect("the worker is there").send(passed).unwrap();
+    }
+
     /// Puts finished tool bodies among the lines of this session.
     pub fn body_sink(&self) -> BodySink {
         let lines = self.0.inbound.bodies.clone();

@@ -334,7 +334,7 @@ fn session_view_fields_cover_outage_save_error_yolo_restricted() {
     let project = tempfile::tempdir().unwrap();
     with_event_loop(|event_loop| {
         let probe = probe_events(event_loop);
-        let _ = event_loop
+        event_loop
             .handle_wake(Wake::Ui(
                 0,
                 UiAction::Storage(StorageState {

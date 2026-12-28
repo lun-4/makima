@@ -13,7 +13,7 @@ use makima_agent::journal::SessionJournalSnapshot;
 use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, reopen};
-use makima_lua::{OpenSession, Passed, SessionsElsewhere, ToastEvent};
+use makima_lua::{OpenSession, SessionsElsewhere, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
@@ -491,12 +491,14 @@ impl<'t> EventLoop<'t> {
                 timeout.min(due.saturating_duration_since(now))
             });
             match self.next_wake(timeout) {
-                // Any event can change the screen, so nearly all owe a paint, rather
-                // than asking every handler to prove it did.
-                Some(wake) => match self.handle_wake(wake) {
-                    Ok(owed) => dirty |= owed,
-                    Err(e) => break Err(e),
-                },
+                // Any event can change the screen, so paint after handling it
+                // rather than asking every handler to prove it did.
+                Some(wake) => {
+                    dirty = Dirty::YES;
+                    if let Err(e) = self.handle_wake(wake) {
+                        break Err(e);
+                    }
+                }
                 // Only the clock moved, so motion alone owes the frame once
                 // its own deadline passes, however much sooner a poll woke
                 // us. A deadline set before the sleep survives the cadence
@@ -645,10 +647,8 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Tells whether that owes a frame.
-    fn handle_wake(&mut self, wake: Wake) -> Result<Dirty> {
+    fn handle_wake(&mut self, wake: Wake) -> Result<()> {
         match &wake {
-            Wake::Line(_, Passed::Buffer(_)) => {}
             Wake::Line(index, _) | Wake::Changed(index) | Wake::Ui(index, _) => {
                 if let Some(runtime) = self.sessions.get_mut(*index) {
                     runtime.view_dirty = true;
@@ -664,16 +664,12 @@ impl<'t> EventLoop<'t> {
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}
             Wake::Line(i, line) => {
-                // What a call prints is painted at the pace of whatever runs.
-                let is_print = matches!(line, Passed::Buffer(_));
                 self.sessions[i].app.hear_line(line);
-                let is_news = self.go_on(i);
-                self.sessions[i].view_dirty |= is_news;
-                return Ok(Dirty::from(is_news || !is_print));
+                self.go_on(i);
             }
             Wake::Internal(event) => self.handle_internal(event),
         }
-        Ok(Dirty::YES)
+        Ok(())
     }
 
     /// Goes on with all that was heard of the session at {idx}, in the order in which its worker said it.
@@ -830,7 +826,8 @@ impl<'t> EventLoop<'t> {
         for _ in 0..DRAIN_BUDGET {
             match self.next_wake(Duration::ZERO) {
                 Some(wake) => {
-                    dirty |= self.handle_wake(wake)?;
+                    self.handle_wake(wake)?;
+                    dirty = Dirty::YES;
                 }
                 None => break,
             }
