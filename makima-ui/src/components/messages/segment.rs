@@ -294,8 +294,8 @@ impl Segment {
         }
     }
 
-    pub fn matches_pending_highlight(&self, id: u64) -> bool {
-        self.pending_highlight == Some(id)
+    pub fn pending_highlight(&self) -> Option<u64> {
+        self.pending_highlight
     }
 
     pub fn apply_highlight_result(&mut self, lines: Vec<Line<'static>>) {
@@ -519,6 +519,14 @@ impl SegmentCache {
         self.segments
             .iter()
             .rposition(|seg| seg.name.as_ref() == Some(name))
+    }
+
+    /// As [`Self::find`], for a row that can only be there.
+    pub fn find_in(&self, rows: Range<usize>, name: &RowName) -> Option<usize> {
+        let start = rows.start;
+        let mut rows = self.segments[rows].iter();
+        let index = rows.rposition(|seg| seg.name.as_ref() == Some(name))?;
+        Some(start + index)
     }
 
     pub fn len(&self) -> usize {

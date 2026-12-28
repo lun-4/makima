@@ -38,8 +38,10 @@ use ratatui_image::picker::Picker;
 #[cfg(test)]
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::iter;
 use std::mem;
 use std::ops::Range;
+use std::slice;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
@@ -104,6 +106,8 @@ struct ShownSplash {
 
 pub struct MessagesPanel {
     pub messages: Vec<DisplayMessage>,
+    /// The message that a call was put in last, by the call. It may have moved since.
+    owners: HashMap<String, usize>,
     pub streaming_thinking: StreamingContent,
     pub streaming_text: StreamingContent,
     started_at: Instant,
@@ -193,6 +197,7 @@ impl MessagesPanel {
         let theme_generation = provider.generation();
         Self {
             messages: Vec::new(),
+            owners: HashMap::new(),
             streaming_thinking: StreamingContent::new(
                 thinking.prefix,
                 thinking.text_style,
@@ -271,6 +276,7 @@ impl MessagesPanel {
         {
             self.put += 1;
         }
+        self.own_calls(&msg, self.messages.len());
         self.messages.push(msg);
     }
 
@@ -371,6 +377,11 @@ impl MessagesPanel {
         let mut after = Vec::new();
         name_calls(&call.calls, &mut after);
         *known = call;
+        if let Some(owner) = self.owner_of(&id) {
+            for (made, _) in &after {
+                self.owners.insert(made.clone(), owner);
+            }
+        }
         self.redraw_call(&id);
         for (made, _) in after.iter().filter(|made| !before.contains(made)) {
             self.redraw_call(made);
@@ -428,6 +439,7 @@ impl MessagesPanel {
             }
         }
         self.messages = msgs;
+        self.owners.clear();
         self.cache.clear();
         self.expanded_rows.clear();
         self.open_rows.clear();
@@ -1822,25 +1834,43 @@ impl MessagesPanel {
         }
     }
 
+    /// {msg} is the message at {owner} from now on.
+    fn own_calls(&mut self, msg: &DisplayMessage, owner: usize) {
+        if let Some(id) = msg.role.tool_id() {
+            self.owners.insert(id.to_owned(), owner);
+        }
+        for call in &msg.calls {
+            self.own_calls(call, owner);
+        }
+    }
+
+    /// The message that the call {id} is drawn in. A long session looks for each of its calls, so this does
+    /// not go through all messages as long as nothing moved.
+    fn owner_of(&self, id: &str) -> Option<usize> {
+        let has_it = |owner: usize| {
+            let msg = self.messages.get(owner)?;
+            find_call(slice::from_ref(msg), id).map(|_| owner)
+        };
+        let known = self.owners.get(id).copied().and_then(has_it);
+        known.or_else(|| (0..self.messages.len()).rev().find_map(has_it))
+    }
+
     fn find_call(&self, id: &str) -> Option<&DisplayMessage> {
-        find_call(&self.messages, id)
+        let owner = self.owner_of(id)?;
+        find_call(slice::from_ref(&self.messages[owner]), id)
     }
 
     fn find_call_mut(&mut self, id: &str) -> Option<&mut DisplayMessage> {
-        find_call_mut(&mut self.messages, id)
+        let owner = self.owner_of(id)?;
+        find_call_mut(slice::from_mut(&mut self.messages[owner]), id)
     }
 
     /// The message that the call {id} is drawn in, and the calls from the
     /// outermost one down to it.
     fn path_to(&self, id: &str) -> Option<(usize, Vec<&DisplayMessage>)> {
-        self.messages
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(owner, msg)| {
-                let mut path = Vec::new();
-                push_path(msg, id, &mut path).then_some((owner, path))
-            })
+        let owner = self.owner_of(id)?;
+        let mut path = Vec::new();
+        push_path(&self.messages[owner], id, &mut path).then_some((owner, path))
     }
 
     fn rctx(&self, width: u16) -> RenderCtx<'_> {
@@ -2027,15 +2057,15 @@ impl MessagesPanel {
     }
 
     fn drain_highlights(&mut self) -> Dirty {
+        let results = iter::from_fn(|| self.hl_worker.try_recv());
+        let mut results: HashMap<u64, _> = results.map(|it| (it.id, it.lines)).collect();
+        if results.is_empty() {
+            return Dirty::NO;
+        }
         let mut dirty = Dirty::NO;
-        while let Some(result) = self.hl_worker.try_recv() {
-            if let Some(seg) = self
-                .cache
-                .segments_mut()
-                .iter_mut()
-                .find(|s| s.matches_pending_highlight(result.id))
-            {
-                seg.apply_highlight_result(result.lines);
+        for seg in self.cache.segments_mut() {
+            if let Some(lines) = seg.pending_highlight().and_then(|id| results.remove(&id)) {
+                seg.apply_highlight_result(lines);
                 dirty = Dirty::YES;
             }
         }
@@ -2058,7 +2088,9 @@ impl MessagesPanel {
             .flatten();
         self.lay_out(owner);
         for row in &rows {
-            self.redraw(row);
+            if let Some(index) = self.cache.find_in(self.cache.rows_of(owner), row) {
+                self.redraw_at(index);
+            }
         }
         if let Some(anchor) = anchor
             && let Some(offset) = self.cache.anchor_offset(&anchor, width)
