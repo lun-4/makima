@@ -170,7 +170,7 @@ impl App {
     }
 
     pub(crate) fn reset_ui_chrome(&mut self) {
-        let _ = self.cancel_middle_scroll();
+        let _ = self.pointer.cancel_middle();
         let splash_frame = self.chats.first().and_then(Chat::splash_frame).cloned();
         let root = self.chats.first().and_then(|chat| chat.agent_id);
         self.chats.clear();

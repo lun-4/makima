@@ -36,7 +36,7 @@ pub use self::rewind::REWIND_WARNING;
 use crate::AppSession;
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ChatEventResult, ERROR_TEXT};
-use crate::click::{ClickTarget, CompletionGrid, HitRegistry, PickerId, ScrollOwner, Surface};
+use crate::click::{ClickTarget, CompletionGrid, PickerId, ScrollOwner, Surface};
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::command_runtime::CommandRuntime;
 pub(crate) use crate::components::event_rows::COMPACTION_FAILED;
@@ -60,6 +60,7 @@ use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::permission_prompt::{Asker, PermissionPrompt};
 use crate::components::picker::Picker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
+use crate::components::pointer::{MIDDLE_SCROLL_INTERVAL, Pointer};
 use crate::components::question_form::{QuestionAction, QuestionForm};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
@@ -73,7 +74,7 @@ use crate::components::{
 use crate::image;
 use crate::model_facts::ModelFacts;
 use crate::repaint::{Cadence, Dirty, Watch};
-use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
+use crate::selection::SelectionState;
 use crate::text_buffer::{EditKind, is_newline_key};
 #[cfg(test)]
 pub(crate) use crossterm::event::KeyEventKind;
@@ -138,9 +139,6 @@ pub(crate) use queue::QueuedMessage;
 #[cfg(test)]
 pub(crate) use composer::{DRAFT_CARRIED, NOT_KEPT, REPLACED};
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
-#[cfg(test)]
-use mouse::EDGE_SCROLL_LINES;
-use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll, PendingClick};
 pub(crate) use notice::Notice;
 pub(crate) use phase::{LOCK_LOST_ERR, Phase};
 #[cfg(test)]
@@ -418,21 +416,7 @@ pub struct App {
     /// model the running turn is not using.
     pub(crate) run_model: Option<ModelId>,
     pub(crate) run_context_window: Option<u32>,
-    pub(super) zones: ZoneRegistry,
-    pub(super) hits: HitRegistry,
-    /// Every bar item the last frame placed, so an action can anchor to one
-    /// that takes no clicks.
-    pub(super) bar_items: Vec<bar::Drawn>,
-    /// What the bars in the last frame were drawn from.
-    pub(super) bar_drawn: Option<Arc<BarSnapshot>>,
-    pending_click: Option<PendingClick>,
-    scroll_drag: Option<mouse::ScrollDrag>,
-    pub(super) hover: Option<ClickTarget>,
-    /// Where the pointer last moved, so hover follows what is drawn under a
-    /// still pointer. `None` until it moves, and after focus loss.
-    pub(super) pointer: Option<Position>,
-    pub(super) selection_state: Option<SelectionState>,
-    middle_scroll: Option<MiddleScroll>,
+    pub(super) pointer: Pointer,
     pub(super) clipboard: ClipboardState,
     pub(super) last_esc: Option<Instant>,
     /// Last user keystroke/paste; `None` until the first. Drives input deferral.
@@ -603,16 +587,7 @@ impl App {
             joining: false,
             run_model: None,
             run_context_window: None,
-            zones: ZoneRegistry::new(),
-            hits: HitRegistry::default(),
-            bar_items: Vec::new(),
-            bar_drawn: None,
-            pending_click: None,
-            scroll_drag: None,
-            hover: None,
-            pointer: None,
-            selection_state: None,
-            middle_scroll: None,
+            pointer: Pointer::default(),
             clipboard: ClipboardState::new(),
             last_esc: None,
             last_input: None,
@@ -1146,16 +1121,6 @@ impl App {
         self.active_chat().set_scroll_top(top);
     }
 
-    fn clear_selection_unless_pending_copy(&mut self) {
-        if !self
-            .selection_state
-            .as_ref()
-            .is_some_and(|s| s.is_pending_copy())
-        {
-            self.selection_state = None;
-        }
-    }
-
     pub(crate) fn sync_focused_queue(&mut self) {
         self.sync_focused_plan_form();
         let id = self.selected_agent_id();
@@ -1167,15 +1132,15 @@ impl App {
         match &msg {
             Msg::Key(key) if key.kind == CrosstermKeyEventKind::Release => return vec![],
             Msg::Key(key) => {
-                let active = self.middle_scroll.is_some();
-                let dirty = self.cancel_middle_scroll();
+                let active = self.pointer.is_middle_scrolling();
+                let dirty = self.pointer.cancel_middle();
                 self.pending_dirty |= dirty;
                 if active && key.code == KeyCode::Esc {
                     return vec![];
                 }
             }
             Msg::Paste(_) | Msg::Scroll { .. } => {
-                let dirty = self.cancel_middle_scroll();
+                let dirty = self.pointer.cancel_middle();
                 self.pending_dirty |= dirty;
             }
             _ => {}
@@ -1196,7 +1161,8 @@ impl App {
                 actions
             }
             Msg::Scroll { column, row, delta } => {
-                self.handle_scroll(column, row, delta);
+                let at = Position::new(column, row);
+                self.point(|pointer, app| pointer.wheel(at, delta, app));
                 vec![]
             }
             Msg::Agent(envelope) => {
@@ -1217,10 +1183,7 @@ impl App {
         if self.has_modal_overlay() || self.permission_active() {
             self.menu.close();
         }
-        let dirty = self.validate_middle_scroll();
-        self.pending_dirty |= dirty;
-        let dirty = self.validate_scroll_drag();
-        self.pending_dirty |= dirty;
+        self.check_pointer();
         actions
     }
 
@@ -1326,7 +1289,7 @@ impl App {
                 self.toggle_defer_input();
                 vec![]
             }
-            ClickTarget::KeyHint(key) => match self.hits.surface_at(pos) {
+            ClickTarget::KeyHint(key) => match self.pointer.hits.surface_at(pos) {
                 Some(Surface::Picker(picker)) => self.handle_picker_key(picker, key),
                 Some(Surface::Plan) => self.handle_key(key),
                 _ => vec![],
@@ -1344,7 +1307,7 @@ impl App {
                 vec![]
             }
             ClickTarget::BarSpan { handle, .. } => {
-                if let Some(id) = self.bar_span_id(target) {
+                if let Some(id) = self.pointer.bar_span_id(target) {
                     self.lua_event_handle
                         .click_region(handle, Some(id.to_owned()));
                 }
@@ -1596,7 +1559,7 @@ impl App {
         self.menu.open(MenuKind::Thinking, anchor, items);
     }
 
-    fn scroll_surface(&mut self, surface: Surface, delta: i32) {
+    pub(super) fn scroll_surface(&mut self, surface: Surface, delta: i32) {
         match surface {
             Surface::Picker(picker) => self.picker_mut(picker).scroll(delta),
             Surface::Help => self.help_modal.scroll(delta),
@@ -1609,23 +1572,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    fn scroll_at(&mut self, column: u16, row: u16, delta: i32) -> Option<SelectionZone> {
-        let pos = Position::new(column, row);
-        if let Some(surface) = self.hits.scroll_surface_at(pos) {
-            self.scroll_surface(surface, delta);
-            return None;
-        }
-        let zone = [SelectionZone::Input, SelectionZone::Messages]
-            .into_iter()
-            .find(|&zone| {
-                self.zones
-                    .find(zone)
-                    .is_some_and(|entry| entry.area.contains(pos))
-            })?;
-        self.scroll_zone(zone, delta);
-        Some(zone)
     }
 
     fn track_background_call(
@@ -2245,7 +2191,7 @@ impl App {
         action: BuiltinAction,
         anchor: Option<u32>,
     ) -> Vec<Action> {
-        let anchor = anchor.and_then(|handle| self.bar_item_rect(handle));
+        let anchor = anchor.and_then(|handle| self.pointer.bar_item_rect(handle));
         match action {
             BuiltinAction::FilePicker => {
                 self.file_picker.open(&self.focused_cwd().to_string_lossy());
@@ -2372,7 +2318,7 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        self.clear_selection_unless_pending_copy();
+        self.pointer.let_go();
 
         if key::SUSPEND.matches(key) && cfg!(unix) {
             return vec![Action::Suspend];
@@ -4125,6 +4071,7 @@ impl App {
     /// snapshot that changes what shows repaints on its own.
     fn bar_cadence(&self) -> Cadence {
         let spans = self
+            .pointer
             .drawn_bar_items()
             .flat_map(|(drawn, entry)| drawn.content(entry));
         bar::cadence(spans, bar::Clock::now().unix_ms)
@@ -4161,7 +4108,7 @@ impl App {
             .toasts
             .get()
             .map_or(&[][..], |snapshot| &snapshot.entries[..]);
-        self.hits.toasts().filter_map(move |id| {
+        self.pointer.hits.toasts().filter_map(move |id| {
             let mut own = entries.iter().map(Arc::as_ref);
             let mut shared = self.shared_toasts.entries();
             own.find(|entry| entry.id == id)
@@ -4271,12 +4218,13 @@ impl App {
     pub fn cadence(&self) -> Cadence {
         Cadence::any([
             Cadence::when(
-                self.middle_scroll.is_some(),
+                self.pointer.is_middle_scrolling(),
                 Cadence::after(MIDDLE_SCROLL_INTERVAL),
             ),
             Cadence::any(self.overlays().map(Overlay::cadence)),
             self.bar_cadence(),
-            self.selection_state
+            self.pointer
+                .selection
                 .as_ref()
                 .map_or(Cadence::IDLE, SelectionState::cadence),
             self.file_completion.cadence(),

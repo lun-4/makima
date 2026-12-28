@@ -754,7 +754,7 @@ fn cd_completion_click_command_name_closes_popup_before_enter() {
     app.update(Msg::Paste("/cd ./al".into()));
     converge_completion(&mut app);
     let rows = rendered_rows(&mut app, 80, 24);
-    let area = app.zones.find(SelectionZone::Input).unwrap().area;
+    let area = app.pointer.zones.find(SelectionZone::Input).unwrap().area;
     let row = area.y;
     let column = rows[usize::from(row)]
         .chars()

@@ -94,6 +94,12 @@ pub struct ZoneRegistry {
     len: u8,
 }
 
+impl Default for ZoneRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ZoneRegistry {
     pub fn new() -> Self {
         Self {

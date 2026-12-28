@@ -82,7 +82,8 @@ fn render_buffer(app: &mut App, width: u16) -> Buffer {
 }
 
 fn toast_rect(app: &App, id: u32) -> Rect {
-    app.hits
+    app.pointer
+        .hits
         .rect_of(ClickTarget::Toast(id))
         .expect("toast is drawn")
 }
@@ -130,7 +131,7 @@ fn toasts_stack_top_right_newest_first(bars: bool) {
     writer.publish((1..=CROWD).map(|id| toast(id, SHORT_BODY)).collect());
     assert_eq!(app.tick(), Dirty::YES);
     render_buffer(&mut app, FRAME_WIDTH);
-    let shown: Vec<u32> = app.hits.toasts().collect();
+    let shown: Vec<u32> = app.pointer.hits.toasts().collect();
     assert!(shown.len() < CROWD as usize);
     assert_eq!(shown[0], CROWD, "the newest stays on top");
     let lowest = toast_rect(&app, *shown.last().unwrap());
@@ -186,7 +187,7 @@ fn toast_level_styles_and_close_button(level: NoticeLevel, style_name: &str, dis
     let title_x = rect.x + u16::try_from(title.find(TITLE).unwrap()).unwrap();
     assert_styled(&buf[(title_x, rect.y)], style);
     let corner = &buf[(rect.right() - 1, rect.y)];
-    let close = app.hits.rect_of(ClickTarget::ToastClose(NEWER));
+    let close = app.pointer.hits.rect_of(ClickTarget::ToastClose(NEWER));
     if dismissible {
         assert_eq!(corner.symbol(), CLOSE_MARK);
         assert_styled(corner, style);
@@ -234,22 +235,22 @@ fn toast_body_press_starts_no_selection() {
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     let (x, y) = hit_center(&app, ClickTarget::Toast(NEWER));
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), x, y));
-    assert!(app.selection_state.is_none());
+    assert!(app.pointer.selection.is_none());
     let (to_x, to_y) = (x - DRAG_SPAN, y + DRAG_SPAN);
     app.update(mouse_event(
         MouseEventKind::Drag(MouseButton::Left),
         to_x,
         to_y,
     ));
-    assert!(app.selection_state.is_none());
+    assert!(app.pointer.selection.is_none());
     let actions = app.update(mouse_event(
         MouseEventKind::Up(MouseButton::Left),
         to_x,
         to_y,
     ));
     assert!(actions.is_empty());
-    assert!(app.selection_state.is_none());
-    assert!(app.pending_click.is_none());
+    assert!(app.pointer.selection.is_none());
+    assert!(app.pointer.pressed.is_none());
     assert_eq!(probe.try_recv_toast_event(), None);
 }
 
@@ -274,7 +275,7 @@ fn press_beside_a_narrower_toast_selects_messages() {
         x - DRAG_SPAN,
         y,
     ));
-    let state = app.selection_state.as_ref().expect("selection started");
+    let state = app.pointer.selection.as_ref().expect("selection started");
     assert_eq!(state.sel().zone, SelectionZone::Messages);
 }
 
@@ -286,7 +287,12 @@ fn selection_highlight_skips_toasts() {
     show_toasts(&mut app, vec![toast(NEWER, NEWER_BODY)]);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     let rect = toast_rect(&app, NEWER);
-    let messages = app.zones.find(SelectionZone::Messages).unwrap().area;
+    let messages = app
+        .pointer
+        .zones
+        .find(SelectionZone::Messages)
+        .unwrap()
+        .area;
     app.update(mouse_event(
         MouseEventKind::Down(MouseButton::Left),
         messages.x,
@@ -297,7 +303,7 @@ fn selection_highlight_skips_toasts() {
         messages.right() - 1,
         rect.bottom(),
     ));
-    assert!(app.selection_state.is_some());
+    assert!(app.pointer.selection.is_some());
     let buf = render_buffer(&mut app, FRAME_WIDTH);
     let highlighted = |x: u16, y: u16| buf[(x, y)].modifier.contains(Modifier::REVERSED);
     assert!(highlighted(messages.x, rect.y + 1));
@@ -346,17 +352,17 @@ fn hover_recomputed_after_render() {
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     let (x, y) = hit_center(&app, ClickTarget::Toast(OLDER));
     app.update(mouse_event(MouseEventKind::Moved, x, y));
-    assert_eq!(app.hovered_toast(), Some(OLDER));
+    assert_eq!(app.pointer.hovered_toast(), Some(OLDER));
 
     writer.publish(vec![toast(OLDER, OLDER_BODY), toast(NEWER, NEWER_BODY)]);
     assert_eq!(app.tick(), Dirty::YES);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.hovered_toast(), Some(NEWER));
+    assert_eq!(app.pointer.hovered_toast(), Some(NEWER));
 
     writer.publish(Vec::new());
     assert_eq!(app.tick(), Dirty::YES);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.hovered_toast(), None);
+    assert_eq!(app.pointer.hovered_toast(), None);
 }
 
 #[test]
@@ -366,13 +372,13 @@ fn focus_lost_clears_hover_and_pointer() {
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     let (x, y) = hit_center(&app, ClickTarget::Toast(NEWER));
     app.update(mouse_event(MouseEventKind::Moved, x, y));
-    assert_eq!(app.hovered_toast(), Some(NEWER));
+    assert_eq!(app.pointer.hovered_toast(), Some(NEWER));
 
-    assert_eq!(app.forget_pointer(), Dirty::YES);
-    assert_eq!(app.hovered_toast(), None);
-    assert_eq!(app.pointer, None);
+    assert_eq!(app.pointer.forget(), Dirty::YES);
+    assert_eq!(app.pointer.hovered_toast(), None);
+    assert_eq!(app.pointer.at, None);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.hovered_toast(), None);
+    assert_eq!(app.pointer.hovered_toast(), None);
 }
 
 /// The worker of another tab says it to everybody. It hears of the end, under

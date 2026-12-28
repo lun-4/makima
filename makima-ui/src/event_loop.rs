@@ -644,9 +644,11 @@ impl<'t> EventLoop<'t> {
         let SessionRuntime {
             app, toast_timers, ..
         } = &mut self.sessions[self.focused];
-        for (id, epoch) in
-            toast_timers.tick(Instant::now(), app.shown_toasts(), app.hovered_toast())
-        {
+        for (id, epoch) in toast_timers.tick(
+            Instant::now(),
+            app.shown_toasts(),
+            app.pointer.hovered_toast(),
+        ) {
             app.toast_event(id, ToastEvent::Expired { epoch });
         }
     }

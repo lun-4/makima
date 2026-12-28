@@ -191,9 +191,9 @@ fn model_footer_enter_does_not_answer_active_permission_confirmation() {
     let target = ClickTarget::KeyHint(key(KeyCode::Enter));
     let (x, y) = hit_center(&app, target);
     let pos = ratatui::layout::Position::new(x, y);
-    assert_eq!(app.hits.target_at(pos), Some(target));
+    assert_eq!(app.pointer.hits.target_at(pos), Some(target));
     assert_eq!(
-        app.hits.surface_at(pos),
+        app.pointer.hits.surface_at(pos),
         Some(Surface::Picker(PickerId::Model))
     );
     assert!(

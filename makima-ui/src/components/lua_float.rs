@@ -521,8 +521,8 @@ impl FloatManager {
         mem::take(&mut self.hits)
     }
 
-    pub fn is_focused_window(&self, id: u32) -> bool {
-        self.focused_id == Some(id)
+    pub fn focused_window(&self) -> Option<u32> {
+        self.focused_id
     }
 
     pub fn scroll_window(&mut self, id: u32, delta: i32) {
@@ -554,19 +554,6 @@ impl FloatManager {
     /// A click outside the focused window {id}.
     pub fn dismiss(&mut self, id: u32) {
         self.remove_windows(|win| win.id == id && win.config.close_on_click_outside);
-    }
-
-    /// Closes the focused window if {at} is beside it and its plugin wants
-    /// that. Whether it did.
-    pub fn click_beside(&mut self, at: Position) -> bool {
-        let Some(id) = self.focused_id else {
-            return false;
-        };
-        if self.focused_rect.is_none_or(|rect| rect.contains(at)) {
-            return false;
-        }
-        self.dismiss(id);
-        self.focused_id != Some(id)
     }
 
     /// Positive {cells} show what is further right.

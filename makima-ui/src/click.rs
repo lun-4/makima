@@ -91,6 +91,8 @@ pub enum Surface {
     Completion,
     Toasts,
     Bar,
+    /// What a holder of its own has above a session, whatever that is.
+    Above,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

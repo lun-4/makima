@@ -328,7 +328,12 @@ fn targets(
     let mut found: Vec<(Rect, ClickTarget)> = Vec::new();
     for y in 0..buffer.area.height {
         for x in 0..buffer.area.width {
-            let Some(target) = app.hits.target_at(Position::new(x, y)).filter(|t| pick(*t)) else {
+            let Some(target) = app
+                .pointer
+                .hits
+                .target_at(Position::new(x, y))
+                .filter(|t| pick(*t))
+            else {
                 continue;
             };
             match found.last_mut() {
@@ -397,6 +402,7 @@ type Shown = Vec<(String, String)>;
 fn shown_items(app: &mut App, width: u16, height: u16) -> (Shown, Shown) {
     let buffer = draw_sized(app, width, height);
     let mut placed: Vec<(Rect, String, String)> = app
+        .pointer
         .drawn_bar_items()
         .map(|(drawn, entry)| (drawn.rect, item_name(entry), covered(&buffer, drawn.rect)))
         .collect();
@@ -438,7 +444,8 @@ fn agent_items(host: &PluginHost, plugin: &str, agent: AgentId) -> BTreeSet<Stri
 
 /// The names of the items scoped to {agent} that the last frame placed.
 fn placed_agent_items(app: &App, agent: AgentId) -> BTreeSet<String> {
-    app.drawn_bar_items()
+    app.pointer
+        .drawn_bar_items()
         .filter(|(_, entry)| entry.item.scope == BarScope::Agent(agent))
         .map(|(_, entry)| item_name(entry))
         .collect()

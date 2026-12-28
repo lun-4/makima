@@ -114,7 +114,7 @@ fn all_that_a_command_said_is_there(fails: bool) {
     assert!(texts.last().unwrap().1.contains(MIDDLE));
 
     render_app(&mut app, 80, 200);
-    let area = app.msg_area();
+    let area = app.pointer.conversation_area();
     assert!(!rendered_rows(&mut app, 80, 200).concat().contains(MIDDLE));
     let rows = rendered_rows(&mut app, 80, 200);
     let y = rows.iter().rposition(|row| row.contains(FOLDED)).unwrap();

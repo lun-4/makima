@@ -5,12 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
 use makima_agent::permissions::PermissionAnswer;
 use makima_config::{ToolKey, UiConfig};
-use makima_lua::BarEntry;
+use makima_lua::Split;
 use makima_providers::ImageSource;
 use makima_storage::now_millis;
 use ratatui::Frame;
@@ -24,9 +22,10 @@ use ukai_core_host::view::{
 };
 use ukai_core_host::{ComposeAction, PermissionChoice, SessionAction};
 
-use makima_ui::animation::{animation_elapsed_ms, spinner_str};
-use makima_ui::click::{ClickTarget, HitRegistry, HitTarget, Surface};
+use makima_ui::animation::{SPINNER_FRAME, animation_elapsed_ms, spinner_str};
+use makima_ui::click::{ClickTarget, HitTarget, ScrollOwner, Surface};
 use makima_ui::components::bar;
+use makima_ui::components::hint_line;
 use makima_ui::components::input::{InputAction, Placeholder};
 use makima_ui::components::keybindings::{KEYBINDS, ResolvedLabel, key, key_display};
 use makima_ui::components::list_picker::{ListPicker, PickerAction};
@@ -36,15 +35,18 @@ use makima_ui::components::model_picker::tier_for_shortcut;
 use makima_ui::components::permission_prompt::{Asker, PermissionPrompt};
 use makima_ui::components::picker::Picker;
 use makima_ui::components::plan_form::plan_hint;
+use makima_ui::components::pointer::{Beneath, Cover, Hit, OnScreen, Pointer};
 use makima_ui::components::question_form::{QuestionAction, QuestionForm};
 use makima_ui::components::queue_panel::{self, QueueEntry};
+use makima_ui::components::scrollbar::ScrollbarHit;
 use makima_ui::components::search_modal::{SearchAction, SearchModal};
 use makima_ui::components::session_layout::{Bottom, SessionLayout, Wanted};
 use makima_ui::components::talk::{Clicked, Need, SplashSize, Talk};
 use makima_ui::components::theme_picker::ThemePicker;
-use makima_ui::components::{hint_line, toasts};
+use makima_ui::components::toasts::{self, PlacedToast};
 use makima_ui::image::listed_images;
-use makima_ui::selection::{Selection, SelectionZone, apply_highlight};
+use makima_ui::repaint::Dirty;
+use makima_ui::selection::{SelectionZone, inset_border};
 use makima_ui::theme::{self, ThemesProvider};
 
 use super::dialog::Shown;
@@ -216,16 +218,7 @@ pub(super) struct Open {
     /// The file that the user had in `$EDITOR` last.
     edited: Option<u64>,
     last_picture: u32,
-    hits: HitRegistry,
-    pressed: Option<(Option<ClickTarget>, Position)>,
-    selection: Option<Selection>,
-    copies: bool,
-    /// Where the conversation is, without its scrollbar.
-    talk_area: Rect,
-    /// Where the last frame drew what is asked.
-    ask_area: Rect,
-    /// What the bars in the last frame were drawn from.
-    drawn_bars: Vec<Arc<BarEntry>>,
+    pointer: Pointer,
     wants: Vec<Want>,
 }
 
@@ -329,13 +322,7 @@ impl Open {
             last_esc: None,
             edited: None,
             last_picture: 0,
-            hits: HitRegistry::default(),
-            pressed: None,
-            selection: None,
-            copies: false,
-            talk_area: Rect::default(),
-            ask_area: Rect::default(),
-            drawn_bars: Vec::new(),
+            pointer: Pointer::default(),
             wants: Vec::new(),
         }
     }
@@ -352,11 +339,13 @@ impl Open {
         self.link == SessionLink::Ready
     }
 
-    /// Something on screen moves by itself.
-    pub(super) fn is_moving(&self) -> bool {
-        self.status.is_working
+    /// How soon something on screen moves by itself.
+    pub(super) fn pace(&self) -> Option<Duration> {
+        let is_moving = self.status.is_working
             || self.talk.panel.cadence().moves()
-            || self.surfaces.floats.is_open()
+            || self.surfaces.floats.is_open();
+        let pointer = self.pointer.pace();
+        pointer.or_else(|| is_moving.then_some(SPINNER_FRAME))
     }
 
     fn act(&mut self, act: SessionAction) {
@@ -602,7 +591,7 @@ impl Open {
 
     fn open_menu(&mut self, action: &str, anchor: Option<u32>, is_plugins: bool) {
         if action == PERMISSION_MENU {
-            let anchor = anchor.and_then(|handle| self.hits.rect_of(ClickTarget::BarItem(handle)));
+            let anchor = anchor.and_then(|handle| self.pointer.bar_item_rect(handle));
             let yolo = self.setup.allows_everything;
             self.menu.open_permission(anchor, yolo);
             self.is_plugins_menu = is_plugins;
@@ -866,6 +855,7 @@ impl Open {
             Event::Key(key) if key.kind == KeyEventKind::Press => open.handle_key(key),
             Event::Paste(text) => open.paste(&text),
             Event::Mouse(mouse) => open.handle_mouse(mouse),
+            Event::FocusLost => drop(open.pointer.forget()),
             _ => {}
         });
     }
@@ -990,7 +980,13 @@ impl Open {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
-        self.selection = None;
+        self.pointer.let_go();
+        if self.pointer.is_middle_scrolling() {
+            let _ = self.pointer.cancel_middle();
+            if key.code == KeyCode::Esc {
+                return;
+            }
+        }
         let is_again = key.code == KeyCode::Esc && {
             let before = self.escaped.replace(Instant::now());
             before.is_some_and(|at| at.elapsed() < MOMENT)
@@ -1471,99 +1467,76 @@ impl Open {
 
     // The mouse
 
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
-        let at = Position::new(mouse.column, mouse.row);
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                let target = self.hits.target_at(at);
-                self.pressed = Some((target, at));
-                self.copies = false;
-                let is_free = target.is_none() && self.talk_area.contains(at);
-                self.selection = is_free.then(|| {
-                    let zone = SelectionZone::Messages;
-                    let top = self.talk.panel.scroll_top();
-                    Selection::start(at.y, at.x, self.talk_area, zone, top)
-                });
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                let top = self.talk.panel.scroll_top();
-                if let Some(selection) = &mut self.selection {
-                    selection.update(at.y, at.x, top);
-                }
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                let pressed = self.pressed.take();
-                self.copies = self.selection.as_ref().is_some_and(|it| !it.is_empty());
-                if self.copies {
-                    return;
-                }
-                self.selection = None;
-                if let Some((target, _)) = pressed.filter(|(it, _)| *it == self.hits.target_at(at))
-                {
-                    self.click(target, at);
-                }
-            }
-            MouseEventKind::ScrollUp => self.wheel(at, WHEEL_ROWS),
-            MouseEventKind::ScrollDown => self.wheel(at, -WHEEL_ROWS),
-            _ => {}
+    fn question(&self) -> Option<&QuestionForm> {
+        match &self.asking {
+            Some(Asking::Question(form)) => Some(form),
+            _ => None,
         }
     }
 
-    fn wheel(&mut self, at: Position, rows: i32) {
+    fn scroll_above(&mut self, rows: i32) {
         match self.above_all() {
-            Some(Front::Search) => return self.search.scroll(rows),
+            Some(Front::Search) => self.search.scroll(rows),
             Some(Front::Dialog) => {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.wheel(rows);
                 }
-                return;
             }
             Some(Front::List) => {
                 if let Some(list) = &mut self.list {
                     list.picker.scroll(rows);
                 }
-                return;
             }
             Some(Front::Tasks) => {
                 if let Some(list) = &mut self.tasks {
                     list.scroll(rows);
                 }
-                return;
             }
             Some(Front::Picker) => {
                 if let Some(picker) = self.surfaces.pickers.last_mut() {
                     picker.list.scroll(rows);
                 }
-                return;
             }
             _ => {}
         }
-        if let Some(Surface::Float(id)) = self.hits.scroll_surface_at(at) {
-            self.surfaces.floats.scroll_window(id, rows);
-        } else if let Some(Asking::Question(form)) = self.asks_now() {
-            form.scroll(rows);
-        } else if self.ask_area.contains(at)
-            && let Some(Asking::Permission { prompt, .. }) = self.asks_now()
-        {
-            prompt.scroll(rows);
-        } else {
-            self.scroll(rows);
+    }
+
+    /// The pointer is not in `self` meanwhile.
+    fn point<T>(&mut self, act: impl FnOnce(&mut Pointer, &mut Self) -> T) -> T {
+        let mut pointer = std::mem::take(&mut self.pointer);
+        let done = act(&mut pointer, self);
+        self.pointer = pointer;
+        done
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let at = Position::new(mouse.column, mouse.row);
+        let (_, hit) = self.point(|pointer, open| pointer.handle(mouse, open));
+        let rows = match mouse.kind {
+            MouseEventKind::ScrollUp => WHEEL_ROWS,
+            MouseEventKind::ScrollDown => -WHEEL_ROWS,
+            _ => 0,
+        };
+        if rows != 0 {
+            self.point(|pointer, open| pointer.wheel(at, rows, open));
+        }
+        match hit {
+            None => {}
+            Some(Hit::On(target, at)) => self.click(target, at),
+            Some(Hit::Beside(Surface::Float(window))) => {
+                self.surfaces.floats.dismiss(window);
+                self.tell_windows();
+            }
+            Some(Hit::Beside(_)) => self.handle_key(KeyEvent::from(KeyCode::Esc)),
+            Some(Hit::Conversation(at)) => {
+                let area = self.pointer.conversation_area();
+                let act = self.talk.click((at.x, at.y), area);
+                self.wants.extend(act.map(|act| Want::Act(clicked(act))));
+            }
         }
     }
 
-    fn click(&mut self, target: Option<ClickTarget>, at: Position) {
-        let is_toast = matches!(target, Some(ClickTarget::ToastClose(_)));
-        let is_in_front = self.above_all().is_none() && self.front() != Front::Ask;
-        if !is_toast && is_in_front && self.surfaces.floats.click_beside(at) {
-            return self.tell_windows();
-        }
-        let Some(target) = target else {
-            let act = match self.talk_area.contains(at) {
-                true => self.talk.click((at.x, at.y), self.talk_area),
-                false => None,
-            };
-            return self.wants.extend(act.map(|act| Want::Act(clicked(act))));
-        };
+    fn click(&mut self, target: ClickTarget, at: Position) {
         let ask = self.asks.first().map(|ask| id_of(ask).to_owned());
         match target {
             ClickTarget::BarItem(handle) => {
@@ -1573,11 +1546,11 @@ impl Open {
                     &json!({ "type": "click", "handle": handle }),
                 ));
             }
-            ClickTarget::BarSpan { handle, span } => {
-                let entry = self.drawn_bars.iter().find(|entry| entry.handle == handle);
-                let span = entry.and_then(|entry| entry.item.span(span)?.id.clone());
-                let event = json!({ "type": "click", "handle": handle, "span": span });
-                self.act(touch(BARS, ONLY, &event));
+            ClickTarget::BarSpan { handle, .. } => {
+                if let Some(span) = self.pointer.bar_span_id(target) {
+                    let event = json!({ "type": "click", "handle": handle, "span": span });
+                    self.act(touch(BARS, ONLY, &event));
+                }
             }
             ClickTarget::ToastClose(id) => {
                 self.act(touch(
@@ -1632,6 +1605,9 @@ impl Open {
     /// Moves what moves by itself, before a frame.
     pub(super) fn tick(&mut self) {
         let _ = self.talk.panel.tick();
+        let now = Instant::now();
+        let _ =
+            self.point(|pointer, open| pointer.tick_middle(now, open) | pointer.tick_edge(open));
     }
 
     /// What the core and the plugins have to hear of the last frame.
@@ -1744,7 +1720,7 @@ impl Open {
         place: &str,
         why: Option<Paragraph<'static>>,
     ) {
-        self.hits.clear();
+        self.pointer.begin_frame();
         self.surfaces.floats.begin_frame();
         let [banner, session] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
@@ -1755,17 +1731,52 @@ impl Open {
         let layout = self.layout(session, &notes, plan.as_ref(), why.as_ref());
         self.draw_main(frame, &layout, plan, why);
         frame.render_widget(notes, layout.notes);
-        for dir in makima_lua::Split::ALL {
+        for dir in Split::ALL {
             if let Some(rect) = layout.splits.rect(dir)
-                && !(dir == makima_lua::Split::Below && self.is_question_shown())
+                && !(dir == Split::Below && self.is_question_shown())
             {
                 self.surfaces.floats.view_split(frame, dir, rect);
             }
         }
-        self.draw_bars(frame, layout.bar_top, layout.bar_bottom);
-        self.draw_above(frame, area);
-        self.draw_toasts(frame, layout.content);
+        self.draw_bars(frame, [layout.bar_top, layout.bar_bottom]);
+        let above = self.draw_above(frame, area);
+        let (toasts, id) = (Arc::clone(&self.surfaces.toasts), self.id.clone());
+        let shown = toasts::visible(&toasts, &id);
+        let stack = toasts::layout(shown, layout.content);
+        self.set_zones(&layout, above, &stack);
         self.draw_selection(frame);
+        self.pointer.draw_toasts(frame, &stack);
+        let _ = self.point(|pointer, open| pointer.check_drag(open) | pointer.refresh_hover());
+    }
+
+    fn set_zones(&mut self, layout: &SessionLayout, above: Rect, toasts: &[PlacedToast]) {
+        let is_question = self.is_question_shown();
+        let below = layout.splits.rect(Split::Below);
+        let asked = match self.asks_now() {
+            None => None,
+            Some(Asking::Question(_)) => below.map(inset_border),
+            Some(_) => Some(layout.bottom),
+        };
+        let choice_rows = self.field.choices().len() as u16;
+        let field = Rect {
+            y: layout.input.y + choice_rows,
+            height: layout.input.height.saturating_sub(choice_rows),
+            ..layout.input
+        };
+        self.pointer.set_zones(&OnScreen {
+            layout,
+            field: if layout.is_taken {
+                Rect::default()
+            } else {
+                field
+            },
+            is_form: asked.is_none() && layout.is_taken,
+            hides_below: is_question,
+            above,
+            menu: self.menu.area(),
+            asked,
+            toasts,
+        });
     }
 
     fn is_question_shown(&mut self) -> bool {
@@ -1826,15 +1837,15 @@ impl Open {
         why: Option<Paragraph<'static>>,
     ) {
         let is_covered = self.is_covered();
-        self.talk_area = Rect {
-            width: layout.messages.width.saturating_sub(1),
-            ..layout.messages
-        };
-        let is_selecting = self.selection.is_some();
-        self.talk
-            .draw(frame, layout.messages, is_selecting, is_covered);
+        let messages = self.pointer.zones.find(SelectionZone::Messages);
+        if messages.is_none_or(|zone| zone.area != layout.messages) {
+            let _ = self.pointer.cancel_middle();
+        }
+        let is_held = self.pointer.selection.is_some() || self.pointer.is_middle_scrolling();
+        self.talk.draw(frame, layout.messages, is_held, is_covered);
+        self.push_scrollbar(self.talk.panel.scrollbar_hit(), ScrollOwner::Messages);
         if self.is_question_shown() {
-            let below = layout.splits.rect(makima_lua::Split::Below);
+            let below = layout.splits.rect(Split::Below);
             return self.draw_ask(frame, below.unwrap_or_default());
         }
         if self.asks_now().is_some() {
@@ -1842,6 +1853,9 @@ impl Open {
         }
         if let Some(plan) = plan {
             let hits = plan.draw_plan(frame, layout.bottom);
+            self.pointer
+                .hits
+                .surface(Surface::Plan, layout.bottom, false);
             self.absorb(hits);
             self.draw_soon(frame, layout.bottom);
             self.dialog = Some(plan);
@@ -1878,15 +1892,30 @@ impl Open {
         self.field
             .input
             .view(frame, input, placeholder, border, has_focus, hint, "", None);
+        self.push_scrollbar(self.field.input.scrollbar_hit(), ScrollOwner::Input);
+    }
+
+    fn push_scrollbar(&mut self, hit: Option<ScrollbarHit>, owner: ScrollOwner) {
+        if let Some(hit) = hit {
+            let target = ClickTarget::Scrollbar(owner);
+            self.pointer.hits.push(hit.area, target);
+        }
     }
 
     fn draw_ask(&mut self, frame: &mut Frame, area: Rect) {
-        self.ask_area = area;
+        let surface = match &self.asking {
+            Some(Asking::Question(_)) => Surface::Question,
+            _ => Surface::Permission,
+        };
+        self.pointer.hits.surface(surface, area, false);
+        let mut scrollbar = None;
         let hits = match &mut self.asking {
             Some(Asking::Permission { prompt, asker }) => prompt.view(frame, area, asker.as_ref()),
             Some(Asking::Question(form)) => {
-                self.hits.push(area, ClickTarget::Question);
-                form.view(frame, area)
+                self.pointer.hits.push(area, ClickTarget::Question);
+                let hits = form.view(frame, area);
+                scrollbar = form.scrollbar();
+                hits
             }
             Some(Asking::Other(text)) => {
                 let t = theme::current();
@@ -1901,6 +1930,10 @@ impl Open {
             None => Vec::new(),
         };
         self.absorb(hits);
+        if let Some(area) = scrollbar {
+            let target = ClickTarget::Scrollbar(ScrollOwner::Question);
+            self.pointer.hits.push(area, target);
+        }
         self.draw_soon(frame, area);
     }
 
@@ -1931,99 +1964,179 @@ impl Open {
         self.absorb(hits);
     }
 
-    fn draw_bars(&mut self, frame: &mut Frame, top: Rect, bottom: Rect) {
-        let clock = bar::Clock::now();
+    fn draw_bars(&mut self, frame: &mut Frame, areas: [Rect; 2]) {
+        let snapshot = Arc::clone(&self.surfaces.bars);
         let viewer = bar::Viewer {
             session: &self.id,
             agent: self.shown.as_ref().and_then(|agent| agent.parse().ok()),
-            suppress_provider: self.surfaces.bars.provider_stale,
+            suppress_provider: snapshot.provider_stale,
         };
-        let items = &self.surfaces.bars.items;
-        for (row, area) in [
-            (makima_lua::BarRow::Top, top),
-            (makima_lua::BarRow::Bottom, bottom),
-        ] {
-            if area.height == 0 {
-                continue;
-            }
-            let shown = bar::visible(items, &viewer);
-            let placed = bar::layout_bar(shown, row, top.height > 0, area.width, &clock);
-            bar::render(frame.buffer_mut(), area, &placed, &clock, None);
-            for item in placed {
-                item.hits(area, &clock, |rect, target| self.hits.push(rect, target));
-            }
-        }
-        self.drawn_bars.clone_from(items);
+        let buffer = frame.buffer_mut();
+        self.pointer.draw_bars(buffer, areas, &snapshot, &viewer);
     }
 
-    fn draw_above(&mut self, frame: &mut Frame, area: Rect) {
+    /// Gives where the uppermost of it is.
+    fn draw_above(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         self.surfaces.floats.view(frame, area);
+        let window = self.surfaces.floats.focused_rect();
         let hits = self.surfaces.floats.take_hits();
         self.absorb(hits);
+        let mut above = Vec::new();
         if let Some(picker) = self.surfaces.pickers.last_mut() {
-            let rect = picker.list.view(frame, area);
-            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+            above.push(picker.list.view(frame, area));
         }
         if let Some(list) = &mut self.list {
-            let rect = list.picker.view(frame, area);
-            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+            above.push(list.picker.view(frame, area));
         }
         if let Some(list) = &mut self.tasks {
-            let rect = list.draw(frame, area);
-            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+            above.push(list.draw(frame, area));
         }
         let theme = self.themes.generation();
         if let Some(dialog) = self.dialog.as_mut().filter(|dialog| !dialog.is_plan()) {
-            let rect = dialog.draw(frame, area, theme);
-            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+            above.push(dialog.draw(frame, area, theme));
         }
         if self.search.is_open() {
-            let rect = self.search.view(frame, area);
-            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+            above.push(self.search.view(frame, area));
         }
         if self.theme_picker.is_open() {
-            let rect = self.theme_picker.view(frame, area);
-            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+            above.push(self.theme_picker.view(frame, area));
+        }
+        for area in &above {
+            self.pointer.hits.surface(Surface::Above, *area, true);
         }
         if self.menu.is_open() {
-            let hits = self.menu.view(frame, area, None);
+            let hits = self.menu.view(frame, area, self.pointer.hover());
+            if let Some(area) = self.menu.area() {
+                self.pointer.hits.surface(Surface::Menu, area, false);
+            }
             self.absorb(hits);
         }
-    }
-
-    fn draw_toasts(&mut self, frame: &mut Frame, area: Rect) {
-        let shown = toasts::visible(&self.surfaces.toasts, &self.id);
-        let stack = toasts::layout(shown, area);
-        toasts::render(frame, &stack);
-        for toast in &stack {
-            let id = toast.entry.id;
-            self.hits.push(toast.rect, ClickTarget::Toast(id));
-            if let Some(close) = toast.close_rect() {
-                self.hits.push(close, ClickTarget::ToastClose(id));
-            }
-        }
+        above.last().copied().or(window).unwrap_or_default()
     }
 
     fn draw_selection(&mut self, frame: &mut Frame) {
-        let Some(selection) = self.selection else {
-            return;
-        };
-        let top = self.talk.panel.scroll_top();
-        if let Some(on_screen) = selection.to_screen(top) {
-            let area = selection.highlight_area();
-            apply_highlight(frame.buffer_mut(), area, &on_screen);
+        let buffer = frame.buffer_mut();
+        let done = self.point(|pointer, open| {
+            let _ = pointer.check_middle(open);
+            pointer.draw_selection(buffer, open)
+        });
+        if let Some(sel) = done {
+            let text = match sel.zone {
+                SelectionZone::Messages => {
+                    let area = self.pointer.conversation_area();
+                    Some(self.talk.selected(&sel, area))
+                }
+                _ => Pointer::selected(&sel, buffer, &self.field.input),
+            };
+            self.wants.extend(text.map(Want::Copy));
         }
-        if std::mem::take(&mut self.copies) {
-            let text = self.talk.selected(&selection, self.talk_area);
-            self.wants.push(Want::Copy(text));
-            self.selection = None;
-        }
+        let anchor = Style::new().fg(theme::current().mode_build);
+        self.pointer.draw_anchor(buffer, anchor);
     }
 
     fn absorb(&mut self, hits: Vec<HitTarget>) {
-        for hit in hits {
-            self.hits.push(hit.rect, hit.target);
+        let window = self.surfaces.floats.focused_window();
+        let window = window.filter(|_| self.front() == Front::Window);
+        self.pointer.absorb(hits, window);
+    }
+}
+
+impl Beneath for Open {
+    fn conversation(&self) -> String {
+        self.shown.clone().unwrap_or_default()
+    }
+
+    fn cover(&self) -> Cover {
+        let is_asked = matches!(self.asking, Some(Asking::Question(_)))
+            && !self.is_deferred
+            && self.answers != Answers::Writing;
+        let is_above = self.above_all().is_some_and(|front| front != Front::Menu);
+        Cover {
+            is_modal: is_above || is_asked,
+            is_any: self.is_covered() || is_asked,
+            is_by_field: self.has_plan() || !self.field.choices().is_empty(),
         }
+    }
+
+    fn length(&self, owner: ScrollOwner) -> Option<u32> {
+        match owner {
+            ScrollOwner::Messages => Some(self.talk.panel.content_len()),
+            ScrollOwner::Input => Some(self.field.input.content_len()),
+            ScrollOwner::Float(window) => self.surfaces.floats.content_len(window),
+            ScrollOwner::Question => self.question().map(QuestionForm::content_len),
+            ScrollOwner::Picker(_) | ScrollOwner::Help => None,
+        }
+    }
+
+    fn line(&self, owner: ScrollOwner) -> u32 {
+        match owner {
+            ScrollOwner::Messages => self.talk.panel.scroll_top(),
+            ScrollOwner::Input => self.field.input.scroll_y(),
+            ScrollOwner::Float(window) => self.surfaces.floats.scroll_line(window).unwrap_or(0),
+            ScrollOwner::Question => self.question().map_or(0, QuestionForm::scroll_line),
+            ScrollOwner::Picker(_) | ScrollOwner::Help => 0,
+        }
+    }
+
+    fn scroll_to(&mut self, owner: ScrollOwner, line: u32) {
+        match owner {
+            ScrollOwner::Messages => self.talk.panel.scroll_to_line(line),
+            ScrollOwner::Input => self.field.input.scroll_to_line(line),
+            ScrollOwner::Float(window) => self.surfaces.floats.scroll_to_line(window, line),
+            ScrollOwner::Question => {
+                if let Some(Asking::Question(form)) = &mut self.asking {
+                    form.scroll_to_line(line);
+                }
+            }
+            ScrollOwner::Picker(_) | ScrollOwner::Help => {}
+        }
+    }
+
+    fn offset(&self, zone: SelectionZone) -> u32 {
+        match zone {
+            SelectionZone::Messages => self.talk.panel.scroll_top(),
+            SelectionZone::Input => self.field.input.scroll_y(),
+            SelectionZone::Overlay => 0,
+        }
+    }
+
+    fn scroll(&mut self, zone: SelectionZone, rows: i32) {
+        match zone {
+            SelectionZone::Messages => self.talk.panel.scroll(rows),
+            SelectionZone::Input => self.field.input.scroll(rows),
+            SelectionZone::Overlay => {}
+        }
+    }
+
+    fn wheel(&mut self, surface: Surface, rows: i32) {
+        match (surface, &mut self.asking) {
+            (Surface::Float(window), _) => self.surfaces.floats.scroll_window(window, rows),
+            (Surface::Question, Some(Asking::Question(form))) => form.scroll(rows),
+            (Surface::Permission, Some(Asking::Permission { prompt, .. })) => prompt.scroll(rows),
+            (Surface::Above, _) => self.scroll_above(rows),
+            _ => {}
+        }
+    }
+
+    fn wheel_sideways(&mut self, window: u32, cells: i16) -> Dirty {
+        self.surfaces.floats.scroll_window_sideways(window, cells)
+    }
+
+    fn press_field(&mut self, area: Rect, at: Position) {
+        let is_focused = self.front() == Front::Field;
+        let input = &mut self.field.input;
+        input.handle_click(area, at.y, at.x, is_focused);
+        if is_focused {
+            self.typed();
+        }
+    }
+
+    fn is_menu_open(&self) -> bool {
+        self.menu.is_open()
+    }
+
+    fn close_menu(&mut self) {
+        self.close_menu();
     }
 }
 

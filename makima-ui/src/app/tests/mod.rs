@@ -132,7 +132,7 @@ const PLAN_OPTIONS_CHILD_PATH: &str = "child-model-options-plan.md";
 const PLAN_OPTIONS_REPLACEMENT_PATH: &str = "replacement-model-options-plan.md";
 
 fn set_zone(app: &mut App, zone: SelectionZone, area: Rect) {
-    app.zones.push(SelectableZone { area, zone });
+    app.pointer.zones.push(SelectableZone { area, zone });
 }
 
 fn build_app(dir: StateDir, writer: Option<SessionWriter>) -> App {
@@ -1411,7 +1411,11 @@ fn render_app(app: &mut App, width: u16, height: u16) {
 }
 
 fn hit_center(app: &App, target: ClickTarget) -> (u16, u16) {
-    let rect = app.hits.rect_of(target).expect("target is registered");
+    let rect = app
+        .pointer
+        .hits
+        .rect_of(target)
+        .expect("target is registered");
     (rect.x + rect.width / 2, rect.y + rect.height / 2)
 }
 
@@ -1512,7 +1516,12 @@ fn scrollbar_fixture(fixture: ScrollbarFixture) -> (App, ScrollOwner) {
         }
     };
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
-    assert!(app.hits.rect_of(ClickTarget::Scrollbar(owner)).is_some());
+    assert!(
+        app.pointer
+            .hits
+            .rect_of(ClickTarget::Scrollbar(owner))
+            .is_some()
+    );
     (app, owner)
 }
 
@@ -1541,8 +1550,8 @@ fn open_scrollbar_window(app: &mut App, split: makima_lua::Split) {
 fn scrollbar_mouse_frame(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
     assert!(app.update(mouse_event(kind, x, y)).is_empty());
     render_app(app, RENDER_AREA.width, RENDER_AREA.height);
-    assert!(app.selection_state.is_none());
-    assert!(app.pending_click.is_none());
+    assert!(app.pointer.selection.is_none());
+    assert!(app.pointer.pressed.is_none());
 }
 
 fn scrollbar_selection(app: &App) -> (Option<usize>, Option<RowName>, usize, usize) {
@@ -2379,6 +2388,7 @@ enum BlockingSurface {
 fn rendered_plan_rows(app: &mut App) -> Vec<String> {
     let rows = rendered_rows(app, 100, 40);
     let area = app
+        .pointer
         .hits
         .rect_of(ClickTarget::Surface(Surface::Plan))
         .unwrap();

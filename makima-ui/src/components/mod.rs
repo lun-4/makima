@@ -23,6 +23,7 @@ pub mod model_picker;
 pub mod permission_prompt;
 pub mod picker;
 pub mod plan_form;
+pub mod pointer;
 pub(crate) mod progress_bar;
 pub mod question_form;
 pub mod queue_panel;

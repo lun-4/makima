@@ -28,7 +28,7 @@ mod markdown;
 mod model_facts;
 pub use markdown::text_to_lines;
 mod render_worker;
-mod repaint;
+pub mod repaint;
 pub mod selection;
 mod size;
 pub use size::format_size;

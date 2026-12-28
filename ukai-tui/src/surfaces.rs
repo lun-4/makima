@@ -136,8 +136,8 @@ pub(super) struct Surfaces {
     pub(super) pickers: Vec<PluginPicker>,
     /// The one that closed last. The key that deleted there may still be held.
     closed: Option<PluginPicker>,
-    pub(super) bars: BarSnapshot,
-    pub(super) toasts: ToastSnapshot,
+    pub(super) bars: Arc<BarSnapshot>,
+    pub(super) toasts: Arc<ToastSnapshot>,
     pub(super) keymaps: KeymapSnapshot,
     hints: HintSnapshot,
     wishes: BTreeMap<u64, Wish>,
@@ -150,8 +150,8 @@ impl Surfaces {
             windows: BTreeMap::new(),
             pickers: Vec::new(),
             closed: None,
-            bars: BarSnapshot::default(),
-            toasts: ToastSnapshot::default(),
+            bars: Arc::default(),
+            toasts: Arc::default(),
             keymaps: KeymapSnapshot::default(),
             hints: HintSnapshot::default(),
             wishes: BTreeMap::new(),
@@ -209,10 +209,12 @@ impl Surfaces {
                 self.wishes.remove(id);
             }
             (TOASTS, state) => {
-                self.toasts = state.map(as_json::toasts).transpose()?.unwrap_or_default();
+                let toasts = state.map(as_json::toasts).transpose()?;
+                self.toasts = Arc::new(toasts.unwrap_or_default());
             }
             (BARS, state) => {
-                self.bars = state.map(as_json::bars).transpose()?.unwrap_or_default();
+                let bars = state.map(as_json::bars).transpose()?;
+                self.bars = Arc::new(bars.unwrap_or_default());
             }
             (HINTS, state) => {
                 self.hints = state.map(as_json::hints).transpose()?.unwrap_or_default();
@@ -344,8 +346,6 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::layout::Position;
-    use test_case::test_case;
 
     use super::*;
 
@@ -450,30 +450,6 @@ mod tests {
         let event: Value = serde_json::from_str(event.text()).unwrap();
         assert_eq!(event, json!({ "type": "scroll", "top": 11 }));
         assert_eq!(show(&mut surfaces, [12, 15]), Some(12));
-    }
-
-    #[test_case(true ; "that_wants_it")]
-    #[test_case(false ; "that_does_not")]
-    fn a_click_beside_a_window_closes_one(closes: bool) {
-        let mut state = window("One");
-        state["config"]["close_on_click_outside"] = json!(closes);
-        let mut surfaces = Surfaces::new();
-        surfaces.show(&surface(WINDOW, Some(state)));
-        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
-        terminal
-            .draw(|frame| {
-                surfaces.floats.view(frame, frame.area());
-            })
-            .unwrap();
-        surfaces.window_events();
-        assert!(
-            !surfaces.floats.click_beside(Position::new(30, 10)),
-            "inside"
-        );
-        assert_eq!(surfaces.floats.click_beside(Position::new(59, 19)), closes);
-        let acts = surfaces.window_events();
-        assert_eq!(acts == [close(WINDOW, ID)], closes, "{acts:?}");
-        assert_eq!(surfaces.floats.is_open(), !closes);
     }
 
     #[test]

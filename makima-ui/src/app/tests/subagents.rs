@@ -64,7 +64,7 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
         })));
     }
     render_app(&mut app, 100, 40);
-    let area = app.msg_area();
+    let area = app.pointer.conversation_area();
     let row = (area.y..area.bottom())
         .find(|&row| app.chats[0].agent_link_at(row, area).is_some())
         .expect("linked post is visible");
@@ -93,7 +93,7 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
     }
     if drag {
         assert!(matches!(
-            app.selection_state,
+            app.pointer.selection,
             Some(SelectionState::PendingCopy { .. })
         ));
     }
@@ -148,7 +148,7 @@ fn linked_tool_header_opens_its_agent(click: HeaderClick, restored: bool) {
         }
     }
     render_app(&mut app, 100, 40);
-    let area = app.msg_area();
+    let area = app.pointer.conversation_area();
     let header_row = (area.y..area.bottom())
         .find(|&row| app.chats[0].agent_link_at(row, area).is_some())
         .expect("linked tool header is visible");

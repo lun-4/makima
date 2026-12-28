@@ -1212,19 +1212,129 @@ impl Screen {
         self.home.handle(Event::Paste(text.to_owned()));
     }
 
-    fn click(&mut self, column: u16, row: u16) {
-        for kind in [
-            MouseEventKind::Down(MouseButton::Left),
-            MouseEventKind::Up(MouseButton::Left),
-        ] {
-            self.home.handle(Event::Mouse(MouseEvent {
-                kind,
-                column,
-                row,
-                modifiers: KeyModifiers::NONE,
-            }));
-        }
+    fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) {
+        self.home.handle(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
     }
+
+    fn click(&mut self, column: u16, row: u16) {
+        self.mouse(MouseEventKind::Down(MouseButton::Left), (column, row));
+        self.mouse(MouseEventKind::Up(MouseButton::Left), (column, row));
+    }
+
+    /// Where this is on screen.
+    fn find(&mut self, text: &str) -> (u16, u16) {
+        let rows = self.draw(SMALL);
+        let mut rows = rows.iter().enumerate();
+        let found = rows.find_map(|(row, line)| {
+            let before = &line[..line.find(text)?];
+            Some((before.chars().count() as u16, row as u16))
+        });
+        found.unwrap_or_else(|| panic!("no {text}: {}", self.text()))
+    }
+
+    /// A conversation of many screens, at its end.
+    fn talked(&mut self) {
+        let texts: Vec<String> = (0..60).map(|at| format!("message {at} said")).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        self.part(said(&texts));
+        assert!(self.text().contains(LAST));
+        self.told();
+    }
+}
+
+const FIRST: &str = "message 0 said";
+const LAST: &str = "message 59 said";
+
+#[test_case(true ; "that_wants_it")]
+#[test_case(false ; "that_does_not")]
+fn a_click_beside_a_window_closes_one(closes: bool) {
+    let mut screen = opened();
+    let mut state = answer_window();
+    state["config"]["close_on_click_outside"] = json!(closes);
+    screen.part(window(Some(state)));
+    let (column, row) = screen.find("an answer");
+    screen.told();
+    screen.click(column, row);
+    assert!(!screen.window_heard().contains(&json!("close")), "inside");
+    screen.click(SMALL.0 - 1, 1);
+    assert_eq!(screen.window_heard().contains(&json!("close")), closes);
+}
+
+#[test]
+fn a_click_beside_the_search_closes_it() {
+    let mut screen = opened();
+    screen.talked();
+    let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(search));
+    let inside = screen.find(" Search ");
+    screen.click(inside.0, inside.1);
+    assert!(screen.text().contains(" Search "));
+    screen.click(0, 1);
+    assert!(!screen.text().contains(" Search "));
+}
+
+#[test]
+fn the_scrollbar_is_dragged() {
+    let mut screen = opened();
+    screen.talked();
+    let bar = SMALL.0 - 1;
+    let bottom = screen.find(LAST).1;
+    screen.mouse(MouseEventKind::Down(MouseButton::Left), (bar, bottom));
+    screen.mouse(MouseEventKind::Drag(MouseButton::Left), (bar, 0));
+    assert!(screen.text().contains(FIRST), "{}", screen.text());
+    screen.mouse(MouseEventKind::Up(MouseButton::Left), (bar, 0));
+    screen.mouse(MouseEventKind::Drag(MouseButton::Left), (bar, bottom));
+    assert!(screen.text().contains(FIRST), "it was let go");
+}
+
+/// Escape is for the scrolling then, and for nothing else.
+#[test]
+fn the_middle_button_scrolls_until_a_key() {
+    let mut screen = opened();
+    screen.talked();
+    let at = screen.find(LAST);
+    screen.mouse(MouseEventKind::Down(MouseButton::Middle), at);
+    assert!(!screen.text().contains(LAST), "its anchor is on the text");
+    screen.key(KeyCode::Esc);
+    assert!(screen.text().contains(LAST));
+    assert!(!screen.text().contains("again to rewind"));
+}
+
+/// In the conversation the letter under the mouse is selected too, as in makima.
+#[test_case("some words", "some" ; "in_the_field")]
+#[test_case(LAST, "messa" ; "in_the_conversation")]
+fn what_the_mouse_selects_is_copied(text: &str, selected: &str) {
+    let mut screen = opened();
+    screen.talked();
+    screen.keys("some words");
+    let (column, row) = screen.find(text);
+    screen.told();
+    screen.mouse(MouseEventKind::Down(MouseButton::Left), (column, row));
+    screen.mouse(MouseEventKind::Drag(MouseButton::Left), (column + 4, row));
+    screen.text();
+    assert!(screen.home.take_copied().is_empty());
+    screen.mouse(MouseEventKind::Up(MouseButton::Left), (column + 4, row));
+    screen.text();
+    assert_eq!(screen.home.take_copied(), [selected]);
+}
+
+/// The wheel is for what it is over, as in a session of makima.
+#[test]
+fn the_wheel_scrolls_beside_a_question_too() {
+    let mut screen = opened();
+    screen.talked();
+    screen.part(SessionPart::Asks(vec![question()]));
+    let at = screen.find(LAST);
+    for _ in 0..20 {
+        screen.mouse(MouseEventKind::ScrollUp, at);
+    }
+    assert!(!screen.text().contains(LAST));
+    assert!(screen.text().contains("Which way?"));
 }
 
 #[test_case(SessionPart::Asks(vec![question()]) ; "a_question")]

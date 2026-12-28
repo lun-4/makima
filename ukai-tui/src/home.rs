@@ -322,12 +322,13 @@ impl Home {
             }
         };
         let moves = async {
-            let moving = match &self.thread {
-                Some(thread) => thread.is_moving(),
-                None => views::is_moving(&self.world) || self.awaited.is_some(),
+            let is_moving = views::is_moving(&self.world) || self.awaited.is_some();
+            let pace = match &self.thread {
+                Some(thread) => thread.pace(),
+                None => is_moving.then_some(SPINNER_FRAME),
             };
-            let moving = moving || !self.held.is_empty();
-            Timer::after(if moving { SPINNER_FRAME } else { REFRESH }).await;
+            let pace = pace.or_else(|| (!self.held.is_empty()).then_some(SPINNER_FRAME));
+            Timer::after(pace.unwrap_or(REFRESH)).await;
             Wake::Look
         };
         or(typed, or(core, or(rung, moves))).await
@@ -589,6 +590,17 @@ impl Home {
     #[cfg(test)]
     pub(super) fn set_escaped(&mut self, at: Option<Instant>) {
         self.thread.as_mut().unwrap().set_escaped(at);
+    }
+
+    /// What the last frame gave to the clipboard. It does not get there.
+    #[cfg(test)]
+    pub(super) fn take_copied(&mut self) -> Vec<String> {
+        let wants = self.thread.as_mut().unwrap().take_wants().into_iter();
+        let copied = wants.filter_map(|want| match want {
+            Want::Copy(text) => Some(text),
+            _ => None,
+        });
+        copied.collect()
     }
 
     #[cfg(test)]

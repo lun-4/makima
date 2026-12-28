@@ -557,6 +557,8 @@ fn queued_permission_no_overlay_side_effects() {
     assert!(input.height > 0, "input box present");
     let _ = rendered(&mut app);
     let zone = app
+        .pointer
+        .zones
         .zone_at(input.y + 1, input.x + 1)
         .expect("input position has a zone");
     assert_eq!(
