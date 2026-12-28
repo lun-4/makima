@@ -154,7 +154,7 @@ object Sample {
             Item.Thinking("**Testing the cut**\nPlaywright can take the context offline. The payment has to be begun by then.", null),
             call("c1", "read", "apps/checkout/src/pay.ts", 40),
             call("c2", "write", "apps/checkout/tests/offline.spec.ts", 60),
-            Item.Agent("The test is written. It takes the page offline right after `POST /pay` left, and expects the basket to be there once it is back.", null),
+            Item.Agent("The test is written. It takes the page offline right after `POST /pay` left, and expects the basket to be there once it is back.", null, 0u),
             call("run", "bash", "Run the offline test and commit", null, ToolState.RUNNING),
         )
         id == "docs" -> earlier() + Item.User("Write the page about remote machines. Keep it short.", 1u)
@@ -176,7 +176,7 @@ object Sample {
         call("a5", "edit", "apps/checkout/src/basket.ts", 50),
         call("a6", "bash", "Run the checkout tests again", 65_000, ToolState.FAILED, "FAIL tests/basket.spec.ts > keeps items"),
         call("a7", "edit", "apps/checkout/src/api/client.ts", 50),
-        Item.Agent(ANSWER, null),
+        Item.Agent(ANSWER, null, 0u),
     )
 
     private val ANSWER = """

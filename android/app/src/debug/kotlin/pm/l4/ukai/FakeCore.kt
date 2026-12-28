@@ -229,7 +229,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
                 is ThreadAction.Compose -> compose(action.v1)
                 is ThreadAction.Look -> if (action.isSeen) {
                     delay(ANSWER_MS)
-                    tell(ThreadPart.Body(action.call, Sample.body(action.call), null))
+                    tell(ThreadPart.Body(action.call, Sample.body(action.call), null, null))
                 }
                 is ThreadAction.Stop, is ThreadAction.StopAsker -> stop()
                 is ThreadAction.DeleteQueued -> unqueue(action.id)
@@ -338,7 +338,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
                 write(reply) { NOTHING_LIVE.copy(isAnew = false, text = it) }
                 items += Item.Thinking(Sample.THOUGHT, null)
                 tell(ThreadPart.Live(NOTHING_LIVE))
-                items += Item.Agent(reply, null)
+                items += Item.Agent(reply, null, 0u)
                 tellFrom(items.size - 2)
                 rest()
             }
