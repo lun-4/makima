@@ -299,7 +299,7 @@ impl MessagesPanel {
                     None => {}
                 }
             }
-            self.cache.clear();
+            self.cache.cut(from);
         }
         for mut msg in msgs {
             if let Some(known) = msg.role.tool_id().and_then(|id| before.remove(id)) {

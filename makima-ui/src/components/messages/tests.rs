@@ -3528,3 +3528,28 @@ fn resize_past_u16_rows_keeps_the_top_row() {
         "the message above wraps now"
     );
 }
+
+/// Each step of a long session changes the end, and all of it was laid out again.
+#[test]
+fn what_is_above_a_change_is_not_laid_out_again() {
+    let said = |text: &str| DisplayMessage::new(DisplayRole::Assistant, text.into());
+    let rows = |texts: &[&str]| texts.iter().copied().map(said).collect::<Vec<_>>();
+    let mut panel = panel_with_tools(&[]);
+    panel.rewrite(0, rows(&["one", "two", "three"]));
+    rebuild(&mut panel);
+
+    panel.rewrite(1, rows(&["2", "3", "4"]));
+    assert_eq!(panel.cache.msg_count(), 1);
+    assert_eq!(panel.cache.len(), panel.cache.rows_of(0).len());
+    let mut anew = panel_with_tools(&[]);
+    anew.rewrite(0, rows(&["one", "2", "3", "4"]));
+    let shown = |panel: &mut MessagesPanel| buffer_text(&render(panel, 80, 24));
+    assert_eq!(shown(&mut panel), shown(&mut anew));
+
+    // As many as before.
+    panel.rewrite(3, rows(&["last"]));
+    assert!(shown(&mut panel).contains("last"));
+    panel.rewrite(1, Vec::new());
+    anew.rewrite(0, rows(&["one"]));
+    assert_eq!(shown(&mut panel), shown(&mut anew));
+}

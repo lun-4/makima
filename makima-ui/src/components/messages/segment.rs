@@ -404,6 +404,13 @@ impl SegmentCache {
         self.msg_count = 0;
     }
 
+    /// Forgets the rows of message {owner} and of all after it.
+    pub fn cut(&mut self, owner: usize) {
+        let end = self.segments.partition_point(|seg| seg.owner < owner);
+        self.segments.truncate(end);
+        self.msg_count = self.msg_count.min(owner);
+    }
+
     #[cfg(test)]
     pub fn push(&mut self, seg: Segment) {
         self.segments.push(seg);
