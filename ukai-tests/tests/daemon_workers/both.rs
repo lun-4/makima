@@ -591,7 +591,10 @@ fn a_picture_that_the_agent_looks_at_is_no_message_on_both() {
 #[test]
 fn a_stop_in_an_answer_looks_the_same_on_both() {
     const HALF: &str = "half of an ans";
-    let (mut both, turn) = Both::new(YOLO, |_| {});
+    /// Two presses of Esc belong together, however slow the machine is.
+    const PATIENT: &str =
+        "makima.setup({ always_yolo = true, ui = { flash_duration_ms = 60000 } })";
+    let (mut both, turn) = Both::new(PATIENT, |_| {});
     turn.say(HALF);
     both.same("half", PROMPT, HALF);
     both.makima.type_keys(ESCAPE_TWICE);
@@ -610,6 +613,8 @@ fn a_stop_in_an_answer_looks_the_same_on_both() {
     turn.say("as little");
     both.makima.wait_for_text("as little");
     both.makima.type_keys(ESCAPE_TWICE);
+    // What the model still says must not push the first stop off the screen.
+    stops(&both.makima, 2);
     turn.assert_cut_off();
     for tui in [&both.makima, &both.ukai] {
         stops(tui, 2);
