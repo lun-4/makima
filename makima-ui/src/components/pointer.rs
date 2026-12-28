@@ -26,6 +26,7 @@ use crate::selection::{
     self, ContentRegion, EdgeScroll, SelectableZone, Selection, SelectionState, SelectionZone,
     ZoneRegistry,
 };
+use crate::theme;
 
 /// How far a window moves with one notch.
 const SIDEWAYS_CELLS: i16 = 4;
@@ -38,7 +39,7 @@ const MIDDLE_SCROLL_RATE: f64 = 2.0;
 const MIDDLE_SCROLL_EXPONENT: f64 = 1.5;
 const MIDDLE_SCROLL_MAX_RATE: f64 = 120.0;
 const MIDDLE_SCROLL_MAX_ELAPSED: Duration = Duration::from_millis(100);
-pub const MIDDLE_SCROLL_ANCHOR: &str = "+";
+const MIDDLE_SCROLL_ANCHOR: &str = "+";
 
 /// What covers the conversation.
 #[derive(Clone, Copy, Default)]
@@ -62,6 +63,9 @@ pub trait Beneath {
     fn scroll_to(&mut self, owner: ScrollOwner, line: u32);
     fn offset(&self, zone: SelectionZone) -> u32;
     fn scroll(&mut self, zone: SelectionZone, rows: i32);
+    fn field(&self) -> &InputBox;
+    /// What of the conversation in `area` is selected.
+    fn selected(&self, sel: &Selection, area: Rect) -> String;
     /// The wheel over something that lies above the conversation and the field.
     fn wheel(&mut self, surface: Surface, rows: i32);
     fn wheel_sideways(&mut self, window: u32, cells: i16) -> Dirty;
@@ -603,30 +607,65 @@ impl Pointer {
         Dirty::YES
     }
 
-    /// Marks what is selected. Gives what is to be copied, which is let go of with that.
-    pub fn draw_selection(
-        &mut self,
-        buffer: &mut Buffer,
-        beneath: &impl Beneath,
-    ) -> Option<Selection> {
-        let state = self.selection.as_ref()?;
-        let sel = *state.sel();
-        if let Some(on_screen) = sel.to_screen(beneath.offset(sel.zone)) {
-            selection::apply_highlight(buffer, sel.highlight_area(), &on_screen);
+    /// For before the conversation is drawn in `area`. It takes the middle button only where it was.
+    pub fn check_messages(&mut self, area: Rect, beneath: &impl Beneath) -> Dirty {
+        let messages = self.zones.find(SelectionZone::Messages);
+        match messages.is_some_and(|zone| zone.area == area) {
+            true => self.check_middle(beneath),
+            false => self.cancel_middle(),
         }
-        self.selection.take_if(|state| state.is_pending_copy())?;
-        Some(sel)
     }
 
-    /// Where the middle button went down.
-    pub fn draw_anchor(&self, buffer: &mut Buffer, style: Style) {
+    /// Whether the conversation has to stay where it is.
+    pub fn holds_conversation(&self) -> bool {
+        self.selection.is_some() || self.is_middle_scrolling()
+    }
+
+    /// Marks what is selected, and where the middle button went down. Gives the text that is to be copied,
+    /// which is let go of with that. For once the [zones](Self::set_zones) are set.
+    pub fn draw(&mut self, buffer: &mut Buffer, beneath: &impl Beneath) -> (Dirty, Option<String>) {
+        let dirty = self.check_middle(beneath);
+        let copied = self.draw_selection(buffer, beneath);
         let messages = self.zones.find(SelectionZone::Messages);
         if let Some((middle, zone)) = self.middle.as_ref().zip(messages)
             && zone.area.contains(middle.origin)
         {
+            let style = Style::new().fg(theme::current().mode_build);
             let cell = &mut buffer[middle.origin];
             cell.set_symbol(MIDDLE_SCROLL_ANCHOR).set_style(style);
         }
+        (dirty, copied)
+    }
+
+    fn draw_selection(&mut self, buffer: &mut Buffer, beneath: &impl Beneath) -> Option<String> {
+        let state = self.selection.as_ref()?;
+        let sel = *state.sel();
+        let on_screen = sel.to_screen(beneath.offset(sel.zone));
+        if let Some(on_screen) = &on_screen {
+            selection::apply_highlight(buffer, sel.highlight_area(), on_screen);
+        }
+        self.selection.take_if(|state| state.is_pending_copy())?;
+        if sel.zone == SelectionZone::Messages {
+            return Some(beneath.selected(&sel, self.conversation_area()));
+        }
+        let field = beneath.field();
+        let typed = field.copy_text();
+        let region = match sel.zone {
+            SelectionZone::Input => ContentRegion {
+                area: sel.area,
+                raw_text: &typed,
+                line_breaks: field.line_breaks(sel.area.width),
+            },
+            _ => ContentRegion {
+                area: sel.area,
+                ..Default::default()
+            },
+        };
+        Some(selection::extract_selected_text(
+            buffer,
+            &on_screen?,
+            &[region],
+        ))
     }
 
     /// Where something can be selected in this frame. The later ones win. A selection in something that
@@ -684,30 +723,6 @@ impl Pointer {
             let sel = state.sel();
             sel.zone == SelectionZone::Overlay && zones.find_area(sel.area).is_none()
         });
-    }
-
-    /// What of `buffer` or of the field is selected. The conversation is up to its holder.
-    pub fn selected(sel: &Selection, buffer: &Buffer, field: &InputBox) -> Option<String> {
-        let is_field = sel.zone == SelectionZone::Input;
-        let top = if is_field { field.scroll_y() } else { 0 };
-        let on_screen = sel.to_screen(top)?;
-        let typed = field.copy_text();
-        let region = match is_field {
-            true => ContentRegion {
-                area: sel.area,
-                raw_text: &typed,
-                line_breaks: field.line_breaks(sel.area.width),
-            },
-            false => ContentRegion {
-                area: sel.area,
-                ..Default::default()
-            },
-        };
-        Some(selection::extract_selected_text(
-            buffer,
-            &on_screen,
-            &[region],
-        ))
     }
 
     /// How soon it goes on by itself.

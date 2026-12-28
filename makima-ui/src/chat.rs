@@ -31,7 +31,7 @@ pub(crate) use crate::components::event_rows::{CANCELLED_TEXT, COMPLETION_TRUNCA
 pub(crate) use crate::components::event_rows::{
     COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED, COMPLETION_PREVIEW_CHARS,
 };
-use crate::components::messages::{MessagesPanel, PromptProgress, RowName, ScrollPlace};
+use crate::components::messages::{MessagesPanel, PromptProgress};
 use crate::components::talk::{Talk, calls_in};
 use crate::components::{DisplayMessage, DisplayRole};
 use crate::repaint::{Cadence, Dirty};
@@ -371,25 +371,13 @@ impl Chat {
         self.talk.panel.enable_auto_scroll();
     }
 
-    pub fn scroll_to_row(&mut self, row: &RowName) {
-        self.talk.panel.scroll_to_row(row);
-    }
-
-    pub fn scroll_place(&self) -> ScrollPlace {
-        self.talk.panel.scroll_place()
-    }
-
-    pub fn return_to(&mut self, place: ScrollPlace) {
-        self.talk.panel.return_to(place);
+    pub fn panel_mut(&mut self) -> &mut MessagesPanel {
+        &mut self.talk.panel
     }
 
     #[cfg(test)]
     pub fn restore_scroll(&mut self, scroll_top: u32, auto_scroll: bool) {
         self.talk.panel.restore_scroll(scroll_top, auto_scroll);
-    }
-
-    pub fn set_highlight_row(&mut self, row: Option<RowName>) {
-        self.talk.panel.set_highlight_row(row);
     }
 
     pub fn set_accent(&mut self, color: Color) {
@@ -468,10 +456,6 @@ impl Chat {
 
     pub fn scroll_to_line(&mut self, line: u32) {
         self.talk.panel.scroll_to_line(line);
-    }
-
-    pub fn search_texts(&self) -> Vec<(RowName, String)> {
-        self.talk.panel.search_texts()
     }
 
     pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {

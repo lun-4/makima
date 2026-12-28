@@ -181,12 +181,12 @@ fn builtin(event_loop: &mut EventLoop<'_>, action: BuiltinAction) {
 /// The rectangle of the window in front on a terminal of {size}.
 fn window_rect(app: &mut App, (width, height): (u16, u16)) -> Option<Rect> {
     draw_sized(app, width, height);
-    app.pointer.hits.modal().map(|(_, rect)| rect)
+    app.screen.pointer.hits.modal().map(|(_, rect)| rect)
 }
 
 fn shows(app: &mut App, text: &str) -> bool {
     let screen = draw_sized(app, TALL.0, TALL.1);
-    app.pointer.hits.modal().is_some_and(|(_, window)| {
+    app.screen.pointer.hits.modal().is_some_and(|(_, window)| {
         (window.y..window.bottom()).any(|y| row(&screen, y).to_lowercase().contains(text))
     })
 }
@@ -399,8 +399,12 @@ end)"#
                 pump_until(event_loop, |_| true);
                 let app = &mut event_loop.sessions[0].app;
                 window_rect(app, terminal);
-                if let Some((Surface::Float(id), _)) = app.pointer.hits.modal()
-                    && let Some(content) = app.pointer.hits.rect_of(ClickTarget::WindowContent(id))
+                if let Some((Surface::Float(id), _)) = app.screen.pointer.hits.modal()
+                    && let Some(content) = app
+                        .screen
+                        .pointer
+                        .hits
+                        .rect_of(ClickTarget::WindowContent(id))
                 {
                     drawn.push(format!("{}x{}", content.width, content.height));
                 }

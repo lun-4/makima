@@ -132,7 +132,7 @@ const PLAN_OPTIONS_CHILD_PATH: &str = "child-model-options-plan.md";
 const PLAN_OPTIONS_REPLACEMENT_PATH: &str = "replacement-model-options-plan.md";
 
 fn set_zone(app: &mut App, zone: SelectionZone, area: Rect) {
-    app.pointer.zones.push(SelectableZone { area, zone });
+    app.screen.pointer.zones.push(SelectableZone { area, zone });
 }
 
 fn build_app(dir: StateDir, writer: Option<SessionWriter>) -> App {
@@ -1412,6 +1412,7 @@ fn render_app(app: &mut App, width: u16, height: u16) {
 
 fn hit_center(app: &App, target: ClickTarget) -> (u16, u16) {
     let rect = app
+        .screen
         .pointer
         .hits
         .rect_of(target)
@@ -1517,7 +1518,8 @@ fn scrollbar_fixture(fixture: ScrollbarFixture) -> (App, ScrollOwner) {
     };
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     assert!(
-        app.pointer
+        app.screen
+            .pointer
             .hits
             .rect_of(ClickTarget::Scrollbar(owner))
             .is_some()
@@ -1542,7 +1544,7 @@ fn open_scrollbar_window(app: &mut App, split: makima_lua::Split) {
     };
     let (event_tx, _event_rx) = flume::bounded(8);
     let (cmd_tx, cmd_rx) = flume::bounded(8);
-    app.float_mgr.open(buf, config, false, event_tx, cmd_rx);
+    app.screen.floats.open(buf, config, false, event_tx, cmd_rx);
     // A window goes once its plugin lets go of it.
     std::mem::forget(cmd_tx);
 }
@@ -1550,14 +1552,14 @@ fn open_scrollbar_window(app: &mut App, split: makima_lua::Split) {
 fn scrollbar_mouse_frame(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
     assert!(app.update(mouse_event(kind, x, y)).is_empty());
     render_app(app, RENDER_AREA.width, RENDER_AREA.height);
-    assert!(app.pointer.selection.is_none());
-    assert!(app.pointer.pressed.is_none());
+    assert!(app.screen.pointer.selection.is_none());
+    assert!(app.screen.pointer.pressed.is_none());
 }
 
 fn scrollbar_selection(app: &App) -> (Option<usize>, Option<RowName>, usize, usize) {
     (
         app.task_picker.selected_index(),
-        app.search_modal.current_row().cloned(),
+        app.screen.search.current_row().cloned(),
         app.input_box.buffer.cursor_byte_offset(),
         app.active_chat,
     )
@@ -1671,7 +1673,7 @@ fn open_help(app: &mut App) {
 }
 
 fn open_search(app: &mut App) {
-    app.search_modal.open(app.chats[0].scroll_place());
+    app.screen.open_search(app.chats[0].panel_mut());
 }
 
 fn focus_queue(app: &mut App) {
@@ -2388,6 +2390,7 @@ enum BlockingSurface {
 fn rendered_plan_rows(app: &mut App) -> Vec<String> {
     let rows = rendered_rows(app, 100, 40);
     let area = app
+        .screen
         .pointer
         .hits
         .rect_of(ClickTarget::Surface(Surface::Plan))
@@ -2455,7 +2458,7 @@ fn open_split_window(app: &mut App, dir: makima_lua::Split) {
     };
     let (event_tx, _event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
+    app.screen.floats.open(buf, config, true, event_tx, cmd_rx);
 }
 
 fn app_with_active_subagent() -> App {

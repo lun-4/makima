@@ -141,13 +141,17 @@ fn every_picker_takes_wheel_and_paste_and_closes() {
         app.scroll_owner_to(owner, 0);
         render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
         let (surface, rect) = app
+            .screen
             .pointer
             .hits
             .modal()
             .expect("the picker is drawn as a modal");
         assert_eq!(surface, Surface::Picker(id));
         assert!(app.any_overlay_open(), "{id:?}");
-        assert!(app.pointer.hits.rect_of(first_row).is_some(), "{id:?}");
+        assert!(
+            app.screen.pointer.hits.rect_of(first_row).is_some(),
+            "{id:?}"
+        );
 
         app.update(Msg::Scroll {
             column: rect.x + rect.width / 2,
@@ -163,7 +167,7 @@ fn every_picker_takes_wheel_and_paste_and_closes() {
                 let _ = app.tick();
                 app.scroll_owner_to(owner, 0);
                 render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
-                app.pointer.hits.rect_of(first_row).is_none()
+                app.screen.pointer.hits.rect_of(first_row).is_none()
             },
             PASTE_NEVER_FILTERED,
         );
@@ -191,7 +195,7 @@ fn every_picker_takes_a_click_on_a_row() {
         let actions = click_target(&mut app, row);
         render_app(&mut app, WIDTH, HEIGHT);
         assert!(
-            !actions.is_empty() || app.pointer.hits.rect_of(row).is_none(),
+            !actions.is_empty() || app.screen.pointer.hits.rect_of(row).is_none(),
             "{id:?} ignored the click"
         );
     }

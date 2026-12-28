@@ -52,18 +52,17 @@ use crate::components::input::{InputAction, InputBox, ParkedInput, Submission};
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
-use crate::components::lua_float::FloatManager;
 use crate::components::lua_picker::{LuaPicker, LuaPickerAction};
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
-use crate::components::menu::{Menu, MenuAction, MenuItem, MenuKind};
+use crate::components::menu::{MenuAction, MenuItem, MenuKind};
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::permission_prompt::{Asker, PermissionPrompt};
 use crate::components::picker::Picker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
-use crate::components::pointer::{MIDDLE_SCROLL_INTERVAL, Pointer};
+use crate::components::pointer::MIDDLE_SCROLL_INTERVAL;
 use crate::components::question_form::{QuestionAction, QuestionForm};
 use crate::components::scrollbar;
-use crate::components::search_modal::{SearchAction, SearchModal};
+use crate::components::session_screen::{MenuKey, SessionScreen};
 use crate::components::task_list;
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::tool_display;
@@ -378,8 +377,6 @@ pub struct App {
     pub(crate) login_picker: LoginPicker,
     pub(super) mcp_picker: McpPicker,
     pub(super) help_modal: HelpModal,
-    pub(crate) float_mgr: FloatManager,
-    pub(super) search_modal: SearchModal,
     pub(super) file_picker: FilePickerModal,
     pub(super) file_completion: FileCompletionMenu,
     pub(super) permission_prompt: PermissionPrompt,
@@ -394,7 +391,6 @@ pub struct App {
     parked_inputs: HashMap<Option<AgentId>, ParkedInput>,
     unsaved_typing: Option<session::UnsavedTyping>,
     pub(crate) worker: Arc<Mutex<WorkerState>>,
-    pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
     /// The session's id as plugins write it in a scope, kept so matching a
@@ -416,7 +412,7 @@ pub struct App {
     /// model the running turn is not using.
     pub(crate) run_model: Option<ModelId>,
     pub(crate) run_context_window: Option<u32>,
-    pub(super) pointer: Pointer,
+    pub(super) screen: SessionScreen,
     pub(super) clipboard: ClipboardState,
     pub(super) last_esc: Option<Instant>,
     /// Last user keystroke/paste; `None` until the first. Drives input deferral.
@@ -559,8 +555,6 @@ impl App {
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader),
             help_modal: HelpModal::new(),
-            float_mgr: FloatManager::new(),
-            search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(lua_event_handle.clone()),
             file_completion: FileCompletionMenu::new(lua_event_handle.clone()),
             permission_prompt: PermissionPrompt::new(),
@@ -572,7 +566,6 @@ impl App {
             parked_inputs: HashMap::new(),
             unsaved_typing: None,
             worker: Arc::default(),
-            menu: Menu::default(),
             status: Status::Idle,
             session_key: state.projection.id.to_string(),
             state,
@@ -587,7 +580,7 @@ impl App {
             joining: false,
             run_model: None,
             run_context_window: None,
-            pointer: Pointer::default(),
+            screen: SessionScreen::default(),
             clipboard: ClipboardState::new(),
             last_esc: None,
             last_input: None,
@@ -1132,15 +1125,15 @@ impl App {
         match &msg {
             Msg::Key(key) if key.kind == CrosstermKeyEventKind::Release => return vec![],
             Msg::Key(key) => {
-                let active = self.pointer.is_middle_scrolling();
-                let dirty = self.pointer.cancel_middle();
+                let active = self.screen.pointer.is_middle_scrolling();
+                let dirty = self.screen.pointer.cancel_middle();
                 self.pending_dirty |= dirty;
                 if active && key.code == KeyCode::Esc {
                     return vec![];
                 }
             }
             Msg::Paste(_) | Msg::Scroll { .. } => {
-                let dirty = self.pointer.cancel_middle();
+                let dirty = self.screen.pointer.cancel_middle();
                 self.pending_dirty |= dirty;
             }
             _ => {}
@@ -1181,7 +1174,7 @@ impl App {
         let dirty = self.promote_deferred_if_ready();
         self.pending_dirty |= dirty;
         if self.has_modal_overlay() || self.permission_active() {
-            self.menu.close();
+            self.screen.menu.close();
         }
         self.check_pointer();
         actions
@@ -1225,7 +1218,7 @@ impl App {
                 .help_modal
                 .is_open()
                 .then(|| self.help_modal.content_len()),
-            ScrollOwner::Float(id) => self.float_mgr.content_len(id),
+            ScrollOwner::Float(id) => self.screen.floats.content_len(id),
             ScrollOwner::Question => self
                 .question
                 .as_ref()
@@ -1239,7 +1232,7 @@ impl App {
             ScrollOwner::Input => self.input_box.scroll_y(),
             ScrollOwner::Picker(picker) => self.picker(picker).scroll_line().unwrap_or(0),
             ScrollOwner::Help => self.help_modal.scroll_line(),
-            ScrollOwner::Float(id) => self.float_mgr.scroll_line(id).unwrap_or(0),
+            ScrollOwner::Float(id) => self.screen.floats.scroll_line(id).unwrap_or(0),
             ScrollOwner::Question => self
                 .question
                 .as_ref()
@@ -1254,7 +1247,7 @@ impl App {
             ScrollOwner::Input => self.input_box.scroll_to_line(line),
             ScrollOwner::Picker(picker) => self.picker_mut(picker).scroll_to_line(line),
             ScrollOwner::Help => self.help_modal.scroll_to_line(line),
-            ScrollOwner::Float(id) => self.float_mgr.scroll_to_line(id, line),
+            ScrollOwner::Float(id) => self.screen.floats.scroll_to_line(id, line),
             ScrollOwner::Question => {
                 if let Some(question) = &mut self.question {
                     question.form.scroll_to_line(line);
@@ -1289,7 +1282,7 @@ impl App {
                 self.toggle_defer_input();
                 vec![]
             }
-            ClickTarget::KeyHint(key) => match self.pointer.hits.surface_at(pos) {
+            ClickTarget::KeyHint(key) => match self.screen.pointer.hits.surface_at(pos) {
                 Some(Surface::Picker(picker)) => self.handle_picker_key(picker, key),
                 Some(Surface::Plan) => self.handle_key(key),
                 _ => vec![],
@@ -1307,18 +1300,18 @@ impl App {
                 vec![]
             }
             ClickTarget::BarSpan { handle, .. } => {
-                if let Some(id) = self.pointer.bar_span_id(target) {
+                if let Some(id) = self.screen.pointer.bar_span_id(target) {
                     self.lua_event_handle
                         .click_region(handle, Some(id.to_owned()));
                 }
                 vec![]
             }
             ClickTarget::WindowFooter { id, index } => {
-                self.float_mgr.click_footer(id, index);
+                self.screen.floats.click_footer(id, index);
                 vec![]
             }
             ClickTarget::WindowContent(id) | ClickTarget::WindowChrome(id) => {
-                self.float_mgr.click_at(id, pos);
+                self.screen.floats.click_at(id, pos);
                 vec![]
             }
             ClickTarget::PermissionHint { row, cell } => {
@@ -1374,9 +1367,9 @@ impl App {
                 }
             }
             ClickTarget::MenuRow(index) => {
-                let action = self.menu.click_row(index as usize);
+                let action = self.screen.menu.click_row(index as usize);
                 if let Some(action) = action {
-                    self.menu.close();
+                    self.screen.menu.close();
                     self.apply_menu_action(action)
                 } else {
                     vec![]
@@ -1400,29 +1393,8 @@ impl App {
                 | LuaPickerAction::Close => vec![],
             },
             PickerId::Search => {
-                match self.search_modal.handle_key(key) {
-                    SearchAction::Consumed => self.refresh_search_matches(),
-                    SearchAction::Navigate => {
-                        sync_search_highlight(
-                            &self.search_modal,
-                            &mut self.chats[self.active_chat],
-                        );
-                    }
-                    SearchAction::Select(row) => {
-                        let chat = &mut self.chats[self.active_chat];
-                        chat.scroll_to_row(&row);
-                        chat.set_highlight_row(None);
-                        self.search_modal.close();
-                    }
-                    SearchAction::Close(place) => {
-                        let chat = &mut self.chats[self.active_chat];
-                        chat.set_highlight_row(None);
-                        if let Some(place) = place {
-                            chat.return_to(place);
-                        }
-                        self.search_modal.close();
-                    }
-                }
+                let panel = self.chats[self.active_chat].panel_mut();
+                self.screen.search_key(key, panel);
                 vec![]
             }
             PickerId::File => {
@@ -1506,16 +1478,16 @@ impl App {
     }
 
     fn toggle_permission_menu(&mut self, anchor: Option<Rect>) {
-        if self.menu.kind() == Some(MenuKind::Permission) {
-            self.menu.close();
+        if self.screen.menu.kind() == Some(MenuKind::Permission) {
+            self.screen.menu.close();
             return;
         }
-        self.menu.open_permission(anchor, self.is_yolo());
+        self.screen.menu.open_permission(anchor, self.is_yolo());
     }
 
     fn toggle_mode_menu(&mut self, anchor: Option<Rect>) {
-        if self.menu.kind() == Some(MenuKind::Mode) {
-            self.menu.close();
+        if self.screen.menu.kind() == Some(MenuKind::Mode) {
+            self.screen.menu.close();
             return;
         }
         let list = self.lua_event_handle.modes();
@@ -1538,12 +1510,12 @@ impl App {
                 action: MenuAction::Mode(mode.id.clone()),
             })
             .collect();
-        self.menu.open(MenuKind::Mode, anchor, items);
+        self.screen.menu.open(MenuKind::Mode, anchor, items);
     }
 
     fn toggle_thinking_menu(&mut self, anchor: Option<Rect>) {
-        if self.menu.kind() == Some(MenuKind::Thinking) {
-            self.menu.close();
+        if self.screen.menu.kind() == Some(MenuKind::Thinking) {
+            self.screen.menu.close();
             return;
         }
         let config = self.displayed_config(self.active_chat);
@@ -1556,7 +1528,7 @@ impl App {
                 action: MenuAction::Thinking(setting),
             })
             .collect();
-        self.menu.open(MenuKind::Thinking, anchor, items);
+        self.screen.menu.open(MenuKind::Thinking, anchor, items);
     }
 
     pub(super) fn scroll_surface(&mut self, surface: Surface, delta: i32) {
@@ -1564,7 +1536,7 @@ impl App {
             Surface::Picker(picker) => self.picker_mut(picker).scroll(delta),
             Surface::Help => self.help_modal.scroll(delta),
             Surface::Permission => self.permission_prompt.scroll(delta),
-            Surface::Float(id) => self.float_mgr.scroll_window(id, delta),
+            Surface::Float(id) => self.screen.floats.scroll_window(id, delta),
             Surface::Question => {
                 if let Some(question) = &mut self.question {
                     question.form.scroll(delta);
@@ -1857,29 +1829,18 @@ impl App {
             return Some(vec![]);
         }
 
-        if self.menu.is_open() && !self.has_modal_overlay() {
-            match key.code {
-                KeyCode::Up => {
-                    self.menu.up();
-                    return Some(vec![]);
+        if self.screen.menu.is_open() && !self.has_modal_overlay() {
+            let action = match self.screen.menu_key(key) {
+                MenuKey::Taken => return Some(vec![]),
+                MenuKey::Chosen(action) => Some(action),
+                MenuKey::Closes => None,
+                MenuKey::Passes => {
+                    self.screen.menu.close();
+                    return self.dispatch_overlay(key);
                 }
-                KeyCode::Down => {
-                    self.menu.down();
-                    return Some(vec![]);
-                }
-                KeyCode::Enter => {
-                    if let Some(action) = self.menu.take_action() {
-                        self.menu.close();
-                        return Some(self.apply_menu_action(action));
-                    }
-                    return Some(vec![]);
-                }
-                KeyCode::Esc => {
-                    self.menu.close();
-                    return Some(vec![]);
-                }
-                _ => self.menu.close(),
-            }
+            };
+            self.screen.menu.close();
+            return Some(action.map_or_else(Vec::new, |action| self.apply_menu_action(action)));
         }
 
         if self.help_modal.is_open() {
@@ -1890,7 +1851,7 @@ impl App {
             self.act_on_question(|form| form.handle_key(key));
             return Some(vec![]);
         }
-        if self.float_mgr.is_focused() && self.float_mgr.handle_key(key) {
+        if self.screen.floats.is_focused() && self.screen.floats.handle_key(key) {
             return Some(vec![]);
         }
 
@@ -1926,11 +1887,11 @@ impl App {
             return Some(self.handle_picker_key(PickerId::Lua, key));
         }
 
-        if !self.permission_active() && self.float_mgr.handle_key(key) {
+        if !self.permission_active() && self.screen.floats.handle_key(key) {
             return Some(vec![]);
         }
 
-        if self.search_modal.is_open() {
+        if self.screen.search.is_open() {
             return Some(self.handle_picker_key(PickerId::Search, key));
         }
 
@@ -2191,14 +2152,14 @@ impl App {
         action: BuiltinAction,
         anchor: Option<u32>,
     ) -> Vec<Action> {
-        let anchor = anchor.and_then(|handle| self.pointer.bar_item_rect(handle));
+        let anchor = anchor.and_then(|handle| self.screen.pointer.bar_item_rect(handle));
         match action {
             BuiltinAction::FilePicker => {
                 self.file_picker.open(&self.focused_cwd().to_string_lossy());
             }
             BuiltinAction::Search => {
-                let place = self.chats[self.active_chat].scroll_place();
-                self.search_modal.open(place);
+                let panel = self.chats[self.active_chat].panel_mut();
+                self.screen.open_search(panel);
             }
             BuiltinAction::Tasks => {
                 if self.task_picker.is_open() {
@@ -2318,7 +2279,7 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        self.pointer.let_go();
+        self.screen.pointer.let_go();
 
         if key::SUSPEND.matches(key) && cfg!(unix) {
             return vec![Action::Suspend];
@@ -3515,7 +3476,8 @@ impl App {
         let is_input_demand = config.needs_input && config.split == Split::Below;
         let active = !is_input_demand || self.begin_question(None);
         let open_focus = if is_input_demand { active } else { focus };
-        self.float_mgr
+        self.screen
+            .floats
             .open(buf, config, open_focus, event_tx, cmd_rx);
         active
     }
@@ -3711,7 +3673,7 @@ impl App {
             PickerId::Login => &self.login_picker,
             PickerId::Mcp => &self.mcp_picker,
             PickerId::Lua => &self.lua_picker,
-            PickerId::Search => &self.search_modal,
+            PickerId::Search => &self.screen.search,
             PickerId::File => &self.file_picker,
         }
     }
@@ -3725,14 +3687,17 @@ impl App {
             PickerId::Login => &mut self.login_picker,
             PickerId::Mcp => &mut self.mcp_picker,
             PickerId::Lua => &mut self.lua_picker,
-            PickerId::Search => &mut self.search_modal,
+            PickerId::Search => &mut self.screen.search,
             PickerId::File => &mut self.file_picker,
         }
     }
 
     fn overlays(&self) -> impl Iterator<Item = &dyn Overlay> {
-        let others: [&dyn Overlay; 3] =
-            [&self.help_modal, &self.float_mgr, &self.permission_prompt];
+        let others: [&dyn Overlay; 3] = [
+            &self.help_modal,
+            &self.screen.floats,
+            &self.permission_prompt,
+        ];
         let pickers = PickerId::DRAW_ORDER
             .into_iter()
             .map(move |id| self.picker(id) as &dyn Overlay);
@@ -3785,14 +3750,14 @@ impl App {
 
     /// A popup that opened over the form goes before it.
     fn form_has_keys(&self) -> bool {
-        self.form_active() && !self.float_mgr.popup_focused()
+        self.form_active() && !self.screen.floats.popup_focused()
     }
 
     /// A plugin's own below-split input window has the keyboard.
     pub(crate) fn question_window_active(&self) -> bool {
         self.active_input == Some(InputKind::Question)
             && self.question.is_none()
-            && self.float_mgr.below_is_input()
+            && self.screen.floats.below_is_input()
     }
 
     /// The question that gets the next key. `None` when what
@@ -3807,7 +3772,7 @@ impl App {
             Some(question) => self
                 .form_has_keys()
                 .then_some(QuestionId::Asked(question.ask)),
-            None => self.float_mgr.focused_form().map(QuestionId::Window),
+            None => self.screen.floats.focused_form().map(QuestionId::Window),
         }
     }
 
@@ -3818,7 +3783,7 @@ impl App {
     /// A question never takes the keys from a popup the user is in: Esc or
     /// Enter meant for the popup would dismiss or answer it.
     fn waits_for_popup(&self, kind: InputKind) -> bool {
-        kind == InputKind::Question && self.float_mgr.popup_focused()
+        kind == InputKind::Question && self.screen.floats.popup_focused()
     }
 
     /// A question shows as soon as the focused popup closes.
@@ -3862,8 +3827,8 @@ impl App {
     /// promotion (the event loop drains it).
     pub(crate) fn promote_deferred_if_ready(&mut self) -> Dirty {
         self.reconcile_active();
-        if self.question_window_active() && !self.float_mgr.is_focused() {
-            self.float_mgr.focus_input_window();
+        if self.question_window_active() && !self.screen.floats.is_focused() {
+            self.screen.floats.focus_input_window();
         }
         if self.any_input_active() {
             return Dirty::NO;
@@ -3878,7 +3843,7 @@ impl App {
             })
         {
             // A queued window that already closed is stale: drop it.
-            if !is_ask && !self.float_mgr.below_is_input() {
+            if !is_ask && !self.screen.floats.below_is_input() {
                 self.input_queue.pop_front();
                 continue;
             }
@@ -3912,7 +3877,7 @@ impl App {
             InputKind::Question => {
                 self.question = d.question;
                 if self.question.is_none() {
-                    self.float_mgr.focus_input_window();
+                    self.screen.floats.focus_input_window();
                 }
                 self.transition_plan(PlanTrigger::InteractivePrompt);
                 self.ui_config.bell.ask
@@ -3966,7 +3931,7 @@ impl App {
         if self.question_active() {
             let question = self.question.take();
             if question.is_none() {
-                self.float_mgr.release_focus();
+                self.screen.floats.release_focus();
             }
             self.active_input = None;
             self.input_queue.push_back(InputDemand {
@@ -4003,7 +3968,7 @@ impl App {
 
     /// A below-split input window that is *not* the active surface (queued).
     pub(crate) fn below_input_hidden(&self) -> bool {
-        self.float_mgr.below_is_input() && !self.question_window_active()
+        self.screen.floats.below_is_input() && !self.question_window_active()
     }
 
     /// A manually deferred (Alt+M) input demand is waiting in the queue.
@@ -4013,16 +3978,6 @@ impl App {
 
     pub fn any_overlay_open(&self) -> bool {
         self.form_active() || self.overlays().any(|o| o.is_open())
-    }
-
-    /// Derived fresh every time rather than snapshotted on open: output can
-    /// land behind the modal, and a `!` shell command streams into a segment
-    /// that already existed without ever setting [`Status::Streaming`]. The
-    /// copy is cheaper than the match pass that follows it over the same bytes.
-    fn refresh_search_matches(&mut self) {
-        let chat = &mut self.chats[self.active_chat];
-        self.search_modal.update_matches(|| chat.search_texts());
-        sync_search_highlight(&self.search_modal, chat);
     }
 
     /// True when the agent is parked on user input. Drives the `needs_input`
@@ -4036,7 +3991,7 @@ impl App {
 
     /// True when a plugin window or list that an agent opened has the keys.
     pub(crate) fn plugin_window_awaited(&self) -> bool {
-        self.float_mgr.is_awaited() || (self.lua_picker.is_open() && self.lua_picker.awaited)
+        self.screen.floats.is_awaited() || (self.lua_picker.is_open() && self.lua_picker.awaited)
     }
 
     /// A modal overlay (e.g. the `/model` picker) is open. Neither the
@@ -4053,7 +4008,7 @@ impl App {
         self.close_model_picker();
         self.close_command_palette();
         self.file_completion.close();
-        let others: [&mut dyn Overlay; 2] = [&mut self.help_modal, &mut self.float_mgr];
+        let others: [&mut dyn Overlay; 2] = [&mut self.help_modal, &mut self.screen.floats];
         for overlay in others {
             overlay.close();
         }
@@ -4071,6 +4026,7 @@ impl App {
     /// snapshot that changes what shows repaints on its own.
     fn bar_cadence(&self) -> Cadence {
         let spans = self
+            .screen
             .pointer
             .drawn_bar_items()
             .flat_map(|(drawn, entry)| drawn.content(entry));
@@ -4108,7 +4064,7 @@ impl App {
             .toasts
             .get()
             .map_or(&[][..], |snapshot| &snapshot.entries[..]);
-        self.pointer.hits.toasts().filter_map(move |id| {
+        self.screen.pointer.hits.toasts().filter_map(move |id| {
             let mut own = entries.iter().map(Arc::as_ref);
             let mut shared = self.shared_toasts.entries();
             own.find(|entry| entry.id == id)
@@ -4122,7 +4078,7 @@ impl App {
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = Dirty::from(is_news)
             | mem::take(&mut self.pending_dirty)
-            | self.float_mgr.tick()
+            | self.screen.floats.tick()
             | self.lua_picker.tick()
             | self.tick_edge_scroll()
             | self.tick_error_expiry()
@@ -4218,12 +4174,13 @@ impl App {
     pub fn cadence(&self) -> Cadence {
         Cadence::any([
             Cadence::when(
-                self.pointer.is_middle_scrolling(),
+                self.screen.pointer.is_middle_scrolling(),
                 Cadence::after(MIDDLE_SCROLL_INTERVAL),
             ),
             Cadence::any(self.overlays().map(Overlay::cadence)),
             self.bar_cadence(),
-            self.pointer
+            self.screen
+                .pointer
                 .selection
                 .as_ref()
                 .map_or(Cadence::IDLE, SelectionState::cadence),
@@ -4288,8 +4245,8 @@ impl App {
             }
             return;
         }
-        if self.float_mgr.is_focused() {
-            self.float_mgr.handle_paste(text);
+        if self.screen.floats.is_focused() {
+            self.screen.floats.handle_paste(text);
             return;
         }
         if self.plan_approval_pending {
@@ -4305,11 +4262,11 @@ impl App {
         if self.lua_picker.handle_paste(text) {
             return;
         }
-        if self.float_mgr.handle_paste(text) {
+        if self.screen.floats.handle_paste(text) {
             return;
         }
-        if self.search_modal.handle_paste(text) {
-            self.refresh_search_matches();
+        let panel = self.chats[self.active_chat].panel_mut();
+        if self.screen.paste_into_search(text, panel) {
             return;
         }
         for id in PickerId::PASTE_ORDER {
@@ -4426,10 +4383,4 @@ fn say_in(chat: &mut Chat, text: &str) {
 
 fn is_streaming_stop_key(key: KeyEvent) -> bool {
     key::QUIT.matches(key) || key.code == KeyCode::Esc
-}
-
-fn sync_search_highlight(modal: &SearchModal, chat: &mut Chat) {
-    if let Some(row) = modal.current_row() {
-        chat.scroll_to_row(row);
-    }
 }

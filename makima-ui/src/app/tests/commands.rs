@@ -148,7 +148,7 @@ fn completion_notice_navigates_to_child(
     if delivery_preview {
         assert!(notice.text.contains(IMAGE_PATH_PASTE));
     }
-    let area = app.pointer.conversation_area();
+    let area = app.screen.pointer.conversation_area();
     let row = (area.y..area.bottom())
         .find(|&row| {
             app.chats[0]
@@ -221,7 +221,7 @@ fn completion_notice_navigates_to_child(
     }
     if drag {
         assert!(matches!(
-            app.pointer.selection,
+            app.screen.pointer.selection,
             Some(SelectionState::PendingCopy { .. })
         ));
     }
@@ -328,7 +328,13 @@ fn recalled_command_keeps_palette_closed(event: fn(&mut App)) {
 
 fn click_end_of_input(app: &mut App) {
     render_app(app, 80, 24);
-    let area = app.pointer.zones.find(SelectionZone::Input).unwrap().area;
+    let area = app
+        .screen
+        .pointer
+        .zones
+        .find(SelectionZone::Input)
+        .unwrap()
+        .area;
     for kind in [
         MouseEventKind::Down(MouseButton::Left),
         MouseEventKind::Up(MouseButton::Left),

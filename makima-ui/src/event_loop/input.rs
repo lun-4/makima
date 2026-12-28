@@ -18,7 +18,7 @@ pub(super) const ENTER_PAUSE: Duration = Duration::from_millis(500);
 
 pub(super) fn assign_session_focus(outgoing: &mut App, focused: &mut usize, next: usize) {
     if *focused != next {
-        let dirty = outgoing.pointer.cancel_middle();
+        let dirty = outgoing.screen.pointer.cancel_middle();
         outgoing.pending_dirty |= dirty;
         outgoing.hide_splash();
         *focused = next;
@@ -30,7 +30,7 @@ pub(super) fn prepare_terminal_handoff<'a>(
     terminal_focused: &mut bool,
 ) {
     for app in apps {
-        let dirty = app.pointer.cancel_middle();
+        let dirty = app.screen.pointer.cancel_middle();
         app.pending_dirty |= dirty;
     }
     *terminal_focused = false;
@@ -66,11 +66,11 @@ pub(super) fn terminal_input_proves_focus(_event: &Event) -> bool {
 
 pub(super) fn route_terminal_lifecycle(app: &mut App, event: &Event) {
     if matches!(event, Event::FocusLost | Event::Resize(..)) {
-        let dirty = app.pointer.cancel_middle();
+        let dirty = app.screen.pointer.cancel_middle();
         app.pending_dirty |= dirty;
     }
     if matches!(event, Event::FocusLost) {
-        let dirty = app.pointer.forget();
+        let dirty = app.screen.pointer.forget();
         app.pending_dirty |= dirty;
     }
 }

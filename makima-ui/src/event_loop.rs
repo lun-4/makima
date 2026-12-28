@@ -647,7 +647,7 @@ impl<'t> EventLoop<'t> {
         for (id, epoch) in toast_timers.tick(
             Instant::now(),
             app.shown_toasts(),
-            app.pointer.hovered_toast(),
+            app.screen.pointer.hovered_toast(),
         ) {
             app.toast_event(id, ToastEvent::Expired { epoch });
         }

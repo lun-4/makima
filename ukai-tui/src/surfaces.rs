@@ -130,7 +130,6 @@ pub(super) enum News {
 }
 
 pub(super) struct Surfaces {
-    pub(super) floats: FloatManager,
     windows: BTreeMap<u64, Window>,
     /// The one that was opened last is on top.
     pub(super) pickers: Vec<PluginPicker>,
@@ -146,7 +145,6 @@ pub(super) struct Surfaces {
 impl Surfaces {
     pub(super) fn new() -> Self {
         Self {
-            floats: FloatManager::new(),
             windows: BTreeMap::new(),
             pickers: Vec::new(),
             closed: None,
@@ -158,8 +156,8 @@ impl Surfaces {
         }
     }
 
-    pub(super) fn show(&mut self, surface: &Surface) -> Option<News> {
-        match self.take(surface) {
+    pub(super) fn show(&mut self, surface: &Surface, floats: &mut FloatManager) -> Option<News> {
+        match self.take(surface, floats) {
             Ok(news) => news,
             Err(error) => {
                 tracing::warn!(name = surface.name, %error, "a surface cannot be read");
@@ -168,14 +166,18 @@ impl Surfaces {
         }
     }
 
-    fn take(&mut self, Surface { name, id, state }: &Surface) -> serde_json::Result<Option<News>> {
+    fn take(
+        &mut self,
+        Surface { name, id, state }: &Surface,
+        floats: &mut FloatManager,
+    ) -> serde_json::Result<Option<News>> {
         let state = state.as_ref().map(|state| state.text());
         match (name.as_str(), state) {
-            (WINDOW, Some(state)) => self.window(*id, state)?,
+            (WINDOW, Some(state)) => self.window(*id, state, floats)?,
             (WINDOW, None) => {
                 if let Some(window) = self.windows.remove(id) {
                     let _ = window.commands.send(WinCommand::Close);
-                    let _ = self.floats.tick();
+                    let _ = floats.tick();
                 }
             }
             (PICKER, Some(state)) => {
@@ -235,7 +237,12 @@ impl Surfaces {
         Ok(None)
     }
 
-    fn window(&mut self, id: u64, state: &str) -> serde_json::Result<()> {
+    fn window(
+        &mut self,
+        id: u64,
+        state: &str,
+        floats: &mut FloatManager,
+    ) -> serde_json::Result<()> {
         let as_json::Window {
             config,
             patch,
@@ -258,8 +265,7 @@ impl Surfaces {
             shown.set_lines(lines);
             let (tell, events) = flume::bounded(QUEUED_EVENTS);
             let (commands, told_to) = flume::unbounded();
-            self.floats
-                .open(Arc::clone(&shown), config, has_focus, tell, told_to);
+            floats.open(Arc::clone(&shown), config, has_focus, tell, told_to);
             let window = Window {
                 lines: shown,
                 commands,
@@ -277,7 +283,7 @@ impl Surfaces {
                 let _ = window.commands.send(WinCommand::SetCursor(line));
             }
         }
-        let _ = self.floats.tick();
+        let _ = floats.tick();
         Ok(())
     }
 
@@ -381,16 +387,16 @@ mod tests {
 
     #[test]
     fn a_window_takes_keys_until_it_is_gone() {
-        let mut surfaces = Surfaces::new();
+        let (mut surfaces, mut floats) = (Surfaces::new(), FloatManager::new());
         assert!(
             surfaces
-                .show(&surface(WINDOW, Some(window("One"))))
+                .show(&surface(WINDOW, Some(window("One"))), &mut floats)
                 .is_none()
         );
-        surfaces.show(&surface(WINDOW, Some(window("Other"))));
+        surfaces.show(&surface(WINDOW, Some(window("Other"))), &mut floats);
         assert_eq!(surfaces.windows.len(), 1);
         let key = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
-        assert!(surfaces.floats.handle_key(key));
+        assert!(floats.handle_key(key));
         let expected = touch(
             WINDOW,
             ID,
@@ -408,8 +414,8 @@ mod tests {
             acts.iter().map(event).collect::<Vec<_>>(),
             [event(&expected)]
         );
-        surfaces.show(&surface(WINDOW, None));
-        assert!(!surfaces.floats.is_open() && !surfaces.floats.handle_key(key));
+        surfaces.show(&surface(WINDOW, None), &mut floats);
+        assert!(!floats.is_open() && !floats.handle_key(key));
     }
 
     /// A plugin puts the cursor on both ends of what it wants in sight, and hears where the user
@@ -420,44 +426,45 @@ mod tests {
         let mut long = window("Long");
         let row = json!({ "spans": [{ "text": "row" }] });
         long["buffer"]["lines"] = json!(vec![row; ROWS]);
-        let mut surfaces = Surfaces::new();
+        let (mut surfaces, mut floats) = (Surfaces::new(), FloatManager::new());
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
         let mut moves = 0;
-        let mut show = |surfaces: &mut Surfaces, [before, now]: [usize; 2]| {
-            long["cursor_before"] = json!(before);
-            long["cursor"] = json!(now);
-            moves += 1;
-            long["moves"] = json!(moves);
-            surfaces.show(&surface(WINDOW, Some(long.clone())));
-            terminal
-                .draw(|frame| {
-                    surfaces.floats.view(frame, frame.area());
-                })
-                .unwrap();
-            surfaces.floats.scroll_line(FLOAT)
-        };
+        let mut show =
+            |surfaces: &mut Surfaces, floats: &mut FloatManager, [before, now]: [usize; 2]| {
+                long["cursor_before"] = json!(before);
+                long["cursor"] = json!(now);
+                moves += 1;
+                long["moves"] = json!(moves);
+                surfaces.show(&surface(WINDOW, Some(long.clone())), floats);
+                terminal
+                    .draw(|frame| {
+                        floats.view(frame, frame.area());
+                    })
+                    .unwrap();
+                floats.scroll_line(FLOAT)
+            };
         // It is not known how high the window is before it was drawn.
-        show(&mut surfaces, [0, 0]);
-        assert_eq!(show(&mut surfaces, [16, 19]), Some(16));
-        assert_eq!(show(&mut surfaces, [15, 18]), Some(15));
+        show(&mut surfaces, &mut floats, [0, 0]);
+        assert_eq!(show(&mut surfaces, &mut floats, [16, 19]), Some(16));
+        assert_eq!(show(&mut surfaces, &mut floats, [15, 18]), Some(15));
         surfaces.window_events();
 
-        surfaces.floats.scroll_window(FLOAT, 5);
+        floats.scroll_window(FLOAT, 5);
         let acts = surfaces.window_events();
         let [SessionAction::Surface { event, .. }] = acts.as_slice() else {
             panic!("{acts:?}");
         };
         let event: Value = serde_json::from_str(event.text()).unwrap();
         assert_eq!(event, json!({ "type": "scroll", "top": 11 }));
-        assert_eq!(show(&mut surfaces, [12, 15]), Some(12));
+        assert_eq!(show(&mut surfaces, &mut floats, [12, 15]), Some(12));
     }
 
     #[test]
     fn a_picker_tells_where_the_user_is_and_what_was_chosen() {
-        let mut surfaces = Surfaces::new();
+        let (mut surfaces, mut floats) = (Surfaces::new(), FloatManager::new());
         let items = json!([{ "label": "alpha" }, { "label": "beta" }]);
         let state = json!({ "picker": ID, "items": items });
-        surfaces.show(&surface(PICKER, Some(state)));
+        surfaces.show(&surface(PICKER, Some(state)), &mut floats);
         let picker = &mut surfaces.pickers[0];
         let mut press = |code| picker.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         let told = |event: Value| Some(touch(PICKER, ID, &event));
@@ -476,7 +483,7 @@ mod tests {
     fn a_held_key_deletes_one_row() {
         const FIRST_REPEAT: Duration = Duration::from_millis(500);
         const REPEAT: Duration = Duration::from_millis(30);
-        let mut surfaces = Surfaces::new();
+        let (mut surfaces, mut floats) = (Surfaces::new(), FloatManager::new());
         let state = json!({ "picker": ID, "items": [{ "label": "alpha" }, { "label": "beta" }] });
         let key = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
         let mut now = Instant::now();
@@ -484,11 +491,11 @@ mod tests {
         for gap in [Duration::ZERO, FIRST_REPEAT, REPEAT, REPEAT, REPEAT] {
             now += gap;
             if surfaces.pickers.is_empty() {
-                surfaces.show(&surface(PICKER, Some(state.clone())));
+                surfaces.show(&surface(PICKER, Some(state.clone())), &mut floats);
             }
             if surfaces.pickers[0].handle_key_at(key, now).is_some() {
                 deleted += 1;
-                surfaces.show(&surface(PICKER, None));
+                surfaces.show(&surface(PICKER, None), &mut floats);
             }
         }
         assert_eq!(deleted, 1);
@@ -496,11 +503,18 @@ mod tests {
 
     #[test]
     fn what_cannot_be_read_is_left_out() {
-        let mut surfaces = Surfaces::new();
+        let (mut surfaces, mut floats) = (Surfaces::new(), FloatManager::new());
         for name in [WINDOW, PICKER, MENU, EDITOR, VIEW, BARS, TOASTS] {
             let state = Some(json!({ "from": "the future" }));
-            assert!(surfaces.show(&surface(name, state)).is_none(), "{name}");
+            assert!(
+                surfaces.show(&surface(name, state), &mut floats).is_none(),
+                "{name}"
+            );
         }
-        assert!(surfaces.show(&surface("new", Some(json!(1)))).is_none());
+        assert!(
+            surfaces
+                .show(&surface("new", Some(json!(1))), &mut floats)
+                .is_none()
+        );
     }
 }

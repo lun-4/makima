@@ -329,6 +329,7 @@ fn targets(
     for y in 0..buffer.area.height {
         for x in 0..buffer.area.width {
             let Some(target) = app
+                .screen
                 .pointer
                 .hits
                 .target_at(Position::new(x, y))
@@ -402,6 +403,7 @@ type Shown = Vec<(String, String)>;
 fn shown_items(app: &mut App, width: u16, height: u16) -> (Shown, Shown) {
     let buffer = draw_sized(app, width, height);
     let mut placed: Vec<(Rect, String, String)> = app
+        .screen
         .pointer
         .drawn_bar_items()
         .map(|(drawn, entry)| (drawn.rect, item_name(entry), covered(&buffer, drawn.rect)))
@@ -444,7 +446,8 @@ fn agent_items(host: &PluginHost, plugin: &str, agent: AgentId) -> BTreeSet<Stri
 
 /// The names of the items scoped to {agent} that the last frame placed.
 fn placed_agent_items(app: &App, agent: AgentId) -> BTreeSet<String> {
-    app.pointer
+    app.screen
+        .pointer
         .drawn_bar_items()
         .filter(|(_, entry)| entry.item.scope == BarScope::Agent(agent))
         .map(|(_, entry)| item_name(entry))

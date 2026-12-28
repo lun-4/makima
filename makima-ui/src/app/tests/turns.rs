@@ -43,7 +43,7 @@ fn mailbox_wake_starts_without_an_empty_user_bubble() {
 
     assert_eq!(app.run_id, RUN_ID);
     assert_eq!(app.status, Status::Streaming);
-    assert!(app.main_chat().search_texts().is_empty());
+    assert!(app.main_chat().panel_mut().search_texts().is_empty());
 }
 
 #[test_case(with_text as fn(&mut App)  ; "clears_text")]
@@ -841,7 +841,7 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
     }
 
     assert!(
-        app.search_modal.current_row().is_some(),
+        app.screen.search.current_row().is_some(),
         "search must see output that landed in a segment opened before it"
     );
 }
@@ -869,7 +869,7 @@ fn search_reaches_output_that_lands_while_the_modal_is_open(status: Status) {
     }
 
     assert!(
-        app.search_modal.current_row().is_some(),
+        app.screen.search.current_row().is_some(),
         "search must see the message that arrived after the modal opened"
     );
 }

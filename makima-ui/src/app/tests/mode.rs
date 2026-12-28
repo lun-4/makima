@@ -154,12 +154,12 @@ fn permission_menu_sets_explicit_value(current: bool, enabled: bool) {
     assert_eq!(session_view(&app).yolo, current);
     assert!(app.run_builtin(BuiltinAction::PermissionMenu).is_empty());
     assert_eq!(app.is_yolo(), current);
-    assert!(app.menu.is_open());
+    assert!(app.screen.menu.is_open());
     let actions = click_target(&mut app, ClickTarget::MenuRow(u16::from(enabled)));
     assert!(matches!(actions.as_slice(), [Action::SetYolo(Some(set))] if *set == enabled));
     permissions(&app).set_yolo(enabled);
     assert_eq!(session_view(&app).yolo, enabled);
-    assert!(!app.menu.is_open());
+    assert!(!app.screen.menu.is_open());
 }
 
 #[test]
@@ -191,9 +191,9 @@ fn model_footer_enter_does_not_answer_active_permission_confirmation() {
     let target = ClickTarget::KeyHint(key(KeyCode::Enter));
     let (x, y) = hit_center(&app, target);
     let pos = ratatui::layout::Position::new(x, y);
-    assert_eq!(app.pointer.hits.target_at(pos), Some(target));
+    assert_eq!(app.screen.pointer.hits.target_at(pos), Some(target));
     assert_eq!(
-        app.pointer.hits.surface_at(pos),
+        app.screen.pointer.hits.surface_at(pos),
         Some(Surface::Picker(PickerId::Model))
     );
     assert!(

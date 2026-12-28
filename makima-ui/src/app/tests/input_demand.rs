@@ -266,7 +266,7 @@ fn question_float_deferred_then_promoted() {
     let (active, event_rx, _cmd_tx) = open_question_win(&mut app, true);
     assert!(!active, "queued while busy");
     assert!(
-        !app.float_mgr.is_focused(),
+        !app.screen.floats.is_focused(),
         "a deferred question float takes no focus"
     );
     assert_eq!(app.input_queue.len(), 1);
@@ -281,7 +281,7 @@ fn question_float_deferred_then_promoted() {
     stop_typing(&mut app);
     let _ = app.tick();
     assert!(
-        app.float_mgr.is_focused(),
+        app.screen.floats.is_focused(),
         "focus_input_window ran on promotion"
     );
     assert!(app.question_active());
@@ -352,7 +352,7 @@ fn question_drawn_on_top_when_active() {
     let config = below_input_config(8);
     let (event_tx, _event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
+    app.screen.floats.open(buf, config, true, event_tx, cmd_rx);
     app.active_input = Some(InputKind::Question);
     assert!(app.question_active());
 
@@ -373,7 +373,7 @@ fn question_drawn_on_top_when_active() {
         "Alt+M defer hint is shown on the active question float"
     );
 
-    app.float_mgr.close_all();
+    app.screen.floats.close_all();
     app.active_input = None;
     let picker_rows = rendered_area(&mut app);
     let picker_below: String =
@@ -454,7 +454,10 @@ fn active_surface_survives_typing_ticks() {
         app.question_active(),
         "active surface is not re-deferred by typing ticks"
     );
-    assert!(app.float_mgr.is_focused(), "focus retained across ticks");
+    assert!(
+        app.screen.floats.is_focused(),
+        "focus retained across ticks"
+    );
     assert!(
         app.input_queue.is_empty(),
         "active surface is not re-queued"
@@ -492,16 +495,19 @@ fn non_input_window_not_deferred() {
 
     let below = open_non_input(makima_lua::Split::Below, true);
     assert!(
-        below.float_mgr.is_focused(),
+        below.screen.floats.is_focused(),
         "tool-output below split keeps focus"
     );
     let panel = open_non_input(makima_lua::Split::Panel, false);
     assert!(
-        !panel.float_mgr.is_focused(),
+        !panel.screen.floats.is_focused(),
         "panel with focus=false stays unfocused"
     );
     let popup = open_non_input(makima_lua::Split::None, true);
-    assert!(popup.float_mgr.is_focused(), "centered popup keeps focus");
+    assert!(
+        popup.screen.floats.is_focused(),
+        "centered popup keeps focus"
+    );
 }
 
 #[test]
@@ -517,7 +523,7 @@ fn second_demand_enqueues_not_zombie() {
     assert!(!app.permission_active());
     assert!(!app.question_active());
     assert!(
-        !app.float_mgr.is_focused(),
+        !app.screen.floats.is_focused(),
         "queued question float is not focused"
     );
     assert!(!app.permission_prompt.is_open());
@@ -557,6 +563,7 @@ fn queued_permission_no_overlay_side_effects() {
     assert!(input.height > 0, "input box present");
     let _ = rendered(&mut app);
     let zone = app
+        .screen
         .pointer
         .zones
         .zone_at(input.y + 1, input.x + 1)
@@ -628,11 +635,14 @@ fn alt_m_defers_active_question_until_submit() {
     let (active, _event_rx, _cmd_tx) = open_question_win(&mut app, true);
     assert!(active, "idle question activates immediately");
     assert!(app.question_active());
-    assert!(app.float_mgr.is_focused());
+    assert!(app.screen.floats.is_focused());
 
     app.update(Msg::Key(alt_m()));
     assert!(!app.question_active(), "Alt+M defers the question float");
-    assert!(!app.float_mgr.is_focused(), "float releases focus on defer");
+    assert!(
+        !app.screen.floats.is_focused(),
+        "float releases focus on defer"
+    );
     assert_eq!(app.input_queue.len(), 1);
     assert!(app.input_queue[0].hold_until_submit);
 
@@ -640,7 +650,7 @@ fn alt_m_defers_active_question_until_submit() {
     stop_typing(&mut app);
     let _ = app.tick();
     assert!(!app.question_active(), "hold ignores the idle timer");
-    assert!(!app.float_mgr.is_focused(), "float stays unfocused");
+    assert!(!app.screen.floats.is_focused(), "float stays unfocused");
     assert_eq!(app.input_queue.len(), 1);
 
     let _ = app.handle_submit(Submission::empty());
@@ -648,7 +658,7 @@ fn alt_m_defers_active_question_until_submit() {
     assert!(app.input_queue.is_empty());
     assert!(app.question_active(), "float re-promotes after submit");
     assert!(
-        app.float_mgr.is_focused(),
+        app.screen.floats.is_focused(),
         "focus restored on question promotion"
     );
 }
@@ -677,7 +687,7 @@ fn closing_a_popup_never_focuses_a_held_question() {
     assert!(active);
     app.update(Msg::Key(alt_m()));
     let (_popup_events, popup) = open_popup(&mut app);
-    assert!(app.float_mgr.is_focused());
+    assert!(app.screen.floats.is_focused());
 
     popup.send(makima_lua::WinCommand::Close).unwrap();
     let _ = app.tick();

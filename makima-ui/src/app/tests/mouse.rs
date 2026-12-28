@@ -138,6 +138,7 @@ fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     let initial = app.scroll_line(owner);
     let rect = app
+        .screen
         .pointer
         .hits
         .rect_of(ClickTarget::Scrollbar(owner))
@@ -152,7 +153,7 @@ fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
         thumb_y,
     );
     assert_eq!(app.scroll_line(owner), initial);
-    assert!(app.pointer.drag.is_some());
+    assert!(app.screen.pointer.drag.is_some());
     scrollbar_mouse_frame(
         &mut app,
         MouseEventKind::Drag(MouseButton::Left),
@@ -167,7 +168,7 @@ fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
         thumb_y,
     );
     assert_eq!(app.scroll_line(owner), initial);
-    assert!(app.pointer.drag.is_none());
+    assert!(app.screen.pointer.drag.is_none());
 
     app.scroll_owner_to(owner, 0);
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
@@ -184,17 +185,17 @@ fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
         rect.bottom() - 1,
     );
     assert_eq!(app.scroll_line(owner), bottom);
-    assert!(app.pointer.drag.is_some());
+    assert!(app.screen.pointer.drag.is_some());
     scrollbar_mouse_frame(&mut app, MouseEventKind::Up(MouseButton::Left), 0, 0);
     assert_eq!(app.scroll_line(owner), 0);
-    assert!(app.pointer.drag.is_none());
+    assert!(app.screen.pointer.drag.is_none());
     assert_eq!(scrollbar_selection(&app), selection);
 
     if matches!(fixture, ScrollbarFixture::Split | ScrollbarFixture::Float) {
         let rows = rendered_area(&mut app);
         assert!(rows.iter().any(|row| row.contains(PINNED_TOP)));
         assert!(rows.iter().any(|row| row.contains(PINNED_BOTTOM)));
-        assert!(!app.float_mgr.is_focused());
+        assert!(!app.screen.floats.is_focused());
     }
     if matches!(fixture, ScrollbarFixture::Model) {
         assert!(matches!(
@@ -223,6 +224,7 @@ fn scrollbar_track_jumps_and_release_uses_final_coordinates(fixture: ScrollbarFi
     app.scroll_owner_to(owner, 0);
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     let rect = app
+        .screen
         .pointer
         .hits
         .rect_of(ClickTarget::Scrollbar(owner))
@@ -248,7 +250,7 @@ fn scrollbar_track_jumps_and_release_uses_final_coordinates(fixture: ScrollbarFi
         RENDER_AREA.height - 1,
     );
     assert_eq!(app.scroll_line(owner), bottom);
-    assert!(app.pointer.drag.is_none());
+    assert!(app.screen.pointer.drag.is_none());
     assert_eq!(scrollbar_selection(&app), selection);
 }
 
@@ -260,6 +262,7 @@ fn scrollbar_render_invalidates_stale_drag(change: u8) {
     app.scroll_owner_to(owner, 0);
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     let rect = app
+        .screen
         .pointer
         .hits
         .rect_of(ClickTarget::Scrollbar(owner))
@@ -270,7 +273,7 @@ fn scrollbar_render_invalidates_stale_drag(change: u8) {
         rect.x,
         rect.y,
     );
-    assert!(app.pointer.drag.is_some());
+    assert!(app.screen.pointer.drag.is_some());
     match change {
         0 => render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height + 8),
         1 => {
@@ -282,11 +285,11 @@ fn scrollbar_render_invalidates_stale_drag(change: u8) {
             render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
         }
     }
-    assert!(app.pointer.drag.is_none());
+    assert!(app.screen.pointer.drag.is_none());
     let offset = app.scroll_line(owner);
     let height = RENDER_AREA.height + if change == 0 { 8 } else { 0 };
     if change == 1 {
-        let (_, help) = app.pointer.hits.modal().unwrap();
+        let (_, help) = app.screen.pointer.hits.modal().unwrap();
         assert!(!help.contains(ratatui::layout::Position::new(rect.x, rect.bottom())));
     }
     assert!(
@@ -308,11 +311,11 @@ fn scrollbar_render_invalidates_stale_drag(change: u8) {
     );
     render_app(&mut app, RENDER_AREA.width, height);
     assert_eq!(app.scroll_line(owner), offset);
-    assert!(app.pointer.selection.is_none());
+    assert!(app.screen.pointer.selection.is_none());
     if change == 1 {
         assert!(app.help_modal.is_open());
         assert_eq!(
-            app.pointer.hits.modal().map(|(surface, _)| surface),
+            app.screen.pointer.hits.modal().map(|(surface, _)| surface),
             Some(Surface::Help)
         );
     }
@@ -333,7 +336,11 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
                 picker: PickerId::Model,
                 index,
             };
-            app.pointer.hits.rect_of(target).map(|rect| (target, rect))
+            app.screen
+                .pointer
+                .hits
+                .rect_of(target)
+                .map(|rect| (target, rect))
         })
         .collect();
     match surface {
@@ -348,7 +355,8 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
             let buf = Arc::new(makima_agent::SharedBuf::new());
             let (event_tx, _event_rx) = flume::bounded(8);
             let (_cmd_tx, cmd_rx) = flume::bounded(8);
-            app.float_mgr
+            app.screen
+                .floats
                 .open(buf, below_input_config(16), true, event_tx, cmd_rx);
             app.active_input = Some(InputKind::Question);
         }
@@ -361,6 +369,7 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
         _ => Surface::Help,
     };
     let upper_rect = app
+        .screen
         .pointer
         .hits
         .rect_of(ClickTarget::Surface(upper))
@@ -374,15 +383,16 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
         })
         .find(|&(_, pos)| {
             upper_rect.contains(pos)
-                && (app.pointer.hits.target_at(pos) == Some(ClickTarget::Surface(upper))
+                && (app.screen.pointer.hits.target_at(pos) == Some(ClickTarget::Surface(upper))
                     || (surface == 1
-                        && app.pointer.hits.target_at(pos) == Some(ClickTarget::WindowContent(0))))
+                        && app.screen.pointer.hits.target_at(pos)
+                            == Some(ClickTarget::WindowContent(0))))
         })
         .expect("upper surface has an opaque blank area over a picker row");
     let picker_offset = app.scroll_line(ScrollOwner::Picker(PickerId::Model));
     let chat_offset = app.chats[0].scroll_top();
-    assert_eq!(app.pointer.hits.surface_at(pos), Some(upper));
-    assert_ne!(app.pointer.hits.target_at(pos), Some(covered));
+    assert_eq!(app.screen.pointer.hits.surface_at(pos), Some(upper));
+    assert_ne!(app.screen.pointer.hits.target_at(pos), Some(covered));
     assert!(
         app.update(mouse_event(
             MouseEventKind::Down(MouseButton::Left),
@@ -447,7 +457,7 @@ fn wheel_scrolls_exposed_transcript_without_changing_modal(surface: u8) {
             let buf = Arc::new(makima_agent::SharedBuf::new());
             let (event_tx, _event_rx) = flume::bounded(8);
             let (_cmd_tx, cmd_rx) = flume::bounded(8);
-            app.float_mgr.open(
+            app.screen.floats.open(
                 buf,
                 makima_lua::FloatConfig {
                     width: makima_lua::Dimension::Abs(40),
@@ -461,9 +471,10 @@ fn wheel_scrolls_exposed_transcript_without_changing_modal(surface: u8) {
         }
     }
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
-    let modal = app.pointer.hits.modal();
+    let modal = app.screen.pointer.hits.modal();
     assert!(modal.is_some());
     let area = app
+        .screen
         .pointer
         .zones
         .find(SelectionZone::Messages)
@@ -471,7 +482,7 @@ fn wheel_scrolls_exposed_transcript_without_changing_modal(surface: u8) {
         .area;
     let pos = (area.y..area.bottom())
         .flat_map(|y| (area.x..area.right()).map(move |x| ratatui::layout::Position::new(x, y)))
-        .find(|&pos| app.pointer.hits.scroll_surface_at(pos).is_none())
+        .find(|&pos| app.screen.pointer.hits.scroll_surface_at(pos).is_none())
         .unwrap();
     let before = app.chats[0].scroll_top();
     assert!(before > 0);
@@ -485,9 +496,9 @@ fn wheel_scrolls_exposed_transcript_without_changing_modal(surface: u8) {
     );
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     assert!(app.chats[0].scroll_top() < before);
-    assert_eq!(app.pointer.hits.modal(), modal);
+    assert_eq!(app.screen.pointer.hits.modal(), modal);
     assert_eq!(app.active_chat, 0);
-    assert!(app.pointer.selection.is_none());
+    assert!(app.screen.pointer.selection.is_none());
 }
 
 #[test_case(ScrollbarFixture::Model; "lower_picker")]
@@ -498,7 +509,7 @@ fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: Scrollb
     app.scroll_owner_to(owner, 0);
     let (event_tx, _event_rx) = flume::bounded(8);
     let (_cmd_tx, cmd_rx) = flume::bounded(8);
-    app.float_mgr.open(
+    app.screen.floats.open(
         Arc::new(makima_agent::SharedBuf::new()),
         makima_lua::FloatConfig {
             kind: Some(makima_lua::WindowKind::Dialog),
@@ -509,15 +520,21 @@ fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: Scrollb
         cmd_rx,
     );
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
-    let dialog = app.pointer.hits.modal().unwrap();
+    let dialog = app.screen.pointer.hits.modal().unwrap();
     let Surface::Float(dialog_id) = dialog.0 else {
         panic!("the dialog is in front, not {:?}", dialog.0);
     };
     let pos = if owner == ScrollOwner::Input {
-        let area = app.pointer.zones.find(SelectionZone::Input).unwrap().area;
+        let area = app
+            .screen
+            .pointer
+            .zones
+            .find(SelectionZone::Input)
+            .unwrap()
+            .area;
         (area.y..area.bottom())
             .flat_map(|y| (area.x..area.right()).map(move |x| ratatui::layout::Position::new(x, y)))
-            .find(|&pos| app.pointer.hits.scroll_surface_at(pos).is_none())
+            .find(|&pos| app.screen.pointer.hits.scroll_surface_at(pos).is_none())
     } else {
         let lower = match owner {
             ScrollOwner::Picker(picker) => Surface::Picker(picker),
@@ -526,13 +543,13 @@ fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: Scrollb
         };
         (0..RENDER_AREA.height)
             .flat_map(|y| (0..RENDER_AREA.width).map(move |x| ratatui::layout::Position::new(x, y)))
-            .find(|&pos| app.pointer.hits.scroll_surface_at(pos) == Some(lower))
+            .find(|&pos| app.screen.pointer.hits.scroll_surface_at(pos) == Some(lower))
     }
     .expect("lower surface remains exposed around the dialog");
     let dialog_offset = app.scroll_line(ScrollOwner::Float(dialog_id));
     let before = app.scroll_line(owner);
     let selection = scrollbar_selection(&app);
-    assert!(app.pointer.hits.target_at(pos).is_none());
+    assert!(app.screen.pointer.hits.target_at(pos).is_none());
     assert!(
         app.update(Msg::Scroll {
             column: pos.x,
@@ -547,7 +564,7 @@ fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: Scrollb
         app.scroll_line(ScrollOwner::Float(dialog_id)),
         dialog_offset
     );
-    assert_eq!(app.pointer.hits.modal(), Some(dialog));
+    assert_eq!(app.screen.pointer.hits.modal(), Some(dialog));
     assert_eq!(scrollbar_selection(&app), selection);
 }
 
@@ -557,7 +574,7 @@ fn rendered_outside_click_dismisses_only_upper_modal() {
     app.help_modal.toggle();
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     assert_eq!(
-        app.pointer.hits.modal().map(|(surface, _)| surface),
+        app.screen.pointer.hits.modal().map(|(surface, _)| surface),
         Some(Surface::Help)
     );
     assert!(
@@ -573,10 +590,10 @@ fn rendered_outside_click_dismisses_only_upper_modal() {
     assert!(!app.help_modal.is_open());
     assert!(app.model_picker.is_open());
     assert_eq!(
-        app.pointer.hits.modal().map(|(surface, _)| surface),
+        app.screen.pointer.hits.modal().map(|(surface, _)| surface),
         Some(Surface::Picker(PickerId::Model))
     );
-    assert!(app.pointer.selection.is_none());
+    assert!(app.screen.pointer.selection.is_none());
 }
 
 #[test]
@@ -610,9 +627,9 @@ fn outside_click_closes_only_a_window_that_asks_for_it(asks: bool) {
     };
     app.handle_open_win(buf, config, true, event_tx, cmd_rx);
     render_app(&mut app, 100, 40);
-    let inside = app.pointer.hits.modal().unwrap().1;
+    let inside = app.screen.pointer.hits.modal().unwrap().1;
     for (column, row) in [(inside.x + 1, inside.y + 1), (0, 0)] {
-        assert!(app.float_mgr.is_focused());
+        assert!(app.screen.floats.is_focused());
         app.update(mouse_event(
             MouseEventKind::Down(MouseButton::Left),
             column,
@@ -624,7 +641,7 @@ fn outside_click_closes_only_a_window_that_asks_for_it(asks: bool) {
             row,
         ));
     }
-    assert_eq!(app.float_mgr.is_focused(), !asks);
+    assert_eq!(app.screen.floats.is_focused(), !asks);
     let closed = events
         .drain()
         .any(|event| matches!(event, makima_lua::WinEvent::Close));
@@ -756,7 +773,7 @@ fn mouse_drag_updates_selection() {
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 5));
     app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 20, 10));
 
-    let state = app.pointer.selection.as_ref().unwrap();
+    let state = app.screen.pointer.selection.as_ref().unwrap();
     let (_, end) = state.sel().normalized();
     assert_eq!(end.row, 10);
     assert_eq!(end.col, 20);
@@ -775,12 +792,17 @@ fn mouse_drag_clamps_to_area() {
         50,
     ));
 
-    let state = app.pointer.selection.as_ref().unwrap();
+    let state = app.screen.pointer.selection.as_ref().unwrap();
     let (_, end) = state.sel().normalized();
     assert_eq!(end.col, 79);
     assert_eq!(end.row, 19, "clamped to area bottom");
     assert!(
-        app.pointer.selection.as_ref().unwrap().is_edge_scrolling(),
+        app.screen
+            .pointer
+            .selection
+            .as_ref()
+            .unwrap()
+            .is_edge_scrolling(),
         "outside area triggers edge scroll"
     );
 }
@@ -804,7 +826,7 @@ fn edge_scroll_direction(zone: Rect, down: (u16, u16), drag: (u16, u16), expecte
         drag.1,
     ));
 
-    let state = app.pointer.selection.as_ref().unwrap();
+    let state = app.screen.pointer.selection.as_ref().unwrap();
     let edge_dir = match state {
         SelectionState::Dragging { edge_scroll, .. } => edge_scroll.as_ref().map(|es| es.dir),
         _ => None,
@@ -820,10 +842,17 @@ fn mouse_up_clears_edge_scroll() {
 
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 10, 10));
     app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, 1));
-    assert!(app.pointer.selection.as_ref().unwrap().is_edge_scrolling());
+    assert!(
+        app.screen
+            .pointer
+            .selection
+            .as_ref()
+            .unwrap()
+            .is_edge_scrolling()
+    );
 
     app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 10, 1));
-    let state = app.pointer.selection.as_ref().unwrap();
+    let state = app.screen.pointer.selection.as_ref().unwrap();
     assert!(state.is_pending_copy());
 }
 
@@ -852,15 +881,15 @@ fn middle_scroll_activation_targets(zone: SelectionZone, expected: bool) {
     let mut app = app_without_splash();
     set_zone(&mut app, zone, MIDDLE_TEST_AREA);
     activate_middle_scroll(&mut app);
-    assert_eq!(app.pointer.middle.is_some(), expected);
+    assert_eq!(app.screen.pointer.middle.is_some(), expected);
     app.update(mouse_event(
         MouseEventKind::Up(MouseButton::Middle),
         MIDDLE_COLUMN,
         MIDDLE_ORIGIN,
     ));
-    assert_eq!(app.pointer.middle.is_some(), expected);
+    assert_eq!(app.screen.pointer.middle.is_some(), expected);
     activate_middle_scroll(&mut app);
-    assert!(app.pointer.middle.is_none());
+    assert!(app.screen.pointer.middle.is_none());
 }
 
 #[test_case(-10, 100, 5; "up")]
@@ -878,7 +907,7 @@ fn middle_scroll_motion_rates(displacement: i32, millis: u64, expected: i32) {
     set_zone(&mut app, SelectionZone::Messages, MIDDLE_TEST_AREA);
     activate_middle_scroll(&mut app);
     let now = Instant::now();
-    let state = app.pointer.middle.as_mut().unwrap();
+    let state = app.screen.pointer.middle.as_mut().unwrap();
     state.move_to((i32::from(MIDDLE_ORIGIN) + displacement) as u16, now);
     assert_eq!(state.delta(now + Duration::from_millis(millis)), expected);
 }
@@ -893,7 +922,7 @@ fn middle_scroll_power_curve(displacement: u16, expected: i32) {
     let mut app = middle_scroll_transcript();
     activate_middle_scroll(&mut app);
     let now = Instant::now();
-    let state = app.pointer.middle.as_mut().unwrap();
+    let state = app.screen.pointer.middle.as_mut().unwrap();
     state.move_to(MIDDLE_ORIGIN + displacement, now);
     let delta: i32 = (1..=TICK_COUNT)
         .map(|step| state.delta(now + TICK_INTERVAL * step))
@@ -906,7 +935,7 @@ fn middle_scroll_fractional_direction_and_horizontal_motion() {
     let mut app = middle_scroll_transcript();
     activate_middle_scroll(&mut app);
     let now = Instant::now();
-    let state = app.pointer.middle.as_mut().unwrap();
+    let state = app.screen.pointer.middle.as_mut().unwrap();
     state.move_to(MIDDLE_ORIGIN + 6, now);
     assert_eq!(state.delta(now + Duration::from_millis(25)), 0);
     assert_eq!(state.delta(now + Duration::from_millis(50)), -1);
@@ -916,7 +945,7 @@ fn middle_scroll_fractional_direction_and_horizontal_motion() {
     state.move_to(MIDDLE_ORIGIN - 6, now + Duration::from_millis(100));
     assert_eq!(state.delta(now + Duration::from_millis(125)), 0);
     app.update(mouse_event(MouseEventKind::Moved, u16::MAX, MIDDLE_ORIGIN));
-    let state = app.pointer.middle.as_mut().unwrap();
+    let state = app.screen.pointer.middle.as_mut().unwrap();
     assert_eq!(state.origin.x, MIDDLE_COLUMN);
     assert_eq!(state.delta(now + Duration::from_secs(1)), 0);
 }
@@ -928,7 +957,7 @@ fn middle_scroll_fractional_direction_and_horizontal_motion() {
 fn middle_scroll_activation_rejected(cause: u8) {
     let mut app = middle_scroll_transcript();
     match cause {
-        0 => app.pointer.zones = ZoneRegistry::new(),
+        0 => app.screen.pointer.zones = ZoneRegistry::new(),
         1 => open_help(&mut app),
         2 => {
             app.update(mouse_event(
@@ -940,7 +969,7 @@ fn middle_scroll_activation_rejected(cause: u8) {
         _ => make_pending_copy(&mut app),
     }
     activate_middle_scroll(&mut app);
-    assert!(app.pointer.middle.is_none());
+    assert!(app.screen.pointer.middle.is_none());
 }
 
 #[test]
@@ -948,7 +977,7 @@ fn middle_scroll_stationary_ticks_render() {
     let mut app = middle_scroll_transcript();
     activate_middle_scroll(&mut app);
     let now = Instant::now();
-    app.pointer.middle.as_mut().unwrap().move_to(0, now);
+    app.screen.pointer.middle.as_mut().unwrap().move_to(0, now);
     let before = rendered(&mut app);
     for step in 1..=4 {
         assert_eq!(
@@ -1016,7 +1045,7 @@ fn middle_scroll_input_cancellation(input: u8) {
         ),
     };
     let actions = app.update(msg);
-    assert_eq!(app.pointer.middle.is_some(), input == 2);
+    assert_eq!(app.screen.pointer.middle.is_some(), input == 2);
     if input == 0 {
         assert!(actions.is_empty());
         assert!(app.last_esc.is_none());
@@ -1028,7 +1057,7 @@ fn middle_scroll_input_cancellation(input: u8) {
         assert_eq!(app.input_box.buffer.value(), "paste");
     }
     if input == 5 {
-        assert!(app.pointer.selection.is_some());
+        assert!(app.screen.pointer.selection.is_some());
     }
 }
 
@@ -1043,7 +1072,7 @@ fn middle_scroll_target_invalidation(cause: u8) {
     match cause {
         0 => open_help(&mut app),
         1 => {
-            app.pointer.zones = ZoneRegistry::new();
+            app.screen.pointer.zones = ZoneRegistry::new();
             set_zone(&mut app, SelectionZone::Messages, Rect::new(0, 0, 40, 10));
         }
         2 => app.chats[0].subagent_id = Some(TASK_ID.into()),
@@ -1051,7 +1080,7 @@ fn middle_scroll_target_invalidation(cause: u8) {
         _ => app.task_picker.open(vec![], TASK_ID),
     }
     let _ = app.tick_middle_scroll_at(Instant::now());
-    assert!(app.pointer.middle.is_none());
+    assert!(app.screen.pointer.middle.is_none());
     app.close_all_overlays();
     assert_eq!(
         app.tick_middle_scroll_at(Instant::now() + Duration::from_secs(1)),
@@ -1065,12 +1094,18 @@ fn middle_scroll_boundaries_and_reversal() {
     let bottom = app.chats[0].scroll_top();
     activate_middle_scroll(&mut app);
     let now = Instant::now();
-    app.pointer.middle.as_mut().unwrap().move_to(100, now);
+    app.screen
+        .pointer
+        .middle
+        .as_mut()
+        .unwrap()
+        .move_to(100, now);
     assert_eq!(
         app.tick_middle_scroll_at(now + Duration::from_millis(100)),
         Dirty::NO
     );
-    app.pointer
+    app.screen
+        .pointer
         .middle
         .as_mut()
         .unwrap()
@@ -1085,7 +1120,8 @@ fn middle_scroll_boundaries_and_reversal() {
         app.tick_middle_scroll_at(now + Duration::from_millis(300)),
         Dirty::NO
     );
-    app.pointer
+    app.screen
+        .pointer
         .middle
         .as_mut()
         .unwrap()
@@ -1109,7 +1145,7 @@ fn middle_scroll_streaming_follow_render(at_bottom: bool) {
     app.chats[0].push(DisplayMessage::new(DisplayRole::User, "new output".into()));
     rendered(&mut app);
     assert_eq!(app.chats[0].scroll_top(), before);
-    let _ = app.pointer.cancel_middle();
+    let _ = app.screen.pointer.cancel_middle();
     rendered(&mut app);
     assert_eq!(app.chats[0].scroll_top(), before);
     app.chats[0].scroll(-i32::from(u16::MAX));
@@ -1129,14 +1165,14 @@ fn middle_scroll_async_overlay_prevents_final_motion() {
     let mut app = middle_scroll_transcript();
     activate_middle_scroll(&mut app);
     let now = Instant::now();
-    app.pointer.middle.as_mut().unwrap().move_to(0, now);
+    app.screen.pointer.middle.as_mut().unwrap().move_to(0, now);
     let before = app.chats[0].scroll_top();
     app.last_input = Some(now);
     assert!(app.begin_input_demand(bash_perm_demand()));
     app.last_input = Some(now - IDLE_AGE);
     let _ = app.tick_at(now + Duration::from_millis(100));
     assert!(app.permission_active());
-    assert!(app.pointer.middle.is_none());
+    assert!(app.screen.pointer.middle.is_none());
     assert_eq!(app.chats[0].scroll_top(), before);
 }
 
@@ -1153,12 +1189,12 @@ fn middle_scroll_chat_switch_and_render_resize() {
     ));
     app.active_chat = 1;
     let _ = app.tick_middle_scroll_at(Instant::now());
-    assert!(app.pointer.middle.is_none());
+    assert!(app.screen.pointer.middle.is_none());
     app.active_chat = 0;
     assert_eq!(app.tick_middle_scroll_at(Instant::now()), Dirty::NO);
     activate_middle_scroll(&mut app);
     rendered_rows(&mut app, 60, 20);
-    assert!(app.pointer.middle.is_none());
+    assert!(app.screen.pointer.middle.is_none());
 }
 
 #[test]
@@ -1181,13 +1217,14 @@ fn middle_scroll_selection_copy_render() {
         MIDDLE_ORIGIN,
     ));
     assert!(
-        app.pointer
+        app.screen
+            .pointer
             .selection
             .as_ref()
             .is_some_and(SelectionState::is_pending_copy)
     );
     activate_middle_scroll(&mut app);
-    assert!(app.pointer.middle.is_none());
+    assert!(app.screen.pointer.middle.is_none());
     let rows = rendered_rows(&mut app, 80, 24);
     assert_ne!(
         rows[usize::from(MIDDLE_ORIGIN)]
@@ -1207,8 +1244,8 @@ fn middle_scroll_cadence_restores_baseline() {
         app.cadence(),
         Cadence::any([baseline, Cadence::after(MIDDLE_SCROLL_INTERVAL)])
     );
-    assert_eq!(app.pointer.cancel_middle(), Dirty::YES);
-    assert_eq!(app.pointer.cancel_middle(), Dirty::NO);
+    assert_eq!(app.screen.pointer.cancel_middle(), Dirty::YES);
+    assert_eq!(app.screen.pointer.cancel_middle(), Dirty::NO);
     assert_eq!(app.cadence(), baseline);
 }
 
@@ -1235,7 +1272,7 @@ fn empty_click_clears_selection() {
 
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 5));
     app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 5, 5));
-    assert!(app.pointer.selection.is_none());
+    assert!(app.screen.pointer.selection.is_none());
 }
 
 #[test_case(send_key as fn(&mut App) ; "key")]
@@ -1250,12 +1287,17 @@ fn interrupt_clears_dragging_but_preserves_pending_copy(interrupt: fn(&mut App))
         DRAG_ROW,
     ));
     interrupt(&mut app);
-    assert!(app.pointer.selection.is_none(), "clears dragging");
+    assert!(app.screen.pointer.selection.is_none(), "clears dragging");
 
     make_pending_copy(&mut app);
     interrupt(&mut app);
     assert!(
-        app.pointer.selection.as_ref().unwrap().is_pending_copy(),
+        app.screen
+            .pointer
+            .selection
+            .as_ref()
+            .unwrap()
+            .is_pending_copy(),
         "preserves pending copy"
     );
 }
@@ -1310,13 +1352,20 @@ fn scroll_preserves_dragging_and_updates_cursor() {
 
     assert!(
         matches!(
-            app.pointer.selection.as_ref().unwrap(),
+            app.screen.pointer.selection.as_ref().unwrap(),
             SelectionState::Dragging { .. }
         ),
         "scroll keeps dragging"
     );
 
-    let (start, end) = app.pointer.selection.as_ref().unwrap().sel().normalized();
+    let (start, end) = app
+        .screen
+        .pointer
+        .selection
+        .as_ref()
+        .unwrap()
+        .sel()
+        .normalized();
     let anchor_row = scroll_before + DRAG_ROW as u32;
     assert_eq!(start.row, anchor_row, "anchor keeps its doc row");
     assert_eq!(
@@ -1334,7 +1383,12 @@ fn scroll_preserves_dragging_and_updates_cursor() {
         delta: -SCROLL_LINES,
     });
     assert!(
-        app.pointer.selection.as_ref().unwrap().is_pending_copy(),
+        app.screen
+            .pointer
+            .selection
+            .as_ref()
+            .unwrap()
+            .is_pending_copy(),
         "scroll preserves pending copy"
     );
 }
@@ -1346,7 +1400,7 @@ fn new_mouse_down_replaces_pending_copy_with_dragging() {
 
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 15, 15));
     assert!(matches!(
-        app.pointer.selection.as_ref().unwrap(),
+        app.screen.pointer.selection.as_ref().unwrap(),
         SelectionState::Dragging { .. }
     ));
 }
@@ -1357,10 +1411,24 @@ fn pending_copy_ignores_drag_and_tick() {
     make_pending_copy(&mut app);
 
     app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 50, 50));
-    assert!(app.pointer.selection.as_ref().unwrap().is_pending_copy());
+    assert!(
+        app.screen
+            .pointer
+            .selection
+            .as_ref()
+            .unwrap()
+            .is_pending_copy()
+    );
 
     let _ = app.tick_edge_scroll();
-    assert!(app.pointer.selection.as_ref().unwrap().is_pending_copy());
+    assert!(
+        app.screen
+            .pointer
+            .selection
+            .as_ref()
+            .unwrap()
+            .is_pending_copy()
+    );
 }
 
 #[test]
@@ -1380,7 +1448,7 @@ fn edge_scroll_direction_switches_on_drag_reversal() {
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 10, 8));
     app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, 4));
 
-    if let Some(SelectionState::Dragging { edge_scroll, .. }) = &app.pointer.selection {
+    if let Some(SelectionState::Dragging { edge_scroll, .. }) = &app.screen.pointer.selection {
         assert!(
             edge_scroll.as_ref().unwrap().dir > 0,
             "scrolling up (positive dir)"
@@ -1390,7 +1458,7 @@ fn edge_scroll_direction_switches_on_drag_reversal() {
     }
 
     app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, 16));
-    if let Some(SelectionState::Dragging { edge_scroll, .. }) = &app.pointer.selection {
+    if let Some(SelectionState::Dragging { edge_scroll, .. }) = &app.screen.pointer.selection {
         assert!(
             edge_scroll.as_ref().unwrap().dir < 0,
             "scrolling down after reversal"
@@ -1409,11 +1477,23 @@ fn drag_back_into_area_clears_edge_scroll() {
 
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 10, 8));
     app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, 4));
-    assert!(app.pointer.selection.as_ref().unwrap().is_edge_scrolling());
+    assert!(
+        app.screen
+            .pointer
+            .selection
+            .as_ref()
+            .unwrap()
+            .is_edge_scrolling()
+    );
 
     app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, 10));
     assert!(
-        !app.pointer.selection.as_ref().unwrap().is_edge_scrolling(),
+        !app.screen
+            .pointer
+            .selection
+            .as_ref()
+            .unwrap()
+            .is_edge_scrolling(),
         "dragging back into area must stop edge scroll"
     );
 }
@@ -1425,7 +1505,7 @@ fn mouse_down_outside_all_zones_ignored() {
 
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 50, 15));
     assert!(
-        app.pointer.selection.is_none(),
+        app.screen.pointer.selection.is_none(),
         "click outside zones must not create selection"
     );
 }
@@ -1438,7 +1518,7 @@ fn mouse_down_in_input_creates_input_zone_selection() {
     set_zone(&mut app, SelectionZone::Input, input);
 
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 10, 16));
-    let state = app.pointer.selection.as_ref().unwrap();
+    let state = app.screen.pointer.selection.as_ref().unwrap();
     assert_eq!(state.sel().zone, SelectionZone::Input);
     assert_eq!(state.sel().area, input);
 }
@@ -1553,7 +1633,7 @@ fn search_escape_restores_scroll(scroll_top: u32, auto_scroll: bool) {
     app.update(Msg::Key(kb::SEARCH.to_key_event()));
     app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(!app.search_modal.is_open());
+    assert!(!app.screen.search.is_open());
     assert_eq!(app.active_chat().scroll_top(), scroll_top);
     assert_eq!(app.active_chat().auto_scroll(), auto_scroll);
 }
@@ -1565,15 +1645,16 @@ fn overlay_zone_click_gating() {
     let overlay = Rect::new(10, 3, 60, 10);
     set_zone(&mut app, SelectionZone::Messages, msg);
     set_zone(&mut app, SelectionZone::Overlay, overlay);
-    app.pointer
+    app.screen
+        .pointer
         .hits
         .surface(crate::click::Surface::Help, overlay, true);
     app.help_modal.toggle();
 
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 1));
-    assert!(app.pointer.selection.is_none());
+    assert!(app.screen.pointer.selection.is_none());
 
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 20, 5));
-    let state = app.pointer.selection.as_ref().unwrap();
+    let state = app.screen.pointer.selection.as_ref().unwrap();
     assert_eq!(state.sel().zone, SelectionZone::Overlay);
 }

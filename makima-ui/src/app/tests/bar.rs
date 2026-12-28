@@ -128,7 +128,7 @@ fn anchored_app() -> (App, RequestProbe) {
 
 fn menu_area(app: &mut App) -> Rect {
     render_app(app, FRAME_WIDTH, FRAME_HEIGHT);
-    app.menu.area().expect("the menu is drawn")
+    app.screen.menu.area().expect("the menu is drawn")
 }
 
 fn bottom_row(app: &mut App) -> String {
@@ -204,7 +204,10 @@ fn bar_item_click_dispatches_callback() {
 
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
     assert_eq!(probe.try_recv_bar_click(), Some((CLICKABLE, None)));
-    assert_eq!(app.pointer.hits.rect_of(ClickTarget::BarItem(PLAIN)), None);
+    assert_eq!(
+        app.screen.pointer.hits.rect_of(ClickTarget::BarItem(PLAIN)),
+        None
+    );
 }
 
 /// A top bar item of two segments, `GLOBAL > ROOTONLY`, at the left edge.
@@ -339,11 +342,13 @@ fn bar_item_hover_underlines() {
     );
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     let hovered = app
+        .screen
         .pointer
         .hits
         .rect_of(ClickTarget::BarItem(CLICKABLE))
         .unwrap();
     let plain = app
+        .screen
         .pointer
         .hits
         .rect_of(ClickTarget::BarItem(PLAIN))
@@ -432,12 +437,12 @@ fn hidden_spinner_requests_no_frames(bar: BarRow, height: u16) {
 
     render_app(&mut app, FRAME_WIDTH, height);
     assert_eq!(
-        app.pointer.bar_item_rect(PLAIN),
+        app.screen.pointer.bar_item_rect(PLAIN),
         None,
         "the spinner is left out"
     );
     assert!(
-        app.pointer.bar_item_rect(CLICKABLE).is_some(),
+        app.screen.pointer.bar_item_rect(CLICKABLE).is_some(),
         "the fill shows"
     );
     assert_eq!(owed_frame(&app), Cadence::IDLE.paint());
@@ -471,12 +476,13 @@ fn idle_bar_requests_no_frames() {
 fn bar_action_opens_anchored_menu(action: BuiltinAction, kind: MenuKind) {
     let (mut app, _probe) = anchored_app();
     let anchor = app
+        .screen
         .pointer
         .hits
         .rect_of(ClickTarget::BarItem(CLICKABLE))
         .unwrap();
     assert!(app.run_anchored_builtin(action, Some(CLICKABLE)).is_empty());
-    assert_eq!(app.menu.kind(), Some(kind));
+    assert_eq!(app.screen.menu.kind(), Some(kind));
     let area = menu_area(&mut app);
     assert_eq!(
         (area.x, area.y),
@@ -576,7 +582,7 @@ fn second_press_on_anchor_closes_menu(action: BuiltinAction) {
     let (mut app, probe) = anchored_app();
     app.run_anchored_builtin(action, Some(CLICKABLE));
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
-    assert!(!app.menu.is_open());
+    assert!(!app.screen.menu.is_open());
     assert_eq!(probe.try_recv_bar_click(), None, "the press only closes");
 
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
@@ -588,7 +594,7 @@ fn second_press_on_anchor_closes_menu(action: BuiltinAction) {
 fn missing_anchor_falls_back(anchor: Option<u32>) {
     let (mut app, _probe) = anchored_app();
     app.run_anchored_builtin(BuiltinAction::ModeMenu, anchor);
-    assert_eq!(app.menu.kind(), Some(MenuKind::Mode));
+    assert_eq!(app.screen.menu.kind(), Some(MenuKind::Mode));
     let area = menu_area(&mut app);
     assert_eq!(
         (area.x, area.bottom()),
@@ -604,11 +610,12 @@ fn anchor_on_non_clickable_item_opens_at_item() {
     let (mut app, _probe) = probed_bar_app(vec![anchor]);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(
-        app.pointer.hits.rect_of(ClickTarget::BarItem(PLAIN)),
+        app.screen.pointer.hits.rect_of(ClickTarget::BarItem(PLAIN)),
         None,
         "the item takes no clicks"
     );
     let item = app
+        .screen
         .pointer
         .bar_item_rect(PLAIN)
         .expect("the item is placed");

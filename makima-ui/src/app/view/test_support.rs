@@ -31,7 +31,7 @@ impl App {
         let mut contexts = vec![KeybindContext::General];
         if self.permission_active()
             || self.help_modal.is_open()
-            || self.float_mgr.is_focused()
+            || self.screen.floats.is_focused()
             || self.form_active()
             || self.plan_approval_pending
         {
@@ -51,7 +51,7 @@ impl App {
             contexts.push(KeybindContext::ModelPicker);
         } else if self.command_palette.is_active() {
             contexts.push(KeybindContext::CommandPalette);
-        } else if self.search_modal.is_open() {
+        } else if self.screen.search.is_open() {
             contexts.push(KeybindContext::Search);
         } else if self.file_picker.is_open() {
             contexts.push(KeybindContext::FilePicker);

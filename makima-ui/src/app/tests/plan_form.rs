@@ -907,7 +907,7 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
                 needs_input: question,
                 ..makima_lua::FloatConfig::default()
             };
-            app.float_mgr.open(
+            app.screen.floats.open(
                 Arc::new(makima_agent::SharedBuf::new()),
                 config,
                 true,
@@ -931,7 +931,7 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
     }
     app.help_modal.close();
     app.permission_prompt.close();
-    app.float_mgr.close_all();
+    app.screen.floats.close_all();
     app.active_input = None;
     app.press_enter();
     assert_eq!(
@@ -1849,7 +1849,7 @@ fn attention_float_marks_app_as_awaiting_input_until_close() {
     assert!(app.awaiting_input());
 
     cmd_tx.send(makima_lua::WinCommand::Close).unwrap();
-    let _ = app.float_mgr.tick();
+    let _ = app.screen.floats.tick();
     app.reconcile_active();
     assert!(!app.awaiting_input());
 }
@@ -1914,7 +1914,7 @@ fn closing_split_restores_layout() {
     let before = app.layout_geometry(TEST_AREA);
 
     open_split_window(&mut app, makima_lua::Split::Below);
-    app.float_mgr.close_all();
+    app.screen.floats.close_all();
 
     let after = app.layout_geometry(TEST_AREA);
     assert_eq!(after, before, "closing the split restores the layout");
@@ -1932,9 +1932,14 @@ fn cancel_preserves_panel_window_and_closes_transient() {
     };
     let (panel_tx, _panel_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_panel_cmd_tx, panel_cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    app.float_mgr
+    app.screen
+        .floats
         .open(panel_buf, panel_config, false, panel_tx, panel_cmd_rx);
-    assert_eq!(app.float_mgr.panel_reqs().len(), 1, "panel dock is open");
+    assert_eq!(
+        app.screen.floats.panel_reqs().len(),
+        1,
+        "panel dock is open"
+    );
 
     let modal_buf = Arc::new(makima_agent::SharedBuf::new());
     let modal_config = makima_lua::FloatConfig {
@@ -1943,19 +1948,20 @@ fn cancel_preserves_panel_window_and_closes_transient() {
     };
     let (modal_tx, _modal_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_modal_cmd_tx, modal_cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    app.float_mgr
+    app.screen
+        .floats
         .open(modal_buf, modal_config, true, modal_tx, modal_cmd_rx);
-    assert!(app.float_mgr.is_open(), "transient float is focused");
+    assert!(app.screen.floats.is_open(), "transient float is focused");
 
     app.handle_cancel();
 
     assert_eq!(
-        app.float_mgr.panel_reqs().len(),
+        app.screen.floats.panel_reqs().len(),
         1,
         "panel dock survives cancel and stays visible",
     );
     assert!(
-        !app.float_mgr.is_focused(),
+        !app.screen.floats.is_focused(),
         "transient focused float is closed by cancel",
     );
 }
@@ -1995,7 +2001,7 @@ fn main_child_input_interaction_parity(child: bool) {
     app.update(Msg::Key(key(KeyCode::Char('!'))));
     assert_eq!(app.input_box.buffer.value(), "shared draf!t");
     assert!(app.run_builtin(BuiltinAction::Search).is_empty());
-    assert!(app.search_modal.is_open());
+    assert!(app.screen.search.is_open());
 }
 
 #[test]
@@ -2186,7 +2192,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             RenderSurface::Panel => {
                                 let (tx, _rx) = flume::unbounded();
                                 let (_cmd_tx, cmd_rx) = flume::unbounded();
-                                app.float_mgr.open(
+                                app.screen.floats.open(
                                     Arc::new(makima_agent::SharedBuf::new()),
                                     makima_lua::FloatConfig {
                                         split: makima_lua::Split::Panel,

@@ -120,7 +120,7 @@ impl UiSink for Tab<'_, '_> {
                 let app = &mut event_loop.sessions[tab].app;
                 app.handle_open_win(buf, config, focus, event_tx, cmd_rx);
                 if focus && asker.is_some() {
-                    app.float_mgr.await_newest();
+                    app.screen.floats.await_newest();
                 }
                 // An active (non-deferred) ask rings now; a deferred one rings
                 // on promotion. Draining here keeps the active path immediate.
@@ -194,7 +194,7 @@ impl EventLoop<'_> {
         // A window that the plugin closed before this would take the keys for
         // what comes now, which the next frame shows.
         for runtime in &mut self.sessions {
-            runtime.view_dirty |= runtime.app.float_mgr.tick() == Dirty::YES;
+            runtime.view_dirty |= runtime.app.screen.floats.tick() == Dirty::YES;
         }
         Tab {
             event_loop: self,

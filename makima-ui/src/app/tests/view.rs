@@ -91,7 +91,7 @@ fn open_overlay_motion_reaches_app_cadence() {
 
     let (event_tx, _event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    app.float_mgr.open(
+    app.screen.floats.open(
         Arc::new(makima_agent::SharedBuf::new()),
         makima_lua::FloatConfig::default(),
         true,

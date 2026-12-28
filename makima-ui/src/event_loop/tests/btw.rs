@@ -362,8 +362,13 @@ fn btw_keeps_the_place_the_user_scrolled_to() {
             btw.text.send(part).unwrap();
             let rows = sent + QUESTION_ROWS;
             tui.run_until("the text to show", |tui, _| {
-                (tui.event_loop.sessions[0].app.float_mgr.content_len(FLOAT) == Some(rows))
-                    .then_some(())
+                (tui.event_loop.sessions[0]
+                    .app
+                    .screen
+                    .floats
+                    .content_len(FLOAT)
+                    == Some(rows))
+                .then_some(())
             });
         };
         let place = |tui: &mut Tui<'_, '_>, what: &str, place: &dyn Fn(u32) -> bool| {

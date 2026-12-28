@@ -110,11 +110,11 @@ fn all_that_a_command_said_is_there(fails: bool) {
 
     end_shell_with(&mut app, &far, &id, &output, fails);
     assert_eq!(row(&app).tool_output.unwrap().as_text(), output);
-    let texts = app.chats[0].search_texts();
+    let texts = app.chats[0].panel_mut().search_texts();
     assert!(texts.last().unwrap().1.contains(MIDDLE));
 
     render_app(&mut app, 80, 200);
-    let area = app.pointer.conversation_area();
+    let area = app.screen.pointer.conversation_area();
     assert!(!rendered_rows(&mut app, 80, 200).concat().contains(MIDDLE));
     let rows = rendered_rows(&mut app, 80, 200);
     let y = rows.iter().rposition(|row| row.contains(FOLDED)).unwrap();

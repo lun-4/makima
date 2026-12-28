@@ -253,7 +253,7 @@ fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
         let post = post.rfind(|row| row.text == POST_TEXT).unwrap();
         assert_eq!(post.agent_link, target);
         if let Some(target) = target {
-            let area = app.pointer.conversation_area();
+            let area = app.screen.pointer.conversation_area();
             let row = (area.y..area.bottom())
                 .find(|&row| app.chats[0].agent_link_at(row, area) == Some(target))
                 .unwrap();
@@ -356,7 +356,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
         for post in [true, false] {
             app.active_chat = 0;
             render_app(&mut app, 100, 40);
-            let area = app.pointer.conversation_area();
+            let area = app.screen.pointer.conversation_area();
             let row = (area.y..area.bottom())
                 .find(|&row| {
                     if post {
@@ -453,7 +453,7 @@ fn restored_notice_keeps_durable_target(nested: bool, missing: bool) {
     );
     app.active_chat = chat_index;
     render_app(&mut app, 100, 40);
-    let area = app.pointer.conversation_area();
+    let area = app.screen.pointer.conversation_area();
     let row = (area.y..area.bottom())
         .find(|&row| app.chats[chat_index].result_navigation_at(row, area) == Some(agent_id))
         .unwrap();
@@ -885,7 +885,7 @@ fn history_replacement_preserves_live_child_navigation() {
     let notice = app.chats[0].message_at(0).unwrap();
     assert_eq!(notice.result_agent, Some(agent_id));
     render_app(&mut app, 80, 60);
-    let area = app.pointer.conversation_area();
+    let area = app.screen.pointer.conversation_area();
     let row = (area.y..area.bottom())
         .find(|&row| app.chats[0].result_navigation_at(row, area) == Some(agent_id))
         .unwrap();

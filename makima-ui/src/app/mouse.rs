@@ -6,11 +6,11 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use makima_agent::AgentId;
-use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
 use super::{Action, App, FLASH_NO_AGENT_CHAT, InputAction, Notice};
 use crate::click::{ScrollOwner, Surface};
+use crate::components::input::InputBox;
 use crate::components::pointer::{Beneath, Cover, Hit, Pointer};
 use crate::repaint::Dirty;
 use crate::selection::{Selection, SelectionZone};
@@ -60,12 +60,20 @@ impl Beneath for App {
         }
     }
 
+    fn field(&self) -> &InputBox {
+        &self.input_box
+    }
+
+    fn selected(&self, sel: &Selection, area: Rect) -> String {
+        self.chats[self.resolve_render_chat()].extract_selection_text(sel, area)
+    }
+
     fn wheel(&mut self, surface: Surface, rows: i32) {
         self.scroll_surface(surface, rows);
     }
 
     fn wheel_sideways(&mut self, window: u32, cells: i16) -> Dirty {
-        self.float_mgr.scroll_window_sideways(window, cells)
+        self.screen.floats.scroll_window_sideways(window, cells)
     }
 
     fn press_field(&mut self, area: Rect, at: Position) {
@@ -77,20 +85,20 @@ impl Beneath for App {
     }
 
     fn is_menu_open(&self) -> bool {
-        self.menu.is_open()
+        self.screen.menu.is_open()
     }
 
     fn close_menu(&mut self) {
-        self.menu.close();
+        self.screen.menu.close();
     }
 }
 
 impl App {
     /// The pointer is not in `self` meanwhile.
     pub(super) fn point<T>(&mut self, act: impl FnOnce(&mut Pointer, &mut Self) -> T) -> T {
-        let mut pointer = mem::take(&mut self.pointer);
+        let mut pointer = mem::take(&mut self.screen.pointer);
         let done = act(&mut pointer, self);
-        self.pointer = pointer;
+        self.screen.pointer = pointer;
         done
     }
 
@@ -119,7 +127,7 @@ impl App {
     }
 
     fn click_conversation(&mut self, at: Position) -> Dirty {
-        let area = self.pointer.conversation_area();
+        let area = self.screen.pointer.conversation_area();
         let chat = &mut self.chats[self.active_chat];
         let agent = match chat.result_navigation_at(at.y, area) {
             Some(_) if !chat.is_text_at(at.y, at.x, area) => return Dirty::NO,
@@ -164,23 +172,10 @@ impl App {
                 vec![]
             }
             Surface::Float(id) => {
-                self.float_mgr.dismiss(id);
+                self.screen.floats.dismiss(id);
                 vec![]
             }
             _ => vec![],
-        }
-    }
-
-    pub(super) fn copy_selection(&mut self, buffer: &Buffer, sel: &Selection, render_chat: usize) {
-        let text = match sel.zone {
-            SelectionZone::Messages => {
-                let area = self.pointer.conversation_area();
-                Some(self.chats[render_chat].extract_selection_text(sel, area))
-            }
-            _ => Pointer::selected(sel, buffer, &self.input_box),
-        };
-        if let Some(text) = text {
-            self.copy(&text);
         }
     }
 }

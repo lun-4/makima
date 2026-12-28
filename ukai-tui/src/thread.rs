@@ -23,14 +23,14 @@ use ukai_core_host::view::{
 use ukai_core_host::{ComposeAction, PermissionChoice, SessionAction};
 
 use makima_ui::animation::{SPINNER_FRAME, animation_elapsed_ms, spinner_str};
-use makima_ui::click::{ClickTarget, HitTarget, ScrollOwner, Surface};
+use makima_ui::click::{ClickTarget, ScrollOwner, Surface};
 use makima_ui::components::bar;
 use makima_ui::components::hint_line;
-use makima_ui::components::input::{InputAction, Placeholder};
+use makima_ui::components::input::{InputAction, InputBox, Placeholder};
 use makima_ui::components::keybindings::{KEYBINDS, ResolvedLabel, key, key_display};
 use makima_ui::components::list_picker::{ListPicker, PickerAction};
 use makima_ui::components::lua_picker::delete_question;
-use makima_ui::components::menu::{Menu, MenuAction};
+use makima_ui::components::menu::MenuAction;
 use makima_ui::components::model_picker::tier_for_shortcut;
 use makima_ui::components::permission_prompt::{Asker, PermissionPrompt};
 use makima_ui::components::picker::Picker;
@@ -38,15 +38,14 @@ use makima_ui::components::plan_form::plan_hint;
 use makima_ui::components::pointer::{Beneath, Cover, Hit, OnScreen, Pointer};
 use makima_ui::components::question_form::{QuestionAction, QuestionForm};
 use makima_ui::components::queue_panel::{self, QueueEntry};
-use makima_ui::components::scrollbar::ScrollbarHit;
-use makima_ui::components::search_modal::{SearchAction, SearchModal};
 use makima_ui::components::session_layout::{Bottom, SessionLayout, Wanted};
+use makima_ui::components::session_screen::{AskOnScreen, MenuKey, SessionScreen};
 use makima_ui::components::talk::{Clicked, Need, SplashSize, Talk};
 use makima_ui::components::theme_picker::ThemePicker;
 use makima_ui::components::toasts::{self, PlacedToast};
 use makima_ui::image::listed_images;
 use makima_ui::repaint::Dirty;
-use makima_ui::selection::{SelectionZone, inset_border};
+use makima_ui::selection::{Selection, SelectionZone, inset_border};
 use makima_ui::theme::{self, ThemesProvider};
 
 use super::dialog::Shown;
@@ -199,14 +198,13 @@ pub(super) struct Open {
     /// The message that waits and takes the keys. It may have gone in meanwhile.
     queue_focus: Option<String>,
     surfaces: Surfaces,
-    menu: Menu,
+    screen: SessionScreen,
     is_plugins_menu: bool,
     list: Option<List>,
     tasks: Option<TaskList>,
     dialog: Option<Shown>,
     /// The address that the browser has already.
     browsed: Option<String>,
-    search: SearchModal,
     themes: Arc<dyn ThemesProvider>,
     theme_picker: ThemePicker,
     /// The theme before one was looked at in the choices.
@@ -218,7 +216,6 @@ pub(super) struct Open {
     /// The file that the user had in `$EDITOR` last.
     edited: Option<u64>,
     last_picture: u32,
-    pointer: Pointer,
     wants: Vec<Want>,
 }
 
@@ -308,13 +305,15 @@ impl Open {
             field: TextField::new(),
             queue_focus: None,
             surfaces: Surfaces::new(),
-            menu: Menu::default(),
+            screen: SessionScreen {
+                marks_found: true,
+                ..SessionScreen::default()
+            },
             is_plugins_menu: false,
             list: None,
             tasks: None,
             dialog: None,
             browsed: None,
-            search: SearchModal::new(),
             theme_picker: ThemePicker::new(Arc::clone(&themes)),
             drawn_theme: themes.generation(),
             themes,
@@ -322,7 +321,6 @@ impl Open {
             last_esc: None,
             edited: None,
             last_picture: 0,
-            pointer: Pointer::default(),
             wants: Vec::new(),
         }
     }
@@ -343,8 +341,8 @@ impl Open {
     pub(super) fn pace(&self) -> Option<Duration> {
         let is_moving = self.status.is_working
             || self.talk.panel.cadence().moves()
-            || self.surfaces.floats.is_open();
-        let pointer = self.pointer.pace();
+            || self.screen.floats.is_open();
+        let pointer = self.screen.pointer.pace();
         pointer.or_else(|| is_moving.then_some(SPINNER_FRAME))
     }
 
@@ -432,14 +430,16 @@ impl Open {
                     self.wants.extend(url.map(Want::Browse));
                 }
             }
-            SessionPart::Surface(surface) => match self.surfaces.show(&surface) {
-                Some(News::Menu(menu)) => self.plugins_menu(menu),
-                Some(News::Editor(id, state)) => self.edit(id, state),
-                Some(News::EditorOver(id)) => self.wants.push(Want::EditorOver(id)),
-                Some(News::Title(title)) => self.wants.push(Want::Title(title)),
-                Some(News::Splash(lines)) => self.talk.panel.set_splash_frame(lines),
-                None => {}
-            },
+            SessionPart::Surface(surface) => {
+                match self.surfaces.show(&surface, &mut self.screen.floats) {
+                    Some(News::Menu(menu)) => self.plugins_menu(menu),
+                    Some(News::Editor(id, state)) => self.edit(id, state),
+                    Some(News::EditorOver(id)) => self.wants.push(Want::EditorOver(id)),
+                    Some(News::Title(title)) => self.wants.push(Want::Title(title)),
+                    Some(News::Splash(lines)) => self.talk.panel.set_splash_frame(lines),
+                    None => {}
+                }
+            }
         }
     }
 
@@ -461,7 +461,7 @@ impl Open {
             }
             None => {
                 if std::mem::take(&mut self.is_plugins_menu) {
-                    self.menu.close();
+                    self.screen.menu.close();
                 }
                 self.list.take_if(|list| list.is_plugins);
                 if self.tasks.take_if(|list| list.is_plugins).is_some() {
@@ -531,38 +531,7 @@ impl Open {
     }
 
     fn open_search(&mut self) {
-        self.search.open(self.talk.panel.scroll_place());
-    }
-
-    fn search_key(&mut self, key: KeyEvent) {
-        let panel = &mut self.talk.panel;
-        match self.search.handle_key(key) {
-            SearchAction::Consumed => {
-                self.search.update_matches(|| panel.search_texts());
-            }
-            SearchAction::Navigate => {}
-            SearchAction::Select(row) => {
-                panel.scroll_to_row(&row);
-                panel.set_highlight_row(None);
-                return self.search.close();
-            }
-            SearchAction::Close(place) => {
-                panel.set_highlight_row(None);
-                if let Some(place) = place {
-                    panel.return_to(place);
-                }
-                return self.search.close();
-            }
-        }
-        self.show_match();
-    }
-
-    fn show_match(&mut self) {
-        let row = self.search.current_row();
-        self.talk.panel.set_highlight_row(row.cloned());
-        if let Some(row) = row {
-            self.talk.panel.scroll_to_row(row);
-        }
+        self.screen.open_search(&self.talk.panel);
     }
 
     fn edit_message(&mut self) {
@@ -591,9 +560,9 @@ impl Open {
 
     fn open_menu(&mut self, action: &str, anchor: Option<u32>, is_plugins: bool) {
         if action == PERMISSION_MENU {
-            let anchor = anchor.and_then(|handle| self.pointer.bar_item_rect(handle));
+            let anchor = anchor.and_then(|handle| self.screen.pointer.bar_item_rect(handle));
             let yolo = self.setup.allows_everything;
-            self.menu.open_permission(anchor, yolo);
+            self.screen.menu.open_permission(anchor, yolo);
             self.is_plugins_menu = is_plugins;
             return;
         }
@@ -855,7 +824,7 @@ impl Open {
             Event::Key(key) if key.kind == KeyEventKind::Press => open.handle_key(key),
             Event::Paste(text) => open.paste(&text),
             Event::Mouse(mouse) => open.handle_mouse(mouse),
-            Event::FocusLost => drop(open.pointer.forget()),
+            Event::FocusLost => drop(open.screen.pointer.forget()),
             _ => {}
         });
     }
@@ -903,7 +872,7 @@ impl Open {
         let takes = self.answers == Answers::Taken;
         if takes && self.asking.is_some() && !self.is_deferred && !self.is_ask_covered() {
             Front::Ask
-        } else if self.surfaces.floats.is_focused() {
+        } else if self.screen.floats.is_focused() {
             Front::Window
         } else if takes && self.has_plan() {
             Front::Plan
@@ -915,9 +884,9 @@ impl Open {
     /// What is above everything else, windows of plugins too.
     fn above_all(&self) -> Option<Front> {
         let is_open = [
-            (self.menu.is_open(), Front::Menu),
+            (self.screen.menu.is_open(), Front::Menu),
             (self.theme_picker.is_open(), Front::Themes),
-            (self.search.is_open(), Front::Search),
+            (self.screen.search.is_open(), Front::Search),
             (self.dialog.is_some() && !self.has_plan(), Front::Dialog),
             (self.list.is_some(), Front::List),
             (self.tasks.is_some(), Front::Tasks),
@@ -933,7 +902,7 @@ impl Open {
 
     /// Whether the keys belong to something above the ask or the plan.
     fn is_ask_covered(&self) -> bool {
-        let floats = &self.surfaces.floats;
+        let floats = &self.screen.floats;
         let is_below_a_window = match &self.asking {
             Some(Asking::Permission { .. }) => false,
             Some(_) => floats.popup_focused(),
@@ -976,13 +945,13 @@ impl Open {
     }
 
     fn is_covered(&self) -> bool {
-        self.above_all().is_some() || self.surfaces.floats.is_focused()
+        self.above_all().is_some() || self.screen.floats.is_focused()
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
-        self.pointer.let_go();
-        if self.pointer.is_middle_scrolling() {
-            let _ = self.pointer.cancel_middle();
+        self.screen.pointer.let_go();
+        if self.screen.pointer.is_middle_scrolling() {
+            let _ = self.screen.pointer.cancel_middle();
             if key.code == KeyCode::Esc {
                 return;
             }
@@ -1009,7 +978,7 @@ impl Open {
                 self.theme_picker.handle_key(key);
                 return;
             }
-            Front::Search => return self.search_key(key),
+            Front::Search => return self.screen.search_key(key, &mut self.talk.panel),
             Front::List => return self.list_key(key),
             Front::Tasks => return self.tasks_key(key),
             Front::Picker => {
@@ -1030,7 +999,7 @@ impl Open {
             let act = self.dialog.as_mut().and_then(|it| it.handle_key(key));
             return self.wants.extend(act.map(Want::Act));
         }
-        if self.surfaces.floats.handle_key(key) {
+        if self.screen.floats.handle_key(key) {
             return self.tell_windows();
         }
         if self.is_read_only() {
@@ -1083,17 +1052,18 @@ impl Open {
     }
 
     fn menu_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Up => return self.menu.up(),
-            KeyCode::Down => return self.menu.down(),
-            KeyCode::Enter => {
-                let action = self.menu.take_action();
-                self.do_menu(action);
-            }
-            KeyCode::Esc => {}
-            _ => return,
+        let pressed = self.screen.menu_key(key);
+        if matches!(pressed, MenuKey::Taken) {
+            return;
+        }
+        let is_for_below = matches!(pressed, MenuKey::Passes);
+        if let MenuKey::Chosen(action) = pressed {
+            self.do_menu(Some(action));
         }
         self.close_menu();
+        if is_for_below {
+            self.handle_key(key);
+        }
     }
 
     fn do_menu(&mut self, action: Option<MenuAction>) {
@@ -1103,7 +1073,7 @@ impl Open {
     }
 
     fn close_menu(&mut self) {
-        self.menu.close();
+        self.screen.menu.close();
         if std::mem::take(&mut self.is_plugins_menu) {
             self.act(close(MENU, ONLY));
         }
@@ -1384,10 +1354,7 @@ impl Open {
                 self.theme_picker.handle_paste(text);
             }
             Front::Search => {
-                self.search.handle_paste(text);
-                let panel = &self.talk.panel;
-                self.search.update_matches(|| panel.search_texts());
-                self.show_match();
+                self.screen.paste_into_search(text, &mut self.talk.panel);
             }
             Front::Dialog | Front::Plan => {
                 if let Some(dialog) = &mut self.dialog {
@@ -1418,7 +1385,7 @@ impl Open {
                 Some(Asking::Other(_)) | None => {}
             },
             Front::Window => {
-                self.surfaces.floats.handle_paste(text);
+                self.screen.floats.handle_paste(text);
                 self.tell_windows();
             }
             Front::Field => self.paste_into_message(text),
@@ -1476,7 +1443,7 @@ impl Open {
 
     fn scroll_above(&mut self, rows: i32) {
         match self.above_all() {
-            Some(Front::Search) => self.search.scroll(rows),
+            Some(Front::Search) => self.screen.search.scroll(rows),
             Some(Front::Dialog) => {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.wheel(rows);
@@ -1503,9 +1470,9 @@ impl Open {
 
     /// The pointer is not in `self` meanwhile.
     fn point<T>(&mut self, act: impl FnOnce(&mut Pointer, &mut Self) -> T) -> T {
-        let mut pointer = std::mem::take(&mut self.pointer);
+        let mut pointer = std::mem::take(&mut self.screen.pointer);
         let done = act(&mut pointer, self);
-        self.pointer = pointer;
+        self.screen.pointer = pointer;
         done
     }
 
@@ -1524,12 +1491,12 @@ impl Open {
             None => {}
             Some(Hit::On(target, at)) => self.click(target, at),
             Some(Hit::Beside(Surface::Float(window))) => {
-                self.surfaces.floats.dismiss(window);
+                self.screen.floats.dismiss(window);
                 self.tell_windows();
             }
             Some(Hit::Beside(_)) => self.handle_key(KeyEvent::from(KeyCode::Esc)),
             Some(Hit::Conversation(at)) => {
-                let area = self.pointer.conversation_area();
+                let area = self.screen.pointer.conversation_area();
                 let act = self.talk.click((at.x, at.y), area);
                 self.wants.extend(act.map(|act| Want::Act(clicked(act))));
             }
@@ -1547,7 +1514,7 @@ impl Open {
                 ));
             }
             ClickTarget::BarSpan { handle, .. } => {
-                if let Some(span) = self.pointer.bar_span_id(target) {
+                if let Some(span) = self.screen.pointer.bar_span_id(target) {
                     let event = json!({ "type": "click", "handle": handle, "span": span });
                     self.act(touch(BARS, ONLY, &event));
                 }
@@ -1569,7 +1536,7 @@ impl Open {
             ClickTarget::KeyHint(key) if self.front() == Front::Plan => self.handle_key(key),
             ClickTarget::DeferInput => self.is_deferred = !self.is_deferred,
             ClickTarget::MenuRow(row) => {
-                let action = self.menu.click_row(usize::from(row));
+                let action = self.screen.menu.click_row(usize::from(row));
                 self.do_menu(action);
                 self.close_menu();
             }
@@ -1589,11 +1556,11 @@ impl Open {
                 }
             }
             ClickTarget::WindowContent(id) | ClickTarget::WindowChrome(id) => {
-                self.surfaces.floats.click_at(id, at);
+                self.screen.floats.click_at(id, at);
                 self.tell_windows();
             }
             ClickTarget::WindowFooter { id, index } => {
-                self.surfaces.floats.click_footer(id, index);
+                self.screen.floats.click_footer(id, index);
                 self.tell_windows();
             }
             _ => {}
@@ -1720,8 +1687,7 @@ impl Open {
         place: &str,
         why: Option<Paragraph<'static>>,
     ) {
-        self.pointer.begin_frame();
-        self.surfaces.floats.begin_frame();
+        self.screen.begin_frame();
         let [banner, session] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
         frame.render_widget(self.banner(place), banner);
@@ -1731,21 +1697,20 @@ impl Open {
         let layout = self.layout(session, &notes, plan.as_ref(), why.as_ref());
         self.draw_main(frame, &layout, plan, why);
         frame.render_widget(notes, layout.notes);
-        for dir in Split::ALL {
-            if let Some(rect) = layout.splits.rect(dir)
-                && !(dir == Split::Below && self.is_question_shown())
-            {
-                self.surfaces.floats.view_split(frame, dir, rect);
-            }
-        }
+        let is_question = self.is_question_shown();
+        let is_window = self.front() == Front::Window;
+        self.screen
+            .draw_splits(frame, &layout, is_question, is_window);
         self.draw_bars(frame, [layout.bar_top, layout.bar_bottom]);
         let above = self.draw_above(frame, area);
         let (toasts, id) = (Arc::clone(&self.surfaces.toasts), self.id.clone());
         let shown = toasts::visible(&toasts, &id);
         let stack = toasts::layout(shown, layout.content);
         self.set_zones(&layout, above, &stack);
-        self.draw_selection(frame);
-        self.pointer.draw_toasts(frame, &stack);
+        let buffer = frame.buffer_mut();
+        let (_, copied) = self.point(|pointer, open| pointer.draw(buffer, open));
+        self.wants.extend(copied.map(Want::Copy));
+        self.screen.pointer.draw_toasts(frame, &stack);
         let _ = self.point(|pointer, open| pointer.check_drag(open) | pointer.refresh_hover());
     }
 
@@ -1763,7 +1728,7 @@ impl Open {
             height: layout.input.height.saturating_sub(choice_rows),
             ..layout.input
         };
-        self.pointer.set_zones(&OnScreen {
+        self.screen.pointer.set_zones(&OnScreen {
             layout,
             field: if layout.is_taken {
                 Rect::default()
@@ -1773,7 +1738,7 @@ impl Open {
             is_form: asked.is_none() && layout.is_taken,
             hides_below: is_question,
             above,
-            menu: self.menu.area(),
+            menu: self.screen.menu.area(),
             asked,
             toasts,
         });
@@ -1826,7 +1791,7 @@ impl Open {
             bottom,
             hides_below: false,
         };
-        SessionLayout::of(area, &wanted, &self.surfaces.floats)
+        SessionLayout::of(area, &wanted, &self.screen.floats)
     }
 
     fn draw_main(
@@ -1837,13 +1802,12 @@ impl Open {
         why: Option<Paragraph<'static>>,
     ) {
         let is_covered = self.is_covered();
-        let messages = self.pointer.zones.find(SelectionZone::Messages);
-        if messages.is_none_or(|zone| zone.area != layout.messages) {
-            let _ = self.pointer.cancel_middle();
-        }
-        let is_held = self.pointer.selection.is_some() || self.pointer.is_middle_scrolling();
+        let area = layout.messages;
+        let _ = self.point(|pointer, open| pointer.check_messages(area, open));
+        let is_held = self.screen.pointer.holds_conversation();
         self.talk.draw(frame, layout.messages, is_held, is_covered);
-        self.push_scrollbar(self.talk.panel.scrollbar_hit(), ScrollOwner::Messages);
+        self.screen
+            .push_scrollbar(self.talk.panel.scrollbar_hit(), ScrollOwner::Messages);
         if self.is_question_shown() {
             let below = layout.splits.rect(Split::Below);
             return self.draw_ask(frame, below.unwrap_or_default());
@@ -1853,10 +1817,11 @@ impl Open {
         }
         if let Some(plan) = plan {
             let hits = plan.draw_plan(frame, layout.bottom);
-            self.pointer
+            self.screen
+                .pointer
                 .hits
                 .surface(Surface::Plan, layout.bottom, false);
-            self.absorb(hits);
+            self.screen.absorb(hits, false);
             self.draw_soon(frame, layout.bottom);
             self.dialog = Some(plan);
             return;
@@ -1868,9 +1833,8 @@ impl Open {
             return;
         }
         self.draw_queue(frame, layout.queue);
-        for (panel, area) in &layout.panels {
-            self.surfaces.floats.view_panel(frame, *panel, *area);
-        }
+        let is_window = self.front() == Front::Window;
+        self.screen.draw_panels(frame, layout, is_window);
         let choice_rows = self.field.choices().len() as u16;
         let [choices, input] =
             Layout::vertical([Constraint::Length(choice_rows), Constraint::Min(1)])
@@ -1892,31 +1856,16 @@ impl Open {
         self.field
             .input
             .view(frame, input, placeholder, border, has_focus, hint, "", None);
-        self.push_scrollbar(self.field.input.scrollbar_hit(), ScrollOwner::Input);
-    }
-
-    fn push_scrollbar(&mut self, hit: Option<ScrollbarHit>, owner: ScrollOwner) {
-        if let Some(hit) = hit {
-            let target = ClickTarget::Scrollbar(owner);
-            self.pointer.hits.push(hit.area, target);
-        }
+        self.screen
+            .push_scrollbar(self.field.input.scrollbar_hit(), ScrollOwner::Input);
     }
 
     fn draw_ask(&mut self, frame: &mut Frame, area: Rect) {
-        let surface = match &self.asking {
-            Some(Asking::Question(_)) => Surface::Question,
-            _ => Surface::Permission,
-        };
-        self.pointer.hits.surface(surface, area, false);
-        let mut scrollbar = None;
-        let hits = match &mut self.asking {
-            Some(Asking::Permission { prompt, asker }) => prompt.view(frame, area, asker.as_ref()),
-            Some(Asking::Question(form)) => {
-                self.pointer.hits.push(area, ClickTarget::Question);
-                let hits = form.view(frame, area);
-                scrollbar = form.scrollbar();
-                hits
+        let ask = match &mut self.asking {
+            Some(Asking::Permission { prompt, asker }) => {
+                AskOnScreen::Permission(prompt, asker.as_ref())
             }
+            Some(Asking::Question(form)) => AskOnScreen::Question(form),
             Some(Asking::Other(text)) => {
                 let t = theme::current();
                 let mut lines: Vec<Line> = text
@@ -1925,15 +1874,11 @@ impl Open {
                     .collect();
                 lines.push(hint_line(TRY_AGAIN));
                 frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
-                Vec::new()
+                return self.draw_soon(frame, area);
             }
-            None => Vec::new(),
+            None => return,
         };
-        self.absorb(hits);
-        if let Some(area) = scrollbar {
-            let target = ClickTarget::Scrollbar(ScrollOwner::Question);
-            self.pointer.hits.push(area, target);
-        }
+        self.screen.draw_ask(frame, area, ask);
         self.draw_soon(frame, area);
     }
 
@@ -1961,7 +1906,7 @@ impl Open {
         });
         let entries: Vec<QueueEntry> = entries.collect();
         let hits = queue_panel::view(frame, area, &entries, self.focused_row());
-        self.absorb(hits);
+        self.screen.absorb(hits, false);
     }
 
     fn draw_bars(&mut self, frame: &mut Frame, areas: [Rect; 2]) {
@@ -1972,15 +1917,15 @@ impl Open {
             suppress_provider: snapshot.provider_stale,
         };
         let buffer = frame.buffer_mut();
-        self.pointer.draw_bars(buffer, areas, &snapshot, &viewer);
+        self.screen
+            .pointer
+            .draw_bars(buffer, areas, &snapshot, &viewer);
     }
 
     /// Gives where the uppermost of it is.
     fn draw_above(&mut self, frame: &mut Frame, area: Rect) -> Rect {
-        self.surfaces.floats.view(frame, area);
-        let window = self.surfaces.floats.focused_rect();
-        let hits = self.surfaces.floats.take_hits();
-        self.absorb(hits);
+        let is_window = self.front() == Front::Window;
+        let window = self.screen.draw_windows(frame, area, is_window);
         let mut above = Vec::new();
         if let Some(picker) = self.surfaces.pickers.last_mut() {
             above.push(picker.list.view(frame, area));
@@ -1995,49 +1940,20 @@ impl Open {
         if let Some(dialog) = self.dialog.as_mut().filter(|dialog| !dialog.is_plan()) {
             above.push(dialog.draw(frame, area, theme));
         }
-        if self.search.is_open() {
-            above.push(self.search.view(frame, area));
+        if self.screen.search.is_open() {
+            above.push(self.screen.search.view(frame, area));
         }
         if self.theme_picker.is_open() {
             above.push(self.theme_picker.view(frame, area));
         }
         for area in &above {
-            self.pointer.hits.surface(Surface::Above, *area, true);
+            self.screen
+                .pointer
+                .hits
+                .surface(Surface::Above, *area, true);
         }
-        if self.menu.is_open() {
-            let hits = self.menu.view(frame, area, self.pointer.hover());
-            if let Some(area) = self.menu.area() {
-                self.pointer.hits.surface(Surface::Menu, area, false);
-            }
-            self.absorb(hits);
-        }
+        self.screen.draw_menu(frame, area);
         above.last().copied().or(window).unwrap_or_default()
-    }
-
-    fn draw_selection(&mut self, frame: &mut Frame) {
-        let buffer = frame.buffer_mut();
-        let done = self.point(|pointer, open| {
-            let _ = pointer.check_middle(open);
-            pointer.draw_selection(buffer, open)
-        });
-        if let Some(sel) = done {
-            let text = match sel.zone {
-                SelectionZone::Messages => {
-                    let area = self.pointer.conversation_area();
-                    Some(self.talk.selected(&sel, area))
-                }
-                _ => Pointer::selected(&sel, buffer, &self.field.input),
-            };
-            self.wants.extend(text.map(Want::Copy));
-        }
-        let anchor = Style::new().fg(theme::current().mode_build);
-        self.pointer.draw_anchor(buffer, anchor);
-    }
-
-    fn absorb(&mut self, hits: Vec<HitTarget>) {
-        let window = self.surfaces.floats.focused_window();
-        let window = window.filter(|_| self.front() == Front::Window);
-        self.pointer.absorb(hits, window);
     }
 }
 
@@ -2062,7 +1978,7 @@ impl Beneath for Open {
         match owner {
             ScrollOwner::Messages => Some(self.talk.panel.content_len()),
             ScrollOwner::Input => Some(self.field.input.content_len()),
-            ScrollOwner::Float(window) => self.surfaces.floats.content_len(window),
+            ScrollOwner::Float(window) => self.screen.floats.content_len(window),
             ScrollOwner::Question => self.question().map(QuestionForm::content_len),
             ScrollOwner::Picker(_) | ScrollOwner::Help => None,
         }
@@ -2072,7 +1988,7 @@ impl Beneath for Open {
         match owner {
             ScrollOwner::Messages => self.talk.panel.scroll_top(),
             ScrollOwner::Input => self.field.input.scroll_y(),
-            ScrollOwner::Float(window) => self.surfaces.floats.scroll_line(window).unwrap_or(0),
+            ScrollOwner::Float(window) => self.screen.floats.scroll_line(window).unwrap_or(0),
             ScrollOwner::Question => self.question().map_or(0, QuestionForm::scroll_line),
             ScrollOwner::Picker(_) | ScrollOwner::Help => 0,
         }
@@ -2082,7 +1998,7 @@ impl Beneath for Open {
         match owner {
             ScrollOwner::Messages => self.talk.panel.scroll_to_line(line),
             ScrollOwner::Input => self.field.input.scroll_to_line(line),
-            ScrollOwner::Float(window) => self.surfaces.floats.scroll_to_line(window, line),
+            ScrollOwner::Float(window) => self.screen.floats.scroll_to_line(window, line),
             ScrollOwner::Question => {
                 if let Some(Asking::Question(form)) = &mut self.asking {
                     form.scroll_to_line(line);
@@ -2108,9 +2024,17 @@ impl Beneath for Open {
         }
     }
 
+    fn field(&self) -> &InputBox {
+        &self.field.input
+    }
+
+    fn selected(&self, sel: &Selection, area: Rect) -> String {
+        self.talk.selected(sel, area)
+    }
+
     fn wheel(&mut self, surface: Surface, rows: i32) {
         match (surface, &mut self.asking) {
-            (Surface::Float(window), _) => self.surfaces.floats.scroll_window(window, rows),
+            (Surface::Float(window), _) => self.screen.floats.scroll_window(window, rows),
             (Surface::Question, Some(Asking::Question(form))) => form.scroll(rows),
             (Surface::Permission, Some(Asking::Permission { prompt, .. })) => prompt.scroll(rows),
             (Surface::Above, _) => self.scroll_above(rows),
@@ -2119,7 +2043,7 @@ impl Beneath for Open {
     }
 
     fn wheel_sideways(&mut self, window: u32, cells: i16) -> Dirty {
-        self.surfaces.floats.scroll_window_sideways(window, cells)
+        self.screen.floats.scroll_window_sideways(window, cells)
     }
 
     fn press_field(&mut self, area: Rect, at: Position) {
@@ -2132,7 +2056,7 @@ impl Beneath for Open {
     }
 
     fn is_menu_open(&self) -> bool {
-        self.menu.is_open()
+        self.screen.menu.is_open()
     }
 
     fn close_menu(&mut self) {

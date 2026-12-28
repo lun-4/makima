@@ -30,6 +30,7 @@ pub mod queue_panel;
 pub mod scrollbar;
 pub mod search_modal;
 pub mod session_layout;
+pub mod session_screen;
 pub mod split_layout;
 pub mod streaming_content;
 pub mod talk;

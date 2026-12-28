@@ -213,7 +213,7 @@ fn the_wheel_and_the_scrollbar_move_a_long_form() {
     assert_eq!(app.scroll_line(ScrollOwner::Question), 3);
     rendered(&mut app);
     let bar = ClickTarget::Scrollbar(ScrollOwner::Question);
-    let bar = app.pointer.hits.rect_of(bar).unwrap();
+    let bar = app.screen.pointer.hits.rect_of(bar).unwrap();
     let bottom = bar.bottom() - 1;
     app.update(mouse_event(
         MouseEventKind::Down(MouseButton::Left),

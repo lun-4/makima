@@ -1247,6 +1247,7 @@ impl Screen {
     }
 }
 
+const MENU_ITEM: &str = "YOLO";
 const FIRST: &str = "message 0 said";
 const LAST: &str = "message 59 said";
 
@@ -1263,6 +1264,26 @@ fn a_click_beside_a_window_closes_one(closes: bool) {
     assert!(!screen.window_heard().contains(&json!("close")), "inside");
     screen.click(SMALL.0 - 1, 1);
     assert_eq!(screen.window_heard().contains(&json!("close")), closes);
+}
+
+/// As in makima: a letter is for the message, and the menu goes.
+#[test]
+fn a_letter_closes_a_menu_and_is_written() {
+    let mut screen = opened();
+    let menu = json!({ "action": "permission_menu", "anchor": null });
+    screen.part(SessionPart::Surface(view::Surface {
+        name: "menu".to_owned(),
+        id: 0,
+        state: Some(serde_json::from_value(menu).unwrap()),
+    }));
+    assert!(screen.text().contains(MENU_ITEM));
+    screen.key(KeyCode::Down);
+    assert!(screen.text().contains(MENU_ITEM));
+    screen.keys("x");
+    assert!(!screen.text().contains(MENU_ITEM));
+    let told = screen.told();
+    let is_written = |act: &SessionAction| matches!(act, SessionAction::Compose(ComposeAction::Write(written)) if written.text == "x");
+    assert!(told.iter().any(is_written), "{told:?}");
 }
 
 #[test]
