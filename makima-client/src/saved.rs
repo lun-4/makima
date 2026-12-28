@@ -777,7 +777,12 @@ mod tests {
     fn a_session_that_was_emptied_is_not_opened_again_by_a_part_of_its_records() {
         let message = json!({ "t": "msg", "id": "m", "agent": ROOT, "d": {} });
         let emptied = json!({ "t": "compaction", "agent": ROOT, "ids": [], "messages": [] });
-        let saved = read(&[agent(ROOT, None), message, emptied, draft(None, "typed", &[])]);
+        let saved = read(&[
+            agent(ROOT, None),
+            message,
+            emptied,
+            draft(None, "typed", &[]),
+        ]);
         assert!(!saved.has_content(PLAN_STATE_KEY));
         assert!(saved.records().is_empty());
     }
