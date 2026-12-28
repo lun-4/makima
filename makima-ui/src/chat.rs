@@ -152,7 +152,8 @@ impl Chat {
                 self.talk.follows(!was_saved);
                 self.talk.show(total, at, items);
                 if let Some(known) = known {
-                    calls.retain(|id| !self.talk.panel.knows_call(id));
+                    let is_known = self.talk.panel.known_calls();
+                    calls.retain(|id| !is_known.contains(id.as_str()));
                     self.know_calls(calls, known, was_saved, None);
                 }
             }
@@ -188,12 +189,12 @@ impl Chat {
         batch: Option<&Arc<RestoreBatch>>,
     ) {
         let panel = &mut self.talk.panel;
-        for id in &calls {
-            if let Some(row) = known.row_of(id) {
-                panel.know_call(id, row);
-            }
-        }
+        let rows = calls
+            .iter()
+            .filter_map(|id| Some((id.clone(), known.row_of(id)?)));
+        panel.know_calls(rows.collect());
         if was_saved {
+            let calls: HashSet<String> = calls.into_iter().collect();
             let mut bodies = drawn_by_tools(panel.messages());
             bodies.retain(|id| calls.contains(id));
             panel.request_bodies(bodies, batch);

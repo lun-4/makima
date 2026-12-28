@@ -483,35 +483,32 @@ impl MessagesPanel {
             .is_some_and(|msg| msg.tool_raw_input.is_some())
     }
 
-    /// {known} is another row of the call. This one keeps what it says and how far it got.
-    pub fn know_call(&mut self, tool_id: &str, known: DisplayMessage) {
-        let Some(msg) = self.find_call_mut(tool_id) else {
-            return;
-        };
-        msg.tool_input = known.tool_input;
-        msg.tool_raw_input = known.tool_raw_input;
-        // One that is about to start is saved as if it had been interrupted.
-        let is_over = msg.role.tool_status() != Some(ToolStatus::InProgress);
-        if is_over || known.role.tool_status() == Some(ToolStatus::InProgress) {
-            msg.annotation = msg.annotation.take().or(known.annotation);
-            msg.tool_output = known.tool_output;
-            msg.cut_short = known.cut_short;
+    /// Those of which there is more than what the conversation says.
+    pub fn known_calls(&self) -> HashSet<&str> {
+        let mut known = HashSet::new();
+        collect_known(&self.messages, &mut known);
+        known
+    }
+
+    /// {known} has another row for each of these calls. Those here keep what they say and how far they got.
+    /// A long session brings many at once, so this looks for all of them in one pass.
+    pub fn know_calls(&mut self, mut known: HashMap<String, DisplayMessage>) {
+        let mut found = Vec::new();
+        take_known(&mut self.messages, &mut known, &mut found);
+        for KnownCall {
+            id,
+            body,
+            is_backgrounded,
+        } in found
+        {
+            if is_backgrounded {
+                self.backgrounded_tools.insert(id.clone());
+            }
+            self.live_bufs.extend(body.map(|body| (id.clone(), body)));
+            if self.cache.msg_count() > 0 {
+                self.redraw_call(&id);
+            }
         }
-        msg.render_header = known.render_header.or(msg.render_header.take());
-        msg.agent_link = known.agent_link.or(msg.agent_link);
-        if msg.tool_output.is_some() {
-            truncate_to_header(&mut msg.text);
-        }
-        let body = known.live_body;
-        if let Some(body) = &body {
-            msg.render_snapshot = Some(BufferSnapshot::from_arc(body.read()));
-        }
-        self.live_bufs
-            .extend(body.map(|body| (tool_id.to_owned(), body)));
-        if known.backgrounded {
-            self.backgrounded_tools.insert(tool_id.to_owned());
-        }
-        self.redraw_call(tool_id);
     }
 
     /// The event for a call that has its row by other ways.
@@ -2298,6 +2295,68 @@ fn find_call<'a>(messages: &'a [DisplayMessage], id: &str) -> Option<&'a Display
             find_call(&msg.calls, id)
         }
     })
+}
+
+fn collect_known<'a>(messages: &'a [DisplayMessage], known: &mut HashSet<&'a str>) {
+    for msg in messages {
+        if msg.tool_raw_input.is_some() {
+            known.extend(msg.role.tool_id());
+        }
+        collect_known(&msg.calls, known);
+    }
+}
+
+/// What the panel has to keep of a call that it knows now.
+struct KnownCall {
+    id: String,
+    body: Option<Arc<SharedBuf>>,
+    is_backgrounded: bool,
+}
+
+/// As [`find_call_mut`], the last row of a call is the one that counts.
+fn take_known(
+    messages: &mut [DisplayMessage],
+    known: &mut HashMap<String, DisplayMessage>,
+    found: &mut Vec<KnownCall>,
+) {
+    for msg in messages.iter_mut().rev() {
+        if known.is_empty() {
+            return;
+        }
+        let row = msg.role.tool_id().and_then(|id| known.remove_entry(id));
+        if let Some((id, mut row)) = row {
+            found.push(KnownCall {
+                id,
+                body: row.live_body.take(),
+                is_backgrounded: row.backgrounded,
+            });
+            know(msg, row);
+            if let Some(KnownCall {
+                body: Some(body), ..
+            }) = found.last()
+            {
+                msg.render_snapshot = Some(BufferSnapshot::from_arc(body.read()));
+            }
+        }
+        take_known(&mut msg.calls, known, found);
+    }
+}
+
+fn know(msg: &mut DisplayMessage, known: DisplayMessage) {
+    msg.tool_input = known.tool_input;
+    msg.tool_raw_input = known.tool_raw_input;
+    // One that is about to start is saved as if it had been interrupted.
+    let is_over = msg.role.tool_status() != Some(ToolStatus::InProgress);
+    if is_over || known.role.tool_status() == Some(ToolStatus::InProgress) {
+        msg.annotation = msg.annotation.take().or(known.annotation);
+        msg.tool_output = known.tool_output;
+        msg.cut_short = known.cut_short;
+    }
+    msg.render_header = known.render_header.or(msg.render_header.take());
+    msg.agent_link = known.agent_link.or(msg.agent_link);
+    if msg.tool_output.is_some() {
+        truncate_to_header(&mut msg.text);
+    }
 }
 
 /// What a worker drew of a call, which comes only once.
