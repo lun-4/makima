@@ -617,7 +617,8 @@ impl Journal {
             }
             void.extend(self.makers.remove(&id).unwrap_or_default());
         }
-        if let Some(by) = by {
+        // One that names itself would go back to itself for ever.
+        if let Some(by) = by.filter(|by| *by != id) {
             let made = self.makers.entry(by.clone()).or_default();
             made.push(id.clone());
             change.calls.push(by.clone());
