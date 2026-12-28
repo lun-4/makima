@@ -78,7 +78,10 @@ use crate::{
 };
 
 #[cfg(any(test, feature = "saved"))]
-use crate::saved::{RawEntry, Saved};
+use crate::{
+    saved::{RawEntry, Saved},
+    states::{Latest, States},
+};
 
 /// How long a worker may take to show that it is alive after the device woke up.
 const ALIVE_LIMIT: Duration = Duration::from_secs(4);
@@ -306,6 +309,8 @@ pub struct Session {
     queue: Queue,
     commands: Commands,
     workplaces: BTreeMap<String, Workplace>,
+    #[cfg(any(test, feature = "saved"))]
+    states: Option<States>,
     setups: Setups,
     surfaces: Surfaces,
     dialogs: Dialogs,
@@ -322,11 +327,12 @@ pub struct Session {
 
 #[cfg(any(test, feature = "saved"))]
 impl Session {
-    /// For a holder that wants everything that is [`Saved`]. That is large.
+    /// For a holder that wants everything that is [`Saved`], which is large, and what the worker says of agents.
     #[must_use]
     pub fn keeping_all(self) -> Self {
         Self {
             journal: self.journal.keeping_all(),
+            states: Some(States::default()),
             ..self
         }
     }
@@ -336,6 +342,41 @@ impl Session {
     #[must_use]
     pub fn saved(&self) -> Option<&Saved> {
         self.journal.saved()
+    }
+
+    /// How an agent stands towards new input, as a `makima_protocol::input::InputState`. This and the
+    /// next ones are for a holder that has all [kept](Self::keeping_all).
+    #[must_use]
+    pub fn input(&self, agent: &str) -> Option<Latest<'_>> {
+        self.states.as_ref()?.input(agent)
+    }
+
+    /// What an agent runs with, if it does, as a `makima_protocol::config::AgentConfig`.
+    #[must_use]
+    pub fn config(&self, agent: &str) -> Option<Latest<'_>> {
+        let version = self.states.as_ref()?.config(agent)?;
+        let raw = self.setups.config(agent)?;
+        Some(Latest { version, raw })
+    }
+
+    /// What all agents of the session have, as a `makima_protocol::session::SessionState`.
+    #[must_use]
+    pub fn shared(&self) -> Option<Latest<'_>> {
+        self.states.as_ref()?.session()
+    }
+
+    /// As a `makima_protocol::model::ModelList`.
+    #[must_use]
+    pub fn models(&self) -> Option<Latest<'_>> {
+        self.states.as_ref()?.models()
+    }
+
+    /// After a lost link the worker told all that it knows again. For a holder that subscribed
+    /// [itself](Self::joins).
+    pub fn is_told_again(&mut self) {
+        if let Some(states) = &mut self.states {
+            states.told_again();
+        }
     }
 
     fn keep(&mut self, out: &mut Out, params: &Raw) {
@@ -382,6 +423,8 @@ impl Session {
             queue: Queue::default(),
             commands: Commands::new(screen.themes.clone()),
             workplaces: BTreeMap::new(),
+            #[cfg(any(test, feature = "saved"))]
+            states: None,
             setups: Setups::new(screen.is_rich),
             surfaces,
             dialogs,
@@ -636,6 +679,10 @@ impl Session {
         self.alive_by = None;
         self.stopped_by = None;
         self.coming = None;
+        #[cfg(any(test, feature = "saved"))]
+        if let Some(states) = &mut self.states {
+            states.lost();
+        }
         self.setups.lost();
         self.surfaces.lost();
         if self.dialogs.is_logging_in() && !self.is_left {
@@ -989,6 +1036,10 @@ impl Session {
                         self.calls.recorded(&change);
                     }
                     self.keep_unsaid();
+                    #[cfg(any(test, feature = "saved"))]
+                    if let Some(states) = &mut self.states {
+                        states.stands(&standing.agent, standing.lifecycle.as_deref(), params);
+                    }
                     self.queue.stands(standing);
                 }
             }
@@ -1000,12 +1051,20 @@ impl Session {
                         Some(workplace) => self.workplaces.insert(news.agent.clone(), workplace),
                         None => self.workplaces.remove(&news.agent),
                     };
+                    #[cfg(any(test, feature = "saved"))]
+                    if let Some(states) = &mut self.states {
+                        states.configured(&news.agent, news.config.is_some());
+                    }
                     self.setups.configured(news);
                 }
             }
             SESSION_STATE => {
                 if let Some(news) = read::<SessionNews>(out, method, params) {
                     self.lives.saves(news.save_error.as_deref());
+                    #[cfg(any(test, feature = "saved"))]
+                    if let Some(states) = &mut self.states {
+                        states.shares(params);
+                    }
                     self.setups.stands(news);
                 }
             }
@@ -1016,6 +1075,10 @@ impl Session {
             }
             MODELS_LIST => {
                 if let Some(models) = read(out, method, params) {
+                    #[cfg(any(test, feature = "saved"))]
+                    if let Some(states) = &mut self.states {
+                        states.have_models(params);
+                    }
                     self.setups.have_models(models);
                 }
             }
@@ -2717,6 +2780,38 @@ mod tests {
 
     fn titled(title: &str) -> Value {
         json!({ "live": true, "record": { "t": "title", "title": title } })
+    }
+
+    /// What is known goes on until the next worker told all that it knows.
+    #[test]
+    fn a_state_that_is_not_told_again_is_over_once_the_link_is_back() {
+        const STAYS: &str = "stays";
+        const GOES: &str = "goes";
+        let mut holder = Holder::new(Word::Session);
+        holder.session = holder.session.keeping_all();
+        holder.connect();
+        let tells = |holder: &mut Holder, agent: &str| {
+            let input =
+                json!({ "agent": agent, "lifecycle": "live", "status": "idle", "presentation": 0 });
+            holder.hears(SESSION_INPUT, &input);
+            holder.hears(SESSION_CONFIG, &json!({ "agent": agent, "config": {} }));
+        };
+        let version = |holder: &Holder, agent: &str| {
+            let input = holder.session.input(agent).map(|it| it.version);
+            input.zip(holder.session.config(agent).map(|it| it.version))
+        };
+        tells(&mut holder, STAYS);
+        tells(&mut holder, GOES);
+        let before = version(&holder, STAYS);
+        let mut composer = Composer::new(iter::empty());
+        holder.does(|session, turn| session.let_go(turn, &mut composer));
+        assert_eq!(version(&holder, STAYS), before);
+        holder.connect();
+        tells(&mut holder, STAYS);
+        assert!(version(&holder, GOES).is_some());
+        holder.session.is_told_again();
+        assert!(version(&holder, STAYS) > before);
+        assert_eq!(version(&holder, GOES), None);
     }
 
     /// Whoever draws from it or gives it to plugins would find an empty session.

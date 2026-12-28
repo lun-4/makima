@@ -34,6 +34,8 @@ mod queue;
 mod saved;
 mod session;
 mod setup;
+#[cfg(any(test, feature = "saved"))]
+mod states;
 mod surfaces;
 mod tasks;
 mod time;
@@ -44,7 +46,10 @@ mod wire;
 mod writers;
 
 #[cfg(any(test, feature = "saved"))]
-pub use self::saved::{Draft, Saved, SavedCall};
+pub use self::{
+    saved::{Draft, Saved, SavedCall},
+    states::Latest,
+};
 
 #[cfg(test)]
 #[path = "../tests/journal/journals.rs"]

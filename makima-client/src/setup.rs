@@ -258,6 +258,11 @@ impl Setups {
         Some(format!("{provider}/{id}"))
     }
 
+    #[cfg(any(test, feature = "saved"))]
+    pub(crate) fn config(&self, agent: &str) -> Option<&Raw> {
+        self.configs.get(agent)
+    }
+
     fn setup(&self, agent: &str) -> Option<AgentSetup> {
         from_str(self.configs.get(agent)?.text()).ok()
     }
