@@ -3,7 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
+use futures_lite::future::or;
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::session::{AnswerRouter, SessionEventPump};
@@ -18,12 +21,16 @@ use makima_protocol::session::SessionEnd;
 use makima_protocol::tool::ToolHeader;
 use makima_providers::{ContentBlock, Message, Role};
 use serde_json::Value;
+use smol::Timer;
 
 use crate::RestoreItem;
 use crate::orchestration::ModelCatalog;
 use crate::published::Published;
 use crate::session_commands::SessionCommands;
 use crate::session_control::SessionControl;
+
+/// How long all plugins may be silent that are asked for headers.
+const HEADER_PATIENCE: Duration = Duration::from_secs(2);
 
 /// A session as its worker knows it.
 #[derive(Clone)]
@@ -215,19 +222,42 @@ pub(crate) struct Heading {
     annotation: Option<String>,
 }
 
-impl Heading {
-    /// Waits for the plugin, unless `is_soon`. Then it is the name of the tool instead.
-    pub(crate) async fn write(self, is_soon: bool) -> ToolHeader {
-        let text = match is_soon {
-            true => self.text.into_ready(),
-            false => self.text.await,
+/// Writes all of them, and waits for plugins for as long as one or the other goes on. A call whose plugin
+/// does not answer by then is headed by the name of its tool. If `is_soon`, nobody waits at all.
+pub(crate) async fn write_headings(headings: Vec<Heading>, is_soon: bool) -> Vec<ToolHeader> {
+    let mut headers = Vec::new();
+    let mut waiting = FuturesUnordered::new();
+    for (place, heading) in headings.into_iter().enumerate() {
+        let Heading {
+            id,
+            text,
+            annotation,
+        } = heading;
+        let text = match text {
+            HeaderFuture::Ready(text) => text.text(),
+            HeaderFuture::Pending { fallback, fut } => {
+                waiting.push(async move { (place, fut.await) });
+                fallback
+            }
         };
-        ToolHeader {
-            id: self.id,
-            text: text.text(),
-            annotation: self.annotation,
-        }
+        headers.push(ToolHeader {
+            id,
+            text,
+            annotation,
+        });
     }
+    while !is_soon && !waiting.is_empty() {
+        let written = or(waiting.next(), async {
+            Timer::after(HEADER_PATIENCE).await;
+            None
+        });
+        let Some((place, text)) = written.await else {
+            tracing::warn!(calls = waiting.len(), "plugins do not head their calls");
+            break;
+        };
+        headers[place].text = text.text();
+    }
+    headers
 }
 
 /// The headings of the calls that {journal} has saved, those of {ids} or all.
@@ -684,5 +714,36 @@ mod tests {
         let (mut calls, _, _) = opened(history());
         calls.close(SESSION);
         assert!(calls.restore_item(&request(None)).is_none());
+    }
+
+    /// A plugin that never answers costs only its own row.
+    #[test]
+    fn a_header_that_does_not_come_keeps_no_other_back() {
+        let heading = |id: &str, text: HeaderFuture| Heading {
+            id: id.to_owned(),
+            text,
+            annotation: None,
+        };
+        let pending = |fut| HeaderFuture::Pending {
+            fallback: TOOL.to_owned(),
+            fut,
+        };
+        let headings = vec![
+            heading("hangs", pending(Box::pin(std::future::pending()))),
+            heading(
+                "comes",
+                pending(Box::pin(async { HeaderResult::plain("ls".into()) })),
+            ),
+            heading(
+                "is_there",
+                HeaderFuture::Ready(HeaderResult::plain("pwd".into())),
+            ),
+        ];
+        let headers = smol::block_on(write_headings(headings, false));
+        let texts: Vec<_> = headers.iter().map(|it| (&*it.id, &*it.text)).collect();
+        assert_eq!(
+            texts,
+            [("hangs", TOOL), ("comes", "ls"), ("is_there", "pwd")]
+        );
     }
 }

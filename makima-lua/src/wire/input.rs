@@ -75,7 +75,7 @@ use crate::session_commands::{
 };
 use crate::session_control::SessionControl;
 use crate::session_login::{LoginSetup, OpenLogin};
-use crate::tool_calls::{SessionEnding, SessionServices, headings};
+use crate::tool_calls::{SessionEnding, SessionServices, headings, write_headings};
 
 pub(super) const NOT_CONFIGURABLE: &str = "this session cannot be configured";
 const NO_COMMANDS: &str = "this session runs no commands";
@@ -884,10 +884,7 @@ impl SessionInput {
                         let ids = ids.map(HashSet::from_iter);
                         headings(tools.as_deref(), &journal, ids)
                     });
-                    let mut headers = Vec::new();
-                    for heading in headings.await {
-                        headers.push(heading.write(is_soon).await);
-                    }
+                    let headers = write_headings(headings.await, is_soon).await;
                     encode_outcome::<TOOL_HEADERS>(id, Ok(ToolHeaders { headers }))
                 });
                 Ok(())
