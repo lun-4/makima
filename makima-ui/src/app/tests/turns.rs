@@ -1053,3 +1053,34 @@ fn nothing_is_processed_any_more_after_a(ends: fn(&mut App)) {
     ends(&mut app);
     assert!(!rendered(&mut app).contains(PROCESSING));
 }
+
+/// The last that was heard of the agent is that it works.
+#[test]
+fn a_tab_whose_worker_was_lost_in_a_turn_can_be_left() {
+    let mut app = streaming_app();
+    app.stand_in_stands(TurnStatus::Running, app.run_id);
+    app.worker_lost();
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(
+        matches!(actions[..], [Action::ManualExit]),
+        "{:?}",
+        app.exit_request
+    );
+}
+
+/// The same with the chat of a subagent in front, which works too.
+#[test]
+fn a_lost_tab_with_a_subagent_in_front_can_be_left() {
+    let mut app = streaming_app();
+    app.stand_in_stands(TurnStatus::Running, app.run_id);
+    let mut app = with_subagent(app, TASK_ID);
+    app.run_builtin(BuiltinAction::NextChat);
+    assert_eq!(app.active_chat, 1);
+    app.worker_lost();
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(
+        matches!(actions[..], [Action::ManualExit]),
+        "{:?}",
+        app.exit_request
+    );
+}

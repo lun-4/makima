@@ -154,6 +154,9 @@ impl App {
     }
 
     pub(super) fn chat_streaming(&self, index: usize) -> bool {
+        if self.phase.is_over() {
+            return false;
+        }
         let live = self.chats[index]
             .agent_id
             .and_then(|id| self.agent_input(id))

@@ -725,6 +725,10 @@ impl App {
         self.focused_streaming()
             || self.focused_input().is_some_and(|input| {
                 input.status != TurnStatus::Idle || input.held || !input.queue.is_empty()
+        // Nobody is left to stop what the worker said last.
+        if self.phase.is_over() {
+            return false;
+        }
             })
     }
 
