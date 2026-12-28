@@ -314,7 +314,10 @@ command = ['sh', '-c', 'echo began >> log; exec cat']
 ";
     const TAB_COMMAND: &str = "makima.api.register_command({
         name = '/tab', description = 'another tab', tui_only = true,
-        handler = function() makima.session.new({ focus = true }) end,
+        handler = function()
+            makima.session.new({ focus = true })
+            makima.notify('tab ' .. #makima.session.live() .. ' is open')
+        end,
     })";
     let home = Home::new();
     let config = home.path().join(".config").join(APP_DIR);
@@ -323,10 +326,11 @@ command = ['sh', '-c', 'echo began >> log; exec cat']
     let log = || fs::read_to_string(home.project().join("log")).unwrap_or_default();
     let mut tui = open_tui(&home, &["--prompt", PROMPT]);
     let mut turns = vec![home.provider.next_turn()];
-    for tab in ["second", "third"] {
+    for (tab, is_open) in [("second", "tab 2 is open"), ("third", "tab 3 is open")] {
         tui.wait_for_text("working on it");
         tui.type_keys(b"/tab\r");
-        tui.wait_for_frame("working on it", false);
+        // Until then keys go to the tab before it.
+        tui.wait_for_text(is_open);
         tui.type_keys(tab.as_bytes());
         tui.type_keys(ENTER);
         turns.push(home.provider.next_turn());
