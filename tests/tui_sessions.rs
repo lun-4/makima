@@ -444,7 +444,8 @@ fn what_was_sent_before_the_tui_ends_is_the_draft(is_killed: bool) {
     let mut tui = open_tui(&home, &[]);
     tui.wait_for_word(PROMPT_MARK);
     tui.type_keys(b"@slow:x remember");
-    tui.wait_for_word("remember");
+    // The keys may come in two turns, and each draws only what is new.
+    tui.wait_for_text("remember");
     tui.type_keys(ENTER);
     // It left the input, and has not arrived.
     tui.wait_for_frame("remember", false);
