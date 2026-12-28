@@ -97,6 +97,8 @@ pub struct Saved {
     has_more: bool,
     /// All of them, until there is something to lose.
     records: Vec<Raw>,
+    /// There was something to lose, also if it is gone now. Later records alone make no session.
+    was_begun: bool,
     is_unread: bool,
 }
 
@@ -241,7 +243,8 @@ impl Saved {
             self.has_gap();
         }
         self.take(&record);
-        match self.has_more || self.transcript.has_messages() {
+        self.was_begun |= self.has_more || self.transcript.has_messages();
+        match self.was_begun {
             true => self.records = Vec::new(),
             false => self.records.push(record),
         }
@@ -767,6 +770,16 @@ mod tests {
             2,
             "and it can be opened again by them"
         );
+    }
+
+    /// The rest of the records would open as another session.
+    #[test]
+    fn a_session_that_was_emptied_is_not_opened_again_by_a_part_of_its_records() {
+        let message = json!({ "t": "msg", "id": "m", "agent": ROOT, "d": {} });
+        let emptied = json!({ "t": "compaction", "agent": ROOT, "ids": [], "messages": [] });
+        let saved = read(&[agent(ROOT, None), message, emptied, draft(None, "typed", &[])]);
+        assert!(!saved.has_content(PLAN_STATE_KEY));
+        assert!(saved.records().is_empty());
     }
 
     #[test]
