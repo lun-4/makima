@@ -31,6 +31,7 @@ const MISSED: &str = "…\n";
 const FAILED: &str = "failed";
 const NOBODY_KNOWS: &str = "nobody knows why";
 
+const BETWEEN_THOUGHTS: &str = "\n\n";
 #[derive(Default)]
 struct Writing {
     text: String,
@@ -38,6 +39,8 @@ struct Writing {
     /// The ids and names of calls that have no record yet, in the order they came.
     coming: Vec<(String, String)>,
     retry: Option<String>,
+    /// More of it is another thought.
+    has_thought: bool,
     /// All of the answer is here. Its record comes only after that, so it stays until then.
     is_complete: bool,
 }
@@ -104,7 +107,16 @@ impl Lives {
             }
             Happening::Thinking { text } => {
                 let has_missed = self.missed.remove(agent);
-                add(&mut self.goes_on(agent).thinking, text, has_missed);
+                let writing = self.goes_on(agent);
+                if mem::take(&mut writing.has_thought) {
+                    writing.thinking.push_str(BETWEEN_THOUGHTS);
+                }
+                add(&mut writing.thinking, text, has_missed);
+            }
+            Happening::Thought => {
+                if let Some(writing) = self.writing.get_mut(agent) {
+                    writing.has_thought = !writing.thinking.is_empty();
+                }
             }
             // What a call makes is not what the model writes.
             Happening::CallComing {
@@ -573,6 +585,23 @@ mod tests {
         let retry = json!({ "type": "retry", "attempt": 1, "message": "Busy" });
         hear(&mut lives, &[retry]);
         let retried = Live {
+    #[test]
+    fn thoughts_that_come_in_parts_stay_apart() {
+        let thought = |text: &str| json!({ "type": "thinking_delta", "text": text });
+        let end = json!({ "type": "thinking_block_end" });
+        let events = [
+            &end,
+            &thought("on"),
+            &thought("e"),
+            &end,
+            &thought("two"),
+            &end,
+        ];
+        let mut lives = lives(&events.map(Value::clone));
+        let shown = show(&mut lives, ROOT).0.unwrap();
+        assert_eq!(shown.thinking, "one\n\ntwo");
+    }
+
             retry: Some(RETRY.to_owned()),
             ..live(true, "")
         };

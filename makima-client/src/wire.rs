@@ -562,6 +562,8 @@ tagged! {
         "thinking_delta" => Thinking { text: String },
         // The parent is the call that made this one.
         "tool_pending" => CallComing { id: String, parent: Option<String>, name: String },
+        // One part of the thoughts is over.
+        "thinking_block_end" => Thought,
         "tool_start" => CallStarted {
             id: String,
             parent: Option<String>,
