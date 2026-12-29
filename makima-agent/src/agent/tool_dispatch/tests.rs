@@ -870,6 +870,7 @@ fn pre_tool_hook_sees_doom_loop_repeats(answer: fn(&Value) -> PreToolVerdict, ex
 
         process_tool_calls(
             response,
+            &[],
             &mut RecentCalls::new(),
             ActorHistory::new(&mut history),
             &event_tx,
@@ -932,6 +933,7 @@ fn the_model_repeats_itself_in_any_spelling() {
 
         process_tool_calls(
             response,
+            &[],
             &mut RecentCalls::new(),
             ActorHistory::new(&mut history),
             &crate::EventSender::new(event_tx),
@@ -1219,6 +1221,7 @@ fn a_call_that_its_turn_drops_ends_its_output_hook() {
                 usage: Default::default(),
                 stop_reason: None,
             },
+            &[],
             &mut recent,
             ActorHistory::new(&mut history),
             &ctx.event_tx,
@@ -4039,6 +4042,7 @@ fn cancel_at_a_held_gate_starts_no_call() {
         {
             let mut calls = Box::pin(process_tool_calls(
                 response,
+                &[],
                 &mut recent,
                 ActorHistory::new(&mut history),
                 &event_tx,
@@ -4798,6 +4802,7 @@ fn a_moved_call_returns_a_receipt_and_saves_its_output() {
 
         process_tool_calls(
             one_call(SLOW_ID),
+            &[],
             &mut RecentCalls::new(),
             ActorHistory::new(&mut history),
             &event_tx,

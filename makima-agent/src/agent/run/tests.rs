@@ -2077,6 +2077,65 @@ fn pre_tool_hook_budget_covers_unavailable_tools() {
     });
 }
 
+/// No journal can keep such an input. A tool that needs none would have run with its defaults.
+#[test_case(100, true ; "as_deep_as_a_journal_can_keep")]
+#[test_case(101, false ; "deeper")]
+fn a_call_with_an_input_that_is_nested_too_deeply_does_not_run(levels: usize, runs: bool) {
+    const TOOL: &str = "report_result";
+    smol::block_on(async {
+        let nested = format!("{}{}", "[".repeat(levels - 1), "]".repeat(levels - 1));
+        let nested: Value = serde_json::from_str(&nested).unwrap();
+        let input = serde_json::json!({ "nested": nested });
+        let provider = MockProvider::new(vec![
+            Ok(tool_use_response(TOOL, input.clone())),
+            Ok(text_response(StopReason::EndTurn)),
+        ]);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let ran = Arc::new(Mutex::new(false));
+        let recorded = Arc::clone(&ran);
+        let report = crate::tools::local_tool(ToolAudience::MODEL, move |_, _ctx| {
+            *recorded.lock().unwrap() = true;
+            Box::pin(async { Ok("ran".into()) })
+        });
+        agent = agent.with_local_tools(Arc::new(HashMap::from([(TOOL.into(), report)])));
+        agent.tools = RequestTools::assembled(
+            serde_json::json!([{"name":TOOL,"description":"fixture","input_schema":{"type":"object"}}]),
+            &agent.config,
+            &agent.model,
+        );
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(*ran.lock().unwrap(), runs);
+        let blocks = history
+            .as_slice()
+            .iter()
+            .flat_map(|message| &message.content);
+        let mut told = Vec::new();
+        for block in blocks {
+            match block {
+                ContentBlock::ToolUse { input: kept, .. } => {
+                    let expected = if runs {
+                        input.clone()
+                    } else {
+                        serde_json::json!({})
+                    };
+                    assert_eq!(*kept, expected);
+                }
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => told.push((content.contains("nested"), *is_error)),
+                _ => {}
+            }
+        }
+        assert_eq!(told, [(!runs, !runs)]);
+    });
+}
+
 /// The hook stops the first call and its sibling, neither runs, and the
 /// turn fails instead of asking the model again.
 #[test]

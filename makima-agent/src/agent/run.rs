@@ -1145,7 +1145,7 @@ impl<'h> Agent<'h> {
         if delivery.is_delivered() {
             self.record_request(inputs, messages);
         }
-        let response = match result {
+        let mut response = match result {
             Ok(r) => {
                 self.reauth_attempts = 0;
                 self.repeat_request = false;
@@ -1180,6 +1180,7 @@ impl<'h> Agent<'h> {
             }
         };
         self.num_turns += 1;
+        let too_deep = tool_dispatch::take_deep_inputs(&mut response.message);
 
         let has_tools = response.message.has_tool_calls();
         let stop_reason = response.stop_reason;
@@ -1202,7 +1203,8 @@ impl<'h> Agent<'h> {
 
         if has_tools {
             let history_len_before = self.history.len();
-            self.process_tool_calls(response, attachments).await?;
+            self.process_tool_calls(response, &too_deep, attachments)
+                .await?;
             self.check_tool_abort()?;
             // No request carries a round that a cancel cut short, so a
             // resend drops it with the rest of what the cancel left.
@@ -1394,12 +1396,14 @@ impl<'h> Agent<'h> {
     async fn process_tool_calls(
         &mut self,
         response: StreamResponse,
+        too_deep: &[String],
         attachments: Option<Arc<HashMap<String, ToolActivation>>>,
     ) -> Result<(), AgentError> {
         let mut ctx = self.tool_context()?;
         ctx.advertised_attachments = attachments;
         tool_dispatch::process_tool_calls(
             response,
+            too_deep,
             &mut self.recent_calls,
             self.history.reborrow(),
             &self.event_tx,

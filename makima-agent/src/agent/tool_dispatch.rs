@@ -37,12 +37,16 @@ use crate::{
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
-use makima_providers::{ContentBlock, StreamResponse};
+use makima_providers::{ContentBlock, Message, StreamResponse};
 use makima_storage::session_state::{StoredCallResult, StoredCallStatus};
 
 const BACKGROUND_RECEIPT: &str =
     "Running in the background. Its result will arrive as a message when it finishes.";
 pub(crate) const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
+/// Each reader of a session stops at 128 levels, and a record, its group and a line of the wire are around
+/// an input. A deeper one would leave a session that nobody opens again.
+const MOST_INPUT_LEVELS: usize = 100;
+const TOO_DEEP: &str = "The arguments are nested more than 100 levels deep, so the call did not run. Call it again with flatter arguments.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 /// Starts the error for a hook whose answer is no output, before its slot.
@@ -1373,8 +1377,36 @@ async fn execute_mcp_tool(
 
 /// Gives each call the one name of its tool, flags doom-loop repeats, then runs
 /// the calls in parallel.
+/// Takes away every input that no journal can keep, and gives the calls that had them. Those must not run.
+pub(super) fn take_deep_inputs(message: &mut Message) -> Vec<String> {
+    let mut calls = Vec::new();
+    for block in &mut message.content {
+        if let ContentBlock::ToolUse {
+            id, name, input, ..
+        } = block
+            && is_deeper(input, MOST_INPUT_LEVELS)
+        {
+            warn!(tool = %name, "an input is nested too deeply");
+            *input = json!({});
+            calls.push(id.clone());
+        }
+    }
+    calls
+}
+
+fn is_deeper(value: &Value, levels: usize) -> bool {
+    let is_too_deep = |value: &Value| levels == 0 || is_deeper(value, levels - 1);
+    match value {
+        Value::Array(items) => levels == 0 || items.iter().any(is_too_deep),
+        Value::Object(items) => levels == 0 || items.values().any(is_too_deep),
+        _ => false,
+    }
+}
+
+/// `too_deep` is from [`take_deep_inputs`].
 pub(super) async fn process_tool_calls(
     mut response: StreamResponse,
+    too_deep: &[String],
     recent_calls: &mut RecentCalls,
     mut history: ActorHistory<'_>,
     event_tx: &EventSender,
@@ -1396,6 +1428,7 @@ pub(super) async fn process_tool_calls(
 
     execute_tool_calls(
         tool_uses,
+        too_deep,
         false,
         recent_calls,
         history,
@@ -1422,6 +1455,7 @@ pub(super) async fn resume_tool_calls(
     }
     execute_tool_calls(
         calls,
+        &[],
         true,
         recent_calls,
         history,
@@ -1432,8 +1466,10 @@ pub(super) async fn resume_tool_calls(
     .await
 }
 
+#[expect(clippy::too_many_arguments, reason = "one for each part of a turn")]
 async fn execute_tool_calls(
     tool_uses: Vec<(String, String, Value)>,
+    too_deep: &[String],
     restarting: bool,
     recent_calls: &mut RecentCalls,
     mut history: ActorHistory<'_>,
@@ -1442,6 +1478,7 @@ async fn execute_tool_calls(
     cancel_reason: Option<&ReasonedCancelToken>,
 ) -> Result<(), AgentError> {
     let mut immediate_errors: Vec<ToolDoneEvent> = Vec::new();
+    let mut refused: Vec<(ToolDoneEvent, &str)> = Vec::new();
     let mut runnable: Vec<(String, String, Value, bool)> = Vec::new();
 
     for (id, name, input) in tool_uses {
@@ -1456,14 +1493,14 @@ async fn execute_tool_calls(
             .get(canonical_tool_name(&name))
             .is_some_and(|entry| entry.tool.children().is_some());
         let repeated = recent_calls.repeats(&name, &input, holds_calls);
-        if restarting
+        let failed = |reason| ToolDoneEvent::failed(id.clone(), Arc::from(name.as_str()), reason);
+        if too_deep.contains(&id) {
+            refused.push((failed(TOO_DEEP), TOO_DEEP));
+        } else if restarting
             && !matches!(resolve(ctx, &name).route, Route::Native(ref entry) if entry.tool.resumable())
         {
-            immediate_errors.push(ToolDoneEvent::failed(
-                id.clone(),
-                Arc::from(name.as_str()),
-                super::history::RESTART_TOOL_INTERRUPTION,
-            ));
+            let reason = super::history::RESTART_TOOL_INTERRUPTION;
+            refused.push((failed(reason), reason));
         } else {
             runnable.push((id, name, input, repeated));
         }
@@ -1477,8 +1514,9 @@ async fn execute_tool_calls(
         CallFeed::of_ended(done.call.clone(), Arc::clone(&done.tool), event_tx.clone())
             .end(done.clone());
     };
-    for err in &immediate_errors {
-        refuse(err, super::history::RESTART_TOOL_INTERRUPTION);
+    for (done, reason) in refused {
+        refuse(&done, reason);
+        immediate_errors.push(done);
     }
 
     let owner = ctx.managed_turn.as_ref().and_then(|turn| {
