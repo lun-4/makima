@@ -267,7 +267,6 @@ impl Setups {
         from_str(self.configs.get(agent)?.text()).ok()
     }
 
-    /// The link is gone, and the next worker knows nothing of this client.
     /// Tells the plugins of the session that it is in front, once per opening, as the makima TUI does.
     pub(crate) fn front(&self, session: &str) -> Option<Call> {
         let focused = Autocmd {
@@ -287,6 +286,7 @@ impl Setups {
         self.is_changed = true;
     }
 
+    /// The link is gone, and the next worker knows nothing of this client.
     pub(crate) fn lost(&mut self) {
         self.told_views.clear();
         // The journal may have more by the time it is back.

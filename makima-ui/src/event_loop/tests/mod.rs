@@ -198,8 +198,6 @@ impl TabCtx {
 }
 
 impl EventLoop<'_> {
-    /// Has the worker know the agent that the user looks at, as it would from
-    /// the views of the next frame.
     /// Has every tab hear what came, as a turn of the loop does, and shows none of what happened yet.
     pub(in crate::event_loop) fn hear_unshown(&mut self) {
         for runtime in &mut self.sessions {
@@ -207,6 +205,8 @@ impl EventLoop<'_> {
         }
     }
 
+    /// Has the worker know the agent that the user looks at, as it would from
+    /// the views of the next frame.
     pub(in crate::event_loop) fn sync_orchestration(&mut self) {
         self.hear_unshown();
         let selected = live_agent(self, self.focused);
