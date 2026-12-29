@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use event_listener::{Event, EventListener};
+use futures::future::join_all;
 use makima_commands::{
     AgentTurn, CommandBehavior, CommandContent, CommandDocs, CommandError, CommandFuture,
     CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, Producer, ProducerPrecedence,
@@ -1137,13 +1138,14 @@ async fn run(
             Step::Command(McpCommand::Rest { ack, ready: again }) => {
                 has_begun = false;
                 ready = Some(again);
+                let mut transports = Vec::new();
                 for entry in &mut inner.entries {
-                    let old = entry.clear_connection();
+                    transports.extend(entry.clear_connection());
                     if entry.status != McpServerStatus::Disabled && entry.config.is_some() {
                         entry.status = McpServerStatus::Connecting;
                     }
-                    shutdown_transport(old).await;
                 }
+                shutdown_transports(transports).await;
                 // Whoever waited for it looks at once.
                 inner.generation += 1;
                 publish(&inner, &published);
@@ -1246,16 +1248,12 @@ async fn handle_reconnect(
 async fn shutdown_all(inner: &mut McpManagerInner) {
     let mut transports = Vec::new();
     for entry in &mut inner.entries {
-        if let Some(transport) = entry.clear_connection() {
-            transports.push(transport);
-        }
+        transports.extend(entry.clear_connection());
         if entry.status != McpServerStatus::Disabled {
             entry.status = McpServerStatus::Failed("shutdown".into());
         }
     }
-    for transport in transports {
-        shutdown_transport(Some(transport)).await;
-    }
+    shutdown_transports(transports).await;
     info!("MCP command loop shutting down");
 }
 
@@ -1297,6 +1295,12 @@ async fn shutdown_transport(transport: Option<Arc<dyn McpTransport>>) {
         kill_process_groups(&transport.child_pids());
         transport.shutdown().await;
     }
+}
+
+/// All at the same time, as whoever waits for that does not wait long, and one server may take its time.
+async fn shutdown_transports(transports: Vec<Arc<dyn McpTransport>>) {
+    let ending = transports.into_iter().map(Some).map(shutdown_transport);
+    join_all(ending).await;
 }
 
 fn status_from_err(e: &McpError) -> McpServerStatus {

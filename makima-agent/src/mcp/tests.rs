@@ -4,7 +4,7 @@ use super::tool_search::{
 use super::*;
 #[cfg(unix)]
 use crate::test_util::HANG_GUARD;
-use async_lock::Mutex as AsyncMutex;
+use async_lock::{Barrier, Mutex as AsyncMutex};
 use config::{RawServerConfig, RawStdioFields, RawTransport};
 use makima_config::GatedFile;
 use makima_config::locations::PROJECT_DIR;
@@ -194,10 +194,15 @@ struct FakeTransport {
     call_entered: flume::Sender<()>,
     call_entered_rx: flume::Receiver<()>,
     call_gate: AsyncMutex<()>,
+    ends_with: Option<Arc<Barrier>>,
 }
 
 impl FakeTransport {
     fn new() -> Arc<Self> {
+        Self::ending_with(None)
+    }
+
+    fn ending_with(ends_with: Option<Arc<Barrier>>) -> Arc<Self> {
         let (call_entered, call_entered_rx) = flume::bounded(1);
         Arc::new(Self {
             name: Arc::from("fake"),
@@ -205,6 +210,7 @@ impl FakeTransport {
             call_entered,
             call_entered_rx,
             call_gate: AsyncMutex::new(()),
+            ends_with,
         })
     }
 
@@ -238,7 +244,11 @@ impl McpTransport for FakeTransport {
     }
     fn shutdown<'a>(&'a self) -> transport::BoxFuture<'a, ()> {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {})
+        Box::pin(async {
+            if let Some(told) = &self.ends_with {
+                told.wait().await;
+            }
+        })
     }
     fn server_name(&self) -> &Arc<str> {
         &self.name
@@ -731,6 +741,25 @@ fn ready_settles_every_server_status() {
         assert!(failed("unspawnable-srv"));
         assert_eq!(*status("disabled-srv"), McpServerStatus::Disabled);
     });
+}
+
+/// Whoever rests them waits 2 seconds at most, and one of them may need longer. Here neither ends before the
+/// other was told to.
+#[test]
+fn servers_are_all_told_to_end_at_once() {
+    let told = Arc::new(Barrier::new(2));
+    let transports: Vec<Arc<dyn McpTransport>> = (0..2)
+        .map(|_| FakeTransport::ending_with(Some(Arc::clone(&told))) as _)
+        .collect();
+    let ended = async {
+        shutdown_transports(transports).await;
+        true
+    };
+    let hangs = async {
+        smol::Timer::after(HANG_GUARD).await;
+        false
+    };
+    assert!(smol::block_on(futures_lite::future::or(ended, hangs)));
 }
 
 #[test]
