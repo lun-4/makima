@@ -153,6 +153,11 @@ struct ClickParams<'a> {
 }
 
 impl Calls {
+    /// A build without the feature has no code for them.
+    fn has_milestones(&self) -> bool {
+        cfg!(any(test, feature = "milestones")) && self.has_milestones
+    }
+
     /// Both as in [`Screen`](crate::Screen).
     pub(crate) fn new(is_rich: bool, has_milestones: bool) -> Self {
         Self {
@@ -211,7 +216,7 @@ impl Calls {
     /// An agent is described, and with it the call that started it.
     pub(crate) fn described(&mut self, subagent: &Subagent) {
         let is_new = !self.started.contains_key(&subagent.agent);
-        if !self.has_milestones || !is_new || subagent.call.is_empty() {
+        if !self.has_milestones() || !is_new || subagent.call.is_empty() {
             return;
         }
         let started = Started {
@@ -266,11 +271,11 @@ impl Calls {
     /// `SESSION_EVENT`, by `agent`.
     pub(crate) fn happened(&mut self, journal: &mut Journal, agent: &str, happening: Happening) {
         match happening {
-            Happening::AnswerDone { usage, cost, .. } if self.has_milestones => {
+            Happening::AnswerDone { usage, cost, .. } if self.has_milestones() => {
                 let cost = cost.and_then(|cost| micros(cost.text()));
                 self.answered(agent, usage, cost);
             }
-            Happening::CallsDone if self.has_milestones => self.are_over(journal, agent),
+            Happening::CallsDone if self.has_milestones() => self.are_over(journal, agent),
             Happening::CallStarted {
                 id,
                 summary,
@@ -601,7 +606,7 @@ impl Calls {
         if spent.used.is_none() {
             spent.noted = journal.end(call).and_then(|end| end.usage.clone());
         }
-        (self.has_milestones && spent != Spent::default()).then_some(spent)
+        (self.has_milestones() && spent != Spent::default()).then_some(spent)
     }
 
     /// Without what there is to know besides.
@@ -665,11 +670,11 @@ impl Calls {
                 false => output_lines(journal, &call.id),
             },
             // Hundreds of rows, for whoever draws them.
-            made: match self.has_milestones {
+            made: match self.has_milestones() {
                 true if has_made => self.made(journal, &call.id),
                 _ => Vec::new(),
             },
-            made_before: match self.has_milestones {
+            made_before: match self.has_milestones() {
                 true => left_out(journal, &call.id, MADE_ROWS),
                 false => 0,
             },

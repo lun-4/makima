@@ -330,6 +330,10 @@ fn the_core_does_what_the_scenarios_say() {
         if only.as_ref().is_some_and(|only| !name.contains(only)) {
             continue;
         }
+        if read(&name)["milestones"] == true && !HAS_MILESTONES {
+            println!("{name} is for a client with milestones");
+            continue;
+        }
         println!("{name}");
         let at = not_yet.iter().position(|listed| *listed == name);
         let is_listed = at.map(|at| not_yet.swap_remove(at)).is_some();

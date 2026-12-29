@@ -726,6 +726,11 @@ impl Journal {
 }
 
 impl Journal {
+    /// A build without the feature has no code for them.
+    fn has_milestones(&self) -> bool {
+        cfg!(any(test, feature = "milestones")) && self.has_milestones
+    }
+
     /// `has_milestones` as in [`Screen`](crate::Screen).
     pub(crate) fn new(has_milestones: bool) -> Self {
         Self {
@@ -764,7 +769,7 @@ impl Journal {
             hidden: self.hidden.clone(),
             #[cfg(any(test, feature = "saved"))]
             saved: self.saved.as_deref().map(|saved| Box::new(saved.anew())),
-            ..Self::new(self.has_milestones)
+            ..Self::new(self.has_milestones())
         }
     }
 
@@ -1119,7 +1124,7 @@ impl Journal {
     /// The agent submitted this. As in a session of makima, it is only here for as long as the session
     /// is open.
     pub(crate) fn show_plan(&mut self, agent: &str, path: String, text: String) {
-        if self.has_milestones {
+        if self.has_milestones() {
             let plan = Piece::Milestone(Milestone::Plan { path, text });
             self.of(agent).add(None, vec![plan]);
         }
@@ -1128,7 +1133,7 @@ impl Journal {
     /// `SESSION_EVENT`, by `agent`. Only for what no record says.
     pub(crate) fn happened(&mut self, agent: &str, happening: &Happening) -> Change {
         let row = match happening {
-            _ if !self.has_milestones => None,
+            _ if !self.has_milestones() => None,
             Happening::Compacting {
                 strategy,
                 context_size,
@@ -1261,13 +1266,13 @@ impl Journal {
                     return;
                 }
                 // A history that was put there as a whole, as in a copy of a session.
-                if self.has_milestones && self.of(&agent).moments.is_empty() {
+                if self.has_milestones() && self.of(&agent).moments.is_empty() {
                     for (id, message) in ids.into_iter().zip(messages) {
                         self.say(&agent, Some(id), message, change);
                     }
                     return;
                 }
-                let row = match self.has_milestones {
+                let row = match self.has_milestones() {
                     true => Some(self.compactions.recorded(&agent, summary_of(&messages))),
                     false => None,
                 };
@@ -1295,7 +1300,7 @@ impl Journal {
                 note,
             } => {
                 change.went_back.push(agent.clone());
-                let has_milestones = self.has_milestones;
+                let has_milestones = self.has_milestones();
                 let conversation = self.of(&agent);
                 conversation.failure = None;
                 let kept = conversation.go_back(target.as_deref());
@@ -1322,7 +1327,7 @@ impl Journal {
                     agent: about,
                 } = posted.post;
                 let level = level.unwrap_or_else(|| INFO.to_owned());
-                let piece = match self.has_milestones {
+                let piece = match self.has_milestones() {
                     true => Piece::Milestone(Milestone::Post {
                         text,
                         level,
@@ -1409,7 +1414,7 @@ impl Journal {
                 if self.root.as_ref() == Some(&agent) {
                     self.context_size = outcome.context_size.unwrap_or(self.context_size);
                 }
-                let is_told = self.has_milestones && outcome.was_stopped();
+                let is_told = self.has_milestones() && outcome.was_stopped();
                 let generation = self.generation(&agent);
                 let conversation = self.of(&agent);
                 conversation.resent = None;
@@ -1609,9 +1614,9 @@ impl Journal {
         }
         let is_answer = message.role == ASSISTANT;
         let is_asked = is_asked(&message);
-        let result = self.has_milestones.then(|| result_of(&message)).flatten();
+        let result = self.has_milestones().then(|| result_of(&message)).flatten();
         let generation = self.generation(agent);
-        let has_milestones = self.has_milestones;
+        let has_milestones = self.has_milestones();
         let was_hidden = id.as_ref().is_some_and(|id| self.hidden.contains(id));
         let was_there = id.as_ref().is_some_and(|id| self.told_before.contains(id));
         let tells = |(of, start): &(String, String)| {

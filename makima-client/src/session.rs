@@ -233,7 +233,7 @@ pub struct Screen {
     /// It draws styled lines and what plugins show. Otherwise the worker is refused those.
     pub is_rich: bool,
     /// It draws a [`Milestone`](crate::view::Milestone), and what was
-    /// [spent](crate::view::Spent) on a call.
+    /// [spent](crate::view::Spent) on a call. Needs the feature `milestones`.
     #[serde(default)]
     pub has_milestones: bool,
     /// How tool output is drawn, in the shape of `makima_protocol::tool::Appearance`.
@@ -399,6 +399,8 @@ impl Session {
 impl Session {
     #[must_use]
     pub fn new(id: String, screen: &Screen) -> Self {
+        let is_built = cfg!(any(test, feature = "milestones"));
+        debug_assert!(is_built || !screen.has_milestones, "the feature is missing");
         let surfaces = Surfaces::new(&id, screen);
         let dialogs = Dialogs::new(&id, screen.is_rich, screen.word);
         Self {

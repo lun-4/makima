@@ -6,6 +6,10 @@ rust-version.workspace = true
 description = "Runs ukai-core for the clients that are written in Rust"
 license.workspace = true
 
+[features]
+# As in makima-client.
+milestones = ["ukai-core/milestones"]
+
 [dependencies]
 getrandom = { workspace = true }
 thiserror = { workspace = true }

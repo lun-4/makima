@@ -40,7 +40,7 @@ pub struct Screen {
     /// It draws styled lines and what plugins show. Otherwise the core refuses those for it.
     pub is_rich: bool,
     /// It draws a [`Milestone`](crate::view::Milestone), and what was
-    /// [spent](crate::view::Spent) on a call.
+    /// [spent](crate::view::Spent) on a call. Needs the feature `milestones`.
     #[serde(default)]
     pub has_milestones: bool,
     /// How tool output is drawn, in the shape of `makima_protocol::tool::Appearance`.

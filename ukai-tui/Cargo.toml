@@ -27,7 +27,7 @@ smol = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
 ukai-client = { workspace = true }
-ukai-core-host = { workspace = true }
+ukai-core-host = { workspace = true, features = ["milestones"] }
 ukai-protocol = { workspace = true }
 unicode-width = { workspace = true }
 

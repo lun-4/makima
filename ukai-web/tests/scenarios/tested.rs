@@ -53,6 +53,8 @@ fn ask(what: &Value) -> Value {
 
 /// `ukai-core.wasm`, as the page runs it.
 struct Tested;
+/// The page has none, and its core is built without them.
+const HAS_MILESTONES: bool = false;
 
 impl Play for Tested {
     fn begin(start: &Start) -> Self {

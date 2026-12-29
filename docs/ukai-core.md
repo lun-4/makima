@@ -60,7 +60,7 @@ If you are about to write an `if` about a thread or a message into a shell, it m
 
 ## How it is tested
 
-- `ukai-core/scenarios/` has whole sessions as JSON, recorded from real daemons and workers. They play twice: against the source, and against `ukai-core.wasm` in node, through the `core.ts` of the page. So a client gets no scenarios of its own.
+- `ukai-core/scenarios/` has whole sessions as JSON, recorded from real daemons and workers. They play twice: against the source, and against `ukai-core.wasm` in node, through the `core.ts` of the page. So a client gets no scenarios of its own. One with `milestones` plays only against the source: the page has none, and makima-client's feature `milestones` keeps the code for them out of its file.
 - `tests/architecture.rs` of `makima-client` and of `ukai-core` keep I/O, clocks and hash maps out, since the same inputs have to give the same effects. `ukai-core-host/tests/architecture.rs` keeps clients from running the core without what catches its panics.
 - `just web-test` runs the shell of the page without a browser. `ukai-tests/tests/daemon_workers/web.rs` and `phone.rs` run both shells against real daemons.
 
