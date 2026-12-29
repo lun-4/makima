@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    iter,
+    iter, mem,
     ops::Range,
     slice,
 };
@@ -38,6 +38,8 @@ const UNREADABLE: &str = "a record does not decode";
 const ERROR_LEVEL: &str = "error";
 /// Of `makima_providers::EMPTY_RESPONSE_MARKER`, for an answer without a text.
 const EMPTY_ANSWER: &str = "(empty)";
+/// Of `makima_agent::agent::run::CANCELLED_TEXT_NOTE`, for the model, behind what an answer had before a stop.
+const CUT_OFF: &str = "\n\n[Response cut off by user cancel]";
 /// Of `makima_storage::sessions::DEFAULT_TITLE`.
 const NO_TITLE: &str = "New session";
 const OBSERVATION: &str = "observation";
@@ -271,6 +273,8 @@ struct Conversation {
     last: Option<usize>,
     /// The places of what is shown in `pieces`.
     shown: Vec<usize>,
+    /// Pieces from this one on may have a [note](CUT_OFF).
+    noted: usize,
     /// Of the last turn that ended.
     outcome: Option<TurnOutcome>,
     /// Why it failed, until something new begins.
@@ -385,6 +389,23 @@ impl Conversation {
         Some(place)
     }
 
+    /// Whoever sees where the user stopped an answer needs no note about that in it. In a copy, it may be any
+    /// answer. Gives how many items stay as they were, if not all.
+    fn take_notes(&mut self) -> Option<usize> {
+        let from = mem::replace(&mut self.noted, self.pieces.len());
+        let mut first = None;
+        for (place, piece) in self.pieces.iter_mut().enumerate().skip(from) {
+            if let Piece::Answer { text, .. } = piece
+                && let Some(length) = text.strip_suffix(CUT_OFF).map(str::len)
+            {
+                text.truncate(length);
+                first = first.or(Some(place));
+            }
+        }
+        let first = first?;
+        self.shown.iter().position(|shown| *shown >= first)
+    }
+
     /// Whether an answer only says that it is none.
     fn says_nothing(&self, moment: usize) -> bool {
         is_empty_answer(&self.pieces[self.moments[moment].pieces.clone()])
@@ -393,6 +414,18 @@ impl Conversation {
     fn shows_no_answer_last(&self) -> bool {
         let last = self.shown.last();
         last.is_some_and(|last| is_empty_answer(slice::from_ref(&self.pieces[*last])))
+    }
+
+    /// The last item is shown no more. Gives how many there are left.
+    fn drop_last(&mut self) -> usize {
+        if let Some(place) = self.shown.pop() {
+            let last = iter::successors(self.last, |at| self.moments[*at].before);
+            let mut last = last.filter(|at| self.moments[*at].pieces.contains(&place));
+            if let Some(last) = last.next() {
+                self.moments[last].pieces.end = place;
+            }
+        }
+        self.shown.len()
     }
 
     /// What `unsaid` has and the records lack goes to where it was written. Gives how many items stay as
@@ -1393,6 +1426,8 @@ impl Journal {
                     conversation.broke_off = conversation.last;
                 }
                 if is_told {
+                    let kept = conversation.take_notes();
+                    change.kept.extend(kept.map(|kept| (agent.clone(), kept)));
                     let stop = vec![Piece::Milestone(Milestone::Stopped)];
                     conversation.add(None, stop).is_rest = true;
                     conversation.stop = conversation.last;
@@ -1564,7 +1599,7 @@ impl Journal {
                 is_error,
             } = block
             {
-                let (call, content) = (std::mem::take(call), std::mem::take(content));
+                let (call, content) = (mem::take(call), mem::take(content));
                 let is_error = *is_error;
                 change.calls.push(call.clone());
                 if !self.is_late_receipt(&call) {
@@ -1576,7 +1611,7 @@ impl Journal {
         let is_asked = is_asked(&message);
         let result = self.has_milestones.then(|| result_of(&message)).flatten();
         let generation = self.generation(agent);
-        let has_pictures = self.has_milestones;
+        let has_milestones = self.has_milestones;
         let was_hidden = id.as_ref().is_some_and(|id| self.hidden.contains(id));
         let was_there = id.as_ref().is_some_and(|id| self.told_before.contains(id));
         let tells = |(of, start): &(String, String)| {
@@ -1598,7 +1633,7 @@ impl Journal {
             .extend(kept.map(|kept| (agent.to_owned(), kept)));
         if is_answer {
             conversation.failure = None;
-            let mut pieces = answered(message.content, generation, has_pictures);
+            let mut pieces = answered(message.content, generation, has_milestones);
             // A model that stalls says it with each try.
             if is_empty_answer(&pieces) && conversation.shows_no_answer_last() {
                 pieces.clear();
@@ -1607,6 +1642,12 @@ impl Journal {
             conversation.answer = conversation.last;
             change.spoke.push(agent.to_owned());
         } else {
+            // The model is told to go on, and that is said beside this. So this is not its last word.
+            let is_hidden_prompt = message.display_text.as_deref() == Some("");
+            if has_milestones && is_hidden_prompt && conversation.shows_no_answer_last() {
+                let kept = conversation.drop_last();
+                change.kept.push((agent.to_owned(), kept));
+            }
             let piece = result.map(Piece::Milestone).or_else(|| asked(message));
             let piece = piece.filter(|_| !is_hidden);
             let moment = conversation.add(id, piece.into_iter().collect());
@@ -1975,7 +2016,7 @@ mod tests {
             vec![broke_off("t2", "")],
         ]
         .concat();
-        let answered = json!({ "t": "group", "records": [began("t3"), new] });
+        let answered = in_one([began("t3"), new]);
         let before_that = || {
             let mut journal = with_milestones(first.clone());
             journal.keep(ROOT, thoughts("before"));
@@ -2280,6 +2321,53 @@ mod tests {
             apply(&mut journal, &text(id, ASSISTANT, EMPTY_ANSWER));
         }
         assert_eq!(words(&journal, ROOT), ["user:go", "agent:(empty)"]);
+    }
+
+    /// The screen has a row about each nudge. What the model said last is not followed by one.
+    #[test_case(6, true, &["user:go"] ; "that_goes_on")]
+    #[test_case(6, false, &["user:go", "agent:(empty)"] ; "that_gives_up")]
+    fn a_model_that_is_nudged_says_nothing(times: usize, goes_on: bool, expected: &[&str]) {
+        let nudge = |id: &str| {
+            json!({ "t": "msg", "id": id, "agent": ROOT, "d": { "role": "user", "display_text": "",
+                "content": [{ "type": "text", "text": "go on" }] } })
+        };
+        let mut journal = with_milestones([text("1", "user", "go")]);
+        for time in 0..times {
+            let last = time + 1 == times;
+            let silent = text(&format!("silent-{time}"), ASSISTANT, EMPTY_ANSWER);
+            let nudge = (!last || goes_on).then(|| nudge(&format!("nudge-{time}")));
+            apply(&mut journal, &in_one([silent].into_iter().chain(nudge)));
+        }
+        assert_eq!(words(&journal, ROOT), expected);
+        if goes_on {
+            apply(&mut journal, &text("9", ASSISTANT, "done"));
+            assert_eq!(words(&journal, ROOT), ["user:go", "agent:done"]);
+        }
+    }
+
+    /// The note is for the model.
+    #[test_case(true, &["user:a", "agent:half", "stop"] ; "beside_a_row_about_the_stop")]
+    #[test_case(false, &["user:a", "agent:half\n\n[Response cut off by user cancel]"] ; "without_one")]
+    fn an_answer_that_was_stopped_says_so_once(has_milestones: bool, expected: &[&str]) {
+        let records = [
+            text("1", "user", "a"),
+            text("2", ASSISTANT, &format!("half{CUT_OFF}")),
+            was_stopped("t"),
+        ];
+        let read = match has_milestones {
+            true => with_milestones(records),
+            false => journal(records),
+        };
+        let words = words(&read, ROOT).into_iter();
+        let stop = format!("{:?}", Milestone::Stopped);
+        let words = words.map(|word| {
+            if word == stop {
+                "stop".to_owned()
+            } else {
+                word
+            }
+        });
+        assert_eq!(words.collect::<Vec<_>>(), expected);
     }
 
     /// It would go back to itself for ever.

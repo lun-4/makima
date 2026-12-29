@@ -1,7 +1,6 @@
         you  a question for the model
         slow[thinking]> a file it is
         slow  I do it
-        [Response cut off by user cancel]
 ? failed  write 
 ? failed  write   (1 lines)
 ?         cancelled
