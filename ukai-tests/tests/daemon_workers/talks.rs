@@ -351,8 +351,8 @@ fn the_list_of_agents_shows_the_command_that_one_runs() {
     const NAME: &str = "a scout";
     const LIST: &[u8] = b"\x18";
     let mut talk = Talk::new("", YOLO);
-    let spawn = json!({ "description": NAME, "prompt": PROMPT });
-    talk.ask("ask somebody").call("task_spawn", &spawn);
+    let spawn = json!({ "description": NAME, "prompt": "look around" });
+    talk.ask(PROMPT).call("task_spawn", &spawn);
     let (scout, main) = talk.child_and_main();
     main.finish("somebody looks");
     talk.tui.wait_for_text("somebody looks");
