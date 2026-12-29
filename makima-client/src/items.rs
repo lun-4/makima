@@ -264,7 +264,7 @@ impl Items {
                 let Some(Piece::Call(found)) = journal.pieces(&agent, place).next() else {
                     return None;
                 };
-                let item = calls.call(journal, found, 0);
+                let item = calls.call(journal, found, false);
                 let mut it = news_of(journal, calls, (call, made), known, item)?;
                 it.at = number(place);
                 Some((call, it))

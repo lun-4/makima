@@ -589,7 +589,7 @@ impl Calls {
                 text: text.clone(),
                 is_error: *is_error,
             },
-            Piece::Call(call) => self.call(journal, call, MADE_ROWS),
+            Piece::Call(call) => self.call(journal, call, true),
             Piece::Milestone(milestone) => Item::Milestone(milestone.clone()),
             Piece::Compaction(call) => Item::Milestone(journal.compaction(call)),
         }
@@ -644,8 +644,8 @@ impl Calls {
         texts.find(|text| !text.trim().is_empty())
     }
 
-    /// With the newest `most` of the calls that it made.
-    pub(crate) fn call(&self, journal: &Journal, call: &ToolCall, most: usize) -> Item {
+    /// `has_made`: with a row for each of the newest calls that it made.
+    pub(crate) fn call(&self, journal: &Journal, call: &ToolCall, has_made: bool) -> Item {
         let unseen = Seen::default();
         let seen = self.seen.get(&call.id).unwrap_or(&unseen);
         let outcome = journal.outcome(&call.id);
@@ -666,7 +666,7 @@ impl Calls {
             },
             // Hundreds of rows, for whoever draws them.
             made: match self.has_milestones {
-                true if most > 0 => self.made(journal, &call.id),
+                true if has_made => self.made(journal, &call.id),
                 _ => Vec::new(),
             },
             made_before: match self.has_milestones {

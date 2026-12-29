@@ -432,13 +432,13 @@ impl Composer {
 
     // Sending
 
-    /// Gives the message for the agent on screen if it can go out now. `barred` is why nothing can.
     /// Whether there is anything to send.
     pub(crate) fn has_message(&mut self) -> bool {
         let front = self.front();
         !front.writing.field().text.trim().is_empty() || !front.attachments.is_empty()
     }
 
+    /// Gives the message for the agent on screen if it can go out now. `barred` is why nothing can.
     pub(crate) fn send(&mut self, out: &mut Out, barred: Option<&str>) -> Option<Message> {
         if self.front().is_held || !self.has_message() {
             return None;

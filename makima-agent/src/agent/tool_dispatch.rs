@@ -1375,8 +1375,6 @@ async fn execute_mcp_tool(
     ToolDoneEvent { run, ..done }.into()
 }
 
-/// Gives each call the one name of its tool, flags doom-loop repeats, then runs
-/// the calls in parallel.
 /// Takes away every input that no journal can keep, and gives the calls that had them. Those must not run.
 pub(super) fn take_deep_inputs(message: &mut Message) -> Vec<String> {
     let mut calls = Vec::new();
@@ -1403,7 +1401,8 @@ fn is_deeper(value: &Value, levels: usize) -> bool {
     }
 }
 
-/// `too_deep` is from [`take_deep_inputs`].
+/// Gives each call the one name of its tool, flags doom-loop repeats, then runs
+/// the calls in parallel. Those that are `too_deep`, from [`take_deep_inputs`], only fail.
 pub(super) async fn process_tool_calls(
     mut response: StreamResponse,
     too_deep: &[String],
