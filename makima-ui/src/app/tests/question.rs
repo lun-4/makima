@@ -46,6 +46,16 @@ fn answer_to(pending: &PendingAnswer) -> Value {
     from_str(&pending.try_recv().unwrap()).unwrap()
 }
 
+#[test]
+fn the_second_enter_on_a_question_does_not_send_the_draft() {
+    let mut app = test_app();
+    app.input_box.edit_input(OWN, OWN.len());
+    let pending = ask_colour(&mut app, false);
+    press(&mut app, &[KeyCode::Enter; 3]);
+    answer_to(&pending);
+    assert_eq!(app.input_box.buffer.value(), OWN);
+}
+
 /// Esc in it would dismiss the question, and Enter would answer it.
 #[test]
 fn a_popup_over_the_form_has_the_keys_until_it_closes() {

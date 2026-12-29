@@ -1027,6 +1027,9 @@ impl Open {
             return;
         }
         let front = self.front();
+        if self.screen.is_enter_of_a_box(key, &front) {
+            return;
+        }
         match front {
             Front::Permission | Front::Question => return self.answer_key(key),
             Front::Menu => return self.menu_key(key),
@@ -1408,6 +1411,7 @@ impl Open {
     // Pictures and text from elsewhere
 
     fn paste(&mut self, text: &str) {
+        self.screen.box_enter = None;
         match self.front() {
             Front::Menu => {}
             Front::Above(Over::Themes) => {

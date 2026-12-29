@@ -16,6 +16,7 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 use ratatui::widgets::{Block, Clear};
 
+use super::front::Front;
 use super::lua_float::FloatManager;
 use super::menu::{Menu, MenuAction};
 use super::messages::MessagesPanel;
@@ -58,6 +59,8 @@ pub struct SessionScreen {
     /// The last Enter that came too early for an answer, or when what was above the ask went. A terminal
     /// does not tell a held key from a new press.
     pub early_enter: Option<Instant>,
+    /// The last Enter that something above the field took, or one right behind it. The user wrote nothing since.
+    pub box_enter: Option<Instant>,
 }
 
 impl Default for SessionScreen {
@@ -69,6 +72,7 @@ impl Default for SessionScreen {
             pointer: Pointer::default(),
             marks_found: false,
             early_enter: None,
+            box_enter: None,
         }
     }
 }
@@ -93,6 +97,21 @@ impl SessionScreen {
             self.pause_enter();
         }
         is_early && takes_answers
+    }
+
+    /// Whether this Enter comes to the field right behind one that answered something above it. It would send
+    /// what is half written there. Each begins the moment again.
+    pub fn is_enter_of_a_box<L>(&mut self, key: KeyEvent, front: &Front<L>) -> bool {
+        if key.code != KeyCode::Enter || !key.modifiers.is_empty() {
+            self.box_enter = None;
+            return false;
+        }
+        let is_for_field = matches!(front, Front::Field);
+        let is_behind = self.box_enter.is_some_and(|at| at.elapsed() < MOMENT);
+        if is_behind || !is_for_field {
+            self.box_enter = Some(Instant::now());
+        }
+        is_for_field && is_behind
     }
 
     pub fn menu_key(&mut self, key: KeyEvent) -> MenuKey {

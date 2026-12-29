@@ -1099,7 +1099,7 @@ impl App {
             _ => {}
         }
         let actions = match msg {
-            Msg::Key(key) if self.is_enter_early(key) => vec![],
+            Msg::Key(key) if self.is_enter_early(key) || self.is_enter_of_a_box(key) => vec![],
             Msg::Key(key) => self.handle_key(key),
             Msg::Paste(text) => {
                 self.route_paste(&pasted_lines(&text));
@@ -3768,6 +3768,7 @@ impl App {
     }
 
     fn route_paste(&mut self, text: &str) {
+        self.screen.box_enter = None;
         match self.front() {
             Front::Menu => {
                 self.screen.menu.close();

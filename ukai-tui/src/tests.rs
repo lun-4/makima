@@ -1489,6 +1489,26 @@ impl Screen {
     }
 }
 
+/// asks-10. The second Enter sent what was half written.
+#[test]
+fn an_enter_right_behind_an_answer_sends_nothing() {
+    let mut screen = opened();
+    screen.keys("half");
+    screen.part(SessionPart::Asks(vec![question()]));
+    screen.told();
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.told(), [answer("left")]);
+    screen.part(SessionPart::Asks(Vec::new()));
+    for _ in 0..2 {
+        screen.key(KeyCode::Enter);
+    }
+    assert_eq!(screen.told(), []);
+    screen.keys("!");
+    screen.told();
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.told(), [SessionAction::Compose(ComposeAction::Send)]);
+}
+
 /// asks-10. The letter that closed the menu, and the one after the search, allowed the command.
 #[test_case(Screen::open_menu, false ; "a_menu_closed_by_the_letter")]
 #[test_case(Screen::open_menu, true ; "a_menu")]

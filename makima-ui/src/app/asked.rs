@@ -303,6 +303,11 @@ impl App {
         is_asked && !self.on_top().is_covered() && self.screen.is_enter_early(key, takes_answers)
     }
 
+    pub(super) fn is_enter_of_a_box(&mut self, key: KeyEvent) -> bool {
+        let front = self.front();
+        self.screen.is_enter_of_a_box(key, &front)
+    }
+
     /// The user writes, in the field or in a window.
     pub(super) fn wrote(&mut self) {
         let now = self.asks.now();

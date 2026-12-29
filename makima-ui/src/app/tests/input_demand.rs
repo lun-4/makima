@@ -228,6 +228,30 @@ fn a_key_that_closes_a_menu_does_not_answer_what_is_below() {
     assert!(!app.permission_prompt.is_open());
 }
 
+fn confirmed_permission(app: &mut App) {
+    ask_and_read(app, bash_perm_demand());
+    press(app, KeyCode::Char('s'));
+}
+
+/// asks-10. The second Enter sent what was half written.
+#[test_case(confirmed_permission ; "a_permission")]
+#[test_case(|app| { app.run_builtin(BuiltinAction::PermissionMenu); } ; "a_menu")]
+fn an_enter_right_behind_one_that_closed_a_box_sends_nothing(open: fn(&mut App)) {
+    const DRAFT: &str = "half written";
+    let mut app = test_app();
+    app.input_box.edit_input(DRAFT, DRAFT.len());
+    open(&mut app);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Enter);
+    }
+    assert!(!app.permission_prompt.is_open() && !app.screen.menu.is_open());
+    assert_eq!(app.input_box.buffer.value(), DRAFT);
+
+    press(&mut app, KeyCode::Char('!'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.input_box.is_empty(), "the user went on writing");
+}
+
 /// With `/theme` open, Down and Enter began to implement a plan.
 #[test]
 fn a_plan_waits_below_a_list() {
