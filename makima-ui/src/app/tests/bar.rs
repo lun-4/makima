@@ -95,7 +95,7 @@ pub(super) fn show_bar(app: &mut App, items: Vec<BarEntry>) -> BarWriterHandle {
 /// The plugins of the worker went with it, and cannot take an item away any more.
 #[test]
 fn nothing_turns_in_the_bars_of_a_tab_whose_worker_was_lost() {
-    let mut app = test_app();
+    let mut app = app_without_splash();
     let items = vec![
         entry(CLICKABLE, GLOBAL_TEXT, BarScope::Global),
         spinner(BarScope::Global),
