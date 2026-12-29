@@ -150,7 +150,8 @@ main() {
     has_second=""
     if [ -e "${tmp}/${second_name}" ]; then
         leads_to="$(readlink "${second}" 2>/dev/null || true)"
-        if is_windows || [ "${leads_to##*/}" = "${bin_name}" ] || { [ -z "${leads_to}" ] && [ ! -e "${second}" ]; }; then
+        # A move onto a folder, or onto a link to one, would go into it.
+        if [ ! -d "${second}" ] && { is_windows || [ "${leads_to##*/}" = "${bin_name}" ] || { [ -z "${leads_to}" ] && [ ! -e "${second}" ]; }; }; then
             has_second=1
         else
             echo "warning: ${second} is another program and stays; use '${BINARY} ukai' instead" >&2
