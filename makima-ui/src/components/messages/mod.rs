@@ -1748,7 +1748,7 @@ impl MessagesPanel {
         }
     }
 
-    fn tool_in_progress(&self, tool_id: &str) -> bool {
+    pub fn tool_in_progress(&self, tool_id: &str) -> bool {
         self.find_call(tool_id)
             .and_then(|msg| msg.role.tool_status())
             .is_some_and(|status| status == ToolStatus::InProgress)

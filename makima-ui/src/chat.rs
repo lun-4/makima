@@ -35,7 +35,7 @@ pub(crate) use crate::components::event_rows::{
 };
 use crate::components::messages::{MessagesPanel, PromptProgress};
 use crate::components::talk::{Talk, calls_in};
-use crate::components::{DisplayMessage, DisplayRole};
+use crate::components::{DisplayMessage, DisplayRole, ToolStatus};
 use crate::repaint::{Cadence, Dirty};
 use crate::selection::Selection;
 use crate::theme::ThemesProvider;
@@ -78,6 +78,9 @@ pub struct Chat {
     /// session's.
     pub opts: Option<makima_providers::ModelSettings>,
     talk: Talk,
+    /// Calls that nobody went on with when the session was opened, and that have no end yet. A plugin draws them
+    /// once they do.
+    unfinished: HashSet<String>,
     finished: bool,
     started_at: Option<SystemTime>,
     turn: Option<TurnId>,
@@ -114,6 +117,7 @@ impl Chat {
                 MessagesPanel::new(ui_config, lua_event_handle, theme_provider),
             )
             .with_coming_rows(),
+            unfinished: HashSet::new(),
             finished: false,
             started_at: None,
             turn: None,
@@ -151,6 +155,7 @@ impl Chat {
         match part {
             SessionPart::Items { total, at, items } => {
                 let mut calls = calls_in(&items);
+                let ended = self.ended_since(&items);
                 self.talk.follows(!was_saved);
                 self.talk.show(total, at, items);
                 if let Some(rows) = rows {
@@ -158,6 +163,8 @@ impl Chat {
                     calls.retain(|id| !is_known.contains(id.as_str()));
                     self.know_calls(calls, rows, was_saved, None);
                 }
+                self.unfinished.retain(|id| !ended.contains(id));
+                self.request_bodies(&ended, None);
             }
             SessionPart::Live(live) => {
                 let is_written = !live.text.is_empty() || !live.thinking.is_empty();
@@ -203,14 +210,52 @@ impl Chat {
         was_saved: bool,
         batch: Option<&Arc<RestoreBatch>>,
     ) {
+        let running = Some(ToolStatus::InProgress);
+        let rests = rows
+            .iter()
+            .filter(|(_, row)| row.role.tool_status() != running);
+        let rests: Vec<String> = rests.map(|(id, _)| id.clone()).collect();
         let panel = &mut self.talk.panel;
         panel.know_calls(rows.into_iter().collect());
         if was_saved {
-            let calls: HashSet<String> = calls.into_iter().collect();
-            let mut bodies = drawn_by_tools(panel.messages());
-            bodies.retain(|id| calls.contains(id));
-            panel.request_bodies(bodies, batch);
+            let is_unfinished = |id: &String| panel.tool_in_progress(id);
+            self.unfinished
+                .extend(rests.into_iter().filter(is_unfinished));
+            self.request_bodies(&calls.into_iter().collect(), batch);
         }
+    }
+
+    fn request_bodies(&mut self, calls: &HashSet<String>, batch: Option<&Arc<RestoreBatch>>) {
+        if calls.is_empty() {
+            return;
+        }
+        let panel = &mut self.talk.panel;
+        let mut bodies = drawn_by_tools(panel.messages());
+        bodies.retain(|id| calls.contains(id));
+        panel.request_bodies(bodies, batch);
+    }
+
+    /// Calls that no process went on with when the session was opened, and that have an end now.
+    fn ended_since(&self, items: &[Item]) -> HashSet<String> {
+        if self.unfinished.is_empty() {
+            return HashSet::new();
+        }
+        let mut ended = HashSet::new();
+        for item in items {
+            let Item::Tool {
+                call, state, made, ..
+            } = item
+            else {
+                continue;
+            };
+            let made = made.iter().map(|made| (&made.call, made.state));
+            let calls = [(call, *state)].into_iter().chain(made);
+            let calls = calls.filter(|(call, state)| {
+                *state != ToolState::Running && self.unfinished.contains(*call)
+            });
+            ended.extend(calls.map(|(call, _)| call.clone()));
+        }
+        ended
     }
 
     #[cfg(test)]
@@ -230,8 +275,10 @@ impl Chat {
         let SessionPart::Items { items, .. } = part else {
             return Vec::new();
         };
+        let ended = self.ended_since(items);
+        let is_new = |id: &String| ended.contains(id) || !self.talk.panel.knows_call(id);
         let mut calls = calls_in(items);
-        calls.retain(|id| !id.starts_with(SHELL_ID_PREFIX) && !self.talk.panel.knows_call(id));
+        calls.retain(|id| !id.starts_with(SHELL_ID_PREFIX) && is_new(id));
         calls
     }
 
