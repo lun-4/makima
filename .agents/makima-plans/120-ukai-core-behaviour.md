@@ -76,7 +76,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **items-8** A running call shows its last lines. A diff that does not fit asks for a snapshot. *W shows the first 12 lines if there is no buffer.*
 - **items-9** A record that cannot be read costs only itself. *W loses the rest of the chunk.*
 - **items-10** Messages of old logs without an agent are of the main one. *W loses them.*
-- **items-12** A resend writes a `compaction` that begins with ids that are known. What follows the last of them takes the place of what was there, without a note, and a rewind finds the ids where they were.
+- **items-12** A resend writes a `compaction` that begins with ids that are known. What follows the last of them takes the place of what was there, without a note, and a rewind finds the ids where they were. An answer that no message has gives no such record, so the input of a turn says which request it sends again (`resend`). What no message has of the old answers, their text, thoughts, calls and where they were stopped, goes when the first message of the new one is recorded. A resend that fails has none, and all stays.
 - **items-11** A lost background job failed.
 - **items-14** A running call that draws and prints nothing, as `batch`, lists the calls that it made, each with how it goes. They come from their `call` records. Once it is over, its result is shown. *The makima TUI draws them as rows of their own.*
 - **items-13** A call that runs on while the link is gone shows its lines again once that is back. The worker sends its buffer to each new subscription, as it is by then.

@@ -325,7 +325,7 @@ tagged! {
         "admitted" => Admitted { turn: String },
         "turn_input" => TurnInput {
             turn: String,
-            input: Option<Raw>,
+            input: Option<TurnAsk>,
             promoted: Option<String>,
             preambles: Vec<String> = default,
             // The last message before it.
@@ -345,6 +345,15 @@ tagged! {
             result: Option<JobResult>,
         },
         "plugin" => Plugin { key: String, value: Option<Raw> },
+    }
+}
+
+record! {
+    /// Of `makima_agent::AgentInput`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct TurnAsk {
+        /// The last message of a request that goes out again. What answered it goes.
+        pub(crate) resend: Option<String>,
     }
 }
 

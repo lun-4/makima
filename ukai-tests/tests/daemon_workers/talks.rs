@@ -42,6 +42,7 @@ const FAILS: &str = "echo no; exit 3";
 /// In the field, for as long as a turn goes on.
 const WORKS: &str = "Queue another prompt";
 const DONE: &str = "that is all of it";
+const RESEND: &str = "/resend";
 
 struct Talk {
     home: Home,
@@ -188,6 +189,13 @@ impl Talk {
             row + "\n"
         });
         rows.collect()
+    }
+
+    /// The rows once no turn goes on.
+    fn shown_at_rest(&mut self) -> String {
+        self.tui.wait_for_frame(WORKS, false);
+        self.wait_for_row("        slow");
+        self.shown()
     }
 
     fn wait_for_row(&self, start: &str) {
@@ -450,6 +458,88 @@ fn thoughts_without_an_answer() {
     talk.tui.wait_for_text("nothing to say");
     talk.tui.wait_for_frame(WORKS, false);
     talk.ask("again").finish(DONE);
+    talk.compare_both();
+}
+
+fn fails_in_text(talk: &mut Talk) {
+    const REASON: &str = "no more for you";
+    let turn = talk.ask(PROMPT);
+    think(&turn, "this may take long");
+    turn.say("half of an answer");
+    talk.tui.wait_for_text("half of an answer");
+    let error = json!({ "error": { "message": REASON, "code": 400 } });
+    turn.reply.send(format!("data: {error}\n\n")).unwrap();
+    talk.tui.wait_for_text(REASON);
+}
+
+fn has_only_thoughts(talk: &mut Talk) {
+    let turn = talk.ask(PROMPT);
+    think(&turn, "nothing to say");
+    turn.finish("");
+    talk.tui.wait_for_text("nothing to say");
+}
+
+fn is_stopped_in_text(talk: &mut Talk) {
+    let turn = talk.ask(PROMPT);
+    think(&turn, "I should delete it");
+    turn.say("half of an ans");
+    talk.tui.wait_for_text("half of an ans");
+    talk.tui.type_keys(ESCAPE_TWICE);
+    talk.tui.wait_for_text("Cancelled");
+    turn.assert_cut_off();
+    talk.wait_for_row("        Cancelled");
+}
+
+fn is_stopped_in_a_call(talk: &mut Talk) {
+    let turn = talk.ask(PROMPT);
+    think(&turn, "a file it is");
+    turn.begin_call("write", "{\"content\": \"half of");
+    talk.tui.wait_for_text("write");
+    talk.tui.type_keys(ESCAPE_TWICE);
+    talk.tui.wait_for_text("Cancelled");
+    turn.assert_cut_off();
+    talk.wait_for_row("failed  write");
+}
+
+/// The new answer takes the place of all that there is of the old one, whatever has a record of it. All have
+/// the same list, without a word of that.
+#[test_case(fails_in_text ; "that_failed")]
+#[test_case(has_only_thoughts ; "of_thoughts_only")]
+#[test_case(is_stopped_in_text ; "that_was_stopped")]
+#[test_case(is_stopped_in_a_call ; "that_was_stopped_in_a_call")]
+fn a_new_answer_replaces_one(first: fn(&mut Talk)) {
+    let mut talk = Talk::new("resent", YOLO);
+    first(&mut talk);
+    let before = talk.shown_at_rest();
+    let turn = talk.ask(RESEND);
+    think(&turn, "this time");
+    talk.tui.wait_for_text("this time");
+    let shown = talk.shown();
+    assert!(shown.starts_with(&before), "there is no other one: {shown}");
+    turn.finish(DONE);
+    talk.compare_both();
+}
+
+/// And another try takes the place of both.
+#[test_case(false, "resend-failed" ; "that_fails")]
+#[test_case(true, "resent" ; "that_fails_and_then_works")]
+fn a_resend(is_tried_again: bool, list: &'static str) {
+    const REFUSED: &str = "400";
+    let mut talk = Talk::new(list, YOLO);
+    is_stopped_in_text(&mut talk);
+    let before = talk.shown_at_rest();
+    talk.home.provider.refuse_next(400);
+    talk.write(RESEND);
+    talk.tui.wait_for_text(REFUSED);
+    assert!(talk.shown().starts_with(&before), "{}", talk.shown());
+    if is_tried_again {
+        talk.tui.wait_for_frame(WORKS, false);
+        let turn = talk.ask(RESEND);
+        think(&turn, "this time");
+        turn.finish(DONE);
+    } else {
+        talk.ask("then not").finish(DONE);
+    }
     talk.compare_both();
 }
 

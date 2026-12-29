@@ -24,7 +24,7 @@ use crate::{
     wire::{
         AgentRecord, Before, Block, CallOp, Change as StateChange, Delivery, Happening, JobCall,
         JobResult, Maybe, Message, ModeName, ModelName, OutputLines, Picture, PlanEntry, Post,
-        Record, Thinking, TurnOutcome, cost_of,
+        Record, Thinking, TurnAsk, TurnOutcome, cost_of,
     },
 };
 
@@ -240,6 +240,8 @@ struct Moment {
     is_own: bool,
     /// Its place is right behind the message in front of it.
     is_unsaid: bool,
+    /// Of an answer, or of how it ended, and no message has it. It goes with that answer.
+    is_rest: bool,
     is_message: bool,
     /// The model was told it, also without an id, and also that it went back.
     is_said: bool,
@@ -275,6 +277,10 @@ struct Conversation {
     broke_off: Option<usize>,
     /// Where it says that the user stopped that turn.
     stop: Option<usize>,
+    /// The last message of a request that went out again, until there is something new behind it.
+    resent: Option<String>,
+    /// How often there was, by that message.
+    replaced: BTreeMap<String, usize>,
 }
 
 impl Conversation {
@@ -293,6 +299,7 @@ impl Conversation {
             is_begin: false,
             is_own: false,
             is_unsaid: false,
+            is_rest: false,
             is_message,
             is_said: is_message,
         });
@@ -357,6 +364,7 @@ impl Conversation {
         let moment = self.add(None, pieces);
         moment.is_own = kind != Kind::Record;
         moment.is_unsaid = kind == Kind::Unsaid;
+        moment.is_rest = moment.is_unsaid;
         let next = next?;
         self.moments[next].before = self.last;
         self.last = last;
@@ -472,19 +480,20 @@ impl Conversation {
         });
         let stays: Vec<_> = stays
             .map(|(_, at)| &self.moments[*at])
-            .map(|moment| (moment.pieces.clone(), moment.is_own, moment.is_unsaid))
+            .map(|moment| Moment {
+                pieces: moment.pieces.clone(),
+                ..*moment
+            })
             .collect();
         self.last = target;
-        for (pieces, is_own, is_unsaid) in stays {
+        for moment in stays {
             self.moments.push(Moment {
                 before: self.last,
-                pieces,
                 is_asked: false,
                 is_begin: false,
-                is_own,
-                is_unsaid,
                 is_message: false,
                 is_said: false,
+                ..moment
             });
             self.last = Some(self.moments.len() - 1);
         }
@@ -516,6 +525,55 @@ impl Conversation {
         self.moments[oldest].before = self.moments[next].before;
         self.moments[next].before = Some(newest);
         self.last = Some(last);
+        Some(self.show_anew())
+    }
+
+    /// The request that ends with this message goes out again. If there is an answer behind it, that one came
+    /// in the same record, or this is a copy. Gives how many items stay as they were, if not all.
+    fn goes_out_again(&mut self, end: String) -> Option<usize> {
+        let place = self.known.get(&end).copied();
+        let places = iter::successors(self.last, |at| self.moments[*at].before);
+        let behind = places.take_while(|at| Some(*at) != place);
+        let behind = behind.map(|at| &self.moments[at]);
+        let next = behind.filter(|moment| moment.is_said).last();
+        let is_answer = next.map(|next| !next.is_asked || next.pieces.is_empty());
+        self.resent = Some(end).filter(|_| is_answer != Some(false));
+        is_answer.and_then(|_| self.lets_go())
+    }
+
+    /// There is something new behind a request that went out again, so what the messages lack of the answers
+    /// before that goes. Until then it stays, as the new one may fail. Gives how many items stay as they were,
+    /// if not all.
+    fn lets_go(&mut self) -> Option<usize> {
+        let id = self.resent.take()?;
+        let end = *self.known.get(&id)?;
+        *self.replaced.entry(id).or_default() += 1;
+        let places = iter::successors(self.last, |at| self.moments[*at].before);
+        let behind: Vec<usize> = places.take_while(|at| *at != end).collect();
+        let mut next = None;
+        let mut stays = Vec::new();
+        for place in behind {
+            if self.moments[place].is_said {
+                next = Some(place);
+                stays.clear();
+            } else {
+                stays.push(place);
+            }
+        }
+        let before = stays.len();
+        stays.retain(|place| !self.moments[*place].is_rest);
+        if stays.len() == before {
+            return None;
+        }
+        let mut last = end;
+        for place in stays.into_iter().rev() {
+            self.moments[place].before = Some(last);
+            last = place;
+        }
+        match next {
+            Some(next) => self.moments[next].before = Some(last),
+            None => self.last = Some(last),
+        }
         Some(self.show_anew())
     }
 
@@ -579,6 +637,8 @@ pub(crate) struct Journal {
     admitted: BTreeMap<String, u64>,
     /// The turn that was let in last, by agent.
     turns: BTreeMap<String, String>,
+    /// The last message of what a turn asks again, by turn.
+    resends: BTreeMap<String, String>,
     /// That of the turn an agent is in, or was in last.
     generations: BTreeMap<String, u64>,
     /// Until they are over and have their receipt, by the ids that the journal gives them.
@@ -686,12 +746,19 @@ impl Journal {
                 }
                 at = moment.before;
             }
+            let replaced = |it: &Conversation, id| it.replaced.get(id).copied().unwrap_or_default();
             for place in own.into_iter().rev() {
                 let before = iter::successors(Some(place), |at| conversation.moments[*at].before);
                 let mut before = before.filter_map(|at| ids.get(&at));
-                let before = before
-                    .next()
-                    .map_or(Before::Nothing, |id| Before::Message((*id).clone()));
+                let before = before.next().copied();
+                let is_replaced = before.is_some_and(|id| {
+                    let now = self.conversation(&conversation.agent);
+                    now.is_some_and(|now| replaced(now, id) > replaced(conversation, id))
+                });
+                if conversation.moments[place].is_rest && is_replaced {
+                    continue;
+                }
+                let before = before.map_or(Before::Nothing, |id| Before::Message(id.clone()));
                 let kind = match conversation.moments[place].is_unsaid {
                     true => Kind::Unsaid,
                     false => Kind::Shell,
@@ -1287,6 +1354,7 @@ impl Journal {
                 let is_told = self.has_milestones && outcome.was_stopped();
                 let generation = self.generation(&agent);
                 let conversation = self.of(&agent);
+                conversation.resent = None;
                 (conversation.broke_off, conversation.stop) = (None, None);
                 // No message has what a model wrote before it failed.
                 let text = result.text.0.and_then(|text| text.value.0);
@@ -1295,11 +1363,13 @@ impl Journal {
                     outcome.failure().is_some() && !is_there
                 });
                 if let Some(text) = text {
-                    conversation.add(None, vec![answer(text, false, generation)]);
+                    let text = vec![answer(text, false, generation)];
+                    conversation.add(None, text).is_rest = true;
                     conversation.broke_off = conversation.last;
                 }
                 if is_told {
-                    conversation.add(None, vec![Piece::Milestone(Milestone::Stopped)]);
+                    let stop = vec![Piece::Milestone(Milestone::Stopped)];
+                    conversation.add(None, stop).is_rest = true;
                     conversation.stop = conversation.last;
                 }
                 conversation.failure = outcome.failure().map(str::to_owned);
@@ -1310,6 +1380,13 @@ impl Journal {
                 self.work_on((id, agent), call, result, change);
             }
             StateChange::Admitted { turn } => self.admit(agent, turn, generation),
+            StateChange::TurnInput {
+                turn,
+                input: Some(TurnAsk {
+                    resend: Some(resend),
+                }),
+                ..
+            } => drop(self.resends.insert(turn, resend)),
             // What a command of the user said goes with it, and nothing else lets the turn in.
             StateChange::TurnInput {
                 turn,
@@ -1326,7 +1403,11 @@ impl Journal {
                 generation: runs_under,
             } if preambles.is_empty() => {
                 if let (Some(after), Some(at)) = (&after, self.places.get(&agent)) {
-                    let kept = self.conversations[*at].ends_behind(after);
+                    let conversation = &mut self.conversations[*at];
+                    let moved = conversation.ends_behind(after);
+                    let resent = self.resends.remove(&turn);
+                    let gone = resent.and_then(|end| conversation.goes_out_again(end));
+                    let kept = moved.into_iter().chain(gone).min();
                     change.kept.extend(kept.map(|kept| (agent.clone(), kept)));
                 }
                 let runs_under = runs_under.and_then(|since| self.place_of(&agent, since));
@@ -1486,6 +1567,10 @@ impl Journal {
         let is_hidden = was_hidden || untold.is_some();
         let conversation = self.of(agent);
         (conversation.broke_off, conversation.stop) = (None, None);
+        let kept = conversation.lets_go();
+        change
+            .kept
+            .extend(kept.map(|kept| (agent.to_owned(), kept)));
         if is_answer {
             conversation.failure = None;
             let mut pieces = answered(message.content, generation, has_pictures);
@@ -1793,6 +1878,116 @@ mod tests {
         assert!(
             matches!(last, Some(Piece::Milestone(Milestone::Post { text, .. })) if text == "x")
         );
+    }
+
+    fn state(change: Value) -> Value {
+        json!({ "t": "state", "d": { "agent": ROOT, "generation": 1, "change": change } })
+    }
+
+    fn began(turn: &str) -> Value {
+        state(json!({ "kind": "turn_input", "turn": turn, "input": null, "after_message": "1" }))
+    }
+
+    /// This turn asks again what ended with the message `1`.
+    fn asks_again(turn: &str) -> Value {
+        let input = json!({ "message": "", "images": [], "preamble": [], "resend": "1" });
+        state(json!({ "kind": "turn_input", "turn": turn, "input": input }))
+    }
+
+    fn broke_off(turn: &str, text: &str) -> Value {
+        let outcome = json!({ "turn_id": turn, "num_turns": 1, "request_end": "1",
+            "failure": { "user_message": REASON } });
+        let text = json!({ "storage": "inline", "value": text });
+        state(json!({ "kind": "turn", "result": { "outcome": outcome, "text": text } }))
+    }
+
+    fn was_stopped(turn: &str) -> Value {
+        let outcome = json!({ "turn_id": turn, "num_turns": 1, "reason": "user" });
+        state(json!({ "kind": "turn", "result": { "outcome": outcome } }))
+    }
+
+    fn cut(id: &str, answer: &str) -> Value {
+        json!({ "t": "compaction", "agent": ROOT, "ids": ["1", id], "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "a" }] },
+            { "role": ASSISTANT, "content": [{ "type": "text", "text": answer }] },
+        ] })
+    }
+
+    fn in_one(records: impl IntoIterator<Item = Value>) -> Value {
+        json!({ "t": "group", "records": Vec::from_iter(records) })
+    }
+
+    fn thoughts(text: &str) -> Unsaid {
+        Unsaid {
+            thinking: text.to_owned(),
+            ..Unsaid::default()
+        }
+    }
+
+    /// The parts of the old answer that no message has stay until there is a new one, and go with it. It is the
+    /// same for a client that was away meanwhile, and in a copy.
+    #[test_case(None, text("3", ASSISTANT, "new") ; "of_one_that_has_no_message")]
+    #[test_case(Some(text("2", ASSISTANT, "half")), cut("3", "new") ; "of_one_that_has_a_message")]
+    fn a_new_answer_takes_all_of_the_old_one_with_it(old: Option<Value>, new: Value) {
+        const NEW: [&str; 4] = ["user:a", "user:! ls", "call:shell-1", "agent:new"];
+        const READ: [&str; 2] = ["user:a", "agent:new"];
+        let has_message = old.is_some();
+        let asked = text("1", "user", "a");
+        // A try that fails has no record of its input if there is a message to bring back.
+        let (ended, tried) = match &old {
+            Some(_) => (was_stopped("t1"), vec![]),
+            None => (broke_off("t1", "lost"), vec![began("t2")]),
+        };
+        let first = [
+            vec![asked.clone()],
+            Vec::from_iter(old),
+            vec![ended.clone()],
+        ]
+        .concat();
+        let failed = [
+            vec![asks_again("t2")],
+            tried.clone(),
+            vec![broke_off("t2", "")],
+        ]
+        .concat();
+        let answered = json!({ "t": "group", "records": [began("t3"), new] });
+        let before_that = || {
+            let mut journal = with_milestones(first.clone());
+            journal.keep(ROOT, thoughts("before"));
+            let id = "shell-1".to_owned();
+            journal.run_shell(ROOT, id, "! ls".to_owned(), Raw::default(), None);
+            let shown = words(&journal, ROOT);
+            assert!(shown.contains(&"thinking:before".to_owned()));
+            for record in failed.iter().chain([&asks_again("t3")]) {
+                apply(&mut journal, record);
+                assert_eq!(words(&journal, ROOT), shown, "there is no other one yet");
+            }
+            journal
+        };
+        let mut journal = before_that();
+        let change = apply(&mut journal, &answered);
+        assert_eq!(words(&journal, ROOT), NEW);
+        assert!(change.kept.iter().any(|(_, kept)| *kept == 1), "{change:?}");
+
+        let all = [&first[..], &failed, &[asks_again("t3"), answered]].concat();
+        assert_eq!(words(&with_milestones(all.clone()), ROOT), READ);
+        let old = before_that();
+        let mut anew = old.anew();
+        for record in &all {
+            apply(&mut anew, record);
+        }
+        anew.takes_over(&old);
+        // A command goes with the message that it stood behind.
+        let expected = if has_message { &READ[..] } else { &NEW };
+        assert_eq!(words(&anew, ROOT), expected);
+
+        let turns = [ended, asks_again("t2")];
+        let turns = turns.into_iter().chain(tried).chain([broke_off("t2", "")]);
+        let turns = turns.chain([asks_again("t3"), began("t3")]);
+        let copy = [asked, text("3", ASSISTANT, "new")]
+            .into_iter()
+            .chain(turns);
+        assert_eq!(words(&with_milestones(copy), ROOT), READ);
     }
 
     /// Nobody else has it, so it stays unless the prompt behind it goes.
