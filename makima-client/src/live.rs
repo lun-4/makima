@@ -6,6 +6,7 @@
 //!
 //! - Whether an answer is complete and its record come in either order. It stays here until both are
 //!   there, or the next one begins.
+//! - That an agent rests may be told before its last events and records.
 //! - Of one that broke off, the record may lack thoughts, text and calls, or none comes. So it stays
 //!   here until its turn has a record, and then all of it goes to the journal, which knows what it lacks.
 //! - A retry voids the text, thoughts and calls of that try.
@@ -48,6 +49,8 @@ struct Writing {
     is_complete: bool,
     /// Its agent rests or was stopped, and the record of the turn is still to come.
     is_left: bool,
+    /// Of the work that it is of.
+    presentation: Option<u64>,
 }
 
 /// What an agent wrote before its answer was over in another way than by a record of all that.
@@ -119,14 +122,20 @@ impl Lives {
         if self.is_stopped(agent, happened) {
             return;
         }
+        let work = happened.work.as_ref().filter(|work| work.agent == agent);
+        let presentation = work.map(|work| work.presentation);
         match &happened.event {
             Happening::Text { text } => {
                 let has_missed = self.missed.remove(agent);
-                add(&mut self.goes_on(agent).text, text, has_missed);
+                add(
+                    &mut self.goes_on(agent, presentation).text,
+                    text,
+                    has_missed,
+                );
             }
             Happening::Thinking { text } => {
                 let has_missed = self.missed.remove(agent);
-                let writing = self.goes_on(agent);
+                let writing = self.goes_on(agent, presentation);
                 if mem::take(&mut writing.has_thought) {
                     writing.thinking.push_str(BETWEEN_THOUGHTS);
                 }
@@ -146,12 +155,12 @@ impl Lives {
             } => {}
             Happening::CallComing { id, name, .. } => {
                 let call = (id.clone(), name.clone());
-                self.goes_on(agent).coming.push(call);
+                self.goes_on(agent, presentation).coming.push(call);
             }
             Happening::Retry { attempt, message } => {
                 self.over(agent);
                 let retry = format!("{message}. Trying again ({attempt}).");
-                self.goes_on(agent).retry = Some(retry);
+                self.goes_on(agent, presentation).retry = Some(retry);
             }
             Happening::CallStarted { .. } | Happening::Compacting { .. } => self.sent(agent),
             Happening::AnswerDone { .. } => {
@@ -184,15 +193,25 @@ impl Lives {
             .is_some_and(|(work, fence)| work.presentation <= *fence)
     }
 
-    fn goes_on(&mut self, agent: &str) -> &mut Writing {
+    fn goes_on(&mut self, agent: &str, presentation: Option<u64>) -> &mut Writing {
         self.failures.remove(agent);
-        if self.is_left(agent) {
+        let early = self.recorded_early.get(agent);
+        let early = early.and_then(|it| it.presentation);
+        if early.is_some_and(|early| Some(early) < presentation) {
+            self.settle(agent, true);
+            self.recorded_early.remove(agent);
+        }
+        let writing = self.writing.get(agent);
+        // That its agent rests may be told before the last that it wrote.
+        let is_same = writing.is_some_and(|it| it.presentation == presentation);
+        if self.is_left(agent) && !(is_same && presentation.is_some()) {
             self.settle(agent, false);
         } else if self.is_complete(agent) {
             self.over(agent);
         }
         let writing = self.writing.entry(agent.to_owned()).or_default();
         writing.retry = None;
+        writing.presentation = presentation;
         writing
     }
 
@@ -261,8 +280,17 @@ impl Lives {
     /// After every record.
     pub(crate) fn recorded(&mut self, change: &Change) {
         for agent in &change.spoke {
-            if self.is_complete(agent) || self.is_left(agent) {
+            if self.is_complete(agent) {
                 self.settle(agent, true);
+            } else if self.is_left(agent) {
+                let presentation = self.writing.get(agent).and_then(|it| it.presentation);
+                self.settle(agent, true);
+                // The rest of its events may come behind it.
+                let rest = Writing {
+                    presentation,
+                    ..Writing::default()
+                };
+                self.recorded_early.insert(agent.clone(), rest);
             } else {
                 // Also when nothing of it is here yet: all of its events may come behind it.
                 let early = self.writing.get_mut(agent).map(mem::take);
@@ -464,6 +492,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::journal::Piece;
 
     const ROOT: &str = "root";
     const CHILD: &str = "child";
@@ -583,6 +612,116 @@ mod tests {
         lives.stands(ROOT, true);
         let idle = (Some(live(true, "")), Some(Status::default()));
         assert_eq!(show(&mut lives, ROOT), idle);
+    }
+
+    /// The journal, the events and how an agent stands come over ways of their own, each in its order.
+    #[test_case(false ; "of_a_first_try")]
+    #[test_case(true ; "of_another_try_after_a_stop")]
+    fn an_answer_is_there_once_in_whatever_order_it_comes(is_again: bool) {
+        enum Heard<'a> {
+            Record(&'a Value),
+            Event(&'a Value),
+            Stands(bool),
+        }
+        const ALL: &str = "all of it";
+        const THOUGHT: &str = "hm";
+        let state =
+            |change: Value| json!({ "t": "state", "d": { "agent": ROOT, "change": change } });
+        let input = |turn: &str, input: Value| {
+            state(
+                json!({ "kind": "turn_input", "turn": turn, "input": input, "after_message": "1" }),
+            )
+        };
+        let outcome =
+            |turn: &str, reason: &str| json!({ "turn_id": turn, "num_turns": 1, "reason": reason });
+        let over =
+            |outcome: &Value| state(json!({ "kind": "turn", "result": { "outcome": outcome } }));
+        let asked = json!({ "t": "msg", "id": "1", "agent": ROOT,
+            "d": { "role": "user", "content": [{ "type": "text", "text": "a" }] } });
+        let done = outcome(NEXT_TURN, "completed");
+        let answer = json!({ "t": "msg", "id": "2", "agent": ROOT, "d": { "role": "assistant",
+            "content": [{ "type": "thinking", "thinking": THOUGHT }, { "type": "text", "text": ALL }] } });
+        let records = [answer, over(&done)];
+        let events = [
+            json!({ "type": "thinking_delta", "text": THOUGHT }),
+            text("all "),
+            text("of it"),
+            json!({ "type": "turn_complete" }),
+            json!({ "type": "turn_outcome", "outcome": done }),
+        ];
+        let stands = [false, true];
+        let count = records.len() + events.len() + stands.len();
+        let mut wrong = Vec::new();
+        for order in 0..3_usize.pow(u32::try_from(count).unwrap()) {
+            let ways: Vec<usize> = (0..count)
+                .map(|at| order / 3_usize.pow(u32::try_from(at).unwrap()) % 3)
+                .collect();
+            let of = |way: usize| ways.iter().filter(|it| **it == way).count();
+            if (of(0), of(1)) != (records.len(), events.len()) {
+                continue;
+            }
+            let mut records = records.iter().map(Heard::Record);
+            let mut events = events.iter().map(Heard::Event);
+            let mut standing = stands.into_iter().map(Heard::Stands);
+            let mut heard = Vec::new();
+            let first = [
+                input(TURN, json!({ "message": "a" })),
+                input(TURN, Value::Null),
+                asked.clone(),
+                over(&outcome(TURN, "user")),
+            ];
+            let next = [
+                input(NEXT_TURN, json!({ "message": "", "resend": "1" })),
+                input(NEXT_TURN, Value::Null),
+            ];
+            if is_again {
+                heard.push(Heard::Stands(false));
+                heard.extend(first.iter().map(Heard::Record));
+                heard.push(Heard::Stands(true));
+                heard.extend(next.iter().map(Heard::Record));
+            } else {
+                heard.push(Heard::Record(&asked));
+            }
+            heard.extend(ways.iter().filter_map(|way| match way {
+                0 => records.next(),
+                1 => events.next(),
+                _ => standing.next(),
+            }));
+            let mut lives = Lives::default();
+            let mut journal = Journal::new(true);
+            lives.ready();
+            for heard in heard {
+                match heard {
+                    Heard::Record(record) => {
+                        let change = journal.read(&mut Out::default(), &record.to_string());
+                        lives.recorded(&change);
+                    }
+                    Heard::Event(event) => {
+                        lives.happened(&mut Out::default(), ROOT, &happened(event, 9));
+                    }
+                    Heard::Stands(is_idle) => lives.stands(ROOT, is_idle),
+                }
+                for (agent, unsaid) in lives.take_unsaid() {
+                    journal.keep(&agent, unsaid);
+                }
+            }
+            let shown: Vec<String> = journal
+                .pieces(ROOT, 0)
+                .filter_map(|piece| match piece {
+                    Piece::Answer { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let left = lives
+                .writing
+                .get(ROOT)
+                .map(|it| it.text.clone() + &it.thinking);
+            if shown != [THOUGHT, ALL] || left.as_ref().is_some_and(|it| !it.is_empty()) {
+                wrong.push(format!("{ways:?}: {shown:?} {left:?}"));
+            }
+        }
+        let shown: Vec<_> = wrong.iter().take(12).collect();
+        assert!(wrong.is_empty(), "{} {shown:#?}", wrong.len());
     }
 
     #[test]
