@@ -1489,6 +1489,28 @@ impl Screen {
     }
 }
 
+#[test]
+fn an_enter_without_a_message_leaves_what_was_put_off() {
+    let mut screen = opened();
+    screen.part(SessionPart::Asks(vec![question()]));
+    let defer = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT);
+    screen.home.handle(Event::Key(defer));
+    screen.key(KeyCode::Enter);
+    assert!(!screen.text().contains("Which way?"));
+    screen.keys("hi");
+    screen.key(KeyCode::Enter);
+    assert!(screen.text().contains("Which way?"));
+}
+
+/// The first row is not there yet, and a debug build counted too far.
+#[test]
+fn a_click_in_an_empty_thread_does_nothing() {
+    let mut screen = opened();
+    screen.text();
+    screen.click(SMALL.0 / 2, SMALL.1 / 2);
+    assert_eq!(screen.told(), []);
+}
+
 /// asks-10. The second Enter sent what was half written.
 #[test]
 fn an_enter_right_behind_an_answer_sends_nothing() {
