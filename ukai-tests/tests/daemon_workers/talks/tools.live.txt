@@ -33,12 +33,11 @@ done    read  a.rs:1-20 (3 lines)
         3 }
 failed  read  nothing:1-20 (1 lines)                                                               1↑ 1↓
         error: path not found: ~/project/nothing
-done    edit  a.rs
-        1   fn main() {
-        2 -     println!("one");
-          +     println!("two");
-        3   }
-failed  edit  a.rs (1 lines)
+done    edit  b.txt
+        1 - one
+          + three
+        2   two
+failed  edit  b.txt (1 lines)
         old_string not found in file
 done    glob  *.rs (1 lines)
         ./a.rs

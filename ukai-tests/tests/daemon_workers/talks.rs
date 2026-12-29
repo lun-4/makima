@@ -299,7 +299,9 @@ fn tools() {
     let turn = talk.next_turn();
     turn.say("\n\n");
     // In the order of the alphabet, as the names of a value have another order in some builds.
-    let edit = |from: &str| json!({ "new_string": "two", "old_string": from, "path": at("a.rs") });
+    // Calls beside it read the other file, and it is empty for a moment while it is written.
+    let edit =
+        |from: &str| json!({ "new_string": "three", "old_string": from, "path": at("b.txt") });
     let todos = json!([
         { "content": "one", "status": "pending" },
         { "content": "two", "status": "completed" },

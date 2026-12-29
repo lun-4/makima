@@ -371,18 +371,33 @@ impl Puppet {
         }
     }
 
-    /// Waits to be asked for the project. A daemon also asks about threads, which it has none of.
+    /// Waits to be asked for the project.
     fn asked(&self) -> ByteWriter {
         loop {
             let stream = self.streams.recv_timeout(PATIENCE).unwrap();
-            let mut line = String::new();
-            BufReader::new(stream.reader).read_line(&mut line).unwrap();
-            let ask: Value = serde_json::from_str(&line).unwrap();
-            if ask != json!({ "type": "watch" }) {
-                assert_eq!(ask, json!({ "type": "send", "project": PUPPET_PROJECT }));
-                return stream.writer;
+            if let Some(writer) = Self::for_project(stream) {
+                return writer;
             }
         }
+    }
+
+    /// Whether it was asked for the project since then.
+    fn is_asked(&self) -> bool {
+        self.streams
+            .try_iter()
+            .any(|it| Self::for_project(it).is_some())
+    }
+
+    /// A daemon also asks about threads, which it has none of, and maybe more than once.
+    fn for_project(stream: ByteStream) -> Option<ByteWriter> {
+        let mut line = String::new();
+        BufReader::new(stream.reader).read_line(&mut line).unwrap();
+        let ask: Value = serde_json::from_str(&line).unwrap();
+        if ask == json!({ "type": "watch" }) {
+            return None;
+        }
+        assert_eq!(ask, json!({ "type": "send", "project": PUPPET_PROJECT }));
+        Some(stream.writer)
     }
 }
 
@@ -516,7 +531,7 @@ fn requests_for_the_same_copy_share_one_transfer() {
     writer.finish().unwrap();
     assert_eq!(copied(&mut client, &id), copied(&mut other, &id));
     assert_eq!(names(&host.projects()), [PUPPET_COPY]);
-    assert!(puppet.streams.is_empty(), "asked once");
+    assert!(!puppet.is_asked(), "once is enough");
     drop((client, other, puppet));
     up.stop();
 }

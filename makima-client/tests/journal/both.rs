@@ -680,6 +680,19 @@ fn differences(own: &Facts, typed: &Facts) -> Differences {
         let names = facts.keys().filter(|it| it.starts_with("messages of "));
         names.cloned().collect()
     };
+    // What is saved of a call is there in both, or in none.
+    for (kind, one, other) in [
+        ("saved calls here", typed, own),
+        ("saved calls there", own, typed),
+    ] {
+        let calls = one
+            .iter()
+            .filter(|(name, _)| name.starts_with("saved calls of "));
+        let mut missing = calls.filter(|(name, _)| !other.contains_key(*name));
+        if let Some((name, value)) = missing.next() {
+            found.insert(kind.to_owned(), (name.clone(), value.clone(), json!(null)));
+        }
+    }
     // Who never said a thing is in none of the conversations of this crate.
     let spoke = |name: &String| typed[name] != json!([]);
     let missing: BTreeSet<String> = agents(typed).difference(&agents(own)).cloned().collect();
