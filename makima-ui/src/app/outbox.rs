@@ -109,6 +109,16 @@ impl Room {
     }
 }
 
+/// What came of waiting for the worker.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Waited {
+    Known,
+    /// The worker said more than there was time to hear.
+    Behind,
+    /// The worker is busy.
+    InVain,
+}
+
 type Answer = Result<Value, String>;
 /// A part of the conversation of an agent, or of the main one, and whether it comes from what was saved.
 type Part = (Option<AgentId>, Shown, bool);
@@ -543,20 +553,38 @@ impl Outbox {
         is_news
     }
 
-    /// Waits a moment at most, until {is_known}.
-    fn wait_until(&mut self, is_known: impl Fn(&Self) -> bool) {
+    /// As [`Self::hear_all`], as far as one turn has room.
+    fn hear_some(&mut self) -> bool {
+        let mut room = Room::since(Instant::now());
+        self.hear_while(|| room.takes_more(Instant::now()))
+    }
+
+    /// Waits a moment at most, until {is_known}. The answer may be behind more than one turn has room for. Then
+    /// this gives up, and the answer is heard in its turn, as one that is late.
+    fn wait_until(&mut self, is_known: impl Fn(&Self) -> bool) -> Waited {
         let since = Instant::now();
+        let mut hearing = Duration::ZERO;
+        let mut left = MOST_AT_ONCE;
         self.flush();
         while !is_known(self) {
+            if hearing > TURN || left == 0 {
+                return Waited::Behind;
+            }
+            left -= 1;
             match self.lines.next_soon(since) {
-                Some(passed) => self.hear(passed),
+                Some(passed) => {
+                    let began = Instant::now();
+                    self.hear(passed);
+                    hearing += began.elapsed();
+                }
                 None => {
                     // It may be over.
-                    self.hear_all();
-                    return;
+                    self.hear_some();
+                    return Waited::InVain;
                 }
             }
         }
+        Waited::Known
     }
 
     fn whereabouts(&self, number: u64) -> Option<Whereabouts> {
@@ -655,7 +683,7 @@ impl App {
         Submission { text, images }: Submission,
         is_plain: bool,
     ) -> Result<bool, String> {
-        self.follow_lines();
+        self.follow_some_lines();
         let Some(outbox) = self.outbox() else {
             return Err(super::CLOSED_AGENT_ERR.to_owned());
         };
@@ -668,7 +696,7 @@ impl App {
         };
         let agent = agent.to_string();
         outbox.act(|session, turn, _| session.send(turn, &agent, message, is_plain));
-        outbox.wait_until(|outbox| outbox.whereabouts(number).is_none());
+        let waited = outbox.wait_until(|outbox| outbox.whereabouts(number).is_none());
         let whereabouts = outbox.whereabouts(number);
         let mut refused = None;
         outbox.flush();
@@ -699,7 +727,7 @@ impl App {
             // The user sent it, so the session is no blank one to forget.
             self.tell(SessionCalls::save);
         }
-        if whereabouts.is_some() {
+        if whereabouts.is_some() && waited == Waited::InVain {
             self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
         }
         self.tell_departed();
@@ -718,7 +746,7 @@ impl App {
     /// Takes the entry {id} out of the queue of {agent}. One that is to be edited is kept as the draft
     /// before that, as it is nowhere else once the worker let go of it.
     pub(super) fn take_out(&mut self, agent: AgentId, id: &str, is_edited: bool) {
-        self.follow_lines();
+        self.follow_some_lines();
         let Some(outbox) = self.outbox() else {
             return;
         };
@@ -740,19 +768,19 @@ impl App {
 
     /// Stops {agent}, and tells whether the worker did or still may.
     pub(super) fn stop_agent(&mut self, agent: AgentId) -> bool {
-        self.follow_lines();
+        self.follow_some_lines();
         let Some(outbox) = self.outbox() else {
             return false;
         };
         let name = agent.to_string();
         outbox.act(|session, turn, composer| session.stop(turn, composer, &name));
-        outbox.wait_until(|outbox| !outbox.session.is_stopping(&name));
+        let waited = outbox.wait_until(|outbox| !outbox.session.is_stopping(&name));
         let is_late = outbox.session.is_stopping(&name);
         outbox.flush();
         let is_stop = |heard: &Heard| matches!(heard, Heard::News(FieldNews::Stopped { agent, .. }) if *agent == name);
         let is_stopped = outbox.heard.iter().any(is_stop);
         self.follow_outbox();
-        if is_late {
+        if is_late && waited == Waited::InVain {
             self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
         }
         is_late || is_stopped
@@ -833,6 +861,15 @@ impl App {
             outbox.act(|session, turn, _| session.answer(turn, ask, answer.into_result()));
             outbox.flush();
         }
+    }
+
+    /// Goes on with what the worker said, as far as one turn has room. For whatever a key does: what it asks of
+    /// the worker goes out behind what the tab heard until then, and the rest is heard in its turn.
+    fn follow_some_lines(&mut self) {
+        if let Some(outbox) = self.outbox() {
+            outbox.hear_some();
+        }
+        self.follow_outbox();
     }
 
     pub(super) fn follow_lines(&mut self) -> bool {
@@ -983,12 +1020,15 @@ impl App {
         };
         let asking = asking(outbox.desk.calls());
         let question = outbox.ask(asking.method, &asking.params);
-        outbox.wait_until(|outbox| outbox.heard.iter().any(|it| is_answer(it, question)));
+        let waited =
+            outbox.wait_until(|outbox| outbox.heard.iter().any(|it| is_answer(it, question)));
         if let Some(answer) = outbox.take_answer(question) {
             return Some((answer.and_then(|answer| asking.read(answer)), then));
         }
         outbox.waits(question, asking, then);
-        self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
+        if waited == Waited::InVain {
+            self.notify(Notice::info(WORKER_BUSY).key(WORKER_BUSY_KEY));
+        }
         None
     }
 

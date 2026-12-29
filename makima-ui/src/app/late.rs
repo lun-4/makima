@@ -160,10 +160,12 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use crossterm::event::{KeyCode, KeyEvent};
     use makima_domain::id::MakimaId;
     use makima_lua::{AskAnswer, Passed};
-    use makima_protocol::acp::SESSION_PROMPT;
+    use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
     use makima_protocol::ask::AnswerKey;
     use makima_protocol::method::{
         COMMANDS_RUN, PLAN_READ, REFERENCES_EXPAND, SESSION_SYNC, SESSION_WAKE,
@@ -173,14 +175,16 @@ mod tests {
     use test_case::test_case;
 
     use super::super::Msg;
-    use super::super::outbox::ForLoop;
     use super::super::outbox::test_support::FarEnd;
+    use super::super::outbox::{ForLoop, MOST_AT_ONCE};
     use super::super::tests::test_app;
     use super::*;
 
     const TEXT: &str = "what was typed";
     const TYPED: &str = "typed since";
     const REFUSED: &str = "the agent is gone";
+    /// So much more than what the keys of a test hear.
+    const BURST: usize = 8 * MOST_AT_ONCE;
     const OTHER_NOTICE: &str = "something else";
 
     fn image() -> ImageSource {
@@ -535,6 +539,63 @@ mod tests {
         app.hear_lines();
         assert!(app.input_box.buffer.value().contains(TEXT));
         assert!(app.take_for_loop().is_none());
+    }
+
+    impl App {
+        /// One turn of the event loop.
+        fn take_loops_turn(&mut self) {
+            self.hear_some_lines(Instant::now());
+            while self.take_for_loop().is_some() {
+                self.go_on_with_heard();
+            }
+        }
+    }
+
+    /// A script says hundreds of things in a moment. A key did not take effect before all of that was heard.
+    #[test_case(true ; "that_the_agent_takes")]
+    #[test_case(false ; "that_is_refused")]
+    fn a_message_does_not_wait_for_all_that_was_said_before(is_taken: bool) {
+        let mut app = test_app();
+        let worker = app.far_end();
+        for _ in 0..BURST {
+            worker.passes(settles(&app));
+        }
+        enter(&mut app, TEXT).unwrap();
+        let prompt = worker.asked(SESSION_PROMPT).unwrap();
+        assert!(app.input_box.is_empty() && app.is_sending());
+        assert_eq!(app.last_notice(), None, "the worker is not busy");
+        match is_taken {
+            true => worker.admits(prompt, app.agent_in(None)),
+            false => worker.refuses(prompt, REFUSED),
+        }
+        app.take_loops_turn();
+        assert!(app.is_sending(), "the answer has its turn too");
+        while app.is_sending() {
+            app.take_loops_turn();
+        }
+        assert_eq!(app.input_box.buffer.value().contains(TEXT), !is_taken);
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_for_all_that_was_said_before() {
+        let mut app = test_app();
+        let worker = app.far_end();
+        let agent = app.agent_in(None);
+        worker.queues(agent, 1, TEXT);
+        app.hear_lines();
+        for _ in 0..BURST {
+            worker.passes(settles(&app));
+        }
+        assert!(app.stop_agent(agent), "it goes on when the worker answers");
+        assert!(worker.methods().iter().any(|it| it == SESSION_CANCEL));
+        assert_eq!(app.last_notice(), None);
+        let id = json!({ "submission": 1 }).to_string();
+        app.take_out(agent, &id, true);
+        assert!(worker.asked_to_give_back().is_some());
+        assert_eq!(app.last_notice(), None);
+        assert!(app.is_sending());
+        app.take_loops_turn();
+        assert!(app.hear_lines(), "there is more, for later turns");
     }
 
     /// The loop does not take events of a tab that goes.
