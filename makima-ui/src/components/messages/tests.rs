@@ -234,6 +234,30 @@ impl MessagesPanel {
     }
 }
 
+/// A plugin draws the header of a running command, and then the text of the row may be empty.
+#[test_case("", Some("make all"), "make all" ; "that_a_plugin_draws")]
+#[test_case("make all\nout of space", None, "make all" ; "above_what_it_prints")]
+#[test_case("", None, "bash" ; "of_which_only_the_name_is_known")]
+fn a_call_is_named_by_its_header(text: &str, header: Option<&str>, expected: &str) {
+    let mut panel = panel_with_tools(&[("call", "bash")]);
+    let row = &mut panel.messages[0];
+    row.text = text.to_owned();
+    row.render_header = header.map(|it| BufferSnapshot::from_arc(Arc::new(vec![snap_line(it)])));
+    assert_eq!(panel.last_snippet(), expected);
+}
+
+/// Each rewind of a long session left all calls behind that it took away.
+#[test]
+fn a_call_that_was_taken_away_is_forgotten() {
+    let mut panel = panel_with_tools(&[("stays", "bash"), ("goes", "bash")]);
+    let mut script = panel.messages[1].clone();
+    script.calls = vec![panel_with_tools(&[("made", "bash")]).messages.remove(0)];
+    panel.replace_call(script);
+    assert_eq!(panel.owners.len(), 3);
+    panel.rewrite(1, Vec::new());
+    assert_eq!(panel.owners.keys().collect::<Vec<_>>(), ["stays"]);
+}
+
 #[test]
 fn a_running_tool_hints_the_background_key_until_it_moves() {
     const HINT: &str = "Ctrl+B to background";

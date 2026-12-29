@@ -1,6 +1,7 @@
 //! The chat of an agent on screen: its conversation, which the client's session has, and what a tab knows of
 //! its agent.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -683,8 +684,13 @@ impl Chat {
         self.talk.panel.in_progress_count()
     }
 
+    #[cfg(test)]
     pub fn last_message_text(&self) -> &str {
         self.talk.panel.last_message_text()
+    }
+
+    pub fn last_snippet(&self) -> Cow<'_, str> {
+        self.talk.panel.last_snippet()
     }
 
     #[cfg(test)]

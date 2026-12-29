@@ -1554,7 +1554,7 @@ impl App {
                     finished: is_task.then_some(chat.is_finished()),
                     depth: 0,
                     snippet: match is_task {
-                        true => task_list::truncate_snippet(chat.last_message_text()),
+                        true => task_list::truncate_snippet(&chat.last_snippet()),
                         false => String::new(),
                     },
                     context: match is_task {

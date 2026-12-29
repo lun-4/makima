@@ -35,6 +35,7 @@ use makima_config::{DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
 use makima_storage::version;
 use ratatui_image::picker::Picker;
 
+use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -804,10 +805,28 @@ impl MessagesPanel {
         self.messages.get(index)
     }
 
-    /// Text of the last display message (agent text or tool-call output),
-    /// used by the `/tasks` row snippet. Empty when no message yet.
+    /// The most recent message's text. Empty when no message yet.
+    #[cfg(test)]
     pub fn last_message_text(&self) -> &str {
-        self.messages.last().map(|m| m.text.as_str()).unwrap_or("")
+        self.messages.last().map_or("", |msg| &msg.text)
+    }
+
+    /// The same for the row of `/tasks`. Of a call it is what stands in its header, wherever that is: what is below
+    /// comes and goes, and with it there is no room for either.
+    pub fn last_snippet(&self) -> Cow<'_, str> {
+        let Some(last) = self.messages.last() else {
+            return Cow::Borrowed("");
+        };
+        let Some(tool) = last.role.tool_name() else {
+            return Cow::Borrowed(&last.text);
+        };
+        let in_text = last.text.lines().next().filter(|line| !line.is_empty());
+        let header =
+            || Some(last.render_header.as_ref()?.first_line_text()).filter(|it| !it.is_empty());
+        let in_text = in_text.map(Cow::Borrowed);
+        in_text
+            .or_else(|| header().map(Cow::Owned))
+            .unwrap_or(Cow::Borrowed(tool))
     }
 
     #[cfg(test)]

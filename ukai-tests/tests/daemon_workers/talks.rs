@@ -344,6 +344,27 @@ fn calls_of_calls_and_agents() {
 }
 
 #[test]
+fn the_list_of_agents_shows_the_command_that_one_runs() {
+    const ABOUT: &str = "Wait a long while";
+    const NAME: &str = "a scout";
+    const LIST: &[u8] = b"\x18";
+    let mut talk = Talk::new("", YOLO);
+    let spawn = json!({ "description": NAME, "prompt": PROMPT });
+    talk.ask("ask somebody").call("task_spawn", &spawn);
+    let (scout, main) = talk.child_and_main();
+    main.finish("somebody looks");
+    talk.tui.wait_for_text("somebody looks");
+    talk.tui.type_keys(LIST);
+    talk.tui.wait_for_text("Tasks");
+    scout.call("bash", &json!({ "command": SLEEPS, "description": ABOUT }));
+    // What it prints by then does not take the place of what it is.
+    let is_shown = |row: &String| row.contains(ABOUT) && row.contains(NAME) && !row.contains(" 0s");
+    talk.tui.wait_until("the command in the list", |frame| {
+        rows(frame).iter().any(is_shown)
+    });
+}
+
+#[test]
 fn an_agent_that_fails() {
     let mut talk = Talk::new("failed-agent", YOLO);
     let spawn = json!({ "description": "a scout", "prompt": "look around" });
