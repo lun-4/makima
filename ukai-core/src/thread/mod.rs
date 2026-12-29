@@ -159,7 +159,12 @@ impl Thread {
         tell(turn, self.session.id(), &mut out);
         if let Some(go) = out.take_go() {
             self.wanted = Some(match go {
-                Go::New => Place::NewThread,
+                Go::New { typed } => {
+                    if !typed.is_empty() {
+                        turn.known.drafts.add_to_new_thread(&typed);
+                    }
+                    Place::NewThread
+                }
                 Go::Session(thread) => Place::Thread { thread },
             });
         }
@@ -879,10 +884,11 @@ mod tests {
     use makima_protocol::{
         acp::{SESSION_CANCEL, SESSION_PROMPT},
         method::{
-            AUTH_REQUIRED, AUTOCMD, EDITOR_SAVE, JOURNAL, JOURNAL_START, REFERENCES_EXPAND,
-            REWIND_COMMIT, SCREEN, SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CONFIG,
-            SESSION_CONFIGURE, SESSION_INPUT, SESSION_SYNC, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN,
-            STATE_GET, STATE_SET, UI_ACTION, VIEWS, WIN_EVENT, WIN_OPEN,
+            AUTH_REQUIRED, AUTOCMD, COMMANDS_FRONTEND, COMMANDS_RUN, EDITOR_SAVE, JOURNAL,
+            JOURNAL_START, REFERENCES_EXPAND, REWIND_COMMIT, SCREEN, SESSION_ADMITTED,
+            SESSION_BACKGROUND, SESSION_CONFIG, SESSION_CONFIGURE, SESSION_INPUT, SESSION_SYNC,
+            SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, STATE_GET, STATE_SET, UI_ACTION, VIEWS, WIN_EVENT,
+            WIN_OPEN,
         },
     };
     use serde_json::{Value, json};
@@ -890,7 +896,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        action::{Action, DialogAction, Written},
+        action::{Action, DialogAction, NewThreadAction, Written},
         effect::Effect,
         input::{Input, SEED_BYTES},
         replay::Replay,
@@ -906,6 +912,7 @@ mod tests {
     const CHILD: &str = "child";
     const DESK: &str = "desk";
     const TEXT: &str = "hello";
+    const LATER: &str = "later";
     const REFERENCE: &str = "use @skill:review";
     const IMAGE: u32 = 1;
     const PNG: &str = "image/png";
@@ -1568,6 +1575,75 @@ mod tests {
             _ => None,
         });
         tools.next()
+    }
+
+    fn write_later(replay: &mut Replay, text: &str) {
+        let written = Written {
+            revision: FIELD_REVISION + 1,
+            text: text.to_owned(),
+            caret: u32::MAX,
+        };
+        compose(replay, ComposeAction::Write(written));
+    }
+
+    /// The user goes on typing while the worker still has the command. It went to the old thread.
+    #[test_case("/new", None, LATER ; "after_new")]
+    #[test_case("/clear", None, LATER ; "after_clear")]
+    #[test_case("/new", Some("half"), "half\n\nlater" ; "behind_what_is_in_the_form")]
+    fn what_is_sent_behind_new_is_for_the_new_thread(
+        command: &str,
+        draft: Option<&str>,
+        expected: &str,
+    ) {
+        let form = |replay: &mut Replay, act| replay.give(Input::Act(Action::NewThread(act)));
+        let mut replay = ready();
+        if let Some(draft) = draft {
+            form(&mut replay, NewThreadAction::Open { project: None });
+            let written = Written {
+                revision: 1,
+                text: draft.to_owned(),
+                caret: u32::MAX,
+            };
+            form(&mut replay, NewThreadAction::Write(written));
+            form(&mut replay, NewThreadAction::Close);
+        }
+        write(&mut replay, command);
+        let sent = compose(&mut replay, ComposeAction::Send);
+        assert_eq!(methods(&sent, WORKER)[0], COMMANDS_RUN);
+        write_later(&mut replay, LATER);
+        let sent = compose(&mut replay, ComposeAction::Send);
+        assert_eq!(methods(&sent, WORKER), Vec::<String>::new());
+
+        let wish = json!({ "session_id": THREAD, "request": { "type": "reset_session" } });
+        let asks = json!({ "id": 1, "method": COMMANDS_FRONTEND, "params": wish });
+        let effects = replay.says(WORKER, &asks);
+        let effects = drawn(&mut replay, effects);
+        assert!(Replay::views(&effects).contains(&View::Go(Place::NewThread)));
+        let mut effects = form(&mut replay, NewThreadAction::Open { project: None });
+        effects = drawn(&mut replay, effects);
+        let shown = Replay::views(&effects)
+            .into_iter()
+            .find_map(|view| match view {
+                View::NewThread(form) => form.map(|form| form.field.text),
+                _ => None,
+            });
+        assert_eq!(shown.as_deref(), Some(expected));
+        replay.assert_same_again();
+    }
+
+    /// A plugin may have a command of this name that stays here.
+    #[test]
+    fn what_is_written_behind_a_new_that_leaves_nothing_can_be_sent() {
+        let mut replay = ready();
+        write(&mut replay, "/new");
+        let sent = compose(&mut replay, ComposeAction::Send);
+        let run = Replay::written(&sent, WORKER).remove(0);
+        write_later(&mut replay, LATER);
+        compose(&mut replay, ComposeAction::Send);
+        let done = json!({ "type": "completed" });
+        replay.says(WORKER, &answer(run["id"].as_u64().unwrap(), &done));
+        let sent = compose(&mut replay, ComposeAction::Send);
+        assert_eq!(methods(&sent, WORKER)[0], SESSION_PROMPT);
     }
 
     #[test]

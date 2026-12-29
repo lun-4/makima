@@ -137,6 +137,11 @@ impl Form {
     fn open(&mut self, turn: &mut Turn<'_>, project: Option<String>) {
         if matches!(self.step, Step::Starting { .. }) {
             self.is_open = true;
+            // More may have been written for it elsewhere.
+            let text = turn.known.drafts.get(Drafts::NEW_THREAD);
+            if *text != self.writing.field().text {
+                self.writing.change(text.to_owned(), text.len());
+            }
             return;
         }
         let mut writing = mem::take(&mut self.writing);

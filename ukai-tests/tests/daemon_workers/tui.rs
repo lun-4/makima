@@ -141,6 +141,43 @@ fn a_message_goes_out_after_the_thread_was_left_and_a_draft_stays() {
     desk.stop();
 }
 
+/// The worker has the command for a moment, and the old thread is on screen until then.
+#[test_case(b"/new\rand then this\r" ; "typed")]
+#[test_case(b"/clear\r\x1b[200~and then this\x1b[201~\r" ; "pasted")]
+fn what_comes_with_new_reaches_no_old_thread(keys: &[u8]) {
+    const LATER: &str = "and then this";
+    const OF_ANOTHER: &str = "of another client";
+    let mut desk = Machine::new();
+    let new = |prompt: &str| New {
+        prompt: Some(prompt.to_owned()),
+        ..New::default()
+    };
+    let old = desk.start(new(PROMPT)).unwrap().thread;
+    desk.home.provider.next_turn().finish(ANSWER);
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(ANSWER);
+    desk.host.wait_idle(&old);
+
+    tui.type_keys(keys);
+
+    let is_there = |frame: &[u8]| {
+        let rows = rows(frame);
+        let has = |text: &str| rows.iter().any(|row| row.contains(text));
+        has("Machine") && has(LATER)
+    };
+    tui.wait_until("the form with the message", is_there);
+    assert_eq!(desk.threads().len(), 1);
+    // The next request of all would be the message, if it had gone out.
+    desk.start(new(OF_ANOTHER)).unwrap();
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains(OF_ANOTHER) && !turn.request.contains(LATER));
+    turn.finish(ANSWER);
+    drop(tui);
+    desk.stop();
+}
+
 /// Closing the terminal or `kill` ends only the TUI. The thread works on, and what was typed is
 /// there in the next one.
 #[test]

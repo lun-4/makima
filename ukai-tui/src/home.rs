@@ -196,6 +196,8 @@ pub(super) struct Home {
     held: VecDeque<Above>,
     /// When one of them opened by itself.
     came_up: Option<Instant>,
+    /// When a thread on screen gave way to the form for a new one.
+    form_came: Option<Instant>,
     /// When what the form for a new thread asks came up, or the user held Enter since then.
     asked: Option<Instant>,
     /// When the user closed a box above a thread, or held Enter since then.
@@ -250,6 +252,7 @@ impl Home {
             above: None,
             held: VecDeque::new(),
             came_up: None,
+            form_came: None,
             asked: None,
             box_closed: None,
             size: None,
@@ -386,6 +389,7 @@ impl Home {
                     let from = from.and_then(|id| self.world.thread(&id)?.project.clone());
                     self.leave();
                     self.begin(from);
+                    self.form_came = Some(Instant::now());
                 }
                 Happened::Part { thread, part } => {
                     let open = self.thread.as_mut().filter(|open| open.id == thread);
@@ -613,6 +617,7 @@ impl Home {
     #[cfg(test)]
     pub(super) fn pass_a_moment(&mut self) {
         (self.came_up, self.asked, self.box_closed, self.wrote) = (None, None, None, None);
+        self.form_came = None;
         self.catch_up();
     }
 
@@ -1312,7 +1317,7 @@ impl Home {
             self.box_closed = Some(Instant::now());
             return None;
         }
-        if self.is_early_for_the_form(&event) {
+        if self.is_early_for_the_form(&event) || self.is_enter_of_a_thread(&event) {
             return None;
         }
         if matches!(event, Event::Key(_) | Event::Paste(_)) {
@@ -1349,6 +1354,18 @@ impl Home {
             && self.asked.is_some_and(|at| at.elapsed() < MOMENT);
         if is_early && matches!(event, Event::Key(key) if key.code == KeyCode::Enter) {
             self.asked = Some(Instant::now());
+        }
+        is_early
+    }
+
+    /// Whether this is an Enter that was meant for the thread that was on screen before the form. With it, a
+    /// thread would start with whatever is half written. It begins the moment again, as it may be held.
+    fn is_enter_of_a_thread(&mut self, event: &Event) -> bool {
+        let is_enter = matches!(event, Event::Key(key) if key.code == KeyCode::Enter);
+        let is_new = self.form_came.is_some_and(|at| at.elapsed() < MOMENT);
+        let is_early = is_enter && is_new && self.form.is_some() && self.above.is_none();
+        if is_early {
+            self.form_came = Some(Instant::now());
         }
         is_early
     }

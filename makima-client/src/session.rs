@@ -158,6 +158,8 @@ enum About {
     Run {
         agent: String,
         is_known: bool,
+        /// It may put another session on screen.
+        may_leave: bool,
     },
     /// The worker is past the command of this request.
     Ran(i64),
@@ -309,6 +311,8 @@ pub struct Session {
     is_covered: bool,
     queue: Queue,
     commands: Commands,
+    /// What was in the field once the last command that may leave had gone out of it.
+    leaving: Option<String>,
     workplaces: BTreeMap<String, Workplace>,
     #[cfg(any(test, feature = "saved"))]
     states: Option<States>,
@@ -424,6 +428,7 @@ impl Session {
             is_covered: false,
             queue: Queue::default(),
             commands: Commands::new(screen.themes.clone()),
+            leaving: None,
             workplaces: BTreeMap::new(),
             #[cfg(any(test, feature = "saved"))]
             states: None,
@@ -1245,7 +1250,12 @@ impl Session {
                 Todo::Session { request, asked } => {
                     turn.out.push(Effect::Sessions { request, asked });
                 }
-                Todo::NewSession => turn.out.go(Go::New),
+                Todo::NewSession => {
+                    let before = self.leaving.as_deref().filter(|_| self.is_leaving());
+                    let typed = before.and_then(|before| composer.take_behind(before));
+                    let typed = typed.unwrap_or_default();
+                    turn.out.go(Go::New { typed });
+                }
                 Todo::Turn { is_next } => self.turn_on(composer, is_next),
                 Todo::Focus { agent } => {
                     if self.journal.agents().iter().any(|known| known.id == agent) {
@@ -1590,7 +1600,12 @@ impl Session {
                     why,
                 });
             }
-            (About::Run { agent, is_known }, Err(failure)) => {
+            (
+                About::Run {
+                    agent, is_known, ..
+                },
+                Err(failure),
+            ) => {
                 if let Some(mut message) = self.queue.dropped(request) {
                     if is_known {
                         // The history has it, and only the pictures are nowhere else.
@@ -2000,6 +2015,10 @@ impl Session {
     }
 
     fn compose(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, act: ComposeAction) {
+        // It is for the session that comes, and goes there with the field.
+        if matches!(act, ComposeAction::Send) && self.is_leaving() {
+            return;
+        }
         match act {
             ComposeAction::Write(_)
             | ComposeAction::Take { .. }
@@ -2055,6 +2074,8 @@ impl Session {
             ComposeAction::Send => {
                 let message = composer.send(turn.out, self.barred().as_deref());
                 if let Some(message) = message {
+                    let begins_anew = Commands::may_begin_anew(&message.text);
+                    self.leaving = begins_anew.then(|| composer.text().to_owned());
                     let agent = self.agent().unwrap_or_default();
                     self.goes_out(turn, composer, agent, message);
                 }
@@ -2269,6 +2290,7 @@ impl Session {
         let about = About::Run {
             agent: agent.clone(),
             is_known,
+            may_leave: Commands::may_begin_anew(&message.text),
         };
         let Some(request) = self.ask(turn, &run, about) else {
             return;
@@ -2357,6 +2379,21 @@ impl Session {
     #[must_use]
     pub fn is_taking_out(&self) -> bool {
         let is_it = |about: &About| matches!(about, About::Delete | About::Edit);
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| connection.waits_for(is_it))
+    }
+
+    /// Whether a command runs that may put another session on screen.
+    fn is_leaving(&self) -> bool {
+        let is_it = |about: &About| {
+            matches!(
+                about,
+                About::Run {
+                    may_leave: true,
+                    ..
+                }
+            )
+        };
         let connection = self.connection.as_ref();
         connection.is_some_and(|connection| connection.waits_for(is_it))
     }

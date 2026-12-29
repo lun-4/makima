@@ -2141,6 +2141,30 @@ fn the_core_replaces_the_text_only_with_a_new_revision() {
     assert_eq!(screen.chosen(), [NewThreadAction::Start]);
 }
 
+/// The first of them was typed for the thread, and would start one with what is half written.
+#[test]
+fn an_enter_behind_new_starts_no_thread() {
+    let mut screen = opened();
+    screen.show(View::Go(Place::NewThread));
+    let mut form = form(Placement::Primary);
+    form.field = view::Field {
+        revision: 1,
+        text: "half".to_owned(),
+        caret: 4,
+    };
+    screen.form(&form);
+    screen.chosen();
+    screen.key(KeyCode::Enter);
+    screen.keys("er");
+    screen.key(KeyCode::Enter);
+    let is_start = |act: &NewThreadAction| *act == NewThreadAction::Start;
+    assert!(!screen.chosen().iter().any(is_start));
+    assert!(screen.text().contains("halfer"));
+    screen.home.pass_a_moment();
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.chosen(), [NewThreadAction::Start]);
+}
+
 #[test]
 fn a_mention_can_be_picked_while_it_is_typed() {
     let mut screen = Screen::of(world());

@@ -111,8 +111,10 @@ pub enum Why {
 /// What is to be on screen instead.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Go {
-    /// A session that is still to be begun.
-    New,
+    /// A session that is still to be begun. `typed` is what the user wrote for it already.
+    New {
+        typed: String,
+    },
     Session(String),
 }
 

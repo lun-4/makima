@@ -124,6 +124,21 @@ impl Input {
         }
     }
 
+    /// What was written behind the text `before`, which stays.
+    fn written_behind(&mut self, before: &str) -> Option<String> {
+        if self.is_held || self.recalled.is_some() {
+            return None;
+        }
+        let typed = self.writing.field().text.strip_prefix(before)?.trim();
+        if typed.is_empty() {
+            return None;
+        }
+        let typed = typed.to_owned();
+        self.writing.change(before.to_owned(), before.len());
+        self.keep();
+        Some(typed)
+    }
+
     fn keep(&mut self) {
         self.is_unkept = true;
     }
@@ -460,6 +475,16 @@ impl Composer {
         let mut inputs = self.inputs.iter();
         let due = inputs.find(|input| input.is_held && input.is_read());
         due.map(|input| input.agent.clone())
+    }
+
+    /// What is in the field on screen.
+    pub(crate) fn text(&mut self) -> &str {
+        &self.front().writing.field().text
+    }
+
+    /// Takes what the user wrote behind the text `before`.
+    pub(crate) fn take_behind(&mut self, before: &str) -> Option<String> {
+        self.front().written_behind(before)
     }
 
     pub(crate) fn unhold(&mut self) {

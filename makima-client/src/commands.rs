@@ -32,6 +32,8 @@ use crate::{
     },
 };
 
+/// `makima_commands::spec::NEW_COMMAND_NAME`, and its other name.
+const BEGIN_ANEW: [&str; 2] = ["/new", "/clear"];
 const SLASH: char = '/';
 /// How a message begins that has a slash there and is no command.
 const ESCAPED: &str = "//";
@@ -141,6 +143,13 @@ impl Commands {
 
     pub(crate) fn is_command(text: &str) -> bool {
         text.starts_with(SLASH) && !text.starts_with(ESCAPED)
+    }
+
+    /// Whether `text` calls a command that may put a new session on screen. What it does is up to the worker, as a
+    /// plugin may have one of the same name.
+    pub(crate) fn may_begin_anew(text: &str) -> bool {
+        let name = text.split(char::is_whitespace).next();
+        name.is_some_and(|name| BEGIN_ANEW.contains(&name))
     }
 
     /// Whether the command that `text` calls is in the list.

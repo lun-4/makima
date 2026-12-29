@@ -403,6 +403,16 @@ impl Drafts {
         self.put(thread, text, false);
     }
 
+    /// Behind what is in the form for a new thread.
+    pub(crate) fn add_to_new_thread(&mut self, typed: &str) {
+        let before = self.get(Self::NEW_THREAD).trim_end();
+        let text = match before.is_empty() {
+            true => typed.to_owned(),
+            false => format!("{before}{BETWEEN}{typed}"),
+        };
+        self.set(Self::NEW_THREAD, &text);
+    }
+
     fn put(&mut self, key: &str, text: &str, has_pictures: bool) {
         let had_pictures = self.drafts.get(key).is_some_and(|had| had.has_pictures);
         if self.get(key) == text && had_pictures == has_pictures {
