@@ -298,9 +298,13 @@ fn unknown_tool_of_a_connected_server_is_reported(frontend: Frontend) {
     let stderr = drain(child.stderr.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
     let warning = unknown_tools_warning(&[MCP_UNKNOWN_TOOL]);
-    match frontend {
-        Frontend::Print => {}
-        Frontend::Sdk => send(&mut stdin, sdk_user(PROMPT)),
+    // An ACP server does not finish its turn once nobody reads what it says.
+    let _output = match frontend {
+        Frontend::Print => None,
+        Frontend::Sdk => {
+            send(&mut stdin, sdk_user(PROMPT));
+            None
+        }
         Frontend::Acp => {
             let (responses, _) = acp_prompt(&mut child, &mut stdin, &work);
             expect(&responses, |message| {
@@ -310,8 +314,9 @@ fn unknown_tool_of_a_connected_server_is_reported(frontend: Frontend) {
                         .as_str()
                         .is_some_and(|text| text.contains(&warning))
             });
+            Some(responses)
         }
-    }
+    };
     drop(stdin);
     let body = bodies.recv_timeout(TIMEOUT);
     let _ = child.kill();
