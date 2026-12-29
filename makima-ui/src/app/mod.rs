@@ -2741,7 +2741,6 @@ impl App {
     }
 
     pub(crate) fn handle_submit(&mut self, sub: Submission) -> Vec<Action> {
-        self.turn_to_asks();
         if let Some(ask) = self.pending_auth.pop_front() {
             self.answer(ask, AskAnswer::LoggedIn);
             return vec![];
@@ -2767,6 +2766,7 @@ impl App {
             self.notify(Notice::warn(IMAGE_NOT_READ));
             return vec![];
         }
+        self.turn_to_asks();
         let is_command = matches!(class, SlashClass::Command(_));
         if !is_command || self.command_palette.wakes_agent(&sub.text) {
             if self.active_subagent_closed() {
@@ -3780,11 +3780,7 @@ impl App {
     fn route_paste(&mut self, text: &str) {
         self.screen.box_enter = None;
         match self.front() {
-            Front::Menu => {
-                self.screen.menu.close();
-                return self.route_paste(text);
-            }
-            Front::Above(Over::Rewinding | Over::Help) => return,
+            Front::Menu | Front::Above(Over::Rewinding | Over::Help) => return,
             Front::Above(Over::Picker(PickerId::Search)) => {
                 let panel = self.chats[self.active_chat].panel_mut();
                 self.screen.paste_into_search(text, panel);

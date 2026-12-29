@@ -1390,9 +1390,12 @@ impl Open {
                 self.wants.push(Want::Leave);
             }
             _ => {
+                let is_empty =
+                    self.field.text().trim().is_empty() && self.draft.pictures.is_empty();
                 self.talk.panel.enable_auto_scroll();
                 self.compose(ComposeAction::Send);
-                if mem::take(&mut self.is_deferred) {
+                // Without a message, what was put off waits on.
+                if !is_empty && mem::take(&mut self.is_deferred) {
                     self.comes_back();
                 }
             }

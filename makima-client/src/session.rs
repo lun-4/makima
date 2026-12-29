@@ -2005,7 +2005,7 @@ impl Session {
             | ComposeAction::Take { .. }
             | ComposeAction::Highlight { .. }
             | ComposeAction::Recall { .. } => self.attention.wrote(turn.now),
-            ComposeAction::Send => {
+            ComposeAction::Send if composer.has_message() => {
                 self.put_off = None;
                 self.attention.sent(turn.now);
             }

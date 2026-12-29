@@ -433,12 +433,17 @@ impl Composer {
     // Sending
 
     /// Gives the message for the agent on screen if it can go out now. `barred` is why nothing can.
-    pub(crate) fn send(&mut self, out: &mut Out, barred: Option<&str>) -> Option<Message> {
+    /// Whether there is anything to send.
+    pub(crate) fn has_message(&mut self) -> bool {
         let front = self.front();
-        let has_text = !front.writing.field().text.trim().is_empty();
-        if front.is_held || !(has_text || !front.attachments.is_empty()) {
+        !front.writing.field().text.trim().is_empty() || !front.attachments.is_empty()
+    }
+
+    pub(crate) fn send(&mut self, out: &mut Out, barred: Option<&str>) -> Option<Message> {
+        if self.front().is_held || !self.has_message() {
             return None;
         }
+        let front = self.front();
         if let Some(reason) = barred {
             front.stays(out, reason);
             return None;

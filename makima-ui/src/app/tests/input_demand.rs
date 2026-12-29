@@ -487,6 +487,26 @@ fn one_ask_shows_after_the_other() {
     assert!(app.screen.floats.is_focused());
 }
 
+/// Nothing was sent, so the user did not write yet what they put it off for.
+#[test]
+fn an_enter_without_a_message_leaves_what_was_put_off() {
+    let mut app = test_app();
+    ask_and_read(&mut app, bash_perm_demand());
+    app.update(Msg::Key(alt_m()));
+    app.pause();
+    press(&mut app, KeyCode::Enter);
+    assert!(app.is_put_off() && !app.permission_active());
+}
+
+/// asks-11: what is pasted goes where the keys go.
+#[test]
+fn a_menu_takes_what_is_pasted() {
+    let mut app = test_app();
+    app.run_builtin(BuiltinAction::PermissionMenu);
+    app.update(Msg::Paste("pasted".into()));
+    assert!(app.screen.menu.is_open() && app.input_box.is_empty());
+}
+
 #[test]
 fn alt_m_does_nothing_without_an_ask() {
     let mut app = test_app();
@@ -544,7 +564,8 @@ fn a_question_in_a_window_that_was_put_off_comes_back_with_the_focus() {
     app.pause();
     assert!(!app.question_active() && !app.screen.floats.is_focused());
 
-    let _ = app.handle_submit(Submission::empty());
+    press(&mut app, KeyCode::Char('h'));
+    app.press_enter();
     app.pause();
     assert!(app.question_active() && app.screen.floats.is_focused());
 }
