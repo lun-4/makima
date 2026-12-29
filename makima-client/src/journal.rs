@@ -1257,11 +1257,17 @@ impl Journal {
                 if let Some(last) = known.checked_sub(1) {
                     let kept = conversation.go_back(Some(&ids[last]));
                     change.kept.push((agent.clone(), kept));
+                    let is_answered =
+                        messages.len() == known + 1 && messages[known].role == ASSISTANT;
                     let anew = ids.into_iter().zip(messages).skip(known);
                     for (id, message) in anew {
                         self.say(&agent, Some(id), message, change);
                     }
-                    change.spoke.retain(|spoke| *spoke != agent);
+                    // The new answer to a resend comes with it, and events of it may still follow. What else
+                    // is put there has none.
+                    if !is_answered {
+                        change.spoke.retain(|spoke| *spoke != agent);
+                    }
                     change.turned.push(agent);
                     return;
                 }

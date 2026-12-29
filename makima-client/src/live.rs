@@ -615,12 +615,14 @@ mod tests {
     }
 
     /// The journal, the events and how an agent stands come over ways of their own, each in its order.
-    #[test_case(false ; "of_a_first_try")]
-    #[test_case(true ; "of_another_try_after_a_stop")]
-    fn an_answer_is_there_once_in_whatever_order_it_comes(is_again: bool) {
+    #[test_case(None ; "of_a_first_try")]
+    #[test_case(Some(false) ; "in_place_of_one_that_has_no_message")]
+    #[test_case(Some(true) ; "in_place_of_one_that_has_a_message")]
+    fn an_answer_is_there_once_in_whatever_order_it_comes(had_message: Option<bool>) {
         enum Heard<'a> {
             Record(&'a Value),
-            Event(&'a Value),
+            /// With its presentation.
+            Event(&'a Value, u64),
             Stands(bool),
         }
         const ALL: &str = "all of it";
@@ -639,17 +641,37 @@ mod tests {
         let asked = json!({ "t": "msg", "id": "1", "agent": ROOT,
             "d": { "role": "user", "content": [{ "type": "text", "text": "a" }] } });
         let done = outcome(NEXT_TURN, "completed");
-        let answer = json!({ "t": "msg", "id": "2", "agent": ROOT, "d": { "role": "assistant",
-            "content": [{ "type": "thinking", "thinking": THOUGHT }, { "type": "text", "text": ALL }] } });
+        let said = json!({ "role": "assistant", "content": [
+            { "type": "thinking", "thinking": THOUGHT }, { "type": "text", "text": ALL }] });
+        let old = json!({ "t": "msg", "id": "2", "agent": ROOT, "d": { "role": "assistant",
+            "content": [{ "type": "thinking", "thinking": "nothing" }] } });
+        let answer = match had_message {
+            Some(true) => json!({ "t": "group", "records": [
+                input(NEXT_TURN, Value::Null),
+                { "t": "compaction", "agent": ROOT, "ids": ["1", "3"], "messages": [asked["d"], said] },
+            ] }),
+            _ => json!({ "t": "msg", "id": "3", "agent": ROOT, "d": said }),
+        };
         let records = [answer, over(&done)];
+        let answered = json!({ "type": "turn_complete" });
         let events = [
             json!({ "type": "thinking_delta", "text": THOUGHT }),
             text("all "),
             text("of it"),
-            json!({ "type": "turn_complete" }),
+            answered.clone(),
             json!({ "type": "turn_outcome", "outcome": done }),
         ];
         let stands = [false, true];
+        let first = [
+            input(TURN, json!({ "message": "a" })),
+            input(TURN, Value::Null),
+            asked.clone(),
+        ];
+        let stopped = over(&outcome(TURN, "user"));
+        let next = [
+            input(NEXT_TURN, json!({ "message": "", "resend": "1" })),
+            input(NEXT_TURN, Value::Null),
+        ];
         let count = records.len() + events.len() + stands.len();
         let mut wrong = Vec::new();
         for order in 0..3_usize.pow(u32::try_from(count).unwrap()) {
@@ -661,24 +683,19 @@ mod tests {
                 continue;
             }
             let mut records = records.iter().map(Heard::Record);
-            let mut events = events.iter().map(Heard::Event);
+            let mut events = events.iter().map(|event| Heard::Event(event, 9));
             let mut standing = stands.into_iter().map(Heard::Stands);
             let mut heard = Vec::new();
-            let first = [
-                input(TURN, json!({ "message": "a" })),
-                input(TURN, Value::Null),
-                asked.clone(),
-                over(&outcome(TURN, "user")),
-            ];
-            let next = [
-                input(NEXT_TURN, json!({ "message": "", "resend": "1" })),
-                input(NEXT_TURN, Value::Null),
-            ];
-            if is_again {
+            if let Some(had_message) = had_message {
                 heard.push(Heard::Stands(false));
                 heard.extend(first.iter().map(Heard::Record));
+                if had_message {
+                    heard.extend([Heard::Record(&old), Heard::Event(&answered, 8)]);
+                }
+                heard.push(Heard::Record(&stopped));
                 heard.push(Heard::Stands(true));
-                heard.extend(next.iter().map(Heard::Record));
+                let begun = if had_message { &next[..1] } else { &next[..] };
+                heard.extend(begun.iter().map(Heard::Record));
             } else {
                 heard.push(Heard::Record(&asked));
             }
@@ -689,6 +706,7 @@ mod tests {
             }));
             let mut lives = Lives::default();
             let mut journal = Journal::new(true);
+            let mut written = String::new();
             lives.ready();
             for heard in heard {
                 match heard {
@@ -696,13 +714,21 @@ mod tests {
                         let change = journal.read(&mut Out::default(), &record.to_string());
                         lives.recorded(&change);
                     }
-                    Heard::Event(event) => {
-                        lives.happened(&mut Out::default(), ROOT, &happened(event, 9));
+                    Heard::Event(event, presentation) => {
+                        let event = happened(event, presentation);
+                        lives.happened(&mut Out::default(), ROOT, &event);
                     }
                     Heard::Stands(is_idle) => lives.stands(ROOT, is_idle),
                 }
                 for (agent, unsaid) in lives.take_unsaid() {
                     journal.keep(&agent, unsaid);
+                }
+                if let Some(live) = show(&mut lives, ROOT).0 {
+                    if live.is_anew {
+                        written.clear();
+                    }
+                    written += &live.thinking;
+                    written += &live.text;
                 }
             }
             let shown: Vec<String> = journal
@@ -712,12 +738,8 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let left = lives
-                .writing
-                .get(ROOT)
-                .map(|it| it.text.clone() + &it.thinking);
-            if shown != [THOUGHT, ALL] || left.as_ref().is_some_and(|it| !it.is_empty()) {
-                wrong.push(format!("{ways:?}: {shown:?} {left:?}"));
+            if shown != [THOUGHT, ALL] || !written.is_empty() {
+                wrong.push(format!("{ways:?}: {shown:?}, still written: {written:?}"));
             }
         }
         let shown: Vec<_> = wrong.iter().take(12).collect();
