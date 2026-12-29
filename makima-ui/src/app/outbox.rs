@@ -56,6 +56,9 @@ pub(crate) const LOST_MEANWHILE: &str =
 pub(crate) const MOST_AT_ONCE: usize = 256;
 /// How long one turn goes on with what came before it draws and looks at the keys again.
 const TURN: Duration = Duration::from_millis(30);
+/// Whoever waits for an answer hears so many lines however long they take: on a busy machine, a single one can
+/// take longer than a turn.
+const HEARD_ANYWAY: usize = 16;
 const NOT_LOADED: &str = "This session could not be read again. You can go on, but its title, its cost and what plugins see may be out of date. Open it again to update them.";
 const TAKEN_BACK: &str = "You wrote something else meanwhile";
 
@@ -567,7 +570,8 @@ impl Outbox {
         let mut left = MOST_AT_ONCE;
         self.flush();
         while !is_known(self) {
-            if hearing > TURN || left == 0 {
+            let is_long = hearing > TURN && left <= MOST_AT_ONCE - HEARD_ANYWAY;
+            if is_long || left == 0 {
                 return Waited::Behind;
             }
             left -= 1;
