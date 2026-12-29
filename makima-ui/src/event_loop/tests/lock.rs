@@ -554,6 +554,45 @@ fn enter_right_after_new_is_held_before_defaults_load() {
     });
 }
 
+/// The keys come in one write, as when the user types ahead while makima hangs.
+#[test_case("/new", false ; "new")]
+#[test_case("/clear", false ; "clear")]
+#[test_case("/new", true ; "a_pasted_message")]
+fn a_message_in_one_write_with_new_is_for_the_new_session(command: &str, is_pasted: bool) {
+    const DRAFT: &str = "typed right behind it";
+    with_event_loop(|event_loop| {
+        let ended = event_loop.sessions[0].id();
+        let press = |code| Event::Key(crate::components::key(code));
+        let typed = |text: &str| -> Vec<Event> {
+            let letters = text.chars().map(KeyCode::Char);
+            letters.map(press).collect()
+        };
+        let message = match is_pasted {
+            true => vec![Event::Paste(DRAFT.into())],
+            false => typed(DRAFT),
+        };
+        let enter = || vec![press(KeyCode::Enter)];
+        for event in [typed(command), enter(), message, enter()].concat() {
+            event_loop.handle_input(event);
+        }
+        let runtime = &event_loop.sessions[0];
+        assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
+        let (manager, root) = runtime.handles.manager_and_root();
+        let (actor, storage) = (manager.actor(root).unwrap(), event_loop.ctx.storage.clone());
+
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].id() != ended
+        });
+        assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), DRAFT);
+        let snapshot = actor.snapshot();
+        assert!(snapshot.active_turn.is_none() && snapshot.queued == 0);
+        drop((actor, manager));
+        wait_until_free(&storage, ended);
+        let saved = AppSession::list(&event_loop.ctx.workspace_cwd, &storage);
+        assert!(saved.unwrap().is_empty(), "nothing was sent");
+    });
+}
+
 #[derive(Clone, Copy)]
 enum Interruption {
     Quit,

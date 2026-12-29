@@ -2334,7 +2334,7 @@ impl App {
                 let images = self.input_box.take_pending_images();
                 self.input_box.record_and_discard(text.clone());
                 self.file_completion.close();
-                return vec![Action::RunCommand { text, images }];
+                return self.run_typed_command(Submission { text, images });
             }
             CommandAction::AcceptArgument { text, cursor } => {
                 self.pending_dirty |= self.command_palette.sync(&text);
@@ -2782,18 +2782,22 @@ impl App {
             }
         }
         if is_command {
-            self.is_resetting = self.command_palette.resets_session(&sub.text);
             self.accept_submission(&sub);
-            return vec![Action::RunCommand {
-                text: sub.text,
-                images: sub.images,
-            }];
+            return self.run_typed_command(sub);
         }
         self.send_submission(self.selected_agent_id(), sub)
             .unwrap_or_else(|error| {
                 self.notify(Notice::error(error));
                 vec![]
             })
+    }
+
+    /// The only way for a command from the input, with the palette open or not. What the user sends behind
+    /// one that begins a new session is not for this one.
+    fn run_typed_command(&mut self, command: Submission) -> Vec<Action> {
+        let Submission { text, images } = command;
+        self.is_resetting = self.command_palette.resets_session(&text);
+        vec![Action::RunCommand { text, images }]
     }
 
     /// Sends a message or a command that waited for {agent} to wake, whichever

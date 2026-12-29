@@ -1170,23 +1170,36 @@ fn typed_lua_command_with_args_executes() {
 #[test_case("/clear", true ; "clear")]
 #[test_case("/help", false ; "a_command_that_changes_nothing")]
 fn a_message_in_one_burst_with_a_command_waits_for_the_next_session(command: &str, waits: bool) {
-    let mut app = test_app();
-    settle_command_palette(&mut app);
-    let submission = |text: &str| Submission {
-        text: text.to_owned(),
-        images: Vec::new(),
-    };
-    let actions = app.handle_submit(submission(command));
-    assert!(matches!(actions[..], [Action::RunCommand { .. }]));
-    app.input_box.set_input("hello".into());
-    app.handle_submit(submission("hello"));
-    assert_eq!(app.input_box.buffer.value() == "hello", waits);
-    assert_eq!(
-        app.last_notice() == Some(crate::app::REPLACEMENT_IN_PROGRESS),
-        waits
-    );
-    app.show_command_outcome(Err("no".into()));
-    assert!(app.refusal().is_none());
+    const MESSAGE: &str = "hello";
+    for (has_palette, is_pasted) in [(true, false), (true, true), (false, false)] {
+        let mut app = test_app();
+        settle_command_palette(&mut app);
+        for letter in command.chars() {
+            app.update(Msg::Key(key(KeyCode::Char(letter))));
+        }
+        if !has_palette {
+            app.update(Msg::Key(key(KeyCode::Esc)));
+        }
+        assert_eq!(app.command_palette.is_active(), has_palette);
+        let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+        assert!(matches!(actions[..], [Action::RunCommand { .. }]));
+        assert!(app.input_box.is_empty());
+        if is_pasted {
+            app.update(Msg::Paste(MESSAGE.into()));
+        } else {
+            for letter in MESSAGE.chars() {
+                app.update(Msg::Key(key(KeyCode::Char(letter))));
+            }
+        }
+        app.update(Msg::Key(key(KeyCode::Enter)));
+        assert_eq!(app.input_box.buffer.value() == MESSAGE, waits);
+        assert_eq!(
+            app.last_notice() == Some(crate::app::REPLACEMENT_IN_PROGRESS),
+            waits
+        );
+        app.show_command_outcome(Err("no".into()));
+        assert!(app.refusal().is_none());
+    }
 }
 
 /// Its row comes after what the worker says of the call.
