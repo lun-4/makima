@@ -191,6 +191,9 @@ pub(super) struct Open {
     answers: Answers,
     /// The user writes first.
     is_deferred: bool,
+    /// What is asked is below something, as the core was told last.
+    was_covered: bool,
+    is_below: bool,
     /// When Esc was pressed last, or something closed that it could be for.
     escaped: Option<Instant>,
     status: Status,
@@ -303,6 +306,8 @@ impl Open {
             asking: None,
             answers: Answers::default(),
             is_deferred: false,
+            was_covered: false,
+            is_below: false,
             escaped: None,
             status: Status::default(),
             waiting: Waiting::default(),
@@ -370,7 +375,8 @@ impl Open {
     // What the core shows
 
     pub(super) fn take(&mut self, part: SessionPart) {
-        self.uncovering(|open| open.show(part));
+        self.show(part);
+        self.follow_cover();
     }
 
     fn show(&mut self, part: SessionPart) {
@@ -828,22 +834,34 @@ impl Open {
     // Keys
 
     pub(super) fn handle(&mut self, event: Event) {
-        self.uncovering(|open| match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => open.handle_key(key),
-            Event::Paste(text) => open.paste(&text),
-            Event::Mouse(mouse) => open.handle_mouse(mouse),
-            Event::FocusLost => drop(open.screen.pointer.forget()),
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
+            Event::Paste(text) => self.paste(&text),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::FocusLost => drop(self.screen.pointer.forget()),
             _ => {}
-        });
+        }
+        self.follow_cover();
     }
 
-    /// Does what may leave the ask with the keys that something above it had.
-    fn uncovering(&mut self, act: impl FnOnce(&mut Self)) {
-        let was_covered = self.is_ask_covered();
-        act(self);
-        if was_covered && !self.is_ask_covered() {
-            self.screen.pause_enter();
+    /// After everything that may have put something above what is asked, or taken it away. The core does not
+    /// know of all that, and says when what comes up anew takes answers.
+    fn follow_cover(&mut self) {
+        let is_covered = self.is_ask_covered();
+        if mem::replace(&mut self.was_covered, is_covered) == is_covered {
+            return;
         }
+        self.act(SessionAction::Cover { is_covered });
+        if !is_covered && (self.asking.is_some() || self.has_plan()) {
+            self.screen.pause_enter();
+            self.comes_back();
+        }
+    }
+
+    /// Whether a box that is no part of the thread lies above it.
+    pub(super) fn set_below(&mut self, is_below: bool) {
+        self.is_below = is_below;
+        self.follow_cover();
     }
 
     /// From now on an Esc stops the agent only after a moment.
@@ -854,10 +872,6 @@ impl Open {
     #[cfg(test)]
     pub(super) fn set_escaped(&mut self, at: Option<Instant>) {
         self.escaped = at;
-    }
-
-    pub(super) fn pause_enter(&mut self) {
-        self.screen.pause_enter();
     }
 
     #[cfg(test)]
@@ -940,7 +954,8 @@ impl Open {
 
     /// Whether the keys belong to something above the ask or the plan.
     fn is_ask_covered(&self) -> bool {
-        (self.asking.is_some() || self.has_plan()) && self.on_top().is_covered()
+        let is_asked = self.asking.is_some() || self.has_plan();
+        is_asked && (self.is_below || self.on_top().is_covered())
     }
 
     /// The user writes first, or answers after all.
@@ -1102,6 +1117,7 @@ impl Open {
             self.do_menu(Some(action));
         }
         self.close_menu();
+        self.follow_cover();
         if is_for_below {
             self.handle_key(key);
         }

@@ -414,6 +414,8 @@ impl Client {
             "escape" => self.in_thread(SessionAction::Escape),
             "put_off" => self.in_thread(SessionAction::PutOff),
             "take_up" => self.in_thread(SessionAction::TakeUp),
+            "cover" => self.in_thread(SessionAction::Cover { is_covered: true }),
+            "uncover" => self.in_thread(SessionAction::Cover { is_covered: false }),
             "edit_queued" => {
                 let id = step["entry"].to_string();
                 self.in_thread(SessionAction::EditQueued { id })

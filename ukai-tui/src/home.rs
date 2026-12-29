@@ -1319,18 +1319,26 @@ impl Home {
             self.duck();
         }
         let had_box = self.above.is_some();
+        self.put_box_above(had_box);
         let go = self.handle_event(event);
         if had_box
             && self.above.is_none()
             && let Some(thread) = &mut self.thread
         {
-            thread.pause_enter();
             thread.pause_escape();
             self.box_closed = Some(Instant::now());
         }
+        self.put_box_above(self.above.is_some());
         // What opened just now is what the user asked for.
         self.came_up = None;
         go
+    }
+
+    fn put_box_above(&mut self, is_there: bool) {
+        if let Some(thread) = &mut self.thread {
+            thread.set_below(is_there);
+        }
+        self.follow_thread();
     }
 
     /// Whether this was hardly meant for what the form for a new thread asks, like a second Enter

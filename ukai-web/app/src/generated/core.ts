@@ -168,6 +168,7 @@ export type SessionAction =
   | { stop_asker: { ask: string } }
   | "put_off"
   | "take_up"
+  | { cover: { is_covered: boolean } }
   | "background"
   | { delete_queued: { id: string } }
   | { edit_queued: { id: string } }

@@ -65,6 +65,11 @@ pub enum SessionAction {
     PutOff,
     /// The user wants to answer what they put off.
     TakeUp,
+    /// Whether something of the screen itself lies above what the agents ask or a plan. Once it is gone, these
+    /// come up anew.
+    Cover {
+        is_covered: bool,
+    },
     /// Let the call that runs go on in the background.
     Background,
     DeleteQueued {

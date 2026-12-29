@@ -212,6 +212,22 @@ fn a_permission_waits_below_what_the_user_opened(open: fn(&mut App), is_open: fn
     assert!(!app.permission_prompt.is_open());
 }
 
+/// One `y` closed the menu of the mode and allowed a command.
+#[test]
+fn a_key_that_closes_a_menu_does_not_answer_what_is_below() {
+    let mut app = test_app();
+    ask_and_read(&mut app, bash_perm_demand());
+    app.run_builtin(BuiltinAction::PermissionMenu);
+    app.read_asks();
+    press(&mut app, KeyCode::Char('y'));
+    assert!(!app.screen.menu.is_open());
+    assert!(app.permission_prompt.is_open());
+    assert_eq!(app.input_box.buffer.value(), "y", "as for any that came up");
+    app.pause();
+    press(&mut app, KeyCode::Char('y'));
+    assert!(!app.permission_prompt.is_open());
+}
+
 /// With `/theme` open, Down and Enter began to implement a plan.
 #[test]
 fn a_plan_waits_below_a_list() {

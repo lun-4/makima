@@ -306,6 +306,7 @@ pub struct Session {
     attention: Attention,
     /// The user put off this ask, until the next message.
     put_off: Option<String>,
+    is_covered: bool,
     queue: Queue,
     commands: Commands,
     workplaces: BTreeMap<String, Workplace>,
@@ -420,6 +421,7 @@ impl Session {
             asks: Asks::default(),
             attention: Attention::default(),
             put_off: None,
+            is_covered: false,
             queue: Queue::default(),
             commands: Commands::new(screen.themes.clone()),
             workplaces: BTreeMap::new(),
@@ -460,6 +462,7 @@ impl Session {
         self.told = Told::default();
         self.attention = Attention::default();
         self.put_off = None;
+        self.is_covered = false;
         self.items.opens();
         self.lives.opens();
         self.calls.opens();
@@ -626,7 +629,9 @@ impl Session {
             // It comes up anew once it is wanted again.
             ask: ask.filter(|_| self.put_off.is_none()).map(str::to_owned),
             has_plan: self.dialogs.has_raised_plan(),
-            is_covered: self.surfaces.has_the_keys() || self.dialogs.has_other_than_plan(),
+            is_covered: self.is_covered
+                || self.surfaces.has_the_keys()
+                || self.dialogs.has_other_than_plan(),
         };
         self.attention.raise(turn.now, raised);
         let agent = self.items.agent(&self.journal);
@@ -1837,6 +1842,7 @@ impl Session {
                 // The user wants to answer now.
                 self.attention.sent(turn.now);
             }
+            SessionAction::Cover { is_covered } => self.is_covered = is_covered,
             SessionAction::StopAsker { ask } => {
                 if let Some(agent) = self.asks.asker(&ask).map(str::to_owned) {
                     self.stop(turn, composer, &agent);

@@ -37,7 +37,8 @@ pub enum MenuKey {
     Chosen(MenuAction),
     /// It closes the menu, and that is all.
     Closes,
-    /// It closes the menu, and is for what is below too.
+    /// It closes the menu, and is for what is below too. Before that the holder lets what is asked come up
+    /// anew, so that it answers nothing.
     Passes,
 }
 

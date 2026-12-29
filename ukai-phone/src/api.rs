@@ -321,6 +321,9 @@ pub enum ThreadAction {
     },
     PutOff,
     TakeUp,
+    Cover {
+        is_covered: bool,
+    },
     Background,
     DeleteQueued {
         id: String,

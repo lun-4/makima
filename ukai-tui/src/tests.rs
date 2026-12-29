@@ -1333,7 +1333,7 @@ fn two_clicks_beside_a_list_close_only_that() {
     screen.told();
     screen.click(0, 1);
     screen.click(0, 1);
-    assert_eq!(screen.told(), []);
+    assert_eq!(screen.told(), [cover(false)]);
     let shown = screen.text();
     assert!(!shown.contains(" Search ") && shown.contains("Which way?"));
 }
@@ -1433,9 +1433,10 @@ fn a_window_goes_before_what_is_asked(asked: SessionPart) {
         screen.paste("pasted");
         assert_eq!(screen.window_heard(), ["down", "enter", "esc", "pasted"]);
         screen.click(SMALL.0 - 1, 1);
-        assert_eq!(screen.window_heard(), ["close"]);
+        assert_eq!(screen.told()[1..], [cover(false)]);
         screen.part(window(None));
         assert!(screen.home.is_enter_early());
+        screen.part(SessionPart::Answers(Answers::Taken));
         screen.early_enter();
     }
 }
@@ -1449,14 +1450,65 @@ fn what_is_above_an_ask_has_the_keys(asked: SessionPart) {
     screen.home.handle(Event::Key(search));
     screen.told();
     screen.part(asked);
+    assert_eq!(screen.told(), [cover(true)]);
     screen.keys("y1");
     screen.paste("23");
     screen.key(KeyCode::Down);
     assert_eq!(screen.told(), []);
     assert!(screen.text().contains("y123"), "{}", screen.text());
     screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [cover(false)]);
     assert!(screen.home.is_enter_early());
+    screen.part(SessionPart::Answers(Answers::Taken));
     screen.early_enter();
+}
+
+fn cover(is_covered: bool) -> SessionAction {
+    SessionAction::Cover { is_covered }
+}
+
+impl Screen {
+    fn open_menu(&mut self) {
+        let menu = json!({ "action": "permission_menu", "anchor": null });
+        self.part(SessionPart::Surface(view::Surface {
+            name: "menu".to_owned(),
+            id: 0,
+            state: Some(serde_json::from_value(menu).unwrap()),
+        }));
+    }
+
+    fn open_search(&mut self) {
+        let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        self.home.handle(Event::Key(search));
+    }
+
+    fn told_an_answer(&mut self) -> bool {
+        let told = self.told();
+        told.iter()
+            .any(|act| matches!(act, SessionAction::Permit { .. }))
+    }
+}
+
+/// asks-10. The letter that closed the menu, and the one after the search, allowed the command.
+#[test_case(Screen::open_menu, false ; "a_menu_closed_by_the_letter")]
+#[test_case(Screen::open_menu, true ; "a_menu")]
+#[test_case(Screen::open_search, true ; "the_search")]
+fn what_comes_up_anew_takes_no_answer_for_a_moment(open: fn(&mut Screen), is_closed: bool) {
+    let mut screen = opened();
+    open(&mut screen);
+    screen.part(SessionPart::Asks(vec![permission()]));
+    if is_closed {
+        screen.key(KeyCode::Esc);
+        let at = screen.find("y Allow");
+        screen.click(at.0, at.1);
+        assert!(!screen.told_an_answer());
+    }
+    screen.keys("y");
+    assert!(!screen.told_an_answer());
+    screen.part(SessionPart::Answers(Answers::Taken));
+    let at = screen.find("y Allow");
+    screen.click(at.0, at.1);
+    assert!(screen.told_an_answer());
 }
 
 /// It is drawn above that, and the list would show what is typed for the login.
@@ -1500,6 +1552,7 @@ fn an_enter_right_after_what_was_above_a_question_does_not_answer_it() {
     screen.part(SessionPart::Dialog(None));
     screen.told();
     assert!(screen.home.is_enter_early(), "the core closed it");
+    screen.part(SessionPart::Answers(Answers::Taken));
     screen.early_enter();
     screen.enter_after_a_moment();
     assert_eq!(screen.told(), [answer("left")]);

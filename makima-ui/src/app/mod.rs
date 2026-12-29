@@ -1783,6 +1783,7 @@ impl App {
                     MenuKey::Closes => None,
                     MenuKey::Passes => {
                         self.screen.menu.close();
+                        self.update_asks();
                         return self.dispatch_overlay(key);
                     }
                 };
