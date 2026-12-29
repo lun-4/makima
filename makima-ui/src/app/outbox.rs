@@ -16,11 +16,10 @@ use std::time::{Duration, Instant};
 
 use makima_agent::calls::RunningCalls;
 use makima_agent::{AgentEvent, Envelope};
-use makima_client::view::SessionPart;
 use makima_client::{
     Around, Call, Composer, Departed, Effect, FieldNews, Message, ModelCall, Notice as Told, Out,
-    Picture, QuestionId, Raw, Screen, Session, Time, Turn, Unsettled, Whereabouts, Why, Word,
-    ask_named, notification,
+    Picture, QuestionId, Raw, Screen, Session, Shown, Time, Turn, Unsettled, Whereabouts, Why,
+    Word, ask_named, notification,
 };
 use makima_domain::id::AgentId;
 use makima_lua::orchestration::ModelListing;
@@ -112,7 +111,7 @@ impl Room {
 
 type Answer = Result<Value, String>;
 /// A part of the conversation of an agent, or of the main one, and whether it comes from what was saved.
-type Part = (Option<AgentId>, SessionPart, bool);
+type Part = (Option<AgentId>, Shown, bool);
 
 /// What the app goes on with, in the order in which the worker said it.
 enum Heard {
@@ -173,7 +172,7 @@ pub(crate) struct Outbox {
     is_away: bool,
     is_not_loaded_told: bool,
     /// What is new in the conversation of each agent, or of the main one, and whether it comes from what was saved.
-    items: HashMap<Option<AgentId>, Vec<(SessionPart, bool)>>,
+    items: HashMap<Option<AgentId>, Vec<(Shown, bool)>>,
     was_replayed: bool,
     /// As it was told last.
     resting: Vec<(AgentId, u64)>,
@@ -420,7 +419,7 @@ impl Outbox {
     }
 
     /// Those that nobody took yet.
-    pub(super) fn items_for(&mut self, agent: Option<AgentId>) -> Vec<(SessionPart, bool)> {
+    pub(super) fn items_for(&mut self, agent: Option<AgentId>) -> Vec<(Shown, bool)> {
         self.items.remove(&agent).unwrap_or_default()
     }
 

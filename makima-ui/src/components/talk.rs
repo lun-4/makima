@@ -7,6 +7,7 @@ use std::mem;
 use std::sync::Arc;
 
 use makima_agent::{CompactionStatus, ToolInput};
+use makima_client::CallNews;
 use makima_client::view::{Item, Live, MadeCall, Milestone, Spent, ToolState, Used};
 use makima_config::{ClockFormat, UiConfig};
 use makima_domain::calls::ChildCalls;
@@ -395,6 +396,38 @@ impl Talk {
         }
         self.write(self.items.len(), items.collect());
         self.cut(total);
+    }
+
+    /// A call that runs, of which only what changed is here.
+    pub fn show_call(&mut self, news: CallNews) {
+        let CallNews {
+            at,
+            mut item,
+            made,
+            dropped,
+        } = news;
+        let Some(place) = (at as usize).checked_sub(self.first) else {
+            return;
+        };
+        let Some(Item::Tool { made: known, .. }) = self.items.get_mut(place) else {
+            return;
+        };
+        let message = message_of(&item);
+        let dropped = dropped as usize;
+        self.panel
+            .change_call(message, calls_of(&made, 0).0, dropped);
+        let mut known = mem::take(known);
+        for call in made {
+            match known.iter_mut().rev().find(|it| it.call == call.call) {
+                Some(known) => *known = call,
+                None => known.push(call),
+            }
+        }
+        known.drain(..dropped.min(known.len()));
+        if let Item::Tool { made, .. } = &mut item {
+            *made = known;
+        }
+        self.items[place] = item;
     }
 
     fn cut(&mut self, total: usize) {
@@ -1393,6 +1426,86 @@ mod tests {
             Some(r#"{"version":1,"lines":[{"spans":[]}]}"#),
         );
         assert!(!has(&draw(&mut talk), LAST));
+    }
+
+    fn made(id: &str, state: ToolState) -> MadeCall {
+        MadeCall {
+            call: id.to_owned(),
+            depth: 0,
+            name: "read".to_owned(),
+            header: format!("{id}.rs"),
+            state,
+            annotation: None,
+            output_lines: 0,
+            made_before: 0,
+            shows_made: false,
+            spent: None,
+        }
+    }
+
+    fn script(output: &str, calls: Vec<MadeCall>, before: u32) -> Item {
+        let mut script = call(ToolState::Running, output);
+        if let Item::Tool {
+            made, made_before, ..
+        } = &mut script
+        {
+            (*made, *made_before) = (calls, before);
+        }
+        script
+    }
+
+    /// It looks as if all of them had been told again.
+    #[test_case(true ; "while_they_are_shown")]
+    #[test_case(false ; "while_they_are_hidden")]
+    fn what_is_new_of_the_calls_of_a_script_is_told_alone(is_open: bool) {
+        let (runs, done) = (ToolState::Running, ToolState::Done);
+        let mut talks = [talk(), talk()];
+        for talk in &mut talks {
+            talk.show(
+                12,
+                11,
+                vec![script("one", vec![made("a", runs), made("b", runs)], 0)],
+            );
+            drawn(talk);
+            if is_open {
+                talk.panel
+                    .open(super::super::messages::RowName::Steps("call".to_owned()));
+            }
+        }
+        let [told, whole] = &mut talks;
+        let steps = [
+            (
+                vec![made("a", done)],
+                0,
+                vec![made("a", done), made("b", runs)],
+            ),
+            (
+                vec![made("c", runs)],
+                1,
+                vec![made("b", runs), made("c", runs)],
+            ),
+            (
+                vec![made("b", done), made("d", done)],
+                0,
+                vec![made("b", done), made("c", runs), made("d", done)],
+            ),
+        ];
+        let mut before = 0;
+        for (news, dropped, all) in steps {
+            before += dropped;
+            told.show_call(CallNews {
+                at: 11,
+                item: script("two", Vec::new(), before),
+                made: news,
+                dropped,
+            });
+            whole.show(12, 11, vec![script("two", all, before)]);
+            assert_eq!(told.items, whole.items);
+            assert_eq!(drawn(told).0, drawn(whole).0);
+        }
+        let shown = drawn(told).0;
+        assert_eq!(shown.contains("d.rs"), is_open, "{shown}");
+        assert!(told.panel.has_tool("d") && !told.panel.has_tool("a"));
     }
 
     #[test]

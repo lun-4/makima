@@ -220,6 +220,8 @@ pub(crate) struct Change {
     pub(crate) heard: Vec<String>,
     /// Calls that are not as they were.
     pub(crate) calls: Vec<String>,
+    /// Those of them that run once more, so that what they made is void.
+    pub(crate) reopened: Vec<String>,
     /// Agents that went back, with how many items are as they were.
     pub(crate) kept: Vec<(String, usize)>,
     /// Agents that the user, or a turn that never ran, took back to an earlier message.
@@ -262,6 +264,8 @@ struct Conversation {
     agent: String,
     /// All that were ever there, also those that a fork took away.
     pieces: Vec<Piece>,
+    /// Those of all [pieces](Piece::call).
+    calls: BTreeSet<String>,
     moments: Vec<Moment>,
     known: BTreeMap<String, usize>,
     last: Option<usize>,
@@ -286,6 +290,8 @@ struct Conversation {
 impl Conversation {
     fn add(&mut self, id: Option<String>, pieces: Vec<Piece>) -> &mut Moment {
         let from = self.pieces.len();
+        let calls = pieces.iter().filter_map(Piece::call);
+        self.calls.extend(calls.map(str::to_owned));
         self.pieces.extend(pieces);
         let pieces = from..self.pieces.len();
         self.shown.extend(pieces.clone());
@@ -537,7 +543,7 @@ impl Conversation {
         let behind = behind.map(|at| &self.moments[at]);
         let next = behind.filter(|moment| moment.is_said).last();
         let is_answer = next.map(|next| !next.is_asked || next.pieces.is_empty());
-        self.resent = Some(end).filter(|_| is_answer != Some(false));
+        self.resent = (is_answer != Some(false)).then_some(end);
         is_answer.and_then(|_| self.lets_go())
     }
 
@@ -877,6 +883,12 @@ impl Journal {
         })
     }
 
+    /// Whether something with this [name](Piece::call) is there, or was before the agent went back.
+    pub(crate) fn has_call(&self, agent: &str, call: &str) -> bool {
+        self.conversation(agent)
+            .is_some_and(|it| it.calls.contains(call))
+    }
+
     pub(crate) fn picture(&self, agent: &str, item: usize, picture: usize) -> Option<&Picture> {
         match self.pieces(agent, item).next()? {
             Piece::User { pictures, .. } => pictures.get(picture),
@@ -903,6 +915,16 @@ impl Journal {
     pub(crate) fn made_by(&self, call: &str) -> impl DoubleEndedIterator<Item = &Made> {
         let made = self.makers.get(call).into_iter().flatten();
         made.filter_map(|id| self.made.get(id))
+    }
+
+    pub(crate) fn made_count(&self, call: &str) -> usize {
+        self.makers.get(call).map_or(0, Vec::len)
+    }
+
+    /// A call that this one made, unless it made others itself.
+    pub(crate) fn made_alone(&self, by: &str, call: &str) -> Option<&Made> {
+        let made = self.made.get(call).filter(|made| made.by == by)?;
+        (self.made_count(call) == 0).then_some(made)
     }
 
     /// This call, and all that came of it.
@@ -944,6 +966,9 @@ impl Journal {
         change: &mut Change,
     ) {
         let mut void = vec![id.clone()];
+        if self.made.contains_key(&id) || self.makers.contains_key(&id) {
+            change.reopened.push(id.clone());
+        }
         while let Some(id) = void.pop() {
             self.ended.remove(&id);
             self.ends.remove(&id);

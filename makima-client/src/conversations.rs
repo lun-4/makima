@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::{
     calls::Calls,
     connection::Call,
-    items::{self, Items},
+    items::{self, CallNews, Items},
     journal::{Change, Journal},
     live::{Lives, Told},
     view::SessionPart,
@@ -16,6 +16,13 @@ use crate::{
 struct Conversation {
     items: Items,
     live: Told,
+}
+
+/// What a holder of all conversations hears of one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shown {
+    Part(SessionPart),
+    Call(CallNews),
 }
 
 /// What the worker is asked a name for.
@@ -65,7 +72,7 @@ impl Conversations {
         journal: &Journal,
         calls: &mut Calls,
         lives: &mut Lives,
-    ) -> Vec<(String, SessionPart)> {
+    ) -> Vec<(String, Shown)> {
         let changed = items::changed(journal, calls);
         let mut all = Vec::new();
         let agents = journal.agents().into_iter().map(|agent| agent.id);
@@ -80,10 +87,12 @@ impl Conversations {
             });
             let id = it.items.agent(journal).to_owned();
             let mut parts = Vec::new();
-            it.items.show_all(journal, calls, &changed, &mut parts);
+            let news = it.items.show_all(journal, calls, &changed, &mut parts);
             let writer = it.items.live_writer(journal);
             lives.tell(&id, writer, &mut it.live, &mut parts);
-            all.extend(parts.into_iter().map(|part| (id.clone(), part)));
+            let news = news.into_iter().map(Shown::Call);
+            let shown = news.chain(parts.into_iter().map(Shown::Part));
+            all.extend(shown.map(|shown| (id.clone(), shown)));
         }
         all
     }
@@ -108,17 +117,21 @@ impl Conversations {
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
+
     use makima_json::from_str;
+    use proptest::{collection::vec, prelude::*, sample::Index};
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::*;
-    use crate::{out::Out, session::Word, view::Item, wire::Happened};
+    use crate::{calls::MADE_ROWS, out::Out, session::Word, view::Item, wire::Happened};
 
     const ROOT: &str = "root";
     const CHILD: &str = "child";
     /// More than a page gets in one step.
     const MANY: usize = 250;
+    const STEPS: usize = 40;
 
     struct Session {
         journal: Journal,
@@ -166,7 +179,12 @@ mod tests {
                 lives,
                 conversations,
             } = self;
-            conversations.show(journal, calls, lives)
+            let shown = conversations.show(journal, calls, lives).into_iter();
+            let parts = shown.map(|(agent, shown)| match shown {
+                Shown::Part(part) => (agent, part),
+                Shown::Call(news) => panic!("{news:?}"),
+            });
+            parts.collect()
         }
 
         /// Of each agent that has new items: where they begin, and how many there are.
@@ -245,6 +263,224 @@ mod tests {
         assert_eq!(session.written(), [wrote(ROOT, false, "lo")]);
         session.says(CHILD, "of the child", &text("no"));
         assert_eq!(session.written(), [wrote(CHILD, true, "")]);
+    }
+
+    /// One call of the model makes many. All of this is random but for `STEPS`.
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// This many calls, made by the script or by the last one of that.
+        Make(usize, bool),
+        /// One of those that were made says how it ended, or only what it is about, or is made once more.
+        End(Index, bool),
+        Head(Index),
+        MakeAgain(Index),
+        /// The script is over, and another one begins.
+        Next,
+        /// The model says something beside it.
+        Say,
+        Fork,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            4 => (1..4usize, prop::bool::weighted(0.1)).prop_map(|(count, is_deep)| Step::Make(count, is_deep)),
+            1 => Just(Step::Make(MADE_ROWS - 2, false)),
+            6 => any::<(Index, bool)>().prop_map(|(at, has_failed)| Step::End(at, has_failed)),
+            4 => any::<Index>().prop_map(Step::Head),
+            1 => any::<Index>().prop_map(Step::MakeAgain),
+            1 => Just(Step::Next),
+            1 => Just(Step::Say),
+            1 => Just(Step::Fork),
+        ]
+    }
+
+    /// The items of the main agent, as a holder has them that does what it is told.
+    #[derive(Default)]
+    struct Holder {
+        items: Vec<Item>,
+        /// How many calls it was told that another one made.
+        told: usize,
+    }
+
+    impl Holder {
+        fn take(&mut self, shown: Shown) {
+            match shown {
+                Shown::Part(SessionPart::Items { total, at, items }) => {
+                    for (item, at) in items.into_iter().zip(at as usize..) {
+                        if let Item::Tool { made, .. } = &item {
+                            self.told += made.len();
+                        }
+                        match self.items.get_mut(at) {
+                            Some(known) => *known = item,
+                            None => self.items.push(item),
+                        }
+                    }
+                    self.items.truncate(total as usize);
+                }
+                Shown::Part(_) => {}
+                Shown::Call(news) => {
+                    self.told += news.made.len();
+                    let known = &mut self.items[news.at as usize];
+                    let Item::Tool { made, .. } = known else {
+                        panic!("{known:?}");
+                    };
+                    let mut all = mem::take(made);
+                    for call in news.made {
+                        match all.iter_mut().find(|it| it.call == call.call) {
+                            Some(known) => *known = call,
+                            None => all.push(call),
+                        }
+                    }
+                    all.drain(..news.dropped as usize);
+                    *known = news.item;
+                    if let Item::Tool { made, .. } = known {
+                        *made = all;
+                    }
+                }
+            }
+        }
+    }
+
+    impl Session {
+        fn tell(&mut self, holder: &mut Holder) {
+            let Self {
+                journal,
+                calls,
+                lives,
+                conversations,
+            } = self;
+            for (agent, shown) in conversations.show(journal, calls, lives) {
+                if agent == ROOT {
+                    holder.take(shown);
+                }
+            }
+        }
+
+        fn has_script(&mut self, id: &str) {
+            let input = json!({ "code": "" });
+            let call =
+                json!({ "type": "tool_use", "id": id, "name": "code_execution", "input": input });
+            self.says(ROOT, &format!("of {id}"), &call);
+        }
+
+        fn makes(&mut self, id: &str, by: &str) {
+            let opened = json!({ "op": "opened", "parent": by, "tool": "read", "summary": id });
+            self.record(&json!({ "t": "call", "id": id, "d": opened }));
+        }
+
+        fn ends(&mut self, id: &str, has_failed: bool) {
+            let ended = json!({ "op": "ended", "is_error": has_failed, "output": { "lines": 3 } });
+            self.record(&json!({ "t": "call", "id": id, "d": ended }));
+        }
+    }
+
+    /// All of an item, with each call that it made for itself.
+    fn rows(item: &Item) -> Vec<String> {
+        let mut item = item.clone();
+        let made = match &mut item {
+            Item::Tool { made, .. } => mem::take(made),
+            _ => Vec::new(),
+        };
+        let made = made.iter().map(|made| format!("{made:?}"));
+        [format!("{item:?}")].into_iter().chain(made).collect()
+    }
+
+    fn play(steps: &[Step]) {
+        let (mut session, mut holder) = (Session::new(), Holder::default());
+        let (mut script, mut count) = (0, 0);
+        // By this script.
+        let mut made = Vec::<String>::new();
+        session.has_script("script-0");
+        for step in steps {
+            let name = |at: &Index| (!made.is_empty()).then(|| at.get(&made).clone());
+            let current = format!("script-{script}");
+            match step {
+                Step::Make(more, is_deep) => {
+                    let by = made.last().filter(|_| *is_deep).cloned();
+                    let by = by.unwrap_or(current);
+                    for _ in 0..*more {
+                        count += 1;
+                        made.push(format!("made-{count}"));
+                        session.makes(&made[made.len() - 1], &by);
+                    }
+                }
+                Step::End(at, has_failed) => {
+                    if let Some(id) = name(at) {
+                        session.ends(&id, *has_failed);
+                    }
+                }
+                Step::Head(at) => {
+                    if let Some(id) = name(at) {
+                        let event = json!({ "type": "tool_start", "id": id, "parent": "x", "summary": "file" });
+                        let event = from_str(&event.to_string()).unwrap();
+                        session.calls.happened(&mut session.journal, ROOT, event);
+                    }
+                }
+                Step::MakeAgain(at) => {
+                    if let Some(id) = name(at) {
+                        session.makes(&id, &current);
+                    }
+                }
+                Step::Next => {
+                    session.ends(&current, false);
+                    script += 1;
+                    made.clear();
+                    session.has_script(&format!("script-{script}"));
+                }
+                Step::Say => session.says(ROOT, "said", &text("one")),
+                Step::Fork => {
+                    let target = format!("of {current}");
+                    let fork =
+                        json!({ "t": "fork", "agent": ROOT, "target": target, "note_id": "n" });
+                    session.record(&fork);
+                }
+            }
+            session.tell(&mut holder);
+            let pieces = session.journal.pieces(ROOT, 0);
+            let all = pieces.map(|piece| session.calls.item(&session.journal, piece));
+            let all: Vec<Item> = all.collect();
+            assert_eq!(holder.items.len(), all.len(), "after {step:?}");
+            for (told, item) in holder.items.iter().zip(&all) {
+                let (told, item) = (rows(told), rows(item));
+                let other = told.iter().zip(&item).find(|(told, item)| told != item);
+                assert_eq!(other, None, "after {step:?}");
+                assert_eq!(told.len(), item.len(), "after {step:?}");
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
+        #[test]
+        fn a_holder_that_hears_only_what_is_new_of_a_call_has_all_of_it(steps in vec(step(), 1..STEPS)) {
+            play(&steps);
+        }
+    }
+
+    /// Each told all calls of the script again, for a screen that had them.
+    #[test]
+    fn a_line_about_a_call_tells_nothing_of_the_others() {
+        const CALLS: usize = 1_000;
+        let (mut session, mut holder) = (Session::new(), Holder::default());
+        session.has_script("script");
+        for index in 0..CALLS {
+            let id = format!("made-{index}");
+            session.makes(&id, "script");
+            session.tell(&mut holder);
+            session.ends(&id, false);
+            session.tell(&mut holder);
+        }
+        assert_eq!(holder.told, 2 * CALLS);
+        let Some(Item::Tool {
+            made, made_before, ..
+        }) = holder.items.last()
+        else {
+            panic!("{:?}", holder.items);
+        };
+        assert_eq!(
+            (made.len(), *made_before as usize),
+            (MADE_ROWS, CALLS - MADE_ROWS)
+        );
     }
 
     #[test]

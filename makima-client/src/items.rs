@@ -5,19 +5,39 @@
 //! `first` to `told` without a gap. It gets the newest ones first, the ones before when the user
 //! wants them, and what changed or is new in steps that it can draw.
 
-use std::{collections::BTreeSet, mem};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    mem,
+};
 
 use crate::{
-    calls::Calls,
+    calls::{Calls, MADE_ROWS},
     connection::Call,
     journal::{Change, Journal, Piece},
-    view::{Item, Milestone, SessionPart},
+    view::{Item, MadeCall, Milestone, SessionPart, ToolState},
     writers::{Writer, Writers},
 };
 
 /// Of one step.
 const MOST_ITEMS: usize = 200;
 const MOST_BYTES: usize = 256 * 1024;
+
+/// What is new of a call that runs, for a holder that has [all of a conversation](crate::Session::show_all).
+/// It may have made hundreds of calls, so only those are here that are not as they were.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallNews {
+    /// Its place in the conversation.
+    pub at: u32,
+    /// As it is now, but without the calls that it made.
+    pub item: Item,
+    /// Each takes the place of the one that is there, or comes behind all of them.
+    pub made: Vec<MadeCall>,
+    /// After that, so many of the oldest go.
+    pub dropped: u32,
+}
+
+/// Calls that do not look as they did, by the call of the model that they go back to.
+pub(crate) type Changed = BTreeMap<String, Vec<String>>;
 
 pub(crate) struct Items {
     /// Absent for the main one.
@@ -29,8 +49,12 @@ pub(crate) struct Items {
     /// The screen has items past `told`.
     is_cut: bool,
     wants_earlier: bool,
-    /// Calls came on screen that maybe nobody named.
-    has_new_calls: bool,
+    /// Calls that came on screen, and that maybe nobody named.
+    new_calls: Vec<String>,
+    /// All on screen may lack their names.
+    lacks_names: bool,
+    /// For a holder of all, by the calls that run: which calls of those it was told, if these made none.
+    told_made: BTreeMap<String, TellsOf>,
     writers: Writers,
     /// They have another name than the screen shows.
     renamed: BTreeSet<Writer>,
@@ -79,7 +103,9 @@ impl Default for Items {
             is_anew: true,
             is_cut: false,
             wants_earlier: false,
-            has_new_calls: false,
+            new_calls: Vec::new(),
+            lacks_names: false,
+            told_made: BTreeMap::new(),
             writers: Writers::default(),
             renamed: BTreeSet::new(),
         }
@@ -116,13 +142,16 @@ impl Items {
     pub(crate) fn opens(&mut self) {
         *self = Self {
             writers: mem::take(&mut self.writers),
-            has_new_calls: true,
+            lacks_names: true,
             ..Self::default()
         };
     }
 
     /// After every record.
     pub(crate) fn recorded(&mut self, journal: &Journal, change: &Change) {
+        for call in &change.reopened {
+            self.told_made.remove(journal.made_for(call));
+        }
         for (agent, kept) in &change.kept {
             if agent != self.agent(journal) || *kept >= self.told {
                 continue;
@@ -141,7 +170,7 @@ impl Items {
 
     /// Everything that was asked is void.
     pub(crate) fn lost(&mut self) {
-        self.has_new_calls = true;
+        self.lacks_names = true;
         self.writers.lost();
     }
 
@@ -191,8 +220,9 @@ impl Items {
         journal: &Journal,
         calls: &mut Calls,
     ) -> Option<(Vec<String>, Call)> {
-        if !mem::take(&mut self.has_new_calls) {
-            return None;
+        let new = mem::take(&mut self.new_calls);
+        if !mem::take(&mut self.lacks_names) {
+            return calls.ask_headers(session, new.into_iter());
         }
         let pieces = journal.pieces(self.agent(journal), self.first);
         let shown = pieces.take(self.told - self.first);
@@ -220,17 +250,67 @@ impl Items {
         &mut self,
         journal: &Journal,
         calls: &mut Calls,
-        changed: &BTreeSet<String>,
+        changed: &Changed,
         parts: &mut Vec<SessionPart>,
-    ) {
-        self.step(journal, calls, changed, Room::endless(), parts);
+    ) -> Vec<CallNews> {
+        let mut news = Vec::new();
+        let agent = self.agent(journal).to_owned();
+        let running = changed
+            .iter()
+            .filter(|_| !self.is_anew)
+            .filter_map(|(call, made)| {
+                let known = self.told_made.get_mut(call)?;
+                let place = place_of(journal, &agent, call).filter(|place| *place < self.told)?;
+                let Some(Piece::Call(found)) = journal.pieces(&agent, place).next() else {
+                    return None;
+                };
+                let item = calls.call(journal, found, 0);
+                let mut it = news_of(journal, calls, (call, made), known, item)?;
+                it.at = number(place);
+                Some((call, it))
+            });
+        let mut left = changed.clone();
+        for (call, it) in running.collect::<Vec<_>>() {
+            left.remove(call);
+            self.new_calls
+                .extend(it.made.iter().map(|made| made.call.clone()));
+            news.push(it);
+        }
+        for call in left.keys() {
+            self.told_made.remove(call);
+        }
+        if self.is_anew {
+            self.told_made.clear();
+        }
+        let from = parts.len();
+        self.step(journal, calls, &left, Room::endless(), parts);
+        for part in &parts[from..] {
+            let SessionPart::Items { items, .. } = part else {
+                continue;
+            };
+            for item in items {
+                if let Item::Tool {
+                    call,
+                    made,
+                    state: ToolState::Running,
+                    ..
+                } = item
+                    && made.iter().all(|made| made.depth == 0)
+                {
+                    let mut told = TellsOf::default();
+                    told.extend(made.iter().map(|made| made.call.clone()));
+                    self.told_made.insert(call.clone(), told);
+                }
+            }
+        }
+        news
     }
 
     fn step(
         &mut self,
         journal: &Journal,
         calls: &mut Calls,
-        changed: &BTreeSet<String>,
+        changed: &Changed,
         mut room: Room,
         parts: &mut Vec<SessionPart>,
     ) {
@@ -253,11 +333,18 @@ impl Items {
             }
             self.show_new(journal, calls, &agent, &mut room, parts);
         }
-        let is_call = |item: &Item| matches!(item, Item::Tool { .. });
-        self.has_new_calls |= parts[from..].iter().any(|part| match part {
-            SessionPart::Items { items, .. } => items.iter().any(is_call),
-            _ => false,
-        });
+        for part in &parts[from..] {
+            let SessionPart::Items { items, .. } = part else {
+                continue;
+            };
+            for item in items {
+                if let Item::Tool { call, made, .. } = item {
+                    self.new_calls.push(call.clone());
+                    let made = made.iter().map(|made| made.call.clone());
+                    self.new_calls.extend(made);
+                }
+            }
+        }
     }
 
     fn show_before(
@@ -284,22 +371,30 @@ impl Items {
         journal: &Journal,
         calls: &mut Calls,
         agent: &str,
-        changed: &BTreeSet<String>,
+        changed: &Changed,
         room: &mut Room,
         parts: &mut Vec<SessionPart>,
     ) {
         let renamed = mem::take(&mut self.renamed);
-        if changed.is_empty() && renamed.is_empty() {
-            return;
+        let is_here = |call: &&String| journal.has_call(agent, call);
+        // They are usually among the last ones, so that is where this begins.
+        let mut left = changed.keys().filter(is_here).count();
+        let places = (self.first..journal.len(agent)).rev();
+        let pieces = places.zip(journal.pieces(agent, self.first).rev());
+        let mut found = Vec::new();
+        for (at, piece) in pieces {
+            if left == 0 && renamed.is_empty() {
+                break;
+            }
+            let call = piece.call().filter(|call| changed.contains_key(*call));
+            left = left.saturating_sub(usize::from(call.is_some()));
+            let writer = writer_of(agent, piece).filter(|writer| renamed.contains(writer));
+            if at < self.told && (call.is_some() || writer.is_some()) {
+                found.push((at, piece, call, writer));
+            }
         }
         let mut run: Option<(usize, Vec<Item>)> = None;
-        let pieces = journal.pieces(agent, self.first);
-        for (at, piece) in (self.first..self.told).zip(pieces) {
-            let writer = writer_of(agent, piece).filter(|writer| renamed.contains(writer));
-            let call = piece.call().filter(|call| changed.contains(*call));
-            if call.is_none() && writer.is_none() {
-                continue;
-            }
+        for (at, piece, call, writer) in found.into_iter().rev() {
             let item = self.item(journal, calls, agent, piece);
             if !room.takes(&item) {
                 self.renamed.extend(writer);
@@ -338,11 +433,99 @@ impl Items {
     }
 }
 
-/// The calls of models that do not look as they did.
-pub(crate) fn changed(journal: &Journal, calls: &mut Calls) -> BTreeSet<String> {
-    let changed = calls.take_changed().into_iter();
-    let changed = changed.map(|call| journal.made_for(&call).to_owned());
-    changed.collect()
+pub(crate) fn changed(journal: &Journal, calls: &mut Calls) -> Changed {
+    let mut changed = Changed::new();
+    for call in calls.take_changed() {
+        let by = journal.made_for(&call).to_owned();
+        changed.entry(by).or_default().push(call);
+    }
+    changed
+}
+
+/// From the end on, as the calls that run are there.
+fn place_of(journal: &Journal, agent: &str, call: &str) -> Option<usize> {
+    if !journal.has_call(agent, call) {
+        return None;
+    }
+    let behind = journal.pieces(agent, 0).rev();
+    let behind = behind.take_while(|piece| piece.call() != Some(call));
+    journal.len(agent).checked_sub(behind.count() + 1)
+}
+
+/// The calls that a holder was told of, in their order.
+#[derive(Default)]
+struct TellsOf {
+    order: VecDeque<String>,
+    ids: BTreeSet<String>,
+}
+
+impl TellsOf {
+    /// All above [`MADE_ROWS`]. Gives how many went.
+    fn forget_oldest(&mut self) -> usize {
+        let dropped = self.order.len().saturating_sub(MADE_ROWS);
+        for gone in self.order.drain(..dropped) {
+            self.ids.remove(&gone);
+        }
+        dropped
+    }
+}
+
+impl Extend<String> for TellsOf {
+    fn extend<T: IntoIterator<Item = String>>(&mut self, calls: T) {
+        for call in calls {
+            self.ids.insert(call.clone());
+            self.order.push_back(call);
+        }
+    }
+}
+
+/// What is new of the calls that `call` made, as long as it runs and they made none themselves. `known` are
+/// those that the holder has, and will have after this.
+fn news_of(
+    journal: &Journal,
+    calls: &Calls,
+    (call, changed): (&str, &[String]),
+    known: &mut TellsOf,
+    item: Item,
+) -> Option<CallNews> {
+    let Item::Tool {
+        state: ToolState::Running,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let new = journal.made_by(call).rev();
+    let mut new: Vec<&str> = new
+        .map(|made| made.call.as_str())
+        .take_while(|made| !known.ids.contains(*made))
+        .take(MADE_ROWS)
+        .collect();
+    new.reverse();
+    let made = changed.iter().map(String::as_str);
+    let made = made.filter(|id| *id != call && !new.contains(id));
+    // One that is not shown any more is no news.
+    let mut names: Vec<&str> = Vec::new();
+    for id in made {
+        journal.made_alone(call, id)?;
+        if known.ids.contains(id) {
+            names.push(id);
+        }
+    }
+    names.extend(&new);
+    let shown = names.iter().map(|id| {
+        let made = journal.made_alone(call, id)?;
+        Some(calls.made_call(journal, made, (0, false, 0)))
+    });
+    let made = shown.collect::<Option<Vec<_>>>()?;
+    known.extend(new.into_iter().map(str::to_owned));
+    let dropped = known.forget_oldest();
+    Some(CallNews {
+        at: 0,
+        item,
+        made,
+        dropped: number(dropped),
+    })
 }
 
 fn writer_of(agent: &str, piece: &Piece) -> Option<Writer> {
@@ -360,8 +543,11 @@ fn writer_of(agent: &str, piece: &Piece) -> Option<Writer> {
     }
 }
 
+fn number(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 fn part(total: usize, at: usize, items: Vec<Item>) -> SessionPart {
-    let number = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
     SessionPart::Items {
         total: number(total),
         at: number(at),

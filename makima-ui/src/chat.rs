@@ -13,7 +13,8 @@ use makima_agent::{
     AgentEvent, AgentId, BufferSnapshot, CompactionStatus, RetryInfo, ToolDoneEvent, TurnId,
     TurnOutcome,
 };
-use makima_client::view::SessionPart;
+use makima_client::CallNews;
+use makima_client::view::{Item, SessionPart, ToolState};
 use makima_config::UiConfig;
 #[cfg(test)]
 use makima_lua::SplashLines;
@@ -168,6 +169,15 @@ impl Chat {
         }
     }
 
+    /// As [`Self::show_items`], for a call that runs.
+    pub(crate) fn show_call(&mut self, news: CallNews, rows: Vec<(String, DisplayMessage)>) {
+        self.talk.follows(true);
+        self.talk.show_call(news);
+        if !rows.is_empty() {
+            self.talk.panel.know_made(rows);
+        }
+    }
+
     /// All that a command of the user said so far.
     pub(crate) fn show_said(&mut self, call: &str, said: &str, is_over: bool) {
         match is_over {
@@ -207,7 +217,14 @@ impl Chat {
         self.talk.panel.asked_bodies.borrow().clone()
     }
 
-    /// The calls of the model that have no row yet.
+    /// Those that this one made, and of which there is more to know than what the news say.
+    pub(crate) fn unknown_made(&self, news: &CallNews) -> Vec<String> {
+        let made = news.made.iter().map(|made| made.call.as_str());
+        let unknown = made.filter(|id| !self.talk.panel.knows_call(id));
+        unknown.map(str::to_owned).collect()
+    }
+
+    /// The calls of the model that have no row yet, or of which there is more to know now.
     pub(crate) fn unknown_calls(&self, part: &SessionPart) -> Vec<String> {
         let SessionPart::Items { items, .. } = part else {
             return Vec::new();

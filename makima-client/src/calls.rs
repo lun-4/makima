@@ -39,7 +39,7 @@ const BACKGROUND: &str = "background";
 const SHOWN_MADE: usize = 100;
 /// The same, as rows of their own. All of them are told again when one changes, and a script may make
 /// thousands.
-const MADE_ROWS: usize = 300;
+pub(crate) const MADE_ROWS: usize = 300;
 /// A plugin that is slow once may be quicker later.
 const MOST_HEADER_ASKS: u8 = 2;
 
@@ -589,7 +589,7 @@ impl Calls {
                 text: text.clone(),
                 is_error: *is_error,
             },
-            Piece::Call(call) => self.call(journal, call),
+            Piece::Call(call) => self.call(journal, call, MADE_ROWS),
             Piece::Milestone(milestone) => Item::Milestone(milestone.clone()),
             Piece::Compaction(call) => Item::Milestone(journal.compaction(call)),
         }
@@ -644,7 +644,8 @@ impl Calls {
         texts.find(|text| !text.trim().is_empty())
     }
 
-    fn call(&self, journal: &Journal, call: &ToolCall) -> Item {
+    /// With the newest `most` of the calls that it made.
+    pub(crate) fn call(&self, journal: &Journal, call: &ToolCall, most: usize) -> Item {
         let unseen = Seen::default();
         let seen = self.seen.get(&call.id).unwrap_or(&unseen);
         let outcome = journal.outcome(&call.id);
@@ -665,8 +666,8 @@ impl Calls {
             },
             // Hundreds of rows, for whoever draws them.
             made: match self.has_milestones {
-                true => self.made(journal, &call.id),
-                false => Vec::new(),
+                true if most > 0 => self.made(journal, &call.id),
+                _ => Vec::new(),
             },
             made_before: match self.has_milestones {
                 true => left_out(journal, &call.id, MADE_ROWS),
@@ -680,7 +681,7 @@ impl Calls {
             },
             lines: match outcome {
                 Some(outcome) => outcome.content.lines().take(SHOWN_LINES).map(cut).collect(),
-                None => last_lines(&printed(journal, &call.id, Some(seen))),
+                None => last_lines(&printed(journal, &call.id, Some(seen), SHOWN_LINES)),
             },
             duration_ms: seen.duration_ms,
             spent: self.spent(journal, &call.id),
@@ -698,33 +699,43 @@ impl Calls {
         while let Some((depth, made, is_left)) = left.pop() {
             let room = MADE_ROWS.saturating_sub(found.len() + 1 + left.len());
             let is_left = is_left && !journal.is_job(&made.call);
-            let unseen = Seen::default();
-            let seen = self.seen.get(&made.call).unwrap_or(&unseen);
-            let header = seen.header.as_ref().filter(|header| **header != made.tool);
-            let header = header.unwrap_or(&made.summary).clone();
-            let annotation = annotation(journal, &made.call, seen);
-            found.push(MadeCall {
-                call: made.call.clone(),
-                depth,
-                name: made.tool.clone(),
-                header: annotated(header, annotation.as_deref()),
-                state: match made.has_failed {
-                    None if is_left => ToolState::Failed,
-                    None => ToolState::Running,
-                    Some(true) => ToolState::Failed,
-                    Some(false) => ToolState::Done,
-                },
-                annotation,
-                output_lines: output_lines(journal, &made.call),
-                made_before: left_out(journal, &made.call, room),
-                shows_made: journal.shows_made(&made.call),
-                spent: self.spent(journal, &made.call),
-            });
+            found.push(self.made_call(journal, made, (depth, is_left, room)));
             let deeper = journal.made_by(&made.call).rev().take(room);
             let is_over = is_left || made.has_failed.is_some();
             left.extend(deeper.map(|it| (depth + 1, it, is_over)));
         }
         found
+    }
+
+    /// With `room` for so many that it made itself.
+    pub(crate) fn made_call(
+        &self,
+        journal: &Journal,
+        made: &Made,
+        (depth, is_left, room): (u32, bool, usize),
+    ) -> MadeCall {
+        let unseen = Seen::default();
+        let seen = self.seen.get(&made.call).unwrap_or(&unseen);
+        let header = seen.header.as_ref().filter(|header| **header != made.tool);
+        let header = header.unwrap_or(&made.summary).clone();
+        let annotation = annotation(journal, &made.call, seen);
+        MadeCall {
+            call: made.call.clone(),
+            depth,
+            name: made.tool.clone(),
+            header: annotated(header, annotation.as_deref()),
+            state: match made.has_failed {
+                None if is_left => ToolState::Failed,
+                None => ToolState::Running,
+                Some(true) => ToolState::Failed,
+                Some(false) => ToolState::Done,
+            },
+            annotation,
+            output_lines: output_lines(journal, &made.call),
+            made_before: left_out(journal, &made.call, room),
+            shows_made: journal.shows_made(&made.call),
+            spent: self.spent(journal, &made.call),
+        }
     }
 
     /// The bodies that changed and are on screen.
@@ -746,7 +757,7 @@ impl Calls {
         let outcome = journal.outcome(call).filter(|_| buffer.is_none());
         let buffer = buffer.or_else(|| self.buffer(call).filter(|_| outcome.is_none()));
         let buffer = buffer.filter(|buffer| !buffer.is_blank());
-        let printed = || printed(journal, call, self.seen.get(call));
+        let printed = || printed(journal, call, self.seen.get(call), SHOWN_MADE);
         let text = buffer.map(Buffer::plain);
         let text = text.or_else(|| journal.outcome(call).map(|outcome| outcome.content.clone()));
         SessionPart::Body {
@@ -805,12 +816,12 @@ fn output_lines(journal: &Journal, call: &str) -> u32 {
 
 /// How many calls this one made besides the newest that there is room for.
 fn left_out(journal: &Journal, call: &str, room: usize) -> u32 {
-    let count = journal.made_by(call).count().saturating_sub(room);
+    let count = journal.made_count(call).saturating_sub(room);
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// What a call that runs shows without a body: what it prints, or else the calls that it made.
-fn printed(journal: &Journal, call: &str, seen: Option<&Seen>) -> String {
+/// What a call that runs shows without a body: what it prints, or else the last `most` calls that it made.
+fn printed(journal: &Journal, call: &str, seen: Option<&Seen>, most: usize) -> String {
     let printed = seen.map(Seen::printed).unwrap_or_default();
     if !printed.is_empty() {
         return printed;
@@ -818,7 +829,7 @@ fn printed(journal: &Journal, call: &str, seen: Option<&Seen>) -> String {
     let made: Vec<String> = journal
         .made_by(call)
         .rev()
-        .take(SHOWN_MADE)
+        .take(most)
         .map(|made| {
             let state = match made.has_failed {
                 None => " ...",

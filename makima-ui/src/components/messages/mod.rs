@@ -104,10 +104,26 @@ struct ShownSplash {
     awaited: bool,
 }
 
+#[derive(Clone, Copy)]
+struct CallPlace {
+    message: usize,
+    /// If the message itself made it: how many calls it made before, also those that have no row any more.
+    before: Option<usize>,
+}
+
+impl CallPlace {
+    /// Which of these `calls` the call {id} is, if it still is where it was put. `before` were made earlier.
+    fn among(&self, before: usize, calls: &[DisplayMessage], id: &str) -> Option<usize> {
+        let place = self.before?.checked_sub(before)?;
+        let call = calls.get(place)?;
+        (call.role.tool_id() == Some(id)).then_some(place)
+    }
+}
+
 pub struct MessagesPanel {
     pub messages: Vec<DisplayMessage>,
-    /// The message that a call was put in last, by the call. It may have moved since.
-    owners: HashMap<String, usize>,
+    /// Where a call was put last, by the call. It may have moved since.
+    owners: HashMap<String, CallPlace>,
     pub streaming_thinking: StreamingContent,
     pub streaming_text: StreamingContent,
     started_at: Instant,
@@ -276,7 +292,7 @@ impl MessagesPanel {
         {
             self.put += 1;
         }
-        self.own_calls(&msg, self.messages.len());
+        own(&msg, self.messages.len(), &mut self.owners);
         self.messages.push(msg);
     }
 
@@ -299,6 +315,7 @@ impl MessagesPanel {
         let mut changed = Vec::new();
         if from < self.messages.len() {
             for msg in self.messages.split_off(from) {
+                disown(&msg, &mut self.owners);
                 match msg.role.tool_id().map(str::to_owned) {
                     Some(id) => drop(before.insert(id, msg)),
                     None if self.is_changed(&msg) => changed.push(msg),
@@ -377,14 +394,74 @@ impl MessagesPanel {
         let mut after = Vec::new();
         name_calls(&call.calls, &mut after);
         *known = call;
-        if let Some(owner) = self.owner_of(&id) {
-            for (made, _) in &after {
-                self.owners.insert(made.clone(), owner);
-            }
+        if let Some((message, _)) = self.place_of(&id) {
+            let msg = &self.messages[message];
+            own(msg, message, &mut self.owners);
         }
         self.redraw_call(&id);
         for (made, _) in after.iter().filter(|made| !before.contains(made)) {
             self.redraw_call(made);
+        }
+    }
+
+    /// As [`Self::replace_call`], for one that runs and may have made hundreds of calls. `made` are those that
+    /// are not as they were: each takes the place of the one that is there, or comes behind all of them. After
+    /// that, the oldest `dropped` go.
+    pub fn change_call(
+        &mut self,
+        mut call: DisplayMessage,
+        made: Vec<DisplayMessage>,
+        dropped: usize,
+    ) {
+        let Some(id) = call.role.tool_id().map(str::to_owned) else {
+            return;
+        };
+        let Some((message, _)) = self.place_of(&id) else {
+            return;
+        };
+        let is_outermost = self.messages[message].role.tool_id() == Some(&*id);
+        let Some(known) = find_call_mut(slice::from_mut(&mut self.messages[message]), &id) else {
+            return;
+        };
+        let before = known.calls_before;
+        let mut calls = mem::take(&mut known.calls);
+        let nothing = DisplayMessage::new(DisplayRole::Done, String::new());
+        keep_drawn(mem::replace(known, nothing), &mut call);
+        let mut changed = Vec::new();
+        for mut made in made {
+            let Some(made_id) = made.role.tool_id().map(str::to_owned) else {
+                continue;
+            };
+            let place = self.owners.get(&made_id);
+            let place = place.and_then(|place| place.among(before, &calls, &made_id));
+            let is_it = |it: &DisplayMessage| it.role.tool_id() == Some(&*made_id);
+            let place = match place.or_else(|| calls.iter().rposition(is_it)) {
+                Some(place) => {
+                    let nothing = DisplayMessage::new(DisplayRole::Done, String::new());
+                    keep_drawn(mem::replace(&mut calls[place], nothing), &mut made);
+                    calls[place] = made;
+                    place
+                }
+                None => {
+                    calls.push(made);
+                    calls.len() - 1
+                }
+            };
+            let place = CallPlace {
+                message,
+                before: is_outermost.then_some(before + place),
+            };
+            self.owners.insert(made_id.clone(), place);
+            changed.push(made_id);
+        }
+        for gone in calls.drain(..dropped.min(calls.len())) {
+            disown(&gone, &mut self.owners);
+        }
+        call.calls = calls;
+        *known = call;
+        self.redraw_call(&id);
+        for made in changed {
+            self.redraw_call(&made);
         }
     }
 
@@ -500,6 +577,27 @@ impl MessagesPanel {
         let mut known = HashSet::new();
         collect_known(&self.messages, &mut known);
         known
+    }
+
+    /// As [`Self::know_calls`], for a few that other calls made.
+    pub fn know_made(&mut self, known: Vec<(String, DisplayMessage)>) {
+        for (id, mut row) in known {
+            let Some(msg) = self.find_call_mut(&id) else {
+                continue;
+            };
+            let (body, is_backgrounded) = (row.live_body.take(), row.backgrounded);
+            know(msg, row);
+            if let Some(body) = &body {
+                msg.render_snapshot = Some(BufferSnapshot::from_arc(body.read()));
+            }
+            if is_backgrounded {
+                self.backgrounded_tools.insert(id.clone());
+            }
+            self.live_bufs.extend(body.map(|body| (id.clone(), body)));
+            if self.cache.msg_count() > 0 {
+                self.redraw_call(&id);
+            }
+        }
     }
 
     /// {known} has another row for each of these calls. Those here keep what they say and how far they got.
@@ -1038,7 +1136,7 @@ impl MessagesPanel {
         true
     }
 
-    fn open(&mut self, row: RowName) {
+    pub(super) fn open(&mut self, row: RowName) {
         if !self.open_rows.insert(row.clone()) {
             return;
         }
@@ -1834,43 +1932,50 @@ impl MessagesPanel {
         }
     }
 
-    /// {msg} is the message at {owner} from now on.
-    fn own_calls(&mut self, msg: &DisplayMessage, owner: usize) {
-        if let Some(id) = msg.role.tool_id() {
-            self.owners.insert(id.to_owned(), owner);
-        }
-        for call in &msg.calls {
-            self.own_calls(call, owner);
-        }
-    }
-
-    /// The message that the call {id} is drawn in. A long session looks for each of its calls, so this does
-    /// not go through all messages as long as nothing moved.
-    fn owner_of(&self, id: &str) -> Option<usize> {
-        let has_it = |owner: usize| {
-            let msg = self.messages.get(owner)?;
-            find_call(slice::from_ref(msg), id).map(|_| owner)
-        };
-        let known = self.owners.get(id).copied().and_then(has_it);
-        known.or_else(|| (0..self.messages.len()).rev().find_map(has_it))
+    /// The message that the call {id} is drawn in, and which of the calls it is that this made itself. A long
+    /// session looks for each of its calls, and a script makes thousands, so this does not go through them as
+    /// long as nothing moved.
+    fn place_of(&self, id: &str) -> Option<(usize, Option<usize>)> {
+        let known = self.owners.get(id).and_then(|place| {
+            let msg = self.messages.get(place.message)?;
+            let among = place.among(msg.calls_before, &msg.calls, id);
+            let is_in_it = among.is_some() || find_call(slice::from_ref(msg), id).is_some();
+            is_in_it.then_some((place.message, among))
+        });
+        known.or_else(|| {
+            let has_it = |msg| find_call(slice::from_ref(msg), id).is_some();
+            Some((self.messages.iter().rposition(has_it)?, None))
+        })
     }
 
     fn find_call(&self, id: &str) -> Option<&DisplayMessage> {
-        let owner = self.owner_of(id)?;
-        find_call(slice::from_ref(&self.messages[owner]), id)
+        let (message, among) = self.place_of(id)?;
+        let msg = &self.messages[message];
+        match among {
+            Some(place) => msg.calls.get(place),
+            None => find_call(slice::from_ref(msg), id),
+        }
     }
 
     fn find_call_mut(&mut self, id: &str) -> Option<&mut DisplayMessage> {
-        let owner = self.owner_of(id)?;
-        find_call_mut(slice::from_mut(&mut self.messages[owner]), id)
+        let (message, among) = self.place_of(id)?;
+        let msg = &mut self.messages[message];
+        match among {
+            Some(place) => msg.calls.get_mut(place),
+            None => find_call_mut(slice::from_mut(msg), id),
+        }
     }
 
     /// The message that the call {id} is drawn in, and the calls from the
     /// outermost one down to it.
     fn path_to(&self, id: &str) -> Option<(usize, Vec<&DisplayMessage>)> {
-        let owner = self.owner_of(id)?;
+        let (owner, among) = self.place_of(id)?;
+        let msg = &self.messages[owner];
+        if let Some(place) = among {
+            return Some((owner, vec![msg, &msg.calls[place]]));
+        }
         let mut path = Vec::new();
-        push_path(&self.messages[owner], id, &mut path).then_some((owner, path))
+        push_path(msg, id, &mut path).then_some((owner, path))
     }
 
     fn rctx(&self, width: u16) -> RenderCtx<'_> {
@@ -2327,6 +2432,44 @@ fn find_call<'a>(messages: &'a [DisplayMessage], id: &str) -> Option<&'a Display
             find_call(&msg.calls, id)
         }
     })
+}
+
+/// {msg} is {message} from now on.
+fn own(msg: &DisplayMessage, message: usize, owners: &mut HashMap<String, CallPlace>) {
+    if let Some(id) = msg.role.tool_id() {
+        let place = CallPlace {
+            message,
+            before: None,
+        };
+        owners.insert(id.to_owned(), place);
+    }
+    for (place, call) in msg.calls.iter().enumerate() {
+        let before = Some(msg.calls_before + place);
+        own_call(call, CallPlace { message, before }, owners);
+    }
+}
+
+fn own_call(call: &DisplayMessage, place: CallPlace, owners: &mut HashMap<String, CallPlace>) {
+    if let Some(id) = call.role.tool_id() {
+        owners.insert(id.to_owned(), place);
+    }
+    let below = CallPlace {
+        before: None,
+        ..place
+    };
+    for call in &call.calls {
+        own_call(call, below, owners);
+    }
+}
+
+/// The calls of a message that goes.
+fn disown(msg: &DisplayMessage, owners: &mut HashMap<String, CallPlace>) {
+    if let Some(id) = msg.role.tool_id() {
+        owners.remove(id);
+    }
+    for call in &msg.calls {
+        disown(call, owners);
+    }
 }
 
 fn collect_known<'a>(messages: &'a [DisplayMessage], known: &mut HashSet<&'a str>) {

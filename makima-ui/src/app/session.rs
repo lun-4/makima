@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::mem;
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use makima_agent::actor::HistoryChange;
 #[cfg(test)]
 use makima_agent::journal::SessionJournal;
 use makima_client::view::{Item, SessionPart};
+use makima_client::{CallNews, Shown};
 use makima_domain::id::MakimaId;
 use makima_lua::RestoreBatch;
 use makima_lua::{SessionCalls, TurnStatus};
@@ -299,11 +301,14 @@ impl App {
         let Some(outbox) = &self.queue.outbox else {
             return Vec::new();
         };
-        let rows = CallRows {
+        self.call_rows().of(outbox.calls_of(agent), calls)
+    }
+
+    fn call_rows(&self) -> CallRows<'_> {
+        CallRows {
             saved: self.saved(),
             running: &self.running,
-        };
-        rows.of(outbox.calls_of(agent), calls)
+        }
     }
 
     /// The conversation of a new chat, as far as it is here already.
@@ -344,15 +349,20 @@ impl App {
         }
         let parts = outbox.items_for(agent);
         let dirty = Dirty::from(!parts.is_empty());
-        for (part, was_saved) in parts {
-            let commands = commands_in(&part);
-            self.show_part(index, part, was_saved && asks);
-            for command in commands {
-                let outbox = self.queue.outbox.as_ref();
-                if let Some((said, is_over)) = outbox.and_then(|it| it.shell_said(&command)) {
-                    self.chats[index].show_said(&command, said, is_over);
+        for (shown, was_saved) in parts {
+            let part = match shown {
+                Shown::Part(part) => part,
+                Shown::Call(news) => {
+                    self.show_call(index, news);
+                    continue;
                 }
-            }
+            };
+            let commands = match &part {
+                SessionPart::Items { items, .. } => commands_in(items),
+                _ => Vec::new(),
+            };
+            self.show_part(index, part, was_saved && asks);
+            self.show_said(index, commands);
             for place in self.chats[index].take_wanted_pictures() {
                 let outbox = self.queue.outbox.as_ref();
                 let agent = agent.or(self.queue.root());
@@ -363,6 +373,27 @@ impl App {
             }
         }
         dirty
+    }
+
+    fn show_call(&mut self, index: usize, news: CallNews) {
+        let wanted = self.chats[index].unknown_made(&news);
+        let rows = match wanted.is_empty() {
+            true => Vec::new(),
+            false => self.call_rows().of_made(wanted.iter().map(String::as_str)),
+        };
+        let commands = commands_in(slice::from_ref(&news.item));
+        self.chats[index].show_call(news, rows);
+        self.show_said(index, commands);
+    }
+
+    /// All that these commands of the user said, as an item has only a few lines.
+    fn show_said(&mut self, index: usize, commands: Vec<String>) {
+        for command in commands {
+            let outbox = self.queue.outbox.as_ref();
+            if let Some((said, is_over)) = outbox.and_then(|it| it.shell_said(&command)) {
+                self.chats[index].show_said(&command, said, is_over);
+            }
+        }
     }
 
     fn show_part(&mut self, index: usize, part: SessionPart, was_saved: bool) {
@@ -454,10 +485,7 @@ impl App {
 }
 
 /// Those that the user ran, not the model.
-fn commands_in(part: &SessionPart) -> Vec<String> {
-    let SessionPart::Items { items, .. } = part else {
-        return Vec::new();
-    };
+fn commands_in(items: &[Item]) -> Vec<String> {
     let calls = items.iter().filter_map(|item| match item {
         Item::Tool { call, .. } if call.starts_with(SHELL_ID_PREFIX) => Some(call.clone()),
         _ => None,

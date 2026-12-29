@@ -53,7 +53,7 @@ use crate::{
         Call, Connection, Heard, NOT_HERE, Question, answer, notification, refusal,
         refusal_of_unknown,
     },
-    conversations::{Conversations, Named},
+    conversations::{Conversations, Named, Shown},
     dialogs::{Asked, Dialogs, Do, Scene},
     items::Items,
     journal::{Cursor, Journal, ModelCall},
@@ -2535,7 +2535,7 @@ impl Session {
 
     /// As [`Self::show`], for a holder [without fields](Self::without_fields) that draws all agents: the
     /// items, live text and status of each, with its id. Asks the worker for what they lack.
-    pub fn show_all(&mut self, turn: &mut Turn<'_>) -> Vec<(String, SessionPart)> {
+    pub fn show_all(&mut self, turn: &mut Turn<'_>) -> Vec<(String, Shown)> {
         let parts = self
             .conversations
             .show(&self.journal, &mut self.calls, &mut self.lives);

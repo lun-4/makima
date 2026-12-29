@@ -58,10 +58,20 @@ impl CallRows<'_> {
                 rows.push((call.id.to_owned(), self.of_model(call)));
             }
         }
-        let is_known = |id: &&str| self.saved.has_call(id) || self.running.get(id).is_some();
-        let others = left.into_iter().filter(is_known);
-        rows.extend(others.map(|id| (id.to_owned(), self.of_nested(id))));
+        rows.extend(self.of_made(left.into_iter()));
         rows
+    }
+
+    /// As [`Self::of`], for calls that others made.
+    pub fn of_made<'a>(
+        self,
+        wanted: impl Iterator<Item = &'a str>,
+    ) -> Vec<(String, DisplayMessage)> {
+        let is_known = |id: &&str| self.saved.has_call(id) || self.running.get(id).is_some();
+        let known = wanted.filter(is_known);
+        known
+            .map(|id| (id.to_owned(), self.of_nested(id)))
+            .collect()
     }
 
     /// The row of a call that another one made.
