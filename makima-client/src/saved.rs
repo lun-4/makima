@@ -389,6 +389,8 @@ impl Saved {
             KeptOp::Opened { parent } => {
                 // It runs again.
                 self.forget_call(&id);
+                // One that names itself would be below itself without end.
+                let parent = parent.filter(|parent| *parent != id);
                 if let Some(parent) = &parent {
                     let by = self.calls.entry(parent.clone()).or_default();
                     by.made.push(id.clone());
@@ -785,6 +787,15 @@ mod tests {
         ]);
         assert!(!saved.has_content(PLAN_STATE_KEY));
         assert!(saved.records().is_empty());
+    }
+
+    /// Whoever draws it goes on to the calls below.
+    #[test]
+    fn a_call_that_names_itself_as_its_parent_is_not_below_itself() {
+        let opened = json!({ "op": "opened", "parent": "own", "tool": "bash" });
+        let saved = read(&[json!({ "t": "call", "id": "own", "d": opened })]);
+        assert!(saved.call("own").is_some());
+        assert_eq!(saved.made_by("own").count(), 0);
     }
 
     #[test]
