@@ -936,6 +936,26 @@ fn an_attached_tab_goes_on_here_when_its_daemon_died() {
     tui.wait_for_frame(ON_DAEMON, false);
 }
 
+/// The bars are drawn from what plugins said last, and those went with the daemon.
+#[test]
+fn nothing_turns_in_a_tab_whose_daemon_died() {
+    const SPINNER: &str =
+        "\u{280b}\u{2819}\u{2839}\u{2838}\u{283c}\u{2834}\u{2826}\u{2827}\u{2807}\u{280f}";
+    let has_spinner = |frame: &[u8]| {
+        let frame = String::from_utf8_lossy(frame);
+        frame.contains(|letter| SPINNER.contains(letter))
+    };
+    let home = Home::new();
+    let doomed = super::Doomed::start(&home.place);
+    let turn = home.provider.next_turn();
+    let tui = open_attached(&home, &["-c", &doomed.session.clone()]);
+    tui.wait_until("something that turns", has_spinner);
+    doomed.kill();
+    turn.assert_cancelled();
+    tui.wait_for_text(DAEMON_LOST);
+    tui.wait_until("that nothing turns", |frame| !has_spinner(frame));
+}
+
 #[test]
 fn a_session_of_another_makima_is_refused_beside_a_daemon() {
     let home = Home::new();

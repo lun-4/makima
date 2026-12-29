@@ -92,6 +92,24 @@ pub(super) fn show_bar(app: &mut App, items: Vec<BarEntry>) -> BarWriterHandle {
     writer
 }
 
+/// The plugins of the worker went with it, and cannot take an item away any more.
+#[test]
+fn nothing_turns_in_the_bars_of_a_tab_whose_worker_was_lost() {
+    let mut app = test_app();
+    let items = vec![
+        entry(CLICKABLE, GLOBAL_TEXT, BarScope::Global),
+        spinner(BarScope::Global),
+    ];
+    let _writer = show_bar(&mut app, items);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    assert_eq!(owed_frame(&app), Cadence::SPINNER.paint());
+    app.worker_lost();
+    let _ = app.tick();
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    assert!(rendered(&mut app).contains(GLOBAL_TEXT));
+    assert_eq!(owed_frame(&app), Cadence::IDLE.paint());
+}
+
 fn clickable(handle: u32, content: &str, scope: BarScope) -> BarEntry {
     BarEntry {
         clickable: true,

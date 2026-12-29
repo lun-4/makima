@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use makima_domain::id::AgentId;
-use makima_lua::{BarEntry, BarRow, BarScope, BarSide, BarSpan, BarSpanKind, BarTruncate};
+use makima_lua::{
+    BarEntry, BarRow, BarScope, BarSide, BarSnapshot, BarSpan, BarSpanKind, BarTruncate,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -343,6 +345,20 @@ pub fn render(
             x = buf.set_stringn(x, rect.y, text, room, style).0;
         });
     }
+}
+
+/// The items as they are once nothing goes on: those that a spinner is in say that something does.
+pub(crate) fn at_rest(news: Arc<BarSnapshot>) -> Arc<BarSnapshot> {
+    let turns = |entry: &Arc<BarEntry>| {
+        let mut spans = entry.item.content.iter();
+        spans.any(|span| span.kind == BarSpanKind::Spinner)
+    };
+    if !news.items.iter().any(turns) {
+        return news;
+    }
+    let mut rest = BarSnapshot::clone(&news);
+    rest.items.retain(|entry| !turns(entry));
+    Arc::new(rest)
 }
 
 /// What the clock alone changes in {spans}: a spinner turns every frame, and

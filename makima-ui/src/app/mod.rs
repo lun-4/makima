@@ -2697,6 +2697,8 @@ impl App {
 
     /// In the transcript, which nobody else has to draw.
     fn say_without_worker(&mut self, text: &str) {
+        let bars = bar::at_rest(self.bar_reader.load_full());
+        self.pending_dirty |= self.bar.poll(bars);
         for chat in &mut self.chats {
             chat.settle_written();
             say_in(chat, text);
@@ -3586,7 +3588,11 @@ impl App {
     }
 
     pub(crate) fn reconcile_bar(&mut self) -> Dirty {
-        self.bar.poll(self.bar_reader.load_full())
+        match self.phase {
+            // Nobody says anything new, and what was said last is at rest.
+            Phase::WorkerLost { .. } => Dirty::NO,
+            _ => self.bar.poll(self.bar_reader.load_full()),
+        }
     }
 
     /// What the clock moves in the bar items the last frame placed. An item
