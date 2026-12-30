@@ -3,7 +3,7 @@
 //! asks its holder for.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem;
+use std::mem::{self, discriminant};
 use std::sync::Arc;
 
 use makima_agent::{CompactionStatus, ToolInput};
@@ -386,9 +386,20 @@ impl Talk {
                     // What is behind them stays as it is.
                     let end = self.items.len().min(place + 1 + items.len());
                     let behind = self.items.split_off(end);
-                    self.items.truncate(place);
-                    let items = [item].into_iter().chain(items).chain(behind);
-                    self.write(place, items.collect());
+                    let known = self.items.split_off(place);
+                    let items = [item].into_iter().chain(items);
+                    let mut items: Vec<Item> = items.collect();
+                    if behind.is_empty() {
+                        // Another try took the place of the one before, and what it has is new.
+                        let kind =
+                            |(new, old): (&Item, &Item)| discriminant(new) == discriminant(old);
+                        let same = items.iter().zip(&known).take_while(|it| kind(*it)).count();
+                        if same < known.len() {
+                            self.known = self.known.min(self.first + place + same);
+                        }
+                    }
+                    items.extend(behind);
+                    self.write(place, items);
                     return self.cut(total);
                 }
             }
@@ -465,7 +476,10 @@ impl Talk {
         let is_of_turn = |item: &&Item| !is_stop(item) && !matches!(item, Item::User { .. });
         let since = index - earlier.take_while(is_of_turn).count();
         let (place, row) = self.own.iter().enumerate().rev().find_map(|(place, row)| {
-            let before = row.before.filter(|it| (since..=index).contains(it))?;
+            // Fewer items may have taken the place of those before it.
+            let before = row
+                .before
+                .filter(|it| (since..=index).contains(it.min(&index)))?;
             let is_it = row.message.text == event_rows::CANCELLED_TEXT;
             is_it.then_some((place, before - self.first + place))
         })?;
@@ -1029,6 +1043,33 @@ mod tests {
         talk.rests(3);
         talk.show(14, 12, vec![thinks("half a tho"), stopped()]);
         assert_eq!(texts(&talk)[2..], ["half a tho", &*stop().text]);
+    }
+
+    fn answer(text: &str) -> Item {
+        Item::Agent {
+            text: text.to_owned(),
+            writer: None,
+            pictures: 0,
+        }
+    }
+
+    /// A new answer that was stopped takes the place of the one before, and of all that there was of it.
+    #[test_case(vec![answer("old")], vec![], 1 ; "of_an_answer")]
+    #[test_case(vec![thinks("old"), answer("old")], vec![thinks("hm")], 1 ; "of_as_much_as_there_is_now")]
+    #[test_case(vec![thinks("old"), answer("old"), thinks("older")], vec![], 1 ; "of_more")]
+    #[test_case(vec![answer("old")], vec![], 0 ; "of_an_answer_before_the_agent_rests")]
+    fn the_stop_of_another_try_is_there_once(old: Vec<Item>, new: Vec<Item>, rests: u64) {
+        let mut talk = talk();
+        let items = [vec![user("go")], old].concat();
+        talk.show(12 + items.len() as u32, 12, items);
+        talk.push_early(stop(), 1);
+        talk.rests(rests);
+        let items = [new.clone(), vec![stopped()]].concat();
+        talk.show(13 + items.len() as u32, 13, items);
+        talk.rests(1);
+        let expected = new.iter().map(text_of).chain([stop().text]);
+        let expected: Vec<String> = expected.collect();
+        assert_eq!(texts(&talk)[3..], expected);
     }
 
     /// Nothing of it ran, so no record tells of the first one.
