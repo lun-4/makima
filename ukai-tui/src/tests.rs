@@ -1,8 +1,9 @@
 //! What the screens show and what their keys do, without a daemon.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{fs, thread};
 
 use crossterm::event::{
@@ -434,8 +435,39 @@ impl Screen {
         self.home.come_back(what, Ok(text.to_owned()));
     }
 
+    /// The editor returned at once, and the user saves something in it now. Gives the copy, and the save that
+    /// the core was asked for.
+    fn write_late(&mut self) -> (PathBuf, QuestionId) {
+        let place = self.edit_file("before", true);
+        let shown = self.text();
+        assert!(shown.contains("did not change so far"), "{shown}");
+        fs::write(&place, WRITTEN).unwrap();
+        let settled = SystemTime::now() - Duration::from_secs(1);
+        let copy = File::options().write(true).open(&place).unwrap();
+        copy.set_modified(settled).unwrap();
+        self.acted();
+        self.home.catch_up();
+        let told = self.told();
+        let [
+            SessionAction::SaveLate {
+                question,
+                editor: 1,
+                text,
+            },
+        ] = &told[..]
+        else {
+            panic!("{told:?}");
+        };
+        assert_eq!(text, WRITTEN);
+        (place, *question)
+    }
+
     /// The user writes into a file in `$EDITOR`. Gives the copy that they have there.
     fn write_file(&mut self) -> PathBuf {
+        self.edit_file(WRITTEN, false)
+    }
+
+    fn edit_file(&mut self, written: &str, at_once: bool) -> PathBuf {
         let thread = "one".to_owned();
         let part = file(false, "before", None);
         self.home.shell().show(View::Thread { thread, part });
@@ -443,18 +475,18 @@ impl Screen {
             panic!("nothing is edited");
         };
         let path = NamedTempFile::new().unwrap().into_temp_path();
-        fs::write(&path, WRITTEN).unwrap();
+        fs::write(&path, written).unwrap();
         let place = path.to_path_buf();
         self.home.go_away();
         let copy = ReturnedCopy {
             name,
             path,
-            known: WRITTEN.to_owned(),
-            is_changed: true,
-            at_once: false,
+            known: written.to_owned(),
+            is_changed: !at_once,
+            at_once,
         };
         self.home.watch_copy(&what, copy);
-        self.home.come_back(what, Ok(WRITTEN.to_owned()));
+        self.home.come_back(what, Ok(written.to_owned()));
         place
     }
 }
@@ -504,6 +536,42 @@ fn a_file_that_was_saved_leaves_no_copy() {
     screen.part(editor(None));
     assert!(!place.exists());
     assert!(screen.home.close().is_empty());
+}
+
+#[test]
+fn what_an_editor_saves_late_leaves_no_copy_once_it_is_saved() {
+    let mut screen = opened();
+    let (place, question) = screen.write_late();
+    screen.answer(question, Ok(Value::Null));
+    assert!(place.exists(), "the user may go on in it");
+    assert!(screen.home.close().is_empty() && !place.exists());
+}
+
+#[test]
+fn what_an_editor_saves_late_stays_where_the_box_says_if_it_is_refused() {
+    let mut screen = opened();
+    let (place, question) = screen.write_late();
+    screen.answer(question, Err(REASON));
+    let shown = screen.draw(BIG).join("\n");
+    let name = place.file_name().unwrap().to_str().unwrap();
+    for told in [ALSO_IN, name, REASON, WRITTEN] {
+        assert!(shown.contains(told), "{told} is missing in {shown}");
+    }
+    assert_kept(&screen.home.close(), &place);
+}
+
+/// As after a lost link.
+#[test_case(false ; "while_the_thread_is_open")]
+#[test_case(true ; "after_the_thread_was_left")]
+fn what_an_editor_saves_late_is_named_at_the_end_if_nobody_confirmed_it(is_left: bool) {
+    let mut screen = opened();
+    let (place, _) = screen.write_late();
+    if is_left {
+        screen.home.handle(Event::Key(key::QUIT.to_key_event()));
+        let is_left = |act: &Action| matches!(act, Action::Leave { .. });
+        assert!(screen.acted().iter().any(is_left));
+    }
+    assert_kept(&screen.home.close(), &place);
 }
 
 #[test]

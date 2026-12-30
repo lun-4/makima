@@ -1936,6 +1936,14 @@ impl Session {
                 self.surfaces.event(out, now, agent, (&name, id), &event);
                 self.do_todos(turn, composer);
             }
+            SessionAction::SaveLate {
+                question,
+                editor,
+                text,
+            } => {
+                self.surfaces.save_late(turn.out, editor, (question, text));
+                self.do_todos(turn, composer);
+            }
         }
     }
 

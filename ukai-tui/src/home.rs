@@ -21,7 +21,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
 use smol::Timer;
 use ukai_core_host::view::{
     Contact, MOMENT, PAUSE, Project, ProjectCopy, StartQuestion, ThreadState,
@@ -50,10 +50,9 @@ use makima_ui::ui_config_elsewhere;
 use makima_ui::wrap::total_rows;
 
 use super::compose::{Compose, Field, Wish};
-use super::late::{LateCopies, LateNews, ReturnedCopy};
+use super::late::{LateCopies, LateNews, NotTaken, ReturnedCopy};
 use super::parts::{Above, Choice, Deed, Purpose, Revoking, Rows, Wanted, date};
 use super::shell::{Away, Happened, News, Shell};
-use super::surfaces::{EDITOR, touch};
 use super::thread::{Edited, Open, Want};
 use super::views::{self, Spot, Tab};
 use super::world::{Remedy, World};
@@ -129,6 +128,11 @@ pub(super) enum Answer {
         thread: String,
         id: u32,
         data: Result<String, String>,
+    },
+    /// What came of a [save](LateNews::Save), with the reason if it is not in the file.
+    SavedLate {
+        save: u64,
+        problem: Option<String>,
     },
     Copy {
         project: String,
@@ -298,10 +302,20 @@ impl Home {
         let thread = self.thread.as_ref().map(|thread| thread.id.clone());
         for news in self.late.look(thread.as_deref()) {
             match news {
-                LateNews::Save { editor, text } => {
-                    let act = touch(EDITOR, editor, &json!({ "type": "late", "text": text }));
+                LateNews::Save { editor, text, save } => {
                     let thread = thread.clone().unwrap_or_default();
-                    self.act(Action::Thread { thread, act });
+                    let act = |question| Action::Thread {
+                        thread,
+                        act: SessionAction::SaveLate {
+                            question,
+                            editor,
+                            text,
+                        },
+                    };
+                    self.question(act, move |answer| Answer::SavedLate {
+                        save,
+                        problem: answer.err(),
+                    });
                 }
                 LateNews::Unsaved(text) => self.complain(text),
             }
@@ -453,11 +467,8 @@ impl Home {
                 text,
             } => {
                 let place = self.late.refused(&thread, editor);
-                let place =
-                    place.map(|path| [format!("{ALSO_IN} {}", path.display()), String::new()]);
-                let mut lines: Vec<String> = place.into_iter().flatten().collect();
-                lines.extend(text.lines().map(str::to_owned));
-                self.show(Above::note(title, lines, Some(text)));
+                let above = unsaved(title, place, text);
+                self.show(above);
             }
             Want::Picture(item, picture) => {
                 let of = thread.clone();
@@ -912,6 +923,14 @@ impl Home {
                     Err(reason) => ComposeAction::Unreadable { id, reason },
                 });
                 self.act(Action::Thread { thread, act });
+            }
+            Answer::SavedLate { save, problem } => {
+                let not_taken = self.late.saved(save, problem.is_none());
+                if let Some((NotTaken { name, text, path }, problem)) = not_taken.zip(problem) {
+                    let title = format!(" {name}: {problem} ");
+                    let above = unsaved(title, Some(path), text.to_owned());
+                    self.show(above);
+                }
             }
             Answer::Copy { project, to, plan } => self.copy_planned(project, to, plan),
             Answer::Plugins(Ok(plugins)) => {
@@ -2008,6 +2027,14 @@ fn plan_text(world: &World, plan: &CopyPlan, to: &str) -> Vec<String> {
     text.extend(plan.warnings.iter().map(|warning| format!("! {warning}")));
     text.extend(plan.confirm.clone());
     text
+}
+
+/// What the user wrote into a file that does not have it, and where else it is.
+fn unsaved(title: String, place: Option<&Path>, text: String) -> Above {
+    let place = place.map(|path| [format!("{ALSO_IN} {}", path.display()), String::new()]);
+    let mut lines: Vec<String> = place.into_iter().flatten().collect();
+    lines.extend(text.lines().map(str::to_owned));
+    Above::note(title, lines, Some(text))
 }
 
 fn capital(text: &str) -> String {

@@ -144,6 +144,11 @@ impl Out {
         self.effects.push(effect);
     }
 
+    pub(crate) fn refuse(&mut self, question: QuestionId, reason: &str) {
+        let answer = Err(reason.to_owned());
+        self.push(Effect::Answer { question, answer });
+    }
+
     pub(crate) fn log(&mut self, text: String) {
         self.effects.push(Effect::Log(text));
     }

@@ -607,6 +607,9 @@ impl Threads {
                 SessionAction::Picture { question, .. }
                 | SessionAction::Attachment { question, .. },
             ) => turn.out.answer(question, Err(NO_PICTURE.to_owned())),
+            (_, SessionAction::SaveLate { question, .. }) => {
+                turn.out.answer(question, Err(NOT_CONNECTED.to_owned()));
+            }
             (Some(composer), SessionAction::Compose(act)) => {
                 let mut out = client::Out::default();
                 match act {
@@ -698,6 +701,11 @@ impl Threads {
             if !is_kept {
                 let mut out = client::Out::default();
                 thread.session.ends(&mut out);
+                for effect in out.take() {
+                    if let Effect::Answer { question, answer } = effect {
+                        turn.out.answer(question, answer);
+                    }
+                }
                 tell(turn, thread.id(), &mut out);
                 if let Some(link) = thread.link.take() {
                     turn.out.close(link.stream);
@@ -1338,6 +1346,44 @@ mod tests {
         let sent = &Replay::written(&touch(&mut replay, "window", 3, &event), WORKER)[0];
         assert_eq!(sent["method"], WIN_EVENT);
         assert_eq!(sent["params"], json!({ "win": 3, "event": event }));
+        replay.assert_same_again();
+    }
+
+    /// An editor goes on writing after the user was done with the file, and the thread is left meanwhile.
+    #[test_case(true ; "is_answered")]
+    #[test_case(false ; "is_refused_once_the_link_is_lost")]
+    fn what_was_saved_late(is_saved: bool) {
+        let mut replay = ready();
+        let file = json!({ "type": "open_editor", "edit": "e", "file_name": "a", "content": "" });
+        replay.says(
+            WORKER,
+            &json!({ "id": "x", "method": UI_ACTION, "params": file }),
+        );
+        touch(&mut replay, "editor", 1, &json!({ "type": "close" }));
+        let effects = replay.give(act(SessionAction::SaveLate {
+            question: QUESTION,
+            editor: 1,
+            text: TEXT.to_owned(),
+        }));
+        let saved = &Replay::written(&effects, WORKER)[0];
+        assert_eq!(saved["params"]["content"], TEXT);
+        let thread = THREAD.to_owned();
+        assert!(!closes(&replay.give(Input::Act(Action::Leave { thread }))));
+        let effects = match is_saved {
+            true => replay.says(WORKER, &answer(saved["id"].as_u64().unwrap(), &Value::Null)),
+            false => replay.give(Input::Closed {
+                stream: WORKER,
+                reason: None,
+            }),
+        };
+        let expected = match is_saved {
+            true => Ok(Raw::default()),
+            false => Err(NOT_CONNECTED.to_owned()),
+        };
+        assert!(effects.contains(&Effect::Answer {
+            question: QUESTION,
+            answer: expected
+        }));
         replay.assert_same_again();
     }
 

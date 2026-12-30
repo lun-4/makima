@@ -360,6 +360,11 @@ pub enum ThreadAction {
         id: u64,
         event: Raw,
     },
+    SaveLate {
+        question: QuestionId,
+        editor: u64,
+        text: String,
+    },
 }
 
 #[uniffi::remote(Enum)]

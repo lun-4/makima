@@ -25,7 +25,7 @@ mod views;
 mod world;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
@@ -102,21 +102,20 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
             }
             Go::Edit { what, name, text } => {
                 home.go_away();
-                let began = Instant::now();
                 let edited = {
                     let _paused = input.pause();
                     terminal::edit_copy(&name, &text, &env, &mut terminal, &stop)
                 };
-                let edited = edited.map(|(edited, path)| {
+                let edited = edited.map(|edited| {
                     let copy = ReturnedCopy {
                         name,
-                        path,
-                        is_changed: edited != text,
-                        known: edited.clone(),
-                        at_once: began.elapsed() < AT_ONCE,
+                        path: edited.path,
+                        is_changed: edited.text != text,
+                        known: edited.text.clone(),
+                        at_once: edited.ran_for < AT_ONCE,
                     };
                     home.watch_copy(&what, copy);
-                    edited
+                    edited.text
                 });
                 home.come_back(what, edited);
             }

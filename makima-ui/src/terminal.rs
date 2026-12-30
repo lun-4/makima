@@ -620,7 +620,15 @@ pub(crate) fn edit_temp_content(
     terminal: &mut ratatui::DefaultTerminal,
     stop: &StopRequest,
 ) -> Result<String, String> {
-    edit_copy(name, content, env, terminal, stop).map(|(text, _)| text)
+    edit_copy(name, content, env, terminal, stop).map(|edited| edited.text)
+}
+
+/// What an editor left behind.
+pub struct EditedCopy {
+    pub text: String,
+    pub path: TempPath,
+    /// The editor itself. One that goes on in a window of its own returns at once.
+    pub ran_for: Duration,
 }
 
 /// Gives what is in the copy when the editor returns, and the copy. {name} is
@@ -631,7 +639,7 @@ pub fn edit_copy(
     env: &ClientEnv,
     terminal: &mut ratatui::DefaultTerminal,
     stop: &StopRequest,
-) -> Result<(String, TempPath), String> {
+) -> Result<EditedCopy, String> {
     let suffix = copy_suffix(name)?;
     let tmp = Builder::new()
         .prefix("makima-")
@@ -642,11 +650,17 @@ pub fn edit_copy(
 
     std::fs::write(&tmp, content).map_err(|e| format!("Failed to write temp file: {e}"))?;
 
-    let edited = open_in_editor(&tmp, env, terminal, stop).and_then(|_| {
-        std::fs::read_to_string(&tmp).map_err(|e| format!("Failed to read edited content: {e}"))
+    let edited = open_in_editor(&tmp, env, terminal, stop).and_then(|closed| {
+        let text = std::fs::read_to_string(&tmp);
+        let text = text.map_err(|e| format!("Failed to read edited content: {e}"))?;
+        Ok((text, closed.ran_for))
     });
     match edited {
-        Ok(edited) => Ok((edited, tmp)),
+        Ok((text, ran_for)) => Ok(EditedCopy {
+            text,
+            path: tmp,
+            ran_for,
+        }),
         Err(error) => Err(keep_copy(tmp, content, error)),
     }
 }
@@ -669,12 +683,19 @@ fn copy_suffix(name: &str) -> Result<String, String> {
     Ok(format!("-{}", last.to_string_lossy()))
 }
 
+/// How an editor ended.
+pub(crate) struct ClosedEditor {
+    pub(crate) exit_code: i32,
+    /// Without what the terminal took to come back.
+    ran_for: Duration,
+}
+
 pub(crate) fn open_in_editor(
     path: &Path,
     env: &ClientEnv,
     terminal: &mut ratatui::DefaultTerminal,
     stop: &StopRequest,
-) -> Result<i32, String> {
+) -> Result<ClosedEditor, String> {
     let editor = env
         .var("VISUAL")
         .or_else(|| env.var("EDITOR"))
@@ -689,13 +710,18 @@ pub(crate) fn open_in_editor(
     teardown();
 
     stop.leave_interrupts_to_editor(true);
+    let began = Instant::now();
     let result = smol::block_on(run_editor(&args, path, stop));
+    let ran_for = began.elapsed();
     stop.leave_interrupts_to_editor(false);
 
     resume(terminal, stop);
 
     match result {
-        Ok(status) => Ok(status.code().unwrap_or(-1)),
+        Ok(status) => Ok(ClosedEditor {
+            exit_code: status.code().unwrap_or(-1),
+            ran_for,
+        }),
         Err(e) => Err(format!(
             "Failed to open {editor}: {e} - set $VISUAL or $EDITOR"
         )),

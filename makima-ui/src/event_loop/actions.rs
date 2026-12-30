@@ -149,7 +149,7 @@ impl EventLoop<'_> {
         match self.hand_off_terminal(|terminal, stop| {
             terminal::open_in_editor(path, &env, terminal, stop)
         }) {
-            Ok(code) => code,
+            Ok(closed) => closed.exit_code,
             Err(e) => {
                 self.sessions[idx].app.notify(Notice::error(e));
                 -1

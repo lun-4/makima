@@ -181,7 +181,8 @@ export type SessionAction =
   | "edit_plan"
   | { dialog: { id: number; act: DialogAction } }
   | { tier: { model: string; tier: string; is_assigned: boolean } }
-  | { surface: { name: string; id: number; event: Raw } };
+  | { surface: { name: string; id: number; event: Raw } }
+  | { save_late: { question: QuestionId; editor: number; text: string } };
 
 export type DialogAction =
   | { choose: { option: number } }

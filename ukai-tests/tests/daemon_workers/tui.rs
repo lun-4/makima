@@ -600,11 +600,20 @@ makima.api.register_command({
 })
 "##;
 
-/// Stands in for `$EDITOR`.
+/// Stands in for `$EDITOR`. Once there is a [`later`] it writes nothing, and says there which file it got.
 fn editor(home: &Home) -> PathBuf {
     let path = home.place.0.join("editor.sh");
-    fs::write(&path, "printf ' and after' >> \"$1\"\n").unwrap();
+    let later = later(home);
+    let later = later.display();
+    let script = format!(
+        "if [ -e {later} ]; then printf %s \"$1\" > {later}; else printf ' and after' >> \"$1\"; fi\n"
+    );
+    fs::write(&path, script).unwrap();
     path
+}
+
+fn later(home: &Home) -> PathBuf {
+    home.place.0.join("later")
 }
 
 /// Everything that a worker draws and asks, with a model that sees pictures. `folder` is where the
@@ -697,12 +706,29 @@ fn ui_bridge() {
         "needle-in-there",
     );
 
+    // An editor that returns at once saves later.
+    const LATE: &str = "saved later";
+    let later = later(&laptop.home);
+    fs::write(&later, "").unwrap();
+    tui.type_keys(b"/note");
+    tui.type_keys(ENTER);
+    poll_until("the editor to run", || {
+        !fs::read_to_string(&later).unwrap().is_empty()
+    });
+    tui.wait_for_text("did not change so far");
+    let copy = PathBuf::from(fs::read_to_string(&later).unwrap());
+    fs::write(&copy, LATE).unwrap();
+    tui.wait_for_text("after your editor returned");
+    let note = Path::new(&info.cwd).join("note.txt");
+    assert_eq!(fs::read_to_string(note).unwrap(), LATE);
+
     // Files are those of the other machine.
     tui.type_keys(b"@need");
     // What was typed of it is drawn in another style.
     tui.wait_for_text("le-in-there");
     tui.type_keys(LEAVE);
     quit(tui);
+    assert!(!copy.exists(), "the file has all of it");
     desk.stop();
     laptop.stop();
 }

@@ -63,10 +63,10 @@ use crate::{
     buffer::Followed,
     connection::{Call, NOT_HERE},
     field::Writing,
-    out::{Out, json, read},
-    session::{Screen, Word},
+    out::{Effect, Out, json, read},
+    session::{NOT_CONNECTED, Screen, Word},
     time::Time,
-    values::Raw,
+    values::{QuestionId, Raw},
     view::{Field, SessionPart, Surface},
     wire::{
         Asker, Bars, CommandWants, CommandWish, Entries, Failure, HistoryEntry, Key, Keymap, Maybe,
@@ -113,7 +113,8 @@ const IS_OVER: &str = r#"{"exit_code":0}"#;
 const ERROR_LEVEL: &str = "error";
 const THINKING: &str = "thinking";
 const SAVED_LATE: &str = "has now what you wrote after your editor returned";
-const UNKNOWN_FILE: &str = "A file that is not open any more";
+const UNKNOWN_FILE: &str = "The file is not open any more";
+const HAS_NEWER: &str = "There is a newer text";
 /// As many as the worker knows.
 const MOST_DONE: usize = 32;
 const WAITS: &str =
@@ -266,7 +267,12 @@ impl Editor {
 struct Done {
     file: File,
     /// What came late, until the worker has it.
-    late: Option<String>,
+    late: Option<Late>,
+}
+
+struct Late {
+    question: QuestionId,
+    text: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -496,7 +502,6 @@ tagged! {
         "save" => Save,
         "close" => Close,
         "discard" => Discard,
-        "late" => Late { text: String },
     }
 }
 
@@ -1087,11 +1092,11 @@ impl Surfaces {
                     self.edited(out, edited);
                 }
             }
-            EDITOR => match read(out, name, event) {
-                Some(Edited::Write { text, .. }) => self.written_late(out, id, text),
-                Some(Edited::Late { text }) => self.save_late(out, id, text),
-                _ => {}
-            },
+            EDITOR => {
+                if let Some(Edited::Write { text, .. }) = read(out, name, event) {
+                    self.written_late(out, id, text);
+                }
+            }
             VIEW => {
                 if let Some(Wish { request, .. }) = self.wishes.remove(&id) {
                     self.is_changed = true;
@@ -1257,19 +1262,24 @@ impl Surfaces {
                 self.is_changed = true;
             }
             Edited::Save | Edited::Close | Edited::Discard => self.end_edit(out),
-            Edited::Write { .. } | Edited::Late { .. } | Edited::Unknown => {}
+            Edited::Write { .. } | Edited::Unknown => {}
         }
     }
 
     /// What an editor wrote that had returned before.
-    fn save_late(&mut self, out: &mut Out, id: u64, text: String) {
+    pub(crate) fn save_late(
+        &mut self,
+        out: &mut Out,
+        id: u64,
+        (question, text): (QuestionId, String),
+    ) {
         let Some(done) = self.done.get_mut(&id) else {
-            let name = UNKNOWN_FILE.to_owned();
-            return tell_unsaved(out, &[Unsaved { name, text }]);
+            return out.refuse(question, UNKNOWN_FILE);
         };
         // One that is on its way is followed by this one.
-        if done.late.replace(text).is_none() {
-            self.send_late(id);
+        match done.late.replace(Late { question, text }) {
+            Some(before) => out.refuse(before.question, HAS_NEWER),
+            None => self.send_late(id),
         }
     }
 
@@ -1277,7 +1287,7 @@ impl Surfaces {
         let late = self.done.get(&id).filter(|_| self.is_linked);
         if let Some(Done {
             file,
-            late: Some(text),
+            late: Some(Late { text, .. }),
         }) = late
         {
             let params = SaveParams {
@@ -1299,19 +1309,22 @@ impl Surfaces {
         let Some(done) = self.done.get_mut(&id) else {
             return;
         };
-        let place = done.file.place().to_owned();
         match answer {
             Ok(()) => {
-                out.notice(format!("{place} {SAVED_LATE}"), false);
-                done.late.take_if(|late| *late == text);
+                out.notice(format!("{} {SAVED_LATE}", done.file.place()), false);
+                if let Some(late) = done.late.take_if(|late| late.text == text) {
+                    out.push(Effect::Answer {
+                        question: late.question,
+                        answer: Ok(Raw::default()),
+                    });
+                }
                 done.file.content = text;
                 self.send_late(id);
             }
             Err(failure) => {
-                out.notice(format!("{place}: {}", failure.message), true);
-                let late = done.late.take();
-                let text = late.unwrap_or(text);
-                tell_unsaved(out, &[Unsaved { name: place, text }]);
+                if let Some(late) = done.late.take() {
+                    out.refuse(late.question, &failure.message);
+                }
             }
         }
     }
@@ -1366,8 +1379,10 @@ impl Surfaces {
         self.is_changed = true;
         tell_unsaved(out, &editor.earlier);
         if !editor.is_unsaved() {
-            if self.done.len() == MOST_DONE {
-                self.done.pop_first();
+            let settled = self.done.iter().find(|(_, done)| done.late.is_none());
+            let settled = settled.map(|(id, _)| *id);
+            if let Some(oldest) = settled.filter(|_| self.done.len() >= MOST_DONE) {
+                self.done.remove(&oldest);
             }
             let (file, late) = (editor.file, None);
             self.done.insert(self.last_editor, Done { file, late });
@@ -1388,6 +1403,9 @@ impl Surfaces {
 
     /// The user leaves the session. What was not saved is told, since nobody else has it.
     pub(crate) fn left(&mut self, out: &mut Out) {
+        for late in self.done.values_mut().filter_map(|done| done.late.take()) {
+            out.refuse(late.question, NOT_CONNECTED);
+        }
         if let Some(editor) = self.editor.take() {
             let mut unsaved = editor.earlier.clone();
             if editor.is_unsaved() {
@@ -2130,7 +2148,6 @@ mod tests {
         let id = worker.surfaces.last_editor;
         worker.save();
         worker.todos();
-        let late = |text: &str| json!({ "type": "late", "text": text });
         let save_late = |text: &str| Todo::SaveLate {
             call: Call::new(
                 EDITOR_SAVE,
@@ -2142,13 +2159,24 @@ mod tests {
             id,
             text: text.to_owned(),
         };
-        worker.user(EDITOR, id, &late("one"));
+        let (first, second) = (QuestionId(1), QuestionId(2));
+        let late = |worker: &mut Worker, question, text: &str| {
+            let (surfaces, out) = (&mut worker.surfaces, &mut worker.out);
+            surfaces.save_late(out, id, (question, text.to_owned()));
+        };
+        let refused = |question, reason: &str| Effect::Answer {
+            question,
+            answer: Err(reason.to_owned()),
+        };
+        late(&mut worker, first, "one");
         assert_eq!(worker.todos(), [save_late("one")]);
-        assert!(worker.surfaces.is_saving());
-        worker.user(EDITOR, id, &late("two"));
+        assert!(worker.surfaces.is_saving() && worker.out.take().is_empty());
+        late(&mut worker, second, "two");
         assert!(worker.todos().is_empty());
+        assert_eq!(worker.out.take(), [refused(first, HAS_NEWER)]);
         let (surfaces, out) = (&mut worker.surfaces, &mut worker.out);
         surfaces.saved_late(out, (id, "one".to_owned()), Ok(()));
+        assert!(worker.out.take().is_empty());
         assert_eq!(worker.todos(), [save_late("two")]);
         // It goes out again after a lost link.
         worker.surfaces.lost();
@@ -2158,8 +2186,21 @@ mod tests {
         let (surfaces, out) = (&mut worker.surfaces, &mut worker.out);
         surfaces.saved_late(out, (id, "two".to_owned()), Err(&Failure::here(REFUSED)));
         assert!(!worker.surfaces.is_saving());
-        let unsaved = format!("{NOTE} was not saved:\ntwo");
-        assert!(worker.notices().contains(&unsaved));
+        assert_eq!(worker.out.take(), [refused(second, REFUSED)]);
+        assert!(worker.notices().is_empty());
+        // Another try.
+        late(&mut worker, QuestionId(3), "three");
+        assert_eq!(worker.todos(), [save_late("three")]);
+        let (surfaces, out) = (&mut worker.surfaces, &mut worker.out);
+        surfaces.saved_late(out, (id, "three".to_owned()), Ok(()));
+        let saved = Effect::Answer {
+            question: QuestionId(3),
+            answer: Ok(Raw::default()),
+        };
+        assert_eq!(worker.out.take(), [saved]);
+        late(&mut worker, QuestionId(4), "four");
+        worker.surfaces.left(&mut worker.out);
+        assert_eq!(worker.out.take(), [refused(QuestionId(4), NOT_CONNECTED)]);
     }
 
     #[test]

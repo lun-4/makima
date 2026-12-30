@@ -10,7 +10,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_str, from_value, json, to_string};
 use ukai_core::{
     Action, ComposeAction, DialogAction, Effect, Input, Key, LinkId, NewThreadAction,
-    PermissionChoice, Raw, SessionAction, SourceAnswer, Start, StreamId, Time, Via, Written,
+    PermissionChoice, QuestionId, Raw, SessionAction, SourceAnswer, Start, StreamId, Time, Via,
+    Written,
     replay::Replay,
     view::{Answers, MOMENT},
 };
@@ -31,6 +32,8 @@ const MOST_INPUTS: usize = 1_000;
 const MOST_HISTORY: usize = 100;
 const KEY_BYTES: usize = 32;
 const HEX: u32 = 16;
+/// No scenario asks for what came of it.
+const NOBODYS: QuestionId = QuestionId(0);
 
 struct Image {
     id: u32,
@@ -378,6 +381,11 @@ impl Client {
                 Ok(())
             }
             "touch" => self.touch(step),
+            "save_late" => self.in_thread(SessionAction::SaveLate {
+                question: NOBODYS,
+                editor: step["editor"].as_u64().unwrap_or_default(),
+                text: text(&step["text"]).to_owned(),
+            }),
             "restart" => {
                 self.restart();
                 Ok(())

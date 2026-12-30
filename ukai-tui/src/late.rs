@@ -35,7 +35,7 @@ impl ReturnedCopy {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Standing {
     /// It has nothing that the file has not.
     Same,
@@ -47,6 +47,10 @@ enum Standing {
     Refused,
     /// It changed when its thread was not there to take that.
     Late,
+    /// It changed later, and the core has not said yet what came of this save.
+    Sent(u64),
+    /// That did not work. The next change is another try.
+    Failed,
 }
 
 struct Watched {
@@ -86,8 +90,10 @@ impl Watched {
 
     fn not_saved(&self) -> String {
         let why = match self.standing {
-            Standing::Written | Standing::Saving => "may not be saved, since nobody confirmed it",
-            Standing::Refused => "was not saved",
+            Standing::Written | Standing::Saving | Standing::Sent(_) => {
+                "may not be saved, since nobody confirmed it"
+            }
+            Standing::Refused | Standing::Failed => "was not saved",
             Standing::Same | Standing::Late => "was not saved: its thread is not open any more",
         };
         format!(
@@ -103,14 +109,24 @@ pub(super) enum LateNews {
     Save {
         editor: u64,
         text: String,
+        /// For [`LateCopies::saved`].
+        save: u64,
     },
     Unsaved(String),
+}
+
+/// What the machine did not take, and where it stays.
+pub(super) struct NotTaken<'a> {
+    pub(super) name: &'a str,
+    pub(super) text: &'a str,
+    pub(super) path: &'a Path,
 }
 
 #[derive(Default)]
 pub(super) struct LateCopies {
     copies: Vec<Watched>,
     looked: Option<Instant>,
+    last_save: u64,
 }
 
 impl LateCopies {
@@ -168,6 +184,22 @@ impl LateCopies {
         Some(&copy.copy.path)
     }
 
+    /// What came of the save with this number. A copy that changed since waits for a later one.
+    pub(super) fn saved(&mut self, save: u64, is_saved: bool) -> Option<NotTaken<'_>> {
+        let mut copies = self.copies.iter_mut();
+        let Watched { copy, standing, .. } =
+            copies.find(|it| it.standing == Standing::Sent(save))?;
+        *standing = match is_saved {
+            true => Standing::Same,
+            false => Standing::Failed,
+        };
+        (!is_saved).then_some(NotTaken {
+            name: &copy.name,
+            text: &copy.known,
+            path: &copy.path,
+        })
+    }
+
     /// A thread that is opened anew has editors of its own.
     pub(super) fn opened(&mut self, thread: &str) {
         let of_thread = |copy: &&mut Watched| copy.thread == thread;
@@ -186,20 +218,28 @@ impl LateCopies {
     }
 
     fn look_now(&mut self, on_screen: Option<&str>) -> Vec<LateNews> {
+        let last_save = &mut self.last_save;
         let copies = self.copies.iter_mut().filter(|copy| !copy.is_on_its_way());
         let news = copies.filter_map(|copy| {
             let text = copy.news()?;
             let is_gone = copy.is_orphan || on_screen != Some(&copy.thread);
-            if copy.standing == Standing::Same && is_gone {
-                copy.standing = Standing::Late;
-            }
-            Some(match copy.standing {
-                Standing::Same => LateNews::Save {
+            let may_save = matches!(
+                copy.standing,
+                Standing::Same | Standing::Sent(_) | Standing::Failed
+            );
+            if may_save && !is_gone {
+                *last_save += 1;
+                copy.standing = Standing::Sent(*last_save);
+                return Some(LateNews::Save {
                     editor: copy.editor,
                     text,
-                },
-                _ => LateNews::Unsaved(copy.not_saved()),
-            })
+                    save: *last_save,
+                });
+            }
+            if may_save {
+                copy.standing = Standing::Late;
+            }
+            Some(LateNews::Unsaved(copy.not_saved()))
         });
         news.collect()
     }
@@ -260,14 +300,96 @@ mod tests {
         (copies, known)
     }
 
+    /// The user saves this in the editor. Gives the number of the save that the core is asked for.
+    fn save(copies: &mut LateCopies, path: &PathBuf, written: &str) -> u64 {
+        // Not the time of the one before.
+        copies.copies[0].seen = None;
+        write(path, written);
+        let news = copies.look_now(Some(THREAD));
+        let [LateNews::Save { editor, text, save }] = &news[..] else {
+            panic!("it is not saved");
+        };
+        assert_eq!((*editor, text.as_str()), (EDITOR, written));
+        *save
+    }
+
+    fn assert_kept(copies: LateCopies, path: &PathBuf, written: &str) {
+        let told = copies.end();
+        assert!(told[0].contains(path.to_str().unwrap()), "{told:?}");
+        assert_eq!(fs::read_to_string(path).unwrap(), written);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn what_comes_late_goes_to_the_thread_on_screen() {
         let (mut copies, path) = watching();
-        write(&path, "after");
-        let news = copies.look_now(Some(THREAD));
-        assert!(matches!(&news[..], [LateNews::Save { editor: EDITOR, text }] if text == "after"));
+        let first = save(&mut copies, &path, "after");
         assert!(copies.look_now(Some(THREAD)).is_empty());
+        assert!(copies.saved(first, true).is_none());
         assert!(copies.end().is_empty() && !path.exists());
+    }
+
+    #[test_case(None ; "that_nobody_answered")]
+    #[test_case(Some(false) ; "that_was_refused")]
+    fn a_late_save_leaves_the_copy(answer: Option<bool>) {
+        let (mut copies, path) = watching();
+        let first = save(&mut copies, &path, "after");
+        if let Some(is_saved) = answer {
+            let not_taken = copies.saved(first, is_saved).unwrap();
+            assert_eq!((not_taken.path, not_taken.text), (path.as_path(), "after"));
+        }
+        assert_kept(copies, &path, "after");
+    }
+
+    /// The answer to the first save says nothing of the second one.
+    #[test_case(true, true, true ; "both_work")]
+    #[test_case(true, false, false ; "the_second_is_refused")]
+    #[test_case(false, true, true ; "only_the_second_works")]
+    fn a_copy_that_is_saved_again_meanwhile(first: bool, second: bool, is_over: bool) {
+        let (mut copies, path) = watching();
+        let saves = ["one", "two"].map(|text| save(&mut copies, &path, text));
+        assert!(copies.saved(saves[0], first).is_none());
+        assert_eq!(copies.copies[0].standing, Standing::Sent(saves[1]));
+        assert_eq!(copies.saved(saves[1], second).is_none(), is_over);
+        match is_over {
+            true => assert!(copies.end().is_empty() && !path.exists()),
+            false => assert_kept(copies, &path, "two"),
+        }
+    }
+
+    #[test]
+    fn a_save_after_one_that_was_refused_is_another_try() {
+        let (mut copies, path) = watching();
+        let first = save(&mut copies, &path, "one");
+        assert!(copies.saved(first, false).is_some());
+        let second = save(&mut copies, &path, "two");
+        assert!(copies.saved(second, true).is_none());
+        assert!(copies.end().is_empty() && !path.exists());
+    }
+
+    /// The core answers all the same. Only what is written after that has no thread any more.
+    #[test_case(None, false, false ; "that_is_left")]
+    #[test_case(Some(THREAD), true, false ; "that_is_opened_anew")]
+    #[test_case(None, false, true ; "that_is_left_before_another_save")]
+    #[test_case(Some(THREAD), true, true ; "that_is_opened_anew_before_another_save")]
+    fn a_late_save_of_a_thread(on_screen: Option<&str>, anew: bool, is_written_again: bool) {
+        let (mut copies, path) = watching();
+        let first = save(&mut copies, &path, "one");
+        if anew {
+            copies.opened(THREAD);
+        }
+        if is_written_again {
+            copies.copies[0].seen = None;
+            write(&path, "two");
+            let news = copies.look_now(on_screen);
+            assert!(matches!(&news[..], [LateNews::Unsaved(_)]));
+        }
+        assert!(copies.look_now(on_screen).is_empty());
+        assert!(copies.saved(first, true).is_none());
+        match is_written_again {
+            true => assert_kept(copies, &path, "two"),
+            false => assert!(copies.end().is_empty() && !path.exists()),
+        }
     }
 
     #[test_case(None, false ; "that_was_left")]

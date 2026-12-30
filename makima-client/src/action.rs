@@ -121,6 +121,13 @@ pub enum SessionAction {
         id: u64,
         event: Raw,
     },
+    /// What an editor wrote into its file after the user was done with it. The answer comes once the file has
+    /// it, or says why not. A newer text takes the place of one that waits.
+    SaveLate {
+        question: QuestionId,
+        editor: u64,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
