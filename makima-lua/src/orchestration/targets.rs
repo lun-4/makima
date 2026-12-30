@@ -3,23 +3,27 @@ use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::{AgentIncarnation, AgentResidency, ManagerError};
 use makima_agent::session::coordinator::ConfigMutation;
 use makima_agent::{
-    AgentActorHandle, AgentReactivator, AgentRef,
+    AgentActorHandle, AgentId, AgentReactivator, AgentRef,
     agent::LoadedInstructions,
     cancel::CancelToken,
     tools::{Deadline, ToolContext, TurnToolBindings},
 };
 use makima_commands::CommandInvocation;
-use makima_domain::LockExt;
+use makima_domain::{LockExt, ModelPolicy};
 use makima_providers::Message;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::sessions::HistorySnapshot;
 use std::mem;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{
-    CommandRunner, ConfigMutationReserver, OrchestrationServices, TrustedTarget, TurnCompletion,
-    TurnCompletionFuture, default_config_mutation,
+    CommandRunner, ConfigMutationReserver, ModelCatalog, OrchestrationServices,
+    PinnedCommandTarget, TrustedTarget, TurnCompletion, TurnCompletionFuture,
+    default_config_mutation,
 };
+
+use crate::model_completion::ModelArgSource;
 
 const CHILD_HISTORY_KEY_UNAVAILABLE: &str = "child agent history key is unavailable";
 const FOREIGN_PLUGIN_HOST_AGENT: &str = "agent does not belong to this plugin host";
@@ -51,6 +55,9 @@ struct Targets {
 #[derive(Default)]
 pub struct AgentOrchestration {
     targets: Mutex<Targets>,
+    /// Rises whenever an agent comes with a policy.
+    registrations: AtomicU64,
+    catalog: ModelCatalog,
     completion: Option<TurnCompletion>,
 }
 
@@ -101,6 +108,12 @@ impl AgentOrchestration {
         services
     }
 
+    /// Without it there are no models.
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
     pub fn with_completion(mut self, completion: TurnCompletion) -> Self {
         self.completion = Some(completion);
         self
@@ -133,6 +146,23 @@ impl AgentOrchestration {
             });
             replaced
         };
+        self.registrations.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn registrations(&self) -> u64 {
+        self.registrations.load(Ordering::Acquire)
+    }
+
+    /// The model policies of {root} and the agents below it.
+    pub(crate) fn policies(&self, root: &AgentRef) -> Vec<(AgentId, Arc<ModelPolicy>)> {
+        let targets = self.targets.lock_unpoisoned();
+        let roots = targets.roots.iter().map(|entry| &entry.target);
+        let children = targets.children.iter().map(|entry| &entry.target);
+        roots
+            .chain(children)
+            .filter(|entry| entry.target.same_manager(root))
+            .map(|entry| (entry.target.id(), Arc::clone(&entry.template.model_policy)))
+            .collect()
     }
 
     /// Runs plugin-requested commands for {root}'s graph through {runner},
@@ -149,6 +179,10 @@ impl AgentOrchestration {
         } else {
             None
         };
+    }
+
+    pub(crate) fn complete_models(&self, agent: Option<PinnedCommandTarget>) -> ModelArgSource {
+        ModelArgSource::new(self.catalog.clone()).for_agent(agent)
     }
 
     pub fn history_key(&self, target: &AgentRef) -> Result<String, String> {
@@ -296,6 +330,7 @@ impl OrchestrationServices for AgentOrchestration {
             });
             replaced
         };
+        self.registrations.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -339,6 +374,7 @@ impl OrchestrationServices for AgentOrchestration {
             });
             replaced
         };
+        self.registrations.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

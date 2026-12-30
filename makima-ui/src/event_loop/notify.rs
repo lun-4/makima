@@ -1,3 +1,5 @@
+use std::mem;
+
 use makima_agent::{AgentEvent, Envelope};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING};
 use makima_providers::Message;
@@ -31,6 +33,14 @@ pub(super) struct RunNotificationState {
 impl RunNotificationState {
     pub(super) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// The run is over with an error.
+    pub(super) fn fail(&mut self) {
+        *self = Self {
+            pending_completion: Some(PendingCompletion::Due(Notification::error_completion())),
+            ..Self::default()
+        };
     }
 
     pub(super) fn on_queue_item_consumed(&mut self) {
@@ -157,19 +167,21 @@ pub(super) fn select_notification(
 
 impl EventLoop<'_> {
     pub(super) fn emit_status_changes(&mut self) {
-        let handle = &self.ctx.lua_event_handle;
+        // One worker alone hears of it, or a plugin would act on it once per tab.
+        let handle = self.sessions[self.focused].app.lua_event_handle.clone();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
             let status = SessionStatus::shown(&rt.app, i == self.focused);
             if status == rt.last_status {
                 continue;
             }
-            rt.last_status = status;
+            let previous = mem::replace(&mut rt.last_status, status);
             handle.fire_autocmd(
                 "SessionStatusChanged",
                 json!({
                     "session_id": rt.id(),
                     "title": rt.app.title(),
                     "status": status.as_str(),
+                    "previous": previous.as_str(),
                     "focused": i == self.focused,
                 }),
             );
@@ -182,10 +194,11 @@ impl EventLoop<'_> {
         };
         let mut selected = None;
         for rt in &mut self.sessions {
+            let queue_empty = rt.queue_is_empty();
             let candidate = rt.notifications.reconcile(
                 rt.app.attention(),
                 SessionStatus::of(&rt.app),
-                rt.handles.queue.is_empty(),
+                queue_empty,
                 self.terminal_focused,
             );
             selected = select_notification(selected, candidate);
@@ -208,7 +221,8 @@ impl EventLoop<'_> {
             data["previous_session_id"] = json!(previous.to_string());
         }
         self.last_focused = Some(id);
-        self.ctx
+        self.sessions[self.focused]
+            .app
             .lua_event_handle
             .fire_autocmd("SessionFocusChanged", data);
     }

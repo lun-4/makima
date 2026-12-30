@@ -3,15 +3,17 @@ use super::toast::{
     ToastReader, ToastScope, ToastSpec, ToastStore, ToastWriter,
 };
 use super::*;
-use crate::PluginHost;
 use crate::api::top::NoticeLevel;
 use crate::api::util::command::NO_UI_ERR;
 use crate::api::util::lua_serde::from_lua;
 use crate::bundle::BUNDLE;
+use crate::orchestration::CommandClient;
 use crate::runtime::{TaskScope, lock_cell};
-use crate::test_support::{HANG_GUARD, PluginHostTestExt, run_command};
+use crate::test_support::{DetachedCommandHost, HANG_GUARD, PluginHostTestExt, run_command};
+use crate::{PluginHost, ViewSnapshot};
 use makima_agent::SubmitWhen;
 use makima_agent::tools::ToolRegistry;
+use makima_commands::{CommandOutcome, InputDispatch, TargetCapabilities};
 use test_case::test_case;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -1437,6 +1439,8 @@ end
 makima.notify(table.concat(results, "|"))
 "#;
 const VIEW_READS: usize = 3;
+const UI_COMMAND: &str = "/ui";
+const WINDOWS: &str = "windows";
 
 #[test]
 fn headless_view_reads_error() {
@@ -1454,4 +1458,31 @@ fn headless_view_reads_error() {
         notice,
         vec![format!("nil:{NO_UI_ERR}"); VIEW_READS].join("|")
     );
+}
+
+/// A client can only show windows that it draws, whatever the others show.
+#[test_case(false, WINDOWS ; "a_client_with_windows")]
+#[test_case(true, NO_UI_ERR ; "a_client_without")]
+fn a_command_sees_the_ui_of_whoever_ran_it(text_only: bool, expected: &str) {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let source = format!(
+        r#"makima.api.register_command({{
+            name = "{UI_COMMAND}", tui_only = false,
+            handler = function()
+                local views, err = makima.ui.session_views()
+                return views and "{WINDOWS}" or err
+            end,
+        }})"#
+    );
+    host.load_source(VIEW_READER, &source).unwrap();
+    host.event_handle().publish_views(ViewSnapshot::default());
+    let registry = host.command_registry();
+    let target = registry.bind_target(TargetCapabilities::ALL, Arc::new(DetachedCommandHost));
+    let client = CommandClient { seat: 1, text_only };
+    let ran = registry.dispatch_input_with_admission(&target, UI_COMMAND.into(), Arc::new(client));
+    let InputDispatch::Dispatched(CommandOutcome::FrontendFeedback(reply)) = smol::block_on(ran)
+    else {
+        panic!("the command did not reply");
+    };
+    assert_eq!(reply.to_string(), expected);
 }

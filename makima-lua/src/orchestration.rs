@@ -16,7 +16,6 @@ use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::coordinator::{
     ConfigMutation, ModelPreparer, SessionCoordinatorHandle, publication_claim,
 };
-use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{FrontendObserver, FrontendServices, SessionHandle};
 use makima_agent::{
     AgentActorHandle, AgentEvent, AgentReactivator, AgentRef, ModeRegistry, SharedMessages,
@@ -46,7 +45,10 @@ use std::{
 mod catalog;
 mod command_host;
 mod targets;
-pub use catalog::{ACTIVE_DISCOVERY_BOUND, AUTH_CHECK_BOUND, Discovery, ModelCatalog};
+pub(crate) use catalog::CatalogMark;
+pub use catalog::{
+    ACTIVE_DISCOVERY_BOUND, AUTH_CHECK_BOUND, Discovery, ListedModel, ModelCatalog, ModelListing,
+};
 pub use command_host::PinnedCommandHost;
 pub use targets::AgentOrchestration;
 
@@ -147,11 +149,32 @@ pub struct TrustedTarget {
     pub template: ToolContext,
 }
 
+/// The client that ran a command.
+#[derive(Clone, Copy)]
+pub(crate) struct CommandClient {
+    /// Its number among the clients of the session.
+    pub(crate) seat: u64,
+    /// It shows no windows of plugins.
+    pub(crate) text_only: bool,
+}
+
+impl CommandClient {
+    /// `None` for a command that a plugin ran.
+    pub(crate) fn of(invocation: &CommandInvocation) -> Option<Self> {
+        let pinned = invocation.admission_context::<PinnedCommandTarget>();
+        pinned
+            .and_then(PinnedCommandTarget::client)
+            .or_else(|| invocation.admission_context().copied())
+    }
+}
+
 #[derive(Clone)]
 pub struct PinnedCommandTarget {
     trusted: TrustedTarget,
     incarnation: AgentIncarnation,
     actor: AgentActorHandle,
+    /// The client that ran the command, unless a plugin did.
+    client: Option<CommandClient>,
 }
 
 impl PinnedCommandTarget {
@@ -179,6 +202,7 @@ impl PinnedCommandTarget {
             trusted: target,
             incarnation,
             actor,
+            client: None,
         })
     }
 
@@ -197,6 +221,17 @@ impl PinnedCommandTarget {
 
     pub fn trusted(&self) -> TrustedTarget {
         self.trusted.clone()
+    }
+
+    pub(crate) fn run_by(self, client: CommandClient) -> Self {
+        Self {
+            client: Some(client),
+            ..self
+        }
+    }
+
+    pub(crate) fn client(&self) -> Option<CommandClient> {
+        self.client
     }
 
     pub fn incarnation(&self) -> AgentIncarnation {
@@ -407,14 +442,6 @@ pub type TurnCompletion =
 pub fn child_persistence(
     label: &'static str,
     services: Weak<AgentOrchestration>,
-    _writer: Arc<SessionWriter>,
-) -> (ConfigMutationReserver, TurnCompletion) {
-    journal_child_persistence(label, services)
-}
-
-fn journal_child_persistence(
-    label: &'static str,
-    services: Weak<AgentOrchestration>,
 ) -> (ConfigMutationReserver, TurnCompletion) {
     let config_services = services.clone();
     let reserver: ConfigMutationReserver = Arc::new(move |target, publication| {
@@ -522,6 +549,15 @@ impl BoundHeadless {
             .install(self.root.target.clone(), Arc::clone(&self.history));
     }
 
+    /// Tells plugins about the state {session} restored, then lets its agents
+    /// run. Subscribe to the session's events first.
+    pub fn start(&self, session: &SessionHandle) {
+        if session.was_existing() {
+            self.events.notify_state_restored(self.root.target.clone());
+        }
+        session.activate();
+    }
+
     /// The host {session}'s root commands run through, controlling
     /// {session_host}.
     pub fn command_host(
@@ -607,8 +643,7 @@ impl FrontendServices for HeadlessServices<'_> {
             let coordinator = session.coordinator.clone();
             let orchestration = if session.is_persistent() {
                 Arc::new_cyclic(|services| {
-                    let (config, completion) =
-                        journal_child_persistence(self.label, services.clone());
+                    let (config, completion) = child_persistence(self.label, services.clone());
                     frontend_root(root.clone(), config, coordinator).with_completion(completion)
                 })
             } else {

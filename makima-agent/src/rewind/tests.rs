@@ -7,7 +7,7 @@ use crate::{
     DoneReason, HistorySnapshot, RunSettings, TurnCancellationReason, TurnOutcome, TurnProvenance,
     TurnResult,
     actor::{EffectiveAgentConfig, TurnAdmissionOptions},
-    journal::{JournalChange, JournalCommit, SessionJournal},
+    journal::{Draft, JournalChange, JournalCommit, SessionJournal},
     session::writer::{SessionWriter, StoredSession},
     test_util::MockBackend,
     tools::NullProvider,
@@ -155,6 +155,11 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
                 ..
             }
         ));
+        let live = journal.snapshot().fold().unwrap();
+        let scope = &live.scopes[&Some(root.id())];
+        assert!(old.was_dropped(), "whoever sent it does not hear of it");
+        assert!(!scope.admitted.contains_key(&old.turn_id()));
+        assert!(!scope.turn_inputs.contains_key(&old.turn_id()));
         let active = smol::future::race(async { running.recv_async().await.unwrap() }, async {
             late.wait().await;
             panic!("{LATE_PROMPT_CANCELLED}");
@@ -170,6 +175,27 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
             .find(|event| event["t"] == FORK)
             .unwrap();
         assert_eq!(fork["cleared_turns"], serde_json::json!([old.turn_id()]));
+        let stored = state.store().unwrap();
+        let stored = stored.load_all(&session.id.to_string()).unwrap();
+        let written = stored
+            .iter()
+            .find(|record| record.payload.starts_with(r#"{"t":"fork""#))
+            .unwrap();
+        let written: Value = serde_json::from_str(&written.payload).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "t": FORK,
+                "seq": written["seq"].as_u64().unwrap(),
+                "agent": root.id(),
+                "target": null,
+                "note_id": fork["note_id"],
+                "note": fork["note"],
+                "conversation": {"id": fork["conversation"]["id"]},
+                "input_draft": FIRST,
+                "cleared_turns": [old.turn_id()],
+            })
+        );
         let state = reopened.latest_state().unwrap();
         let scope = &state.scopes[&Some(root.id())];
         assert!(!scope.admitted.contains_key(&old.turn_id()));
@@ -197,7 +223,7 @@ fn durable_fork_restores_history_and_input(redo: bool) {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
         journal.bind_writer(writer.clone()).unwrap();
-        journal.set_draft(None, Some(OLD_DRAFT.into()));
+        journal.set_draft(MakimaId::generate(), None, Some(OLD_DRAFT.into()), None);
         journal.flush().await.unwrap();
         let root = manager
             .create_root(
@@ -283,7 +309,7 @@ fn durable_fork_restores_history_and_input(redo: bool) {
             Some(if redo { REPLACEMENT } else { SECOND })
         );
         assert_eq!(
-            journal.projection().draft(None),
+            journal.projection().draft(None).map(Draft::text),
             reopened.meta.input_draft.as_deref()
         );
         assert_eq!(

@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use makima_lua::{WindowKind, WindowSize};
+use makima_lua::{LuaPort, WalkStatus, WindowKind, WindowSize};
 use makima_match::{
     CompletionMatch, CompletionMatchOptions, compare_completion_matches, completion_match,
 };
@@ -16,14 +16,13 @@ use crate::app::Notice;
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner};
 use crate::components::Overlay;
 use crate::components::coherent_completion::{CoherentCompletion, Publication};
-use crate::components::file_walker::{
-    FileWalker, WALKER_CRASHED_MSG, WalkStatus, normalize_file_query,
-};
+use crate::components::file_walker::{FileWalker, WALKER_CRASHED_MSG, normalize_file_query};
 use crate::components::keybindings::key;
 use crate::components::list_view::{
     ListViewport, SearchLine, indented, match_row, no_matches_line,
 };
 use crate::components::modal::Modal;
+use crate::components::picker::{Picker, PickerList};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u32};
 use crate::repaint::{Cadence, Dirty};
 use crate::text_buffer::TextBuffer;
@@ -67,18 +66,22 @@ struct Session {
     walking: bool,
     /// The matcher owes an answer. Nothing delivers it, so `tick` has to look.
     matching: bool,
+    /// Enter came before the matches of the query it was meant for.
+    enter_waits: bool,
     visible: bool,
 }
 
 pub struct FilePickerModal {
+    worker: LuaPort,
     scrollbar_hit: Option<ScrollbarHit>,
     row_hits: Vec<(Rect, usize)>,
     session: Option<Session>,
 }
 
 impl FilePickerModal {
-    pub fn new() -> Self {
+    pub fn new(worker: LuaPort) -> Self {
         Self {
+            worker,
             scrollbar_hit: None,
             row_hits: Vec::new(),
             session: None,
@@ -88,12 +91,8 @@ impl FilePickerModal {
     pub fn open(&mut self, cwd: &str) {
         self.close();
 
-        let Some(walker) = FileWalker::spawn(cwd) else {
-            return;
-        };
-
         self.session = Some(Session {
-            walker,
+            walker: FileWalker::spawn(&self.worker, cwd),
             publication: CoherentCompletion::default(),
             matches: Vec::new(),
             coarse_match_count: 0,
@@ -108,6 +107,7 @@ impl FilePickerModal {
             started_at: Instant::now(),
             walking: true,
             matching: false,
+            enter_waits: false,
             visible: false,
         });
     }
@@ -137,6 +137,7 @@ impl FilePickerModal {
         let Some(s) = &mut self.session else {
             return false;
         };
+        s.enter_waits = false;
         edit_query(s, |search| search.insert_text(text));
         true
     }
@@ -146,16 +147,14 @@ impl FilePickerModal {
             return FilePickerModalAction::Close;
         };
 
+        s.enter_waits = key.code == KeyCode::Enter && s.publication.pending();
         match key.code {
             KeyCode::Esc => return FilePickerModalAction::Close,
             KeyCode::Enter => {
                 if !s.visible || !s.publication.ready() {
                     return FilePickerModalAction::Consumed;
                 }
-                if let Some(m) = s.matches.get(s.viewport.selected) {
-                    return FilePickerModalAction::Select(m.path.clone());
-                }
-                return FilePickerModalAction::Close;
+                return s.accept();
             }
             KeyCode::Up => move_selection(s, -1),
             KeyCode::Down => move_selection(s, 1),
@@ -178,6 +177,23 @@ impl FilePickerModal {
         FilePickerModalAction::Consumed
     }
 
+    /// Does what an Enter that had to wait was meant to do, once the matches
+    /// it waits for are there. While files still come in, none is no answer.
+    pub fn take_waiting_enter(&mut self) -> FilePickerModalAction {
+        let Some(s) = self
+            .session
+            .as_mut()
+            .filter(|s| s.enter_waits && s.publication.ready())
+        else {
+            return FilePickerModalAction::Consumed;
+        };
+        if s.matches.is_empty() && (s.walking || s.has_unmatched_files()) {
+            return FilePickerModalAction::Consumed;
+        }
+        s.enter_waits = false;
+        s.accept()
+    }
+
     pub fn cadence(&self) -> Cadence {
         let Some(s) = self.session.as_ref() else {
             return Cadence::IDLE;
@@ -189,7 +205,7 @@ impl FilePickerModal {
             // keystroke leaves one last answer in flight, and the list sits on
             // the old query until someone looks.
             Cadence::when(
-                s.publication.needs_repaint(s.matching) && !s.walking,
+                (s.publication.needs_repaint(s.matching) || s.enter_waits) && !s.walking,
                 Cadence::PENDING,
             ),
         ])
@@ -260,6 +276,11 @@ impl FilePickerModal {
         let Some(s) = &mut self.session else {
             return false;
         };
+        s.enter_waits = false;
+        // These rows are about to be replaced.
+        if s.publication.pending() {
+            return false;
+        }
         let content_rows = s.content_rows();
         s.viewport.select(index, s.matches.len(), content_rows)
     }
@@ -399,6 +420,54 @@ impl Overlay for FilePickerModal {
     }
 }
 
+impl PickerList for FilePickerModal {
+    fn hits(&self) -> Vec<HitTarget> {
+        self.hits()
+    }
+
+    fn select(&mut self, index: usize) -> bool {
+        self.select(index)
+    }
+
+    fn click_input(&mut self, pos: Position) -> bool {
+        self.click_input(pos)
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        self.scroll(delta);
+    }
+
+    fn content_len(&self) -> Option<u32> {
+        self.content_len()
+    }
+
+    fn scroll_line(&self) -> u32 {
+        self.scroll_line()
+    }
+
+    fn scroll_to_line(&mut self, line: u32) {
+        self.scroll_to_line(line);
+    }
+}
+
+impl Picker for FilePickerModal {
+    fn list(&self) -> Option<&dyn PickerList> {
+        Some(self)
+    }
+
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
+        Some(self)
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+        self.view(frame, area)
+    }
+
+    fn handle_paste(&mut self, text: &str) -> bool {
+        self.handle_paste(text)
+    }
+}
+
 fn edit_query(s: &mut Session, edit: impl FnOnce(&mut TextBuffer)) {
     let previous = s.search.value();
     edit(&mut s.search);
@@ -475,6 +544,18 @@ fn move_selection(s: &mut Session, delta: isize) {
 }
 
 impl Session {
+    fn accept(&self) -> FilePickerModalAction {
+        self.matches
+            .get(self.viewport.selected)
+            .map_or(FilePickerModalAction::Close, |chosen| {
+                FilePickerModalAction::Select(chosen.path.clone())
+            })
+    }
+
+    fn has_unmatched_files(&self) -> bool {
+        self.walker.nucleo.snapshot().item_count() < self.walker.nucleo.injector().injected_items()
+    }
+
     fn content_rows(&self) -> usize {
         self.matches.len() + usize::from(self.truncated)
     }
@@ -531,6 +612,7 @@ mod tests {
     use super::*;
     use crate::repaint::expect::{OWED, QUIET};
     use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
+    use makima_lua::test_support::EventHandleTestExt;
     use nucleo::{Config, Nucleo, Utf32String};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -659,7 +741,7 @@ mod tests {
     }
 
     fn pending_picker() -> (FilePickerModal, flume::Sender<()>) {
-        let mut picker = FilePickerModal::new();
+        let mut picker = FilePickerModal::new(LuaPort::disconnected_for_test());
         let notify = Arc::new(|| {});
         let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, None, 1);
         let (done_tx, done_rx) = flume::bounded(1);
@@ -679,6 +761,7 @@ mod tests {
             started_at: Instant::now(),
             walking: true,
             matching: false,
+            enter_waits: false,
             visible: false,
         });
         (picker, done_tx)
@@ -914,6 +997,84 @@ mod tests {
         assert_eq!(session.matches[0].path, README_PATH);
         assert_eq!(session.viewport.selected, 0);
         assert_eq!(session.viewport.offset, 0);
+    }
+
+    fn type_query(picker: &mut FilePickerModal, query: &str) {
+        for c in query.chars() {
+            picker.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn enter_before_the_matches(files: &[&str], query: &str) -> FilePickerModal {
+        let (mut picker, done_tx) = pending_picker();
+        for path in files {
+            inject_file(&picker, path);
+        }
+        done_tx.send(()).unwrap();
+        let _ = tick_until(&mut picker, |s| {
+            s.matches.len() == files.len() && !s.walking
+        })
+        .expect(NEVER_CONVERGED);
+        type_query(&mut picker, query);
+        assert!(matches!(
+            picker.handle_key(key(KeyCode::Enter)),
+            FilePickerModalAction::Consumed
+        ));
+        assert!(matches!(
+            picker.take_waiting_enter(),
+            FilePickerModalAction::Consumed
+        ));
+        picker
+    }
+
+    #[test_case(README_QUERY => Some(README_PATH.to_owned()); "takes_the_match")]
+    #[test_case("zqzq"       => None                        ; "closes_without_one")]
+    fn enter_waits_for_the_matches_of_its_query(query: &str) -> Option<String> {
+        let mut picker = enter_before_the_matches(&[MAIN_PATH, README_PATH], query);
+        assert_eq!(picker.cadence(), Cadence::PENDING);
+        let _ = tick_until(&mut picker, |s| {
+            s.publication.ready() && !s.has_unmatched_files()
+        })
+        .expect(NEVER_CONVERGED);
+        match picker.take_waiting_enter() {
+            FilePickerModalAction::Select(path) => Some(path),
+            FilePickerModalAction::Close => None,
+            FilePickerModalAction::Consumed => panic!("the Enter was lost"),
+        }
+    }
+
+    #[test_case(|picker| { picker.handle_key(key(KeyCode::Char('m'))); } ; "another_key")]
+    #[test_case(|picker| { picker.handle_paste("m"); }                  ; "a_paste")]
+    #[test_case(|picker| assert!(!picker.select(0))                     ; "click_on_an_old_row")]
+    fn anything_after_a_waiting_enter_takes_it_back(then: fn(&mut FilePickerModal)) {
+        let mut picker = enter_before_the_matches(&[MAIN_PATH, README_PATH], README_QUERY);
+        then(&mut picker);
+        let _ = tick_until(&mut picker, |s| s.publication.ready()).expect(NEVER_CONVERGED);
+        assert!(matches!(
+            picker.take_waiting_enter(),
+            FilePickerModalAction::Consumed
+        ));
+    }
+
+    #[test]
+    fn a_waiting_enter_outlasts_a_walk_that_has_no_match_yet() {
+        let (mut picker, _done_tx) = pending_picker();
+        inject_file(&picker, MAIN_PATH);
+        let _ = tick_until(&mut picker, |s| s.matches.len() == 1).expect(NEVER_CONVERGED);
+        type_query(&mut picker, README_QUERY);
+        picker.handle_key(key(KeyCode::Enter));
+        let _ = tick_until(&mut picker, |s| s.publication.ready()).expect(NEVER_CONVERGED);
+        assert!(matches!(
+            picker.take_waiting_enter(),
+            FilePickerModalAction::Consumed
+        ));
+
+        inject_file(&picker, README_PATH);
+        let _ = tick_until(&mut picker, |s| !s.matches.is_empty()).expect(NEVER_CONVERGED);
+        assert!(matches!(
+            picker.take_waiting_enter(),
+            FilePickerModalAction::Select(path) if path == README_PATH
+        ));
     }
 
     #[test]
@@ -1155,7 +1316,7 @@ mod tests {
 
     #[test]
     fn handle_paste_returns_false_when_closed() {
-        let mut picker = FilePickerModal::new();
+        let mut picker = FilePickerModal::new(LuaPort::disconnected_for_test());
         assert!(!picker.handle_paste("test"));
     }
 

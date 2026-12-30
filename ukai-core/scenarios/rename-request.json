@@ -1,0 +1,14 @@
+{
+  "about": "the worker asks its client to rename the thread, and gets an answer",
+  "behaviour": ["plugin-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 1, "method": "_makima/ui/action", "params": {"type": "session", "request": {"type": "set_title", "id": "CiM7Wiw1Z99zn1uHHFCRj", "title": "a new name"}}}},
+    {"on": "errand", "expect": {"method": "_ukai/threads/rename", "params": {"machine": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "thread": "CiM7Wiw1Z99zn1uHHFCRj", "title": "a new name"}}, "as": "rename"},
+    {"on": "errand", "answer": "rename", "result": null},
+    {"on": "thread", "expect": {"id": 1, "result": true}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "title", "title": "a new name"}}}},
+    {"see": {"thread": {"title": "a new name"}}}
+  ]
+}

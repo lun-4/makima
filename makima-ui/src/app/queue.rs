@@ -1,100 +1,121 @@
-//! Focused actor pending-message presentation.
+//! What the focused agent has yet to take, and how input reaches an agent.
 
-use crate::theme;
-use makima_agent::SubmissionPresentation;
-use makima_agent::actor::{
-    AgentActorHandle, PendingQueueEntry, SubmissionId, TurnAdmissionOptions, TurnOrigin,
-    TurnProvenance,
-};
-use makima_agent::{
-    AgentId, AgentInput, AgentRef, EffectiveAgentConfig, SubmitOptions, SubmitWhen,
-};
-use makima_commands::{COMPACT_COMMAND_NAME, SlashClass, classify_input};
-use std::borrow::Cow;
 use std::sync::Arc;
 
+use crossterm::event::{KeyCode, KeyEvent};
+use makima_agent::{AgentId, ImageSource};
+use makima_commands::{SlashClass, classify_input};
+use makima_lua::{
+    AgentLifecycle, FIELD_IN_USE, InputState, QueueEntry as PendingEntry, QueueEntryId,
+    QueueEntryKind, RAN_ALREADY, SessionClient, TurnStatus,
+};
+use serde_json::json;
+
+use super::outbox::Outbox;
 use super::{Action, App, Notice, Status, shell};
 
-use crate::agent::shared_queue::{QueueSender, visible_pending};
+use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::input::Submission;
 use crate::components::queue_panel::QueueEntry;
+use crate::theme;
 
 #[cfg(test)]
 mod test_support;
 
-pub(crate) use crate::agent::shared_queue::QueuedMessage;
-
-pub(crate) const RESTORE_IN_PROGRESS: &str = "Session restore is in progress";
 pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
     "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
+const ONLY_CD: &str = "Only /cd can change the working directory";
 pub(crate) const CLOSED_AGENT_ERR: &str = "This agent is no longer accepting messages";
-pub(crate) const REMOVAL_REFUSED: &str = "Too late to delete: the agent has already started on it";
+
+pub(crate) struct QueuedMessage {
+    pub(crate) text: String,
+    pub(crate) images: Vec<ImageSource>,
+}
 
 pub(crate) enum SubmitOutcome {
-    Started(Vec<Action>),
+    Started,
     Queued,
     Rejected(String),
 }
 
+/// What the user wants with an entry that waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Delete,
+    /// Back into the input box.
+    Edit,
+}
+
+/// What {key} does with the focused entry.
+pub(super) fn removal_of(key: KeyEvent) -> Option<Removal> {
+    match key.code {
+        KeyCode::Enter => Some(Removal::Delete),
+        KeyCode::Char('e') if key.modifiers.is_empty() => Some(Removal::Edit),
+        _ => None,
+    }
+}
+
+/// Whom input goes to.
 #[derive(Default)]
 pub(crate) struct MessageQueue {
-    shared: Option<QueueSender>,
-    target: Option<AgentActorHandle>,
+    session: Option<SessionClient>,
+    /// The way of what the user sends. `None` without a session.
+    pub(super) outbox: Option<Outbox>,
+    root: Option<AgentId>,
     target_id: Option<AgentId>,
     child_selected: bool,
-    focused: Option<PendingIdentity>,
+    focused: Option<QueueEntryId>,
     cancelled_through: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PendingIdentity {
-    Message(SubmissionId),
-    Compact(u64),
+/// The pending work a queue panel shows, in the order it runs.
+fn visible(state: &InputState) -> impl Iterator<Item = &PendingEntry> {
+    state.queue.iter().filter(|entry| entry.is_listed())
 }
 
-fn pending_identity(entry: &PendingQueueEntry) -> PendingIdentity {
-    match entry {
-        PendingQueueEntry::Message(entry) => PendingIdentity::Message(entry.id),
-        PendingQueueEntry::Compact { operation_id, .. } => PendingIdentity::Compact(*operation_id),
+fn panel_entry(entry: &PendingEntry, held: bool) -> QueueEntry {
+    let foreground = theme::current().foreground;
+    QueueEntry {
+        text: entry.label().into_owned(),
+        color: match &entry.kind {
+            QueueEntryKind::Message { .. } => foreground,
+            QueueEntryKind::Compact { .. } => theme::current().queue.fg.unwrap_or(foreground),
+        },
+        waits: entry.waits(held).map(Into::into),
     }
 }
 
-fn panel_entry(entry: PendingQueueEntry) -> QueueEntry<'static> {
-    match entry {
-        PendingQueueEntry::Message(entry) => QueueEntry {
-            text: Cow::Owned(entry.text),
-            color: theme::current().foreground,
-        },
-        PendingQueueEntry::Compact { instructions, .. } => QueueEntry {
-            text: instructions.map_or(Cow::Borrowed(COMPACT_COMMAND_NAME), |extra| {
-                Cow::Owned(format!("{COMPACT_COMMAND_NAME} {extra}"))
-            }),
-            color: theme::current()
-                .queue
-                .fg
-                .unwrap_or(theme::current().foreground),
-        },
-    }
+pub(crate) fn takes_input_now(input: &InputState) -> bool {
+    input.status == TurnStatus::Idle && input.queue.is_empty() && !input.held
 }
 
 impl MessageQueue {
-    pub(crate) fn select(
-        &mut self,
-        id: Option<AgentId>,
-        child: bool,
-        actor: Option<AgentActorHandle>,
-    ) {
+    pub(crate) fn select(&mut self, id: Option<AgentId>, child: bool) {
         if self.target_id != id || self.child_selected != child {
             self.unfocus();
         }
         self.target_id = id;
         self.child_selected = child;
-        self.target = actor;
     }
 
-    pub(crate) fn set_shared(&mut self, shared: QueueSender) {
-        self.shared = Some(shared);
+    pub(crate) fn set_session(&mut self, session: SessionClient, outbox: Outbox, root: AgentId) {
+        self.outbox = Some(outbox);
+        self.session = Some(session);
+        self.root = Some(root);
+    }
+
+    pub(crate) fn root(&self) -> Option<AgentId> {
+        self.root
+    }
+
+    pub(crate) fn session(&self) -> Option<&SessionClient> {
+        self.session.as_ref()
+    }
+
+    /// How {agent} stands towards new input.
+    pub(crate) fn input(&self, agent: AgentId) -> Option<Arc<InputState>> {
+        self.outbox.as_ref()?.input(agent)
     }
 
     pub(crate) fn fence_cancelled_presentations(&mut self, run_id: u64) {
@@ -112,39 +133,26 @@ impl MessageQueue {
                 .is_some_and(|allocated| run_id <= allocated)
     }
 
-    pub(crate) fn reserve_run_id(&self, displayed_run_id: u64) -> u64 {
-        self.shared.as_ref().map_or(displayed_run_id + 1, |shared| {
-            shared.reserve_run_id(displayed_run_id)
-        })
-    }
-
+    /// The last presentation the root gave out.
     pub(crate) fn current_run_id(&self) -> Option<u64> {
-        self.shared.as_ref().map(QueueSender::current_run_id)
+        Some(self.input(self.root?)?.presentation)
     }
 
-    pub(crate) fn set_run_id(&self, run_id: u64) {
-        if let Some(shared) = &self.shared {
-            shared.set_run_id(run_id);
-        }
+    fn target(&self) -> Option<Arc<InputState>> {
+        self.input(self.target_id?)
     }
 
-    fn entries(&self) -> Vec<PendingQueueEntry> {
-        self.target.as_ref().map_or(Vec::new(), visible_pending)
+    fn entry_at(&self, index: usize) -> Option<QueueEntryId> {
+        visible(&*self.target()?).nth(index).map(|entry| entry.id)
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.entries().len()
+        self.target().map_or(0, |state| visible(&state).count())
     }
 
-    /// Returns `false` when the actor refused to give the entry up.
-    #[must_use]
-    fn remove(&self, entry: PendingIdentity) -> bool {
-        self.target.as_ref().is_none_or(|actor| match entry {
-            PendingIdentity::Message(id) => actor.remove_submission(id).is_some(),
-            PendingIdentity::Compact(operation_id) => {
-                actor.remove_pending_compact(operation_id).is_some()
-            }
-        })
+    /// Whether the focused entry went in, so that no key can reach it any more.
+    pub(crate) fn lost_focus(&self) -> bool {
+        self.focused.is_some() && self.focus().is_none()
     }
 
     pub(crate) fn unfocus_root(&mut self) {
@@ -153,15 +161,9 @@ impl MessageQueue {
         }
     }
 
-    pub(crate) fn root_config(&self) -> Option<Arc<EffectiveAgentConfig>> {
-        self.shared.as_ref()?.effective_config()
-    }
-
     pub(crate) fn focus(&self) -> Option<usize> {
-        let identity = self.focused?;
-        self.entries()
-            .iter()
-            .position(|entry| pending_identity(entry) == identity)
+        let focused = self.focused?;
+        visible(&*self.target()?).position(|entry| entry.id == focused)
     }
 
     pub(crate) fn set_focus(&mut self) {
@@ -186,87 +188,78 @@ impl MessageQueue {
         }
     }
 
-    /// Removes the focused entry and moves focus to whatever now sits in its
-    /// row, so repeated removals walk down the list. Returns `false` when the
-    /// removal was refused.
-    #[must_use]
-    pub(crate) fn remove_focused(&mut self) -> bool {
-        let (Some(index), Some(entry)) = (self.focus(), self.focused) else {
-            return true;
-        };
-        let removed = self.remove(entry);
-        self.unfocus();
-        let len = self.len();
-        if len > 0 {
-            self.set_focus_at(index.min(len - 1));
-        }
-        removed
-    }
-
-    /// Returns `false` when the removal was refused.
-    #[must_use]
-    pub(crate) fn pop_newest(&self) -> bool {
-        self.entries()
-            .last()
-            .is_none_or(|entry| self.remove(pending_identity(entry)))
-    }
-
-    pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {
-        self.entries().into_iter().map(panel_entry).collect()
+    pub(crate) fn panel_entries(&self) -> Vec<QueueEntry> {
+        self.target().map_or_else(Vec::new, |state| {
+            visible(&state)
+                .map(|entry| panel_entry(entry, state.held))
+                .collect()
+        })
     }
 
     pub(crate) fn set_focus_at(&mut self, index: usize) {
-        if let Some(identity) = self.entries().get(index).map(pending_identity) {
-            self.focused = Some(identity);
+        if let Some(entry) = self.entry_at(index) {
+            self.focused = Some(entry);
         }
     }
 }
 
 impl App {
-    pub(super) fn pop_queue(&mut self) {
-        let removed = self.queue.pop_newest();
-        self.notify_removal(removed);
-    }
-
-    pub(super) fn remove_focused_queue_entry(&mut self) {
-        let removed = self.queue.remove_focused();
-        self.notify_removal(removed);
-    }
-
-    fn notify_removal(&mut self, removed: bool) {
-        if !removed {
-            self.notify(Notice::warn(REMOVAL_REFUSED));
+    /// Removes the focused entry. To delete, focus moves to whatever now sits
+    /// in its row, so repeated removals walk down the list.
+    pub(crate) fn remove_focused_queued(&mut self, removal: Removal) {
+        let Some(index) = self.queue.focus() else {
+            if self.queue.lost_focus() {
+                self.queue.unfocus();
+                self.notify(Notice::info(RAN_ALREADY));
+            }
+            return;
+        };
+        if removal == Removal::Edit && !self.input_box.is_empty() {
+            return self.notify(Notice::warn(FIELD_IN_USE));
+        }
+        self.remove_queued(index, removal);
+        self.queue.unfocus();
+        let len = self.queue.len();
+        if removal == Removal::Delete && len > 0 {
+            self.queue.set_focus_at(index.min(len - 1));
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
-        self.submit_prompt_to(self.selected_agent_id(), msg)
+    pub(crate) fn pop_newest_queued(&mut self) {
+        if let Some(index) = self.queue.len().checked_sub(1) {
+            self.remove_queued(index, Removal::Delete);
+        }
+    }
+
+    fn remove_queued(&mut self, index: usize, removal: Removal) {
+        let entry = self.queue.target_id.zip(self.queue.entry_at(index));
+        let Some((agent, entry)) = entry else {
+            return;
+        };
+        self.take_out(agent, &json!(entry).to_string(), removal == Removal::Edit);
     }
 
     /// Submits raw keyboard input to `agent` after reference expansion. The
     /// caller handles slash commands, `exit`, and shell prefixes.
     fn submit_prompt_to(&mut self, agent: Option<AgentId>, msg: QueuedMessage) -> SubmitOutcome {
-        if self.restore_in_progress {
-            return SubmitOutcome::Rejected(RESTORE_IN_PROGRESS.into());
-        }
-        if self.replacement_pending {
-            return SubmitOutcome::Rejected(REPLACEMENT_IN_PROGRESS.into());
+        if let Some(reason) = self.refusal() {
+            return SubmitOutcome::Rejected(reason.into());
         }
         if msg.text.trim().is_empty() && msg.images.is_empty() {
             return SubmitOutcome::Rejected(EMPTY_PROMPT_ERR.into());
         }
-        // Expand `@prefix:value` tokens once, here, via the registered Lua
-        // expanders. A rejected expander flashes and aborts the run. The
-        // expanded text is stored so `build_agent_input` reuses it without
-        // re-expanding.
-        let expanded = match self.lua_event_handle.expand_references(&msg.text) {
-            Ok(text) => text,
-            Err(e) => return SubmitOutcome::Rejected(e),
+        let Some(agent) = agent
+            .filter(|agent| self.chat_key(*agent).is_none() || !self.agent_closed(*agent))
+            .filter(|agent| self.queue.input(*agent).is_some())
+        else {
+            return SubmitOutcome::Rejected(CLOSED_AGENT_ERR.into());
         };
-        let mut msg = msg;
-        msg.text = expanded;
-        self.submit_to_actor(agent, msg)
+        let QueuedMessage { text, images } = msg;
+        match self.send(agent, Submission { text, images }, true) {
+            Ok(true) => SubmitOutcome::Started,
+            Ok(false) => SubmitOutcome::Queued,
+            Err(error) => SubmitOutcome::Rejected(error),
+        }
     }
 
     /// Sends `sub`, which is no slash command, to `agent` and clears it from
@@ -277,12 +270,7 @@ impl App {
         sub: Submission,
     ) -> Result<Vec<Action>, String> {
         if let Some(prefix) = shell::parse_shell_prefix(&sub.text) {
-            return Ok(vec![Action::ShellCommand {
-                agent,
-                submission: sub,
-                command: prefix.command,
-                visible: prefix.visible,
-            }]);
+            return self.send_shell_command(agent, sub, &prefix.command);
         }
         let text = match classify_input(&sub.text) {
             SlashClass::EscapedLiteral(literal) => literal,
@@ -292,134 +280,48 @@ impl App {
             text: text.to_owned(),
             images: sub.images.clone(),
         };
-        let actions = match self.submit_prompt_to(agent, msg) {
-            SubmitOutcome::Started(actions) => actions,
-            SubmitOutcome::Queued => vec![],
-            SubmitOutcome::Rejected(error) => return Err(error),
-        };
+        if let SubmitOutcome::Rejected(error) = self.submit_prompt_to(agent, msg) {
+            return Err(error);
+        }
         self.accept_submission_in(agent.and_then(|agent| self.chat_key(agent)), &sub);
-        Ok(actions)
+        self.follow_outbox();
+        Ok(vec![])
     }
 
-    fn submit_to_actor(&mut self, agent: Option<AgentId>, msg: QueuedMessage) -> SubmitOutcome {
-        let Some(target) = agent
-            .filter(|agent| self.chat_key(*agent).is_none() || !self.agent_closed(*agent))
-            .and_then(|agent| self.input_target(agent))
-        else {
-            return SubmitOutcome::Rejected(CLOSED_AGENT_ERR.into());
+    /// The images stay for the next message.
+    fn send_shell_command(
+        &mut self,
+        agent: Option<AgentId>,
+        sub: Submission,
+        command: &str,
+    ) -> Result<Vec<Action>, String> {
+        let is_live = |agent: &AgentId| {
+            let input = self.queue.input(*agent);
+            input.is_some_and(|input| input.lifecycle == AgentLifecycle::Live)
         };
-        let input = self.build_agent_input(&msg);
-        match self.admit_user_turn(&target, input, Some(msg.text)) {
-            Ok(true) => SubmitOutcome::Started(Vec::new()),
-            Ok(false) => SubmitOutcome::Queued,
-            Err(error) => SubmitOutcome::Rejected(error),
-        }
-    }
-
-    /// Admits a user turn to `target` and reports whether it started a root
-    /// run. Typed input (`display`) is submitted so it can fold into an active
-    /// turn, and a starting one is drawn at once; command turns are admitted
-    /// as their own turn and drawn on consumption. A starting root turn is
-    /// admitted under the presentation reserved here, so the app records the
-    /// id the actor stamps.
-    pub(super) fn admit_user_turn(
-        &mut self,
-        target: &AgentRef,
-        input: AgentInput,
-        display: Option<String>,
-    ) -> Result<bool, String> {
-        let actor = target
-            .validate_live()
-            .and_then(|()| target.actor())
-            .map_err(|error| error.to_string())?;
-        self.admit_user_turn_on(target, actor, input, display)
-    }
-
-    pub(super) fn admit_user_turn_on(
-        &mut self,
-        target: &AgentRef,
-        actor: AgentActorHandle,
-        input: AgentInput,
-        display: Option<String>,
-    ) -> Result<bool, String> {
-        if self.restore_in_progress {
-            return Err(RESTORE_IN_PROGRESS.into());
-        }
-        if self.replacement_pending {
-            return Err(REPLACEMENT_IN_PROGRESS.into());
-        }
-        let root = self.chats[0].agent_id == Some(target.id());
-        // A prompt behind a pending `/compact` waits for it like any queued
-        // input, so the compaction keeps the displayed presentation. So does one
-        // behind a turn that is about to start, whose prompt is drawn first.
-        let starting = root
-            && self.status != Status::Streaming
-            && !actor.input_held()
-            && !actor.compaction_pending()
-            && actor.pending_queue().is_empty();
-        let reserved = starting.then(|| actor.reserve_presentation(self.run_id));
-        let images = input.images.clone();
-        let options = TurnAdmissionOptions {
-            when: if display.is_some() {
-                SubmitWhen::Join
-            } else {
-                SubmitWhen::Queue
-            },
-            provenance: TurnProvenance {
-                origin: TurnOrigin::User,
-                ..Default::default()
-            },
-            presentation: SubmissionPresentation {
-                id: reserved,
-                already_displayed: starting && display.is_some(),
-            },
-            ..Default::default()
+        let Some(target) = agent.filter(is_live) else {
+            let Some(agent) = agent else {
+                return Err(CLOSED_TARGET_ERR.into());
+            };
+            self.notify_not_sent(agent, CLOSED_AGENT_ERR);
+            return Ok(vec![]);
         };
-        let (_, presentation) = target
-            .submit(
-                input,
-                SubmitOptions {
-                    admission: options,
-                    ..Default::default()
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        if reserved.is_some() {
-            self.record_run_start(presentation);
-            if let Some(text) = display {
-                self.main_chat().show_user_message(text, images);
-            }
+        if command == "cd" || command.starts_with("cd ") {
+            self.notify(Notice::warn(ONLY_CD));
         }
-        Ok(starting)
-    }
-
-    pub(crate) fn start_mailbox_run(
-        &mut self,
-        preamble: Vec<makima_providers::Message>,
-    ) -> Vec<Action> {
-        let mut input = self.build_agent_input(&QueuedMessage {
-            text: String::new(),
-            images: Vec::new(),
-        });
-        input.preamble = preamble;
-        self.start_run(input, String::new())
-    }
-
-    /// The one place a fresh run starts: every path that emits
-    /// `Action::SendMessage` must go through here so `run_id` bumps exactly
-    /// once per run.
-    pub(super) fn start_run(&mut self, input: AgentInput, display: String) -> Vec<Action> {
-        self.record_run_start(self.queue.reserve_run_id(self.run_id));
-        if !display.is_empty() || !input.images.is_empty() {
-            self.main_chat()
-                .show_user_message(display, input.images.clone());
+        let chat = self.chat_key(target);
+        self.accept_submission_in(chat, &sub);
+        if let Err(error) = self.send(target, sub.clone(), false) {
+            self.give_back_to(chat, sub.text, sub.images, &error);
         }
-        vec![Action::SendMessage(Box::new(input))]
+        self.follow_outbox();
+        self.keep_draft_of(chat);
+        Ok(vec![])
     }
 
+    /// The one place a run starts, whoever started it.
     pub(super) fn record_run_start(&mut self, run_id: u64) {
         self.run_id = run_id;
-        self.queue.set_run_id(run_id);
         self.clear_exit_request();
         self.stamped_subagent_outcomes.clear();
         self.status = Status::Streaming;

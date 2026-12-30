@@ -8,5 +8,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# `/rc`, which gives a session to the daemon of ukai.
+ukai = []
+
 [dependencies]
 include_dir = { workspace = true }

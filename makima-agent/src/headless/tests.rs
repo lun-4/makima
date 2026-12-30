@@ -1,7 +1,8 @@
 use super::*;
 use crate::SubmitWhen;
 use crate::TurnAdmissionOptions;
-use crate::actor::{ActorCheckpoint, CompactionStatus};
+use crate::actor::TurnOrigin;
+use crate::actor::{ActorCheckpoint, ActorStatus, CompactionStatus};
 use crate::actor::{ActorEvent, ConfigChange, ConfigPatch};
 use crate::agent::CANCEL_MARKER;
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
@@ -12,6 +13,7 @@ use crate::mcp::{McpCommand, test_support::gated_session};
 use crate::prompt::{PromptId, Slot, SlotEntry};
 use crate::session::coordinator::tests::bind_initializing_actor;
 use crate::session::coordinator::{SessionCoordinatorParams, builtin_option_definitions};
+use crate::session::{SessionEvent, SessionSubscription};
 use crate::test_util::{GateStore, HANG_GUARD, MockBackend};
 use crate::tools::QUESTION_TOOL_NAME;
 use crate::tools::offload::{OffloadBackend, OffloadError};
@@ -565,6 +567,21 @@ async fn bounded<F: Future>(future: F) -> F::Output {
     .await
 }
 
+/// What the session has sent so far and nobody has read.
+fn sent(events: &Arc<SessionEventPump>) -> impl Iterator<Item = Envelope> {
+    let subscription = events.subscribe();
+    std::iter::from_fn(move || subscription.try_next()).map(|SessionEvent::Agent(event)| event)
+}
+
+async fn until_model_switched(events: &SessionSubscription) {
+    loop {
+        let SessionEvent::Agent(event) = bounded(events.next()).await.unwrap();
+        if matches!(event.event, AgentEvent::ModelSwitched { .. }) {
+            return;
+        }
+    }
+}
+
 async fn bounded_terminal<F: Future>(
     future: F,
     phase: &str,
@@ -929,7 +946,7 @@ fn admitted_prompt_inputs_survive_cwd_change() {
         let (mut backend, config, _events, requests) = tui_backend(profile, options);
         let template = backend.template(&config);
         assert_eq!(template.cwd, Path::new(ADMITTED_CWD));
-        assert_eq!(template.question_mode, QuestionMode::Tui);
+        assert_eq!(template.question_mode, QuestionMode::Elicitation);
         assert_eq!(template.tool_output_lines, lines);
         assert!(template.interactive_reauth);
         assert!(backend.hold_input_after_failure());
@@ -997,10 +1014,8 @@ fn session_mcp_lifecycle(shared: bool) {
             None,
         );
         let ticket = bounded(handle.input_tx.admit(first_input())).await.unwrap();
-        while !matches!(
-            bounded(handle.event_rx.recv_async()).await.unwrap().event,
-            AgentEvent::ModelSwitched { .. }
-        ) {}
+        let events = handle.events.subscribe();
+        until_model_switched(&events).await;
         assert!(requests.is_empty());
         publish();
         assert!(matches!(
@@ -1014,14 +1029,14 @@ fn session_mcp_lifecycle(shared: bool) {
             request.messages.last().unwrap().user_text(),
             Some(FIRST_MESSAGE)
         );
-        let notice = handle
-            .event_rx
-            .drain()
-            .find_map(|envelope| match envelope.event {
-                AgentEvent::QueueItemConsumed {
-                    mcp_startup_notice, ..
-                } => Some(mcp_startup_notice),
-                _ => None,
+        let notice =
+            std::iter::from_fn(|| events.try_next()).find_map(|SessionEvent::Agent(envelope)| {
+                match envelope.event {
+                    AgentEvent::QueueItemConsumed {
+                        mcp_startup_notice, ..
+                    } => Some(mcp_startup_notice),
+                    _ => None,
+                }
             });
         assert_eq!(notice, Some(None));
         let InteractiveHandle { input_tx, task, .. } = handle;
@@ -1053,10 +1068,7 @@ fn owned_session_stops_waiting_for_mcp(close: bool) {
             None,
         );
         let ticket = bounded(handle.input_tx.admit(first_input())).await.unwrap();
-        while !matches!(
-            bounded(handle.event_rx.recv_async()).await.unwrap().event,
-            AgentEvent::ModelSwitched { .. }
-        ) {}
+        until_model_switched(&handle.events.subscribe()).await;
         if !close {
             let joined = bounded(
                 handle
@@ -1121,12 +1133,8 @@ fn a_prompt_cancelled_while_mcp_servers_connect_can_be_sent_again() {
             None,
         );
         let actor = resident_root(&handle).await;
-        let waiting = || async {
-            while !matches!(
-                bounded(handle.event_rx.recv_async()).await.unwrap().event,
-                AgentEvent::ModelSwitched { .. }
-            ) {}
-        };
+        let events = handle.events.subscribe();
+        let waiting = || until_model_switched(&events);
         let cancelled = |ticket: TurnTicket| {
             let handle = &handle;
             async move {
@@ -2341,10 +2349,7 @@ fn terminal_waits_for_checkpoint_then_forwards() {
         }));
         assert_eq!(journal.histories[&root.id()].messages, saved.messages);
         assert!(
-            !handle
-                .event_rx
-                .try_iter()
-                .any(|event| matches!(event.event, AgentEvent::TurnOutcome(_)))
+            !sent(&handle.events).any(|event| matches!(event.event, AgentEvent::TurnOutcome(_)))
         );
         release.send_async(()).await.unwrap();
         assert!(matches!(
@@ -2352,7 +2357,7 @@ fn terminal_waits_for_checkpoint_then_forwards() {
             TurnOutcome::Completed { .. }
         ));
         let mut terminals = 0;
-        while let Ok(event) = handle.event_rx.try_recv() {
+        for event in sent(&handle.events) {
             if let AgentEvent::TurnOutcome(outcome) = event.event {
                 assert_eq!(outcome.agent_id(), root.id());
                 terminals += 1;
@@ -2493,7 +2498,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
         if let Some(shutdown) = &mut shutdown {
             assert!(future::poll_once(shutdown).await.is_none());
         }
-        assert!(!handle.event_rx.try_iter().any(|event| {
+        assert!(!sent(&handle.events).any(|event| {
             matches!(event.event, AgentEvent::TurnOutcome(outcome)
                 if outcome.turn_id() == ticket.turn_id())
         }));
@@ -2529,9 +2534,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
                     .contains(SAVE_ERROR)
             );
         }
-        let terminals: Vec<_> = handle
-            .event_rx
-            .try_iter()
+        let terminals: Vec<_> = sent(&handle.events)
             .filter_map(|event| match event.event {
                 AgentEvent::TurnOutcome(outcome) if outcome.turn_id() == ticket.turn_id() => {
                     Some(outcome)
@@ -2665,9 +2668,7 @@ fn checkpoint_failure_fails_the_turn_with_its_usage(hang: bool, expected: &str) 
                 if failure.user_message.contains(expected) && *num_turns > 0),
             "{settled:?}"
         );
-        let terminals: Vec<_> = handle
-            .event_rx
-            .try_iter()
+        let terminals: Vec<_> = sent(&handle.events)
             .filter(|envelope| {
                 matches!(
                     envelope.event,
@@ -3632,7 +3633,7 @@ fn a_turn_continued_after_a_restart_shows_no_empty_message() {
         let (handle, _) = reopen_on(&storage, crashed, scripted_registry(), recorder, true).await;
         let root = bounded(handle.initialized_root()).await.unwrap();
         bounded(root.turn_ticket(turn.turn_id()).unwrap().wait()).await;
-        let shown = handle.event_rx.drain().any(|envelope| {
+        let shown = sent(&handle.events).any(|envelope| {
             matches!(
                 envelope.event,
                 AgentEvent::QueueItemConsumed {
@@ -4469,6 +4470,80 @@ fn a_message_reaches_the_next_request_of_the_turn_of_a_child_report() {
     });
 }
 
+/// A stop of the whole session keeps what the user said to the turn it ends, and
+/// nobody goes on before the user writes again.
+#[test_case(TurnOrigin::Internal; "turn_of_a_report")]
+#[test_case(TurnOrigin::User; "turn_of_a_user")]
+#[test_case(TurnOrigin::Plugin; "follow_up_of_a_plugin")]
+fn a_stop_keeps_the_message_that_joined_the_turn(started_by: TurnOrigin) {
+    const REPORT: &str = "report of the subagent";
+    const FOLLOW_UP: &str = "follow-up of a plugin";
+    const MESSAGE: &str = "typed before the stop";
+    smol::block_on(async {
+        let (streaming_tx, streaming) = flume::unbounded();
+        let (_release_stream, stream_released) = flume::unbounded();
+        let (sent_tx, requests) = flume::unbounded();
+        let provider = Arc::new(RefusingProvider {
+            streaming: streaming_tx,
+            release: stream_released,
+            sent: sent_tx,
+            calls: AtomicUsize::new(0),
+        });
+        let refusing: Arc<dyn Provider> = Arc::clone(&provider) as Arc<dyn Provider>;
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move {
+                    Ok(PreparedProvider {
+                        model,
+                        provider: refusing,
+                    })
+                })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        match started_by {
+            TurnOrigin::Internal => actor.receive_report(REPORT).unwrap(),
+            TurnOrigin::Plugin => {
+                provider.calls.store(1, Ordering::SeqCst);
+                let first = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+                bounded(first.wait()).await;
+                bounded(actor.runtime_barrier()).await.unwrap();
+                requests.recv().unwrap();
+                provider.calls.store(0, Ordering::SeqCst);
+                actor.follow_up(FOLLOW_UP).unwrap();
+            }
+            _ => {
+                bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            }
+        }
+        bounded(streaming.recv_async()).await.unwrap();
+        let input = AgentInput::new(MESSAGE.into(), Vec::new());
+        let turn = bounded(handle.input_tx.admit(input)).await.unwrap();
+        assert_eq!(turn.turn_id(), actor.latest_ticket().unwrap().turn_id());
+
+        handle.manager.stop_turns();
+
+        assert!(matches!(
+            bounded(turn.wait()).await,
+            TurnOutcome::Cancelled { .. }
+        ));
+        assert!(
+            bounded(actor.runtime_barrier())
+                .await
+                .unwrap()
+                .is_quiescent()
+        );
+        assert_eq!(kept(&actor.committed_history(), &[MESSAGE]), [MESSAGE]);
+        assert!(requests.is_empty(), "nobody goes on");
+        bounded(handle.task.cancel()).await;
+    });
+}
+
 /// The main agent finishes while its subagents work, also in the turn of a
 /// report that a message joined.
 #[test]
@@ -4537,6 +4612,83 @@ fn a_joined_report_turn_of_the_main_agent_does_not_wait_for_running_subagents() 
     });
 }
 
+/// The model never saw it, so its sender has it again. A stop keeps it for the
+/// next time that somebody writes.
+#[test_case(false; "cancel")]
+#[test_case(true; "stop")]
+fn a_message_that_waits_for_a_free_place_is_not_lost(stop: bool) {
+    const WORK: &str = "work that goes on";
+    smol::block_on(async {
+        let (provider, sent) = recording();
+        let session_id = MakimaId::generate();
+        let coordinator = coordinator(session_id, checkpoint());
+        let binding = coordinator_binding(coordinator.clone(), Arc::clone(&provider));
+        let mut params = interactive_params(session_id, Vec::new());
+        params.config.max_concurrent_agent_turns = 1;
+        let handle = spawn_interactive_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+            Some(binding),
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        let config = actor.effective_config().unwrap().as_ref().clone();
+        let (working_tx, working) = flume::unbounded();
+        let child = bounded(handle.manager.spawn_child_trusted_with_config(
+            &root,
+            config,
+            Default::default(),
+            Vec::new(),
+            None,
+            |_| {
+                let backend = MockBackend::STRICT.with_turn(move |_, _, _, _| {
+                    working_tx.send(()).unwrap();
+                    Box::pin(future::pending::<BackendResult>())
+                });
+                Ok::<_, String>(Box::new(backend) as Box<dyn ActorBackend>)
+            },
+        ))
+        .await
+        .unwrap();
+        let work = AgentInput::new(WORK.into(), Vec::new());
+        let child = child.actor().unwrap();
+        child
+            .submit(work, None, WORK.into(), Default::default())
+            .unwrap();
+        bounded(working.recv_async()).await.unwrap();
+
+        let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        let message = actor.pending_submissions()[0].id;
+        bounded(async {
+            while !matches!(actor.status(), ActorStatus::Running(_)) {
+                smol::future::yield_now().await;
+            }
+        })
+        .await;
+        if stop {
+            handle.manager.stop_turns();
+        } else {
+            handle.manager.local_cancel(root.id(), 0).unwrap();
+            assert!(matches!(
+                bounded(turn.wait()).await,
+                TurnOutcome::Cancelled { .. }
+            ));
+        }
+        bounded(actor.runtime_barrier()).await.unwrap();
+        assert_eq!(turn.has_dropped(message), !stop);
+        let view = handle.manager.journal().snapshot().fold().unwrap();
+        let scope = &view.scopes[&Some(root.id())];
+        assert_eq!(scope.turn_inputs.contains_key(&turn.turn_id()), stop);
+        assert_eq!(scope.input_held, stop);
+        assert!(sent.is_empty());
+        bounded(handle.task.cancel()).await;
+        coordinator.close().await.unwrap();
+    });
+}
+
 /// Refuses the first request once released, then answers plainly.
 struct RefusingProvider {
     streaming: flume::Sender<()>,
@@ -4583,7 +4735,7 @@ fn a_message_that_waits_when_the_provider_fails_reaches_the_next_request(report:
     smol::block_on(async {
         let (streaming_tx, streaming) = flume::unbounded();
         let (release_stream, stream_released) = flume::unbounded();
-        let (sent_tx, sent) = flume::unbounded();
+        let (sent_tx, requests) = flume::unbounded();
         let provider: Arc<dyn Provider> = Arc::new(RefusingProvider {
             streaming: streaming_tx,
             release: stream_released,
@@ -4620,9 +4772,7 @@ fn a_message_that_waits_when_the_provider_fails_reaches_the_next_request(report:
 
         assert_eq!(kept(&actor.committed_history(), &[MESSAGE]), [MESSAGE]);
         assert!(actor.pending_submissions().is_empty());
-        let shown: Vec<_> = handle
-            .event_rx
-            .try_iter()
+        let shown: Vec<_> = sent(&handle.events)
             .filter_map(|envelope| match envelope.event {
                 AgentEvent::QueueItemConsumed {
                     text,
@@ -4637,7 +4787,7 @@ fn a_message_that_waits_when_the_provider_fails_reaches_the_next_request(report:
 
         let next = AgentInput::new(NEXT_PROMPT.into(), Vec::new());
         let next = bounded(handle.input_tx.admit(next)).await.unwrap();
-        let request = bounded(sent.recv_async()).await.unwrap();
+        let request = bounded(requests.recv_async()).await.unwrap();
         assert_eq!(
             kept(&request, &[MESSAGE, NEXT_PROMPT]),
             [MESSAGE, NEXT_PROMPT]
@@ -4689,9 +4839,7 @@ fn a_joined_turn_ends_once_however_a_cancel_races_its_start() {
             bounded(turn.wait()).await;
             bounded(handle.manager.wait_settled()).await;
 
-            let ends = handle
-                .event_rx
-                .try_iter()
+            let ends = sent(&handle.events)
                 .filter(|envelope| {
                     matches!(&envelope.event, AgentEvent::TurnOutcome(outcome)
                         if outcome.turn_id() == turn.turn_id())
@@ -4868,7 +5016,7 @@ fn compaction_spend_is_reported_once(command: bool) {
             );
         }
         bounded(actor.runtime_barrier()).await.unwrap();
-        assert!(handle.event_rx.try_iter().any(|envelope| matches!(
+        assert!(sent(&handle.events).any(|envelope| matches!(
             envelope.event,
             AgentEvent::CompactionDone {
                 cost: Some(COMPACTION_COST),
@@ -4945,7 +5093,7 @@ fn binding_precedes_first_admission(restored: bool) {
         assert!(received.is_empty());
         let InteractiveHandle {
             input_tx,
-            event_rx,
+            events,
             manager,
             task,
             ..
@@ -4961,8 +5109,7 @@ fn binding_precedes_first_admission(restored: bool) {
         assert_eq!(received.len(), 1);
         drop(input_tx);
         bounded(task).await;
-        let inputs = event_rx
-            .try_iter()
+        let inputs = sent(&events)
             .filter_map(|envelope| match envelope.event {
                 AgentEvent::QueueItemConsumed { text, .. } => Some(text),
                 _ => None,
@@ -5002,7 +5149,7 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
     let InteractiveHandle {
         manager,
         input_tx,
-        event_rx,
+        events,
         task,
         offload_cleanup,
         ..
@@ -5058,7 +5205,8 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
         ProviderExit::Success => {
             release.send(()).unwrap();
             let mut input_tx = Some(input_tx);
-            while let Ok(event) = event_rx.recv() {
+            let events = events.subscribe();
+            while let Some(SessionEvent::Agent(event)) = smol::block_on(events.next()) {
                 match event.event {
                     AgentEvent::TurnOutcome(_) => drop(input_tx.take()),
                     AgentEvent::StreamClosed => {
@@ -5119,6 +5267,14 @@ impl OffloadBackend for GatedGuardRemoval {
     }
 }
 
+struct RemoveOffloadOnDrop(OffloadCleanup);
+
+impl Drop for RemoveOffloadOnDrop {
+    fn drop(&mut self) {
+        self.0.request();
+    }
+}
+
 #[test]
 fn headless_dropped_task_requests_cleanup_without_waiting_for_removal() {
     let (entered, received) = flume::bounded(1);
@@ -5165,7 +5321,8 @@ fn headless_initialization_error_drains_cleanup_before_stream_close(persistent: 
     );
     let mut saw_error = false;
     let mut saw_close = false;
-    while let Ok(event) = handle.event_rx.recv() {
+    let events = handle.events.subscribe();
+    while let Some(SessionEvent::Agent(event)) = smol::block_on(events.next()) {
         match event.event {
             AgentEvent::ControlError { message } => {
                 assert!(message.contains(HEADLESS_PROVIDER_ERROR));

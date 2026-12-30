@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::locations::{ENV_FILE, existing_global_file};
 use crate::project::{GatedFile, ProjectConfig};
 
@@ -32,6 +34,58 @@ pub fn expand_env(value: &str) -> Result<String, String> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Variables that a client on the user's terminal reads itself. A `.env` file may set them as well,
+/// and only a worker loads those files, so the worker passes these on. None of them is a secret:
+/// everything else in the file stays with the worker.
+pub const CLIENT_VARS: [&str; 7] = [
+    "VISUAL",
+    "EDITOR",
+    "BROWSER",
+    "COLORTERM",
+    "MAKIMA_TRUECOLOR",
+    "MAKIMA_LOG",
+    "RUST_LOG",
+];
+
+/// What [`CLIENT_VARS`] are for a client, which has an environment of its own too.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClientEnv(HashMap<String, String>);
+
+impl ClientEnv {
+    /// Those of this process, which has loaded the `.env` files that count.
+    pub fn of_process() -> Self {
+        let vars = CLIENT_VARS.iter();
+        Self(
+            vars.filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
+                .collect(),
+        )
+    }
+
+    /// Those of the global `.env`, for a client without a worker on this machine.
+    pub fn of_global_file() -> Self {
+        let mut vars = HashMap::new();
+        if let Some(path) = existing_global_file(ENV_FILE) {
+            collect_env_vars(&path, &mut vars);
+        }
+        vars.retain(|name, _| CLIENT_VARS.contains(&name.as_str()));
+        Self(vars)
+    }
+
+    /// The environment of the process wins, as over a `.env` file.
+    pub fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .or_else(|| self.0.get(name).cloned())
+    }
+
+    /// What only the files say, for a program that the client starts.
+    pub fn unset_in_process(&self, name: &str) -> Option<&str> {
+        let value = self.0.get(name)?;
+        std::env::var_os(name).is_none().then_some(value.as_str())
+    }
 }
 
 pub fn load_env_files(project_config: &ProjectConfig) {

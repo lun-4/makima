@@ -1,0 +1,10 @@
+        you  a question for the model
+        slow  the answer of the model
+        Rewound from turn 2
+        This conversation was rewound. Current mode: build.
+        Files may differ from what the conversation says. Files, tasks, mode, and session state have not
+        been restored.
+        Existing subagents:
+        No subagents.
+        you  something elseyet another
+        slow  that is all of it

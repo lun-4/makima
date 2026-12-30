@@ -1,0 +1,13 @@
+{
+  "about": "a refused login waits until the user says that it was renewed",
+  "behaviour": ["asks-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-2", "method": "_makima/auth/required", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM73hctC74tVpBE38bvV"}}}},
+    {"see": {"thread": {"asks": [{"kind": "other"}]}}},
+    {"user": "answer", "login": true},
+    {"on": "thread", "expect": {"id": "ask-2", "result": null}},
+    {"see": {"thread": {"asks": []}}}
+  ]
+}

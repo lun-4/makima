@@ -1,28 +1,48 @@
-//! Submitted prompts, newest last. Each entry is stored once its save runs, so
-//! two makimas sharing a state dir keep each other's entries.
+//! Submitted prompts, newest last. Each entry is stored on its own, so two
+//! makimas sharing a state dir keep each other's entries.
 
 use std::collections::VecDeque;
 use std::ptr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-use makima_domain::LockExt;
 use tracing::warn;
 
-use crate::StateDir;
 use crate::store::HistoryEntry;
+use crate::{StateDir, StorageError};
 
 pub(crate) const HISTORY_FILE: &str = "input_history.json";
 pub const MAX_ENTRIES: usize = 100;
+/// Reads all that the store keeps, which the last push limited.
+pub const EVERY_ENTRY: usize = u32::MAX as usize;
 
+/// The newest `max_entries` stored in `dir`, oldest first. Blocking.
+pub fn read(dir: &StateDir, max_entries: usize) -> Vec<HistoryEntry> {
+    dir.store()
+        .and_then(|store| store.input_history(max_entries))
+        .unwrap_or_else(|error| {
+            warn!(%error, "input history unreadable, starting empty");
+            Vec::new()
+        })
+}
+
+/// Stores `entry` as the newest one and keeps `max_entries`. Answers its id. Blocking.
+pub fn store(dir: &StateDir, entry: &str, max_entries: usize) -> Result<u64, StorageError> {
+    Ok(dir.store()?.push_input_history(entry, max_entries)?)
+}
+
+/// Deletes the entry `id`, and answers whether there was one. Blocking.
+pub fn remove(dir: &StateDir, id: u64) -> Result<bool, StorageError> {
+    Ok(dir.store()?.remove_input_history(id)?)
+}
+
+/// The entries in memory, which whoever pushes one also has to store.
 #[derive(Debug)]
 pub struct InputHistory {
     entries: VecDeque<Arc<Prompt>>,
     max_entries: usize,
-    /// Where pushes are stored; `None` keeps the history in memory only.
-    sink: Option<Arc<HistorySink>>,
 }
 
-/// A prompt of the history. `id` is the store's, set once the save ran.
+/// A prompt of the history. `id` is the store's, once it is known.
 #[derive(Debug)]
 pub struct Prompt {
     text: String,
@@ -32,6 +52,11 @@ pub struct Prompt {
 impl Prompt {
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The store keeps it as `id`.
+    pub fn stored_as(&self, id: u64) {
+        let _ = self.id.set(id);
     }
 }
 
@@ -44,62 +69,14 @@ impl From<HistoryEntry> for Prompt {
     }
 }
 
-#[derive(Debug)]
-struct HistorySink {
-    dir: StateDir,
-    max_entries: usize,
-    pending: Mutex<VecDeque<Arc<Prompt>>>,
-    writing: Mutex<()>,
-}
-
-/// Entries pushed but not stored yet. Saves run one at a time and store
-/// every pending entry oldest first, so the order survives racing saves.
-#[must_use = "a pushed entry is stored only once its save runs"]
-pub struct PendingSave(Arc<HistorySink>);
-
-impl PendingSave {
-    /// Blocking: stores every entry pushed so far.
-    pub fn save(self) {
-        let sink = &self.0;
-        let _writing = sink.writing.lock_unpoisoned();
-        loop {
-            let next = sink.pending.lock_unpoisoned().pop_front();
-            let Some(prompt) = next else {
-                return;
-            };
-            match sink
-                .dir
-                .store()
-                .and_then(|store| store.push_input_history(&prompt.text, sink.max_entries))
-            {
-                Ok(id) => _ = prompt.id.set(id),
-                Err(error) => warn!(%error, "input history entry not saved"),
-            }
-        }
-    }
-}
-
 impl Default for InputHistory {
     fn default() -> Self {
-        Self {
-            entries: VecDeque::new(),
-            max_entries: MAX_ENTRIES,
-            sink: None,
-        }
+        Self::new(Vec::new(), MAX_ENTRIES)
     }
 }
 
 impl InputHistory {
-    /// The newest `max_entries` stored in `dir`, which later pushes are
-    /// stored in too.
-    pub fn load(dir: &StateDir, max_entries: usize) -> Self {
-        let entries = dir
-            .store()
-            .and_then(|store| store.input_history(max_entries))
-            .unwrap_or_else(|error| {
-                warn!(%error, "input history unreadable, starting empty");
-                Vec::new()
-            });
+    pub fn new(entries: Vec<HistoryEntry>, max_entries: usize) -> Self {
         Self {
             entries: entries
                 .into_iter()
@@ -107,19 +84,16 @@ impl InputHistory {
                 .map(Arc::new)
                 .collect(),
             max_entries,
-            sink: Some(Arc::new(HistorySink {
-                dir: dir.clone(),
-                max_entries,
-                pending: Mutex::default(),
-                writing: Mutex::default(),
-            })),
         }
     }
 
-    /// Adds the entry in memory now. A loaded history hands back the save
-    /// that stores it, which blocks on the store and so belongs off the UI
-    /// thread.
-    pub fn push(&mut self, entry: String) -> Option<PendingSave> {
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Adds the entry and hands back what is to be stored, `None` when it is
+    /// blank or repeats the last one.
+    pub fn push(&mut self, entry: String) -> Option<Arc<Prompt>> {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
             return None;
@@ -131,16 +105,14 @@ impl InputHistory {
     }
 
     /// Puts what was pushed to `early` while this history loaded behind the
-    /// loaded entries. The save covers all of it.
-    pub fn append(&mut self, early: Self) -> Option<PendingSave> {
-        early
-            .entries
-            .into_iter()
-            .filter_map(|prompt| self.push_prompt(prompt))
-            .last()
+    /// loaded entries. It is stored, or on its way there, already.
+    pub fn append(&mut self, early: Self) {
+        for prompt in early.entries {
+            self.push_prompt(prompt);
+        }
     }
 
-    fn push_prompt(&mut self, prompt: Arc<Prompt>) -> Option<PendingSave> {
+    fn push_prompt(&mut self, prompt: Arc<Prompt>) -> Option<Arc<Prompt>> {
         if self
             .entries
             .back()
@@ -151,9 +123,7 @@ impl InputHistory {
         self.entries.push_back(Arc::clone(&prompt));
         let excess = self.entries.len().saturating_sub(self.max_entries);
         self.entries.drain(..excess);
-        let sink = self.sink.as_ref()?;
-        sink.pending.lock_unpoisoned().push_back(prompt);
-        Some(PendingSave(Arc::clone(sink)))
+        Some(prompt)
     }
 
     /// Takes over `stored`, a newer reading of the store. Entries that reached
@@ -237,10 +207,18 @@ mod tests {
         (tmp, dir)
     }
 
-    fn push_saved(history: &mut InputHistory, entry: &str) {
-        if let Some(save) = history.push(entry.into()) {
-            save.save();
+    fn load(dir: &StateDir, max_entries: usize) -> InputHistory {
+        InputHistory::new(read(dir, max_entries), max_entries)
+    }
+
+    fn push_saved(dir: &StateDir, history: &mut InputHistory, entry: &str) {
+        if let Some(prompt) = history.push(entry.into()) {
+            save(dir, &prompt, history.max_entries());
         }
+    }
+
+    fn save(dir: &StateDir, prompt: &Prompt, max_entries: usize) {
+        prompt.stored_as(store(dir, prompt.text(), max_entries).unwrap());
     }
 
     fn entries(history: &InputHistory) -> Vec<&str> {
@@ -250,11 +228,11 @@ mod tests {
     #[test]
     fn roundtrip() {
         let (_tmp, dir) = tmp_dir();
-        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
-        push_saved(&mut history, "a");
-        push_saved(&mut history, "b");
-        push_saved(&mut history, "c");
-        let loaded = InputHistory::load(&dir, MAX_ENTRIES);
+        let mut history = load(&dir, MAX_ENTRIES);
+        push_saved(&dir, &mut history, "a");
+        push_saved(&dir, &mut history, "b");
+        push_saved(&dir, &mut history, "c");
+        let loaded = load(&dir, MAX_ENTRIES);
         assert_eq!(entries(&loaded), ["a", "b", "c"]);
     }
 
@@ -262,7 +240,7 @@ mod tests {
     fn truncates_to_max_entries() {
         let mut history = InputHistory::default();
         for i in 0..MAX_ENTRIES + OVERFLOW {
-            push_saved(&mut history, &format!("entry{i}"));
+            history.push(format!("entry{i}"));
         }
         assert_eq!(history.len(), MAX_ENTRIES);
         assert_eq!(history.get(0), Some("entry50"));
@@ -272,11 +250,11 @@ mod tests {
     #[test]
     fn input_history_trimmed_in_the_store() {
         let (_tmp, dir) = tmp_dir();
-        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
+        let mut history = load(&dir, MAX_ENTRIES);
         for i in 0..MAX_ENTRIES + OVERFLOW {
-            push_saved(&mut history, &format!("entry{i}"));
+            push_saved(&dir, &mut history, &format!("entry{i}"));
         }
-        let loaded = InputHistory::load(&dir, MAX_ENTRIES + OVERFLOW);
+        let loaded = load(&dir, MAX_ENTRIES + OVERFLOW);
         assert_eq!(loaded.len(), MAX_ENTRIES);
         assert_eq!(loaded.get(0), Some("entry50"));
     }
@@ -284,44 +262,39 @@ mod tests {
     #[test]
     fn rejects_consecutive_duplicates() {
         let (_tmp, dir) = tmp_dir();
-        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
+        let mut history = load(&dir, MAX_ENTRIES);
         for entry in ["a", "a", "b", "b", "a"] {
-            push_saved(&mut history, entry);
+            push_saved(&dir, &mut history, entry);
         }
         assert_eq!(entries(&history), ["a", "b", "a"]);
-        assert_eq!(
-            entries(&InputHistory::load(&dir, MAX_ENTRIES)),
-            ["a", "b", "a"]
-        );
+        assert_eq!(entries(&load(&dir, MAX_ENTRIES)), ["a", "b", "a"]);
     }
 
     #[test]
     fn push_trims_and_rejects_blank() {
         let mut history = InputHistory::default();
-        push_saved(&mut history, "");
-        push_saved(&mut history, "   ");
-        push_saved(&mut history, "\n");
+        history.push("".into());
+        history.push("   ".into());
+        history.push("\n".into());
         assert!(history.is_empty());
 
-        push_saved(&mut history, "  hello  ");
+        history.push("  hello  ".into());
         assert_eq!(history.get(0), Some("hello"));
     }
 
     #[test]
-    fn saves_store_entries_in_push_order_whichever_runs_first() {
+    fn repeated_entry_is_stored_once_whoever_sends_it() {
         let (_tmp, dir) = tmp_dir();
-        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
-        let first = history.push("a".into()).unwrap();
-        let second = history.push("b".into()).unwrap();
-        second.save();
-        first.save();
-        assert_eq!(entries(&InputHistory::load(&dir, MAX_ENTRIES)), ["a", "b"]);
+        for entry in ["a", "a", "b"] {
+            store(&dir, entry, MAX_ENTRIES).unwrap();
+        }
+        assert_eq!(entries(&load(&dir, MAX_ENTRIES)), ["a", "b"]);
     }
 
     #[test]
     fn missing_history_loads_empty() {
         let (_tmp, dir) = tmp_dir();
-        assert!(InputHistory::load(&dir, MAX_ENTRIES).is_empty());
+        assert!(load(&dir, MAX_ENTRIES).is_empty());
     }
 
     fn stored(dir: &StateDir) -> Vec<HistoryEntry> {
@@ -331,13 +304,13 @@ mod tests {
     #[test]
     fn refresh_takes_the_entries_of_others_and_keeps_its_own_newer_ones() {
         let (_tmp, dir) = tmp_dir();
-        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
-        let mut other = InputHistory::load(&dir, MAX_ENTRIES);
-        push_saved(&mut history, "a");
-        push_saved(&mut other, "from other");
-        push_saved(&mut history, "b");
+        let mut history = load(&dir, MAX_ENTRIES);
+        let mut other = load(&dir, MAX_ENTRIES);
+        push_saved(&dir, &mut history, "a");
+        push_saved(&dir, &mut other, "from other");
+        push_saved(&dir, &mut history, "b");
         let reading = stored(&dir);
-        push_saved(&mut history, "saved after the reading");
+        push_saved(&dir, &mut history, "saved after the reading");
         let unsaved = history.push("still unsaved".into()).unwrap();
 
         history.refresh(&reading);
@@ -350,7 +323,7 @@ mod tests {
             "still unsaved",
         ];
         assert_eq!(entries(&history), expected);
-        unsaved.save();
+        save(&dir, &unsaved, MAX_ENTRIES);
         history.refresh(&stored(&dir));
         assert_eq!(entries(&history), expected);
     }
@@ -358,12 +331,12 @@ mod tests {
     #[test]
     fn refresh_drops_an_entry_deleted_elsewhere() {
         let (_tmp, dir) = tmp_dir();
-        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
+        let mut history = load(&dir, MAX_ENTRIES);
         for entry in ["a", "deleted", "b"] {
-            push_saved(&mut history, entry);
+            push_saved(&dir, &mut history, entry);
         }
         let deleted = stored(&dir)[1].id;
-        assert!(dir.store().unwrap().remove_input_history(deleted).unwrap());
+        assert!(remove(&dir, deleted).unwrap());
 
         history.refresh(&stored(&dir));
 
@@ -374,11 +347,11 @@ mod tests {
     #[test_case(2, &["a", "b"] ; "pushed_here")]
     fn remove_finds_an_entry_by_its_stored_id(index: usize, left: &[&str]) {
         let (_tmp, dir) = tmp_dir();
-        let mut earlier = InputHistory::load(&dir, MAX_ENTRIES);
-        push_saved(&mut earlier, "a");
-        push_saved(&mut earlier, "b");
-        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
-        push_saved(&mut history, "c");
+        let mut earlier = load(&dir, MAX_ENTRIES);
+        push_saved(&dir, &mut earlier, "a");
+        push_saved(&dir, &mut earlier, "b");
+        let mut history = load(&dir, MAX_ENTRIES);
+        push_saved(&dir, &mut history, "c");
 
         history.remove(stored(&dir)[index].id);
 
@@ -386,26 +359,22 @@ mod tests {
     }
 
     /// The newer neighbour of "deleted" is unsaved, so it has no id to compare.
-    #[test_case(|_, _| () ; "still_here")]
-    #[test_case(|history, id| history.remove(id) ; "deleted")]
-    #[test_case(|history, id| {
-        let dir = history.sink.as_ref().unwrap().dir.clone();
-        dir.store().unwrap().remove_input_history(id).unwrap();
-        history.refresh(&stored(&dir));
+    #[test_case(|_, _, _| () ; "still_here")]
+    #[test_case(|_, history, id| history.remove(id) ; "deleted")]
+    #[test_case(|dir, history, id| {
+        remove(dir, id).unwrap();
+        history.refresh(&stored(dir));
     } ; "deleted_elsewhere")]
-    #[test_case(|history, _| {
-        let dir = history.sink.as_ref().unwrap().dir.clone();
-        history.refresh(&stored(&dir));
-    } ; "refreshed")]
-    fn a_prompt_keeps_its_neighbours(change: fn(&mut InputHistory, u64)) {
+    #[test_case(|dir, history, _| history.refresh(&stored(dir)) ; "refreshed")]
+    fn a_prompt_keeps_its_neighbours(change: fn(&StateDir, &mut InputHistory, u64)) {
         let (_tmp, dir) = tmp_dir();
-        let mut history = InputHistory::load(&dir, MAX_ENTRIES);
-        push_saved(&mut history, "older");
-        push_saved(&mut history, "deleted");
+        let mut history = load(&dir, MAX_ENTRIES);
+        push_saved(&dir, &mut history, "older");
+        push_saved(&dir, &mut history, "deleted");
         let shown = history.older(None).unwrap();
         let _unsaved = history.push("newer".into()).unwrap();
 
-        change(&mut history, *shown.id.get().unwrap());
+        change(&dir, &mut history, *shown.id.get().unwrap());
 
         let text = |prompt: Option<Arc<Prompt>>| prompt.map(|prompt| prompt.text.clone());
         assert_eq!(text(history.older(Some(&shown))).as_deref(), Some("older"));
@@ -415,12 +384,12 @@ mod tests {
     #[test]
     fn two_histories_keep_each_others_entries() {
         let (_tmp, dir) = tmp_dir();
-        let mut first = InputHistory::load(&dir, MAX_ENTRIES);
-        let mut second = InputHistory::load(&dir, MAX_ENTRIES);
-        push_saved(&mut first, "from first");
-        push_saved(&mut second, "from second");
+        let mut first = load(&dir, MAX_ENTRIES);
+        let mut second = load(&dir, MAX_ENTRIES);
+        push_saved(&dir, &mut first, "from first");
+        push_saved(&dir, &mut second, "from second");
         assert_eq!(
-            entries(&InputHistory::load(&dir, MAX_ENTRIES)),
+            entries(&load(&dir, MAX_ENTRIES)),
             ["from first", "from second"]
         );
     }

@@ -1,12 +1,15 @@
 //! The calls that a call made, as rows of their own under it.
 
 use super::*;
-use crate::call_rows::{CallRows, ToolUse};
+use crate::app::saved::saved_of;
+use crate::call_rows::CallRows;
 use crate::components::messages::rows::INDENT;
 use crate::components::tool_display::status_style;
+use makima_agent::calls::CallRef;
+use makima_client::ModelCall;
 use makima_domain::calls::ChildCalls;
-use makima_lua::test_support::{RequestProbe, probed_event_handle};
-use makima_storage::calls::{CallEnd, CallOp, CallStart, SavedCalls};
+use makima_lua::test_support::{RequestProbe, probed_port};
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use test_case::test_case;
 
 const OUTER: &str = "outer";
@@ -39,14 +42,33 @@ fn panel_with_outer(children: ChildCalls) -> MessagesPanel {
 }
 
 /// A panel whose requests to the plugins can be read, and which asks for them.
-fn probed_panel(children: ChildCalls) -> (MessagesPanel, RequestProbe) {
-    let (handle, probe) = probed_event_handle();
+/// Its session has saved the calls {saved}.
+fn probed_panel(children: ChildCalls, saved: &[&str]) -> (MessagesPanel, RequestProbe) {
+    let (port, probe) = probed_port();
+    let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+    let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
+        .unwrap();
+    for id in saved {
+        let start = CallStart {
+            parent: Some(OUTER.into()),
+            tool: BASH_TOOL_NAME.into(),
+            input: Some(json!({ "command": id })),
+            ..CallStart::default()
+        };
+        let journal = manager.journal();
+        journal.record_call_for_test(id, CallOp::Opened(start));
+        let end = CallEnd::of(ToolOutput::Plain(String::new().into()));
+        journal.record_call_for_test(id, CallOp::Ended(end));
+    }
+    let (_stream, raw) = flume::unbounded();
+    let source = SessionSource::new(root, &SessionEventPump::new(raw));
+    port.sessions_for_test().serve(OUTER.into(), source);
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
-        handle,
+        port,
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_restore_channel(Some(test_event_sender()));
+    panel.set_body_sink(Some(test_event_sender().into()));
     start_outer(&mut panel, children);
     (panel, probe)
 }
@@ -247,7 +269,7 @@ fn copied_calls_leave_the_indent_out() {
             copy_markdown: false,
             ..UiConfig::default()
         },
-        EventHandle::disconnected_for_test(),
+        LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     start_outer(&mut panel, ChildCalls::Result);
@@ -307,7 +329,7 @@ fn a_call_that_arrives_above_does_not_move_the_view() {
 
 #[test]
 fn click_reaches_the_innermost_call() {
-    let (mut panel, probe) = probed_panel(ChildCalls::Result);
+    let (mut panel, probe) = probed_panel(ChildCalls::Result, &["deep", "beside"]);
     panel.tool_start(ToolStartEvent {
         call: under(OUTER, "middle"),
         children: Some(ChildCalls::Result),
@@ -329,7 +351,7 @@ fn click_reaches_the_innermost_call() {
 #[test_case(ChildCalls::Steps, false, 0 ; "folded_calls")]
 #[test_case(ChildCalls::Steps, true, 2 ; "listed_calls")]
 fn a_new_theme_redraws_the_rows_on_screen(children: ChildCalls, listed: bool, redrawn: usize) {
-    let (mut panel, probe) = probed_panel(children);
+    let (mut panel, probe) = probed_panel(children, &["one", "two"]);
     for id in ["one", "two"] {
         add_call(&mut panel, OUTER, id, "");
         panel.tool_snapshot(id, rendered_snapshot(), None);
@@ -349,7 +371,7 @@ fn a_new_theme_redraws_the_rows_on_screen(children: ChildCalls, listed: bool, re
 
 #[test]
 fn a_step_is_drawn_by_its_tool_once_it_is_opened() {
-    let (mut panel, probe) = probed_panel(ChildCalls::Steps);
+    let (mut panel, probe) = probed_panel(ChildCalls::Steps, &["one"]);
     add_call(&mut panel, OUTER, "one", "");
     screen(&mut panel);
     assert_eq!(probe.try_recv(), None);
@@ -364,29 +386,12 @@ fn a_step_is_drawn_by_its_tool_once_it_is_opened() {
     assert_eq!(probe.try_recv(), None, "it is drawn already");
 }
 
-/// The end of a call can arrive after that of the one that made it, or not at
-/// all.
-#[test]
-fn the_end_of_a_call_ends_those_it_made() {
-    let mut panel = panel_with_outer(ChildCalls::Result);
-    start_call(&mut panel, OUTER, "late");
-    start_call(&mut panel, OUTER, "missing");
-    end_call(&mut panel, OUTER, OUTER_OUTPUT, false);
-    let status = |panel: &MessagesPanel, id| panel.find_call(id).unwrap().role.tool_status();
-    assert_eq!(status(&panel, "late"), Some(ToolStatus::Error));
-
-    end_call(&mut panel, "late", "", false);
-    assert_eq!(status(&panel, "late"), Some(ToolStatus::Success));
-    assert_eq!(status(&panel, "missing"), Some(ToolStatus::Error));
-}
-
 #[test]
 fn a_call_that_runs_again_drops_what_its_last_run_showed() {
     let mut panel = panel_with_outer(ChildCalls::Result);
     add_call(&mut panel, OUTER, "first_run", "");
     end_call(&mut panel, OUTER, OUTER_OUTPUT, true);
 
-    panel.tool_pending(&OUTER.into(), OUTER_TOOL);
     start_outer(&mut panel, ChildCalls::Result);
     add_call(&mut panel, OUTER, "second_run", "");
     let shown = screen(&mut panel);
@@ -420,55 +425,6 @@ fn a_stream_retry_ends_the_calls_of_the_turn(background: bool, expected: ToolSta
     }
 }
 
-/// A tool can note the size of the input when a call starts, and that of the
-/// output comes after it.
-#[test]
-fn a_saved_call_has_its_notes_in_the_order_they_came() {
-    const SIZE: &str = "2 lines";
-    const NOTED: &str = "noted";
-    const PLUGIN: &str = r#"makima.api.register_tool({
-        name = "noted",
-        description = "probe",
-        schema = {
-            type = "object",
-            properties = { edits = { type = "array", items = { type = "string" } } },
-        },
-        start_annotation = "edits",
-        handler = function() end,
-    })"#;
-    let registry = ToolRegistry::global();
-    let host = PluginHost::new(BUNDLE, Arc::clone(registry)).unwrap();
-    host.load_source(NOTED, PLUGIN).unwrap();
-    let input = json!({ "edits": ["one", "two"] });
-    let call = registry.get(NOTED).unwrap().try_parse(&input);
-    let edits = call.unwrap().start_annotation();
-    assert!(edits.is_some());
-    let mut live = panel_with_tools(&[]);
-    live.tool_start(ToolStartEvent {
-        annotation: edits,
-        ..start(OUTER, NOTED)
-    });
-    live.tool_done(ToolDoneEvent {
-        annotation: Some(SIZE.into()),
-        ..done(OUTER)
-    });
-
-    let mut saved = SavedCalls::default();
-    saved.apply(OUTER, CallOp::Opened(CallStart::default()));
-    let end = CallEnd {
-        annotation: Some(SIZE.into()),
-        ..CallEnd::of(done(OUTER).output)
-    };
-    saved.apply(OUTER, CallOp::Ended(end));
-    let restored = CallRows::finished(&saved).of_history(ToolUse {
-        id: OUTER,
-        tool: NOTED,
-        input: &input,
-        result: None,
-    });
-    assert_eq!(restored.annotation, live.messages[0].annotation);
-}
-
 /// Whether the events of a call or the record of a session built it, a row is
 /// the same.
 #[test_case(ChildCalls::Result ; "shown")]
@@ -480,7 +436,10 @@ fn live_and_saved_calls_look_the_same(children: ChildCalls) {
         ("failed", "deep", "deep output", false),
     ];
     let mut live = panel_with_outer(children);
-    let mut saved = SavedCalls::default();
+    let mut records = Vec::new();
+    let mut save = |id: &str, op: CallOp<ToolOutput>| {
+        records.push(json!({ "t": "call", "id": id, "d": op }).to_string());
+    };
     let open = |parent: Option<&str>, tool: &str, summary: &str| {
         CallOp::Opened(CallStart {
             parent: parent.map(str::to_owned),
@@ -490,12 +449,12 @@ fn live_and_saved_calls_look_the_same(children: ChildCalls) {
             ..CallStart::default()
         })
     };
-    saved.apply(OUTER, open(None, OUTER_TOOL, OUTER_TOOL));
+    save(OUTER, open(None, OUTER_TOOL, OUTER_TOOL));
     for (parent, id, output, is_error) in calls {
         start_call(&mut live, parent, id);
         end_call(&mut live, id, output, is_error);
-        saved.apply(id, open(Some(parent), BASH_TOOL_NAME, id));
-        saved.apply(
+        save(id, open(Some(parent), BASH_TOOL_NAME, id));
+        save(
             id,
             CallOp::Ended(CallEnd {
                 is_error,
@@ -505,18 +464,21 @@ fn live_and_saved_calls_look_the_same(children: ChildCalls) {
     }
     end_call(&mut live, OUTER, OUTER_OUTPUT, false);
     let ended = CallEnd::of(ToolOutput::Plain(OUTER_OUTPUT.into()));
-    saved.apply(OUTER, CallOp::Ended(ended));
+    save(OUTER, CallOp::Ended(ended));
+    let saved = saved_of(records.iter().map(String::as_str));
     // Only a live call knows when it was made.
     live.messages[0].timestamp = None;
     live.redraw_call(OUTER);
 
     let mut restored = panel_with_tools(&[]);
-    restored.load_messages(vec![CallRows::finished(&saved).of_history(ToolUse {
-        id: OUTER,
-        tool: OUTER_TOOL,
-        input: &json!({}),
-        result: Some((false, OUTER_OUTPUT)),
-    })]);
+    restored.load_messages(vec![CallRows::finished((&saved).into()).of_model(
+        ModelCall {
+            id: OUTER,
+            name: OUTER_TOOL,
+            input: &serde_json::from_str("{}").unwrap(),
+            outcome: Some((false, OUTER_OUTPUT)),
+        },
+    )]);
 
     let same = |live: &mut MessagesPanel, restored: &mut MessagesPanel| {
         let live = render(live, VIEW.width, VIEW.height);

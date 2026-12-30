@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 const PLUGINS_DIR: &str = "../plugins";
 const STAGED_DIR: &str = "plugins";
 const TESTS_DIR: &str = "tests";
+const UKAI_FEATURE: &str = "CARGO_FEATURE_UKAI";
+/// Only of use with ukai.
+const UKAI_PLUGIN: &str = "rc";
 const README_PREFIX: &str = "README";
 
 fn main() -> io::Result<()> {
@@ -20,7 +23,11 @@ fn main() -> io::Result<()> {
     if staged.exists() {
         fs::remove_dir_all(&staged)?;
     }
-    stage(Path::new(PLUGINS_DIR), &staged)
+    stage(Path::new(PLUGINS_DIR), &staged)?;
+    if env::var_os(UKAI_FEATURE).is_none() {
+        fs::remove_dir_all(staged.join(UKAI_PLUGIN))?;
+    }
+    Ok(())
 }
 
 /// Specs and READMEs stay on disk: the spec runner reads them from there, and

@@ -1,6 +1,7 @@
 use super::*;
-use makima_providers::ModelInfo;
-use makima_providers::test_util::offline_registry;
+use crate::image::{ATTACHED_LIMIT_ERROR, MAX_IMAGE_BYTES};
+use makima_lua::orchestration::ListedModel;
+use makima_lua::{LoginNews, LoginPrompt};
 use test_case::test_case;
 
 #[test_case(Status::Idle      ; "idle")]
@@ -15,7 +16,7 @@ fn paste_works_regardless_of_status(status: Status) {
 #[test]
 fn ordinary_paste_synchronizes_argument_completion() {
     let dir = StateDir::from_path(env::temp_dir());
-    let handle = makima_lua::EventHandle::disconnected_for_test();
+    let handle = makima_lua::LuaPort::disconnected_for_test();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle,
         name: Arc::from("/deploy"),
@@ -53,10 +54,7 @@ fn paste_file_path_triggers_image_load() {
 /// accepts images.
 fn app_with_split_vision(child_vision: bool) -> (App, [(AgentRef, bool); 2]) {
     let mut app = test_app();
-    let root = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    let root = selected_agent(&app);
     let (child, _) = spawn_input_child_under(
         &mut app,
         TASK_ID,
@@ -74,6 +72,7 @@ fn app_with_split_vision(child_vision: bool) -> (App, [(AgentRef, bool); 2]) {
             },
         );
     }
+    app.take_turn();
     (app, agents)
 }
 
@@ -118,18 +117,21 @@ fn finished_image_read_waits_for_the_chat_it_was_pasted_in(child_vision: bool) {
 fn image_paste_in_a_dormant_chat_checks_the_model_it_wakes_with(child_vision: bool) {
     let (mut app, [(root, _), (child, _)]) = app_with_split_vision(child_vision);
     let model = model_id(MODEL_SPEC_GPT9);
-    app.providers = Arc::new(offline_registry(vec![(
-        model.provider.as_ref(),
-        vec![ModelInfo {
-            supports_vision: Some(child_vision),
-            ..ModelInfo::id_only(model.id.to_string())
-        }],
-    )]));
+    let models = ModelFacts::default();
+    models.list_for_test(vec![ListedModel {
+        id: model.clone(),
+        provider_name: Arc::clone(&model.provider),
+        tier: None,
+        free: false,
+        vision: child_vision,
+    }]);
+    app.models = models;
     app.chats[1].model_id = Some(model);
     focus_chat(&mut app, 1, &child);
     root.manager()
         .detach_incarnation(&child.incarnation().unwrap())
         .unwrap();
+    app.take_turn();
     assert!(app.focused_config().is_none());
 
     app.update(Msg::Paste(IMAGE_PATH_PASTE.into()));
@@ -145,8 +147,7 @@ fn folded_tui_inputs_render_once_with_images(displayed: bool) {
     type_and_submit(&mut app, "initial");
     let images = vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE))];
     if displayed {
-        app.main_chat()
-            .show_user_message_with_notice(TEXT, images.clone(), None);
+        app.main_chat().show_sent(TEXT.into(), images.clone(), 1);
     }
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
@@ -171,7 +172,7 @@ fn folded_tui_inputs_render_once_with_images(displayed: bool) {
 }
 
 #[test]
-fn confirmed_local_builtin_rejects_pending_images() {
+fn confirmed_local_builtin_leaves_pending_images_in_the_input() {
     let mut app = test_app();
     with_image(&mut app);
 
@@ -179,11 +180,12 @@ fn confirmed_local_builtin_rejects_pending_images() {
 
     assert!(actions.is_empty());
     assert_eq!(app.last_notice(), Some(LOCAL_COMMAND_ATTACHMENTS_ERROR));
-    assert!(app.input_box.is_empty());
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert_eq!(app.input_box.pending_images().len(), 1);
 }
 
 #[test_case(
-    |app: &mut App| { set_root_mode(app, Mode::Plan); app.state.plan = PlanState::Drafting("test-plan.md".into()); app.plan_form.on_plan_ready(); },
+    |app: &mut App| { set_root_mode(app, Mode::Plan); app.state.plan = PlanState::Drafting("test-plan.md".into()); app.plan_form.on_plan_ready(); app.read_asks(); },
     ""
     ; "consumed_by_plan_form"
 )]
@@ -198,6 +200,22 @@ fn confirmed_local_builtin_rejects_pending_images() {
     ; "routed_to_search_modal"
 )]
 #[test_case(
+    |app: &mut App| {
+        app.login_picker.hear_for_test(LoginNews::Asked {
+            question: 1,
+            prompt: LoginPrompt::Input { prompt: "Key".into(), secret: false, default: None },
+        });
+        app.update(Msg::Key(key(KeyCode::Enter)));
+    },
+    ""
+    ; "kept_by_waiting_login"
+)]
+#[test_case(
+    |app: &mut App| { app.login_picker.hear_for_test(LoginNews::Failed { message: "refused".into() }); },
+    ""
+    ; "kept_by_finished_login"
+)]
+#[test_case(
     |_: &mut App| {},
     "pasted"
     ; "falls_through_to_input"
@@ -207,4 +225,43 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
     setup(&mut app);
     app.update(Msg::Paste("pasted".into()));
     assert_eq!(app.input_box.buffer.value(), expected_input);
+}
+
+#[test]
+fn an_image_too_many_is_refused_when_it_is_attached() {
+    let mut app = test_app();
+    let large = Arc::from("x".repeat(2 * MAX_IMAGE_BYTES));
+    let large = ImageSource::new(ImageMediaType::Png, large);
+    for taken in [1, 2, 2] {
+        let (tx, rx) = flume::bounded(1);
+        app.image_paste_rx.push(rx);
+        tx.send(Ok(large.clone())).unwrap();
+        assert_eq!(app.poll_image_paste(), Dirty::YES);
+        assert_eq!(app.input_box.pending_images().len(), taken);
+    }
+    assert!(app.last_notice().unwrap().contains(ATTACHED_LIMIT_ERROR));
+}
+
+/// It would turn up in the message after that.
+#[test]
+fn a_message_stays_until_its_image_is_read() {
+    let mut app = test_app();
+    let (tx, rx) = flume::bounded(1);
+    app.image_paste_rx.push(rx);
+    app.update(Msg::Paste("look at it".into()));
+    assert!(app.press_enter().is_empty());
+    assert_eq!(app.input_box.buffer.value(), "look at it");
+
+    tx.send(Ok(ImageSource::new(
+        ImageMediaType::Png,
+        Arc::from(TEST_IMAGE_DATA),
+    )))
+    .unwrap();
+    assert_eq!(app.poll_image_paste(), Dirty::YES);
+    app.press_enter();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(
+        app.input_box.take_pending_images().is_empty(),
+        "it went along"
+    );
 }

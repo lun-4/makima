@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lib]
+
 [[bin]]
 name = "makima-docgen"
 path = "src/main.rs"
@@ -17,8 +19,8 @@ makima-agent = { workspace = true }
 makima-config = { workspace = true }
 makima-commands = { workspace = true }
 makima-domain = { workspace = true }
-makima-lua = { workspace = true }
-makima-plugins = { workspace = true }
+makima-lua = { workspace = true, features = ["ukai"] }
+makima-plugins = { workspace = true, features = ["ukai"] }
 makima-providers = { workspace = true }
 makima-ui = { workspace = true }
 regex = { workspace = true }

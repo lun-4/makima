@@ -63,7 +63,7 @@ impl<O> CallEnd<O> {
         }
     }
 
-    fn map<P>(self, map: impl FnOnce(O) -> P) -> CallEnd<P> {
+    pub fn map<P>(self, map: impl FnOnce(O) -> P) -> CallEnd<P> {
         CallEnd {
             output: self.output.map(map),
             is_error: self.is_error,

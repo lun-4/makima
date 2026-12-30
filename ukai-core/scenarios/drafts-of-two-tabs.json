@@ -1,0 +1,22 @@
+{
+  "about": "another tab saves its drafts: both have all of them, and the newest of each",
+  "behaviour": ["draft-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "type", "text": "half a thought"},
+    {"stored": "ukai.drafts", "is": {"version": 2, "drafts": {"another": {"written": 1, "text": "of the other tab"}}}},
+    {"see": {"thread": {"draft": {"text": "half a thought"}}}},
+    {"wait": 1000},
+    {"user": "restart"},
+    {"include": "parts/lists.json"},
+    {"user": "open", "thread": "another"},
+    {"see": {"thread": {"draft": {"text": "of the other tab"}}}},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"draft": {"text": "half a thought"}}}},
+    {"stored": "ukai.drafts", "is": {"version": 2, "drafts": {"CiM7Wiw1Z99zn1uHHFCRj": {"written": 9000000000000, "text": "a whole one"}}}},
+    {"see": {"thread": {"draft": {"text": "a whole one"}}}},
+    {"user": "type", "text": "and more"},
+    {"see": {"thread": {"draft": {"text": "and more"}}}}
+  ]
+}

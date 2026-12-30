@@ -1,0 +1,16 @@
+{
+  "about": "what waits is listed in its order, and says when it goes in",
+  "behaviour": ["queue-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits", "goes_in": "next_step"}, {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}], "background_calls": 0}}},
+    {"see": {"thread": {"waiting": [{"text": "first waits", "goes_in": "Goes in at the next step"}, {"text": "second waits"}]}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits", "goes_in": "after_turn"}, {"id": {"operation": 7}, "type": "compact", "instructions": "short", "goes_in": "after_turn"}, {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step", "already_displayed": true}, {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "images": 2}], "background_calls": 0}}},
+    {"see": {"thread": {"waiting": [{"text": "first waits", "goes_in": "Goes in after this turn"}, {"text": "/compact short", "goes_in": "Goes in after this turn"}, {"text": "second waits", "pictures": 2}]}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 3, "queue": [{"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits", "goes_in": "after_turn"}], "background_calls": 0, "held": true}}},
+    {"see": {"thread": {"waiting": [{"goes_in": "Goes in with your next message"}], "is_working": false}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 1, "background_calls": 0}}},
+    {"see": {"thread": {"waiting": []}}}
+  ]
+}

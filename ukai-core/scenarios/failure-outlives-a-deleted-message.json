@@ -1,0 +1,11 @@
+{
+  "about": "the reason of a failed turn stays when a message that it held back is deleted",
+  "behaviour": ["fail-8"],
+  "steps": [
+    {"include": "parts/open-agents.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "state", "d": {"seq": 33, "agent": "CiM72dnvDAyAxKhRWZEBu", "generation": 0, "change": {"kind": "turn", "turn": "CiM72y43JqPwbzG2vNs6P", "result": {"outcome": {"agent_id": "CiM72dnvDAyAxKhRWZEBu", "turn_id": "CiM72y43JqPwbzG2vNs6P", "usage": {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0}, "num_turns": 0, "cost": null, "list_cost": null, "context_size": 4, "context_window": 128000, "status": "failed", "failure": {"kind": "provider", "diagnostic": "API error (400): the model is on holiday", "user_message": "API error (400): the model is on holiday", "retryable": false}}, "text": {"storage": "inline", "value": ""}, "output": {"storage": "inline", "value": []}, "provenance": {"origin": "user", "plugin": null, "plugin_generation": null, "source_agent": null, "source_turn": null}, "duration_ms": 9, "background_calls": []}}}}}}},
+    {"see": {"thread": {"failure": {"has": "the model is on holiday"}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "state", "d": {"seq": 34, "agent": "CiM72dnvDAyAxKhRWZEBu", "generation": 0, "change": {"kind": "turn", "turn": "CiM732Emm2jicN7qmmbGa", "result": {"outcome": {"agent_id": "CiM72dnvDAyAxKhRWZEBu", "turn_id": "CiM732Emm2jicN7qmmbGa", "usage": {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0}, "num_turns": 0, "cost": null, "list_cost": null, "context_size": 0, "context_window": 0, "status": "cancelled", "reason": "user"}, "text": {"storage": "inline", "value": ""}, "output": {"storage": "inline", "value": []}, "provenance": {"origin": "user", "plugin": null, "plugin_generation": null, "source_agent": null, "source_turn": null}, "duration_ms": 0, "background_calls": []}}}}}}},
+    {"see": {"thread": {"failure": {"has": "the model is on holiday"}}}}
+  ]
+}

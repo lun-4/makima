@@ -1,7 +1,8 @@
 use super::*;
 use crate::app::RUN_ERROR_KEY;
 use makima_config::{PluginFileConfig, PluginsConfig};
-use makima_lua::test_support::{PluginHostTestExt, probed_event_handle};
+use makima_lua::session_host::PendingProvider;
+use makima_lua::test_support::{PluginHostTestExt, probed_port};
 use makima_lua::{NoticeLevel, SessionView, ToastReader, ToastScope};
 use makima_providers::PreparedProvider;
 use std::collections::HashMap;
@@ -61,9 +62,7 @@ fn host_notice_reaches_notify_handler_with_opts(source: HostNoticeSource) {
                 .to_string();
             let expected = match source {
                 HostNoticeSource::Warning => {
-                    event_loop
-                        .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
-                        .unwrap();
+                    event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
                     ["warn", NIL, &session, NIL, NIL, &timeout]
                 }
                 HostNoticeSource::RunError => {
@@ -124,7 +123,7 @@ impl io::Write for SharedLog {
 #[test_case(NoticeLevel::Error, "ERROR" ; "error")]
 fn tui_notice_without_handler_logs_and_does_not_repost(level: NoticeLevel, logged_level: &str) {
     with_event_loop(|event_loop| {
-        let (handle, probe) = probed_event_handle();
+        let (handle, probe) = probed_port();
         event_loop.ctx.lua_event_handle = handle.clone();
         event_loop.sessions[0].app.lua_event_handle = handle;
         let log = SharedLog::default();
@@ -135,10 +134,13 @@ fn tui_notice_without_handler_logs_and_does_not_repost(level: NoticeLevel, logge
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             event_loop
-                .handle_wake(Wake::Ui(UiAction::Notice {
-                    text: NOTICE_TEXT.into(),
-                    level,
-                }))
+                .handle_wake(Wake::Ui(
+                    0,
+                    UiAction::Notice {
+                        text: NOTICE_TEXT.into(),
+                        level,
+                    },
+                ))
                 .unwrap();
         });
 
@@ -183,9 +185,7 @@ fn toasts_enabled_host_notice_opens_session_toast() {
         harness,
         |harness| harness.runtime(harness.session()),
         |event_loop| {
-            event_loop
-                .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
-                .unwrap();
+            event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
             pump_until(event_loop, |_| !toasts.load_full().entries.is_empty());
             let snapshot = toasts.load_full();
             let spec = &snapshot.entries[0].spec;
@@ -206,9 +206,7 @@ fn toasts_disabled_notices_logged() {
         harness,
         |harness| harness.runtime(harness.session()),
         |event_loop| {
-            event_loop
-                .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
-                .unwrap();
+            event_loop.handle_wake(worker_warning(NOTICE_TEXT)).unwrap();
             let notice = loop {
                 let action = actions
                     .recv_timeout(PUMP_TIMEOUT)
@@ -224,7 +222,7 @@ fn toasts_disabled_notices_logged() {
                 .with_writer(move || writer.clone())
                 .finish();
             tracing::subscriber::with_default(subscriber, || {
-                event_loop.handle_wake(Wake::Ui(notice)).unwrap();
+                event_loop.handle_wake(Wake::Ui(0, notice)).unwrap();
             });
 
             let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
@@ -268,7 +266,7 @@ fn real_turn_autocmds_reach_the_tui() {
             panic!("autocmd sent a UI action that is not a notice");
         };
         let text = text.clone();
-        event_loop.handle_wake(Wake::Ui(action)).unwrap();
+        event_loop.handle_wake(Wake::Ui(0, action)).unwrap();
         text
     };
     run_event_loop(
@@ -288,10 +286,6 @@ fn real_turn_autocmds_reach_the_tui() {
             runtime
         },
         |event_loop| {
-            event_loop
-                .ctx
-                .lua_event_handle
-                .install_orchestration_services(event_loop.orchestration.clone());
             let session = event_loop.sessions[0].id();
             let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
             let actor = manager.actor(root).unwrap();
@@ -305,7 +299,7 @@ fn real_turn_autocmds_reach_the_tui() {
 
             let (requests, _received) = flume::unbounded();
             smol::block_on(pending.fill(Ok(PreparedProvider {
-                model: event_loop.sessions[0].app.root_config().model.clone(),
+                model: event_loop.sessions[0].config().unwrap().model.clone(),
                 provider: Arc::new(AnsweringProvider {
                     requests,
                     usage: TokenUsage::default(),

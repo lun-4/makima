@@ -26,6 +26,7 @@ pub fn run(
     let storage = StateDir::resolve().context("resolve data directory")?;
     open_store_or_warn(&cli.storage_selection()?, &storage)?;
 
+    let elsewhere = crate::ukai::sessions(cli, &storage);
     let trust = project::resolve(&storage, &cwd, trust_mode);
     load_env_files(&trust.project_config);
 
@@ -33,7 +34,6 @@ pub fn run(
     let standard_commands = command::StandardCommands::register(
         &command_registry,
         &command::discover_commands(&cwd, &trust.project_config),
-        command::StandardCompletions::default(),
     )
     .context("register standard commands")?;
     let mut plugin_host = PluginHost::with_command_registry(
@@ -60,9 +60,9 @@ pub fn run(
         .context("build provider registry")?;
 
     let model_arg = model_arg.as_ref().or(cli.model.as_ref());
-    let model = setup::resolve_model(&providers, model_arg, &config.provider, &storage)?;
+    let model = setup::resolve_model(&providers, model_arg, None, &config.provider, &storage)?;
 
-    for warning in super::unmatched_permission_rules(&config.permissions) {
+    for warning in super::unmatched_permission_rules(&config.permissions, ToolRegistry::global()) {
         eprintln!("warning: {warning}");
     }
     super::check_disallowed_tools(cli, ToolRegistry::global())?;
@@ -90,6 +90,7 @@ pub fn run(
         command_registry,
         trust_mode,
         trust_policy: Arc::new(config.trust),
+        elsewhere,
     });
     drop(standard_commands);
     result

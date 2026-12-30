@@ -212,8 +212,7 @@ fn custom_command_dispatch_preserves_markdown_attachments() {
 #[test]
 fn cd_parses_bare_quoted_and_rejects_extra_arguments() {
     let registry = makima_commands::CommandRegistry::new();
-    let _commands =
-        StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
+    let _commands = StandardCommands::register(&registry, &[]).unwrap();
     let host = Arc::new(RecordingCommandHost::default());
     let target = registry.bind_target(TargetCapabilities::ALL, host.clone());
 
@@ -249,8 +248,7 @@ fn cd_parses_bare_quoted_and_rejects_extra_arguments() {
 #[test]
 fn builtin_arguments_are_centrally_interpreted() {
     let registry = makima_commands::CommandRegistry::new();
-    let _commands =
-        StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
+    let _commands = StandardCommands::register(&registry, &[]).unwrap();
     let host = Arc::new(RecordingCommandHost::default());
     let target = registry.bind_target(TargetCapabilities::ALL, host.clone());
 
@@ -308,8 +306,7 @@ const STRUCTURED_MODEL_SPEC: &str = "openai/gpt-5";
 
 fn dispatch_model_input(input: &str) -> (makima_commands::InputDispatch, Vec<BuiltinOperation>) {
     let registry = makima_commands::CommandRegistry::new();
-    let _commands =
-        StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
+    let _commands = StandardCommands::register(&registry, &[]).unwrap();
     let host = Arc::new(RecordingCommandHost::default());
     let target = registry.bind_target(portable_capabilities(), host.clone());
     let dispatched = smol::block_on(registry.dispatch_input(&target, input.into()));
@@ -379,8 +376,7 @@ fn structured_model_rejects_invalid_input(input: &str) {
 #[test]
 fn portable_target_separates_compaction_from_session_replacement() {
     let registry = makima_commands::CommandRegistry::new();
-    let _commands =
-        StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
+    let _commands = StandardCommands::register(&registry, &[]).unwrap();
     let target = registry.bind_target(
         portable_capabilities(),
         Arc::new(RecordingCommandHost::default()),
@@ -496,8 +492,7 @@ fn session_host_dispatches_portable_state_operations() {
         model.to_string().into()
     );
     let registry = CommandRegistry::new();
-    let _commands =
-        StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
+    let _commands = StandardCommands::register(&registry, &[]).unwrap();
     let target = registry.bind_target(session_capabilities(), Arc::new(host));
     let reloaded = smol::block_on(registry.dispatch_input(&target, "/reload-context".into()));
     assert!(
@@ -534,8 +529,7 @@ const OFFLINE_MODEL: &str = "openai/gpt-5";
 #[test]
 fn portable_fast_rejects_ineligible_model_before_host_operation() {
     let registry = makima_commands::CommandRegistry::new();
-    let _commands =
-        StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
+    let _commands = StandardCommands::register(&registry, &[]).unwrap();
     let (coordinator, handle) = test_coordinator(OFFLINE_MODEL, &[OFFLINE_MODEL]);
     let host = Arc::new(SessionCommandHost::new(
         handle.control_tx.clone(),
@@ -563,8 +557,7 @@ fn portable_fast_rejects_ineligible_model_before_host_operation() {
 #[test]
 fn local_builtin_rejects_attachments() {
     let registry = makima_commands::CommandRegistry::new();
-    let commands =
-        StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
+    let commands = StandardCommands::register(&registry, &[]).unwrap();
     let target = registry.bind_target(portable_capabilities(), Arc::new(FakeCommandHost));
     let content = makima_commands::CommandContent {
         text: Arc::from("/compact"),
@@ -588,8 +581,8 @@ fn local_builtin_rejects_attachments() {
 #[test]
 fn standard_commands_register_only_once() {
     let registry = makima_commands::CommandRegistry::new();
-    let first = StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
-    let second = StandardCommands::register(&registry, &[], StandardCompletions::default());
+    let first = StandardCommands::register(&registry, &[]).unwrap();
+    let second = StandardCommands::register(&registry, &[]);
     assert!(matches!(
         second,
         Err(CommandError::Producer(message)) if message.as_ref() == STANDARD_COMMANDS_ALREADY_REGISTERED
@@ -601,7 +594,7 @@ fn standard_commands_register_only_once() {
             .unwrap()
             .is_empty()
     );
-    let third = StandardCommands::register(&registry, &[], StandardCompletions::default());
+    let third = StandardCommands::register(&registry, &[]);
     assert!(third.is_ok());
 }
 

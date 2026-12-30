@@ -30,6 +30,11 @@ local CUSTOM_MODE_STYLE = "mode_custom"
 local STREAMING = "streaming"
 local AUTO_SCROLL_PAUSED = "auto-scroll paused"
 local STORAGE_DISCONNECTED = "storage disconnected "
+local DAEMON = "[daemon]"
+local DAEMON_NEXT = "[to daemon]"
+local DAEMON_WAITS = "[to daemon, after %s]"
+local DAEMON_WAITS_MORE = "[to daemon, after %s and %d more]"
+local ATTACHED = "attached"
 local SWITCH_QUEUED = " [switch queued]"
 local THINKING_PENDING = "?"
 local THINKING_OFF = "[thinking: off]"
@@ -90,6 +95,7 @@ local LAYOUT = {
   active = { bar = TOP, side = LEFT, order = 20, priority = 65 },
   storage = { bar = TOP, side = RIGHT, order = 10, priority = 50, truncate = CUT_END },
   save_error = { bar = TOP, side = RIGHT, order = 20, priority = 50, truncate = CUT_END },
+  daemon = { bar = TOP, side = RIGHT, order = 25, priority = 55, truncate = CUT_END, min_width = 8 },
   total_cost = { bar = TOP, side = RIGHT, order = 30, priority = 40 },
   restricted = { bar = TOP, side = RIGHT, order = 40, priority = 80, pinned = true },
   permission = { bar = TOP, side = RIGHT, order = 50, priority = 80, pinned = true },
@@ -327,6 +333,22 @@ local function storage(view)
   return item("storage", spans, ERROR)
 end
 
+-- Whether the ukai daemon runs the session, or what `/rc` still waits for.
+local function daemon(view)
+  if view.status == ATTACHED then
+    return item("daemon", DAEMON, ACCENT)
+  end
+  local first = view.waiting_for[1]
+  if not first then
+    return item("daemon", DAEMON_NEXT, NOTICE)
+  end
+  local more = #view.waiting_for - 1
+  if more == 0 then
+    return item("daemon", string.format(DAEMON_WAITS, first), NOTICE)
+  end
+  return item("daemon", string.format(DAEMON_WAITS_MORE, first, more), NOTICE)
+end
+
 -- The items of {session}, by name. {agents} holds the agents' views by id,
 -- and {home} is the directory shown as `~`.
 function M.session_items(session, agents, home)
@@ -342,6 +364,9 @@ function M.session_items(session, agents, home)
   }
   if not session.storage.connected then
     items.storage = storage(session.storage)
+  end
+  if session.daemon then
+    items.daemon = daemon(session.daemon)
   end
   if session.save_error then
     items.save_error = item("save_error", session.save_error, NOTICE)

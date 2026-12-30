@@ -1,0 +1,7 @@
+        you  a question for the model
+failed  bash  echo 1$((1+1))3; sleep 100 (1 lines)
+        echo 1$((1+1))3; sleep 100
+        ──────
+        This tool call was interrupted when makima stopped. It may have partly run. Check the current
+        state before retrying, then continue your task.
+        slow  that is all of it

@@ -1,0 +1,22 @@
+{
+  "about": "an Escape that was meant for an ask does not stop the agent",
+  "behaviour": ["asks-12"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-1", "method": "session/request_permission", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "toolCall": {"toolCallId": "call_1", "title": "bash echo one echo two"}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow for the rest of this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject from now on", "kind": "reject_always"}], "_meta": {"ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7Wjmrbk8ZCWNJAB3wB"}, "tool": "bash", "scopes": ["echo one", "echo two"]}}}},
+    {"user": "escape"},
+    {"on": "thread", "never": {"method": "session/cancel"}},
+    {"wait": 450},
+    {"user": "answer", "permission": "allow_once"},
+    {"on": "thread", "expect": {"id": "ask-1"}},
+    {"user": "escape"},
+    {"on": "thread", "never": {"method": "session/cancel"}},
+    {"wait": 449},
+    {"user": "escape"},
+    {"on": "thread", "never": {"method": "session/cancel"}},
+    {"wait": 450},
+    {"user": "escape"},
+    {"on": "thread", "expect": {"method": "session/cancel"}}
+  ]
+}

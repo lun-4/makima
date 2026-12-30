@@ -1,4 +1,3 @@
-pub(crate) mod labels;
 mod mark;
 mod render;
 mod rows;
@@ -13,19 +12,17 @@ use self::rows::Row;
 pub(crate) use self::segment::RowName;
 use self::segment::{Anchor, Segment, SegmentCache};
 
-use self::labels::MessageLabels;
 use super::tool_display::{
-    RenderCtx, RoleStyle, ToolLines, append_annotation, append_background_hint, append_right_info,
-    assistant_style, build_instructions_lines, build_steps_line, build_tool_lines, done_style,
-    error_style, format_timestamp_now, instructions_search_text, post_style, search_text_for,
-    thinking_indicator, thinking_style, truncate_to_header, user_style,
+    RenderCtx, RoleStyle, ToolLines, append_background_hint, append_right_info, assistant_style,
+    build_instructions_lines, build_steps_line, build_tool_lines, done_style, error_style,
+    instructions_search_text, post_style, search_text_for, thinking_indicator, thinking_style,
+    truncate_to_header, user_style,
 };
 use super::{
-    AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, LabelOrigin, ToolRole, ToolStatus,
-    code_view::SectionFlags,
+    AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolStatus, code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
-use crate::call_rows::restore_item_for;
+use crate::call_rows::is_drawn_by_tool;
 use crate::components::keybindings::key;
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
@@ -34,12 +31,18 @@ use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
 use crate::theme::{self, ThemesProvider};
 use crate::update::LatestVersion;
-use makima_config::{ClockFormat, DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
+use makima_config::{DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
 use makima_storage::version;
 use ratatui_image::picker::Picker;
 
+use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::iter;
+use std::mem;
 use std::ops::Range;
+use std::slice;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
@@ -47,12 +50,15 @@ use std::time::Instant;
 
 use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
-use makima_agent::calls::CallRef;
 use makima_agent::{
-    AgentId, AgentRef, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
-    SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    AgentId, BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, SharedBuf,
+    ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use makima_lua::{EventHandle, MessageLabel, WARM_TOOL_CAP, WinView};
+use makima_lua::SplashLines;
+use makima_lua::{
+    BodySink, LuaPort, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest, WARM_TOOL_CAP,
+    WinView,
+};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -60,7 +66,7 @@ use ratatui::layout::Rect;
 use crate::repaint::{Cadence, Dirty};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use tracing::{debug, warn};
+use tracing::warn;
 
 const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
 /// How far outside the drawn range an image keeps its encoded protocol.
@@ -91,14 +97,34 @@ pub struct ScrollPlace {
     auto_scroll: bool,
 }
 
-struct PendingSplashFrame {
-    receiver: flume::Receiver<Option<makima_lua::SplashFrame>>,
+/// The splash as the worker draws it for this panel.
+struct ShownSplash {
+    feed: SplashFeed,
     area: Rect,
-    latest: Option<&'static str>,
+    /// Its first frame is still on the way.
+    awaited: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CallPlace {
+    message: usize,
+    /// If the message itself made it: how many calls it made before, also those that have no row any more.
+    before: Option<usize>,
+}
+
+impl CallPlace {
+    /// Which of these `calls` the call {id} is, if it still is where it was put. `before` were made earlier.
+    fn among(&self, before: usize, calls: &[DisplayMessage], id: &str) -> Option<usize> {
+        let place = self.before?.checked_sub(before)?;
+        let call = calls.get(place)?;
+        (call.role.tool_id() == Some(id)).then_some(place)
+    }
 }
 
 pub struct MessagesPanel {
     pub messages: Vec<DisplayMessage>,
+    /// Where a call was put last, by the call. It may have moved since.
+    owners: HashMap<String, CallPlace>,
     pub streaming_thinking: StreamingContent,
     pub streaming_text: StreamingContent,
     started_at: Instant,
@@ -108,6 +134,8 @@ pub struct MessagesPanel {
     /// Columns the text wraps to, without the gutter and the scrollbar.
     viewport_width: u16,
     cache: SegmentCache,
+    /// The segments of the last frame.
+    drawn: Range<usize>,
     last_total_lines: u32,
     scrollbar_hit: Option<ScrollbarHit>,
     hl_worker: RenderWorker,
@@ -128,58 +156,56 @@ pub struct MessagesPanel {
     /// Per-tool log of post-completion click rows, replayed on restore.
     lua_clicks: HashMap<String, Vec<usize>>,
     live_bufs: HashMap<String, Arc<SharedBuf>>,
-    /// Bufs of finished tools we keep polling so runtime-side warm
-    /// clicks stay visible. Purely local: every finished-tool click
-    /// carries a restore fallback, so we never track the runtime's
-    /// warm cache.
+    /// Bufs of finished tools we keep polling so clicks on the host's warm
+    /// copy stay visible. Purely local: the host falls back to a fresh body,
+    /// so we never track what it keeps warm.
     watched_bufs: VecDeque<(String, Arc<SharedBuf>)>,
     tool_output_lines: ToolOutputLines,
-    lua_event_handle: EventHandle,
-    restore_event_tx: Option<EventSender>,
-    restore_target: Option<AgentRef>,
+    /// Without one, whoever has the panel hears of clicks and brings bodies.
+    lua_event_handle: Option<LuaPort>,
+    body_sink: Option<BodySink>,
+    /// Whose chat this is, for the host to find its tool calls.
+    restore_agent: Option<AgentId>,
     copy_markdown: bool,
     powerline_arrows: bool,
     thinking_lines: i64,
     default_thinking_collapsed: bool,
     thinking_collapsed: bool,
     streaming_thinking_height: u32,
-    clock_format: ClockFormat,
     latest_version: LatestVersion,
-    /// Last-seen reported latest version; drives the Lua-side version store and
-    /// a one-shot repull when a newer version arrives.
-    last_seen_latest: Option<&'static str>,
-    /// One extra `splash.render` pull owed because the version changed; a
-    /// settled still splash re-renders its update notice exactly once.
-    force_pull_once: bool,
-    /// Whether version/update info has been forwarded to the Lua store yet.
-    /// Seeds `current` on the first pull so the notice never shows a blank
-    /// version before an update ever gets reported.
-    version_seeded: bool,
-    /// True once discovery marked the renderer dead so we stop hammering a
-    /// host with no splash.render. Reset on `SplashShown`.
-    splash_pull_suppressed: bool,
-    pending_splash_frame: Option<PendingSplashFrame>,
+    /// The latest version the Lua store knows of, `None` until it got the
+    /// first one, so the splash never shows a blank version.
+    seeded_latest: Option<Option<&'static str>>,
+    shown_splash: Option<ShownSplash>,
     /// Whether the idle splash is currently shown; transitions queue a
     /// `SplashShown`/`SplashHidden` event for the app to fire.
     splash_shown: bool,
     pending_splash_event: Option<bool>,
+    /// Where the splash was last drawn, empty while it is off screen.
     last_splash_area: Rect,
     /// One re-bake per tool per generation; `snapshot_theme_gen`
     /// only bumps when colors actually land.
     rebake_requested: HashMap<String, u64>,
     prompt_progress: Option<PromptProgress>,
-    /// The (agent, labels version, message count) the labels were last
-    /// applied for.
-    label_sync: Option<(AgentId, u64, usize)>,
-    /// The row of the latest cancel notice, for the input that the cancelled
-    /// run reports only afterwards.
-    cancel_notice: Option<usize>,
+    /// The calls whose bodies were asked for, whether anybody was there or not.
+    #[cfg(test)]
+    pub asked_bodies: RefCell<Vec<String>>,
+    /// How many messages were put into the panel, those that it had before included.
+    #[cfg(test)]
+    pub put: usize,
+}
+
+/// A structured output like a diff is drawn here with full fidelity, and a plugin would replace it
+/// with less.
+fn is_drawn_here(call: &DisplayMessage) -> bool {
+    let output = call.tool_output.as_ref();
+    output.is_some_and(|output| output.structured_display_text().is_some())
 }
 
 impl MessagesPanel {
     pub fn new(
         ui_config: UiConfig,
-        lua_event_handle: EventHandle,
+        lua_event_handle: impl Into<Option<LuaPort>>,
         provider: Arc<dyn ThemesProvider>,
     ) -> Self {
         let thinking = thinking_style();
@@ -188,6 +214,7 @@ impl MessagesPanel {
         let theme_generation = provider.generation();
         Self {
             messages: Vec::new(),
+            owners: HashMap::new(),
             streaming_thinking: StreamingContent::new(
                 thinking.prefix,
                 thinking.text_style,
@@ -207,6 +234,7 @@ impl MessagesPanel {
             viewport_width: crossterm::terminal::size()
                 .map_or(80, |(w, _)| w.saturating_sub(1 + GUTTER)),
             cache: SegmentCache::new(),
+            drawn: 0..0,
             last_total_lines: 0,
             scrollbar_hit: None,
             hl_worker: RenderWorker::new(),
@@ -225,60 +253,48 @@ impl MessagesPanel {
             live_bufs: HashMap::new(),
             watched_bufs: VecDeque::new(),
             tool_output_lines: ui_config.tool_output_lines,
-            lua_event_handle,
-            restore_event_tx: None,
-            restore_target: None,
+            lua_event_handle: lua_event_handle.into(),
+            body_sink: None,
+            restore_agent: None,
             copy_markdown: ui_config.copy_markdown,
             powerline_arrows: ui_config.powerline_arrows,
             thinking_lines: ui_config.thinking_lines,
             default_thinking_collapsed: ui_config.thinking_lines != -1,
             thinking_collapsed: ui_config.thinking_lines != -1,
             streaming_thinking_height: 0,
-            clock_format: ui_config.clock_format,
             latest_version: LatestVersion::default(),
-            last_seen_latest: None,
-            force_pull_once: false,
-            version_seeded: false,
-            splash_pull_suppressed: false,
-            pending_splash_frame: None,
+            seeded_latest: None,
+            shown_splash: None,
             splash_shown: false,
             pending_splash_event: None,
             last_splash_area: Rect::default(),
             rebake_requested: HashMap::new(),
             prompt_progress: None,
-            label_sync: None,
-            cancel_notice: None,
+            #[cfg(test)]
+            asked_bodies: RefCell::default(),
+            #[cfg(test)]
+            put: 0,
         }
     }
 
-    pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
-        self.restore_event_tx = event_tx;
+    pub fn set_body_sink(&mut self, sink: Option<BodySink>) {
+        self.body_sink = sink;
     }
 
-    pub(crate) fn set_restore_target(&mut self, target: Option<AgentRef>) {
-        self.restore_target = target;
+    pub(crate) fn set_restore_agent(&mut self, agent: Option<AgentId>) {
+        self.restore_agent = agent;
     }
 
     pub fn push(&mut self, mut msg: DisplayMessage) {
         if matches!(msg.role, DisplayRole::Thinking) {
             msg.thinking_collapsed = self.default_thinking_collapsed;
         }
-        self.messages.push(msg);
-    }
-
-    pub fn push_cancel_notice(&mut self, text: String) {
-        self.cancel_notice = Some(self.messages.len());
-        self.push(DisplayMessage::new(DisplayRole::Error, text));
-    }
-
-    /// Does nothing once the chat was reloaded: its rows then come from the
-    /// history, which has the message.
-    pub fn insert_above_cancel_notice(&mut self, msg: DisplayMessage) {
-        if let Some(row) = &mut self.cancel_notice {
-            self.messages.insert(*row, msg);
-            *row += 1;
-            self.cache.clear();
+        #[cfg(test)]
+        {
+            self.put += 1;
         }
+        own(&msg, self.messages.len(), &mut self.owners);
+        self.messages.push(msg);
     }
 
     pub fn annotate_last_user_message(&mut self, annotation: String) {
@@ -293,53 +309,201 @@ impl MessagesPanel {
         }
     }
 
-    /// Puts {agent}'s labels on its assistant and thinking messages and on
-    /// the streaming reply, asking {labels} for any it has not cached.
-    pub(crate) fn sync_labels(&mut self, agent: AgentId, labels: &mut MessageLabels) -> Dirty {
-        let state = (agent, labels.version(agent), self.messages.len());
-        if self.label_sync == Some(state) {
-            return Dirty::NO;
-        }
-        self.label_sync = Some(state);
-        let live = labels.configs().live(agent);
-        let mut dirty = Dirty::from(
-            self.streaming_thinking
-                .set_prefix(labels.prefix(MessageLabel::Thinking, agent, live))
-                | self.streaming_text.set_prefix(labels.prefix(
-                    MessageLabel::Assistant,
-                    agent,
-                    live,
-                )),
-        );
+    /// Puts {msgs} in place of everything from {from} on. What the user
+    /// unfolded stays so, and calls that are among them keep their bodies.
+    pub fn rewrite(&mut self, from: usize, msgs: Vec<DisplayMessage>) {
+        let mut before = HashMap::new();
         let mut changed = Vec::new();
-        for (index, msg) in self.messages.iter_mut().enumerate() {
-            let label = match msg.role {
-                DisplayRole::Assistant if msg.plan_path.is_none() => MessageLabel::Assistant,
-                DisplayRole::Thinking => MessageLabel::Thinking,
-                _ => continue,
-            };
-            let config = match msg.label_origin {
-                LabelOrigin::Message(id) => labels.configs().message(agent, id),
-                LabelOrigin::Config(config) => config,
-                LabelOrigin::Unset => {
-                    msg.label_origin = LabelOrigin::Config(live);
-                    live
+        if from < self.messages.len() {
+            for msg in self.messages.split_off(from) {
+                disown(&msg, &mut self.owners);
+                match msg.role.tool_id().map(str::to_owned) {
+                    Some(id) => drop(before.insert(id, msg)),
+                    None if self.is_changed(&msg) => changed.push(msg),
+                    None => {}
                 }
-            };
-            let prefix = labels.prefix(label, agent, config);
-            let shown = msg
-                .label
-                .replace(Arc::clone(&prefix))
-                .unwrap_or_else(|| labels::default_prefix(label));
-            if shown != prefix {
-                changed.push(index);
+            }
+            self.cache.cut(from);
+        }
+        for mut msg in msgs {
+            if let Some(known) = msg.role.tool_id().and_then(|id| before.remove(id)) {
+                keep_drawn(known, &mut msg);
+            }
+            let is_it = |it: &DisplayMessage| it.role == msg.role && it.text == msg.text;
+            let known = changed.iter().position(is_it).map(|at| changed.remove(at));
+            if let Some(known) = &known {
+                msg.annotation = msg.annotation.take().or(known.annotation.clone());
+                msg.result_expanded = known.result_expanded;
+            }
+            self.push(msg);
+            if let Some(known) = known.filter(|it| it.role == DisplayRole::Thinking) {
+                self.fold_thought(self.messages.len() - 1, known.thinking_collapsed);
             }
         }
-        for index in changed {
-            self.redraw(&RowName::Message(index));
-            dirty = Dirty::YES;
+    }
+
+    /// Whether the user opened or closed it, or somebody noted something beside it. No conversation has
+    /// that.
+    fn is_changed(&self, msg: &DisplayMessage) -> bool {
+        match msg.role {
+            DisplayRole::Thinking => msg.thinking_collapsed != self.default_thinking_collapsed,
+            DisplayRole::User => msg.annotation.is_some(),
+            _ => msg.result_expanded,
         }
-        dirty
+    }
+
+    pub fn fold_thought(&mut self, index: usize, is_folded: bool) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.thinking_collapsed = is_folded;
+            self.redraw(&RowName::Message(index));
+        }
+    }
+
+    /// Whoever wrote the message at {index} is called this now.
+    pub fn set_label(&mut self, index: usize, label: Option<Arc<str>>) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.label = label;
+            self.cache.mark_stale(index);
+        }
+    }
+
+    /// As a click on it does.
+    #[cfg(test)]
+    pub fn open_written_thought(&mut self) {
+        self.thinking_collapsed = false;
+    }
+
+    /// Whether the thought that is written is folded, if the user changed that. The next one is as usual.
+    pub fn take_thought_fold(&mut self) -> Option<bool> {
+        let usual = self.default_thinking_collapsed;
+        let is_folded = mem::replace(&mut self.thinking_collapsed, usual);
+        Some(is_folded).filter(|it| *it != usual && !self.streaming_thinking.is_empty())
+    }
+
+    /// The call as it stands now, with those that it made. What was drawn of them stays.
+    pub fn replace_call(&mut self, mut call: DisplayMessage) {
+        let Some(id) = call.role.tool_id().map(str::to_owned) else {
+            return;
+        };
+        let Some(known) = self.find_call_mut(&id) else {
+            return;
+        };
+        let mut before = Vec::new();
+        name_calls(&known.calls, &mut before);
+        let nothing = DisplayMessage::new(DisplayRole::Done, String::new());
+        keep_drawn(mem::replace(known, nothing), &mut call);
+        let mut after = Vec::new();
+        name_calls(&call.calls, &mut after);
+        *known = call;
+        if let Some((message, _)) = self.place_of(&id) {
+            let msg = &self.messages[message];
+            own(msg, message, &mut self.owners);
+        }
+        self.redraw_call(&id);
+        for (made, _) in after.iter().filter(|made| !before.contains(made)) {
+            self.redraw_call(made);
+        }
+    }
+
+    /// As [`Self::replace_call`], for one that runs and may have made hundreds of calls. `made` are those that
+    /// are not as they were: each takes the place of the one that is there, or comes behind all of them. After
+    /// that, the oldest `dropped` go.
+    pub fn change_call(
+        &mut self,
+        mut call: DisplayMessage,
+        made: Vec<DisplayMessage>,
+        dropped: usize,
+    ) {
+        let Some(id) = call.role.tool_id().map(str::to_owned) else {
+            return;
+        };
+        let Some((message, _)) = self.place_of(&id) else {
+            return;
+        };
+        let is_outermost = self.messages[message].role.tool_id() == Some(&*id);
+        let Some(known) = find_call_mut(slice::from_mut(&mut self.messages[message]), &id) else {
+            return;
+        };
+        let before = known.calls_before;
+        let mut calls = mem::take(&mut known.calls);
+        let nothing = DisplayMessage::new(DisplayRole::Done, String::new());
+        keep_drawn(mem::replace(known, nothing), &mut call);
+        let mut changed = Vec::new();
+        for mut made in made {
+            let Some(made_id) = made.role.tool_id().map(str::to_owned) else {
+                continue;
+            };
+            let place = self.owners.get(&made_id);
+            let place = place.and_then(|place| place.among(before, &calls, &made_id));
+            let is_it = |it: &DisplayMessage| it.role.tool_id() == Some(&*made_id);
+            let place = match place.or_else(|| calls.iter().rposition(is_it)) {
+                Some(place) => {
+                    let nothing = DisplayMessage::new(DisplayRole::Done, String::new());
+                    keep_drawn(mem::replace(&mut calls[place], nothing), &mut made);
+                    calls[place] = made;
+                    place
+                }
+                None => {
+                    calls.push(made);
+                    calls.len() - 1
+                }
+            };
+            let place = CallPlace {
+                message,
+                before: is_outermost.then_some(before + place),
+            };
+            self.owners.insert(made_id.clone(), place);
+            changed.push(made_id);
+        }
+        for gone in calls.drain(..dropped.min(calls.len())) {
+            disown(&gone, &mut self.owners);
+        }
+        call.calls = calls;
+        *known = call;
+        self.redraw_call(&id);
+        for made in changed {
+            self.redraw_call(&made);
+        }
+    }
+
+    /// What the call says, for one that has nothing drawn.
+    pub fn set_output(&mut self, tool_id: &str, text: Option<String>) {
+        let output = text.map(|text| Arc::new(ToolOutput::Plain(text.into())));
+        self.update_tool(tool_id, |msg| {
+            if output.is_some() {
+                truncate_to_header(&mut msg.text);
+            }
+            msg.tool_output = output;
+        });
+    }
+
+    pub fn set_images(&mut self, index: usize, images: Vec<ImageSource>) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.images = images;
+            self.cache.clear();
+        }
+    }
+
+    /// The calls that the last frame drew.
+    pub fn drawn_calls(&self) -> impl Iterator<Item = &str> {
+        let segments = self.cache.segments().get(self.drawn.clone());
+        let segments = segments.unwrap_or_default().iter();
+        segments.filter_map(|segment| match segment.name.as_ref()? {
+            RowName::Call(id) => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The call at {row}, and the line of its body, which counts from 1.
+    pub fn call_at(&self, row: u16, area: Rect) -> Option<(&str, Option<usize>)> {
+        let (_, segment, start) = self.segment_at(row, area)?;
+        let RowName::Call(call) = segment.name.as_ref()? else {
+            return None;
+        };
+        let row = self.doc_row(row, area) - start;
+        let line = segment.source_line_at(row, self.viewport_width);
+        let line = line.map_or(0, |line| segment.buf_row(line));
+        Some((call, (line > 0).then_some(line)))
     }
 
     pub fn messages(&self) -> &[DisplayMessage] {
@@ -353,6 +517,7 @@ impl MessagesPanel {
             }
         }
         self.messages = msgs;
+        self.owners.clear();
         self.cache.clear();
         self.expanded_rows.clear();
         self.open_rows.clear();
@@ -363,8 +528,6 @@ impl MessagesPanel {
         self.rebake_requested.clear();
         self.highlight_row = None;
         self.thinking_collapsed = self.default_thinking_collapsed;
-        self.label_sync = None;
-        self.cancel_notice = None;
         for msg in &mut self.messages {
             watch_running(msg, &mut self.live_bufs, &mut self.backgrounded_tools);
         }
@@ -389,82 +552,6 @@ impl MessagesPanel {
         self.cache.clear();
     }
 
-    pub fn thinking_delta(&mut self, text: &str) {
-        self.streaming_thinking.push(text);
-    }
-
-    pub fn end_thinking_block(&mut self) {
-        self.flush_thinking();
-    }
-
-    pub fn text_delta(&mut self, text: &str) {
-        self.flush_thinking();
-        self.streaming_text.push(text);
-    }
-
-    /// A call that is already known runs again, and starts from an empty row.
-    pub fn tool_pending(&mut self, call: &CallRef, name: &str) {
-        let row = self.new_call_row(call, name);
-        if let Some(known) = self.find_call_mut(&call.id) {
-            *known = row;
-        } else if !self.add_call_row(call, row) {
-            return;
-        }
-        self.redraw_call(&call.id);
-    }
-
-    fn new_call_row(&self, call: &CallRef, name: &str) -> DisplayMessage {
-        let role = DisplayRole::Tool(Box::new(ToolRole {
-            id: call.id.clone(),
-            status: ToolStatus::InProgress,
-            name: Arc::from(name),
-        }));
-        DisplayMessage {
-            timestamp: (!call.is_nested()).then(|| format_timestamp_now(self.clock_format)),
-            ..DisplayMessage::new(role, String::new())
-        }
-    }
-
-    /// A nested call goes under the one that made it, and leaves the reply that
-    /// streams alone. `false` when that one has no row, as after a rewind.
-    fn add_call_row(&mut self, call: &CallRef, row: DisplayMessage) -> bool {
-        let Some(parent) = &call.parent else {
-            self.flush();
-            self.messages.push(row);
-            return true;
-        };
-        let Some(parent_row) = self.find_call_mut(parent) else {
-            debug!(call_id = %call.id, %parent, "call dropped: no row for the one that made it");
-            return false;
-        };
-        parent_row.calls.push(row);
-        self.redraw_call(parent);
-        true
-    }
-
-    pub fn tool_start(&mut self, event: ToolStartEvent) {
-        if self.find_call(&event.call.id).is_none() {
-            let row = self.new_call_row(&event.call, &event.tool);
-            if !self.add_call_row(&event.call, row) {
-                return;
-            }
-        }
-        let Some(msg) = self.find_call_mut(&event.call.id) else {
-            return;
-        };
-        if let DisplayRole::Tool(tool) = &mut msg.role {
-            tool.name = Arc::clone(&event.tool);
-        }
-        msg.text = event.summary;
-        msg.tool_input = event.input.map(Arc::new);
-        msg.tool_raw_input = event.raw_input.map(Arc::new);
-        msg.tool_output = event.output.map(Arc::new);
-        msg.annotation = event.annotation;
-        msg.render_header = event.render_header;
-        msg.children = event.children;
-        self.redraw_call(&event.call.id);
-    }
-
     pub fn tool_output(&mut self, tool_id: &str, content: &str) {
         let output_lines = self.tool_output_lines;
         let Some(msg) = self.find_call_mut(tool_id) else {
@@ -480,74 +567,91 @@ impl MessagesPanel {
         self.redraw_call(tool_id);
     }
 
-    pub fn tool_done(&mut self, event: ToolDoneEvent) {
-        let had_live_buf = self.retire_live_buf(&event.call.id);
-        self.end_calls_under(&event.call.id);
-        self.backgrounded_tools.remove(&event.call.id);
-        let output_lines = self.tool_output_lines;
-        let Some(msg) = self.find_call_mut(&event.call.id) else {
-            return;
-        };
-        if let DisplayRole::Tool(t) = &mut msg.role {
-            t.status = if event.is_error {
-                ToolStatus::Error
-            } else {
-                ToolStatus::Success
-            };
-        }
-        truncate_to_header(&mut msg.text);
-        let done_annotation = event
-            .annotation
-            .as_deref()
-            .map(str::to_owned)
-            .or_else(|| event.output.annotation());
-        if let Some(suffix) = &done_annotation {
-            append_annotation(&mut msg.annotation, suffix);
-        }
+    /// Whether the row has what the worker knows of its call.
+    pub fn knows_call(&self, tool_id: &str) -> bool {
+        self.find_call(tool_id)
+            .is_some_and(|msg| msg.tool_raw_input.is_some())
+    }
 
-        match &event.output {
-            ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text)
-                if msg.render_snapshot.is_none() =>
-            {
-                if had_live_buf {
-                    // The plugin streamed a body buf but no snapshot ever
-                    // landed: this is the raw llm_output glitch users report.
-                    warn!(
-                        tool_id = %event.call.id,
-                        tool = %event.tool,
-                        is_error = event.is_error,
-                        "live buf had no snapshot at tool_done; falling back to llm_output"
-                    );
-                }
-                let tr = truncate_output(&text.text, output_lines.get(&event.tool));
-                msg.truncated_lines = tr.skipped;
-                if !tr.kept.is_empty() {
-                    msg.text = format!("{}\n{}", msg.text, tr.kept);
-                }
+    /// Those of which there is more than what the conversation says.
+    pub fn known_calls(&self) -> HashSet<&str> {
+        let mut known = HashSet::new();
+        collect_known(&self.messages, &mut known);
+        known
+    }
+
+    /// As [`Self::know_calls`], for a few that other calls made.
+    pub fn know_made(&mut self, known: Vec<(String, DisplayMessage)>) {
+        for (id, mut row) in known {
+            let Some(msg) = self.find_call_mut(&id) else {
+                continue;
+            };
+            let (body, is_backgrounded) = (row.live_body.take(), row.backgrounded);
+            know(msg, row);
+            if let Some(body) = &body {
+                msg.render_snapshot = Some(BufferSnapshot::from_arc(body.read()));
             }
-            ToolOutput::GrepResult { entries } if entries.is_empty() => {
+            if is_backgrounded {
+                self.backgrounded_tools.insert(id.clone());
+            }
+            self.live_bufs.extend(body.map(|body| (id.clone(), body)));
+            if self.cache.msg_count() > 0 {
+                self.redraw_call(&id);
+            }
+        }
+    }
+
+    /// {known} has another row for each of these calls. Those here keep what they say and how far they got.
+    /// A long session brings many at once, so this looks for all of them in one pass.
+    pub fn know_calls(&mut self, mut known: HashMap<String, DisplayMessage>) {
+        let mut found = Vec::new();
+        take_known(&mut self.messages, &mut known, &mut found);
+        for KnownCall {
+            id,
+            body,
+            is_backgrounded,
+        } in found
+        {
+            if is_backgrounded {
+                self.backgrounded_tools.insert(id.clone());
+            }
+            self.live_bufs.extend(body.map(|body| (id.clone(), body)));
+            if self.cache.msg_count() > 0 {
+                self.redraw_call(&id);
+            }
+        }
+    }
+
+    /// The event for a call that has its row by other ways.
+    pub fn started(&mut self, event: ToolStartEvent) {
+        self.update_tool(&event.call.id, |msg| {
+            msg.tool_input = event.input.map(Arc::new);
+            msg.tool_raw_input = event.raw_input.map(Arc::new);
+            msg.tool_output = event.output.map(Arc::new);
+            msg.render_header = event.render_header;
+        });
+    }
+
+    /// As [`Self::started`].
+    pub fn ended(&mut self, event: ToolDoneEvent) {
+        self.retire_live_buf(&event.call.id);
+        self.backgrounded_tools.remove(&event.call.id);
+        self.update_tool(&event.call.id, |msg| {
+            truncate_to_header(&mut msg.text);
+            let nothing_found =
+                matches!(&event.output, ToolOutput::GrepResult { entries } if entries.is_empty());
+            if nothing_found {
                 msg.text = format!("{}\n{NO_FILES_FOUND}", msg.text);
             }
-            _ => {}
-        }
-        msg.tool_output = Some(Arc::new(event.output));
-        msg.live_output = None;
-        msg.awaits_output = false;
-        msg.cut_short = event.cut_short;
-        self.redraw_call(&event.call.id);
+            msg.annotation = msg.annotation.take().or(event.output.annotation());
+            msg.tool_output = Some(Arc::new(event.output));
+            msg.cut_short = event.cut_short;
+        });
     }
 
     pub fn mark_backgrounded(&mut self, tool_id: &str) {
         self.backgrounded_tools.insert(tool_id.to_owned());
         self.redraw_call(tool_id);
-    }
-
-    pub fn update_tool_summary(&mut self, tool_id: &str, summary: &str) {
-        self.update_tool(tool_id, |msg| msg.text = summary.to_owned());
-    }
-
-    pub fn update_tool_model(&mut self, tool_id: &str, model: &str) {
-        self.update_tool(tool_id, |msg| append_annotation(&mut msg.annotation, model));
     }
 
     pub fn has_tool(&self, tool_id: &str) -> bool {
@@ -569,12 +673,7 @@ impl MessagesPanel {
         self.stop_watching(tool_id);
         self.update_tool(tool_id, |msg| {
             msg.render_snapshot = None;
-            msg.awaits_output = true;
         });
-    }
-
-    pub fn awaits_output(&self, tool_id: &str) -> bool {
-        self.find_call(tool_id).is_some_and(|msg| msg.awaits_output)
     }
 
     pub fn tool_header_snapshot(
@@ -595,24 +694,6 @@ impl MessagesPanel {
         self.redraw_call(tool_id);
     }
 
-    /// A subagent stamps its own cumulative usage on the task header, and that
-    /// header is usually the last tool of the turn, so an existing stamp wins.
-    pub fn set_turn_usage_on_last_tool(&mut self, usage: String) {
-        let last_tool = self.messages.iter().rev().find_map(|msg| match &msg.role {
-            DisplayRole::Tool(tool) => Some((tool.id.clone(), msg.turn_usage.is_none())),
-            _ => None,
-        });
-        if let Some((id, unstamped)) = last_tool
-            && unstamped
-        {
-            self.set_tool_turn_usage(&id, usage);
-        }
-    }
-
-    pub fn set_tool_turn_usage(&mut self, tool_id: &str, usage: String) {
-        self.update_tool(tool_id, |msg| msg.turn_usage = Some(usage));
-    }
-
     fn update_tool(&mut self, tool_id: &str, update_msg: impl FnOnce(&mut DisplayMessage)) {
         let Some(msg) = self.find_call_mut(tool_id) else {
             return;
@@ -621,23 +702,12 @@ impl MessagesPanel {
         self.redraw_call(tool_id);
     }
 
-    pub fn stream_reset(&mut self) {
-        self.drop_stream();
-        self.cancel_in_progress();
-    }
-
-    /// Drops the reply that streams, and leaves the calls as they are.
-    pub fn drop_stream(&mut self) {
-        self.streaming_thinking.clear();
-        self.streaming_text.clear();
-        self.thinking_collapsed = self.default_thinking_collapsed;
-    }
-
     /// Fails the calls of a turn that ended without waiting for them.
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
         for (id, tool) in self.running_in_turn() {
             if !excluded.contains(&id) {
-                self.tool_done(ToolDoneEvent::failed(id, tool, message.clone()));
+                self.stop_call(&id);
+                self.ended(ToolDoneEvent::failed(id, tool, message.clone()));
             }
         }
     }
@@ -735,10 +805,28 @@ impl MessagesPanel {
         self.messages.get(index)
     }
 
-    /// Text of the last display message (agent text or tool-call output),
-    /// used by the `/tasks` row snippet. Empty when no message yet.
+    /// The most recent message's text. Empty when no message yet.
+    #[cfg(test)]
     pub fn last_message_text(&self) -> &str {
-        self.messages.last().map(|m| m.text.as_str()).unwrap_or("")
+        self.messages.last().map_or("", |msg| &msg.text)
+    }
+
+    /// The same for the row of `/tasks`. Of a call it is what stands in its header, wherever that is: what is below
+    /// comes and goes, and with it there is no room for either.
+    pub fn last_snippet(&self) -> Cow<'_, str> {
+        let Some(last) = self.messages.last() else {
+            return Cow::Borrowed("");
+        };
+        let Some(tool) = last.role.tool_name() else {
+            return Cow::Borrowed(&last.text);
+        };
+        let in_text = last.text.lines().next().filter(|line| !line.is_empty());
+        let header =
+            || Some(last.render_header.as_ref()?.first_line_text()).filter(|it| !it.is_empty());
+        let in_text = in_text.map(Cow::Borrowed);
+        in_text
+            .or_else(|| header().map(Cow::Owned))
+            .unwrap_or(Cow::Borrowed(tool))
     }
 
     #[cfg(test)]
@@ -806,6 +894,12 @@ impl MessagesPanel {
     /// bottom line.
     pub fn set_scroll_top(&mut self, top: u32) {
         self.scroll_top = top.min(self.max_scroll());
+        self.auto_scroll = false;
+    }
+
+    /// Goes to line {top}, as far as there is one when it is drawn next.
+    pub fn return_to_line(&mut self, top: u32) {
+        self.scroll_top = top;
         self.auto_scroll = false;
     }
 
@@ -999,8 +1093,18 @@ impl MessagesPanel {
         if self.has_snapshot(tool_id) {
             let buf_row = seg.source_line_at(rel, width).map_or(0, |l| seg.buf_row(l));
             if self.tool_in_progress(tool_id) {
-                self.lua_event_handle
-                    .request_click(tool_id.to_owned(), buf_row);
+                if let Some((port, sink)) =
+                    self.lua_event_handle.as_ref().zip(self.body_sink.clone())
+                {
+                    port.click_tool(
+                        ToolClickRequest {
+                            row: buf_row,
+                            body: self.body_request(tool_id, Vec::new(), self.theme_generation),
+                            detached: false,
+                        },
+                        sink,
+                    );
+                }
                 return true;
             }
             // Recorded even when the warm path serves the click: theme
@@ -1009,26 +1113,29 @@ impl MessagesPanel {
                 .entry(tool_id.to_owned())
                 .or_default()
                 .push(buf_row);
-            let item = self.lua_restore_item(tool_id);
-            let item = item.filter(|item| !item.header_only).map(|mut item| {
-                item.clicks = self.lua_clicks[tool_id].clone();
-                item
-            });
-            let Some(tx) = self.restore_event_tx.clone() else {
+            let clicks = self.lua_clicks[tool_id].clone();
+            let Some((port, sink)) = self.lua_event_handle.as_ref().zip(self.body_sink.clone())
+            else {
                 return true;
             };
-            let eh = &self.lua_event_handle;
-            // Watching the buf means a runtime-side warm click would be
-            // visible here, so try the fast path; the fallback item lets
-            // the runtime degrade to restore+replay if its cache is cold.
-            // Without the buf only a fresh restore can show the result.
-            match (self.watching(tool_id), item) {
-                (true, Some(item)) => {
-                    eh.request_click_with_fallback(tool_id.to_owned(), buf_row, item, tx);
-                }
-                (true, None) => eh.request_click(tool_id.to_owned(), buf_row),
-                (false, Some(item)) => eh.request_restore(item, tx),
-                (false, None) => {}
+            let restorable = self.has_plugin_body(tool_id);
+            // Watching the buf means a click on the runtime's warm copy would
+            // be visible here. Without it only a fresh body can show the
+            // result.
+            let detached = !self.watching(tool_id);
+            if restorable || !detached {
+                port.click_tool(
+                    ToolClickRequest {
+                        row: buf_row,
+                        body: self.body_request(
+                            tool_id,
+                            if restorable { clicks } else { Vec::new() },
+                            self.theme_generation,
+                        ),
+                        detached,
+                    },
+                    sink,
+                );
             }
             return true;
         }
@@ -1048,7 +1155,7 @@ impl MessagesPanel {
         true
     }
 
-    fn open(&mut self, row: RowName) {
+    pub(super) fn open(&mut self, row: RowName) {
         if !self.open_rows.insert(row.clone()) {
             return;
         }
@@ -1069,19 +1176,18 @@ impl MessagesPanel {
     /// Asks the tool of a step to draw its body, which nobody needed until now.
     fn restore_step(&mut self, id: &str) {
         let theme_gen = self.theme_generation;
-        let drawn = self
-            .find_call(id)
-            .is_some_and(|msg| msg.render_snapshot.is_some() && !msg.snapshot_is_stale(theme_gen));
-        if !drawn
-            && let (Some(item), Some(tx)) = (self.lua_restore_item(id), &self.restore_event_tx)
-        {
-            self.lua_event_handle.request_restore(item, tx.clone());
+        let undrawn = self.find_call(id).is_some_and(|msg| {
+            is_drawn_by_tool(msg)
+                && (msg.render_snapshot.is_none() || msg.snapshot_is_stale(theme_gen))
+        });
+        if undrawn {
+            self.request_body(self.body_request(id, Vec::new(), theme_gen), None);
         }
     }
 
     /// Asks the tools of the steps under {id} for the one line that each has.
     fn restore_step_headers(&mut self, id: &str) {
-        let (Some(msg), Some(tx)) = (self.find_call(id), &self.restore_event_tx) else {
+        let Some(msg) = self.find_call(id) else {
             return;
         };
         let gen_now = self.theme_generation;
@@ -1089,27 +1195,20 @@ impl MessagesPanel {
             step.render_header.is_none() || step.snapshot_is_stale(gen_now)
         };
         for step in msg.calls.iter().filter(undrawn) {
-            if let Some(item) = self.closed_step_item(step, gen_now) {
-                self.lua_event_handle.request_restore(item, tx.clone());
+            if let Some(request) = self.closed_step_request(step, gen_now) {
+                self.request_body(request, None);
             }
         }
     }
 
     /// A body that was drawn before is drawn again with the header, because the
     /// two have one theme.
-    fn closed_step_item(
-        &self,
-        step: &DisplayMessage,
-        theme_gen: u64,
-    ) -> Option<makima_lua::RestoreItem> {
-        let mut item = restore_item_for(
-            step,
-            self.tool_output_lines,
-            Some(theme_gen),
-            self.restore_target.clone(),
-        )?;
-        item.header_only |= step.render_snapshot.is_none();
-        Some(item)
+    fn closed_step_request(&self, step: &DisplayMessage, theme: u64) -> Option<ToolBodyRequest> {
+        let id = step.role.tool_id().filter(|_| is_drawn_by_tool(step))?;
+        Some(ToolBodyRequest {
+            header_only: step.render_snapshot.is_none() || is_drawn_here(step),
+            ..self.body_request(id, Vec::new(), theme)
+        })
     }
 
     /// Opens what {row} had no room for, or closes it again.
@@ -1177,13 +1276,12 @@ impl MessagesPanel {
         if shown_now != self.splash_shown {
             self.splash_shown = shown_now;
             self.pending_splash_event = Some(shown_now);
-            if shown_now {
-                self.splash_pull_suppressed = false;
-            }
         }
 
-        if self.show_idle_splash() {
-            dirty |= self.pull_splash_frame();
+        if shown_now {
+            dirty |= self.follow_splash();
+        } else {
+            self.hide_splash();
         }
         dirty
     }
@@ -1222,63 +1320,73 @@ impl MessagesPanel {
         }
     }
 
-    /// Poll and request Lua `splash.render` frames without waiting for the host.
-    /// A dead renderer returns `None` once and is suppressed until `SplashShown`.
-    fn pull_splash_frame(&mut self) -> Dirty {
+    /// Shows the splash where the last frame drew it, and takes what the
+    /// worker drew since. A new size or version shows it afresh, so a still
+    /// splash draws its update notice too.
+    fn follow_splash(&mut self) -> Dirty {
+        let Some(port) = &self.lua_event_handle else {
+            return Dirty::NO;
+        };
         let latest = self.latest_version.get();
-        let version_changed = !self.version_seeded || latest != self.last_seen_latest;
-        if version_changed {
-            self.version_seeded = true;
-            self.last_seen_latest = latest;
-            self.lua_event_handle.set_version(version::CURRENT, latest);
-            self.force_pull_once = true;
+        if self.seeded_latest != Some(latest) {
+            self.seeded_latest = Some(latest);
+            port.set_version(version::CURRENT, latest);
+            self.shown_splash = None;
         }
-
         let area = self.last_splash_area;
-        let mut dirty = Dirty::NO;
-        if let Some(pending) = self.pending_splash_frame.as_ref() {
-            match pending.receiver.try_recv() {
-                Ok(frame) => {
-                    let pending = self.pending_splash_frame.take().unwrap();
-                    if pending.area == area && pending.latest == latest {
-                        self.force_pull_once = false;
-                        match frame {
-                            Some(frame) => {
-                                self.idle_splash.set_frame(Some(frame));
-                                self.splash_pull_suppressed = false;
-                                dirty = Dirty::YES;
-                            }
-                            None => {
-                                self.splash_pull_suppressed = true;
-                                self.idle_splash.set_frame(None);
-                            }
-                        }
-                    }
-                }
-                Err(flume::TryRecvError::Disconnected) => {
-                    self.pending_splash_frame = None;
-                }
-                Err(flume::TryRecvError::Empty) => return dirty,
-            }
-        }
-
         if area.width == 0 {
-            return dirty;
+            return Dirty::NO;
         }
-        let animating = self.idle_splash.cadence() == Cadence::SMOOTH;
-        let should_pull = self.force_pull_once || (animating && !self.splash_pull_suppressed);
-        if should_pull {
-            let (t, fade) = self.idle_splash.frame_inputs();
-            self.pending_splash_frame = self
-                .lua_event_handle
-                .request_splash_frame(area.width, area.height, t, fade)
-                .map(|receiver| PendingSplashFrame {
-                    receiver,
+        if self
+            .shown_splash
+            .as_ref()
+            .is_none_or(|shown| shown.area != area)
+        {
+            self.shown_splash = port
+                .show_splash(
+                    area.width,
+                    area.height,
+                    self.idle_splash.elapsed_secs(),
+                    self.idle_splash.animates(),
+                )
+                .map(|feed| ShownSplash {
+                    feed,
                     area,
-                    latest,
+                    awaited: true,
                 });
+            return Dirty::NO;
         }
-        dirty
+        let Some(shown) = &mut self.shown_splash else {
+            return Dirty::NO;
+        };
+        let Some(lines) = shown.feed.take() else {
+            if shown.feed.is_closed() {
+                self.shown_splash = None;
+            }
+            return Dirty::NO;
+        };
+        shown.awaited = false;
+        self.idle_splash.set_frame(Some(lines));
+        Dirty::YES
+    }
+
+    /// Nobody sees the splash any more. The next frame that draws it shows it
+    /// again.
+    pub(crate) fn hide_splash(&mut self) {
+        self.shown_splash = None;
+        self.last_splash_area = Rect::default();
+    }
+
+    /// For whoever has the panel without a worker, and gets the splash in another way: how large it
+    /// is, and since when it is up.
+    pub fn wanted_splash(&self) -> Option<(u16, u16, f32)> {
+        let area = self.last_splash_area;
+        let is_drawn = self.show_idle_splash() && area.width > 0;
+        is_drawn.then(|| (area.width, area.height, self.idle_splash.elapsed_secs()))
+    }
+
+    pub fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
+        self.idle_splash.set_frame(frame);
     }
 
     /// The app drains this each tick and fires the matching autocmd.
@@ -1287,23 +1395,20 @@ impl MessagesPanel {
     }
 
     #[cfg(test)]
-    pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
+    pub fn splash_frame(&self) -> Option<&SplashLines> {
         self.idle_splash.frame()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_splash_frame(&mut self, frame: Option<makima_lua::SplashFrame>) {
-        self.idle_splash.set_frame(frame);
     }
 
     #[cfg(test)]
     pub(crate) fn advance_splash_past_fade(&mut self) {
         self.idle_splash.advance_past_fade();
+        self.shown_splash = None;
     }
 
     #[cfg(test)]
     pub(crate) fn advance_splash(&mut self, by: Duration) {
         self.idle_splash.advance(by);
+        self.shown_splash = None;
     }
 
     #[cfg(test)]
@@ -1311,22 +1416,12 @@ impl MessagesPanel {
         self.latest_version = latest_version;
     }
 
-    /// Blocks until the outstanding `splash.render` request is answered, and
-    /// keeps the answer queued so the next [`Self::tick`] applies it.
+    /// Blocks until the next splash frame is there for [`Self::tick`].
     #[cfg(test)]
     pub(crate) fn await_splash_reply(&mut self, timeout: Duration) {
-        let Some(pending) = self.pending_splash_frame.as_mut() else {
-            return;
-        };
-        let frame = pending
-            .receiver
-            .recv_timeout(timeout)
-            .expect("splash host answered the pull");
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        reply_tx
-            .send(frame)
-            .expect("the receiver outlives the send");
-        pending.receiver = reply_rx;
+        if let Some(shown) = &mut self.shown_splash {
+            shown.feed.wait_for_test(timeout);
+        }
     }
 
     pub fn cadence(&self) -> Cadence {
@@ -1346,7 +1441,11 @@ impl MessagesPanel {
             Cadence::when(smooth, Cadence::SMOOTH),
             Cadence::when(self.show_idle_splash(), self.idle_splash.cadence()),
             Cadence::when(
-                self.show_idle_splash() && self.pending_splash_frame.is_some(),
+                self.show_idle_splash()
+                    && self
+                        .shown_splash
+                        .as_ref()
+                        .is_some_and(|shown| shown.awaited),
                 Cadence::PENDING,
             ),
         ])
@@ -1388,10 +1487,7 @@ impl MessagesPanel {
         }
 
         if self.show_idle_splash() {
-            if self.last_splash_area != area {
-                self.last_splash_area = area;
-                self.force_pull_once = true;
-            }
+            self.last_splash_area = area;
             let accent = self.accent.resolve();
             self.idle_splash.render(area, frame.buffer_mut(), accent);
             return;
@@ -1506,6 +1602,7 @@ impl MessagesPanel {
             last_drawn = i;
         }
         self.release_images_outside(first_drawn, last_drawn);
+        self.drawn = first_drawn..(last_drawn + 1).min(self.cache.len());
 
         let mut height_idx = 0usize;
         let streamed: [(&StreamingContent, DisplayRole, bool); 2] = [
@@ -1651,7 +1748,7 @@ impl MessagesPanel {
         }
     }
 
-    fn tool_in_progress(&self, tool_id: &str) -> bool {
+    pub fn tool_in_progress(&self, tool_id: &str) -> bool {
         self.find_call(tool_id)
             .and_then(|msg| msg.role.tool_status())
             .is_some_and(|status| status == ToolStatus::InProgress)
@@ -1697,37 +1794,65 @@ impl MessagesPanel {
         true
     }
 
-    fn has_snapshot(&self, tool_id: &str) -> bool {
+    pub fn tool_name(&self, tool_id: &str) -> Option<&str> {
+        match &self.find_call(tool_id)?.role {
+            DisplayRole::Tool(tool) => Some(&tool.name),
+            _ => None,
+        }
+    }
+
+    pub fn has_snapshot(&self, tool_id: &str) -> bool {
         self.find_call(tool_id)
             .is_some_and(|msg| msg.render_snapshot.is_some())
     }
 
-    fn lua_restore_item(&self, tool_id: &str) -> Option<makima_lua::RestoreItem> {
-        restore_item_for(
-            self.find_call(tool_id)?,
-            self.tool_output_lines,
-            Some(self.theme_generation),
-            self.restore_target.clone(),
-        )
+    fn has_plugin_body(&self, tool_id: &str) -> bool {
+        self.find_call(tool_id)
+            .is_some_and(|msg| is_drawn_by_tool(msg) && !is_drawn_here(msg))
+    }
+
+    fn body_request(&self, tool_id: &str, clicks: Vec<usize>, theme: u64) -> ToolBodyRequest {
+        ToolBodyRequest {
+            id: tool_id.to_owned(),
+            agent: self.restore_agent,
+            clicks,
+            theme,
+            header_only: self.find_call(tool_id).is_some_and(is_drawn_here),
+        }
+    }
+
+    /// Asks for the bodies of {calls} of a transcript just loaded.
+    pub(crate) fn request_bodies(&self, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
+        let theme = self.provider.generation();
+        for id in calls {
+            self.request_body(self.body_request(&id, Vec::new(), theme), batch.cloned());
+        }
+    }
+
+    /// Without a worker there is nobody to ask.
+    fn request_body(&self, request: ToolBodyRequest, batch: Option<Arc<RestoreBatch>>) {
+        #[cfg(test)]
+        self.asked_bodies.borrow_mut().push(request.id.clone());
+        if let Some((port, sink)) = self.lua_event_handle.as_ref().zip(self.body_sink.clone()) {
+            port.request_tool_body(request, sink, batch);
+        }
     }
 
     /// Re-restores every snapshot still painted with old-theme colors.
     /// Replies carry a generation so stale ones can't overwrite fresher colors.
     fn rebake_stale_snapshots(&mut self, current_gen: u64) {
-        let Some(tx) = self.restore_event_tx.clone() else {
+        if self.lua_event_handle.is_none() || self.body_sink.is_none() {
             return;
-        };
-        let eh = &self.lua_event_handle;
+        }
         self.rebake_requested.retain(|_, g| *g >= current_gen);
         let mut stale = Vec::new();
         for msg in &self.messages {
             self.collect_stale(msg, true, current_gen, &mut stale);
         }
         let mut requested = Vec::new();
-        for (id, mut item) in stale {
-            item.clicks = self.lua_clicks.get(&id).cloned().unwrap_or_default();
-            eh.request_restore(item, tx.clone());
-            requested.push(id);
+        for request in stale {
+            requested.push(request.id.clone());
+            self.request_body(request, None);
         }
         for id in requested {
             // The watched buf still carries old-theme lines; clicks in
@@ -1744,23 +1869,19 @@ impl MessagesPanel {
         msg: &DisplayMessage,
         open: bool,
         current_gen: u64,
-        stale: &mut Vec<(String, makima_lua::RestoreItem)>,
+        stale: &mut Vec<ToolBodyRequest>,
     ) {
         let Some(id) = msg.role.tool_id() else {
             return;
         };
         if self.should_request_rebake(id, msg.snapshot_is_stale(current_gen), current_gen) {
-            let item = if open {
-                restore_item_for(
-                    msg,
-                    self.tool_output_lines,
-                    Some(current_gen),
-                    self.restore_target.clone(),
-                )
+            let request = if open {
+                is_drawn_by_tool(msg).then(|| self.body_request(id, Vec::new(), current_gen))
             } else {
-                self.closed_step_item(msg, current_gen)
+                self.closed_step_request(msg, current_gen)
             };
-            stale.extend(item.map(|item| (id.to_owned(), item)));
+            let clicks = self.lua_clicks.get(id).cloned().unwrap_or_default();
+            stale.extend(request.map(|request| ToolBodyRequest { clicks, ..request }));
         }
         let steps = !rows::shows_calls(msg);
         let listed = !steps || self.open_rows.contains(&RowName::Steps(id.to_owned()));
@@ -1830,25 +1951,50 @@ impl MessagesPanel {
         }
     }
 
+    /// The message that the call {id} is drawn in, and which of the calls it is that this made itself. A long
+    /// session looks for each of its calls, and a script makes thousands, so this does not go through them as
+    /// long as nothing moved.
+    fn place_of(&self, id: &str) -> Option<(usize, Option<usize>)> {
+        let known = self.owners.get(id).and_then(|place| {
+            let msg = self.messages.get(place.message)?;
+            let among = place.among(msg.calls_before, &msg.calls, id);
+            let is_in_it = among.is_some() || find_call(slice::from_ref(msg), id).is_some();
+            is_in_it.then_some((place.message, among))
+        });
+        known.or_else(|| {
+            let has_it = |msg| find_call(slice::from_ref(msg), id).is_some();
+            Some((self.messages.iter().rposition(has_it)?, None))
+        })
+    }
+
     fn find_call(&self, id: &str) -> Option<&DisplayMessage> {
-        find_call(&self.messages, id)
+        let (message, among) = self.place_of(id)?;
+        let msg = &self.messages[message];
+        match among {
+            Some(place) => msg.calls.get(place),
+            None => find_call(slice::from_ref(msg), id),
+        }
     }
 
     fn find_call_mut(&mut self, id: &str) -> Option<&mut DisplayMessage> {
-        find_call_mut(&mut self.messages, id)
+        let (message, among) = self.place_of(id)?;
+        let msg = &mut self.messages[message];
+        match among {
+            Some(place) => msg.calls.get_mut(place),
+            None => find_call_mut(slice::from_mut(msg), id),
+        }
     }
 
     /// The message that the call {id} is drawn in, and the calls from the
     /// outermost one down to it.
     fn path_to(&self, id: &str) -> Option<(usize, Vec<&DisplayMessage>)> {
-        self.messages
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(owner, msg)| {
-                let mut path = Vec::new();
-                push_path(msg, id, &mut path).then_some((owner, path))
-            })
+        let (owner, among) = self.place_of(id)?;
+        let msg = &self.messages[owner];
+        if let Some(place) = among {
+            return Some((owner, vec![msg, &msg.calls[place]]));
+        }
+        let mut path = Vec::new();
+        push_path(msg, id, &mut path).then_some((owner, path))
     }
 
     fn rctx(&self, width: u16) -> RenderCtx<'_> {
@@ -1859,7 +2005,20 @@ impl MessagesPanel {
         }
     }
 
+    /// As [`Self::register_live_buf`], for a row that knows how far its call got.
+    pub fn draws_into(&mut self, id: String, body: Arc<SharedBuf>) {
+        if self.find_call(&id).is_some() {
+            self.live_bufs.insert(id, body);
+        }
+    }
+
     pub fn register_live_buf(&mut self, id: String, body: Arc<SharedBuf>) {
+        // A chat that was loaded while the call ran shows it as done.
+        self.update_tool(&id, |msg| {
+            if let DisplayRole::Tool(tool) = &mut msg.role {
+                tool.status = ToolStatus::InProgress;
+            }
+        });
         if self.find_call(&id).is_some() {
             self.live_bufs.insert(id, body);
         }
@@ -1912,7 +2071,7 @@ impl MessagesPanel {
         tl
     }
 
-    fn flush_thinking(&mut self) {
+    pub fn flush_thinking(&mut self) {
         if self.streaming_thinking.is_empty() {
             return;
         }
@@ -2022,15 +2181,15 @@ impl MessagesPanel {
     }
 
     fn drain_highlights(&mut self) -> Dirty {
+        let results = iter::from_fn(|| self.hl_worker.try_recv());
+        let mut results: HashMap<u64, _> = results.map(|it| (it.id, it.lines)).collect();
+        if results.is_empty() {
+            return Dirty::NO;
+        }
         let mut dirty = Dirty::NO;
-        while let Some(result) = self.hl_worker.try_recv() {
-            if let Some(seg) = self
-                .cache
-                .segments_mut()
-                .iter_mut()
-                .find(|s| s.matches_pending_highlight(result.id))
-            {
-                seg.apply_highlight_result(result.lines);
+        for seg in self.cache.segments_mut() {
+            if let Some(lines) = seg.pending_highlight().and_then(|id| results.remove(&id)) {
+                seg.apply_highlight_result(lines);
                 dirty = Dirty::YES;
             }
         }
@@ -2053,7 +2212,9 @@ impl MessagesPanel {
             .flatten();
         self.lay_out(owner);
         for row in &rows {
-            self.redraw(row);
+            if let Some(index) = self.cache.find_in(self.cache.rows_of(owner), row) {
+                self.redraw_at(index);
+            }
         }
         if let Some(anchor) = anchor
             && let Some(offset) = self.cache.anchor_offset(&anchor, width)
@@ -2290,6 +2451,144 @@ fn find_call<'a>(messages: &'a [DisplayMessage], id: &str) -> Option<&'a Display
             find_call(&msg.calls, id)
         }
     })
+}
+
+/// {msg} is {message} from now on.
+fn own(msg: &DisplayMessage, message: usize, owners: &mut HashMap<String, CallPlace>) {
+    if let Some(id) = msg.role.tool_id() {
+        let place = CallPlace {
+            message,
+            before: None,
+        };
+        owners.insert(id.to_owned(), place);
+    }
+    for (place, call) in msg.calls.iter().enumerate() {
+        let before = Some(msg.calls_before + place);
+        own_call(call, CallPlace { message, before }, owners);
+    }
+}
+
+fn own_call(call: &DisplayMessage, place: CallPlace, owners: &mut HashMap<String, CallPlace>) {
+    if let Some(id) = call.role.tool_id() {
+        owners.insert(id.to_owned(), place);
+    }
+    let below = CallPlace {
+        before: None,
+        ..place
+    };
+    for call in &call.calls {
+        own_call(call, below, owners);
+    }
+}
+
+/// The calls of a message that goes.
+fn disown(msg: &DisplayMessage, owners: &mut HashMap<String, CallPlace>) {
+    if let Some(id) = msg.role.tool_id() {
+        owners.remove(id);
+    }
+    for call in &msg.calls {
+        disown(call, owners);
+    }
+}
+
+fn collect_known<'a>(messages: &'a [DisplayMessage], known: &mut HashSet<&'a str>) {
+    for msg in messages {
+        if msg.tool_raw_input.is_some() {
+            known.extend(msg.role.tool_id());
+        }
+        collect_known(&msg.calls, known);
+    }
+}
+
+/// What the panel has to keep of a call that it knows now.
+struct KnownCall {
+    id: String,
+    body: Option<Arc<SharedBuf>>,
+    is_backgrounded: bool,
+}
+
+/// As [`find_call_mut`], the last row of a call is the one that counts.
+fn take_known(
+    messages: &mut [DisplayMessage],
+    known: &mut HashMap<String, DisplayMessage>,
+    found: &mut Vec<KnownCall>,
+) {
+    for msg in messages.iter_mut().rev() {
+        if known.is_empty() {
+            return;
+        }
+        let row = msg.role.tool_id().and_then(|id| known.remove_entry(id));
+        if let Some((id, mut row)) = row {
+            found.push(KnownCall {
+                id,
+                body: row.live_body.take(),
+                is_backgrounded: row.backgrounded,
+            });
+            know(msg, row);
+            if let Some(KnownCall {
+                body: Some(body), ..
+            }) = found.last()
+            {
+                msg.render_snapshot = Some(BufferSnapshot::from_arc(body.read()));
+            }
+        }
+        take_known(&mut msg.calls, known, found);
+    }
+}
+
+fn know(msg: &mut DisplayMessage, known: DisplayMessage) {
+    msg.tool_input = known.tool_input;
+    msg.tool_raw_input = known.tool_raw_input;
+    // One that is about to start is saved as if it had been interrupted.
+    let is_over = msg.role.tool_status() != Some(ToolStatus::InProgress);
+    if is_over || known.role.tool_status() == Some(ToolStatus::InProgress) {
+        msg.annotation = msg.annotation.take().or(known.annotation);
+        msg.tool_output = known.tool_output;
+        msg.cut_short = known.cut_short;
+    }
+    msg.render_header = known.render_header.or(msg.render_header.take());
+    msg.agent_link = known.agent_link.or(msg.agent_link);
+    if msg.tool_output.is_some() {
+        truncate_to_header(&mut msg.text);
+    }
+}
+
+/// What a worker drew of a call, which comes only once.
+fn keep_drawn(known: DisplayMessage, now: &mut DisplayMessage) {
+    now.render_snapshot = known.render_snapshot;
+    now.render_header = known.render_header;
+    now.tool_output = now.tool_output.take().or(known.tool_output);
+    now.tool_input = now.tool_input.take().or(known.tool_input);
+    now.tool_raw_input = now.tool_raw_input.take().or(known.tool_raw_input);
+    now.agent_link = now.agent_link.or(known.agent_link);
+    now.annotation = now.annotation.take().or(known.annotation);
+    now.cut_short |= known.cut_short;
+    if now.tool_output.is_some() {
+        truncate_to_header(&mut now.text);
+    } else if known.live_output.is_some() {
+        now.text = known.text;
+        now.live_output = known.live_output;
+        now.truncated_lines = known.truncated_lines;
+    }
+    now.snapshot_theme_gen = known.snapshot_theme_gen;
+    now.timestamp = now.timestamp.take().or(known.timestamp);
+    let mut made = known.calls;
+    for call in &mut now.calls {
+        let is_it = |made: &DisplayMessage| made.role.tool_id() == call.role.tool_id();
+        if let Some(place) = made.iter().position(is_it) {
+            keep_drawn(made.swap_remove(place), call);
+        }
+    }
+}
+
+/// The calls, at any depth, each with how far it got.
+fn name_calls(calls: &[DisplayMessage], found: &mut Vec<(String, ToolStatus)>) {
+    for call in calls {
+        if let DisplayRole::Tool(tool) = &call.role {
+            found.push((tool.id.clone(), tool.status));
+        }
+        name_calls(&call.calls, found);
+    }
 }
 
 fn find_call_mut<'a>(

@@ -17,7 +17,7 @@ use makima_storage::defaults::DefaultsStore;
 use serde_json::Value;
 use test_case::test_case;
 
-use super::{ScriptedBackend, input, policy, spawn, until};
+use super::{Gate, ScriptedBackend, input, policy, spawn, until};
 use crate::actor::ActorCheckpoint;
 use crate::actor::{
     ActorError, ActorEvent, ConfigChange, ConfigPatch, EffectiveAgentConfig, PendingQueueEntry,
@@ -1754,6 +1754,84 @@ fn refresh_queued_behind_a_patch_refreshes_the_patched_model() {
             futures_lite::future::zip(refreshed, async { patch.commit().unwrap() }).await;
         let committed = refreshed.config;
         assert_eq!(committed.config.model.context_window, DISCOVERED_WINDOW);
+        actor.close();
+        task.await;
+    });
+}
+
+#[test_case(false, true ; "rediscovered_model_facts")]
+#[test_case(true, false ; "a_change_by_the_user")]
+fn only_a_change_by_the_user_separates_messages(by_user: bool, joins: bool) {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        let observed = Arc::clone(&backend.state);
+        let (actor, task) = spawn(backend);
+        let mut settings = policy(false);
+        settings.model = cold_model(DISCOVERED_MODEL_ID);
+        let config = EffectiveAgentConfig::new(settings, AgentMode::Build);
+        actor.initialize_config(config.clone()).unwrap();
+        let submit = |text: &str| {
+            actor
+                .submit(input(text), None, text.into(), Default::default())
+                .unwrap()
+        };
+        let running = submit("running");
+        until(|| observed.entered.load(Ordering::SeqCst) == 1).await;
+        let change = if by_user {
+            ConfigChange::ToggleWorkflow
+        } else {
+            ConfigChange::rediscovered(&config, &discovery_registry(discovered_window()))
+                .await
+                .unwrap()
+        };
+        let reserved = actor.reserve_prepared_operation(None).unwrap();
+        if !by_user {
+            reserved.mark_unasked().unwrap();
+        }
+        let meanwhile = submit("before it is committed");
+        reserved.commit_when_ready(Some(change)).await.unwrap();
+        let after = submit("after it");
+        actor.push_compact(1, None).unwrap();
+        let input = actor.input();
+        // The scripted turn leaves its own message in the queue.
+        assert_eq!(input.queue.len(), 4);
+        assert_eq!(input.joined, if joins { 4 } else { 1 });
+        gate.open();
+        assert_eq!(meanwhile.turn_id() == running.turn_id(), joins);
+        assert_eq!(after.turn_id() == running.turn_id(), joins);
+        after.wait().await;
+        actor.close();
+        task.await;
+    });
+}
+
+/// The refresh is reserved while the turn is still on its way to the runner.
+#[test]
+fn a_message_joins_a_waiting_turn_across_a_refresh() {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (actor, task) = spawn(ScriptedBackend::gated(Arc::clone(&gate)));
+        actor
+            .initialize_config(EffectiveAgentConfig::new(policy(false), AgentMode::Build))
+            .unwrap();
+        let submit = |text: &str, when: SubmitWhen| {
+            actor
+                .submit(input(text), None, text.into(), when.into())
+                .unwrap()
+        };
+        submit("running", SubmitWhen::Queue);
+        let waiting = submit("waiting", SubmitWhen::Join);
+        let refresh = actor.reserve_prepared_operation(None).unwrap();
+        refresh.mark_unasked().unwrap();
+        let joined = submit("behind the refresh", SubmitWhen::Join);
+        assert_eq!(joined.turn_id(), waiting.turn_id());
+        let change = actor.reserve_prepared_operation(None).unwrap();
+        let separate = submit("behind a change", SubmitWhen::Join);
+        assert_ne!(separate.turn_id(), waiting.turn_id());
+        drop((refresh, change));
+        gate.open();
+        separate.wait().await;
         actor.close();
         task.await;
     });

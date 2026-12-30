@@ -1,0 +1,23 @@
+{
+  "about": "a command that goes on after the user left is there again when they come back, and can be stopped",
+  "behaviour": ["shell-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "!npm run dev"},
+    {"on": "thread", "expect": {"method": "_makima/session/shell/run", "params": {"id": "shell-1", "command": "npm run dev"}}},
+    {"user": "leave"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/shell/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "id": "shell-1", "news": {"type": "output", "content": "it listens"}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "wish", "method": "_makima/ui/action", "params": {"action": "open_picker"}}},
+    {"on": "thread", "expect": {"id": "wish", "error": {"code": -32010}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7Wjev8MQbsJV7EtMb9", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "assistant", "content": [{"type": "text", "text": "said meanwhile"}]}}}}},
+    {"on": "thread", "skip": true},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"on": "thread", "never": {"method": "_ukai/thread/open"}},
+    {"see": {"thread": {"link": {"state": "ready"}, "items": [{"user": "a question for the model"}, {"user": "! npm run dev"}, {"call": "shell-1", "state": "running", "last_line": "it listens"}, {"agent": "said meanwhile"}], "is_working": true}}},
+    {"user": "stop"},
+    {"on": "thread", "expect": {"method": "_makima/session/shell/cancel", "params": {"id": "shell-1"}}},
+    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"user": "! npm run dev"}, {"call": "shell-1", "state": "failed"}, {"agent": "said meanwhile"}]}}},
+    {"see": {"notices": []}}
+  ]
+}

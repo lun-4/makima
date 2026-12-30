@@ -5,6 +5,9 @@ use makima_agent::{ActorBackend, AgentLimits, AgentManagerHandle};
 use makima_lua::orchestration::{AgentOrchestration, CommandRunner, TrustedTarget};
 use makima_lua::test_support::PluginHostTestExt;
 
+/// Only a makima that knows ukai has it.
+const HANDS_OVER: &str = "/rc";
+
 const PICKER_TITLE: &str = " Sessions ";
 
 const TYPO_FIELD_UNKNOWN: &str = "unknown field `typo`";
@@ -142,108 +145,112 @@ fn bundled_commands_project_complete_metadata() {
         .collect();
     commands.sort_by(|left, right| left.0.cmp(&right.0));
 
-    assert_eq!(
-        commands,
-        [
-            (
-                "/automode".into(),
-                "Toggle bash auto mode (classifier gates every bash command)".into(),
-                None,
-                false
-            ),
-            (
-                "/btw".into(),
-                "Ask a quick question (tools are never run, no history pollution)".into(),
-                Some("<question>".into()),
-                false
-            ),
-            (
-                "/build".into(),
-                "Switch to build mode (full tool access)".into(),
-                None,
-                false
-            ),
-            (
-                "/goal".into(),
-                "Show, set, pause, resume, or clear the root session goal".into(),
-                Some("[objective]".into()),
-                true
-            ),
-            (
-                "/history".into(),
-                "Browse and reuse earlier prompts".into(),
-                None,
-                true
-            ),
-            (
-                "/memory".into(),
-                "View, edit, and delete memory files".into(),
-                None,
-                true
-            ),
-            (
-                "/options".into(),
-                "Browse and change session options".into(),
-                None,
-                true
-            ),
-            (
-                "/plan".into(),
-                "Switch to plan mode (analyse and write only the plan file)".into(),
-                None,
-                false
-            ),
-            (
-                "/rename".into(),
-                "Rename the current session".into(),
-                None,
-                true
-            ),
-            (
-                "/resend".into(),
-                "Send the last request again with the current model and options".into(),
-                None,
-                true
-            ),
-            (
-                "/sessions".into(),
-                "Browse and switch sessions".into(),
-                Some("[query]".into()),
-                true
-            ),
-            (
-                "/splash".into(),
-                "Preview and select a splash renderer".into(),
-                Some("[splash]".into()),
-                true
-            ),
-            (
-                "/splash-fps".into(),
-                "Toggle the splash fps overlay: live fps and per-frame render time.".into(),
-                None,
-                true
-            ),
-            (
-                "/task-retire".into(),
-                "Retire an accessible quiescent leaf agent, preserving its history and results."
-                    .into(),
-                Some("<task_or_agent_id>".into()),
-                false
-            ),
-            (
-                "/thinking".into(),
-                "Set thinking effort (bare opens a selector)".into(),
-                Some("[effort]".into()),
-                false
-            ),
-            (
-                "/usage".into(),
-                "Show provider quota and focused-session token usage".into(),
-                None,
-                true
-            ),
-        ]
-    );
+    let mut expected: Vec<(String, String, Option<String>, bool)> = vec![
+        (
+            "/automode".into(),
+            "Toggle bash auto mode (classifier gates every bash command)".into(),
+            None,
+            false,
+        ),
+        (
+            "/btw".into(),
+            "Ask a quick question (tools are never run, no history pollution)".into(),
+            Some("<question>".into()),
+            false,
+        ),
+        (
+            "/build".into(),
+            "Switch to build mode (full tool access)".into(),
+            None,
+            false,
+        ),
+        (
+            "/goal".into(),
+            "Show, set, pause, resume, or clear the root session goal".into(),
+            Some("[objective]".into()),
+            true,
+        ),
+        (
+            "/history".into(),
+            "Browse and reuse earlier prompts".into(),
+            None,
+            true,
+        ),
+        (
+            "/memory".into(),
+            "View, edit, and delete memory files".into(),
+            None,
+            true,
+        ),
+        (
+            "/options".into(),
+            "Browse and change session options".into(),
+            None,
+            true,
+        ),
+        (
+            "/plan".into(),
+            "Switch to plan mode (analyse and write only the plan file)".into(),
+            None,
+            false,
+        ),
+        (
+            HANDS_OVER.into(),
+            "Hand this session to the ukai daemon, or call that off while it waits".into(),
+            Some("[stop]".into()),
+            true,
+        ),
+        (
+            "/rename".into(),
+            "Rename the current session".into(),
+            None,
+            true,
+        ),
+        (
+            "/resend".into(),
+            "Send the last request again with the current model and options".into(),
+            None,
+            true,
+        ),
+        (
+            "/sessions".into(),
+            "Browse and switch sessions".into(),
+            Some("[query]".into()),
+            true,
+        ),
+        (
+            "/splash".into(),
+            "Preview and select a splash renderer".into(),
+            Some("[splash]".into()),
+            true,
+        ),
+        (
+            "/splash-fps".into(),
+            "Toggle the splash fps overlay: live fps and per-frame render time.".into(),
+            None,
+            true,
+        ),
+        (
+            "/task-retire".into(),
+            "Retire an accessible quiescent leaf agent, preserving its history and results.".into(),
+            Some("<task_or_agent_id>".into()),
+            false,
+        ),
+        (
+            "/thinking".into(),
+            "Set thinking effort (bare opens a selector)".into(),
+            Some("[effort]".into()),
+            false,
+        ),
+        (
+            "/usage".into(),
+            "Show provider quota and focused-session token usage".into(),
+            None,
+            true,
+        ),
+    ];
+    expected.retain(|(name, ..)| cfg!(feature = "ukai") || name != HANDS_OVER);
+    assert_eq!(commands, expected);
 }
 
 #[test]
@@ -1679,6 +1686,7 @@ makima.api.register_tool({
             new = function() return makima.session.new() end,
             focus = function() return makima.session.focus(input.session) end,
             delete = function() return makima.session.delete(input.session) end,
+            hand_over = function() return makima.session.hand_over() end,
             read = function() return makima.session.read({}) end,
             messages = function() return makima.session.messages({ session = input.session }) end,
         }
@@ -1693,6 +1701,7 @@ makima.api.register_tool({
 #[test_case::test_case("new", AgentApiError::DelegatedSessionLifecycle.message() ; "new")]
 #[test_case::test_case("focus", AgentApiError::DelegatedSessionLifecycle.message() ; "focus")]
 #[test_case::test_case("delete", AgentApiError::DelegatedSessionLifecycle.message() ; "delete")]
+#[cfg_attr(feature = "ukai", test_case::test_case("hand_over", AgentApiError::DelegatedSessionLifecycle.message() ; "hand_over"))]
 #[test_case::test_case("read", AgentApiError::SessionRequired.message() ; "read")]
 fn tool_handlers_cannot_reach_other_sessions_or_focus(call: &str, expected: &str) {
     let (reg, host) = builtins_host();

@@ -21,6 +21,7 @@ use makima_storage::checkpoint::CheckpointAck;
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::model::read_model;
 use makima_storage::sessions::read_prefs;
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::thread;
@@ -901,15 +902,16 @@ fn prepared_session_reconciles_plugin_replacement_before_activation() {
     });
 }
 
+/// It registered after the validator had seen who is there.
 #[test]
-fn replacement_reprepares_session_activated_during_validator() {
+fn session_activated_during_validator_gets_the_options_too() {
     smol::block_on(async {
         let catalog = SessionOptionCatalog::default();
-        let id = MakimaId::generate();
-        let current = register_with_catalog(id, writer(false), &catalog);
-        let mut replacement_params = params(id, writer(false));
-        replacement_params.catalog = catalog.clone();
-        let replacement = PreparedSessionCoordinator::new(replacement_params).unwrap();
+        let (earlier, later) = (MakimaId::generate(), MakimaId::generate());
+        let current = register_with_catalog(earlier, writer(false), &catalog);
+        let mut newcomer = params(later, writer(false));
+        newcomer.catalog = catalog.clone();
+        let newcomer = PreparedSessionCoordinator::new(newcomer).unwrap();
         let (started_tx, started_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
         let gate = Arc::new(AtomicBool::new(true));
@@ -937,28 +939,22 @@ fn replacement_reprepares_session_activated_during_validator() {
             }
         });
         started_rx.recv_async().await.unwrap();
-        assert!(matches!(
-            current.read.options.try_reserve(None),
-            Err(SessionOptionError::Busy)
-        ));
-        let activated = replacement.activate_replacing(&current).unwrap();
+        let newcomer = newcomer.activate().unwrap();
         release_tx.send_async(()).await.unwrap();
-        let committed = replace.await.unwrap();
-        assert_eq!(committed.len(), 1);
-        assert_eq!(committed[0].0, id);
-        assert!(
-            activated
-                .read()
-                .options()
-                .options
-                .iter()
-                .any(|option| option.definition.id.as_ref() == "test.choice"
-                    && option.current_value.as_ref() == "a")
-        );
-        assert!(
-            matches!(current.set_option(YOLO_OPTION_ID, ENABLED_VALUE).await, Err(ConfigChangeError::Coordinator(SessionCoordinatorError::StaleSession(stale))) if stale == id)
-        );
-        activated.close().await.unwrap();
+        let committed: BTreeSet<_> = replace
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(committed, [earlier, later].into());
+        for session in [current, newcomer] {
+            let options = session.read().options();
+            let mut options = options.options.iter();
+            let choice = options.find(|option| option.definition.id.as_ref() == "test.choice");
+            assert_eq!(choice.unwrap().current_value.as_ref(), "a");
+            session.close().await.unwrap();
+        }
     });
 }
 

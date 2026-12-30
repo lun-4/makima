@@ -1,0 +1,16 @@
+{
+  "about": "who closes the editor by mistake loses nothing",
+  "behaviour": ["editor-1", "editor-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 1, "method": "_makima/ui/action", "params": {"type": "open_editor", "edit": "CiM73hctC74tVpBE38bvV", "path": "/tmp/note.txt", "file_name": "note.txt", "content": "before"}}},
+    {"see": {"thread": {"surfaces": {"editor": {"is_unsaved": false, "asks_to_discard": false}}}}},
+    {"user": "touch", "surface": "editor", "id": 1, "event": {"type": "write", "revision": 1, "text": "a long text", "caret": 0}},
+    {"user": "touch", "surface": "editor", "id": 1, "event": {"type": "close"}},
+    {"see": {"thread": {"surfaces": {"editor": {"field": {"text": "a long text"}, "asks_to_discard": true}}}}},
+    {"on": "thread", "never": {"id": 1, "result": {}}},
+    {"user": "leave"},
+    {"see": {"notices": [{"text": "/tmp/note.txt was not saved:\na long text", "is_error": true, "is_kept": true}]}}
+  ]
+}

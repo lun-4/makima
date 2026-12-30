@@ -725,6 +725,16 @@ fn plugins_loaded_registration_overrides_the_builtin() {
 }
 
 #[test]
+fn builtin_tools_lists_every_tool_the_bundle_registers() {
+    let (reg, _host) = builtins_host();
+    let mut names = reg.names();
+    names.sort();
+
+    let names: Vec<&str> = names.iter().map(|name| &**name).collect();
+    assert_eq!(names, BUILTIN_TOOLS);
+}
+
+#[test]
 fn the_prompt_lists_no_efficient_tool_twice() {
     let (_reg, host) = builtins_host();
     let slots = host.event_handle().collect_prompt_slots();

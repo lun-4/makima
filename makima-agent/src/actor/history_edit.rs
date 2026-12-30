@@ -1,4 +1,3 @@
-use makima_domain::LockExt;
 use std::sync::Arc;
 
 use makima_providers::{ConversationEnd, Message};

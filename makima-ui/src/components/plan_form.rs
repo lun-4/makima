@@ -58,6 +58,7 @@ const MENU: &[MenuItem] = &[
     },
 ];
 
+const CLEAR_ROW: usize = 1;
 const MODEL_ROW: usize = MENU.len();
 const USE_CURRENT_ROW: usize = MODEL_ROW + 1;
 const MODEL_LABEL: &str = "Implementation model";
@@ -84,12 +85,12 @@ enum Visibility {
     Shown,
     Hidden,
     UserDismissed,
-    /// The user closed the form, and a plan was submitted while they typed.
-    Waiting,
 }
 
 pub struct PlanForm {
     visibility: Visibility,
+    /// It opened by itself.
+    came_up: bool,
     selected: usize,
     parallel: bool,
     implementation_selection: ModelSelectionPatch,
@@ -97,54 +98,78 @@ pub struct PlanForm {
     /// names none because it is the current one.
     model_picked: bool,
     plan_path: Option<PathBuf>,
+    can_clear: bool,
+}
+
+/// What a form shows of a plan that is kept elsewhere.
+pub struct PlanFacts {
+    /// The agent can forget all but the plan.
+    pub can_clear: bool,
+    pub parallel: bool,
+    pub implementation_selection: ModelSelectionPatch,
 }
 
 impl PlanForm {
     pub fn new() -> Self {
         Self {
             visibility: Visibility::Hidden,
+            came_up: false,
             selected: 0,
             parallel: false,
             implementation_selection: ModelSelectionPatch::default(),
             model_picked: false,
             plan_path: None,
+            can_clear: true,
         }
+    }
+
+    /// The form of a plan that is kept elsewhere, open.
+    pub fn of(facts: PlanFacts) -> Self {
+        let mut form = Self::new();
+        form.open();
+        form.show(facts);
+        form
+    }
+
+    /// The cursor stays where it is.
+    pub fn show(&mut self, facts: PlanFacts) {
+        self.can_clear = facts.can_clear;
+        self.parallel = facts.parallel;
+        self.set_implementation_selection(facts.implementation_selection);
+    }
+
+    fn has_row(&self, row: usize) -> bool {
+        row != CLEAR_ROW || self.can_clear
     }
 
     pub fn is_visible(&self) -> bool {
         self.visibility == Visibility::Shown
     }
 
-    pub(crate) fn open(&mut self) {
+    pub(crate) fn came_up(&self) -> bool {
+        self.came_up
+    }
+
+    fn open(&mut self) {
         self.visibility = Visibility::Shown;
+        self.came_up = false;
         self.selected = 0;
     }
 
     pub fn on_plan_ready(&mut self) {
         if !self.closed_by_user() {
-            self.open();
+            self.on_plan_submitted();
         }
     }
 
-    /// Opens the form also when the user closed it, but then not while they are
-    /// {typing}: the form takes the keys.
-    pub(crate) fn on_plan_submitted(&mut self, typing: bool) {
-        if typing && self.closed_by_user() {
-            self.visibility = Visibility::Waiting;
-        } else {
-            self.open();
-        }
-    }
-
-    pub(crate) fn is_waiting(&self) -> bool {
-        self.visibility == Visibility::Waiting
+    /// Opens the form also when the user closed it.
+    pub(crate) fn on_plan_submitted(&mut self) {
+        self.open();
+        self.came_up = true;
     }
 
     fn closed_by_user(&self) -> bool {
-        matches!(
-            self.visibility,
-            Visibility::UserDismissed | Visibility::Waiting
-        )
+        self.visibility == Visibility::UserDismissed
     }
 
     pub(crate) fn restore_ready(&mut self, ready: bool) {
@@ -233,15 +258,7 @@ impl PlanForm {
     }
 
     pub fn hint_line(&self) -> Option<Line<'static>> {
-        if !self.closed_by_user() {
-            return None;
-        }
-        let t = theme::current();
-        Some(Line::from(vec![
-            Span::styled(" Plan ", Style::new().fg(t.foreground)),
-            Span::styled(key::PLAN_TOGGLE.label, t.keybind_key),
-            Span::raw(" "),
-        ]))
+        self.closed_by_user().then(plan_hint)
     }
 
     pub fn height(&self, width: u16, current_model: &ModelId) -> u16 {
@@ -268,11 +285,17 @@ impl PlanForm {
         match key_event.code {
             KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
+                if !self.has_row(self.selected) {
+                    self.selected -= 1;
+                }
                 PlanFormAction::Consumed
             }
             KeyCode::Down => {
                 self.selected = (self.selected + 1)
                     .min(Self::menu_len(!self.implementation_selection.is_empty()) - 1);
+                if !self.has_row(self.selected) {
+                    self.selected += 1;
+                }
                 PlanFormAction::Consumed
             }
             KeyCode::Char(' ') => {
@@ -299,23 +322,19 @@ impl PlanForm {
         let mut row = 0u16;
         let inner = Rect::new(area.x + 1, area.y + 1, width, area.height.saturating_sub(2));
         let mut hits = Vec::new();
+        let mut menu = (0..=MODEL_ROW).filter(|row| self.has_row(*row));
         for (index, line) in lines.iter().enumerate() {
             let rows = saturating_u16(measure.rows(line).max(1));
             let line_area =
                 Rect::new(inner.x, inner.y.saturating_add(row), width, rows).intersection(inner);
-            let menu_row = match index {
-                0..=MODEL_ROW => Some(index),
-                _ if !self.implementation_selection.is_empty() && index == lines.len() - 3 => {
-                    Some(USE_CURRENT_ROW)
-                }
-                _ => None,
-            };
+            let is_last = !self.implementation_selection.is_empty() && index == lines.len() - 3;
+            let menu_row = menu.next().or(is_last.then_some(USE_CURRENT_ROW));
             if let Some(menu_row) = menu_row {
                 hits.push(HitTarget {
                     rect: line_area,
                     target: ClickTarget::PlanRow(menu_row as u16),
                 });
-                if index < MENU.len() && self.parallel {
+                if menu_row < MENU.len() && self.parallel {
                     let end = line
                         .spans
                         .iter()
@@ -358,7 +377,8 @@ impl PlanForm {
     }
 
     pub fn select_row(&mut self, row: usize) -> bool {
-        if row >= Self::menu_len(!self.implementation_selection.is_empty()) {
+        let len = Self::menu_len(!self.implementation_selection.is_empty());
+        if row >= len || !self.has_row(row) {
             return false;
         }
         self.selected = row;
@@ -371,7 +391,8 @@ impl PlanForm {
         let menu_len = Self::menu_len(!staged.is_empty());
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(menu_len + 3);
 
-        for (row, item) in MENU.iter().enumerate() {
+        let menu = MENU.iter().enumerate();
+        for (row, item) in menu.filter(|(row, _)| self.has_row(*row)) {
             let mut spans = self.row_spans(&t, row, item.label, item.desc);
             if self.parallel {
                 spans.push(Span::styled(PARALLEL_TAG, t.tool_dim.bold()));
@@ -431,6 +452,16 @@ impl PlanForm {
             Span::styled(desc, t.tool_dim),
         ]
     }
+}
+
+/// Says how a plan that the user put away comes back.
+pub fn plan_hint() -> Line<'static> {
+    let t = theme::current();
+    Line::from(vec![
+        Span::styled(" Plan ", Style::new().fg(t.foreground)),
+        Span::styled(key::PLAN_TOGGLE.label, t.keybind_key),
+        Span::raw(" "),
+    ])
 }
 
 pub(super) fn wrapped_key_hits(
@@ -493,8 +524,8 @@ fn selected_prefix(t: &Theme, is_selected: bool) -> (&'static str, Style) {
 #[cfg(test)]
 mod tests {
     use super::{
-        MODEL_ROW, ModelSelectionPatch, PlanForm, PlanFormAction, USE_CURRENT_LABEL,
-        USE_CURRENT_ROW, saturating_u16,
+        CLEAR_ROW, MODEL_ROW, ModelSelectionPatch, PlanFacts, PlanForm, PlanFormAction,
+        USE_CURRENT_LABEL, USE_CURRENT_ROW, saturating_u16,
     };
     use crate::click::ClickTarget;
     use crate::components::keybindings::key;
@@ -724,6 +755,44 @@ mod tests {
         form.reset();
         assert!(!form.is_visible());
         assert_eq!(form.selected, 0);
+    }
+
+    /// As for the main agent of a thread of ukai.
+    #[test]
+    fn a_form_that_cannot_clear_the_context_leaves_that_out() {
+        let facts = || PlanFacts {
+            can_clear: false,
+            parallel: true,
+            implementation_selection: selection(Some(OTHER_MODEL), &[]),
+        };
+        let mut form = PlanForm::of(facts());
+        assert!(form.parallel() && !render(&form, WIDE).contains("Clear context"));
+        assert!(!form.select_row(CLEAR_ROW));
+        form.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            form.handle_key(key(KeyCode::Enter)),
+            PlanFormAction::Implement
+        );
+        form.handle_key(key(KeyCode::Up));
+        assert_eq!(form.handle_key(key(KeyCode::Enter)), PlanFormAction::Hide);
+
+        let height = form.height(WIDE, &model_id(CURRENT_MODEL));
+        let mut terminal = Terminal::new(TestBackend::new(WIDE, height)).unwrap();
+        let mut hits = Vec::new();
+        terminal
+            .draw(|frame| hits = form.view(frame, frame.area(), &model_id(CURRENT_MODEL)))
+            .unwrap();
+        let rows: Vec<_> = hits
+            .iter()
+            .filter_map(|hit| match hit.target {
+                ClickTarget::PlanRow(row) => Some((usize::from(row), hit.rect.y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, [(0, 1), (2, 2), (MODEL_ROW, 3), (USE_CURRENT_ROW, 4)]);
+        form.select_row(USE_CURRENT_ROW);
+        form.show(facts());
+        assert_eq!(form.selected, USE_CURRENT_ROW);
     }
 
     #[test]

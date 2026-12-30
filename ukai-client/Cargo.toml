@@ -1,0 +1,19 @@
+[package]
+name = "ukai-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Talks to ukai's daemon: finding it, requests, and channels to threads"
+license.workspace = true
+
+[dependencies]
+makima-protocol = { workspace = true }
+makima-storage = { workspace = true }
+makima-store-remote = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ukai-protocol = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }

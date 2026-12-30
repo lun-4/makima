@@ -1,7 +1,9 @@
 //! `makima.agent` exposes subagent primitives to Lua plugins. Policy (retries,
 //! validation, concurrency) lives in the task plugin, not here.
 
+use futures_lite::future::or;
 use makima_providers::PreparedProvider;
+use smol::Timer;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,7 +43,6 @@ use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::template::{IDENTITY_NAME_VAR, env_vars_for};
 use makima_agent::tools::interpreter_bridge;
-use makima_agent::tools::registry::ToolRegistry;
 use makima_agent::tools::{
     Deadline, DescriptionContext, PermissionScopes, ToolAudience, ToolContext, ToolFilter,
     ToolOutputMode,
@@ -195,6 +196,14 @@ async fn model_for_tier(
     tier: ModelTier,
 ) -> (Model, Option<String>) {
     let deadline = Instant::now() + TIER_CHECK_BOUND;
+    // The user may have assigned it in another tab or thread.
+    let refresh = async {
+        providers.tiers().refresh().await;
+    };
+    or(refresh, async {
+        Timer::at(deadline).await;
+    })
+    .await;
     let mut passed_over = Vec::new();
     let mut found = None;
     for step in tier.up_to(own.tier) {
@@ -438,7 +447,9 @@ async fn tools(
     };
     // Base definitions only: the session injects MCP definitions per
     // request, so baking them into a tools array would freeze the catalog.
-    let defs = ToolRegistry::global().definitions(&vars, &ctx_desc, model.supports_tool_examples());
+    let defs = agent
+        .registry
+        .definitions(&vars, &ctx_desc, model.supports_tool_examples());
 
     Ok((Some(LuaJson(defs)), None))
 }

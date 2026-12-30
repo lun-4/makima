@@ -6,19 +6,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use makima_agent::SnapshotLine;
 use makima_lua_macro::{lua_class, lua_fn};
 use mlua::{FromLua, Function, Lua, RegistryKey, Result as LuaResult, Value as LuaValue};
 use serde::Deserialize;
 
 use super::buf::LuaLine;
-use crate::api::registry::{PluginRegistry, release_keys};
+use crate::api::registry::{LiveDuringLoad, PluginRegistry, release_keys};
 use crate::api::top::NoticeLevel;
 use crate::api::util::command::NO_UI_ERR;
 use crate::api::util::lua_serde::{from_lua_data, reject_unknown_callbacks, table_expected};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::plugin_authority;
+use crate::published::Published;
 use crate::runtime::{
     committed_plugin_generation, current_plugin, enqueue_close_callback, loading_plugin,
     loading_plugin_generation, validate_plugin_effect,
@@ -85,7 +85,7 @@ pub enum ToastEvent {
 /// The frontend's end of the open toasts.
 #[derive(Clone)]
 pub struct ToastReader {
-    snapshot: Arc<ArcSwap<ToastSnapshot>>,
+    pub(crate) snapshot: Arc<Published<ToastSnapshot>>,
     attached: Arc<AtomicBool>,
 }
 
@@ -103,18 +103,22 @@ impl ToastReader {
     pub(crate) fn attach(&self) {
         self.attached.store(true, Ordering::Release);
     }
+
+    pub(crate) fn detach(&self) {
+        self.attached.store(false, Ordering::Release);
+    }
 }
 
 /// Publishing end of the toasts, owned by the Lua thread. Until a frontend
 /// attaches, nothing would show a toast, so `makima.ui.toast` refuses.
 pub(crate) struct ToastWriter {
-    snapshot: Arc<ArcSwap<ToastSnapshot>>,
+    snapshot: Arc<Published<ToastSnapshot>>,
     attached: Arc<AtomicBool>,
 }
 
 impl ToastWriter {
     pub(crate) fn new() -> (Self, ToastReader) {
-        let snapshot = Arc::new(ArcSwap::from_pointee(ToastSnapshot::default()));
+        let snapshot = Arc::<Published<_>>::default();
         let attached = Arc::new(AtomicBool::new(false));
         let reader = ToastReader {
             snapshot: Arc::clone(&snapshot),
@@ -125,10 +129,10 @@ impl ToastWriter {
 
     pub(crate) fn publish(&self, entries: Vec<Arc<ToastEntry>>) {
         let generation = self.snapshot.load().generation + 1;
-        self.snapshot.store(Arc::new(ToastSnapshot {
+        self.snapshot.store(ToastSnapshot {
             entries,
             generation,
-        }));
+        });
     }
 }
 
@@ -271,6 +275,27 @@ impl ToastStore {
     }
 }
 
+impl LiveDuringLoad for ToastStore {
+    /// A failed load's copy never goes live, and the next attempt reuses its
+    /// generation, so the toasts it opened close now, and its callbacks go
+    /// without running.
+    fn abort_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey> {
+        let mut keys = self.close_silently(|toast| {
+            toast.owner.as_ref() == plugin && toast.generation == Some(generation)
+        });
+        keys.extend(self.take_callbacks(plugin, generation));
+        keys
+    }
+
+    /// Closes the older copies' toasts without their `on_close`, so a reload
+    /// keeps only what the new copy shows.
+    fn commit_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey> {
+        self.close_silently(|toast| {
+            toast.owner.as_ref() == plugin && toast.generation != Some(generation)
+        })
+    }
+}
+
 /// Unload drops the plugin's toasts without their `on_close`: the callbacks
 /// would run in an env that is going away.
 impl PluginRegistry for ToastStore {
@@ -362,39 +387,6 @@ impl FromLua for ToastInput {
             on_close,
         })
     }
-}
-
-/// Runs {f} on the store and releases the callbacks it takes out.
-fn release_taken(lua: &Lua, f: impl FnOnce(&mut ToastStore) -> Vec<RegistryKey>) {
-    let keys = lua
-        .app_data_mut::<ToastStore>()
-        .map(|mut store| f(&mut store))
-        .unwrap_or_default();
-    release_keys(lua, keys);
-}
-
-/// A failed load's copy never goes live, and the next attempt reuses its
-/// generation, so the toasts it opened close now, and its callbacks go
-/// without running.
-pub(crate) fn abort_load(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |store| {
-        let mut keys = store.close_silently(|toast| {
-            toast.owner.as_ref() == plugin && toast.generation == Some(generation)
-        });
-        keys.extend(store.take_callbacks(plugin, generation));
-        keys
-    });
-}
-
-/// Closes the toasts of {plugin} that a copy older than the one committing
-/// at {generation} opened, without their `on_close`, so a reload keeps only
-/// what the new copy shows.
-pub(crate) fn retire_older_copies(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |store| {
-        store.close_silently(|toast| {
-            toast.owner.as_ref() == plugin && toast.generation != Some(generation)
-        })
-    });
 }
 
 /// Closes the toasts scoped to {session}, which closed, and queues their

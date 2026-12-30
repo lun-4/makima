@@ -1,0 +1,5 @@
+        you  a question for the model
+        slow  (empty)
+        you  go on
+        slow[thinking]> first thoughtsecond thought
+        slow  first partthat is all of it

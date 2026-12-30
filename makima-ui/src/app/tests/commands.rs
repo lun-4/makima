@@ -1,4 +1,8 @@
 use super::*;
+use makima_lua::{McpList, McpServer, McpStatus};
+use makima_protocol::acp::SESSION_PROMPT;
+use makima_protocol::method::COMMANDS_RUN;
+use serde_json::json;
 use std::iter;
 use test_case::test_case;
 
@@ -41,13 +45,13 @@ fn typed_completion_notices_render_once_and_skip_withdrawn(
             background_calls: Vec::new(),
         },
     });
-    app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
+    app.stand_in_delivers(&ActorEvent::Delivery(DeliveryEvent {
         delivery: Arc::clone(&delivery),
         status: DeliveryStatus::Discarded(makima_agent::TurnCancellationReason::User),
     }));
     assert_eq!(app.main_chat().message_count(), 0);
     let agent_id = delivery.result.outcome.agent_id();
-    app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
+    app.stand_in_delivers(&ActorEvent::Delivery(DeliveryEvent {
         delivery,
         status: DeliveryStatus::Executed {
             parent_turn_id: TurnId::generate(),
@@ -98,7 +102,7 @@ fn completion_notice_navigates_to_child(
         let index = app.resolve_or_create_chat(&info);
         let text = format!("{}{TAIL}", "界".repeat(COMPLETION_PREVIEW_CHARS + 1));
         app.chats[index].push(DisplayMessage::new(DisplayRole::Assistant, text.clone()));
-        app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
+        app.stand_in_delivers(&ActorEvent::Delivery(DeliveryEvent {
             delivery: Arc::new(ChildDelivery {
                 label: Some(LABEL.into()),
                 result: TurnResult {
@@ -147,7 +151,7 @@ fn completion_notice_navigates_to_child(
     if delivery_preview {
         assert!(notice.text.contains(IMAGE_PATH_PASTE));
     }
-    let area = app.msg_area();
+    let area = app.screen.pointer.conversation_area();
     let row = (area.y..area.bottom())
         .find(|&row| {
             app.chats[0]
@@ -220,7 +224,7 @@ fn completion_notice_navigates_to_child(
     }
     if drag {
         assert!(matches!(
-            app.selection_state,
+            app.screen.pointer.selection,
             Some(SelectionState::PendingCopy { .. })
         ));
     }
@@ -248,7 +252,7 @@ fn enter_executes_new_command() {
     type_slash(&mut app);
     app.update(Msg::Key(key(KeyCode::Char('n'))));
     settle_command_palette(&mut app);
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(matches!(&actions[0], Action::ReplaceSession(_)));
     assert!(!app.command_palette.is_active());
 }
@@ -303,7 +307,7 @@ fn recalled_command_keeps_history_navigation_and_runs_unchanged(args: &str) {
         settle_command_matcher(&mut app);
         assert_eq!(app.input_box.buffer.value(), expected);
     }
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
 
     assert_eq!(
         probe.recv_command(SETTLE_TIMEOUT),
@@ -327,7 +331,13 @@ fn recalled_command_keeps_palette_closed(event: fn(&mut App)) {
 
 fn click_end_of_input(app: &mut App) {
     render_app(app, 80, 24);
-    let area = app.zones.find(SelectionZone::Input).unwrap().area;
+    let area = app
+        .screen
+        .pointer
+        .zones
+        .find(SelectionZone::Input)
+        .unwrap()
+        .area;
     for kind in [
         MouseEventKind::Down(MouseButton::Left),
         MouseEventKind::Up(MouseButton::Left),
@@ -428,7 +438,7 @@ fn undo_takes_back_an_accepted_argument(accept: KeyCode) {
 #[test]
 fn argument_completion_retains_old_rows_while_request_pending() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/deploy"),
@@ -452,7 +462,7 @@ fn argument_completion_retains_old_rows_while_request_pending() {
     let _ = app.command_palette.sync("/deploy b");
     app.command_palette
         .sync_arguments("/deploy b", 9, app.root_mode().id_key());
-    assert!(app.command_palette.completion_session_id().is_some());
+    assert!(app.command_palette.completion_id().is_some());
     assert!(rendered(&mut app).contains("old-result"));
     wait_for(
         || probe.try_finish_command_arguments(Vec::new()).is_some(),
@@ -506,7 +516,7 @@ fn programmatic_overlay_close_cancels_completion_lifecycle_once() {
 #[test]
 fn argument_completion_enter_fills_then_next_enter_executes() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/rename"),
@@ -527,14 +537,14 @@ fn argument_completion_enter_fills_then_next_enter_executes() {
         },
     );
 
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
 
     assert!(actions.is_empty());
     assert_eq!(app.input_box.buffer.value(), "/rename final tail");
     assert_eq!(app.input_box.buffer.x(), 13);
     assert!(!app.command_palette.is_active());
 
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
 
     assert!(actions.is_empty());
     assert!(app.input_box.buffer.value().is_empty());
@@ -547,7 +557,7 @@ fn argument_completion_enter_fills_then_next_enter_executes() {
 #[test]
 fn argument_completion_tab_preserves_command_for_next_request() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry_with_commands(vec![
         TestLuaCommand {
             handle: handle.clone(),
@@ -585,7 +595,8 @@ fn argument_completion_tab_preserves_command_for_next_request() {
             .confirm("/de candidate-0")
             .unwrap()
             .command
-            .invoked_name(),
+            .name
+            .as_ref(),
         "/deployer"
     );
     assert!(!app.command_palette.is_active());
@@ -613,11 +624,12 @@ fn argument_completion_tab_preserves_command_for_next_request() {
             .confirm("/de candidate-0x")
             .unwrap()
             .command
-            .invoked_name(),
+            .name
+            .as_ref(),
         "/deployer"
     );
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(
         probe.recv_command(SETTLE_TIMEOUT),
         Some(("/deployer".into(), "candidate-0x".into(), 0))
@@ -627,7 +639,7 @@ fn argument_completion_tab_preserves_command_for_next_request() {
 #[test]
 fn argument_completion_enter_on_exact_match_executes_immediately() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/rename"),
@@ -647,7 +659,7 @@ fn argument_completion_enter_on_exact_match_executes_immediately() {
         },
     );
 
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
 
     assert!(actions.is_empty());
     assert!(app.input_box.buffer.value().is_empty());
@@ -686,7 +698,7 @@ fn open_tasks_picker_highlights_active_chat_after_sort() {
     app.update(Msg::Key(kb::TASKS.to_key_event()));
     assert!(app.task_picker.is_open());
     assert_eq!(
-        app.task_picker.selected_item().unwrap().chat_index,
+        app.task_picker.selected_item().unwrap().of.chat_index,
         1,
         "picker highlights the active chat, not the sorted row"
     );
@@ -704,12 +716,12 @@ fn task_picker_preview_tracks_selected_chat_across_concurrent_reorder() {
     app.active_chat = 1;
     app.open_tasks();
 
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 1);
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 1);
     assert_eq!(app.resolve_render_chat(), 1);
 
     finish_subagent(&mut app, "task2", false);
 
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 1);
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 1);
     assert_eq!(app.resolve_render_chat(), 1);
 }
 
@@ -729,7 +741,7 @@ fn task_picker_finished_ages_advance_without_row_refresh() {
     let selected_chat = app
         .task_picker
         .selected_item()
-        .map(|entry| entry.chat_index);
+        .map(|entry| entry.of.chat_index);
 
     let rows = picker_rows(&mut app.task_picker, &second);
     assert!(rows.iter().any(|row| row.contains("6s")));
@@ -738,7 +750,7 @@ fn task_picker_finished_ages_advance_without_row_refresh() {
     assert_eq!(
         app.task_picker
             .selected_item()
-            .map(|entry| entry.chat_index),
+            .map(|entry| entry.of.chat_index),
         selected_chat
     );
 
@@ -759,7 +771,10 @@ fn task_picker_preserves_missing_and_completed_age_semantics() {
     let started = app.chats[1].started_at().unwrap();
     let clock = clock_at(started + Duration::from_secs(5));
     let entries = app.task_entries();
-    let sub = entries.iter().find(|entry| entry.chat_index == 1).unwrap();
+    let sub = entries
+        .iter()
+        .find(|entry| entry.of.chat_index == 1)
+        .unwrap();
     assert_eq!(sub.age(&clock), Some(Duration::from_secs(5)));
     assert!(entries[0].age(&clock).is_none(), "the main chat has no age");
     let later = clock_at(started + Duration::from_secs(6));
@@ -827,7 +842,7 @@ fn open_task_picker_refreshes_after_tool_done() {
     assert!(
         app.task_picker
             .selected_item()
-            .is_some_and(|entry| entry.chat_index == 0)
+            .is_some_and(|entry| entry.of.chat_index == 0)
     );
 
     finish_subagent_task(&mut app, false);
@@ -847,8 +862,8 @@ fn filtered_task_picker_enter_selects_entry_chat() {
     open_tasks_picker(&mut app);
     app.update(Msg::Key(key(KeyCode::Char('b'))));
 
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 2);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 2);
+    app.press_enter();
 
     assert!(!app.task_picker.is_open());
     assert_eq!(app.active_chat, 2);
@@ -864,7 +879,7 @@ fn filtered_task_picker_refresh_preserves_selected_chat_identity() {
     ));
     open_tasks_picker(&mut app);
     app.update(Msg::Key(key(KeyCode::Char('b'))));
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 2);
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 2);
 
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "z".into() },
@@ -873,7 +888,7 @@ fn filtered_task_picker_refresh_preserves_selected_chat_identity() {
     ));
 
     assert!(app.task_picker.is_open());
-    assert_eq!(app.task_picker.selected_item().unwrap().chat_index, 2);
+    assert_eq!(app.task_picker.selected_item().unwrap().of.chat_index, 2);
 }
 
 #[test]
@@ -960,7 +975,7 @@ fn picker_enter_stays_at_navigated() {
 
     open_tasks_picker(&mut app);
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
 
     assert!(!app.task_picker.is_open());
     assert_eq!(app.active_chat, 1);
@@ -979,13 +994,10 @@ fn theme_arg_exact_applies_and_persists() {
     ));
     let gen_before = app.theme_provider.generation();
 
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/theme".into(),
-            args: "zenburn".into(),
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        name: "/theme".into(),
+        args: "zenburn".into(),
+    });
     assert!(actions.is_empty());
     assert!(!app.theme_picker.is_open());
     assert!(app.theme_provider.generation() > gen_before);
@@ -1010,13 +1022,10 @@ fn theme_arg_fuzzy_unique_applies() {
     let mut app = test_app();
     let gen_before = app.theme_provider.generation();
 
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/theme".into(),
-            args: "toky".into(),
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        name: "/theme".into(),
+        args: "toky".into(),
+    });
     assert!(actions.is_empty());
     assert!(!app.theme_picker.is_open());
     assert!(app.theme_provider.generation() > gen_before);
@@ -1035,13 +1044,10 @@ fn theme_arg_unknown_notifies() {
     let mut app = test_app();
     let gen_before = app.theme_provider.generation();
 
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/theme".into(),
-            args: "nonexistent".into(),
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        name: "/theme".into(),
+        args: "nonexistent".into(),
+    });
     assert!(actions.is_empty());
     assert!(!app.theme_picker.is_open());
     assert_eq!(app.theme_provider.generation(), gen_before);
@@ -1060,13 +1066,10 @@ fn theme_arg_ambiguous_notifies() {
     let mut app = test_app();
     let gen_before = app.theme_provider.generation();
 
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/theme".into(),
-            args: "catppuccin".into(),
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        name: "/theme".into(),
+        args: "catppuccin".into(),
+    });
     assert!(actions.is_empty());
     assert!(!app.theme_picker.is_open());
     assert_eq!(app.theme_provider.generation(), gen_before);
@@ -1108,7 +1111,7 @@ fn help_toggles_modal() {
     assert!(!app.help_modal.is_open());
     app.update(Msg::Key(kb::HELP.to_key_event()));
     assert!(app.help_modal.is_open());
-    app.execute_command(cmd("/help"), 0);
+    app.execute_command(cmd("/help"));
     assert!(!app.help_modal.is_open());
 }
 
@@ -1132,7 +1135,7 @@ fn rename_app() -> (
     makima_commands::Producer,
 ) {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/rename"),
@@ -1165,6 +1168,109 @@ fn typed_lua_command_with_args_executes() {
     assert!(probe.try_recv().is_some(), "{LUA_COMMAND_RAN}");
 }
 
+/// The session that is on its way out would take it, and its answer would be cut off.
+#[test_case("/new", true ; "new")]
+#[test_case("/clear", true ; "clear")]
+#[test_case("/help", false ; "a_command_that_changes_nothing")]
+fn a_message_in_one_burst_with_a_command_waits_for_the_next_session(command: &str, waits: bool) {
+    const MESSAGE: &str = "hello";
+    for (has_palette, is_pasted) in [(true, false), (true, true), (false, false)] {
+        let mut app = test_app();
+        settle_command_palette(&mut app);
+        for letter in command.chars() {
+            app.update(Msg::Key(key(KeyCode::Char(letter))));
+        }
+        if !has_palette {
+            app.update(Msg::Key(key(KeyCode::Esc)));
+        }
+        assert_eq!(app.command_palette.is_active(), has_palette);
+        let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+        assert!(matches!(actions[..], [Action::RunCommand { .. }]));
+        assert!(app.input_box.is_empty());
+        if is_pasted {
+            app.update(Msg::Paste(MESSAGE.into()));
+        } else {
+            for letter in MESSAGE.chars() {
+                app.update(Msg::Key(key(KeyCode::Char(letter))));
+            }
+        }
+        app.update(Msg::Key(key(KeyCode::Enter)));
+        assert_eq!(app.input_box.buffer.value() == MESSAGE, waits);
+        assert_eq!(
+            app.last_notice() == Some(crate::app::REPLACEMENT_IN_PROGRESS),
+            waits
+        );
+        let worker = app.far_end();
+        for action in actions {
+            if let Action::RunCommand { text, images } = action {
+                app.run_command(None, text, images);
+            }
+        }
+        assert_eq!(app.refusal().is_some(), waits);
+        worker.refuses(worker.asked(COMMANDS_RUN).unwrap(), "no");
+        app.hear_lines();
+        assert!(app.refusal().is_none());
+    }
+}
+
+/// What came of another one, or of a message, comes behind it.
+#[test_case(false ; "of_a_command")]
+#[test_case(true ; "of_a_message")]
+fn only_the_end_of_new_ends_the_wait_for_the_next_session(is_message: bool) {
+    let mut app = test_app();
+    let worker = app.far_end();
+    let submission = |text: &str| Submission {
+        text: text.to_owned(),
+        ..Submission::default()
+    };
+    if is_message {
+        let agent = app.agent_in(None);
+        app.send(agent, submission("before"), true).unwrap();
+    } else {
+        app.run_command(None, "/yolo".to_owned(), Vec::new());
+    }
+    let method = if is_message {
+        SESSION_PROMPT
+    } else {
+        COMMANDS_RUN
+    };
+    let before = worker.asked(method).unwrap();
+    settle_command_palette(&mut app);
+    assert!(app.refusal().is_none());
+    for action in app.run_typed_command(submission("/new")) {
+        if let Action::RunCommand { text, images } = action {
+            app.run_command(None, text, images);
+        }
+    }
+    let new = worker.asked(COMMANDS_RUN).unwrap();
+    match is_message {
+        true => worker.refuses(before, "no"),
+        false => worker.answers(before, &json!({ "type": "completed" })),
+    }
+    assert!(app.hear_lines());
+    assert!(app.refusal().is_some());
+    worker.answers(new, &json!({ "type": "completed" }));
+    assert!(app.hear_lines());
+    assert!(app.refusal().is_none());
+}
+
+/// Its row comes after what the worker says of the call.
+#[test]
+fn an_open_task_picker_shows_the_command_that_an_agent_runs() {
+    const COMMAND: &str = "make all";
+    let mut app = app_with_subagent();
+    open_tasks_picker(&mut app);
+    app.stand_in_is_late();
+    app.update(subagent_msg(
+        tool_start(COMMAND, BASH_TOOL_NAME),
+        TASK_ID,
+        None,
+    ));
+    app.stand_in_catches_up();
+    let entry = app.task_picker.item(1).unwrap();
+    assert!(entry.snippet.contains(COMMAND), "{}", entry.snippet);
+}
+
 #[test_case("/new" ; "plain")]
 #[test_case("/NEW" ; "uppercase")]
 #[test_case("  /new  " ; "surrounding_whitespace")]
@@ -1193,7 +1299,7 @@ fn run_cmdline_splits_args_off_the_name() {
 fn direct_tasks_command_opens_picker() {
     let mut app = test_app();
 
-    let actions = app.execute_command(cmd("/tasks"), 0);
+    let actions = app.execute_command(cmd("/tasks"));
 
     assert!(actions.is_empty());
     assert!(app.task_picker.is_open());
@@ -1203,7 +1309,7 @@ fn direct_tasks_command_opens_picker() {
 fn direct_login_command_opens_picker() {
     let mut app = test_app();
 
-    let actions = app.execute_command(cmd("/login"), 0);
+    let actions = app.execute_command(cmd("/login"));
 
     assert!(actions.is_empty());
     assert!(app.login_picker.is_open());
@@ -1213,7 +1319,7 @@ fn direct_login_command_opens_picker() {
 fn direct_exit_command_requests_successful_exit() {
     let mut app = test_app();
 
-    let actions = app.execute_command(cmd("/exit"), 0);
+    let actions = app.execute_command(cmd("/exit"));
 
     assert_eq!(app.exit_request, ExitRequest::Success);
     assert!(matches!(actions.as_slice(), [Action::ManualExit]));
@@ -1234,13 +1340,10 @@ fn direct_custom_command_renders_args_and_starts_run() {
     app.active_chat = 1;
     bind_actor_target(&app, target);
     let before = app.chats[1].message_count();
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/project:review".into(),
-            args: "src/lib.rs".into(),
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        name: "/project:review".into(),
+        args: "src/lib.rs".into(),
+    });
 
     assert!(actions.is_empty());
     let input = received_input(&rx);
@@ -1288,7 +1391,7 @@ fn run_cmdline_keeps_typed_input() {
 #[test]
 fn run_cmdline_unknown_name_errors_without_dispatching() {
     let mut app = test_app();
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
 
     let Err(err) = app.run_cmdline("/nope", 0) else {
@@ -1306,12 +1409,11 @@ fn run_cmdline_unknown_name_errors_without_dispatching() {
 fn run_cmdline_uses_registry_depth_limit() {
     let mut app = test_app();
 
-    assert!(
-        app.run_cmdline("/new", (makima_commands::MAX_COMMAND_DEPTH + 1) as u8)
-            .is_ok(),
-        "resolution succeeds before the command outcome arrives"
+    let too_deep = (makima_commands::MAX_COMMAND_DEPTH + 1) as u8;
+    assert_eq!(
+        app.run_cmdline("/new", too_deep).err().as_deref(),
+        Some(MAX_COMMAND_DEPTH_ERROR)
     );
-    assert_eq!(app.last_notice(), Some(MAX_COMMAND_DEPTH_ERROR));
     assert!(
         app.run_cmdline("/new", makima_commands::MAX_COMMAND_DEPTH as u8)
             .is_ok(),
@@ -1325,7 +1427,7 @@ fn run_cmdline_uses_registry_depth_limit() {
 #[test]
 fn run_cmdline_forwards_depth_to_lua_command() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let (registry, _producer) = lua_registry(TestLuaCommand {
         handle: handle.clone(),
         name: Arc::from("/Sessions"),
@@ -1348,12 +1450,11 @@ fn slash_noncommand_is_rejected_with_notice() {
     let mut app = test_app();
     let actions = type_and_submit(&mut app, "/nonexistent");
     assert!(actions.is_empty());
-    app.execute_pending_commands();
     assert!(
         app.last_notice()
             .is_some_and(|text| text.contains("unknown command"))
     );
-    assert!(!actions.iter().any(|a| matches!(a, Action::SendMessage(..))));
+    assert!(root_submissions(&app).is_empty());
 }
 
 #[test_case("//lmao", "/lmao" ; "escaped literal strips one slash")]
@@ -1364,82 +1465,81 @@ fn slash_escape_sends_literal_input(text: &str, expected: &str) {
     assert_eq!(root_submissions(&app), [expected]);
 }
 
+struct OversizedTurn;
+
+impl makima_commands::CommandBehavior for OversizedTurn {
+    fn execute(
+        &self,
+        _: makima_commands::CommandInvocation,
+    ) -> makima_commands::CommandFuture<
+        Result<makima_commands::CommandOutcome, makima_commands::CommandError>,
+    > {
+        let content = "x".repeat(256 * 1024 + 1).as_str().into();
+        let turn = makima_commands::AgentTurn {
+            content,
+            prompt: None,
+        };
+        Box::pin(async move { Ok(makima_commands::CommandOutcome::AgentTurn(turn)) })
+    }
+}
+
 #[test_case(false; "child")]
 #[test_case(true; "main")]
 fn rejected_command_turn_notifies_error(root: bool) {
     let (mut app, _rx) = app_with_subagent_actor(TASK_ID);
-    let target = app
-        .command_runtime
-        .target_agent(&app.command_target)
-        .unwrap();
+    let target = selected_agent(&app);
     if root {
         app.chats[0].agent_id = Some(target.id());
     }
-    let admission = makima_lua::orchestration::PinnedCommandTarget::pin(
-        makima_lua::orchestration::TrustedTarget {
-            target: target.clone(),
-            template: cli_tool_ctx(std::env::current_dir().unwrap()),
-        },
-    )
-    .unwrap();
-    let turn = makima_commands::AgentTurn {
-        content: makima_commands::CommandContent {
-            text: "x".repeat(256 * 1024 + 1).into(),
-            ..Default::default()
-        },
-        prompt: None,
-    };
-    app.submit_command_turn(turn, Some(&admission));
+    drop(target);
+    let producer = app
+        .fixture
+        .command_runtime
+        .registry
+        .create_producer(makima_commands::ProducerPrecedence::Plugin);
+    producer
+        .replace(vec![makima_commands::Registration {
+            spec: makima_commands::CommandSpec {
+                name: Arc::from("/oversized"),
+                aliases: Arc::from([]),
+                arguments: test_command_arguments(Some(0), false),
+                docs: makima_commands::CommandDocs {
+                    summary: Arc::from("prompts with too much text"),
+                    argument_hint: None,
+                },
+                required_capabilities: Default::default(),
+            },
+            behavior: Arc::new(OversizedTurn),
+            argument_completions: Vec::new(),
+        }])
+        .unwrap();
+    app.execute_command(cmd("/oversized"));
     assert!(app.last_notice().is_some());
 }
 
 #[test]
 fn mcp_command_opens_picker() {
     let mut app = test_app();
-    app.execute_command(cmd("/mcp"), 0);
+    app.execute_command(cmd("/mcp"));
     assert!(app.mcp_picker.is_open());
-}
-
-/// The picker of a session with one server, `test-srv`.
-fn picker_with_server(status: McpServerStatus) -> McpPicker {
-    McpPicker::new(
-        McpSnapshotReader::from_snapshot(McpSnapshot {
-            infos: vec![McpServerInfo {
-                name: "test-srv".into(),
-                transport_kind: "stdio",
-                tool_count: 2,
-                prompt_count: 0,
-                status,
-                config_path: PathBuf::from("/tmp/config.toml"),
-                url: None,
-                oauth: None,
-            }],
-            prompts: vec![],
-            pids: vec![],
-            generation: 0,
-        }),
-        McpConfigErrors::new(PathBuf::new()),
-    )
-}
-
-#[test_case("/test-srv:hello", McpServerStatus::Connecting, "/test-srv:hello is not available: the MCP server 'test-srv' is still connecting"; "still_connecting")]
-#[test_case("/test-srv:hello", McpServerStatus::Failed("no such file".into()), "/test-srv:hello is not available: the MCP server 'test-srv' did not start: no such file"; "failed")]
-#[test_case("/other:hello", McpServerStatus::Connecting, "unknown command /other:hello"; "not_an_mcp_server")]
-fn a_prompt_that_is_not_there_yet_says_why(typed: &str, status: McpServerStatus, notice: &str) {
-    let mut app = test_app();
-    app.mcp_picker = picker_with_server(status);
-    type_and_submit(&mut app, typed);
-    app.execute_pending_commands();
-    assert_eq!(app.last_notice(), Some(notice));
 }
 
 #[test]
 fn mcp_toggle_dispatches_action() {
     let mut app = test_app();
-    app.mcp_picker = picker_with_server(McpServerStatus::Running);
-    app.execute_command(cmd("/mcp"), 0);
+    app.mcp_picker = McpPicker::new(McpReader::of(McpList {
+        servers: vec![McpServer {
+            name: "test-srv".into(),
+            transport: "stdio".into(),
+            tools: 2,
+            prompts: 0,
+            status: McpStatus::Running,
+        }],
+        config_error: None,
+    }));
+    app.execute_command(cmd("/mcp"));
 
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = app.press_enter();
     assert!(matches!(
         &actions[0],
         Action::ToggleMcp(name, false) if name == "test-srv"
@@ -1451,7 +1551,7 @@ fn mcp_toggle_dispatches_action() {
 #[test_case(PlanState::Ready(PathBuf::from("/tmp/plan.md")),       false ; "plan_ready")]
 fn open_editor(plan: PlanState, expect_notice: bool) {
     let mut app = test_app();
-    let plan_path = plan.path().map(Path::to_path_buf);
+    let root = app.chats[0].agent_id.unwrap();
     app.state.plan = plan;
     let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
     if expect_notice {
@@ -1459,8 +1559,7 @@ fn open_editor(plan: PlanState, expect_notice: bool) {
         assert_eq!(app.last_notice().unwrap(), FLASH_NO_PLAN);
         assert!(!app.plan_form.is_visible());
     } else {
-        let expected = plan_path.unwrap();
-        assert!(matches!(&actions[..], [Action::OpenEditor(p)] if p == &expected));
+        assert!(matches!(&actions[..], [Action::EditPlan(agent)] if *agent == root));
         assert!(!app.plan_form.is_visible());
     }
 }
@@ -1471,4 +1570,45 @@ fn alt_o_opens_editor_for_input() {
     app.input_box.buffer.insert_text("hello");
     let actions = app.update(Msg::Key(kb::EDIT_INPUT.to_key_event()));
     assert!(matches!(&actions[..], [Action::EditInputInEditor]));
+}
+
+#[test_case(Phase::Ended, crate::app::LOCK_LOST_ERR; "ended")]
+#[test_case(Phase::Replacing { rewinds: None }, crate::app::REPLACEMENT_IN_PROGRESS; "replacement")]
+fn a_confirmed_command_waits_like_a_typed_one(phase: Phase, reason: &str) {
+    const COMMAND: &str = "/help";
+    let mut app = test_app();
+    for character in COMMAND.chars() {
+        app.update(Msg::Key(key(KeyCode::Char(character))));
+    }
+    settle_command_palette(&mut app);
+    assert!(app.command_palette.is_active());
+    app.phase = phase;
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(actions.is_empty());
+    assert_eq!(app.last_notice(), Some(reason));
+    assert_eq!(app.input_box.buffer.value(), COMMAND);
+}
+
+/// The user stops the turn that runs, and the worker has `/new` still.
+#[test]
+fn a_stop_does_not_end_the_wait_for_the_next_session() {
+    let mut app = test_app();
+    let worker = app.far_end();
+    settle_command_palette(&mut app);
+    let new = Submission {
+        text: "/new".to_owned(),
+        ..Submission::default()
+    };
+    for action in app.run_typed_command(new) {
+        if let Action::RunCommand { text, images } = action {
+            app.run_command(None, text, images);
+        }
+    }
+    let new = worker.asked(COMMANDS_RUN).unwrap();
+    assert!(app.refusal().is_some());
+    app.handle_cancel();
+    assert!(app.refusal().is_some(), "/new still runs");
+    worker.answers(new, &json!({ "type": "completed" }));
+    app.hear_lines();
+    assert!(app.refusal().is_none());
 }

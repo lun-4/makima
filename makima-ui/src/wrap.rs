@@ -34,7 +34,7 @@ pub fn total_rows(lines: &[Line<'_>], width: u16) -> u32 {
 /// The part of `lines` that draws `height` rows from row `top` on, and how far
 /// to scroll into it. ratatui scrolls by `u16`, so taller text has to be cut to
 /// what is on screen before it is drawn.
-pub(crate) fn window<'a, 'b>(
+pub fn window<'a, 'b>(
     lines: &'a [Line<'b>],
     width: u16,
     top: u32,

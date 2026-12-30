@@ -360,8 +360,12 @@ fn btw_rejects_tool_calls(replies_with_calls: usize, expected: Result<&str, &str
         if expected.is_ok() {
             let request = session.request("request after rejections").await;
             for calls in &calls {
-                let refusals = tool_results(&ids(calls), TOOLS_UNAVAILABLE, true);
-                assert!(request.messages.contains(&refusals), "{calls:?}");
+                // Their results are in the order in which they came.
+                for refusal in tool_results(&ids(calls), TOOLS_UNAVAILABLE, true).content {
+                    let mut messages = request.messages.iter();
+                    let is_there = messages.any(|message| message.content.contains(&refusal));
+                    assert!(is_there, "{refusal:?}");
+                }
             }
             request.reply.send(support::canned_reply(ANSWER)).unwrap();
         }

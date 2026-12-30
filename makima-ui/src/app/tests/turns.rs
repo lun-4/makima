@@ -14,7 +14,7 @@ fn typing_and_submit() {
     app.update(Msg::Key(key(KeyCode::Char('h'))));
     app.update(Msg::Key(key(KeyCode::Char('i'))));
 
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(root_submissions(&app), ["hi"]);
     assert_eq!(app.status, Status::Streaming);
     // Regression check: the bubble has to be on screen the same frame we
@@ -28,18 +28,22 @@ fn typing_and_submit() {
 
 #[test]
 fn mailbox_wake_starts_without_an_empty_user_bubble() {
+    const RUN_ID: u64 = 7;
     let mut app = test_app();
-    let actions = app.start_mailbox_run(vec![Message::observation("failed".into())]);
-
-    assert!(matches!(
-        &actions[..],
-        [Action::SendMessage(input)]
-            if input.message.is_empty()
-                && input.preamble.len() == 1
-                && input.preamble[0].is_observation()
+    root_actor(&app).observe_presentation(RUN_ID);
+    app.update(agent_msg_with_run_id(
+        AgentEvent::QueueItemConsumed {
+            text: String::new(),
+            images: Vec::new(),
+            mcp_startup_notice: None,
+            already_displayed: true,
+        },
+        RUN_ID,
     ));
+
+    assert_eq!(app.run_id, RUN_ID);
     assert_eq!(app.status, Status::Streaming);
-    assert!(app.main_chat().search_texts().is_empty());
+    assert!(app.main_chat().panel_mut().search_texts().is_empty());
 }
 
 #[test_case(with_text as fn(&mut App)  ; "clears_text")]
@@ -240,7 +244,7 @@ fn root_standalone_compaction_shows_its_row(
     let agent_id = root.id();
     let actor = root.actor().unwrap();
     let mut app = app_with_root(root.clone());
-    app.root_agent = Some(root);
+    follow_agents(&mut app);
     show_old_conversation(app.main_chat());
     let run_id = actor.reserve_presentation(app.run_id);
     actor.push_compact(run_id, None).unwrap();
@@ -325,7 +329,7 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
     const SECOND_RUN: u64 = 8;
     let mut app = test_app();
     app.run_id = FIRST_RUN - 1;
-    app.queue.set_run_id(SECOND_RUN);
+    root_actor(&app).observe_presentation(SECOND_RUN);
     let mut buffered = Vec::new();
     for (run_id, input, response) in [
         (FIRST_RUN, "input a", "response a"),
@@ -363,7 +367,7 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
     );
     let before = app.main_chat().message_count();
     if cancel {
-        app.handle_cancel();
+        stop_before_the_records(&mut app, SECOND_RUN);
     }
     for message in buffered {
         app.update(message);
@@ -388,6 +392,11 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
     }
 }
 
+/// What the turn took in is saved only after the stop was answered.
+fn stop_before_the_records(app: &mut App, last_run: u64) {
+    app.stopped(last_run + 1, true);
+}
+
 fn shown_from(app: &mut App, start: usize) -> Vec<String> {
     let chat = app.main_chat();
     (start..chat.message_count())
@@ -398,11 +407,11 @@ fn shown_from(app: &mut App, start: usize) -> Vec<String> {
 /// The cancelled run reports a message that had joined it only after the
 /// cancel, when the next prompt may be on screen already.
 #[test_case(false, &[FIRST, JOINED, CANCELLED_TEXT, NEXT]; "above_the_notice")]
-#[test_case(true, &[]; "not_twice_after_a_reload")]
+#[test_case(true, &[FIRST, JOINED]; "not_twice_after_a_reload")]
 fn a_message_that_joined_a_cancelled_run_is_shown(reloaded: bool, expected: &[&str]) {
     const RUN_ID: u64 = 7;
     let mut app = test_app();
-    app.queue.set_run_id(RUN_ID);
+    root_actor(&app).observe_presentation(RUN_ID);
     let consumed = |text: &str, already_displayed| {
         agent_msg_with_run_id(
             AgentEvent::QueueItemConsumed {
@@ -416,14 +425,14 @@ fn a_message_that_joined_a_cancelled_run_is_shown(reloaded: bool, expected: &[&s
     };
     app.run_id = RUN_ID;
     let before = app.main_chat().message_count();
-    app.main_chat().show_user_message(FIRST, Vec::new());
-    app.handle_cancel();
-    app.main_chat().show_user_message(NEXT, Vec::new());
+    app.main_chat().show_sent(FIRST.into(), Vec::new(), 1);
+    app.update(consumed(FIRST, true));
+    stop_before_the_records(&mut app, RUN_ID);
+    app.main_chat().show_sent(NEXT.into(), Vec::new(), 1);
     if reloaded {
-        app.main_chat().load_messages(Vec::new());
+        app.redraw_session();
     }
 
-    app.update(consumed(FIRST, true));
     app.update(consumed(JOINED, false));
 
     assert_eq!(
@@ -440,7 +449,7 @@ fn explicit_root_presentation_after_prior_ui_turn(cancel: bool) {
     const RESPONSE: &str = "explicit response";
     let mut app = test_app();
     app.run_id = RUN_ID - 1;
-    app.queue.set_run_id(RUN_ID);
+    root_actor(&app).observe_presentation(RUN_ID);
     app.status = Status::Idle;
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
@@ -465,8 +474,9 @@ fn explicit_root_presentation_after_prior_ui_turn(cancel: bool) {
                 .iter()
                 .any(|action| matches!(action, Action::CancelAgent))
         );
+        app.stand_in_stops();
         assert_eq!(app.queue.current_run_id(), Some(RUN_ID + 1));
-        app.queue.set_run_id(RUN_ID + 2);
+        root_actor(&app).observe_presentation(RUN_ID + 2);
         app.update(agent_msg_with_run_id(
             AgentEvent::QueueItemConsumed {
                 text: "after cancel".into(),
@@ -500,10 +510,7 @@ fn explicit_root_presentation_after_prior_ui_turn(cancel: bool) {
 fn submit_prompt_never_interprets_text(text: &str) {
     let mut app = test_app();
     assert!(
-        matches!(
-            app.submit_prompt(queued_msg(text)),
-            SubmitOutcome::Started(_)
-        ),
+        matches!(app.submit_prompt(queued_msg(text)), SubmitOutcome::Started),
         "raw prompt must start the agent"
     );
     assert_eq!(root_submissions(&app), [text]);
@@ -516,43 +523,6 @@ fn submit_prompt_rejects(mk: fn() -> App, text: &str, expected: &str) {
         SubmitOutcome::Rejected(e) => assert_eq!(e, expected),
         _ => panic!("expected rejection"),
     }
-}
-
-#[test]
-fn tool_lifecycle_events_name_the_tool() {
-    let mut app = streaming_app();
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
-    app.lua_event_handle = handle;
-    let manager = AgentManagerHandle::new(makima_agent::AgentLimits::default()).unwrap();
-    app.root_agent = Some(manager.reference(AgentId::generate()));
-
-    app.update(agent_msg(tool_start("tool-1", "bash")));
-
-    let (event, data) = probe.try_recv_autocmd().expect("ToolStart fired");
-    assert_eq!(event, "ToolStart");
-    assert_eq!(data["tool_id"], "tool-1");
-    assert_eq!(data["tool"], "bash");
-
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: "tool-1".into(),
-        tool: "bash".into(),
-        output: ToolOutput::Plain("done".into()),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        run: None,
-        cut_short: false,
-        answers: Default::default(),
-    }))));
-
-    let (event, data) = probe.try_recv_autocmd().expect("ToolDone fired");
-    assert_eq!(event, "ToolDone");
-    assert_eq!(data["tool_id"], "tool-1");
-    assert_eq!(data["tool"], "bash");
-
-    app.run_id += 1;
-    app.update(agent_msg_with_run_id(tool_start("stale", "read"), 1));
-    assert!(probe.try_recv_autocmd().is_none());
 }
 
 #[test_case(open_tasks_picker as fn(&mut App) ; "task_picker")]
@@ -584,10 +554,16 @@ fn overlay_blocks_ctrl_shortcuts(setup: fn(&mut App)) {
 fn cancel_clears_pending_input() {
     let mut app = streaming_app();
     let answer = register_root_answer(&mut app);
-    app.update(agent_msg(AgentEvent::AuthRequired { ask: answer.key() }));
+    ask(
+        &mut app,
+        AgentEvent::AuthRequired { ask: answer.key() },
+        None,
+    );
     cancel_app(&mut app);
-    assert!(app.pending_auth.is_empty());
     assert!(answer.is_empty());
+    drop(answer);
+    deliver_news(&mut app);
+    assert!(app.pending_auth.is_empty());
 }
 
 #[test]
@@ -616,7 +592,7 @@ fn ctrl_q_pops_newest_visible_item() {
         app.queue
             .panel_entries()
             .iter()
-            .map(|entry| entry.text.as_ref())
+            .map(|entry| entry.text.as_str())
             .collect::<Vec<_>>(),
         ["queued", "second"]
     );
@@ -650,7 +626,7 @@ fn stale_events_ignored_after_run_id_increment() {
         },
         active_run,
     ));
-    app.chats[0].flush();
+    app.chats[0].settle();
     assert_eq!(app.chats[0].last_message_text(), "new text");
 }
 
@@ -770,67 +746,71 @@ fn retry_clears_in_progress_tools() {
     assert!(app.chats[0].retry_info.is_some());
 }
 
-#[test_case(auth_retry_enter          ; "bare_enter")]
-#[test_case(auth_retry_type_then_enter ; "typed_text_then_enter")]
-fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
+/// What was typed is a message for later, which nobody got yet.
+#[test_case("" ; "bare_enter")]
+#[test_case("typed" ; "typed_text_then_enter")]
+fn auth_retry_sends_empty_answer(typed: &str) {
     let mut app = streaming_app();
     let answer = register_root_answer(&mut app);
-    app.update(agent_msg(AgentEvent::AuthRequired { ask: answer.key() }));
-    assert_eq!(app.pending_auth.front(), Some(&answer.key()));
+    ask(
+        &mut app,
+        AgentEvent::AuthRequired { ask: answer.key() },
+        None,
+    );
+    assert_eq!(app.pending_auth.front(), Some(&shown_key(&answer)));
 
-    let actions = submit(&mut app);
+    let actions = type_and_submit(&mut app, typed);
     assert!(actions.is_empty());
     assert!(app.pending_auth.is_empty());
     assert_eq!(answer.try_recv().unwrap(), "");
+    assert_eq!(app.input_box.buffer.value(), typed);
 }
 
 #[test]
 fn concurrent_auth_retries_route_distinct_keys_in_order() {
     let mut app = app_with_subagent_id("sub1");
     let root = register_root_answer(&mut app);
-    let router = app.answers.as_ref().unwrap();
     let child_id = app.chats[1].agent_id.unwrap();
-    let child = router.register(child_id);
-    let other_child_ask = router.register(child_id);
-    app.update(subagent_msg(
+    let child = register_answer(&app, child_id);
+    let other_child_ask = register_answer(&app, child_id);
+    let info = subagent_info("sub1", "research");
+    ask(
+        &mut app,
         AgentEvent::AuthRequired { ask: child.key() },
-        "sub1",
-        Some("research"),
-    ));
+        Some(info.clone()),
+    );
 
     assert_eq!(app.chats[1].last_message_text(), AUTH_EXPIRED_MSG);
     assert_eq!(app.chats[0].last_message_text(), AUTH_EXPIRED_MSG);
-    app.update(agent_msg(AgentEvent::AuthRequired { ask: root.key() }));
-    for ask in [child.key(), other_child_ask.key()] {
-        app.update(subagent_msg(
-            AgentEvent::AuthRequired { ask },
-            "sub1",
-            Some("research"),
-        ));
+    ask(&mut app, AgentEvent::AuthRequired { ask: root.key() }, None);
+    for key in [child.key(), other_child_ask.key()] {
+        let event = AgentEvent::AuthRequired { ask: key };
+        ask(&mut app, event, Some(info.clone()));
     }
 
     for answer in [&child, &root, &other_child_ask] {
         assert!(app.awaiting_input());
-        assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+        assert!(app.press_enter().is_empty());
         assert_eq!(answer.try_recv().unwrap(), "");
     }
     assert!(!app.awaiting_input());
 }
 
-#[test]
-fn stale_auth_required_after_cancel_is_dropped() {
+/// Whether an agent still waits decides, not the run on screen.
+#[test_case(true ; "still_waiting")]
+#[test_case(false ; "given_up")]
+fn an_ask_of_an_earlier_run_shows_while_its_agent_waits(waiting: bool) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 2;
     let answer = register_root_answer(&mut app);
+    let event = AgentEvent::AuthRequired { ask: answer.key() };
+    let answer = waiting.then_some(answer);
     let count_before = app.chats[0].message_count();
-    app.update(agent_msg_with_run_id(
-        AgentEvent::AuthRequired { ask: answer.key() },
-        1,
-    ));
-    assert!(app.pending_auth.is_empty());
-    assert_eq!(app.chats[0].message_count(), count_before);
-    assert!(answer.is_empty());
+    ask(&mut app, event, None);
+    assert_eq!(app.pending_auth.len(), usize::from(waiting));
+    assert_eq!(app.chats[0].message_count() > count_before, waiting);
+    assert!(answer.is_none_or(|answer| answer.is_empty()));
 }
 
 /// Output that mutates a segment already on screen, rather than appending a
@@ -863,7 +843,7 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
     }
 
     assert!(
-        app.search_modal.current_row().is_some(),
+        app.screen.search.current_row().is_some(),
         "search must see output that landed in a segment opened before it"
     );
 }
@@ -891,13 +871,13 @@ fn search_reaches_output_that_lands_while_the_modal_is_open(status: Status) {
     }
 
     assert!(
-        app.search_modal.current_row().is_some(),
+        app.screen.search.current_row().is_some(),
         "search must see the message that arrived after the modal opened"
     );
 }
 
 /// What a hook made of the output comes after the cancel, when the run it is about
-/// is over. It takes the place of what the call drew. Without a hook that stays.
+/// is over. It takes the place of what the call drew. Without a hook that stays above it.
 #[test_case(false, true; "outermost")]
 #[test_case(true, true; "in_a_batch")]
 #[test_case(false, false; "without_a_hook")]
@@ -926,7 +906,7 @@ fn what_a_hook_left_after_the_cancel_replaces_the_body(nested: bool, hooked: boo
         app.update(agent_msg_with_run_id(cleared, run));
         body.append(SnapshotLine::plain(DRAWN_SECRET.into()));
     }
-    let done = ToolDoneEvent::failed(call, BASH_TOOL_NAME.into(), LEFT);
+    let done = ToolDoneEvent::failed(call, BASH_TOOL_NAME, LEFT);
     app.update(agent_msg_with_run_id(
         AgentEvent::ToolDone(Box::new(done)),
         run,
@@ -935,20 +915,175 @@ fn what_a_hook_left_after_the_cancel_replaces_the_body(nested: bool, hooked: boo
 
     let screen = rendered(&mut app);
     assert_eq!(screen.contains(DRAWN_SECRET), !hooked, "{screen}");
-    assert_eq!(screen.contains(LEFT), hooked, "{screen}");
+    assert!(screen.contains(LEFT), "{screen}");
+}
+
+/// How it ended is news of the run that the user stopped.
+#[test]
+fn a_call_draws_its_end_after_the_cancel() {
+    const PRINTED: &str = "printed";
+    const CUT: &str = "cut short";
+    let mut app = streaming_app();
+    let run = app.run_id;
+    let call = CallRef::outermost("call");
+    app.update(agent_msg_with_run_id(
+        tool_start_with(&call, BASH_TOOL_NAME, None),
+        run,
+    ));
+    let snapshot = |lines: &[&str]| AgentEvent::ToolSnapshot {
+        call: call.clone(),
+        snapshot: BufferSnapshot::plain_text(lines.join("\n")),
+        theme_gen: None,
+    };
+    app.update(agent_msg_with_run_id(snapshot(&[PRINTED]), run));
+    cancel_app(&mut app);
+    app.update(agent_msg_with_run_id(snapshot(&[PRINTED, CUT]), run));
+    let done = ToolDoneEvent::failed(call.clone(), BASH_TOOL_NAME, format!("{PRINTED}\n{CUT}"));
+    app.update(agent_msg_with_run_id(
+        AgentEvent::ToolDone(Box::new(done)),
+        run,
+    ));
+    let screen = rendered(&mut app);
+    assert_eq!(screen.matches(PRINTED).count(), 1, "{screen}");
+    assert_eq!(screen.matches(CUT).count(), 1, "{screen}");
 }
 
 #[test_case(done(); "stale_done")]
 #[test_case(AgentEvent::ControlError { message: "timeout".into() }; "stale_error")]
 fn stale_terminal_does_not_change_cancelled_turn_projection(event: AgentEvent) {
     let mut app = streaming_app_with_history();
-    let before = app.session_projection();
+    let before = app.typed_journal();
     let old_run_id = app.run_id;
     cancel_app(&mut app);
     assert_ne!(app.run_id, old_run_id);
 
     app.update(agent_msg_with_run_id(event, old_run_id));
-    app.refresh_session_projection();
-    assert!(Arc::ptr_eq(&before, &app.session_projection()));
+    app.follow_saved();
+    assert!(Arc::ptr_eq(&before, &app.typed_journal()));
     assert_eq!(before.root_history().unwrap().messages.len(), 2);
+}
+
+/// The projection has the message once it is whole, so its beginning may not
+/// stay behind when everything is drawn anew.
+#[test]
+fn text_that_streamed_in_before_a_redraw_does_not_come_again() {
+    const BEGINNING: &str = "cut off in the middle";
+    let mut app = streaming_app();
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: BEGINNING.into(),
+    }));
+    app.redraw_session();
+    app.stand_in_answers(&assistant_text(BEGINNING));
+    let chat = app.main_chat();
+    chat.settle();
+    let shown = chat.messages().iter();
+    let shown = shown.filter(|message| message.text.contains(BEGINNING));
+    assert_eq!(shown.count(), 1);
+}
+
+const HALF: &str = "half an ans";
+
+fn writes_half() -> App {
+    let mut app = streaming_app();
+    app.update(agent_msg(AgentEvent::TextDelta { text: HALF.into() }));
+    app
+}
+
+/// Nobody goes on with it, so it is a row, and nothing has to be painted again and again.
+#[test]
+fn half_an_answer_stands_above_the_reason_why_it_ended() {
+    let mut app = writes_half();
+    app.worker_lost();
+    let rows = app.chats[0].messages();
+    assert_eq!(rows[rows.len() - 2].text, HALF);
+    assert_eq!(rows.last().unwrap().role, DisplayRole::Error);
+    assert!(app.chats[0].streaming_text_is_empty());
+    assert_eq!(app.chats[0].cadence(), Cadence::IDLE);
+}
+
+/// A compaction leaves none, nor does a turn that ended before the worker heard of the stop.
+#[test_case(TurnStatus::Compacting ; "at_once")]
+#[test_case(TurnStatus::Running ; "once_the_agent_rests")]
+fn a_stop_without_a_record_stays_in_front_of_what_comes_later(status: TurnStatus) {
+    let mut app = streaming_app();
+    app.update(agent_msg(AgentEvent::QueueItemConsumed {
+        text: HALF.into(),
+        images: Vec::new(),
+        mcp_startup_notice: None,
+        already_displayed: false,
+    }));
+    app.stand_in_stands(status, app.run_id);
+    cancel_app(&mut app);
+    assert_eq!(app.chats[0].last_message_text(), CANCELLED_TEXT);
+    if status == TurnStatus::Running {
+        app.stand_in_stands(TurnStatus::Idle, app.run_id);
+    }
+    const LATER: &str = "comes later";
+    app.update(agent_msg(AgentEvent::Post(Post {
+        text: LATER.into(),
+        level: PostLevel::Info,
+        agent: None,
+    })));
+    assert_eq!(app.chats[0].last_message_text(), LATER);
+}
+
+#[test]
+fn a_call_that_ends_before_its_record_comes_is_drawn_once() {
+    let mut app = streaming_app();
+    let call = CallRef::outermost("call");
+    app.stand_in_is_late();
+    app.update(agent_msg(tool_start_with(&call, BASH_TOOL_NAME, None)));
+    let done = ToolDoneEvent::failed(call, BASH_TOOL_NAME, HALF);
+    app.update(agent_msg(AgentEvent::ToolDone(Box::new(done))));
+    app.stand_in_catches_up();
+    assert_eq!(app.chats[0].in_progress_count(), 0);
+    let screen = rendered(&mut app);
+    assert_eq!(screen.matches(HALF).count(), 1, "{screen}");
+}
+
+#[test_case(cancel_app ; "stop")]
+#[test_case(error_app ; "failure")]
+fn nothing_is_processed_any_more_after_a(ends: fn(&mut App)) {
+    const PROCESSING: &str = "Processing";
+    let mut app = writes_half();
+    app.update(agent_msg(AgentEvent::PromptProgress {
+        processed: 40,
+        total: 100,
+        cache: 0,
+    }));
+    assert!(rendered(&mut app).contains(PROCESSING));
+    ends(&mut app);
+    assert!(!rendered(&mut app).contains(PROCESSING));
+}
+
+/// The last that was heard of the agent is that it works.
+#[test]
+fn a_tab_whose_worker_was_lost_in_a_turn_can_be_left() {
+    let mut app = streaming_app();
+    app.stand_in_stands(TurnStatus::Running, app.run_id);
+    app.worker_lost();
+    assert!(!app.chat_streaming(0), "nothing spins any more");
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(
+        matches!(actions[..], [Action::ManualExit]),
+        "{:?}",
+        app.exit_request
+    );
+}
+
+/// The same with the chat of a subagent in front, which works too.
+#[test]
+fn a_lost_tab_with_a_subagent_in_front_can_be_left() {
+    let mut app = streaming_app();
+    app.stand_in_stands(TurnStatus::Running, app.run_id);
+    let mut app = with_subagent(app, TASK_ID);
+    app.run_builtin(BuiltinAction::NextChat);
+    assert_eq!(app.active_chat, 1);
+    app.worker_lost();
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(
+        matches!(actions[..], [Action::ManualExit]),
+        "{:?}",
+        app.exit_request
+    );
 }

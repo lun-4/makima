@@ -4,9 +4,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
-use uuid::Uuid;
+use uuid::{Builder, Uuid};
 
 const UUID_BYTES: usize = 16;
+/// What [`MakimaId::from_parts`] needs besides the time.
+pub const RANDOM_BYTES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MakimaIdParseError {
@@ -35,9 +37,24 @@ pub enum MakimaIdParseError {
 pub struct MakimaId([u8; UUID_BYTES]);
 
 impl MakimaId {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[allow(clippy::disallowed_methods)]
     pub fn generate() -> Self {
         Self(Uuid::now_v7().into_bytes())
+    }
+
+    /// # Panics
+    ///
+    /// Always: there are no random bytes and no clock in there.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub fn generate() -> Self {
+        panic!("ids are not made in wasm")
+    }
+
+    /// For whoever has no clock and no random bytes of its own.
+    pub fn from_parts(created_ms: u64, random: &[u8; RANDOM_BYTES]) -> Self {
+        let uuid = Builder::from_unix_timestamp_millis(created_ms, random).into_uuid();
+        Self(uuid.into_bytes())
     }
 
     pub fn as_bytes(&self) -> &[u8; UUID_BYTES] {
@@ -267,6 +284,14 @@ mod tests {
         let id = MakimaId(Uuid::parse_str(hex).unwrap().into_bytes());
         id.created_at()
             .map(|time| time.duration_since(UNIX_EPOCH).unwrap())
+    }
+
+    #[test]
+    fn an_id_from_parts_is_a_v7_one() {
+        let mut random = [0; RANDOM_BYTES];
+        random[0] = 0x0f;
+        let id = MakimaId::from_parts(SAMPLE_MILLIS, &random);
+        assert_eq!(id.to_string(), SAMPLE_BASE58);
     }
 
     #[test]

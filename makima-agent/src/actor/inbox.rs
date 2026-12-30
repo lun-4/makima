@@ -1,4 +1,3 @@
-use makima_domain::LockExt;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -7,7 +6,9 @@ use std::sync::{Arc, Weak};
 use makima_domain::id::MakimaId;
 use makima_providers::{ImageSource, Message};
 
-use super::{ActorInner, ActorLifecycle, EffectiveAgentConfig, TurnProvenance, TurnTicket};
+use super::{
+    ActorInner, ActorLifecycle, EffectiveAgentConfig, TurnOrigin, TurnProvenance, TurnTicket,
+};
 use crate::{AgentId, AgentInput, CurrentManagedTurn, TurnId};
 
 /// Safe-boundary input source. All methods are synchronous: draining observations
@@ -37,6 +38,10 @@ pub trait TurnInbox: Send + Sync {
     /// leaving pending completions for a successor turn.
     fn finish_instructions(&self) -> bool;
     fn close(&self) {}
+    /// Whether what joined the turn is kept though the turn is cancelled.
+    fn outlives_cancel(&self) -> bool {
+        false
+    }
     /// Whether this turn's agent reports its results to a managed parent.
     fn is_managed_child(&self) -> bool {
         false
@@ -74,6 +79,18 @@ pub struct PendingSubmission {
     pub text: String,
     pub images: Vec<ImageSource>,
     pub already_displayed: bool,
+    /// Who sent it. A message that joined a turn before a restart does not say.
+    pub origin: Option<TurnOrigin>,
+}
+
+impl PendingSubmission {
+    /// Whether the user gets it back when it is thrown away, also if nobody
+    /// knows whose it is.
+    pub fn is_users(&self) -> bool {
+        self.origin
+            .as_ref()
+            .is_none_or(|origin| *origin == TurnOrigin::User)
+    }
 }
 
 pub(super) struct InstructionEntry {
@@ -92,12 +109,15 @@ pub(super) struct InstructionInbox {
     pub drained: Vec<(TurnProvenance, usize)>,
     pub submit_operation: Option<u64>,
     pub policy: Option<Arc<EffectiveAgentConfig>>,
+    /// Of {policy}.
+    pub generation: u64,
     pub initial: Option<PendingSubmission>,
     /// The pending preambles the initial input took. They wait for the next
     /// input again when that one is removed.
     pub preambles: Vec<(MakimaId, String)>,
     pub operation: u64,
     pub batchable: bool,
+    pub outlives_cancel: bool,
     pub correlations: Vec<String>,
 }
 
@@ -111,12 +131,19 @@ impl InstructionInbox {
             drained: Vec::new(),
             submit_operation: None,
             policy: None,
+            generation: 0,
             initial: None,
             preambles: Vec::new(),
             operation: 0,
             batchable: false,
+            outlives_cancel: false,
             correlations: Vec::new(),
         }
+    }
+
+    /// Whether a message has not reached the model yet.
+    pub fn has_waiting(&self) -> bool {
+        self.initial.is_some() || !self.pending.is_empty()
     }
 
     pub fn outstanding(&self) -> (usize, usize) {
@@ -176,7 +203,8 @@ impl ActorTurnInbox {
         };
         let inputs = {
             let mut state = inner.state.lock_unpoisoned();
-            if state.lifecycle != ActorLifecycle::Open {
+            if state.lifecycle != ActorLifecycle::Open && state.resumes_after_restart(self.turn_id)
+            {
                 return Vec::new();
             }
             let Some(inbox) = state.instructions.get_mut(&self.turn_id) else {
@@ -228,6 +256,14 @@ impl ActorTurnInbox {
 }
 
 impl TurnInbox for ActorTurnInbox {
+    fn outlives_cancel(&self) -> bool {
+        self.inner.upgrade().is_some_and(|inner| {
+            let state = inner.state.lock_unpoisoned();
+            let inbox = state.instructions.get(&self.turn_id);
+            inbox.is_some_and(|inbox| inbox.outlives_cancel)
+        })
+    }
+
     fn drain_instructions(&self) -> Vec<AgentInput> {
         self.drain_presented_instructions()
             .into_iter()

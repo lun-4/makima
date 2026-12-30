@@ -90,10 +90,6 @@ impl ActorIdleGuard {
         Ok(cleared_turns)
     }
 
-    pub(crate) fn rewind_history(&self) -> HistorySnapshot<Message> {
-        self.actor.inner.history.load_full().as_ref().clone()
-    }
-
     pub(crate) fn install_rewind(&self, snapshot: HistorySnapshot<Message>) {
         let mut state = self.actor.inner.state.lock_unpoisoned();
         state.latest_history_turn = None;

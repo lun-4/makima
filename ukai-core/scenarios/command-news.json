@@ -1,0 +1,14 @@
+{
+  "about": "what comes of a command that a plugin ran is told too",
+  "behaviour": ["slash-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/commands/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "news": {"type": "ran", "outcome": {"type": "text", "text": "done"}}}},
+      {"jsonrpc": "2.0", "method": "_makima/commands/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "news": {"type": "failed", "message": "no"}}},
+      {"jsonrpc": "2.0", "method": "_makima/commands/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "news": {"type": "ran", "outcome": {"type": "completed"}}}}
+    ]},
+    {"see": {"notices": [{"text": "done", "is_error": false}, {"text": "no", "is_error": true}]}}
+  ]
+}

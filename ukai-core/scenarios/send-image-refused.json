@@ -1,0 +1,14 @@
+{
+  "about": "a message that comes back has its images",
+  "behaviour": ["send-2", "image-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/config", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "config": {"generation": 0, "model": {"id": {"provider": "mock", "id": "slow"}, "context_window": 128000, "thinking": "yes", "vision": true}, "settings": {"thinking": "off", "fast": false}, "workflow": false, "mode": {"id": "build", "label": "[BUILD]"}, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"user": "attach", "image": {"name": "one.png", "type": "image/png", "data": "iVBORw0KGgo="}},
+    {"user": "send", "text": "look"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"prompt": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}, {}]}}, "as": "prompt"},
+    {"on": "thread", "answer": "prompt", "error": {"code": -32013, "message": "instruction inbox capacity exceeded (64 messages or 256 KiB)"}},
+    {"see": {"thread": {"draft": {"text": "look", "pictures": 1}}}}
+  ]
+}

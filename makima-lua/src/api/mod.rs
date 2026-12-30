@@ -8,6 +8,8 @@ pub(crate) mod crypto;
 pub(crate) mod env;
 pub(crate) mod r#fn;
 pub(crate) mod fs;
+#[cfg(feature = "ukai")]
+pub(crate) mod handover;
 pub(crate) mod host;
 pub(crate) mod image;
 pub(crate) mod input_history;
@@ -104,10 +106,10 @@ pub(crate) fn create_makima_global(
         "store",
         store::create_store_table(lua, registrations.store.clone(), Arc::clone(&plugin))?,
     )?;
-    makima.set(
-        "session",
-        session::create_session_table(lua, ui_action_tx.clone())?,
-    )?;
+    let session = session::create_session_table(lua, ui_action_tx.clone())?;
+    #[cfg(feature = "ukai")]
+    handover::add_hand_over(&session, lua, ui_action_tx.clone())?;
+    makima.set("session", session)?;
     makima.set(
         "input_history",
         input_history::create_input_history_table(lua, ui_action_tx.clone())?,

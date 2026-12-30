@@ -80,7 +80,7 @@ impl StreamingCache {
 
 type TailCache = Option<((CacheKey, usize), Option<Vec<Line<'static>>>)>;
 
-pub(crate) struct StreamingContent {
+pub struct StreamingContent {
     typewriter: Typewriter,
     cache: StreamingCache,
     tail: TailCache,
@@ -128,6 +128,12 @@ impl StreamingContent {
         self.live_tail = LiveTail::default();
         self.renderer = Renderer::streaming();
         self.typewriter.take_all()
+    }
+
+    /// All of it, also what is not shown yet.
+    #[cfg(debug_assertions)]
+    pub fn text(&self) -> &str {
+        self.typewriter.text()
     }
 
     pub fn is_empty(&self) -> bool {

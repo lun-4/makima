@@ -384,16 +384,15 @@ function M.provider(cache, id)
     if not client then
       return nil, client_err
     end
-    return {
-      key_count = pool.count,
-      rotate_key = function()
-        return pool.rotate()
-      end,
+    local instance = {
       stream = function(call_ctx, request, emit)
         return M.stream(client, call_ctx, request, emit)
       end,
-    },
-      M.descriptor(info.id, row, entry)
+    }
+    http.use_pool(instance, pool, function(call_ctx)
+      return M.api_keys(call_ctx, config, entry)
+    end)
+    return instance, M.descriptor(info.id, row, entry)
   end
 
   return spec

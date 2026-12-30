@@ -1,0 +1,13 @@
+{
+  "about": "the link breaks before the worker has a command: it is back, with a warning",
+  "behaviour": ["slash-6", "send-3"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "/compact"},
+    {"on": "thread", "expect": {"method": "_makima/commands/run", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "input": [{"type": "text", "text": "/compact"}]}}, "as": "run"},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"see": {"thread": {"draft": {"text": "/compact"}}}},
+    {"see": {"notices": [{"text": {"has": "may"}}]}}
+  ]
+}

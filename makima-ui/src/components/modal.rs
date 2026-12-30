@@ -49,7 +49,7 @@ pub(crate) fn centered(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
-pub(crate) fn panel_block(title: &str) -> Block<'static> {
+pub fn panel_block(title: &str) -> Block<'static> {
     let t = theme::current();
     Block::bordered()
         .border_type(BorderType::Rounded)

@@ -1,13 +1,13 @@
 use super::async_task::until_abandoned;
 use super::gate::{GateGuard, InflightGate, covered, drain_mutations};
-use super::plugins::{PluginMap, ToolKeys};
+use super::plugins::PluginMap;
 use super::task::{
     DelegatedTool, KillReason, LiveTasks, TaskCell, TaskHandle, TaskScope, WarmTool, WarmTools,
     fire_cancel_hooks, lock_cell, resolve_root_buf, run_callback, with_jobs,
 };
 use super::{CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG, WARM_TOOL_CAP};
 use crate::api::r#fn::{DeliverySlice, JobOwner, deliver_job_event};
-use crate::api::tool::ToolCallReply;
+use crate::api::tool::{ToolCallReply, ToolKeys};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::{FinishSlot, LuaCtx};
@@ -61,11 +61,11 @@ pub(super) async fn compute_mutable_path(
 ) -> Result<Option<String>, String> {
     let func = {
         let plugins = plugins.borrow();
-        let keys = plugins
+        let (owner, keys) = plugins
             .get(plugin.as_ref())
-            .and_then(|plugin| plugin.tools.get(tool))
+            .and_then(|owner| Some((owner, owner.tools.get(tool)?)))
             .ok_or(MUTABLE_PATH_UNAVAILABLE)?;
-        if keys.generation != generation {
+        if owner.generation != generation {
             return Err(format!("tool binding changed: {tool}"));
         }
         let key = keys.mutable_path.as_ref().ok_or(MUTABLE_PATH_UNAVAILABLE)?;
@@ -402,7 +402,7 @@ pub(super) async fn run_tool_call(
         let Some(tool_keys) = owner.tools.get(&*tool) else {
             return ToolCallReply::err(format!("tool not found: {tool}"));
         };
-        if tool_keys.generation != generation {
+        if owner.generation != generation {
             return ToolCallReply::err(format!("tool binding changed: {tool}"));
         }
         match lua.registry_value(&tool_keys.handler) {

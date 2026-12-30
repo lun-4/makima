@@ -1,0 +1,9 @@
+        you  a question for the model
+failed  bash  echo 1$((1+1))3; sleep 100 (2 lines)
+        echo 1$((1+1))3; sleep 100
+        ──────
+        123
+        [cancelled by user after some s, output above is partial]
+        Cancelled
+        you  and then
+        slow  that is all of it

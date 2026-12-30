@@ -159,10 +159,15 @@ function M.provider(def)
         return M.stream(def, client, config, call_ctx, request, emit)
       end,
     }
+    local function read_keys(call_ctx)
+      return http.api_keys(call_ctx, config, def.env)
+    end
     if client.pool then
-      instance.key_count = client.pool.count
-      instance.rotate_key = function()
-        return client.pool.rotate()
+      http.use_pool(instance, client.pool, read_keys)
+    else
+      function instance.reload_auth(call_ctx)
+        local keys = read_keys(call_ctx)
+        client.pool = keys and http.key_pool(keys)
       end
     end
     return instance, describe(def, config, info)

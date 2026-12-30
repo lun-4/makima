@@ -10,7 +10,13 @@ const SPLASH_TIMELINE_END: Duration = Duration::from_millis(2200);
 fn splash_text(app: &mut App) -> String {
     app.main_chat()
         .splash_frame()
-        .map(|frame| frame.rows.iter().map(|row| row.glyphs.as_str()).collect())
+        .map(|lines| {
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -29,6 +35,7 @@ fn next_splash_text(app: &mut App) -> String {
 #[test]
 fn settled_app_owes_no_frame_and_does_not_animate() {
     let mut app = app_without_splash();
+    let _ = app.tick();
 
     assert_eq!(app.cadence(), Cadence::IDLE);
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
@@ -84,7 +91,7 @@ fn open_overlay_motion_reaches_app_cadence() {
 
     let (event_tx, _event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    app.float_mgr.open(
+    app.screen.floats.open(
         Arc::new(makima_agent::SharedBuf::new()),
         makima_lua::FloatConfig::default(),
         true,
@@ -153,7 +160,7 @@ fn tick_error_expiry(age: Duration, expect_error: bool) {
 
 #[test]
 fn slow_splash_renderer_does_not_block_tick_or_input() {
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle);
     rendered(&mut app);
@@ -164,7 +171,7 @@ fn slow_splash_renderer_does_not_block_tick_or_input() {
     assert_eq!(app.input_box.buffer.value(), "x");
 
     let frame = makima_lua::SplashFrame {
-        width: 1,
+        width: 80,
         height: 1,
         rows: vec![makima_lua::SplashRow {
             glyphs: SPLASH_LOGO.into(),
@@ -179,11 +186,33 @@ fn slow_splash_renderer_does_not_block_tick_or_input() {
     assert!(splash_text(&mut app).contains(SPLASH_LOGO));
 }
 
+/// The worker draws a frame ahead at most, so a chat that is off screen has
+/// to say that nobody looks, and goes on where it was once it is back.
 #[test]
-fn test_splash_lifecycle_events() {
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+fn a_splash_off_screen_is_not_drawn_until_it_is_back() {
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle);
+    rendered(&mut app);
+    let _ = app.tick();
+    assert!(probe.try_finish_splash_frame(None).is_some());
+
+    app.hide_splash();
+    let _ = app.tick();
+    let _ = app.tick();
+    assert!(probe.try_finish_splash_frame(None).is_none());
+
+    rendered(&mut app);
+    let _ = app.tick();
+    assert!(probe.try_finish_splash_frame(None).is_some());
+}
+
+#[test]
+fn test_splash_lifecycle_events() {
+    let (handle, probe) = makima_lua::test_support::probed_port();
+    let dir = StateDir::from_path(env::temp_dir());
+    let mut app = build_app_with_handle(dir, None, handle);
+    bind_root(&mut app, parked_root());
 
     let _ = app.tick();
     let ev = probe.try_recv_autocmd();
@@ -214,7 +243,7 @@ fn test_splash_survives_reset_to_empty_session() {
     let (handle, _guard) =
         makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
-    let mut app = build_app_with_handle(dir, None, handle.clone());
+    let mut app = build_app_with_handle(dir, None, handle.clone().into());
     app.main_chat().advance_splash_past_fade();
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     while !next_splash_text(&mut app).contains(SPLASH_LOGO) {
@@ -225,20 +254,20 @@ fn test_splash_survives_reset_to_empty_session() {
     // Lua side sees the same traffic as production.
     handle.fire_autocmd(
         "SessionFocusChanged",
-        serde_json::json!({ "session_id": app.session_projection().id }),
+        serde_json::json!({ "session_id": app.state.id }),
     );
     handle.fire_autocmd(
         "SessionStatusChanged",
-        serde_json::json!({ "session_id": app.session_projection().id, "status": "idle", "focused": true }),
+        serde_json::json!({ "session_id": app.state.id, "status": "idle", "focused": true }),
     );
     app.reset_session();
     handle.fire_autocmd(
         "SessionFocusChanged",
-        serde_json::json!({ "session_id": app.session_projection().id }),
+        serde_json::json!({ "session_id": app.state.id }),
     );
     handle.fire_autocmd(
         "SessionStatusChanged",
-        serde_json::json!({ "session_id": app.session_projection().id, "status": "idle", "focused": true }),
+        serde_json::json!({ "session_id": app.state.id, "status": "idle", "focused": true }),
     );
     let mut elapsed = Duration::ZERO;
     while elapsed <= SPLASH_TIMELINE_END {
@@ -257,7 +286,7 @@ fn test_splash_off_settles_idle() {
     // A still splash only ever animates during its entry fade; after that the
     // cadence is IDLE and no frame is owed. Use a disconnected handle so this
     // test is about the cadence/tick, not host behavior.
-    let (handle, _guard) = (makima_lua::EventHandle::disconnected_for_test(), ());
+    let (handle, _guard) = (makima_lua::LuaPort::disconnected_for_test(), ());
     let dir = StateDir::from_path(env::temp_dir());
     let ui = UiConfig {
         splash_animation: false,
@@ -294,7 +323,7 @@ fn test_splash_still_repulls_once_on_version_change() {
         dir,
         None,
         makima_commands::CommandRegistry::new(),
-        handle,
+        handle.into(),
         ui,
     );
     let latest = LatestVersion::isolated();

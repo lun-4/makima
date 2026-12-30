@@ -18,6 +18,7 @@ pub type CommandFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 pub const MAX_COMMAND_DEPTH: usize = 8;
 pub const COMPACT_COMMAND_NAME: &str = "/compact";
+pub const NEW_COMMAND_NAME: &str = "/new";
 pub const MODEL_COMMAND_NAME: &str = "/model";
 pub(crate) const MALFORMED_MODEL_OPTIONS: &str = "malformed model options";
 pub(crate) const MIXED_QUOTED_MODEL_SYNTAX: &str = "mixed quoted model syntax";
@@ -108,7 +109,6 @@ pub enum BuiltinId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompletionKey {
-    Model,
     Theme,
 }
 
@@ -405,10 +405,7 @@ const THEME_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument 
     optional: true,
     variadic: false,
 }];
-const MODEL_COMPLETIONS: &[Option<StaticArgumentCompletion>] = &[Some(StaticArgumentCompletion {
-    key: CompletionKey::Model,
-    policy: CompletionPolicy::Replace,
-})];
+const MODEL_COMPLETIONS: &[Option<StaticArgumentCompletion>] = &[None];
 const THEME_COMPLETIONS: &[Option<StaticArgumentCompletion>] = &[Some(StaticArgumentCompletion {
     key: CompletionKey::Theme,
     policy: CompletionPolicy::Replace,
@@ -437,7 +434,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
     ),
     builtin!(
         New,
-        "/new",
+        NEW_COMMAND_NAME,
         &["/clear"],
         "Start a new session",
         typed & [],
@@ -457,7 +454,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         Queue,
         "/queue",
         &[],
-        "Remove items from queue",
+        "Delete or edit messages that wait",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
         INTERACTIVE,

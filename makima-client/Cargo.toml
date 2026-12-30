@@ -1,0 +1,29 @@
+[package]
+name = "makima-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "What a client does with one open session, without any I/O"
+license.workspace = true
+
+[features]
+# Tests that compare it with others: they need node, and the recordings of a crate that is not of makima.
+comparisons = []
+# For a screen that has them, as those of the TUIs. The page of ukai has none, and no code for them.
+milestones = []
+# For a holder that draws from what is saved itself. The page of ukai does not, and has no code for it.
+saved = []
+
+[dependencies]
+makima-domain = { workspace = true }
+makima-json = { workspace = true }
+makima-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+makima-agent = { workspace = true }
+makima-providers = { workspace = true }
+makima-storage = { workspace = true }
+proptest = { workspace = true }
+test-case = { workspace = true }

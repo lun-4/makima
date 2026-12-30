@@ -2,56 +2,62 @@
 //! `RuntimeChannels` bundles all flume channels to the agent. `dispatch()` processes
 //! `Action`s returned by `App::update()`. Scroll and drag events are coalesced from
 //! the queue to avoid jank.
+//!
+//! Most modules are public only for `ukai-tui`, which draws a session with the same parts.
 
-mod animation;
-mod app;
+// Of those types.
+#![allow(clippy::new_without_default)]
+
+pub mod animation;
+pub mod app;
 #[doc(hidden)]
 pub mod bench_support;
 mod call_rows;
 mod chat;
-mod click;
-mod clipboard;
+pub mod click;
+pub mod clipboard;
 mod clock;
-mod color_compat;
+pub mod color_compat;
 mod command_runtime;
-mod components;
-mod git_branch;
+pub mod components;
 pub use components::keybindings;
-mod highlight;
+pub mod highlight;
 pub use highlight::highlight_ansi;
 pub mod image;
 mod markdown;
-mod model_capabilities;
+mod model_facts;
 pub use markdown::text_to_lines;
-mod provider_usage;
 mod render_worker;
-mod repaint;
-mod selection;
+pub mod repaint;
+pub mod selection;
+mod size;
+pub use size::format_size;
 pub mod splash;
-mod text_buffer;
-mod theme;
+pub mod text_buffer;
+pub mod theme;
 pub use theme::BUNDLED_THEMES;
 pub(crate) mod terminal_image;
 mod trust_card;
 pub use trust_card::ask_trust;
 mod update;
+mod workers;
 pub mod wrap;
+pub use workers::{Launcher, TabWorker, WorkerSetup, ui_config_elsewhere};
 
 mod agent;
 mod event_loop;
-mod input;
-mod plan_approval;
-mod stop;
+pub mod input;
+pub mod stop;
+#[cfg(unix)]
+pub use stop::is_ignored;
 pub use stop::{Deferral, StopRequest};
-mod terminal;
+pub mod terminal;
 mod terminal_da;
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use color_eyre::Result;
 use makima_agent::ToolOutput;
-use makima_agent::journal::SessionJournalSnapshot;
 use makima_domain::id::MakimaId;
 #[cfg(test)]
 use makima_lua::Bundle;
@@ -71,18 +77,18 @@ pub(crate) fn model_id(text: &str) -> ModelId {
     ModelId::parse(text).expect("test model id is provider/model")
 }
 
+pub const KEPT_BY_DAEMON: &str = "The ukai daemon goes on with this session";
+
 use event_loop::ShutdownReport;
-pub use event_loop::{EventLoopParams, StartupSessions};
+pub use event_loop::{EventLoopParams, Reloaded, StartupSessions, prepare_theme};
 
 pub enum RunOutcome {
     Exit {
         session: Option<(MakimaId, String)>,
         code: i32,
     },
-    Reload {
-        tabs: Vec<Arc<SessionJournalSnapshot>>,
-        focused: usize,
-    },
+    /// Every tab goes on in a session host that started anew.
+    Reload(Reloaded),
 }
 
 fn show(params: EventLoopParams, initial_prompt: Option<String>) -> Result<ShutdownReport> {
@@ -91,7 +97,7 @@ fn show(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Shutd
     // before that.
     let (_guard, mut terminal) =
         terminal::TerminalGuard::init().inspect_err(|_| stop.check_terminal())?;
-    color_compat::init();
+    color_compat::init(&params.sessions.env());
     event_loop::EventLoop::new(&mut terminal, params)
         .and_then(|event_loop| event_loop.run(initial_prompt))
         .inspect_err(|_| stop.check_terminal())
@@ -100,19 +106,21 @@ fn show(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Shutd
 pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<RunOutcome> {
     let stop = params.stop.clone();
     let report = show(params, initial_prompt)?;
-    for notice in &report.unsaved {
-        eprintln!("Warning: {notice}");
+    for notice in report.unsaved.iter().chain(&makima_lua::unsaved_edits()) {
+        eprintln!("Warning: {}", notice.replace(char::is_control, " "));
+    }
+    for title in &report.kept {
+        // The first message, which may be a pasted log.
+        eprintln!("{KEPT_BY_DAEMON}: {}", terminal::visible_text(title));
     }
     let stopped = stop.exit_code();
     Ok(match report.exit {
-        components::ExitRequest::Reload if stopped.is_none() => RunOutcome::Reload {
-            tabs: report.tabs,
-            focused: report.focused,
-        },
+        components::ExitRequest::Reload if stopped.is_none() => RunOutcome::Reload(report.reloaded),
         exit => {
             let session = report.resumable();
             let started = Instant::now();
             drop(report);
+            makima_lua::remove_unchanged_copies();
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "session buffers dropped"

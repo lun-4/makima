@@ -32,6 +32,9 @@
 //! temp dir, which is not how Windows finds its config.
 #![cfg(unix)]
 
+#[path = "support/programs.rs"]
+mod programs;
+
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -295,9 +298,13 @@ fn unknown_tool_of_a_connected_server_is_reported(frontend: Frontend) {
     let stderr = drain(child.stderr.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
     let warning = unknown_tools_warning(&[MCP_UNKNOWN_TOOL]);
-    match frontend {
-        Frontend::Print => {}
-        Frontend::Sdk => send(&mut stdin, sdk_user(PROMPT)),
+    // An ACP server does not finish its turn once nobody reads what it says.
+    let _output = match frontend {
+        Frontend::Print => None,
+        Frontend::Sdk => {
+            send(&mut stdin, sdk_user(PROMPT));
+            None
+        }
         Frontend::Acp => {
             let (responses, _) = acp_prompt(&mut child, &mut stdin, &work);
             expect(&responses, |message| {
@@ -307,8 +314,9 @@ fn unknown_tool_of_a_connected_server_is_reported(frontend: Frontend) {
                         .as_str()
                         .is_some_and(|text| text.contains(&warning))
             });
+            Some(responses)
         }
-    }
+    };
     drop(stdin);
     let body = bodies.recv_timeout(TIMEOUT);
     let _ = child.kill();
@@ -378,6 +386,7 @@ fn unregistrable_provider_reaches_the_log(
         loads,
         "stderr:\n{stderr}\nlog:\n{log}"
     );
+    programs::assert_no_provider_cli(home.path());
 }
 
 /// Runs one turn through {frontend} with an isolated home and {flags}, and
@@ -2292,7 +2301,7 @@ fn makima_command(home: &Path, work: &Path, args: Vec<String>) -> Command {
         .args(args)
         .current_dir(work)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", programs::path())
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_STATE_HOME", home.join(".local/state"))

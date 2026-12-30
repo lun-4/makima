@@ -1,0 +1,15 @@
+{
+  "about": "what the user sends can be recalled on every client of that machine",
+  "behaviour": ["history-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "expect": {"method": "_makima/state/get", "params": {"type": "input_history"}}, "as": "get"},
+    {"on": "thread", "answer": "get", "result": {"type": "input_history", "entries": [{"id": 1, "text": "before"}]}},
+    {"see": {"thread": {"history": ["before"]}}},
+    {"user": "send", "text": "now this"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "prompt": [{"type": "text", "text": "now this"}]}}, "as": "prompt"},
+    {"on": "thread", "expect": {"method": "_makima/state/set", "params": {"type": "push_input_history", "entry": "now this"}}, "as": "set"},
+    {"see": {"thread": {"history": ["before", "now this"]}}}
+  ]
+}

@@ -22,6 +22,8 @@ cd makima
 cargo build --release
 ```
 
+that has [ukai](https://makima.ln4.net/docs/ukai/) in it too, but for its web client. if you want that one, run `just web-all` before `cargo build`. [CONTRIBUTING.md](./CONTRIBUTING.md) lists what it needs.
+
 2. get prebuilt binaries from [the latest release](https://github.com/lun-4/makima/releases/latest).
 
 ## inspirations

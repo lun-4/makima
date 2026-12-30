@@ -1,0 +1,14 @@
+{
+  "about": "the daemon does not take this client: only a new login helps",
+  "behaviour": ["link-8"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"hello": {"error": {"code": -32001, "message": "wrong daemon token"}}},
+    {"daemon": "gone"},
+    {"daemon": "back"},
+    {"wait": 250},
+    {"see": {"contact": {"state": "refused", "reason": {"has": "wrong daemon token"}}}},
+    {"wait": 20000},
+    {"see": {"contact": {"state": "refused"}}}
+  ]
+}

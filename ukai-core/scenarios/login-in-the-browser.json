@@ -1,0 +1,18 @@
+{
+  "about": "a login goes on while the user is in the browser, and one that was cut off is told",
+  "behaviour": ["dialog-6"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 1, "method": "_makima/commands/frontend", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "request": {"type": "open_login_picker"}}}},
+    {"on": "thread", "expect": {"method": "_makima/session/login"}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/login/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "login": 1, "news": {"type": "told", "notice": {"type": "device_code", "url": "https://example.test", "code": "AB-12"}}}}},
+    {"user": "asleep"},
+    {"wait": 120000},
+    {"on": "thread", "closed": false},
+    {"see": {"thread": {"dialog": {"kind": "login"}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/login/news", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "login": 1, "news": {"type": "done", "provider": "mock", "display_name": "Mock"}}}},
+    {"see": {"notices": [{"text": "Logged in: Mock"}]}},
+    {"on": "thread", "closed": true}
+  ]
+}

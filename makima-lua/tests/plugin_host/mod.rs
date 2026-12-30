@@ -17,10 +17,10 @@ use makima_agent::tools::offload::{INSPECTION_ADVICE, MAX_OFFLOAD_FILE_BYTES};
 use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
-    BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
-    ParseError, QuestionMode, Tool, ToolAudience, ToolContext, ToolExecResult, ToolFilter,
-    ToolInvocation, ToolRegistry, ToolSource, TurnToolBindings, format_line_truncated_marker,
-    test_support::stub_ctx_with, timeout_annotation,
+    BUILTIN_TOOLS, BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, HeaderFuture,
+    HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext, ToolExecResult,
+    ToolFilter, ToolInvocation, ToolRegistry, ToolSource, TurnToolBindings,
+    format_line_truncated_marker, test_support::stub_ctx_with, timeout_annotation,
 };
 use makima_agent::{
     AgentEvent, AgentId, AgentMode, CallScope, CancelToken, EventSender, Instructions, SharedBuf,

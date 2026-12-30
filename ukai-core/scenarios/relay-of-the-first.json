@@ -1,0 +1,11 @@
+{
+  "about": "the relay of the code is that of the machine which let this device in, whichever is tried first",
+  "behaviour": ["link-2"],
+  "over": "net",
+  "stored": {"key": "0707070707070707070707070707070707070707070707070707070707070707", "first": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://euc1-1.relay.n0.iroh.link/", "machines": ["0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"]},
+  "steps": [
+    {"dial": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "relay": null},
+    {"link": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "fails": "cannot reach the node"},
+    {"dial": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://euc1-1.relay.n0.iroh.link/"}
+  ]
+}

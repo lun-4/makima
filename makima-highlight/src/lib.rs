@@ -18,7 +18,7 @@ const TOKEN_ALIASES: &[(&str, &str)] = &[("jsx", "js")];
 pub const TAB_SPACES: &str = "  ";
 const BLOCK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-type Rgb = (u8, u8, u8);
+pub type Rgb = (u8, u8, u8);
 pub type BlockSegments = Arc<Vec<Vec<StyledSegment>>>;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
@@ -41,6 +41,15 @@ impl HighlightTheme {
             syntax: Arc::new(syntax),
             colors,
         }
+    }
+
+    pub fn syntax(&self) -> &Theme {
+        &self.syntax
+    }
+
+    /// Every named colour, the syntax theme's own included.
+    pub fn colors(&self) -> &HashMap<String, Rgb> {
+        &self.colors
     }
 }
 
@@ -83,6 +92,10 @@ pub fn set_theme(theme: impl Into<HighlightTheme>) {
     *theme_lock().write_unpoisoned() = Arc::new(theme.into());
     THEME_GEN.fetch_add(1, Ordering::Release);
     block_cache_lock().write_unpoisoned().clear();
+}
+
+pub fn current_theme() -> Arc<HighlightTheme> {
+    Arc::clone(&theme_lock().read_unpoisoned())
 }
 
 /// Bumped by every [`set_theme`]. Anything derived from the theme, like an

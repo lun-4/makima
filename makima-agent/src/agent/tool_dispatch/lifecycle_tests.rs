@@ -253,6 +253,7 @@ fn a_model_call_ends_once(ending: Ending) {
         let mut recent = RecentCalls::new();
         let turn = process_tool_calls(
             response,
+            &[],
             &mut recent,
             ActorHistory::new(&mut history),
             &fixture.ctx.event_tx,
@@ -485,6 +486,7 @@ fn a_call_that_stopped_is_kept_once(stop: Stop, next: Next) {
                         let reason = Some(&reason);
                         process_tool_calls(
                             response,
+                            &[],
                             &mut recent,
                             actor_history,
                             &event_tx,

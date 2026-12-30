@@ -6,10 +6,10 @@ use std::fmt;
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use event_listener::Event;
+use event_listener::{Event, EventListener};
 use flume::{Receiver, Sender, TrySendError};
 use makima_config::ToolKey;
 use makima_domain::add_cost;
@@ -492,14 +492,18 @@ const UNKNOWN_TOOL: &str = "unknown";
 
 impl ToolDoneEvent {
     pub fn error(call: impl Into<CallRef>, message: impl Into<String>) -> Self {
-        Self::failed(call, Arc::from(UNKNOWN_TOOL), message)
+        Self::failed(call, UNKNOWN_TOOL, message)
     }
 
-    pub fn failed(call: impl Into<CallRef>, tool: Arc<str>, message: impl Into<String>) -> Self {
+    pub fn failed(
+        call: impl Into<CallRef>,
+        tool: impl Into<Arc<str>>,
+        message: impl Into<String>,
+    ) -> Self {
         let message: String = message.into();
         Self {
             call: call.into(),
-            tool,
+            tool: tool.into(),
             output: ToolOutput::Plain(message.into()),
             is_error: true,
             annotation: None,
@@ -1022,8 +1026,8 @@ pub enum AgentEvent {
         call: CallRef,
         ask: AnswerKey,
     },
-    /// The `question` tool needs structured input from the user through the
-    /// host (e.g. an ACP elicitation form) instead of the makima TUI.
+    /// The `question` tool needs structured input from the user, who sees a form
+    /// in the TUI or an ACP host.
     Question {
         #[serde(flatten)]
         call: CallRef,
@@ -1117,6 +1121,7 @@ impl AgentEvent {
 pub struct SharedBuf {
     committed: Mutex<Arc<Vec<SnapshotLine>>>,
     dirty: AtomicBool,
+    changed: Event,
     /// Opaque click handler owned by the Lua layer. It lives on the buffer
     /// itself, not on any one handle, so every handle reaches the same one.
     click: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
@@ -1127,6 +1132,7 @@ impl SharedBuf {
         Self {
             committed: Mutex::new(Arc::new(Vec::new())),
             dirty: AtomicBool::new(false),
+            changed: Event::new(),
             click: Mutex::new(None),
         }
     }
@@ -1143,11 +1149,18 @@ impl SharedBuf {
         *self.click.lock_unpoisoned() = None;
     }
 
+    /// Wakes on the next change. Listen before `read_if_dirty`, so a change
+    /// between the two is not missed. Any number of tasks may listen.
+    pub fn changed(&self) -> EventListener {
+        self.changed.listen()
+    }
+
     pub fn append(&self, line: SnapshotLine) {
         let mut guard = self.committed.lock_unpoisoned();
         Arc::make_mut(&mut guard).push(line);
         drop(guard);
         self.dirty.store(true, Ordering::Release);
+        self.changed.notify(usize::MAX);
     }
 
     pub fn set_lines(&self, lines: Vec<SnapshotLine>) {
@@ -1155,6 +1168,7 @@ impl SharedBuf {
         *guard = Arc::new(lines);
         drop(guard);
         self.dirty.store(true, Ordering::Release);
+        self.changed.notify(usize::MAX);
     }
 
     pub fn len(&self) -> usize {
@@ -1168,6 +1182,14 @@ impl SharedBuf {
     pub fn read(&self) -> Arc<Vec<SnapshotLine>> {
         let guard = self.committed.lock_unpoisoned();
         Arc::clone(&guard)
+    }
+
+    /// The lines, unless they are those that {seen} points to. Unlike
+    /// `read_if_dirty`, which tells one reader once, this is for any number of
+    /// readers, who each remember what they saw. A write moves the lines.
+    pub fn read_since(&self, seen: &Weak<Vec<SnapshotLine>>) -> Option<Arc<Vec<SnapshotLine>>> {
+        let lines = self.read();
+        (Arc::as_ptr(&lines) != seen.as_ptr()).then_some(lines)
     }
 
     pub fn read_if_dirty(&self) -> Option<Arc<Vec<SnapshotLine>>> {
@@ -1614,6 +1636,16 @@ impl Envelope {
     /// work at all.
     pub fn presentation(&self) -> Option<u64> {
         self.identity.map(|identity| identity.presentation_id)
+    }
+
+    /// The ask that waits for somebody to answer this event.
+    pub fn ask(&self) -> Option<&AnswerKey> {
+        match &self.event {
+            AgentEvent::PermissionRequest { ask, .. }
+            | AgentEvent::Question { ask, .. }
+            | AgentEvent::AuthRequired { ask } => Some(ask),
+            _ => None,
+        }
     }
 }
 
@@ -2244,6 +2276,23 @@ mod tests {
                 style: SpanStyle::Default,
             }],
         }
+    }
+
+    #[test]
+    fn every_reader_sees_every_change_of_a_shared_buf() {
+        let buf = SharedBuf::new();
+        let mut readers = [Weak::new(), Weak::new()];
+        for text in ["one", "two", "three"] {
+            buf.append(line(text));
+            for seen in &mut readers {
+                let lines = buf.read_since(seen).expect("a change for each");
+                *seen = Arc::downgrade(&lines);
+                drop(lines);
+                assert!(buf.read_since(seen).is_none(), "seen already");
+            }
+        }
+        buf.set_lines(vec![line("three")]);
+        assert!(readers.iter().all(|seen| buf.read_since(seen).is_some()));
     }
 
     #[test]

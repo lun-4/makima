@@ -6,9 +6,12 @@ use std::io::{Write, stdout};
 use std::os::fd::RawFd;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+use std::panic::{self, PanicHookInfo};
 use std::path::Path;
 use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -26,12 +29,16 @@ use crossterm::event::{
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use futures_lite::future::or;
 use makima_config::NotificationMethod;
+use makima_config::env::ClientEnv;
+use makima_domain::LockExt;
 use smol::process::Command as AsyncCommand;
+use tempfile::{Builder, TempPath};
 
 use crate::stop::StopRequest;
 use crate::terminal_da::Da1Feature;
 
 const TMUX_ENV: &str = "TMUX";
+const KEPT_COPY: &str = "What you wrote is in";
 const FALLBACK_NOTIFICATION_MESSAGE: &str = "Makima needs attention";
 const BELL_SEQUENCE: &str = "\u{7}";
 /// XTPUSHTITLE saves whatever title the shell left on the window, so the
@@ -73,7 +80,33 @@ pub(crate) fn hold(held: Held) -> bool {
     HELD.swap(held as u8, Ordering::AcqRel) == Held::Screen as u8
 }
 
-pub(crate) struct TerminalGuard;
+/// The thread that draws, as long as there is a [`TerminalGuard`].
+static DRAWS: Mutex<Option<ThreadId>> = Mutex::new(None);
+
+type PanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
+
+/// Whether the terminal belongs to another thread, which goes on when this one panics.
+pub fn is_drawn_elsewhere() -> bool {
+    let draws = *DRAWS.lock_unpoisoned();
+    draws.is_some_and(|thread| thread != thread::current().id())
+}
+
+/// Runs {init}, whose panic hook gives the terminal back, and has that hook only for the thread that
+/// draws. The sessions run in this process too, and the UI goes on when a tool of theirs panics.
+fn with_own_panic_hook<T>(init: impl FnOnce() -> T) -> T {
+    let before: Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync> = Arc::from(panic::take_hook());
+    let others = Arc::clone(&before);
+    panic::set_hook(Box::new(move |info| before(info)));
+    let done = init();
+    let gives_back: PanicHook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| match is_drawn_elsewhere() {
+        true => others(info),
+        false => gives_back(info),
+    }));
+    done
+}
+
+pub struct TerminalGuard;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalMux {
@@ -249,7 +282,7 @@ fn sanitize_notification_message(message: &str) -> String {
 
 /// Control bytes would terminate the OSC payload early or inject new
 /// sequences; whitespace runs collapse so spinner frames stay tidy.
-fn visible_text(text: &str) -> String {
+pub(crate) fn visible_text(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -261,7 +294,7 @@ fn window_title_sequence(mux: TerminalMux, title: &str) -> String {
     mux.wrap_for_mux(format!("\u{1b}]2;{}\u{7}", visible_text(title)))
 }
 
-pub(crate) fn set_window_title(title: &str) -> std::io::Result<()> {
+pub fn set_window_title(title: &str) -> std::io::Result<()> {
     write_sequence(&window_title_sequence(TerminalMux::detect(), title))
 }
 
@@ -352,10 +385,11 @@ impl TerminalMux {
 }
 
 impl TerminalGuard {
-    pub(crate) fn init() -> Result<(Self, ratatui::DefaultTerminal)> {
+    pub fn init() -> Result<(Self, ratatui::DefaultTerminal)> {
         hold(Held::Screen);
         let guard = Self;
-        let terminal = ratatui::try_init()?;
+        *DRAWS.lock_unpoisoned() = Some(thread::current().id());
+        let terminal = with_own_panic_hook(ratatui::try_init)?;
         write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
         crate::terminal_image::init_graphics_detection();
         stdout().execute(EnableBracketedPaste)?;
@@ -370,6 +404,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let started = Instant::now();
         restore();
+        *DRAWS.lock_unpoisoned() = None;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "terminal restored"
@@ -470,7 +505,7 @@ impl Release {
     }
 }
 
-pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal, stop: &StopRequest) {
+pub fn suspend(terminal: &mut ratatui::DefaultTerminal, stop: &StopRequest) {
     teardown();
     #[cfg(unix)]
     loop {
@@ -579,31 +614,92 @@ fn pop_keyboard_enhancement() {
 }
 
 pub(crate) fn edit_temp_content(
+    name: &str,
     content: &str,
+    env: &ClientEnv,
     terminal: &mut ratatui::DefaultTerminal,
     stop: &StopRequest,
 ) -> Result<String, String> {
-    let tmp = tempfile::Builder::new()
-        .prefix("makima-input-")
-        .suffix(".md")
+    edit_copy(name, content, env, terminal, stop).map(|edited| edited.text)
+}
+
+/// What an editor left behind.
+pub struct EditedCopy {
+    pub text: String,
+    pub path: TempPath,
+    /// The editor itself. One that goes on in a window of its own returns at once.
+    pub ran_for: Duration,
+}
+
+/// Gives what is in the copy when the editor returns, and the copy. {name} is
+/// at the end of the name that the user sees.
+pub fn edit_copy(
+    name: &str,
+    content: &str,
+    env: &ClientEnv,
+    terminal: &mut ratatui::DefaultTerminal,
+    stop: &StopRequest,
+) -> Result<EditedCopy, String> {
+    let suffix = copy_suffix(name)?;
+    let tmp = Builder::new()
+        .prefix("makima-")
+        .suffix(&suffix)
         .tempfile()
-        .map_err(|e| format!("Failed to create temp file: {e}"))?;
+        .map_err(|e| format!("Failed to create temp file: {e}"))?
+        .into_temp_path();
 
-    std::fs::write(tmp.path(), content).map_err(|e| format!("Failed to write temp file: {e}"))?;
+    std::fs::write(&tmp, content).map_err(|e| format!("Failed to write temp file: {e}"))?;
 
-    open_in_editor(tmp.path(), terminal, stop)?;
+    let edited = open_in_editor(&tmp, env, terminal, stop).and_then(|closed| {
+        let text = std::fs::read_to_string(&tmp);
+        let text = text.map_err(|e| format!("Failed to read edited content: {e}"))?;
+        Ok((text, closed.ran_for))
+    });
+    match edited {
+        Ok((text, ran_for)) => Ok(EditedCopy {
+            text,
+            path: tmp,
+            ran_for,
+        }),
+        Err(error) => Err(keep_copy(tmp, content, error)),
+    }
+}
 
-    std::fs::read_to_string(tmp.path()).map_err(|e| format!("Failed to read edited content: {e}"))
+/// Nobody took what the user wrote into the copy, so it stays, and the error says where.
+fn keep_copy(copy: TempPath, before: &str, error: String) -> String {
+    if std::fs::read(&copy).is_ok_and(|now| now == before.as_bytes()) {
+        return error;
+    }
+    match copy.keep() {
+        Ok(path) => format!("{error}. {KEPT_COPY} {}", path.display()),
+        Err(lost) => format!("{error}; {lost}"),
+    }
+}
+
+/// The name may come from a worker: it must not lead out of the folder for temporary files.
+fn copy_suffix(name: &str) -> Result<String, String> {
+    let last = Path::new(name).file_name();
+    let last = last.ok_or_else(|| format!("{name:?} is no name for a file"))?;
+    Ok(format!("-{}", last.to_string_lossy()))
+}
+
+/// How an editor ended.
+pub(crate) struct ClosedEditor {
+    pub(crate) exit_code: i32,
+    /// Without what the terminal took to come back.
+    ran_for: Duration,
 }
 
 pub(crate) fn open_in_editor(
     path: &Path,
+    env: &ClientEnv,
     terminal: &mut ratatui::DefaultTerminal,
     stop: &StopRequest,
-) -> Result<i32, String> {
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .map_err(|_| "Set $VISUAL or $EDITOR to open files".to_string())?;
+) -> Result<ClosedEditor, String> {
+    let editor = env
+        .var("VISUAL")
+        .or_else(|| env.var("EDITOR"))
+        .ok_or("Set $VISUAL or $EDITOR to open files")?;
 
     let args = split(&editor).map_err(|e| format!("Failed to parse $VISUAL or $EDITOR: {e}"))?;
 
@@ -614,13 +710,18 @@ pub(crate) fn open_in_editor(
     teardown();
 
     stop.leave_interrupts_to_editor(true);
+    let began = Instant::now();
     let result = smol::block_on(run_editor(&args, path, stop));
+    let ran_for = began.elapsed();
     stop.leave_interrupts_to_editor(false);
 
     resume(terminal, stop);
 
     match result {
-        Ok(status) => Ok(status.code().unwrap_or(-1)),
+        Ok(status) => Ok(ClosedEditor {
+            exit_code: status.code().unwrap_or(-1),
+            ran_for,
+        }),
         Err(e) => Err(format!(
             "Failed to open {editor}: {e} - set $VISUAL or $EDITOR"
         )),
@@ -694,6 +795,71 @@ mod tests {
             term_program,
             ..TerminalEnvironment::default()
         }
+    }
+
+    #[test_case("typed" ; "unchanged")]
+    #[test_case("typed and more" ; "changed")]
+    fn a_copy_that_nobody_took_stays_if_the_user_wrote_in_it(after: &str) {
+        const BEFORE: &str = "typed";
+        const ERROR: &str = "the editor broke";
+        let copy = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let path = copy.to_path_buf();
+        std::fs::write(&copy, after).unwrap();
+        let told = keep_copy(copy, BEFORE, ERROR.to_owned());
+        assert!(told.starts_with(ERROR));
+        let is_kept = after != BEFORE;
+        assert_eq!(path.exists(), is_kept);
+        assert_eq!(told.contains(&path.display().to_string()), is_kept);
+        if is_kept {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Under nextest every test has a process of its own, and so a hook of its own.
+    #[test]
+    fn only_a_panic_of_the_thread_that_draws_gives_the_terminal_back() {
+        const MISTAKE: &str = "a mistake";
+        let [heard, given_back] = [(); 2].map(|()| Arc::new(AtomicU8::new(0)));
+        let count = |counter: &Arc<AtomicU8>| {
+            let counter = Arc::clone(counter);
+            move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let (hear, give_back) = (count(&heard), count(&given_back));
+        panic::set_hook(Box::new(move |_| hear()));
+        *DRAWS.lock_unpoisoned() = Some(thread::current().id());
+        with_own_panic_hook(|| {
+            let before = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                give_back();
+                before(info);
+            }));
+        });
+        let counts = || [&heard, &given_back].map(|counter| counter.load(Ordering::Relaxed));
+        assert!(thread::spawn(|| panic!("{MISTAKE}")).join().is_err());
+        assert_eq!(counts(), [1, 0]);
+        assert!(panic::catch_unwind(|| panic!("{MISTAKE}")).is_err());
+        assert_eq!(counts(), [2, 1]);
+        *DRAWS.lock_unpoisoned() = None;
+        assert!(thread::spawn(|| panic!("{MISTAKE}")).join().is_err());
+        assert_eq!(counts(), [3, 2]);
+    }
+
+    #[test_case("notes.md" => Some("-notes.md".to_owned()) ; "a_name")]
+    #[test_case("../../notes.md" => Some("-notes.md".to_owned()) ; "a_way_out")]
+    #[test_case("notes/.." => None ; "a_folder")]
+    #[test_case("" => None ; "nothing")]
+    fn a_copy_stays_in_the_folder_for_temporary_files(name: &str) -> Option<String> {
+        copy_suffix(name).ok()
+    }
+
+    #[cfg(windows)]
+    #[test_case(r"..\..\notes.md" ; "a_way_out")]
+    #[test_case(r"C:\notes.md" ; "another_place")]
+    fn a_copy_stays_in_the_folder_for_temporary_files_on_windows(name: &str) {
+        assert_eq!(copy_suffix(name).unwrap(), "-notes.md");
     }
 
     // Simulates DCS-passthrough parsing: `ESC ESC` becomes one ESC,

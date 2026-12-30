@@ -1,0 +1,28 @@
+[package]
+name = "ukai-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The web client of ukai, built from app/ and net/"
+license.workspace = true
+
+[dependencies]
+
+[build-dependencies]
+sha2 = { workspace = true }
+
+[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+ukai-core = { workspace = true, features = ["test-support"] }
+ukai-protocol = { workspace = true }
+
+# The scenarios use them, from the folder of ukai-core.
+[package.metadata.cargo-machete]
+ignored = ["serde", "ukai-protocol"]
+
+# The same ones that play to the core itself. `tests/scenarios/tested.rs` has them play to the page's
+# `ukai-core.wasm`.
+[[test]]
+name = "scenarios"
+path = "../ukai-core/tests/scenarios.rs"

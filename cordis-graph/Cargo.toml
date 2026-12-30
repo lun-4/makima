@@ -1,0 +1,11 @@
+[package]
+name = "cordis-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure lifecycle graph for Cordis plugin hosts"
+license = "MIT"
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+proptest = { workspace = true }

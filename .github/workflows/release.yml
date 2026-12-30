@@ -13,6 +13,8 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
   BINARY_NAME: makima
+  # The same program: as `ukai` it is `makima ukai`.
+  SECOND_NAME: ukai
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
 
@@ -31,9 +33,13 @@ jobs:
           .github/scripts/retry.sh bash -c \
             'gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --generate-notes'
 
+  web:
+    name: Web client
+    uses: ./.github/workflows/web.yml
+
   build-linux:
     name: Build (${{ matrix.target }})
-    needs: create-release
+    needs: [create-release, web]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -46,6 +52,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
 
       - name: Build in Alpine container
         run: |
@@ -54,6 +64,7 @@ jobs:
             -w /workspace \
             -e CARGO_TERM_COLOR=always \
             -e CARGO_INCREMENTAL=0 \
+            -e UKAI_WEB_DIST=/workspace/ukai-web/dist \
             alpine:3.21 sh -c '
               apk add --no-cache gcc g++ musl-dev make linux-headers curl git ca-certificates pkgconf python3-dev
               git config --global --add safe.directory /workspace
@@ -68,7 +79,8 @@ jobs:
           tag="$GITHUB_REF_NAME"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.tar.gz"
           cp "target/${{ matrix.target }}/release-lto/${BINARY_NAME}" "${BINARY_NAME}"
-          tar czf "${archive}" "${BINARY_NAME}"
+          ln -sf "${BINARY_NAME}" "${SECOND_NAME}"
+          tar czf "${archive}" "${BINARY_NAME}" "${SECOND_NAME}"
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
       - name: Upload artifact
@@ -76,7 +88,7 @@ jobs:
 
   build-other:
     name: Build (${{ matrix.target }})
-    needs: create-release
+    needs: [create-release, web]
     # Tag pushes only; the macOS targets build on the self-hosted ci-luna Mac
     # (x86_64 is cross-compiled from arm64).
     if: github.repository == 'lun-4/makima'
@@ -91,9 +103,15 @@ jobs:
             runner: [self-hosted, macOS, ARM64, sandboxed]
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
+    env:
+      UKAI_WEB_DIST: ${{ github.workspace }}/ukai-web/dist
 
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
 
       - name: Install Rust toolchain
         run: rustup target add ${{ matrix.target }}
@@ -111,7 +129,8 @@ jobs:
           tag="$GITHUB_REF_NAME"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.tar.gz"
           cp "target/${{ matrix.target }}/release-lto/${BINARY_NAME}" "${BINARY_NAME}"
-          tar czf "${archive}" "${BINARY_NAME}"
+          ln -sf "${BINARY_NAME}" "${SECOND_NAME}"
+          tar czf "${archive}" "${BINARY_NAME}" "${SECOND_NAME}"
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
       - name: Package (Windows)
@@ -121,7 +140,8 @@ jobs:
           tag="$GITHUB_REF_NAME"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.zip"
           cp "target/${{ matrix.target }}/release-lto/${BINARY_NAME}.exe" "${BINARY_NAME}.exe"
-          7z a "${archive}" "${BINARY_NAME}.exe"
+          cp "${BINARY_NAME}.exe" "${SECOND_NAME}.exe"
+          7z a "${archive}" "${BINARY_NAME}.exe" "${SECOND_NAME}.exe"
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
       - name: Upload artifact
@@ -130,19 +150,27 @@ jobs:
 
   test-macos:
     name: Test (macOS)
+    needs: web
     if: github.repository == 'lun-4/makima'
     runs-on: [self-hosted, macOS, ARM64, sandboxed]
     permissions:
       contents: read
+    env:
+      UKAI_WEB_DIST: ${{ github.workspace }}/ukai-web/dist
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,cargo-nextest
+          tool: cargo-nextest
       # ripgrep and the Rust toolchain are preinstalled on the runner.
       - run: rg --version && rustc --version
-      - run: just test
+      # What `just test` does with a page that is there. The runner needs no node for it.
+      - run: cargo nextest run --workspace
 
   publish:
     name: Publish Release

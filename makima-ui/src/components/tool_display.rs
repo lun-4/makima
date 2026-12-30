@@ -284,8 +284,10 @@ pub fn build_steps_line(msg: &DisplayMessage, open: bool) -> Line<'static> {
 
 fn steps_summary(msg: &DisplayMessage, open: bool) -> String {
     let marker = if open { OPEN_MARKER } else { CLOSED_MARKER };
-    match msg.calls.len() {
+    let shown = msg.calls.len();
+    match shown + msg.calls_before {
         1 => format!("{marker} 1 call"),
+        calls if calls > shown => format!("{marker} {calls} calls, the last {shown} are shown"),
         calls => format!("{marker} {calls} calls"),
     }
 }
@@ -831,7 +833,7 @@ pub fn truncate_to_header(text: &mut String) {
     text.truncate(end);
 }
 
-pub(crate) fn append_annotation(ann: &mut Option<String>, suffix: &str) {
+pub fn append_annotation(ann: &mut Option<String>, suffix: &str) {
     match ann {
         Some(a) => write!(a, " · {suffix}").unwrap(),
         None => *ann = Some(suffix.to_owned()),

@@ -1,0 +1,30 @@
+[package]
+name = "ukai-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "What every client of ukai does, without any I/O"
+license.workspace = true
+
+[features]
+# As in makima-client.
+milestones = ["makima-client/milestones"]
+# `replay`, for the tests of whoever carries out the effects.
+test-support = []
+
+[dependencies]
+makima-client = { workspace = true }
+makima-domain = { workspace = true }
+makima-json = { workspace = true }
+makima-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ukai-protocol = { workspace = true }
+
+[dev-dependencies]
+# Has its tests read what is beside this crate, whenever this one is tested too.
+makima-client = { workspace = true, features = ["comparisons"] }
+makima-storage = { workspace = true }
+proptest = { workspace = true }
+test-case = { workspace = true }
+ukai-core = { path = ".", features = ["milestones", "test-support"] }

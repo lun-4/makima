@@ -1,8 +1,11 @@
 mod acp;
+mod host;
+mod stack;
 pub mod stats;
 mod storage;
-mod subcmd;
+pub(crate) mod subcmd;
 mod tui;
+mod worker;
 
 use std::env;
 use std::io;
@@ -15,6 +18,7 @@ use makima_agent::mcp::config::load_config as load_mcp_config;
 use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, blocked_mcp_key, check_configured_servers};
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
+use makima_config::env::ClientEnv;
 use makima_config::project::ProjectConfig;
 use makima_config::{AgentConfig, Config, PermissionsConfig, is_valid_wire_name, load_permissions};
 use makima_lua::{PluginError, PluginHost};
@@ -35,7 +39,7 @@ const UNKNOWN_DISALLOWED_ERR: &str =
 const TOOL_NAME_HINT: &str = "Tool names hold only ASCII letters, digits, '-' and '_'. \
      Only a bare '*' is a wildcard, as in 'server.*'";
 
-fn startup_cwd() -> Result<PathBuf> {
+pub(crate) fn startup_cwd() -> Result<PathBuf> {
     env::current_dir().context(CWD_ERR)
 }
 
@@ -98,15 +102,17 @@ fn start_logging_and_load_builtins(
     plugin_host: &mut PluginHost,
     config: &Config,
 ) -> Result<(), PluginError> {
-    logging::init(&config.storage);
+    logging::init(&config.storage, &ClientEnv::default());
     plugin_host.load_configured_builtins(config)
 }
 
 /// Logs each permission rule whose tool nothing registered, and returns it as
 /// a startup warning, so a typo'd section such as `[bassh]` shows up.
 /// Call once logging is up and every plugin has registered its tools.
-fn unmatched_permission_rules(permissions: &PermissionsConfig) -> Vec<String> {
-    let registry = ToolRegistry::global();
+fn unmatched_permission_rules(
+    permissions: &PermissionsConfig,
+    registry: &ToolRegistry,
+) -> Vec<String> {
     permissions
         .unmatched_rules(|tool| registry.get(tool).is_some())
         .into_iter()
@@ -251,6 +257,8 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             cli.automode |= automode;
             acp::run(&cli, startup_cwd()?, model, trust_mode)?;
         }
+        #[cfg(feature = "ukai")]
+        Some(Command::Ukai(command)) => crate::ukai::run(command, &cli)?,
         Some(Command::Storage { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
             storage_command(action, &cli, &storage)?;
@@ -287,6 +295,9 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 trust_mode,
             )?;
         }
+        Some(Command::Worker { started_by }) => {
+            worker::run(&cli, started_by.as_deref(), &startup_cwd()?)?;
+        }
         None => {
             tui::run(cli, startup_cwd()?)?;
         }
@@ -307,7 +318,7 @@ fn storage_command(action: StorageAction, cli: &Cli, storage: &StateDir) -> Resu
     match action {
         StorageAction::Serve { listen, advertise } => {
             let config = subcmd::global_config(&startup_cwd()?, cli.no_plugins, cli.no_jit)?;
-            logging::init(&config.storage);
+            logging::init(&config.storage, &ClientEnv::default());
             storage::serve(storage, listen, advertise)
         }
         StorageAction::Export { session_id } => {

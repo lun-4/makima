@@ -1,0 +1,17 @@
+{
+  "about": "a worker that never confirms a stop does not keep the link of a thread that was left",
+  "behaviour": ["stop-6"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [], "background_calls": 0}}},
+    {"user": "stop"},
+    {"on": "thread", "expect": {"method": "session/cancel"}},
+    {"user": "leave"},
+    {"wait": 29000},
+    {"on": "thread", "closed": false},
+    {"wait": 1000},
+    {"on": "thread", "closed": true},
+    {"see": {"notices": [{"text": {"has": "may not have stopped"}, "is_error": true}]}}
+  ]
+}

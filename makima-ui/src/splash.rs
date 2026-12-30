@@ -1,17 +1,15 @@
 use crate::repaint::Cadence;
 use crate::theme::{self, lerp_u8};
-use makima_lua::{SplashFrame, SplashStyle};
+use makima_agent::SpanStyle;
+use makima_agent::types::InlineStyle;
+use makima_lua::{SPLASH_FADE, SPLASH_FIELD_STYLE, SplashLines};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use std::time::{Duration, Instant};
 
-pub use makima_lua::SplashRow;
-
 const COLOR_TRANSITION_SECS: f32 = 0.4;
 
-/// Seconds for the initial fade-in animation (ease-out cubic).
-const FADE_DURATION: f32 = 1.6;
 /// Ascii chars mapped to increasing wave intensity (first must be space).
 const FIELD_SYMS: &[&str] = &[" ", ".", ":", "+", "*"];
 const FIELD_CHAR_MAX: f32 = (FIELD_SYMS.len() - 1) as f32;
@@ -88,13 +86,13 @@ impl ColorTransition {
     }
 }
 
-/// The idle-splash screen. Since the bundle moved to a Lua plugin, Rust keeps
-/// only what plugins cannot own safely: the frame clock, the repaint cadence,
-/// the entry-fade value, and the final blit of a plugin-produced frame.
+/// The idle-splash screen. The worker has a plugin draw it; what is left here
+/// is when it came up, the repaint cadence, and the blit of a frame in the
+/// colours of the theme.
 pub struct Splash {
     start: Instant,
     animate: bool,
-    frame: Option<SplashFrame>,
+    frame: Option<SplashLines>,
 }
 
 impl Default for Splash {
@@ -112,20 +110,20 @@ impl Splash {
         }
     }
 
-    /// Store the latest pulled plugin frame; `render` blits it verbatim.
-    pub fn set_frame(&mut self, frame: Option<SplashFrame>) {
+    /// Store the latest plugin frame; `render` blits it verbatim.
+    pub fn set_frame(&mut self, frame: Option<SplashLines>) {
         self.frame = frame;
     }
 
-    /// The current frame, for tests and the pull path.
-    pub fn frame(&self) -> Option<&SplashFrame> {
+    /// The current frame, for tests.
+    pub fn frame(&self) -> Option<&SplashLines> {
         self.frame.as_ref()
     }
 
     /// Push the entry-fade clock forward (test helper for "settled" states).
     #[cfg(test)]
     pub fn advance_past_fade(&mut self) {
-        self.advance(Duration::from_secs_f32(FADE_DURATION));
+        self.advance(SPLASH_FADE);
     }
 
     /// Moves the splash clock forward by `by` (test helper for timelines).
@@ -134,18 +132,12 @@ impl Splash {
         self.start -= by;
     }
 
-    /// `(elapsed_secs, fade)` handed to the Lua renderer each pull.
-    pub fn frame_inputs(&self) -> (f32, f32) {
-        let t = self.start.elapsed().as_secs_f32();
-        (t, self.fade_at(t))
+    pub(crate) fn elapsed_secs(&self) -> f32 {
+        self.start.elapsed().as_secs_f32()
     }
 
-    fn fade_at(&self, t: f32) -> f32 {
-        if t >= FADE_DURATION {
-            1.0
-        } else {
-            ease_out_cubic(t / FADE_DURATION)
-        }
+    pub(crate) fn animates(&self) -> bool {
+        self.animate
     }
 
     /// The starfield drifts for as long as the splash is up. With it off the
@@ -153,7 +145,7 @@ impl Splash {
     /// the start screen instead of burning a core on a still picture.
     pub fn cadence(&self) -> Cadence {
         Cadence::when(
-            self.animate || self.start.elapsed().as_secs_f32() < FADE_DURATION,
+            self.animate || self.start.elapsed() < SPLASH_FADE,
             Cadence::SMOOTH,
         )
     }
@@ -165,85 +157,58 @@ impl Splash {
             return;
         }
         if let Some(frame) = &self.frame {
-            self.blit(area, buf, frame, accent);
+            blit(area, buf, frame, accent);
         }
     }
+}
 
-    fn blit(&self, area: Rect, buf: &mut Buffer, frame: &SplashFrame, accent: Color) {
-        let theme = theme::current();
-        let bg = extract_rgb(theme.background, (15, 15, 25));
-        let ac = extract_rgb(accent, (100, 140, 255));
+fn blit(area: Rect, buf: &mut Buffer, frame: &SplashLines, accent: Color) {
+    let theme = theme::current();
+    let bg = extract_rgb(theme.background, (15, 15, 25));
+    let ac = extract_rgb(accent, (100, 140, 255));
+    // The bg is owned by the host (the same `theme.background` the field and
+    // screen use) so the text never reads as a cut-out.
+    let text = Style::new()
+        .fg(theme.foreground)
+        .bg(Color::Rgb(bg.0, bg.1, bg.2));
 
-        let area_w = area.width as usize;
-        let area_h = area.height as usize;
-        if area_w == 0 || area_h == 0 {
-            return;
-        }
-
-        let mut x = area.x;
-        let mut y = area.y;
-        let x_end = area.x + area.width;
-        let y_end = area.y + area.height;
-
-        'segments: for row in &frame.rows {
-            let mut glyphs = row.glyphs.as_str();
-            while let Some(ch) = glyphs.chars().next() {
-                let sym = &glyphs[..ch.len_utf8()];
-                let style = match &row.style {
-                    // Field glyphs are `" .:+*"`; a space is the no-paint bucket.
-                    SplashStyle::Field => {
-                        let idx = field_idx(ch);
-                        if idx == 0 {
-                            // Advance past a skipped space but still bump col/row.
-                            glyphs = &glyphs[ch.len_utf8()..];
-                            if !advance(&mut x, &mut y, area.x, x_end, y_end) {
-                                break 'segments;
-                            }
-                            continue;
-                        }
-                        field_style(idx, bg, ac)
-                    }
-                    // Explicit styles paint every char (spaces erase the field
-                    // behind them), matching the old opaque text block. The bg
-                    // is owned by the host (the same `theme.background` the field
-                    // and screen use) so the block never reads as a cut-out.
-                    SplashStyle::Hex(r, g, b) => Style::new().fg(Color::Rgb(*r, *g, *b)),
-                    SplashStyle::Rgba { fg, bold } => {
-                        let mut s = match fg {
-                            Some((r, g, b)) => Style::new().fg(Color::Rgb(*r, *g, *b)),
-                            None => Style::new().fg(theme.foreground),
-                        }
-                        .bg(Color::Rgb(bg.0, bg.1, bg.2));
-                        if *bold {
-                            s = s.add_modifier(Modifier::BOLD);
-                        }
-                        s
-                    }
+    for (y, line) in (area.top()..area.bottom()).zip(frame.iter()) {
+        let mut columns = area.left()..area.right();
+        for span in &line.spans {
+            let painted = match &span.style {
+                SpanStyle::Named(name) if name == SPLASH_FIELD_STYLE => None,
+                SpanStyle::Inline(inline) => Some(text.patch(inline_style(inline))),
+                SpanStyle::Default | SpanStyle::Named(_) => Some(text),
+            };
+            for (start, glyph) in span.text.char_indices() {
+                let Some(x) = columns.next() else {
+                    break;
+                };
+                // Text paints every char: its spaces erase the field behind
+                // them. In the field, a space is the no-paint bucket.
+                let style = match (painted, field_idx(glyph)) {
+                    (Some(text), _) => text,
+                    (None, 0) => continue,
+                    (None, bucket) => field_style(bucket, bg, ac),
                 };
                 if let Some(cell) = buf.cell_mut((x, y)) {
-                    cell.set_symbol(sym).set_style(style);
-                }
-                glyphs = &glyphs[ch.len_utf8()..];
-                if !advance(&mut x, &mut y, area.x, x_end, y_end) {
-                    break 'segments;
+                    cell.set_symbol(&span.text[start..start + glyph.len_utf8()])
+                        .set_style(style);
                 }
             }
         }
     }
 }
 
-/// Advance one cell, wrapping at the area width. Returns false when the area
-/// is exhausted.
-fn advance(x: &mut u16, y: &mut u16, x_start: u16, x_end: u16, y_end: u16) -> bool {
-    *x += 1;
-    if *x >= x_end {
-        *x = x_start;
-        *y += 1;
-        if *y >= y_end {
-            return false;
-        }
+fn inline_style(inline: &InlineStyle) -> Style {
+    let mut style = Style::new();
+    if let Some((r, g, b)) = inline.fg {
+        style = style.fg(Color::Rgb(r, g, b));
     }
-    true
+    if inline.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    style
 }
 
 fn extract_rgb(color: Color, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
@@ -262,9 +227,8 @@ fn ease_out_cubic(t: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::BUNDLE;
-    use makima_lua::SplashRow;
+    use makima_lua::{SplashFrame, SplashRow, SplashStyle};
     use ratatui::buffer::Cell;
-    use std::time::Duration;
     use test_case::test_case;
 
     const EXPLICIT_FG: (u8, u8, u8) = (10, 20, 30);
@@ -330,7 +294,7 @@ mod tests {
     fn splash_cadence(animate: bool, faded: bool) -> Cadence {
         let mut splash = Splash::new(animate);
         if faded {
-            splash.start -= Duration::from_secs_f32(FADE_DURATION);
+            splash.start -= SPLASH_FADE;
         }
         splash.cadence()
     }
@@ -344,18 +308,20 @@ mod tests {
             glyphs: glyphs.into(),
             style,
         }]);
-        Splash::new(true).blit(area, &mut buf, &rows, Color::Blue);
+        blit(area, &mut buf, &rows, Color::Blue);
         (0..glyphs.chars().count() as u16)
             .map(|x| buf[(x, 0)].symbol())
             .collect()
     }
 
-    fn frame(rows: Vec<SplashRow>) -> SplashFrame {
+    fn frame(rows: Vec<SplashRow>) -> SplashLines {
         SplashFrame {
             width: 80,
             height: 20,
             rows,
         }
+        .into_lines()
+        .into()
     }
 
     #[test_case(". : + *", SplashStyle::Field, ".x:x+x*" ; "field_skips_spaces")]
@@ -382,8 +348,7 @@ mod tests {
         }]);
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
-        let splash = Splash::new(true);
-        splash.blit(area, &mut buf, &rows, Color::Blue);
+        blit(area, &mut buf, &rows, Color::Blue);
         let cell = buf.cell((0, 0)).unwrap();
         assert_eq!(cell.style().fg, Some(theme.foreground));
         assert_eq!(cell.style().bg, Some(theme.background));
@@ -403,8 +368,7 @@ mod tests {
         }]);
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
-        let splash = Splash::new(true);
-        splash.blit(area, &mut buf, &rows, Color::Blue);
+        blit(area, &mut buf, &rows, Color::Blue);
         let cell = buf.cell((0, 0)).unwrap();
         assert_eq!(cell.style().fg, Some(Color::Rgb(10, 20, 30)));
         assert_eq!(cell.style().bg, Some(theme.background));
@@ -476,8 +440,12 @@ mod tests {
         assert!(all.contains(CURRENT), "splash never rendered the version");
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
-        let splash = Splash::new(true);
-        splash.blit(area, &mut buf, &frame, Color::Rgb(255, 184, 108));
+        blit(
+            area,
+            &mut buf,
+            &frame.into_lines().into(),
+            Color::Rgb(255, 184, 108),
+        );
         let lua_cells: HashMap<(u16, u16), char> = cells_map(&serialize_cells(&buf));
 
         for ((x, y), &glyph) in &golden {

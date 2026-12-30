@@ -1,10 +1,11 @@
 use crate::BUNDLE;
+use crossterm::event::{Event, KeyCode};
 use makima_lua::test_support::PluginHostTestExt;
 use std::sync::Arc;
 
 use makima_agent::actor::{ConfigChange, ConfigPatch, PendingQueueEntry};
 use makima_agent::{AgentError, ThinkingConfig};
-use makima_commands::{CommandError, CommandOutcome, HostContextRequest, HostRequest};
+use makima_commands::{CommandError, HostContextRequest, HostRequest};
 use makima_config::SessionDefaults;
 use makima_domain::id::SessionRef;
 use makima_domain::{Effort as StoredEffort, StoredThinking};
@@ -16,18 +17,22 @@ use makima_providers::{
 };
 use test_case::test_case;
 
-use super::{pump_until, select_child_chat, with_event_loop, with_event_loop_providers};
+use super::{
+    PROBE_COMMAND, ProbeFor, command_outcome, probe, pump_until, run_command, select_child_chat,
+    set_preparer, start_command, sync_preparer, with_event_loop, with_event_loop_providers,
+};
 use crate::chat::Chat;
 use crate::components::Action;
-use makima_lua::{SessionRequest, UiAction};
+use makima_lua::{CommandOutcome, SessionRequest, UiAction};
 use makima_providers::PreparedProvider;
 use makima_providers::login::AuthState;
 use makima_providers::test_util::{FakeAuth, offline_models, unchecked_registry};
 use makima_providers::{ModelInfo, ModelTiers};
 
+use super::{RuntimeHarness, SESSION_OP_TIMEOUT, port_on, run_event_loop};
 use crate::AppSession;
-use crate::command_runtime::{CLOSED_TARGET_ERR, CommandEvent};
-use crate::event_loop::{EventLoop, SESSION_OP_TIMEOUT};
+use crate::command_runtime::CLOSED_TARGET_ERR;
+use crate::event_loop::EventLoop;
 use crate::model_id;
 
 const RESTORED_CHAT: &str = "restored task";
@@ -59,22 +64,16 @@ fn install_expanders(event_loop: &mut EventLoop<'_>) -> makima_lua::PluginHost {
         ),
     )
     .unwrap();
-    event_loop.ctx.lua_event_handle = host.event_handle();
-    event_loop.sessions[0].app.lua_event_handle = host.event_handle();
+    let port = port_on(&event_loop.ctx, host.event_handle());
+    event_loop.ctx.lua_event_handle = port.clone();
+    event_loop.own = super::same_worker(&event_loop.ctx);
+    super::connect(event_loop, 0, &port, |_| {});
     host
 }
 
 pub(super) fn select_restored_chat(event_loop: &mut EventLoop<'_>) {
-    let runtime = Arc::clone(&event_loop.ctx.command_runtime);
-    let app = &mut event_loop.sessions[0].app;
-    app.command_runtime = Arc::clone(&runtime);
-    app.command_target = runtime.bind_target();
     event_loop.sync_orchestration();
-    assert!(
-        runtime
-            .target_agent(&event_loop.sessions[0].app.command_target)
-            .is_some()
-    );
+    assert!(event_loop.sessions[0].app.selected_activation().is_some());
     let app = &mut event_loop.sessions[0].app;
     let mut chat = Chat::new(
         RESTORED_CHAT.into(),
@@ -86,24 +85,8 @@ pub(super) fn select_restored_chat(event_loop: &mut EventLoop<'_>) {
     app.chats.push(chat);
     app.active_chat = 1;
     event_loop.sync_orchestration();
-    assert!(
-        runtime
-            .target_agent(&event_loop.sessions[0].app.command_target)
-            .is_none()
-    );
+    assert!(event_loop.sessions[0].app.selected_activation().is_none());
     assert!(event_loop.sessions[0].selected_live_agent().is_none());
-}
-
-fn dispatch_slash(event_loop: &mut EventLoop<'_>, command: &str) -> CommandOutcome {
-    let runtime = Arc::clone(&event_loop.ctx.command_runtime);
-    runtime.dispatch_input(&event_loop.sessions[0].app.command_target, command.into());
-    loop {
-        let event = runtime.recv_timeout_for_test(SESSION_OP_TIMEOUT).unwrap();
-        if let CommandEvent::Outcome { outcome, .. } = event {
-            return outcome;
-        }
-        event_loop.handle_command(event);
-    }
 }
 
 #[test_case("/compact"; "compact")]
@@ -115,27 +98,15 @@ fn dispatch_slash(event_loop: &mut EventLoop<'_>, command: &str) -> CommandOutco
 fn closed_agent_rejects_without_root_fallback(command: &str) {
     with_event_loop(|event_loop| {
         select_restored_chat(event_loop);
-        let runtime = Arc::clone(&event_loop.ctx.command_runtime);
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let config = actor.effective_config().unwrap();
         let history = event_loop.sessions[0].handles.history.load_full();
         let _guard = actor.prepare_idle().unwrap();
-        runtime.dispatch_input(&event_loop.sessions[0].app.command_target, command.into());
-        loop {
-            let event = runtime.recv_timeout_for_test(SESSION_OP_TIMEOUT).unwrap();
-            let finished = matches!(event, CommandEvent::Outcome { .. });
-            if let CommandEvent::Outcome { outcome, .. } = &event {
-                assert!(matches!(
-                    outcome,
-                    CommandOutcome::Failed(CommandError::StaleTarget)
-                ));
-            }
-            event_loop.handle_command(event);
-            if finished {
-                break;
-            }
-        }
+        assert_eq!(
+            run_command(event_loop, 0, command),
+            Err(CommandError::StaleTarget.to_string())
+        );
         assert_eq!(
             event_loop.sessions[0].app.last_notice(),
             Some(CommandError::StaleTarget.to_string().as_str())
@@ -161,12 +132,12 @@ fn live_compact_commands_preserve_guidance_and_busy_order() {
         let actor = manager.actor(root).unwrap();
         let _guard = actor.prepare_idle().unwrap();
         assert!(matches!(
-            dispatch_slash(event_loop, &format!("/compact {FIRST}")),
-            CommandOutcome::Completed
+            run_command(event_loop, 0, &format!("/compact {FIRST}")),
+            Ok(CommandOutcome::Completed)
         ));
         assert!(matches!(
-            dispatch_slash(event_loop, &format!("/compact {SECOND}")),
-            CommandOutcome::Completed
+            run_command(event_loop, 0, &format!("/compact {SECOND}")),
+            Ok(CommandOutcome::Completed)
         ));
         let pending = actor.pending_queue();
         assert_eq!(pending.len(), 2);
@@ -224,8 +195,8 @@ fn live_slash_controls_commit_on_the_admitted_actor(command: &str) {
         let previous = actor.effective_config().unwrap();
         let commits = actor.subscribe_config_commits();
         assert!(matches!(
-            dispatch_slash(event_loop, command),
-            CommandOutcome::Completed
+            run_command(event_loop, 0, command),
+            Ok(CommandOutcome::Completed)
         ));
         let commit = commits.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
         match command {
@@ -253,17 +224,13 @@ fn live_slash_controls_commit_on_the_admitted_actor(command: &str) {
 fn restored_context_queries_reject_missing_admission(request: HostContextRequest) {
     with_event_loop(|event_loop| {
         select_restored_chat(event_loop);
-        let (reply, response) = flume::bounded(1);
-        event_loop.handle_command(CommandEvent::Host {
-            target: event_loop.sessions[0].app.command_target.id(),
-            request: HostRequest::Context(request),
-            admission: None,
-            reply,
-        });
-        assert!(matches!(
-            response.recv().unwrap(),
+        let probe = probe(event_loop, ProbeFor::Host(HostRequest::Context(request)));
+        probe.release();
+        run_command(event_loop, 0, PROBE_COMMAND).unwrap_err();
+        assert_eq!(
+            probe.response.recv().unwrap(),
             Err(CommandError::StaleTarget)
-        ));
+        );
     });
 }
 
@@ -275,11 +242,6 @@ fn restored_mode_change_reports_closed_target() {
         let actor = manager.actor(root).unwrap();
         let config = actor.effective_config().unwrap();
         event_loop.handle_action(0, Action::ChangeMode("build".into()));
-        let event = event_loop
-            .internal_rx
-            .recv_timeout(SESSION_OP_TIMEOUT)
-            .unwrap();
-        event_loop.handle_internal(event);
         assert!(
             event_loop.sessions[0]
                 .app
@@ -299,12 +261,15 @@ fn restored_custom_turn_command_has_no_root_authority() {
         fn execute(
             &self,
             _: makima_commands::CommandInvocation,
-        ) -> makima_commands::CommandFuture<Result<CommandOutcome, CommandError>> {
+        ) -> makima_commands::CommandFuture<Result<makima_commands::CommandOutcome, CommandError>>
+        {
             Box::pin(async {
-                Ok(CommandOutcome::AgentTurn(makima_commands::AgentTurn {
-                    content: PROMPT.into(),
-                    prompt: None,
-                }))
+                Ok(makima_commands::CommandOutcome::AgentTurn(
+                    makima_commands::AgentTurn {
+                        content: PROMPT.into(),
+                        prompt: None,
+                    },
+                ))
             })
         }
     }
@@ -333,11 +298,7 @@ fn restored_custom_turn_command_has_no_root_authority() {
         let history = event_loop.sessions[0].handles.history.load_full();
         let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
         let actors = manager.snapshot().len();
-        runtime.dispatch_input(
-            &event_loop.sessions[0].app.command_target,
-            "/restored-turn".into(),
-        );
-        event_loop.handle_command(runtime.recv_timeout_for_test(SESSION_OP_TIMEOUT).unwrap());
+        run_command(event_loop, 0, "/restored-turn").unwrap_err();
         assert_eq!(
             event_loop.sessions[0].app.last_notice(),
             Some(CommandError::StaleTarget.to_string().as_str())
@@ -360,7 +321,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
         select_restored_chat(event_loop);
         let host = install_expanders(event_loop);
         host.event_handle()
-            .install_orchestration_services(event_loop.orchestration.clone());
+            .install_orchestration_services(event_loop.ctx.orchestration.clone());
         host.load_source(
             "public_mode_command",
             &format!(
@@ -398,7 +359,7 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
             event_loop.sessions[0].app.active_chat = 0;
             event_loop.sync_orchestration();
             smol::block_on(command_runtime.registry.dispatch_input(
-                &event_loop.sessions[0].app.command_target,
+                event_loop.sessions[0].commands.target_for_test(),
                 "/spawn-mode-child".into(),
             ));
             assert!(
@@ -413,17 +374,11 @@ fn registered_lua_mode_set_uses_its_invocation_agent(restored: bool) {
             select_child_chat(event_loop, child, RESTORED_CHAT);
             Some(child)
         };
-        let registry = command_runtime.registry.clone();
-        let target = event_loop.sessions[0].app.command_target.clone();
-        let command = smol::spawn(async move {
-            registry
-                .dispatch_input(&target, "/set-public-mode".into())
-                .await
-        });
+        start_command(event_loop, 0, "/set-public-mode");
         assert!(
             matches!(host.ui_action_rx().recv_timeout(SESSION_OP_TIMEOUT).unwrap(), UiAction::Notice { text, .. } if text == DONE)
         );
-        smol::block_on(command);
+        command_outcome(event_loop, 0).unwrap();
         assert!(Arc::ptr_eq(
             &original,
             &root_actor.effective_config().unwrap()
@@ -462,6 +417,7 @@ fn rejected_new_prompt_never_publishes_a_runtime(prompt: &str) {
         };
         let (reply, response) = flume::bounded(1);
         event_loop.handle_session_request(
+            event_loop.focused,
             SessionRequest::New {
                 prompt: Some(prompt),
                 focus: true,
@@ -533,18 +489,15 @@ fn model_argument_resolves_against_the_catalog(
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let commits = actor.subscribe_config_commits();
-        let outcome = dispatch_slash(event_loop, &format!("/model {argument}"));
+        let outcome = run_command(event_loop, 0, &format!("/model {argument}"));
         match expected {
             Ok(model) => {
-                assert!(matches!(outcome, CommandOutcome::Completed), "{outcome:?}");
+                assert_eq!(outcome, Ok(CommandOutcome::Completed));
                 let commit = commits.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
                 assert_eq!(commit.config.model.id, model_id(model));
             }
             Err(message) => {
-                let CommandOutcome::Failed(error) = outcome else {
-                    panic!("expected a failure, got {outcome:?}");
-                };
-                assert_eq!(error.to_string(), message);
+                assert_eq!(outcome.unwrap_err(), message);
             }
         }
     });
@@ -560,11 +513,9 @@ fn unmatched_model_argument_gives_the_failed_check() {
     smol::block_on(providers.check_auth(|| {}));
     with_event_loop_providers(Arc::new(providers), |event_loop| {
         event_loop.sync_orchestration();
-        let CommandOutcome::Failed(error) = dispatch_slash(event_loop, "/model glm") else {
-            panic!("a hidden model must not match");
-        };
+        let error = run_command(event_loop, 0, "/model glm").unwrap_err();
         let expected = format!("command failed: no model matches: glm ({FAILED}: {CHECK_FAILURE})");
-        assert_eq!(error.to_string(), expected);
+        assert_eq!(error, expected);
     });
 }
 
@@ -572,6 +523,7 @@ const FAILED: &str = "failed-provider";
 const CHECK_FAILURE: &str = "too old";
 const THINKING_MODEL: &str = "anthropic/claude-opus-4-6";
 const PLAN_HEADING: &str = "# Plan Mode";
+const PLAN_MODE: &str = "plan";
 const PLAN_COMMAND_PLUGIN: &str = "plan_mode_command";
 
 /// Records the system prompt and options of every request, then ends the turn.
@@ -610,13 +562,17 @@ fn recording_provider() -> (Arc<dyn Provider>, flume::Receiver<(String, ModelSet
 /// `always_thinking` like every headless frontend does.
 #[test]
 fn blank_session_sends_always_thinking_to_the_provider() {
-    with_event_loop(|event_loop| {
-        event_loop.ctx.session_defaults = SessionDefaults {
+    let mut harness = RuntimeHarness::new();
+    harness.change_host(|ctx| {
+        ctx.session_defaults = SessionDefaults {
             thinking: Some(StoredThinking::Effort {
                 level: StoredEffort::High,
             }),
             ..SessionDefaults::default()
         };
+    });
+    let runtime = |harness: &mut RuntimeHarness| harness.runtime(harness.session());
+    run_event_loop(harness, runtime, |event_loop| {
         let (provider, requests) = recording_provider();
         let model = Model::from_id(model_id(THINKING_MODEL));
         let runtime = event_loop
@@ -647,18 +603,72 @@ fn blank_session_sends_always_thinking_to_the_provider() {
     });
 }
 
+/// The tab does not know of the change yet when the message leaves.
+#[test_case(true; "model")]
+#[test_case(false; "mode")]
+fn a_message_right_behind_a_change_runs_with_it(changes_model: bool) {
+    with_event_loop(|event_loop| {
+        let (before, old_requests) = recording_provider();
+        let (after, new_requests) = recording_provider();
+        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+        let actor = manager.actor(root).unwrap();
+        let model = actor.effective_config().unwrap().model.clone();
+        let runs_on = ConfigChange::Patch(ConfigPatch {
+            model: Some(PreparedProvider {
+                model: model.clone(),
+                provider: before,
+            }),
+            ..ConfigPatch::default()
+        });
+        let operation = actor.reserve_prepared_operation(None).unwrap();
+        smol::block_on(operation.commit_when_ready(Some(runs_on))).unwrap();
+        let provider = Arc::clone(&after);
+        let prepare = sync_preparer(move |model| {
+            Ok(PreparedProvider {
+                model,
+                provider: Arc::clone(&provider),
+            })
+        });
+        set_preparer(&event_loop.ctx, prepare);
+        event_loop.sync_orchestration();
+        let app = &event_loop.sessions[0].app;
+        let shown = app.root_config();
+        let change = match changes_model {
+            true => Action::ChangeModel(model_id(THINKING_MODEL)),
+            false => Action::ChangeMode(PLAN_MODE.into()),
+        };
+
+        event_loop.dispatch(0, vec![change]);
+        let app = &event_loop.sessions[0].app;
+        assert!(Arc::ptr_eq(&shown, &app.root_config()));
+        event_loop.handle_input(Event::Paste(PROMPT.into()));
+        event_loop.handle_input(Event::Key(KeyCode::Enter.into()));
+
+        let requests = if changes_model {
+            &new_requests
+        } else {
+            &old_requests
+        };
+        let (system, _) = requests.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
+        assert_eq!(system.contains(PLAN_HEADING), !changes_model);
+        pump_until(event_loop, |event_loop| {
+            let app = &event_loop.sessions[0].app;
+            !Arc::ptr_eq(&shown, &app.root_config())
+        });
+        let config = event_loop.sessions[0].app.root_config();
+        assert_eq!(config.mode.plan_path().is_some(), !changes_model);
+        assert_eq!(config.model.id != model.id, changes_model);
+    });
+}
+
 /// The TUI's half of `tests/frontend_parity.rs`: a Lua command that sets
 /// plan mode changes what the next turn sends.
 #[test]
 fn lua_mode_command_reaches_the_provider() {
     with_event_loop(|event_loop| {
-        let runtime = Arc::clone(&event_loop.ctx.command_runtime);
-        let app = &mut event_loop.sessions[0].app;
-        app.command_runtime = Arc::clone(&runtime);
-        app.command_target = runtime.bind_target();
         let host = install_expanders(event_loop);
         host.event_handle()
-            .install_orchestration_services(event_loop.orchestration.clone());
+            .install_orchestration_services(event_loop.ctx.orchestration.clone());
         host.load_source(
             PLAN_COMMAND_PLUGIN,
             r#"
@@ -672,8 +682,8 @@ fn lua_mode_command_reaches_the_provider() {
         )
         .unwrap();
         event_loop.sync_orchestration();
-        let outcome = dispatch_slash(event_loop, "/plan-now");
-        assert!(matches!(outcome, CommandOutcome::Completed), "{outcome:?}");
+        let outcome = run_command(event_loop, 0, "/plan-now");
+        assert_eq!(outcome, Ok(CommandOutcome::Completed));
 
         let (provider, requests) = recording_provider();
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();

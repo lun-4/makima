@@ -49,9 +49,12 @@ pub struct RestoreItem {
     pub header_only: bool,
 }
 
+/// Takes the reply. Dropped without a call when there is none.
+pub(crate) type RestoreSink = Box<dyn FnOnce(RestoreReply) + Send>;
+
 pub(crate) struct ClickFallback {
     pub item: RestoreItem,
-    pub event_tx: makima_agent::EventSender,
+    pub sink: RestoreSink,
 }
 
 #[derive(Default)]
@@ -95,6 +98,13 @@ struct ReplayedClick {
 }
 
 impl RestoreReply {
+    /// Emits the reply to {item} on {event_tx}.
+    pub(crate) fn emit_on(item: &RestoreItem, event_tx: EventSender) -> RestoreSink {
+        let feed = CallFeed::of_ended(item.tool_use_id.clone(), Arc::clone(&item.tool), event_tx);
+        let theme_gen = item.theme_gen;
+        Box::new(move |reply| reply.emit(&feed, theme_gen))
+    }
+
     pub(crate) fn emit(self, feed: &CallFeed, theme_gen: Option<u64>) {
         if let Some(snapshot) = self.body {
             feed.show_snapshot(snapshot, theme_gen);
@@ -284,7 +294,7 @@ pub(super) fn spawn_restore(
     restores: &Rc<RestoreTracker>,
     rt: &LuaRuntime,
     item: RestoreItem,
-    event_tx: makima_agent::EventSender,
+    sink: RestoreSink,
 ) {
     rt.evict_warm(&item.tool_use_id);
     let tracker = restores.track();
@@ -296,10 +306,7 @@ pub(super) fn spawn_restore(
         // Acquired before the timeout race starts, so the per-item deadline
         // measures the item's own run, not time queued behind the whole batch.
         let slot = Some(g.acquire().await);
-        let id = item.tool_use_id.clone();
-        let theme_gen = item.theme_gen;
         let tool = Arc::clone(&item.tool);
-        let feed = CallFeed::of_ended(id, Arc::clone(&tool), event_tx);
         let res = covered(
             slot,
             futures_lite::future::race(restore_item(&lua, &plugins, item), async {
@@ -310,7 +317,7 @@ pub(super) fn spawn_restore(
         )
         .await;
         if let Some(reply) = res {
-            reply.emit(&feed, theme_gen);
+            sink(reply);
         }
     })
     .detach();

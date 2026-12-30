@@ -14,11 +14,15 @@ use unicode_width::UnicodeWidthStr;
 
 const ELLIPSIS: &str = "...";
 const QUEUE_LABEL: &str = " Queue ";
-const FOCUSED_HINT: &str = " - Enter to delete";
+const SEPARATOR: &str = " - ";
+const FOCUSED_HINT: &str = "Enter to delete, e to edit";
+const POP_HINT: &str = " to delete";
 
-pub struct QueueEntry<'a> {
-    pub text: Cow<'a, str>,
+pub struct QueueEntry {
+    pub text: String,
     pub color: ratatui::style::Color,
+    /// When it goes in.
+    pub waits: Option<Cow<'static, str>>,
 }
 
 pub fn height(queue_len: usize) -> u16 {
@@ -44,17 +48,21 @@ pub fn view(
         .enumerate()
         .map(|(i, entry)| {
             let flat = entry.text.replace('\n', " ");
-            let (style, hint_parts) = if focus == Some(i) {
-                (theme::current().queue_delete, ("", FOCUSED_HINT, ""))
-            } else if i == 0 {
-                (
-                    Style::new().fg(entry.color),
-                    (" - ", key::POP_QUEUE.label, " to delete"),
-                )
+            let mut hint = Vec::new();
+            if let Some(waits) = entry.waits.as_deref() {
+                hint.extend([SEPARATOR, waits]);
+            }
+            let style = if focus == Some(i) {
+                hint.extend([SEPARATOR, FOCUSED_HINT]);
+                theme::current().queue_delete
             } else {
-                (Style::new().fg(entry.color), ("", "", ""))
+                // The key takes the newest one.
+                if i + 1 == entries.len() {
+                    hint.extend([SEPARATOR, key::POP_QUEUE.label, POP_HINT]);
+                }
+                Style::new().fg(entry.color)
             };
-            truncate_line(&flat, content_width, style, hint_parts)
+            truncate_line(&flat, content_width, style, &hint)
         })
         .collect();
 
@@ -89,14 +97,9 @@ pub fn view(
         .collect()
 }
 
-fn truncate_line(
-    text: &str,
-    max_width: usize,
-    style: Style,
-    hint: (&'static str, &'static str, &'static str),
-) -> Line<'static> {
+fn truncate_line(text: &str, max_width: usize, style: Style, hint: &[&str]) -> Line<'static> {
     let hint_style = theme::current().tool_dim;
-    let hint_len = hint.0.width() + hint.1.width() + hint.2.width();
+    let hint_len: usize = hint.iter().map(|part| part.width()).sum();
     let available = max_width.saturating_sub(hint_len);
 
     let (text_span, ellipsis) = if text.width() <= available {
@@ -111,11 +114,10 @@ fn truncate_line(
 
     let mut spans = vec![text_span];
     spans.extend(ellipsis);
-    if hint_len > 0 {
-        spans.push(Span::styled(hint.0, hint_style));
-        spans.push(Span::styled(hint.1, hint_style));
-        spans.push(Span::styled(hint.2, hint_style));
-    }
+    spans.extend(
+        hint.iter()
+            .map(|part| Span::styled((*part).to_owned(), hint_style)),
+    );
     Line::from(spans)
 }
 
@@ -132,8 +134,8 @@ mod tests {
         assert_eq!(height(3), 5);
     }
 
-    const HINT: (&str, &str, &str) = (" - hint", "", "");
-    const NO_HINT: (&str, &str, &str) = ("", "", "");
+    const HINT: &[&str] = &[HINT_STR];
+    const NO_HINT: &[&str] = &[];
     fn style() -> Style {
         Style::new().fg(theme::current().foreground)
     }
@@ -155,12 +157,7 @@ mod tests {
     #[test_case("hello", 20, HINT, &["hello", HINT_STR]                                   ; "hint_short")]
     #[test_case("abcdefghijklmnopqrstuvwxyz", 18, HINT, &["abcdefgh", ELLIPSIS, HINT_STR]  ; "hint_truncated")]
     #[test_case("ab", 9, HINT, &["ab", HINT_STR]                                          ; "hint_exact_fit")]
-    fn truncate_line_cases(
-        input: &str,
-        width: usize,
-        hint: (&'static str, &'static str, &'static str),
-        expected: &[&str],
-    ) {
+    fn truncate_line_cases(input: &str, width: usize, hint: &[&'static str], expected: &[&str]) {
         assert_eq!(
             span_texts(&truncate_line(input, width, style(), hint)),
             expected

@@ -1,4 +1,5 @@
 use makima_commands::{BUILTIN_COMMANDS, CommandArguments, TargetCapabilities};
+use makima_docgen::doc_line;
 
 use crate::lua_util;
 
@@ -101,7 +102,7 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "Type `/` in the TUI input box to open the command palette. A leading slash command is also recognized in `--print`, SDK stream mode, and ACP. Command names use exact ASCII-insensitive matching. Unknown and unavailable slash-prefixed text is rejected with an error instead of becoming a prompt. Prefix a literal message that starts with `/` with another slash to send it as text: `//lmao` sends `/lmao`. Text sent programmatically (`Agent:send`, subagent chat) is not parsed as a command. A known available command with invalid arguments returns an error instead of becoming a prompt."
+        "Type `/` in the TUI input box to open the command palette. A leading slash command is also recognized in `--print`, SDK stream mode, ACP, and the [web client of ukai](/docs/ukai/#in-a-browser). Command names use exact ASCII-insensitive matching. Unknown and unavailable slash-prefixed text is rejected with an error instead of becoming a prompt. Prefix a literal message that starts with `/` with another slash to send it as text: `//lmao` sends `/lmao`. Text sent programmatically (`Agent:send`, subagent chat) is not parsed as a command. A known available command with invalid arguments returns an error instead of becoming a prompt."
     );
     doc_line!(out);
     doc_line!(
@@ -255,7 +256,24 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here. When a background session finishes or needs input, Makima shows a toast. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open."
+        "Sessions run concurrently. `/new` ends the session in its tab and starts a fresh one there, unless the ukai daemon runs the old one: that goes on. To keep the old one working, open the new one with `Ctrl+N` in `/sessions`. That list shows the live status of each (working, needs input, idle), so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here, but one that the ukai daemon of this machine runs opens as a tab of its thread. When a background session finishes or needs input, Makima shows a toast. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open."
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "`/rc` hands the session to the ukai daemon of this machine, where it goes on after you quit makima. See [Hand a session to the daemon](/docs/cli/#hand-a-session-to-the-daemon-with-rc)."
+    );
+
+    doc_line!(out);
+    doc_line!(
+        out,
+        "All open sessions run in the one process of makima, and share its plugins and MCP servers. They end with it: when you quit or close the terminal, running turns are cancelled, and the sessions are saved and free to resume."
+    );
+
+    doc_line!(out);
+    doc_line!(
+        out,
+        "All sessions, new ones too, use the config that makima has loaded. They see a change after `/reload`."
     );
 
     doc_line!(out);
@@ -320,7 +338,7 @@ pub fn generate() -> color_eyre::Result<String> {
     );
     doc_line!(
         out,
-        "- **`/reload`**: rebuild plugins and config without leaving the app."
+        "- **`/reload`**: rebuild plugins and config for every open session without leaving the app. When the new config does not load, you see why and everything goes on with the old one."
     );
     doc_line!(
         out,

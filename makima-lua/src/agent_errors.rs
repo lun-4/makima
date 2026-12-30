@@ -78,7 +78,7 @@ impl AgentApiError {
                 "delegated tool handlers can only use the session their turn belongs to"
             }
             Self::DelegatedSessionLifecycle => {
-                "delegated tool handlers cannot create, focus or delete sessions"
+                "delegated tool handlers cannot create, focus, delete or hand over sessions"
             }
             Self::DelegatedFocus => "delegated tool handlers cannot read UI focus",
             Self::DelegatedInputHistory => "delegated tool handlers cannot use the input history",

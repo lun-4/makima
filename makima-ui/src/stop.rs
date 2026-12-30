@@ -33,21 +33,28 @@ impl StopRequest {
         (signal != NO_SIGNAL).then_some(SIGNAL_EXIT_BASE + signal)
     }
 
-    pub(crate) fn is_requested(&self) -> bool {
+    pub fn is_requested(&self) -> bool {
         self.exit_code().is_some()
     }
 
-    pub(crate) async fn requested(&self) {
+    pub async fn requested(&self) {
         self.0.requested.wait().await;
     }
 
     /// Makes a request wait for as long as the result lives. While nobody
     /// defers, no session needs saving, so a request ends the process at once,
-    /// also from a plugin load that hangs.
+    /// as during startup.
     #[must_use]
     pub fn defer(&self) -> Deferral {
         self.0.deferrals.fetch_add(1, Ordering::AcqRel);
         Deferral(self.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_for_test(&self) {
+        const ANY_SIGNAL: i32 = 15;
+        self.0.signal.store(ANY_SIGNAL, Ordering::Release);
+        let _ = self.0.requested.set_blocking(());
     }
 
     pub fn is_deferred(&self) -> bool {
@@ -70,10 +77,13 @@ impl StopRequest {
         Ok(Self::default())
     }
 
-    pub(crate) fn check_terminal(&self) {}
+    pub fn check_terminal(&self) {}
 
     pub(crate) fn leave_interrupts_to_editor(&self, _editing: bool) {}
 }
+
+#[cfg(unix)]
+pub use unix::is_ignored;
 
 #[cfg(unix)]
 mod unix {
@@ -105,8 +115,9 @@ mod unix {
     /// `timeout` and some supervisors signal the process and then its group, so
     /// one request can arrive twice. Only a later signal is a second request.
     const REPEAT_AFTER: Duration = Duration::from_secs(1);
-    /// Above the sum of the limits of a normal shutdown, about 45 s, so it only
-    /// ends one that hangs where no limit holds.
+    /// The sum of the limits of a normal shutdown, so it only ends one that hangs
+    /// where no limit holds: 3 s for what was sent, 25 s until the sessions have
+    /// saved, 3 s for settings, and 29 s until they are over.
     const SHUTDOWN_LIMIT: Duration = Duration::from_secs(60);
     /// Another limit in seconds, for tests.
     const SHUTDOWN_LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
@@ -233,7 +244,7 @@ mod unix {
 
         /// Turns a terminal that is gone into a request now. Output can fail
         /// before the watching thread sees why.
-        pub(crate) fn check_terminal(&self) {
+        pub fn check_terminal(&self) {
             if self.terminal().is_some_and(|fd| !is_terminal(fd)) {
                 self.lose_terminal();
             }
@@ -409,7 +420,8 @@ mod unix {
         unsafe { libc::isatty(fd) == 1 }
     }
 
-    fn is_ignored(signal: i32) -> bool {
+    /// Whether nothing in this process, or in what it starts, hears of {signal}.
+    pub fn is_ignored(signal: i32) -> bool {
         // SAFETY: a zeroed sigaction is valid, and without a new action the
         // call only reads the current one into it.
         unsafe {

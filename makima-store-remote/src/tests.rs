@@ -25,7 +25,7 @@ use makima_storage::store::{
     RecordPage, SqliteStore, Store, StoreError, StoreStatus, StoredRecord, install, uninstall,
 };
 use rusqlite::TransactionBehavior;
-use serde_json::Value;
+use serde_json::{Value, json};
 use smol::channel::{self, Sender};
 use smol::net::{TcpListener, TcpStream};
 use tempfile::TempDir;
@@ -354,6 +354,39 @@ fn reconnect_reclaims_and_replays_once() {
 }
 
 #[test]
+fn a_store_connected_once_stays_down_and_leaves_its_lease() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = RemoteStore::connect_once(&harness.url, &harness.token).unwrap();
+    let lease = publish(&client);
+    running.stop();
+    wait_for(&client, false);
+
+    let running = harness.start();
+    let successor = harness.client();
+    let taken = successor.claim(SESSION, PID, Some(&lease)).unwrap();
+    assert_eq!(taken.as_ref(), Some(&lease));
+    successor.append(&lease, SESSION, 1, vec![msg(0)]).unwrap();
+    assert_eq!(
+        client.append(&lease, SESSION, 2, vec![msg(1)]),
+        Err(StoreError::Disconnected)
+    );
+    assert_eq!(client.heartbeat(&lease), Err(StoreError::Disconnected));
+    drop((client, successor));
+    running.stop();
+}
+
+#[test]
+fn schema_version_crosses() {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    assert_eq!(client.schema_version(), harness.store.schema_version());
+    drop(client);
+    running.stop();
+}
+
+#[test]
 fn reconnect_after_takeover_is_lease_lost() {
     let harness = Harness::new();
     let running = harness.start();
@@ -461,7 +494,6 @@ fn silent_connection_lease_goes_stale() {
     running.stop();
 }
 
-/// Accepts one client and welcomes it.
 async fn welcome(listener: &TcpListener) -> WebSocketStream<TcpStream> {
     let (stream, _) = listener.accept().await.unwrap();
     let mut ws = accept_async(stream).await.unwrap();
@@ -716,7 +748,6 @@ fn wait_for_refusal(store: &RemoteStore) -> String {
     }
 }
 
-/// Waits until the client no longer reports a refusal.
 fn wait_for_no_refusal(store: &RemoteStore) {
     loop {
         let changed = store.subscribe_status();
@@ -911,6 +942,8 @@ fn image_saved_on_the_host_can_be_read_remotely() {
     smol::block_on(writer.append(vec![Record::Draft {
         agent: None,
         text: None,
+        images: Vec::new(),
+        keeps_images: false,
     }]))
     .unwrap();
 
@@ -1272,6 +1305,59 @@ fn calls_in_flight_are_bounded_per_connection() {
     drop(busy);
 
     assert_eq!(first.id, Some(STUCK_WRITE_ID));
+    running.stop();
+}
+
+#[test]
+fn a_refused_write_crosses_the_socket_as_it_always_did() {
+    const CALL: u64 = 5;
+    let harness = Harness::new();
+    let running = harness.start();
+    let session_id = MakimaId::generate().to_string();
+    let append = Request::Append {
+        lease: LeaseToken {
+            session_id: session_id.clone(),
+            token: "nobody's".into(),
+            pid: 1,
+        },
+        session_id: session_id.clone(),
+        base_ord: 0,
+        records: Vec::new(),
+    };
+    let answer = smol::block_on(async {
+        let mut ws = raw_socket(harness.addr, &harness.url).await;
+        let hello = Request::hello(&harness.token);
+        for request in [
+            RpcRequest::new(HELLO_ID, hello),
+            RpcRequest::new(CALL, append),
+        ] {
+            let text = serde_json::to_string(&request).unwrap();
+            ws.send(Message::text(text)).await.unwrap();
+        }
+        loop {
+            let text = match ws.next().await {
+                Some(Ok(Message::Text(text))) => text,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                other => panic!("the server closed before answering: {other:?}"),
+            };
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            if answer["id"] == CALL {
+                return answer;
+            }
+        }
+    });
+    assert_eq!(
+        answer,
+        json!({
+            "jsonrpc": "2.0",
+            "id": CALL,
+            "error": {
+                "code": -32000,
+                "message": format!("session {session_id} not found"),
+                "data": {"NotFound": session_id},
+            },
+        })
+    );
     running.stop();
 }
 

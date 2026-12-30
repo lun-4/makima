@@ -167,7 +167,7 @@ impl FrontendProfile {
 
     pub fn tui(tool_output_lines: ToolOutputLines, init_cancel: CancelToken) -> Self {
         Self {
-            question_mode: QuestionMode::Tui,
+            question_mode: QuestionMode::Elicitation,
             interactive_reauth: true,
             tool_output_lines,
             hold_input_after_failure: true,
@@ -504,8 +504,6 @@ pub struct InteractiveHandle {
     pub(crate) template: Receiver<ToolContext>,
     pub(crate) history: SharedMessages,
     pub(crate) offload: Option<Arc<OffloadStore>>,
-    #[cfg(test)]
-    event_rx: Receiver<Envelope>,
     pub tool_names: Vec<String>,
     pub input_tx: InteractiveInputSender,
     pub answers: AnswerRouter,
@@ -581,13 +579,14 @@ pub fn call_names(calls: &[StoredCall]) -> String {
 }
 
 /// The line a headless run writes once no agent ran a turn for {limit} and
-/// it interrupted the background {calls} left.
-pub fn wait_limit_notice(limit: Duration, calls: &[StoredCall]) -> String {
-    format!(
+/// it interrupted background calls; `None` when it {interrupted} none.
+pub fn wait_limit_notice(limit: Option<Duration>, interrupted: &[StoredCall]) -> Option<String> {
+    let limit = limit.filter(|_| !interrupted.is_empty())?;
+    Some(format!(
         "interrupted background calls after {}s without a turn: {}",
         limit.as_secs(),
-        call_names(calls)
-    )
+        call_names(interrupted)
+    ))
 }
 
 pub fn default_preparation(providers: Arc<ProviderRegistry>) -> ProviderPreparation {
@@ -1235,16 +1234,6 @@ impl Drop for ManagedLifetime {
     }
 }
 
-#[cfg(test)]
-struct RemoveOffloadOnDrop(OffloadCleanup);
-
-#[cfg(test)]
-impl Drop for RemoveOffloadOnDrop {
-    fn drop(&mut self) {
-        self.0.request();
-    }
-}
-
 async fn drain_offload(cleanup: Option<&OffloadCleanup>) {
     if let Some(cleanup) = cleanup {
         cleanup.request();
@@ -1344,6 +1333,10 @@ pub(crate) fn spawn_session_runner(
         .clone()
         .unwrap_or_else(|| SessionRef::from(MakimaId::generate()));
     let mailbox = mailbox.unwrap_or_else(|| SessionMailbox::new(session_ref.id()));
+    let file_write_locks = file_write_locks.unwrap_or_else(|| {
+        let state_dir = params.state_dir.as_deref();
+        Arc::new(state_dir.map_or_else(FileWriteLocks::new, FileWriteLocks::across))
+    });
     let limits = AgentLimits {
         max_concurrent_agent_turns: params.config.max_concurrent_agent_turns.max(1),
         max_agent_depth: params.config.max_agent_depth,
@@ -1610,7 +1603,7 @@ pub(crate) fn spawn_session_runner(
                         interactive_reauth: false,
                         model_policy: params.model_policy,
                         providers: params.providers,
-                        file_write_locks: file_write_locks.unwrap_or_default(),
+                        file_write_locks,
                         offload,
                         managed_turn: None,
                     },
@@ -1807,10 +1800,7 @@ pub(crate) fn spawn_session_runner(
             drop(guard);
         }
     });
-    let raw_events = events.into_receiver();
-    #[cfg(test)]
-    let event_rx = raw_events.clone();
-    let events = SessionEventPump::new(raw_events);
+    let events = SessionEventPump::new(events.into_receiver());
     InteractiveHandle {
         manager,
         cancellation,
@@ -1821,8 +1811,6 @@ pub(crate) fn spawn_session_runner(
         template,
         history,
         offload,
-        #[cfg(test)]
-        event_rx,
         tool_names,
         input_tx,
         answers,

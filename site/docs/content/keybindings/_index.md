@@ -91,7 +91,8 @@ Some pickers add extra bindings on top of the defaults:
 
 | Context | Key | Action |
 |---------|-----|--------|
-| Queue | `Enter` | Remove item |
+| Queue | `Enter` | Delete item |
+| Queue | `e` | Take item back into the input to edit it |
 | Commands | `Tab` | Complete command |
 | Model Picker | `Tab/Shift+Tab` | Move between the model list and its options |
 | Model Picker | `↑/↓ or Space/←/→` | Cycle the focused option through its values |

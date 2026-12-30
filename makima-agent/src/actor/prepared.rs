@@ -272,6 +272,7 @@ pub(super) struct PreparedOperation {
     context_policy: Option<ContextPolicy>,
     change: Option<Option<ConfigChange>>,
     clear_pending_fast: bool,
+    pub(super) unasked: bool,
     ready: Option<(Arc<EffectiveAgentConfig>, Option<TurnAdmissionSnapshot>)>,
     pub(super) failure: Arc<Mutex<Option<ActorError>>>,
     cancel: CancelToken,
@@ -417,6 +418,7 @@ impl AgentActorHandle {
                 context_policy: None,
                 change: None,
                 clear_pending_fast: false,
+                unasked: false,
                 ready: None,
                 failure: Arc::clone(&failure),
                 cancel,
@@ -439,6 +441,22 @@ impl PreparedOperationTicket {
     /// stamped with it.
     pub fn presentation_id(&self) -> u64 {
         self.presentation_id
+    }
+
+    /// For a change that nobody asked for, such as new facts about the model:
+    /// messages sent after it still join the work before it.
+    pub fn mark_unasked(&self) -> Result<(), ActorError> {
+        let mut state = self.inner.state.lock_unpoisoned();
+        self.unresolved(&mut state)?.unasked = true;
+        if state.next_operation_id == self.id {
+            let before = Some(self.id.wrapping_sub(1));
+            for inbox in state.instructions.values_mut() {
+                if inbox.submit_operation == before {
+                    inbox.submit_operation = Some(self.id);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Registers cancellation before asynchronous host preparation begins.
@@ -898,6 +916,9 @@ impl PreparedOperation {
         let changed = commit.generation != state.policy_generation;
         if changed {
             state.policy_generation = commit.generation;
+            if !self.unasked {
+                state.asked_generation = commit.generation;
+            }
             if matches!(commit.config.mode, crate::AgentMode::Plan(_)) {
                 state.stop_tools("plan mode");
             }

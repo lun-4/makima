@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::thread;
 
-use crate::image;
+use crate::image::{self, ATTACHED_LIMIT_ERROR};
+use flume::TryRecvError;
 use makima_agent::{ImageMediaType, ImageSource};
 
 use crate::repaint::Dirty;
@@ -37,6 +38,31 @@ impl App {
         self.notify(Notice::info(flash));
     }
 
+    /// For when the tab goes. Until then an image waits for the chat it was
+    /// pasted in to come to the front.
+    pub(super) fn attach_parked_images(&mut self) {
+        let mut read = Vec::new();
+        for (chat, parked) in &mut self.parked_inputs {
+            parked.image_pastes.retain(|paste| {
+                let result = paste.try_recv();
+                read.extend(result.iter().flatten().map(|image| (*chat, image.clone())));
+                result.is_err_and(|error| error == TryRecvError::Empty)
+            });
+        }
+        for (chat, source) in read {
+            let is_attached = self.change_parked(chat, |input| {
+                let has_room = image::has_room_for(input.pending_images(), &source);
+                if has_room {
+                    input.attach_image(source);
+                }
+                has_room
+            });
+            if !is_attached {
+                self.paste_failed(ATTACHED_LIMIT_ERROR);
+            }
+        }
+    }
+
     pub fn poll_image_paste(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
         let mut i = 0;
@@ -51,14 +77,20 @@ impl App {
                 Ok(source) => {
                     if !self.focused_supports_vision() {
                         self.notify(Notice::warn(IMAGE_NOT_SUPPORTED_MSG));
+                    } else if !image::has_room_for(self.input_box.pending_images(), &source) {
+                        self.paste_failed(ATTACHED_LIMIT_ERROR);
                     } else {
                         self.input_box.attach_image(source);
                         self.notify(Notice::info("Image attached"));
                     }
                 }
-                Err(e) => self.notify(Notice::error(format!("Image paste failed: {e}"))),
+                Err(error) => self.paste_failed(&error),
             }
         }
         dirty
+    }
+
+    fn paste_failed(&mut self, error: &str) {
+        self.notify(Notice::error(format!("Image paste failed: {error}")));
     }
 }

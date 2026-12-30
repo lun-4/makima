@@ -2,6 +2,7 @@ use makima_domain::LockExt;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use flume::TrySendError;
 use makima_domain::id::MakimaId;
 use makima_providers::Message;
 use thiserror::Error;
@@ -12,6 +13,7 @@ const MAILBOX_CAPACITY: usize = 100;
 struct State {
     pending: VecDeque<Message>,
     wake: bool,
+    watchers: Vec<flume::Sender<()>>,
 }
 
 #[derive(Debug, Error)]
@@ -52,13 +54,26 @@ impl SessionMailbox {
         Ok(())
     }
 
-    pub(crate) fn push(&self, text: String, wake: bool) {
+    pub fn push(&self, text: String, wake: bool) {
         let mut state = self.state.lock_unpoisoned();
         if state.pending.len() == MAILBOX_CAPACITY {
             state.pending.pop_front();
         }
         state.pending.push_back(Message::observation(text));
         state.wake |= wake;
+        if wake {
+            state.watchers.retain(|watcher| {
+                !matches!(watcher.try_send(()), Err(TrySendError::Disconnected(_)))
+            });
+        }
+    }
+
+    /// Hears of each message that asks for a run. Several within one wait
+    /// count as one.
+    pub fn watch(&self) -> flume::Receiver<()> {
+        let (watcher, wakes) = flume::bounded(1);
+        self.state.lock_unpoisoned().watchers.push(watcher);
+        wakes
     }
 
     pub fn drain(&self) -> Vec<Message> {
@@ -74,6 +89,11 @@ impl SessionMailbox {
         }
         state.wake = false;
         state.pending.drain(..).collect()
+    }
+
+    /// Whether a pending message asks for a run of its own.
+    pub fn wakes(&self) -> bool {
+        self.state.lock_unpoisoned().wake
     }
 
     pub fn session_id(&self) -> MakimaId {
@@ -126,6 +146,17 @@ mod tests {
         );
         assert!(messages.iter().all(Message::is_observation));
         assert!(mailbox.claim_wake().is_empty());
+    }
+
+    #[test]
+    fn a_watcher_hears_only_of_waking_messages() {
+        let mailbox = SessionMailbox::new(MakimaId::generate());
+        let wakes = mailbox.watch();
+        mailbox.push("quiet".into(), false);
+        assert!(wakes.is_empty());
+        mailbox.push("one".into(), true);
+        mailbox.push("two".into(), true);
+        assert_eq!(wakes.drain().count(), 1);
     }
 
     #[test]

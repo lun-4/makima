@@ -8,8 +8,8 @@ use futures_lite::future::or;
 use makima_storage::session_state::{StoredAgentConfig, StoredAgentRecord, StoredAgentSpec};
 
 use crate::actor::{
-    CompactionHandle, EffectiveAgentConfig, TranscriptRequest, TranscriptSnapshot,
-    TurnAdmissionOptions,
+    ActorInput, Admission, CompactionHandle, EffectiveAgentConfig, PendingSubmission,
+    TranscriptRequest, TranscriptSnapshot, TurnAdmissionOptions,
 };
 use crate::agent::compaction::CompactionOutcome;
 use crate::state::StateAccess;
@@ -181,6 +181,15 @@ pub struct AgentNodeSnapshot {
     pub metadata: AgentMetadata,
 }
 
+/// How an agent stands towards new input.
+pub struct AgentInputState {
+    pub lifecycle: GraphLifecycle,
+    /// `None` for an agent without a live actor.
+    pub actor: Option<ActorInput>,
+    /// The activation of that actor, as long as it takes work.
+    pub incarnation: Option<AgentIncarnation>,
+}
+
 #[derive(Clone, Default)]
 pub struct SubmitOptions {
     pub admission: TurnAdmissionOptions,
@@ -266,8 +275,18 @@ impl AgentRef {
         input: AgentInput,
         options: SubmitOptions,
     ) -> Result<(TurnTicket, u64), SubmitError> {
+        self.admit(input, options)
+            .map(|admission| (admission.ticket, admission.presentation))
+    }
+
+    /// `submit`, also returning whether the input starts a run.
+    pub fn admit(
+        &self,
+        input: AgentInput,
+        options: SubmitOptions,
+    ) -> Result<Admission, SubmitError> {
         let actor = self.manager.resident_actor(self.agent_id)?;
-        Ok(actor.submit_presented(
+        Ok(actor.admit(
             input,
             options.presentation,
             options.correlation,
@@ -297,6 +316,16 @@ impl AgentRef {
     pub fn close_subtree(&self) -> Result<(), super::ManagerError> {
         self.manager.close_subtree(self.agent_id)
     }
+}
+
+/// What a cancel by the user did.
+pub struct LocalCancel {
+    pub turn_id: Option<TurnId>,
+    /// Events up to this presentation belong to what was cancelled.
+    pub fence: u64,
+    /// Messages of the user that it threw away and whose senders are not here to
+    /// hear of it.
+    pub unheard: Vec<PendingSubmission>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -1,0 +1,14 @@
+{
+  "about": "a draft outlives the client",
+  "behaviour": ["draft-2"],
+  "taste": "or it lives as long as the page, as the docs say today",
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "type", "text": "half a thought"},
+    {"user": "restart"},
+    {"include": "parts/lists.json"},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"draft": {"text": "half a thought"}}}}
+  ]
+}

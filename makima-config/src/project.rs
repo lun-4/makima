@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use makima_storage::StateDir;
 use makima_storage::paths::{canonicalize_clean, home};
 use makima_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFolders};
+use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 use tracing::warn;
 
@@ -15,6 +16,7 @@ const SKIPPED: &str = "shared project config was skipped for this process";
 const TRUST_NOT_SAVED: &str =
     "folder trust was not saved, but shared project config is enabled for this process";
 pub const TRUST_QUESTION: &str = "Trust this folder?";
+const FOLDER_MOVED: &str = "the folder is not where it was when you were asked about it";
 const TERMINAL_TRUST_QUESTION: &str = "Trust this folder? [y/N]";
 const SHARED_FILE_POWERS: &str =
     "which can change the environment, start processes, and run Lua code";
@@ -36,7 +38,7 @@ const REJECTION_NOT_SAVED: &str = "folder rejection was not saved";
 /// `config.toml` is deliberately absent. Makima stopped reading it, so it can do
 /// nothing, and asking about a file that has no powers is a question with no
 /// honest answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray, Serialize, Deserialize)]
 pub enum GatedFile {
     Env,
     Permissions,
@@ -159,7 +161,7 @@ impl ProjectConfig {
 /// The question a folder poses, and the only thing an answer is recorded
 /// against. Passing it whole rather than loose arguments is what keeps a
 /// recorded yes covering exactly the file kinds the user was shown.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustQuestion {
     pub folder: CanonicalFolder,
     /// The kinds present now; what a yes is recorded against.
@@ -255,7 +257,7 @@ impl TrustState {
 /// The three answers the card offers. "Not now" is a no that records nothing,
 /// not a session grant: `--trust` stays the only way to load project config
 /// without writing a decision down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrustAnswer {
     Trust,
     NotNow,
@@ -418,6 +420,24 @@ pub fn grant(storage: &StateDir, question: &TrustQuestion) -> Result<(), String>
         .add(&question.folder, &store_names(&question.present))
         .map(drop)
         .map_err(|error| format!("{error}; {TRUST_NOT_SAVED}"))
+}
+
+/// Records a yes that a client gives about {folder}, by the path and the file
+/// names of the [`TrustQuestion`] it answers. The folder has to be the one the
+/// user was shown, so a link put in its place since then is not trusted.
+pub fn grant_named(storage: &StateDir, folder: &str, files: &[String]) -> Result<(), String> {
+    let path = Path::new(folder);
+    let resolved =
+        CanonicalFolder::resolve(path).map_err(|error| format!("{error}; {TRUST_NOT_SAVED}"))?;
+    if resolved.path() != path {
+        return Err(format!("{FOLDER_MOVED}; {TRUST_NOT_SAVED}"));
+    }
+    let question = TrustQuestion {
+        folder: resolved,
+        present: from_store_names(files),
+        added: Vec::new(),
+    };
+    grant(storage, &question)
 }
 
 /// Answers a question from policy alone, returning the `trust.paths` pattern
@@ -821,6 +841,41 @@ mod tests {
 
     fn question_at(path: &Path) -> TrustQuestion {
         TrustQuestion::for_folder(&CanonicalFolder::resolve(path).unwrap())
+    }
+
+    #[test]
+    fn grant_by_name_covers_the_files_that_were_named() {
+        let (_state, project, storage) = setup();
+        let folder = CanonicalFolder::resolve(project.path()).unwrap();
+        let shown = folder.path().to_str().unwrap();
+        let named = store_names(&[GatedFile::InitLua]);
+
+        grant_named(&storage, shown, &[named[0].to_owned()]).unwrap();
+
+        let store = TrustedFolders::new(&storage);
+        assert_eq!(
+            store.decide(&folder, &named).unwrap(),
+            TrustDecision::Trusted
+        );
+        assert!(matches!(
+            store
+                .decide(&folder, &store_names(&[GatedFile::Mcp]))
+                .unwrap(),
+            TrustDecision::Widened { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grant_by_name_refuses_a_link_to_another_folder() {
+        let (state, project, storage) = setup();
+        let link = canonicalize_clean(state.path()).join("link");
+        std::os::unix::fs::symlink(project.path(), &link).unwrap();
+
+        let error = grant_named(&storage, link.to_str().unwrap(), &[]).unwrap_err();
+
+        assert!(error.starts_with(FOLDER_MOVED), "{error}");
+        assert!(TrustedFolders::new(&storage).list().unwrap().is_empty());
     }
 
     fn trust_policy(paths: &[&str], prompt: Option<bool>) -> TrustConfig {

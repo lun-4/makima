@@ -6,16 +6,23 @@ use color_eyre::Result;
 use color_eyre::eyre::bail;
 
 use makima_agent::mcp::blocked_mcp_key;
-use makima_agent::tools::{all_builtin_tool_names, is_builtin_tool};
+use makima_agent::tools::{BUILTIN_TOOLS, is_builtin_tool};
 use makima_config::AgentConfig;
 use makima_config::project::TrustMode;
 use makima_providers::ModelId;
 
 use crate::cmd::stats::StatsArgs;
 use crate::print::OutputFormat;
-use crate::storage_setup::{StorageServer, parse_storage_server, select_from_env};
+use makima_cli::DEFAULT_LISTEN;
+use makima_cli::storage_setup::{
+    StorageServer, parse_advertise, parse_storage_server, select_from_env,
+};
 
-pub const DEFAULT_LISTEN: &str = "127.0.0.1:7744";
+pub const STORE_FLAG: &str = "--storage-server";
+
+pub fn flag_name(arg: &str) -> &str {
+    arg.split_once('=').map_or(arg, |(name, _)| name)
+}
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -212,6 +219,113 @@ impl Cli {
         }
     }
 
+    pub fn is_worker(&self) -> bool {
+        matches!(self.command, Some(Command::Worker { .. }))
+    }
+
+    /// The flags that say how a session runs, as a worker takes them. Names
+    /// every flag, so that a new one has to say whether it is one of them.
+    pub fn worker_args(&self) -> Vec<String> {
+        let Self {
+            no_commands,
+            no_plugins,
+            no_jit,
+            yolo,
+            automode,
+            trust,
+            no_project,
+            allowed_tools,
+            disallowed_tools,
+            background_timeout,
+            system_prompt,
+            append_system_prompt,
+            storage_server,
+            // Of the first session alone.
+            model: _,
+            last_session: _,
+            continue_session: _,
+            // The TUI's own.
+            command: _,
+            prompt: _,
+            exit_on_done: _,
+            // Of the modes without a TUI.
+            print: _,
+            images: _,
+            verbose: _,
+            output_format: _,
+            input_format: _,
+            session_id: _,
+            fork_session: _,
+            max_turns: _,
+            permission_mode: _,
+            include_partial_messages: _,
+            permission_prompt_tool: _,
+            // Ignored everywhere.
+            fallback_model: _,
+            settings: _,
+            setting_sources: _,
+            add_dir: _,
+            strict_mcp_config: _,
+            include_hook_events: _,
+            mcp_config: _,
+            tools: _,
+            betas: _,
+            max_thinking_tokens: _,
+            effort: _,
+            json_schema: _,
+            max_budget_usd: _,
+            thinking: _,
+            thinking_display: _,
+        } = self;
+        let switches = [
+            ("--no-commands", no_commands),
+            ("--no-plugins", no_plugins),
+            ("--no-jit", no_jit),
+            ("--yolo", yolo),
+            ("--automode", automode),
+            ("--trust", trust),
+            ("--no-project", no_project),
+        ];
+        let mut args: Vec<String> = switches
+            .into_iter()
+            .filter(|(_, set)| **set)
+            .map(|(flag, _)| flag.to_owned())
+            .collect();
+        let mut value = |flag: &str, value: &str| args.push(format!("{flag}={value}"));
+        for tool in allowed_tools {
+            value("--allowed-tools", tool);
+        }
+        for tool in disallowed_tools {
+            value("--disallowed-tools", tool);
+        }
+        if let Some(secs) = background_timeout {
+            value("--background-timeout", &secs.to_string());
+        }
+        if let Some(prompt) = system_prompt {
+            value("--system-prompt", prompt);
+        }
+        if let Some(prompt) = append_system_prompt {
+            value("--append-system-prompt", prompt);
+        }
+        if let Some(server) = storage_server {
+            value("--storage-server", &server.to_string());
+        }
+        args
+    }
+
+    /// The flags of this run that say how a session works, by name. One that
+    /// runs already does not hear of them.
+    pub fn session_flags(&self) -> Vec<String> {
+        let model = self.model.as_ref().map(|_| "--model".to_owned());
+        let others = self.worker_args();
+        let others = others.iter().map(|arg| flag_name(arg).to_owned());
+        let mut flags: Vec<String> = model.into_iter().chain(others).collect();
+        flags.retain(|flag| flag != STORE_FLAG);
+        // Those of one tool each come in a row.
+        flags.dedup();
+        flags
+    }
+
     pub fn warn_ignored_flags(&self) {
         let ignored = [
             ("fallback-model", self.fallback_model.is_some()),
@@ -343,10 +457,21 @@ pub enum Command {
         #[command(subcommand)]
         action: TrustAction,
     },
+    #[cfg(feature = "ukai")]
+    #[command(flatten)]
+    Ukai(crate::ukai::Command),
     /// Manage the session store (makima.db)
     Storage {
         #[command(subcommand)]
         action: StorageAction,
+    },
+    /// Run one thread for the daemon that started this process, which learns on
+    /// stdout where to connect
+    #[command(hide = true)]
+    Worker {
+        /// The version of whoever starts it
+        #[arg(long)]
+        started_by: Option<String>,
     },
 }
 
@@ -372,15 +497,6 @@ pub enum StorageAction {
         #[arg(long)]
         yes: bool,
     },
-}
-
-fn parse_advertise(value: &str) -> Result<String, String> {
-    match parse_storage_server(value)? {
-        StorageServer::Url(url) => Ok(url),
-        StorageServer::Auto | StorageServer::Off => {
-            Err(format!("expected a ws:// url, got '{value}'"))
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -460,7 +576,7 @@ fn normalize_tool_name(name: &str) -> Result<String> {
         bail!(
             "unknown tool '{}'. Valid tools: {}",
             name,
-            all_builtin_tool_names().join(", ")
+            BUILTIN_TOOLS.join(", ")
         );
     }
     Ok(result)
@@ -480,13 +596,18 @@ mod tests {
     #[test_case("Bash", "bash")]
     #[test_case("CodeExecution", "code_execution")]
     #[test_case("code_execution", "code_execution"; "snake_passthrough")]
+    #[test_case("task_spawn", "task_spawn"; "tool_not_named_after_its_plugin")]
+    #[test_case("TaskWait", "task_wait")]
+    #[test_case("plan_submit", "plan_submit"; "plan_submit")]
     fn normalize_tool_name_valid_inputs(input: &str, expected: &str) {
         assert_eq!(normalize_tool_name(input).unwrap(), expected);
     }
 
-    #[test]
-    fn normalize_tool_name_rejects_unknown() {
-        let result = normalize_tool_name("NonExistentTool");
+    #[test_case("NonExistentTool"; "no_such_tool")]
+    #[test_case("bars"; "plugin_without_a_tool")]
+    #[test_case("Task"; "plugin_whose_tools_have_other_names")]
+    fn normalize_tool_name_rejects_unknown(name: &str) {
+        let result = normalize_tool_name(name);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("unknown tool"));
     }
@@ -531,5 +652,97 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("{args:?} must be rejected"))
             .kind()
+    }
+
+    #[test_case(&["makima", "-c", SESSION_ID, "--prompt=hello", "--exit-on-done", "--storage-server=off"], &[] ; "those_of_the_tui")]
+    #[test_case(&["makima", "-l", "-m", "openai/gpt-5", "--yolo", "--disallowed-tools=bash,write"], &["--model", "--yolo", "--disallowed-tools"] ; "those_of_the_session")]
+    fn flags_that_a_running_session_does_not_hear_of(args: &[&str], expected: &[&str]) {
+        assert_eq!(Cli::parse_from(args).session_flags(), expected);
+    }
+
+    /// The daemon keeps them for a thread as they were on the command line, for every worker that the
+    /// thread will ever have. Where one does not parse any more, the thread does not start, which is
+    /// better than one that may do more than the user allowed. So a flag that gets another name keeps
+    /// this one too.
+    #[test_case("--trust" ; "of a folder that is trusted")]
+    #[test_case("--no-project" ; "of one whose settings do not count")]
+    fn flags_that_were_kept_for_a_thread_still_parse(of_the_folder: &str) {
+        let kept = [
+            "--no-commands",
+            "--no-plugins",
+            "--no-jit",
+            "--yolo",
+            "--automode",
+            of_the_folder,
+            "--allowed-tools=read",
+            "--allowed-tools=grep",
+            "--disallowed-tools=bash",
+            "--background-timeout=7",
+            "--system-prompt=-be brief",
+            "--append-system-prompt=-be brief",
+        ];
+        let args = ["makima"].iter().chain(&kept).chain(&["worker"]);
+        let worker = Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(worker.worker_args(), kept, "and they are still written so");
+    }
+
+    /// What a worker reads from its arguments is what the user told the TUI.
+    #[test]
+    fn worker_args_carry_the_flags_that_sessions_run_with() {
+        const PROMPT_TEXT: &str = "-be brief";
+        let cli = Cli::parse_from([
+            "makima",
+            "--no-commands",
+            "--no-plugins",
+            "--no-jit",
+            "--yolo",
+            "--automode",
+            "--trust",
+            "--allowed-tools=read,grep",
+            "--disallowed-tools=bash",
+            "--background-timeout=7",
+            &format!("--system-prompt={PROMPT_TEXT}"),
+            &format!("--append-system-prompt={PROMPT_TEXT}"),
+            "--storage-server=off",
+            "--model=openai/gpt-5",
+            "--exit-on-done",
+            "--prompt=hello",
+        ]);
+        let args = ["makima".to_owned()].into_iter().chain(cli.worker_args());
+        let worker = Cli::parse_from(args.chain(["worker".to_owned()]));
+
+        assert!(worker.no_commands && worker.no_plugins && worker.no_jit);
+        assert!(worker.yolo && worker.automode && worker.trust);
+        assert_eq!(worker.allowed_tools, ["read", "grep"]);
+        assert_eq!(worker.disallowed_tools, ["bash"]);
+        assert_eq!(worker.background_timeout, Some(7));
+        assert_eq!(worker.system_prompt.as_deref(), Some(PROMPT_TEXT));
+        assert_eq!(worker.append_system_prompt.as_deref(), Some(PROMPT_TEXT));
+        assert_eq!(worker.storage_server, Some(StorageServer::Off));
+        assert_eq!(worker.model, None, "the session has one");
+        assert_eq!(worker.prompt, None);
+        assert!(!worker.exit_on_done);
+    }
+
+    const BARE_URL: &str = "ws://10.0.0.1:7744";
+    const SLASH_URL: &str = "ws://10.0.0.1:7744/";
+    const OTHER_PATH_URL: &str = "ws://10.0.0.1:7744/v2/store";
+    const URL: &str = "ws://10.0.0.1:7744/v1/store";
+
+    #[test_case(&[] => Some(None); "absent")]
+    #[test_case(&["--storage-server", "auto"] => Some(Some(StorageServer::Auto)); "auto")]
+    #[test_case(&["--storage-server", "off"] => Some(Some(StorageServer::Off)); "off")]
+    #[test_case(&["--storage-server", URL] => Some(Some(StorageServer::Url(URL.to_owned()))); "ws_url")]
+    #[test_case(&["sessions", "--json", "--storage-server", "off"] => Some(Some(StorageServer::Off)); "global_after_subcommand")]
+    #[test_case(&["--storage-server", "wss://x/v1/store"] => None; "tls_url_is_invalid")]
+    #[test_case(&["--storage-server", "ws://"] => None; "bare_scheme_is_invalid")]
+    #[test_case(&["--storage-server", "on"] => None; "unknown_word_is_invalid")]
+    #[test_case(&["--storage-server", BARE_URL] => Some(Some(StorageServer::Url(URL.to_owned()))); "bare_host_gets_the_store_path")]
+    #[test_case(&["--storage-server", SLASH_URL] => Some(Some(StorageServer::Url(URL.to_owned()))); "root_path_gets_the_store_path")]
+    #[test_case(&["--storage-server", OTHER_PATH_URL] => None; "other_path_is_invalid")]
+    fn storage_server_flag_parses(args: &[&str]) -> Option<Option<StorageServer>> {
+        Cli::try_parse_from(std::iter::once("makima").chain(args.iter().copied()))
+            .ok()
+            .map(|cli| cli.storage_server)
     }
 }

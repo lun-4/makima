@@ -1,0 +1,19 @@
+[package]
+name = "ukai-core-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Runs ukai-core for the clients that are written in Rust"
+license.workspace = true
+
+[features]
+# As in makima-client.
+milestones = ["ukai-core/milestones"]
+
+[dependencies]
+getrandom = { workspace = true }
+thiserror = { workspace = true }
+ukai-core = { workspace = true }
+
+[dev-dependencies]
+ukai-core = { workspace = true, features = ["test-support"] }

@@ -14,6 +14,7 @@ pub mod model_policy;
 pub mod post;
 pub mod provider_tuning;
 pub mod selection;
+pub mod shell;
 pub mod title;
 
 pub use model_policy::{ModelPatternError, ModelPolicy};

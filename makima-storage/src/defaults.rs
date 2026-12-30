@@ -66,10 +66,7 @@ pub enum ConfirmError {
 
 /// A store that is busy or unreachable: the save stays pending and is retried.
 pub fn is_transient(error: &StorageError) -> bool {
-    matches!(
-        error,
-        StorageError::Store(StoreError::Busy | StoreError::Disconnected | StoreError::Timeout)
-    )
+    error.store().is_some_and(StoreError::is_passing)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

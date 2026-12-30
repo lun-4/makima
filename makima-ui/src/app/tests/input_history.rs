@@ -3,6 +3,8 @@ use test_case::test_case;
 
 use super::*;
 use crate::app::queue::CLOSED_AGENT_ERR;
+use makima_domain::id::MakimaId;
+use makima_lua::LuaPort;
 
 const OLDER: &str = "older\nprompt";
 const NEWER: &str = "newer\nprompt";
@@ -104,8 +106,8 @@ fn recall_behind_the_front_chat_depends_on_the_agent_that_asked(
     let child = app.selected_agent_id().unwrap();
     app.chats[0].agent_id.get_or_insert_with(AgentId::generate);
     let journal = app.journal().unwrap();
-    journal.set_draft(Some(child), Some(DRAFT.into()));
-    app.refresh_session_projection();
+    journal.set_draft(MakimaId::generate(), Some(child), Some(DRAFT.into()), None);
+    app.follow_saved();
     app.active_chat = 0;
     app.sync_focused_queue();
     for c in "/he".chars() {
@@ -122,9 +124,12 @@ fn recall_behind_the_front_chat_depends_on_the_agent_that_asked(
     app.run_builtin(BuiltinAction::NextChat);
     let shown = app.input_box.buffer.value();
     app.persist_input();
-    app.refresh_session_projection();
-    let saved = app.session_projection();
-    assert_eq!(saved.draft(Some(child)), Some(DRAFT));
+    app.follow_saved();
+    let saved = app.typed_journal();
+    assert_eq!(
+        saved.draft(Some(child)).map(|draft| draft.text()),
+        Some(DRAFT)
+    );
     Ok(shown)
 }
 
@@ -132,7 +137,8 @@ fn recall_behind_the_front_chat_depends_on_the_agent_that_asked(
 fn recall_needs_the_stored_history_to_have_loaded() {
     let mut app = test_app();
     let (loaded, stored) = flume::bounded(1);
-    app.input_box.load_history(stored);
+    app.input_box
+        .connect(LuaPort::disconnected_for_test(), stored);
     let refused = app.recall_prompt(None, ID, &listed(OLDER)).err();
     assert_eq!(refused, Some(HISTORY_LOADING_ERR));
 

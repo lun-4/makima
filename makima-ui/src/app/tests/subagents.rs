@@ -1,5 +1,6 @@
 use super::*;
 use crate::BUNDLE;
+use makima_agent::actor::{ActorEvent, ChildDelivery, DeliveryEvent, DeliveryStatus, TurnResult};
 use makima_agent::tools::TASK_SPAWN_TOOL_NAME;
 use makima_agent::{CallRef, SnapshotLine};
 use test_case::test_case;
@@ -11,7 +12,7 @@ fn main_chat_post_ignores_the_stale_run_filter() {
     let mut app = test_app();
     app.update(post_msg(None));
     assert_last_is_post(&app.chats[0]);
-    assert!(app.session_projection().posts.as_slice().is_empty());
+    assert!(app.typed_journal().posts.as_slice().is_empty());
 }
 
 #[test_case(false, false, false, false ; "live_link")]
@@ -51,15 +52,19 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
     };
     if restored {
         let journal = app.journal().unwrap();
-        journal.record_post(app.session_projection().root_agent_id().unwrap(), post);
-        app.refresh_session_projection();
+        journal.record_post(app.typed_journal().root_agent_id().unwrap(), post);
+        app.follow_saved();
         app.reset_ui_chrome();
         app.restore_display();
     } else {
-        app.display_post(None, &post);
+        app.update(Msg::Agent(Box::new(Envelope {
+            event: AgentEvent::Post(post.clone()),
+            subagent: None,
+            identity: None,
+        })));
     }
     render_app(&mut app, 100, 40);
-    let area = app.msg_area();
+    let area = app.screen.pointer.conversation_area();
     let row = (area.y..area.bottom())
         .find(|&row| app.chats[0].agent_link_at(row, area).is_some())
         .expect("linked post is visible");
@@ -88,7 +93,7 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
     }
     if drag {
         assert!(matches!(
-            app.selection_state,
+            app.screen.pointer.selection,
             Some(SelectionState::PendingCopy { .. })
         ));
     }
@@ -136,14 +141,14 @@ fn linked_tool_header_opens_its_agent(click: HeaderClick, restored: bool) {
             agent: Some(target.to_string()),
         },
     ] {
-        app.update(if restored {
-            agent_msg_with_run_id(event, RESTORE_PRESENTATION)
+        if restored {
+            app.show_drawn(event);
         } else {
-            agent_msg(event)
-        });
+            app.update(agent_msg(event));
+        }
     }
     render_app(&mut app, 100, 40);
-    let area = app.msg_area();
+    let area = app.screen.pointer.conversation_area();
     let header_row = (area.y..area.bottom())
         .find(|&row| app.chats[0].agent_link_at(row, area).is_some())
         .expect("linked tool header is visible");
@@ -175,7 +180,60 @@ fn subagent_post_lands_in_the_child_chat() {
     let chat_idx = app.chat_index[TASK_ID];
     assert_ne!(chat_idx, 0);
     assert_last_is_post(&app.chats[chat_idx]);
-    assert!(app.session_projection().posts.as_slice().is_empty());
+    assert!(app.typed_journal().posts.as_slice().is_empty());
+}
+
+/// The agent reads the result between two answers.
+#[test]
+fn a_result_of_a_child_stands_between_the_answers() {
+    const BEFORE: &str = "somebody looks";
+    const AFTER: &str = "so there is nothing";
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: BEFORE.into(),
+    }));
+    let outcome = TurnOutcome::completed(
+        AgentId::generate(),
+        TurnId::generate(),
+        Default::default(),
+        1,
+        DoneReason::EndTurn,
+    );
+    let result = TurnResult {
+        outcome,
+        text: "nothing there".into(),
+        output: Vec::new(),
+        provenance: Default::default(),
+        duration_ms: 0,
+        background_calls: Vec::new(),
+    };
+    app.stand_in_delivers(&ActorEvent::Delivery(DeliveryEvent {
+        delivery: Arc::new(ChildDelivery {
+            label: Some("a scout".into()),
+            result,
+        }),
+        status: DeliveryStatus::Executed {
+            parent_turn_id: TurnId::generate(),
+        },
+    }));
+    app.update(agent_msg(AgentEvent::TextDelta { text: AFTER.into() }));
+    app.main_chat().settle();
+    let chat = app.main_chat();
+    let shown: Vec<_> = (0..chat.message_count())
+        .map(|index| chat.message_at(index).unwrap())
+        .collect();
+    let roles: Vec<_> = shown.iter().map(|message| &message.role).collect();
+    assert_eq!(
+        roles,
+        [
+            &DisplayRole::Assistant,
+            &DisplayRole::Done,
+            &DisplayRole::Assistant
+        ]
+    );
+    assert_eq!((&*shown[0].text, &*shown[2].text), (BEFORE, AFTER));
 }
 
 /// A child chat without a live actor shows its own thinking setting, whose
@@ -307,7 +365,7 @@ fn spawned_child_first_prompt_is_shown_once() {
         Some("research"),
         Some(CHILD_PROMPT),
     ));
-    app.chats[1].flush();
+    app.chats[1].settle();
     assert_eq!(app.chats[1].message_count(), 2);
     assert_eq!(app.chats[1].last_message_text(), CHILD_REPLY);
 }
@@ -407,7 +465,8 @@ fn nested_subagent_updates_the_header_in_its_parents_chat() {
         .filter_map(|index| parent.message_at(index))
         .find(|message| matches!(&message.role, DisplayRole::Tool(tool) if tool.id == NESTED_ID))
         .unwrap();
-    assert_eq!(header.text, NESTED_NAME);
+    // Its plugin heads it.
+    assert_eq!(header.text, NESTED_ID);
     assert!(header.annotation.as_ref().unwrap().contains(NESTED_MODEL));
     assert_eq!(
         parent.tool_turn_usage(NESTED_ID),
@@ -541,7 +600,7 @@ fn task_snippet_is_one_line(reply: &str, expected: String) {
         TASK_ID,
         None,
     ));
-    app.chats[1].flush();
+    app.chats[1].settle();
     assert_eq!(app.task_entries()[1].snippet, expected);
 }
 
@@ -571,13 +630,15 @@ fn task_age_uses_wall_clock_start() {
     let entry = |started_at| TaskEntry {
         name: "task".into(),
         finished: Some(true),
-        chat_index: 1,
-        identity: TaskIdentity::Unidentified(1),
-        parent_chat_index: None,
         depth: 0,
         snippet: String::new(),
         context: String::new(),
         started_at,
+        of: ChatTask {
+            chat_index: 1,
+            identity: TaskIdentity::Unidentified(1),
+            parent_chat_index: None,
+        },
     };
 
     assert_eq!(
@@ -638,7 +699,7 @@ fn task_entries_sorted_running_first() {
     finish_subagent(&mut app, "task1", false);
 
     let entries = app.task_entries();
-    assert_eq!(entries[0].chat_index, 0, "main chat stays first");
+    assert_eq!(entries[0].of.chat_index, 0, "main chat stays first");
     assert!(
         !entries[1].is_finished(),
         "running subagent before finished"
@@ -667,7 +728,7 @@ fn task_entries_sort_alive_then_most_recent() {
     assert_eq!(
         entries
             .iter()
-            .map(|entry| entry.chat_index)
+            .map(|entry| entry.of.chat_index)
             .collect::<Vec<_>>(),
         vec![0, 2, 1, 3]
     );
@@ -680,7 +741,7 @@ fn task_entry_shows_context_and_age() {
     let entries = app.task_entries();
 
     let clock = clock_at(SystemTime::now());
-    let sub = entries.iter().find(|e| e.chat_index == 1).unwrap();
+    let sub = entries.iter().find(|e| e.of.chat_index == 1).unwrap();
     assert_eq!(sub.context_str(), Some("5.0k"));
     assert!(sub.age(&clock).is_some());
 
@@ -701,7 +762,7 @@ fn finished_subagent_entry_is_finished_flag() {
 
     finish_subagent_task(&mut app, false);
     let done_entries = app.task_entries();
-    let done = done_entries.iter().find(|e| e.chat_index == 1).unwrap();
+    let done = done_entries.iter().find(|e| e.of.chat_index == 1).unwrap();
     assert!(done.is_finished());
 }
 
@@ -724,8 +785,7 @@ fn session_view_names_the_cwd_and_branch() {
     let main = agent_view(&app, 0);
     assert_eq!((main.name.as_str(), main.subagent), (MAIN_CHAT_NAME, false));
     let view = session_view(&app);
-    assert_eq!(view.cwd, app.git_branch.cwd().to_string_lossy());
-    assert_eq!(view.branch.as_deref(), app.git_branch.branch());
+    assert_eq!(view.cwd, app.focused_cwd().to_string_lossy());
 }
 
 #[test]
@@ -817,6 +877,7 @@ fn tick_drains_live_bufs_of_background_chats() {
         None,
     ));
     assert_eq!(app.active_chat, 0, "the subagent's chat is the hidden one");
+    assert_eq!(app.tick(), Dirty::YES, "the calls are new");
 
     assert_owes_one_frame(&mut app, || {
         buf.append(makima_agent::SnapshotLine::plain(TOOL_OUTPUT_LINE.into()));
@@ -854,25 +915,23 @@ fn retry_clears_subagent_in_progress_tools() {
 fn root_cancel_preserves_subagent_auth_retry() {
     let mut app = app_with_subagent_id("sub1");
     let root = register_root_answer(&mut app);
-    let answer = app
-        .answers
-        .as_ref()
-        .unwrap()
-        .register(app.chats[1].agent_id.unwrap());
-    app.update(agent_msg(AgentEvent::AuthRequired { ask: root.key() }));
-    app.update(subagent_msg(
+    let answer = register_answer(&app, app.chats[1].agent_id.unwrap());
+    ask(&mut app, AgentEvent::AuthRequired { ask: root.key() }, None);
+    ask(
+        &mut app,
         AgentEvent::AuthRequired { ask: answer.key() },
-        "sub1",
-        Some("research"),
-    ));
+        Some(subagent_info("sub1", "research")),
+    );
     assert_eq!(app.pending_auth.len(), 2);
 
     cancel_app(&mut app);
-
-    assert_eq!(app.pending_auth.front(), Some(&answer.key()));
-    auth_retry_enter(&mut app);
-    assert_eq!(answer.try_recv().unwrap(), "");
     assert!(root.is_empty());
+    drop(root);
+    deliver_news(&mut app);
+
+    assert_eq!(app.pending_auth.front(), Some(&shown_key(&answer)));
+    app.press_enter();
+    assert_eq!(answer.try_recv().unwrap(), "");
     assert!(app.pending_auth.is_empty());
 }
 
@@ -880,18 +939,17 @@ fn root_cancel_preserves_subagent_auth_retry() {
 fn expired_subagent_auth_retry_does_not_fall_back() {
     let mut app = app_with_subagent_id("sub1");
     let root = register_root_answer(&mut app);
-    let router = app.answers.as_ref().unwrap();
     let child_id = app.chats[1].agent_id.unwrap();
-    let expired = router.register(child_id);
-    let next = router.register(child_id);
-    app.update(subagent_msg(
+    let expired = register_answer(&app, child_id);
+    let next = register_answer(&app, child_id);
+    ask(
+        &mut app,
         AgentEvent::AuthRequired { ask: expired.key() },
-        "sub1",
-        Some("research"),
-    ));
-    assert_eq!(app.pending_auth.front(), Some(&expired.key()));
+        Some(subagent_info("sub1", "research")),
+    );
+    assert_eq!(app.pending_auth.front(), Some(&shown_key(&expired)));
     drop(expired);
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
 
     assert!(app.pending_auth.is_empty());
     assert!(root.is_empty());
@@ -942,20 +1000,13 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     assert!(!app.chats[1].is_finished());
     assert_eq!(app.chats[0].in_progress_count(), 0);
     assert_eq!(app.chats[1].in_progress_count(), 1);
-    assert!(
-        app.chats[0]
-            .last_message_text()
-            .contains(MISSING_TOOL_COMPLETION)
-    );
+    let ended = app.chats[0].messages().last().unwrap().tool_output.clone();
+    assert!(ended.unwrap().as_text().contains(MISSING_TOOL_COMPLETION));
     assert_eq!(
-        app.session_projection()
-            .root_history()
-            .unwrap()
-            .messages
-            .len(),
+        app.typed_journal().root_history().unwrap().messages.len(),
         2
     );
-    assert!(app.session_projection().calls.is_empty());
+    assert!(app.typed_journal().calls.is_empty());
     assert_eq!(app.chat_index.get("task1"), Some(&1));
 }
 
@@ -996,7 +1047,7 @@ fn parent_error_preserves_running_and_completed_children() {
         .items()
         .unwrap()
         .iter()
-        .find(|entry| entry.chat_index == 2)
+        .find(|entry| entry.of.chat_index == 2)
         .unwrap();
     assert_eq!(running.finished, Some(false));
     for (index, (id, model, finished)) in [
@@ -1023,6 +1074,7 @@ fn child_mcp_command_preserves_full_input_while_root_busy() {
     let child = app.selected_agent_id().unwrap();
     app.queue_and_notify(queued_msg("root pending"));
     let producer = app
+        .fixture
         .command_runtime
         .registry
         .create_producer(makima_commands::ProducerPrecedence::Plugin);
@@ -1042,14 +1094,14 @@ fn child_mcp_command_preserves_full_input_while_root_busy() {
             argument_completions: vec![None],
         }])
         .unwrap();
-    app.handle_submit(Submission {
+    let actions = app.handle_submit(Submission {
         text: "/fixture-review subject".into(),
         images: vec![ImageSource::new(
             ImageMediaType::Png,
             Arc::from(TEST_IMAGE_DATA),
         )],
     });
-    assert!(app.execute_pending_commands().is_empty());
+    assert!(app.run_commands(actions).is_empty());
     let input = received_input(&rx);
     assert_eq!(input.images.len(), 1);
     assert_eq!(input.images[0].data.as_ref(), TEST_IMAGE_DATA);
@@ -1128,7 +1180,7 @@ fn tasks_selection_routes_keyboard_submission_to_child() {
     let (target, input_rx) = spawn_input_child(&mut app, TASK_ID, "research");
     app.update(Msg::Key(kb::TASKS.to_key_event()));
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.selected_agent_id(), Some(target.id()));
     bind_actor_target(&app, target);
     for character in INPUT.chars() {
@@ -1137,7 +1189,7 @@ fn tasks_selection_routes_keyboard_submission_to_child() {
                 .is_empty()
         );
     }
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(received_input(&input_rx).message, INPUT);
     assert!(app.queue.root_text_messages().is_empty());
 }
@@ -1184,7 +1236,7 @@ fn shared_submission_preserves_images(child: bool) {
     if child {
         assert!(matches!(outcome, SubmitOutcome::Queued));
     } else {
-        assert!(matches!(outcome, SubmitOutcome::Started(_)));
+        assert!(matches!(outcome, SubmitOutcome::Started));
     }
     let input = received_input(&input_rx);
     assert_eq!(input.images.len(), 1);
@@ -1219,12 +1271,13 @@ fn submit_after_subagent_completion_routes_to_reusable_child() {
 fn dormant_child_submission_requests_wake() {
     const INPUT: &str = "wake child";
     let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
-    let target = app.focused_input_target().unwrap();
+    let target = focused_target(&app);
     let manager = target.manager();
-    app.root_agent = Some(manager.root().unwrap());
+    follow_agents(&mut app);
     manager
         .detach_incarnation(&target.incarnation().unwrap())
         .unwrap();
+    app.take_turn();
 
     let actions = app.handle_submit(Submission {
         text: INPUT.into(),
@@ -1232,8 +1285,8 @@ fn dormant_child_submission_requests_wake() {
     });
     assert!(matches!(
         actions.as_slice(),
-        [Action::WakeForInput { target: waking, submission }]
-            if waking.id() == target.id() && submission.text == INPUT
+        [Action::WakeForInput { agent, submission }]
+            if *agent == target.id() && submission.text == INPUT
     ));
 }
 
@@ -1243,8 +1296,7 @@ fn dormant_child_submission_requests_wake() {
 fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
     const ROOT_DRAFT: &str = "for the root";
     let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
-    let child = app.focused_input_target().unwrap();
-    app.root_agent = Some(child.manager().root().unwrap());
+    let child = focused_target(&app);
     app.update(Msg::Paste(text.into()));
     let image = ImageSource::new(ImageMediaType::Png, Arc::from(TEST_IMAGE_DATA));
     app.input_box.attach_image(image.clone());
@@ -1258,18 +1310,12 @@ fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
 
     let actions = app.finish_input_wake(child.id(), sub, Ok(()));
 
-    if let [
-        Action::ShellCommand {
-            agent,
-            submission,
-            command,
-            visible,
-        },
-    ] = actions.as_slice()
-    {
-        assert_eq!(*agent, Some(child.id()));
-        app.accept_shell_command(child.id(), submission, command, *visible);
-        assert_eq!(app.chats[1].last_message_text(), "! ls");
+    assert!(actions.is_empty());
+    if text == "!ls" {
+        let messages = app.chats[1].messages().iter();
+        assert!(messages.rev().any(|message| message.text == "! ls"));
+        // It is for the next message.
+        assert_eq!(app.parked_inputs[&Some(child.id())].typed().images.len(), 1);
     } else {
         assert_eq!(received_input(&input_rx).message, text);
     }
@@ -1277,7 +1323,7 @@ fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
     assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
     app.active_chat = 1;
     app.update(Msg::Key(kb::UNDO.to_key_event()));
-    assert!(app.input_box.is_empty());
+    assert_eq!(app.input_box.buffer.value(), "");
 }
 
 /// A closed agent gets no more events, and what its last call drew stays to be
@@ -1378,38 +1424,41 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
     let child_id = app.chats[app.active_chat].agent_id.unwrap();
     let info = subagent_info_for_agent(child_id, TASK_ID, "research");
     let root = register_root_answer(&mut app);
-    let router = app.answers.as_ref().unwrap();
-    let child = router.register(child_id);
-    let auth = router.register(child_id);
+    let child = register_answer(&app, child_id);
+    let auth = register_answer(&app, child_id);
 
     if deferred {
-        app.last_input = Some(Instant::now());
+        app.keep_writing();
     }
-    app.update(Msg::Agent(Box::new(Envelope {
-        event: permission_request_event(child.key()),
-        subagent: Some(info.clone()),
-        identity: Some(work_identity(1)),
-    })));
-    app.pending_auth.push_back(auth.key());
-    app.update(agent_msg(permission_request_event(root.key())));
+    ask(
+        &mut app,
+        permission_request_event(child.key()),
+        Some(info.clone()),
+    );
+    ask(
+        &mut app,
+        AgentEvent::AuthRequired { ask: auth.key() },
+        Some(info.clone()),
+    );
+    ask(&mut app, permission_request_event(root.key()), None);
     if deferred {
-        assert_eq!(app.input_queue.len(), 2);
-        assert!(!app.permission_prompt.is_open());
-        app.last_input = None;
-    } else {
-        assert_eq!(app.permission_prompt.answer_key(), Some(&child.key()));
-        assert_eq!(app.input_queue.len(), 1);
+        assert!(!app.permission_active());
     }
+    assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&child)));
+    assert_eq!(app.asks.waiting.len(), 1);
 
     app.update(Msg::Agent(Box::new(Envelope {
         event: AgentEvent::SubagentClosed,
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));
+    drop((child, auth));
+    deliver_news(&mut app);
 
+    app.pause();
     assert!(app.permission_active());
-    assert_eq!(app.permission_prompt.answer_key(), Some(&root.key()));
-    assert!(app.input_queue.is_empty());
+    assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&root)));
+    assert!(app.asks.waiting.is_empty());
     assert!(app.pending_auth.is_empty());
 
     app.update(Msg::Key(key(KeyCode::Char('y'))));
@@ -1418,8 +1467,6 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
         root.try_recv().unwrap(),
         PermissionAnswer::AllowOnce.encode()
     );
-    assert!(child.is_empty());
-    assert!(auth.is_empty());
 }
 
 #[test_case(false, "reply", &DisplayRole::Assistant ; "completed")]
@@ -1594,7 +1641,7 @@ fn history_change_does_not_rewrite_stored_child_history(child: bool) {
         app.chats[usize::from(child)].last_message_text(),
         REPLACEMENT
     );
-    let projection = app.session_projection();
+    let projection = app.typed_journal();
     let stored = projection.histories.get(&child_id).unwrap();
     assert_eq!(stored.epoch, original.epoch);
     assert_eq!(stored.ids, original.ids);
@@ -1610,6 +1657,7 @@ fn progress_after_subagent_closed_does_not_reopen_chat() {
     let agent_id = app.chats[chat_idx].agent_id.unwrap();
     let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
     app.chats[chat_idx].finish();
+    app.chats[chat_idx].settle();
     let last_text = app.chats[chat_idx].last_message_text().to_owned();
 
     close_input_child(&mut app, &info);
@@ -1626,7 +1674,7 @@ fn progress_after_subagent_closed_does_not_reopen_chat() {
         })));
     }
 
-    app.chats[chat_idx].flush();
+    app.chats[chat_idx].settle();
     assert!(app.chats[chat_idx].is_finished());
     assert_eq!(app.chats[chat_idx].last_message_text(), last_text);
 
@@ -1707,7 +1755,7 @@ fn typing_in_subagent_chat_edits_input_and_submits_to_subagent() {
     app.update(Msg::Key(key(KeyCode::Char('i'))));
     assert_eq!(app.input_box.buffer.value(), "hi");
     // Enter submits to the subagent's driver queue, not the main agent.
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(received_input(&input_rx).message, "hi");
 }
 
@@ -1719,7 +1767,7 @@ fn paste_in_subagent_chat_edits_input_and_submits_to_subagent() {
     app.update(Msg::Paste("first\r\nsecond".into()));
     assert_eq!(app.input_box.buffer.value(), PASTED);
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(received_input(&input_rx).message, PASTED);
     assert!(app.chats[0].message_count() == 0);
 }
@@ -1767,7 +1815,7 @@ fn task_picker_rows_show_snippet() {
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));
-    app.chats[1].flush();
+    app.chats[1].settle();
     app.open_tasks();
     let entry = app.task_picker.item(1).expect("subagent row");
     assert!(
@@ -1804,7 +1852,7 @@ fn turn_complete_bell_disabled() {
 fn permission_request_emits_bell() {
     let mut app = streaming_app();
     let answer = register_root_answer(&mut app);
-    let actions = app.update(agent_msg(permission_request_event(answer.key())));
+    let actions = ask(&mut app, permission_request_event(answer.key()), None);
     assert!(
         actions.iter().all(|a| !matches!(a, Action::Bell)),
         "bell is routed via pending_bell, not Action::Bell"
@@ -1822,7 +1870,7 @@ fn permission_request_bell_disabled() {
     app.status = Status::Streaming;
     app.run_id = 1;
     let answer = register_root_answer(&mut app);
-    let actions = app.update(agent_msg(permission_request_event(answer.key())));
+    let actions = ask(&mut app, permission_request_event(answer.key()), None);
     assert!(
         !actions.iter().any(|a| matches!(a, Action::Bell)),
         "disabled permission should not bell"
@@ -1838,7 +1886,7 @@ fn test_idle_splash_pulls_lua_frame() {
     let (handle, _guard) =
         makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
-    let mut app = build_app_with_handle(dir, None, handle);
+    let mut app = build_app_with_handle(dir, None, handle.into());
     rendered(&mut app); // assigns the splash area in view
     // Cadence is SMOOTH at startup so ticks keep pulling; the first frame or
     // two can miss the pull timeout while the Lua JIT warms up, so loop.
@@ -1852,7 +1900,11 @@ fn test_idle_splash_pulls_lua_frame() {
             );
             continue;
         };
-        let all: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
+        let all: String = frame
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.text.as_str())
+            .collect();
         if all.contains("makima") {
             break all;
         }

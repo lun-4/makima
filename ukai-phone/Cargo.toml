@@ -1,0 +1,38 @@
+[package]
+name = "ukai-phone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Runs the core of ukai for a phone app, without its screens"
+license.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[features]
+# The program that writes the Kotlin side.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["bindgen"]
+
+[dependencies]
+async-lock = { workspace = true }
+flume = { workspace = true }
+futures-lite = { workspace = true }
+serde_json = { workspace = true }
+smol = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+ukai-core-host = { workspace = true }
+ukai-net = { workspace = true }
+uniffi = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+makima-domain = { workspace = true }
+makima-protocol = { workspace = true }

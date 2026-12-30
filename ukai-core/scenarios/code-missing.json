@@ -1,0 +1,9 @@
+{
+  "about": "a text without a code says so",
+  "behaviour": ["enrol-1", "enrol-2"],
+  "over": "net",
+  "steps": [
+    {"user": "read_code", "text": "hello"},
+    {"see": {"code": {"ok": false, "problem": {"has": "not a code"}}}}
+  ]
+}

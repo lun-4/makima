@@ -1,0 +1,21 @@
+[package]
+name = "ukai-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Runs typed Luau plugins on the Cordis runtime for ukai"
+license.workspace = true
+
+[dependencies]
+cordis-runtime = { workspace = true }
+flume = { workspace = true }
+futures = { workspace = true }
+luau-host = { workspace = true }
+mlua = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+luau-check = { workspace = true }
+smol = { workspace = true }
+test-case = { workspace = true }

@@ -13,14 +13,20 @@ env:
   # Backtraces keep file:line; full debug info only slows the link and grows the cache.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
-# Only push runs save rust-cache. Their pull_request twins would store a second
+# Only push runs save rust-cache. The pull requests of forks would store a second
 # copy of every cache and push the repo past its 10 GB cache budget.
 jobs:
+  # A push to a branch of this repository runs everything already, so its pull
+  # request does not once more. A fork has no push run here.
   changes:
     name: Detect changes
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      android: ${{ steps.filter.outputs.android }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -32,13 +38,36 @@ jobs:
               - "Cargo.lock"
               - "src/**"
               - "tests/**"
-              - "makima-*/Cargo.toml"
-              - "makima-*/build.rs"
-              - "makima-*/src/**"
-              - "makima-*/benches/**"
-              - "makima-*/tests/**"
+              - "makima-*/**"
+              - "ukai-*/**"
+              - "cordis-*/**"
+              - "luau-*/**"
+              - "patches/**"
               - "plugins/**"
+              - "site/docs/content/**"
+              - ".config/nextest.toml"
+              - ".cargo/**"
+              - "clippy.toml"
+              - ".stylua.toml"
               - "justfile"
+              - "scripts/plain-tree.sh"
+              - ".github/workflows/rust.yml"
+              - ".github/workflows/web.yml"
+            android:
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "patches/**"
+              - "justfile"
+              - "android/**"
+              - "makima-client/**"
+              - "makima-domain/**"
+              - "makima-json/**"
+              - "makima-protocol/**"
+              - "ukai-core/**"
+              - "ukai-core-host/**"
+              - "ukai-net/**"
+              - "ukai-phone/**"
+              - "ukai-protocol/**"
               - ".github/workflows/rust.yml"
 
   fmt:
@@ -79,11 +108,12 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - uses: taiki-e/install-action@v2
         with:
-          tool: just
+          tool: just,cargo-nextest
       - run: just lint
 
-  test:
-    name: Test + Build
+  # Without the page, node or a browser. What only plain makima needs has to pass here.
+  plain:
+    name: makima without ukai
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -96,10 +126,87 @@ jobs:
         with:
           tool: just,cargo-nextest
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
+      - run: just plain
+        env:
+          NEXTEST_TEST_THREADS: 16
+
+  web:
+    name: Web client
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/web.yml
+
+  test:
+    name: Test + Build
+    needs: [changes, web]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+      - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # The tests of the web client use the runner's own Chrome. Many tests start daemons and
+      # workers. The 64 at once of .config/nextest.toml starve each other on the 4 cores here
+      # until their hang guards fire.
       - run: just test
+        env:
+          NEXTEST_TEST_THREADS: 16
+      - run: just test-socket
+        env:
+          NEXTEST_TEST_THREADS: 16
       # These live here to reuse the warm target dir instead of building the graph again.
       - run: just gen-docs-check
       - run: just build
+
+  # Tests and APKs, without a device. `just test` runs ukai-phone against real daemons.
+  android:
+    name: Android app
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_PACKAGES: platforms;android-35 build-tools;35.0.0
+      GRADLE_VERSION: 8.10.2
+      NDK_VERSION: 30.0.16248370
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: ${{ github.event_name != 'push' }}
+      - name: Install the SDK, the NDK and the Rust targets
+        run: |
+          read -ra packages <<< "$ANDROID_PACKAGES ndk;$NDK_VERSION"
+          sdkmanager=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
+          yes | "$sdkmanager" --licenses > /dev/null
+          .github/scripts/retry.sh "$sdkmanager" "${packages[@]}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          .github/scripts/retry.sh rustup target add aarch64-linux-android x86_64-linux-android
+      # rust-cache keeps only parts of what Gradle left in target/, and Gradle fails on those.
+      - run: rm -rf target/android
+      - run: just android
 
   machete:
     name: Unused deps
@@ -115,11 +222,17 @@ jobs:
 
   windows:
     name: Lint + Session and Offload Tests + Build (Windows)
-    needs: changes
+    needs: [changes, web]
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
+    env:
+      UKAI_WEB_DIST: ${{ github.workspace }}/ukai-web/dist
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
@@ -151,7 +264,7 @@ jobs:
             Remove-Item -LiteralPath $root -Recurse -Force
           }
       # One build for every test binary; the subset lives in .config/nextest.toml.
-      - run: cargo nextest run --profile ci-windows -p makima-agent -p makima-storage -p makima-lua -p makima-ui --lib --test integration
+      - run: cargo nextest run --profile ci-windows -p makima-agent -p makima-storage -p makima-lua -p makima-ui -p ukai-transfer --lib --test integration
       - run: just lint
       - run: just build
 
@@ -193,8 +306,12 @@ jobs:
 
   ci-pass:
     name: CI
-    if: always()
-    needs: [fmt, fmt-lua, lint, test, machete, windows, macos]
+    # Without the condition of `changes` it would be green where nothing ran.
+    if: >-
+      always() && (
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository)
+    needs: [fmt, fmt-lua, lint, plain, web, test, android, machete, windows, macos]
     runs-on: ubuntu-latest
     steps:
       # A cancelled macOS job means GitHub found no runner, not that a test failed.
@@ -203,7 +320,10 @@ jobs:
           needs.fmt.result == 'cancelled' ||
           needs.fmt-lua.result == 'cancelled' ||
           needs.lint.result == 'cancelled' ||
+          needs.plain.result == 'cancelled' ||
+          needs.web.result == 'cancelled' ||
           needs.test.result == 'cancelled' ||
+          needs.android.result == 'cancelled' ||
           needs.machete.result == 'cancelled' ||
           needs.windows.result == 'cancelled'
         run: exit 1

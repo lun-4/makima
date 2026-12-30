@@ -9,10 +9,9 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 
 use makima_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
-use makima_agent::session::AnswerKey;
-#[cfg(test)]
-use makima_agent::{AgentId, session::AnswerRouter};
 use makima_config::ToolKey;
+use makima_domain::id::{AgentId, MakimaId};
+use makima_lua::AnswerKey;
 
 use crate::click::{ClickTarget, HitTarget};
 use crate::components::Overlay;
@@ -87,7 +86,7 @@ const CONFIRM_DENY_ALL_HINTS: &[(&str, &str)] = &[
 const DENY_GUIDANCE_HINTS: &[(&str, &str)] = &[("Enter", "Deny"), ("Esc", "Cancel")];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum PromptState {
+pub enum PromptState {
     #[default]
     Normal,
     ConfirmAllowAlwaysLocal,
@@ -140,7 +139,7 @@ fn confirm_row(hints: &[(&'static str, &'static str)], action: HintAction) -> Ve
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct GuidanceHit {
+pub struct GuidanceHit {
     rect: Rect,
 }
 
@@ -177,9 +176,9 @@ impl Overlay for PermissionPrompt {
 }
 
 /// The agent behind a prompt whose chat is not on screen.
-pub(crate) struct Asker {
-    pub(crate) name: String,
-    pub(crate) named_by_model: bool,
+pub struct Asker {
+    pub name: String,
+    pub named_by_model: bool,
 }
 
 impl Asker {
@@ -211,8 +210,22 @@ impl PermissionPrompt {
 
     #[cfg(test)]
     pub fn open(&mut self, tool: ToolKey, scopes: Vec<String>) {
-        let pending = AnswerRouter::default().register(AgentId::generate());
-        self.open_request(pending.key(), tool, scopes);
+        let ask = AnswerKey {
+            agent_id: AgentId::generate(),
+            ask_id: MakimaId::generate(),
+        };
+        self.open_request(ask, tool, scopes);
+    }
+
+    /// For a client that knows the ask by a name of its own.
+    pub fn of_ask(tool: ToolKey, scopes: Vec<String>) -> Self {
+        let ask = AnswerKey {
+            agent_id: AgentId::generate(),
+            ask_id: MakimaId::generate(),
+        };
+        let mut prompt = Self::Closed;
+        prompt.open_request(ask, tool, scopes);
+        prompt
     }
 
     pub(crate) fn open_request(&mut self, ask: AnswerKey, tool: ToolKey, scopes: Vec<String>) {
@@ -242,15 +255,15 @@ impl PermissionPrompt {
         }
     }
 
-    pub(crate) fn answer_key(&self) -> Option<&AnswerKey> {
+    pub(crate) fn answer_key(&self) -> Option<AnswerKey> {
         match self {
-            Self::Open { ask, .. } => Some(ask),
+            Self::Open { ask, .. } => Some(*ask),
             Self::Closed => None,
         }
     }
 
     /// Scrolls the request {delta} rows up; the next frame stops at its ends.
-    pub(crate) fn scroll(&mut self, delta: i32) {
+    pub fn scroll(&mut self, delta: i32) {
         if let Self::Open { scroll, .. } = self {
             *scroll = scroll.saturating_add_signed(delta.saturating_neg());
         }
@@ -486,12 +499,7 @@ impl PermissionPrompt {
         }
     }
 
-    pub(crate) fn view(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        asker: Option<&Asker>,
-    ) -> Vec<HitTarget> {
+    pub fn view(&mut self, frame: &mut Frame, area: Rect, asker: Option<&Asker>) -> Vec<HitTarget> {
         if !self.is_open() {
             return Vec::new();
         }
@@ -643,7 +651,7 @@ impl PermissionPrompt {
         buffer.set_cursor_byte_offset(index);
     }
 
-    pub(crate) fn height(&self, width: u16, asker: Option<&Asker>) -> u16 {
+    pub fn height(&self, width: u16, asker: Option<&Asker>) -> u16 {
         let inner_width = width.saturating_sub(2);
         let body_rows = total_rows(&self.body_lines(inner_width, asker), inner_width);
         let hints = place_hints(&self.hint_rows(), inner_width);

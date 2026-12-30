@@ -1,56 +1,34 @@
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner, Surface};
-use crate::components::Overlay;
 use crate::components::bar::{self, BarRows};
+use crate::components::front::{Front, PAUSE_TO_ANSWER};
 use crate::components::input::Placeholder;
 use crate::components::keybindings::key;
+use crate::components::pointer::OnScreen;
 use crate::components::queue_panel;
-use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, carve};
-use crate::components::toasts::{self, PlacedToast};
-use crate::selection::{self, SelectableZone, SelectionZone, ZoneRegistry};
+use crate::components::session_layout::{Bottom, SessionLayout, Wanted};
+use crate::components::session_screen::{AskOnScreen, SessionScreen};
+use crate::components::toasts;
+use crate::selection;
 use crate::theme;
-use makima_lua::{BarEntry, BarRow, Split};
+use makima_lua::Split;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+use ratatui::widgets::{Block, Paragraph, Widget};
 
-use super::{App, Mode, mouse::MIDDLE_SCROLL_ANCHOR};
+use super::{App, Mode};
 
 #[cfg(test)]
 mod test_support;
 
+const PUT_OFF: &str = " Undefer pending model input)";
 pub(super) const QUESTION_WAITS: &str = "A question is waiting: close the window to answer it";
-
-struct ViewLayout {
-    msg_area: Rect,
-    bottom_area: Rect,
-    defer_hint_area: Rect,
-    queue_area: Rect,
-    panel_windows: Vec<(usize, Rect)>,
-    input_area: Rect,
-    splits: SplitLayout,
-    bottom_takeover: bool,
-    /// The bar widget's rows, at the very top and bottom of the frame.
-    bar_top_area: Rect,
-    bar_bottom_area: Rect,
-    /// Everything between the top bar row and the defer hint.
-    toast_area: Rect,
-}
 
 impl App {
     pub fn view(&mut self, frame: &mut Frame) {
-        self.hits.clear();
-        self.bar_items.clear();
-        self.float_mgr.begin_frame();
+        self.screen.begin_frame();
         self.sync_focused_queue();
-        // This frame draws the cwd it moves to, so no other frame is owed.
-        let _ = self.follow_cwd();
-        let form_visible = self.permission_active() || self.plan_form_active();
-        let layout = self.compute_layout(frame.area(), form_visible);
+        let layout = self.layout(frame.area());
         let render_chat = self.resolve_render_chat();
 
         self.render_background(frame);
@@ -58,23 +36,16 @@ impl App {
         self.render_bottom_panel(frame, &layout);
         self.render_splits(frame, &layout);
         self.render_bars(frame, &layout, render_chat);
-        let mut modal_rects = self.render_picker_overlays(frame);
-        if self.menu.is_open() && !self.has_modal_overlay() && !self.permission_active() {
-            let hits = self.menu.view(frame, frame.area(), self.hover);
-            if let Some(rect) = self.menu.area() {
-                self.hits.surface(Surface::Menu, rect, false);
-            }
-            self.absorb_hits(hits);
-        }
-        self.render_defer_hint(frame, layout.defer_hint_area);
-        self.render_top_modals(frame, &mut modal_rects);
-        if self.permission_active() {
-            modal_rects.push(layout.bottom_area);
-        } else if self.question_active()
-            && let Some(rect) = layout.splits.rect(Split::Below)
-        {
-            modal_rects.push(selection::inset_border(rect));
-        }
+        self.render_defer_hint(frame, layout.hint);
+        let mut modal_rects = Vec::new();
+        modal_rects.extend(self.render_question(frame, &layout));
+        let is_window = self.front() == Front::Window;
+        let window = self.screen.draw_windows(frame, frame.area(), is_window);
+        modal_rects.extend(window);
+        modal_rects.extend(self.render_permission(frame, &layout));
+        self.render_pickers(frame, &mut modal_rects);
+        self.render_help(frame, &mut modal_rects);
+        self.screen.draw_menu(frame, frame.area());
         let overlay_rect = modal_rects
             .iter()
             .copied()
@@ -86,146 +57,76 @@ impl App {
                 Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
             })
             .unwrap_or_default();
-        let menu_rect = self
-            .menu
-            .area()
-            .filter(|_| !self.has_modal_overlay() && !self.permission_active());
+        let menu_rect = self.screen.menu.area();
+        let shared: Vec<_> = self.shared_toasts.entries().cloned().collect();
         let toast_snapshot = self.toasts.shared();
-        let stack = toast_snapshot.as_deref().map_or_else(Vec::new, |snapshot| {
-            toasts::layout(
-                toasts::visible(snapshot, &self.session_key),
-                layout.toast_area,
-            )
+        let own = toast_snapshot.as_deref().into_iter();
+        let own = own.flat_map(|snapshot| toasts::visible(snapshot, &self.session_key));
+        let stack = toasts::layout(shared.iter().chain(own), layout.content);
+        let below = layout.splits.rect(Split::Below);
+        let asked = match self.permission_active() {
+            true => Some(layout.bottom),
+            false => below
+                .filter(|_| self.question_active())
+                .map(selection::inset_border),
+        };
+        self.screen.pointer.set_zones(&OnScreen {
+            layout: &layout,
+            field: match layout.is_taken {
+                true => Rect::default(),
+                false => layout.input,
+            },
+            is_form: self.plan_form_active(),
+            hides_below: self.form_active() || self.screen.floats.below_is_input(),
+            above: overlay_rect,
+            menu: menu_rect,
+            asked,
+            toasts: &stack,
         });
-        self.register_zones(&layout, overlay_rect, menu_rect, &stack);
-        let dirty = self.validate_middle_scroll();
+        let buffer = frame.buffer_mut();
+        let (dirty, copied) = self.point(|pointer, app| pointer.draw(buffer, app));
         self.pending_dirty |= dirty;
-        self.apply_selection(frame, render_chat);
-        if let Some(state) = &self.middle_scroll
-            && layout.msg_area.contains(state.origin)
-        {
-            frame.buffer_mut()[state.origin]
-                .set_symbol(MIDDLE_SCROLL_ANCHOR)
-                .set_style(Style::new().fg(theme::current().mode_build));
+        if let Some(text) = copied {
+            self.copy(&text);
         }
-        self.render_active_input(frame, &layout);
-        self.render_toasts(frame, &stack);
-        let dirty = self.validate_scroll_drag() | self.refresh_hover();
+        self.screen.pointer.draw_toasts(frame, &stack);
+        let dirty = self.point(|pointer, app| pointer.check_drag(app) | pointer.refresh_hover());
         self.pending_dirty |= dirty;
     }
 
-    /// Toasts sit over everything, modals and menus included, so their hits
-    /// go last and win.
-    fn render_toasts(&mut self, frame: &mut Frame, stack: &[PlacedToast]) {
-        toasts::render(frame, stack);
-        for toast in stack {
-            let id = toast.entry.id;
-            self.hits.surface(Surface::Toasts, toast.rect, false);
-            self.hits.push(toast.rect, ClickTarget::Toast(id));
-            if let Some(close) = toast.close_rect() {
-                self.hits.push(close, ClickTarget::ToastClose(id));
+    fn layout(&self, area: Rect) -> SessionLayout {
+        let hint_rows = u16::from(self.waiting_hint().is_some());
+        let bars = self.bar.get().map_or_else(BarRows::default, |snapshot| {
+            bar::rows(&snapshot.items, area.height.saturating_sub(hint_rows))
+        });
+        let question = self.question.as_ref().filter(|_| self.form_active());
+        let permission_rows = |width| {
+            let asker = self.permission_asker();
+            self.permission_prompt.height(width, asker.as_ref())
+        };
+        let question_rows = |width| question.map_or(0, |it| it.form.height(width, area.height));
+        let plan_rows = |width| self.plan_form.height(width, &self.focused_model());
+        let input_rows = |width| self.input_box.height(width);
+        let bottom = if self.permission_active() {
+            Bottom::Permission(&permission_rows)
+        } else if question.is_some() {
+            Bottom::Question(&question_rows)
+        } else if self.plan_form_active() {
+            Bottom::Form(&plan_rows)
+        } else {
+            Bottom::Field {
+                queued: self.queue.len(),
+                rows: &input_rows,
             }
-        }
-    }
-
-    fn compute_layout(&self, area: Rect, form_visible: bool) -> ViewLayout {
-        let permission_open = self.permission_active();
-
-        // Carve the full-width bar rows first so the split carving below only
-        // ever deals with the content region between them. A manually
-        // deferred (Alt+M) input demand pins an undefer hint on the row above
-        // the bottom bar, and a question that waits for a popup says so there.
-        let defer_hint_h = u16::from(self.held_input_pending() || self.question_waits());
-        let bar_rows = self.bar.get().map_or_else(BarRows::default, |snapshot| {
-            bar::rows(&snapshot.items, area.height.saturating_sub(defer_hint_h))
-        });
-        let [bar_top_area, content, defer_hint_area, bar_bottom_area] = Layout::vertical([
-            Constraint::Length(u16::from(bar_rows.top)),
-            Constraint::Min(1),
-            Constraint::Length(defer_hint_h),
-            Constraint::Length(u16::from(bar_rows.bottom)),
-        ])
-        .areas(area);
-
-        // The active permission prompt owns the bottom area, and a deferred
-        // (queued) below-input split reserves nothing, so drop `below` splits
-        // for either case at the source.
-        let reqs: Vec<_> = self
-            .float_mgr
-            .split_reqs(content)
-            .into_iter()
-            .filter(|r| {
-                !(r.split == Split::Below && (permission_open || self.below_input_hidden()))
-            })
-            .collect();
-        let splits = carve(content, &reqs);
-        let inner = splits.inner;
-
-        let below_active = splits.rect(Split::Below).is_some();
-        let bottom_takeover = form_visible || below_active;
-        let max_bottom = inner.height.saturating_sub(MIN_CHAT_ROWS);
-        let bottom_height = if permission_open {
-            self.permission_prompt
-                .height(inner.width, self.permission_asker().as_ref())
-                .min(max_bottom)
-        } else if below_active {
-            0
-        } else if form_visible {
-            self.plan_form
-                .height(inner.width, &self.focused_model())
-                .min(max_bottom)
-        } else {
-            let panel_h: u16 = self.float_mgr.panel_reqs().iter().map(|(_, h)| *h).sum();
-            queue_panel::height(self.queue.len())
-                + panel_h
-                + self.input_box.height(inner.width).min(max_bottom)
         };
-
-        // The `below` split lives outside `inner` (drawn by render_splits), so
-        // the bottom panel only ever splits the chat region.
-        let [msg_area, bottom_area] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(bottom_height)]).areas(inner);
-
-        let panel_reqs = if bottom_takeover {
-            Vec::new()
-        } else {
-            self.float_mgr.panel_reqs()
+        let wanted = Wanted {
+            bars,
+            hint_rows,
+            note_rows: &|_| 0,
+            bottom,
+            hides_below: self.below_input_hidden(),
         };
-
-        let queue_height = if bottom_takeover {
-            0
-        } else {
-            queue_panel::height(self.queue.len())
-        };
-
-        let mut constraints = vec![Constraint::Length(queue_height)];
-        for &(_, h) in &panel_reqs {
-            constraints.push(Constraint::Length(h));
-        }
-        constraints.push(Constraint::Min(1));
-
-        let areas = Layout::vertical(constraints).split(bottom_area);
-        let queue_area = areas[0];
-        let panel_windows: Vec<(usize, Rect)> = panel_reqs
-            .iter()
-            .enumerate()
-            .map(|(i, &(idx, _))| (idx, areas[1 + i]))
-            .collect();
-        let input_area = areas[areas.len() - 1];
-
-        ViewLayout {
-            msg_area,
-            bottom_area,
-            defer_hint_area,
-            queue_area,
-            panel_windows,
-            input_area,
-            splits,
-            bottom_takeover,
-            bar_top_area,
-            bar_bottom_area,
-            toast_area: content,
-        }
+        SessionLayout::of(area, &wanted, &self.screen.floats)
     }
 
     /// Who the bars are drawn for: the focused session and the chat on screen.
@@ -233,90 +134,25 @@ impl App {
         bar::Viewer {
             session: &self.session_key,
             agent: self.chats[render_chat].agent_id,
-            suppress_provider: self.suppress_provider_items.load(Ordering::Acquire),
+            suppress_provider: self.bar.get().is_some_and(|bar| bar.provider_stale),
         }
     }
 
-    fn render_bars(&mut self, frame: &mut Frame, layout: &ViewLayout, render_chat: usize) {
+    fn render_bars(&mut self, frame: &mut Frame, layout: &SessionLayout, render_chat: usize) {
         let Some(snapshot) = self.bar.shared() else {
             return;
         };
-        let clock = bar::Clock::now();
-        let top_row = layout.bar_top_area.height > 0;
-        let viewer = self.bar_viewer(render_chat);
-        let bars = [
-            (BarRow::Top, layout.bar_top_area),
-            (BarRow::Bottom, layout.bar_bottom_area),
-        ]
-        .map(|(row, area)| {
-            let placed = if area.height == 0 {
-                Vec::new()
-            } else {
-                let items = bar::visible(&snapshot.items, &viewer);
-                bar::layout_bar(items, row, top_row, area.width, &clock)
-            };
-            (area, placed)
+        let areas = [layout.bar_top, layout.bar_bottom];
+        self.point(|pointer, app| {
+            let viewer = app.bar_viewer(render_chat);
+            pointer.draw_bars(frame.buffer_mut(), areas, &snapshot, &viewer);
         });
-        for (area, placed) in &bars {
-            bar::render(frame.buffer_mut(), *area, placed, &clock, self.hover);
-            for item in placed {
-                self.bar_items.push(item.drawn(*area));
-                item.hits(*area, &clock, |rect, target| self.hits.push(rect, target));
-            }
-        }
-        self.bar_drawn = Some(Arc::clone(&snapshot));
-    }
-
-    /// The bar items in the last frame, each with its data as it was drawn,
-    /// which a newer snapshot may have replaced since.
-    pub(crate) fn drawn_bar_items(&self) -> impl Iterator<Item = (&bar::Drawn, &BarEntry)> {
-        let entries = self
-            .bar_drawn
-            .as_deref()
-            .map_or(&[][..], |snapshot| &snapshot.items[..]);
-        self.bar_items.iter().filter_map(move |drawn| {
-            let entry = entries.iter().find(|entry| entry.handle == drawn.handle)?;
-            Some((drawn, entry.as_ref()))
-        })
-    }
-
-    /// Keeps the `over_tasks` bar items live beside the task switcher's
-    /// {popup}.
-    fn raise_bar_items(&mut self, popup: Rect) {
-        let raised: Vec<(u32, Rect)> = self
-            .drawn_bar_items()
-            .filter(|(drawn, entry)| entry.item.over_tasks && !drawn.rect.intersects(popup))
-            .map(|(drawn, _)| (drawn.handle, drawn.rect))
-            .collect();
-        for (handle, rect) in raised {
-            self.hits.raise_bar_item(handle, rect);
-        }
-    }
-
-    /// The id of the bar item span {target} stands for in the last frame.
-    pub(super) fn bar_span_id(&self, target: ClickTarget) -> Option<&str> {
-        let ClickTarget::BarSpan { handle, span } = target else {
-            return None;
-        };
-        let (_, entry) = self
-            .drawn_bar_items()
-            .find(|(drawn, _)| drawn.handle == handle)?;
-        entry.item.span(span)?.id.as_deref()
-    }
-
-    /// Where the bar item with {handle} sits in the last frame, clickable or
-    /// not.
-    pub(super) fn bar_item_rect(&self, handle: u32) -> Option<Rect> {
-        self.bar_items
-            .iter()
-            .find(|drawn| drawn.handle == handle)
-            .map(|drawn| drawn.rect)
     }
 
     pub(crate) fn resolve_render_chat(&self) -> usize {
         self.task_picker
             .selected_item()
-            .map_or(self.active_chat, |entry| entry.chat_index)
+            .map_or(self.active_chat, |entry| entry.of.chat_index)
     }
 
     fn render_background(&self, frame: &mut Frame) {
@@ -325,53 +161,46 @@ impl App {
         bg.render(frame.area(), frame.buffer_mut());
     }
 
-    fn render_messages(&mut self, frame: &mut Frame, layout: &ViewLayout, render_chat: usize) {
+    fn render_messages(&mut self, frame: &mut Frame, layout: &SessionLayout, render_chat: usize) {
         let accent = self.effective_mode_color();
         self.chats[render_chat].set_accent(accent);
-        let dirty = self.validate_middle_scroll();
+        let area = layout.messages;
+        let dirty = self.point(|pointer, app| pointer.check_messages(area, app));
         self.pending_dirty |= dirty;
-        if self.middle_scroll.is_some()
-            && self
-                .zones
-                .find(SelectionZone::Messages)
-                .is_none_or(|zone| zone.area != layout.msg_area)
-        {
-            let dirty = self.cancel_middle_scroll();
-            self.pending_dirty |= dirty;
-        }
         let images_visible = !self.any_overlay_open();
         self.chats[render_chat].view(
             frame,
-            layout.msg_area,
-            self.selection_state.is_some() || self.middle_scroll.is_some(),
+            layout.messages,
+            self.screen.pointer.holds_conversation(),
             images_visible,
         );
-        if let Some(hit) = self.chats[render_chat].scrollbar_hit() {
-            self.hits
-                .push(hit.area, ClickTarget::Scrollbar(ScrollOwner::Messages));
-        }
+        let hit = self.chats[render_chat].scrollbar_hit();
+        self.screen.push_scrollbar(hit, ScrollOwner::Messages);
     }
 
-    fn render_bottom_panel(&mut self, frame: &mut Frame, layout: &ViewLayout) {
+    fn render_bottom_panel(&mut self, frame: &mut Frame, layout: &SessionLayout) {
         if self.permission_active() {
             // The active permission form is painted by the topmost pass
-            // (`render_active_input`) so it lands above pickers/modals.
+            // (`render_permission`) so it lands above the windows of plugins.
         } else if self.plan_form_active() {
             let model = self.focused_model();
-            self.hits.surface(Surface::Plan, layout.bottom_area, false);
-            let hits = self.plan_form.view(frame, layout.bottom_area, &model);
+            self.screen
+                .pointer
+                .hits
+                .surface(Surface::Plan, layout.bottom, false);
+            let hits = self.plan_form.view(frame, layout.bottom, &model);
             self.absorb_hits(hits);
-        } else if layout.bottom_area.height > 0 {
+            self.render_soon(frame, layout.bottom);
+        } else if layout.bottom.height > 0 {
             let queue_entries = self.queue.panel_entries();
-            self.hits.surface(Surface::Queue, layout.queue_area, false);
-            let hits =
-                queue_panel::view(frame, layout.queue_area, &queue_entries, self.queue.focus());
+            self.screen
+                .pointer
+                .hits
+                .surface(Surface::Queue, layout.queue, false);
+            let hits = queue_panel::view(frame, layout.queue, &queue_entries, self.queue.focus());
             self.absorb_hits(hits);
-            for &(idx, rect) in &layout.panel_windows {
-                self.float_mgr.view_panel(frame, idx, rect);
-                let hits = self.float_mgr.take_hits();
-                self.absorb_hits(hits);
-            }
+            let is_window = self.front() == Front::Window;
+            self.screen.draw_panels(frame, layout, is_window);
             let streaming = self.focused_streaming();
             let placeholder = if streaming {
                 Placeholder::Queue
@@ -394,7 +223,7 @@ impl App {
             .flatten();
             self.input_box.view(
                 frame,
-                layout.input_area,
+                layout.input,
                 placeholder,
                 self.separator_style(),
                 focused,
@@ -402,23 +231,24 @@ impl App {
                 &cwd,
                 ghost.as_deref(),
             );
-            if let Some(hit) = self.input_box.scrollbar_hit() {
-                self.hits
-                    .push(hit.area, ClickTarget::Scrollbar(ScrollOwner::Input));
-            }
+            let hit = self.input_box.scrollbar_hit();
+            self.screen.push_scrollbar(hit, ScrollOwner::Input);
             if !self.command_palette.is_active() && !self.any_overlay_open() {
-                self.file_completion.view(frame, layout.input_area);
+                self.file_completion.view(frame, layout.input);
                 let hits = self.file_completion.hits();
                 self.absorb_hits(hits);
             }
             if !self.any_overlay_open() {
                 let popup = self.command_palette.view(
                     frame,
-                    layout.input_area,
+                    layout.input,
                     self.ui_config.autocomplete_height,
                 );
                 if let Some(rect) = popup {
-                    self.hits.surface(Surface::Completion, rect, false);
+                    self.screen
+                        .pointer
+                        .hits
+                        .surface(Surface::Completion, rect, false);
                 }
                 let hits = self.command_palette.hits();
                 self.absorb_hits(hits);
@@ -426,277 +256,119 @@ impl App {
         }
     }
 
-    fn render_splits(&mut self, frame: &mut Frame, layout: &ViewLayout) {
-        for dir in Split::ALL {
-            // The active question split is painted topmost by `render_active_input`;
-            // a queued one is hidden. Either way, skip it here.
-            if dir == Split::Below && self.float_mgr.below_is_input() {
-                continue;
-            }
-            if let Some(rect) = layout.splits.rect(dir) {
-                self.float_mgr.view_split(frame, dir, rect);
-                let hits = self.float_mgr.take_hits();
-                self.absorb_hits(hits);
-            }
+    fn render_splits(&mut self, frame: &mut Frame, layout: &SessionLayout) {
+        // `render_question` draws the split of the question of now, and one that waits is hidden.
+        let hides_below = self.form_active() || self.screen.floats.below_is_input();
+        let is_window = self.front() == Front::Window;
+        self.screen
+            .draw_splits(frame, layout, hides_below, is_window);
+    }
+
+    /// Below the windows that stand free, which have the keys before it. Gives its place.
+    fn render_question(&mut self, frame: &mut Frame, layout: &SessionLayout) -> Option<Rect> {
+        let rect = layout.splits.rect(Split::Below)?;
+        if !self.question_active() {
+            return None;
+        }
+        if let Some(question) = &mut self.question {
+            let ask = AskOnScreen::Question(&mut question.form);
+            self.screen.draw_ask(frame, rect, ask);
+            self.render_soon(frame, rect);
+        } else {
+            self.screen.floats.view_split(frame, Split::Below, rect);
+            let hits = self.screen.floats.take_hits();
+            self.absorb_hits(hits);
+        }
+        Some(selection::inset_border(rect))
+    }
+
+    fn render_permission(&mut self, frame: &mut Frame, layout: &SessionLayout) -> Option<Rect> {
+        if !self.permission_active() {
+            return None;
+        }
+        let asker = self.permission_asker();
+        let ask = AskOnScreen::Permission(&mut self.permission_prompt, asker.as_ref());
+        self.screen.draw_ask(frame, layout.bottom, ask);
+        self.render_soon(frame, layout.bottom);
+        Some(layout.bottom)
+    }
+
+    fn render_soon(&self, frame: &mut Frame, area: Rect) {
+        if self.answers_soon() {
+            SessionScreen::draw_soon(frame, area);
         }
     }
 
-    /// Topmost pass: paints the single active input surface last so it wins
-    /// every overlap with pickers/modals.
-    fn render_active_input(&mut self, frame: &mut Frame, layout: &ViewLayout) {
-        if self.permission_active() {
-            // Clear then re-fill the theme background so the prompt occludes any
-            // picker/modal drawn beneath it in this rect (the form has no fill).
-            frame.render_widget(Clear, layout.bottom_area);
-            frame.render_widget(
-                Block::default().style(Style::new().bg(theme::current().background)),
-                layout.bottom_area,
-            );
-            self.hits
-                .surface(Surface::Permission, layout.bottom_area, false);
-            let asker = self.permission_asker();
-            let hits = self
-                .permission_prompt
-                .view(frame, layout.bottom_area, asker.as_ref());
-            self.absorb_hits(hits);
-        } else if self.question_active()
-            && let Some(rect) = layout.splits.rect(Split::Below)
-        {
-            self.float_mgr.view_split(frame, Split::Below, rect);
-            let hits = self.float_mgr.take_hits();
-            self.absorb_hits(hits);
-        }
-    }
-
-    fn render_picker_overlays(&mut self, frame: &mut Frame) -> Vec<Rect> {
-        let mut rects = Vec::new();
+    fn render_pickers(&mut self, frame: &mut Frame, rects: &mut Vec<Rect>) {
         let full = frame.area();
 
-        if self.search_modal.is_open() {
-            let rect = self.search_modal.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Search), rect, true);
+        for id in PickerId::DRAW_ORDER {
+            let picker = self.picker_mut(id);
+            if !picker.is_open() {
+                continue;
+            }
+            let rect = picker.view(frame, full);
+            let hits = picker.hits();
+            self.screen
+                .pointer
+                .hits
+                .surface(Surface::Picker(id), rect, true);
             rects.push(rect);
-            let hits = self.search_modal.hits();
             self.absorb_hits(hits);
+            if id == PickerId::Task {
+                self.screen.pointer.raise_bar_items(rect);
+            }
         }
-
-        if self.rewind_picker.is_open() {
-            let rect = self.rewind_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Rewind), rect, true);
-            rects.push(rect);
-            let hits = self.rewind_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        if self.task_picker.is_open() {
-            let rect = self.task_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Task), rect, true);
-            rects.push(rect);
-            let hits = self.task_picker.hits();
-            self.absorb_hits(hits);
-            self.raise_bar_items(rect);
-        }
-
-        if self.lua_picker.is_open() {
-            let rect = self.lua_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Lua), rect, true);
-            rects.push(rect);
-            let hits = self.lua_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        if self.file_picker.is_open() {
-            let rect = self.file_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::File), rect, true);
-            rects.push(rect);
-            let hits = self.file_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        macro_rules! render_if_open {
-            ($overlay:expr, $id:ident) => {
-                if $overlay.is_open() {
-                    let rect = $overlay.view(frame, full);
-                    self.hits
-                        .surface(Surface::Picker(PickerId::$id), rect, true);
-                    rects.push(rect);
-                    let hits = $overlay.hits();
-                    self.absorb_hits(hits);
-                }
-            };
-        }
-
-        render_if_open!(self.theme_picker, Theme);
-        render_if_open!(self.model_picker, Model);
-        render_if_open!(self.login_picker, Login);
-        render_if_open!(self.mcp_picker, Mcp);
-
-        rects
     }
 
     fn absorb_hits(&mut self, hits: Vec<HitTarget>) {
-        for hit in hits {
-            if let ClickTarget::Surface(surface) = hit.target {
-                let modal = matches!(surface, Surface::Float(id) if self.float_mgr.is_focused_window(id) && !self.question_active());
-                self.hits.surface(surface, hit.rect, modal);
-            } else {
-                self.hits.push(hit.rect, hit.target);
-            }
-        }
+        let is_window = self.front() == Front::Window;
+        self.screen.absorb(hits, is_window);
     }
 
-    fn render_top_modals(&mut self, frame: &mut Frame, rects: &mut Vec<Rect>) {
+    fn render_help(&mut self, frame: &mut Frame, rects: &mut Vec<Rect>) {
         let full = frame.area();
         let r = self.help_modal.view(frame, full);
         if r.width > 0 {
-            self.hits.surface(Surface::Help, r, true);
-            if let Some(hit) = self.help_modal.scrollbar_hit() {
-                self.hits
-                    .push(hit.area, ClickTarget::Scrollbar(ScrollOwner::Help));
-            }
+            self.screen.pointer.hits.surface(Surface::Help, r, true);
+            let hit = self.help_modal.scrollbar_hit();
+            self.screen.push_scrollbar(hit, ScrollOwner::Help);
             rects.push(r);
         }
-        self.float_mgr.view(frame, full);
-        if let Some(rect) = self.float_mgr.focused_rect() {
-            rects.push(rect);
-        }
-        let hits = self.float_mgr.take_hits();
-        self.absorb_hits(hits);
     }
 
-    /// Left-aligned affordance pinned on the row above the bottom bar while
-    /// a prompt waits: how to bring back one deferred with Alt+M without
-    /// submitting, or that a question shows once the popup closes.
-    fn render_defer_hint(&mut self, frame: &mut Frame, area: Rect) {
-        if area.height == 0 {
-            return;
+    /// What there is to say on the row above the bottom bar about something that is asked and does not
+    /// take the keys.
+    fn waiting_hint(&self) -> Option<&'static str> {
+        if self.is_put_off() {
+            Some(PUT_OFF)
+        } else if self.holds_back() {
+            Some(PAUSE_TO_ANSWER)
+        } else {
+            self.question_waits().then_some(QUESTION_WAITS)
         }
+    }
+
+    fn render_defer_hint(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(hint) = self.waiting_hint().filter(|_| area.height > 0) else {
+            return;
+        };
         let t = theme::current();
-        if !self.held_input_pending() {
-            frame.render_widget(Line::styled(QUESTION_WAITS, t.tool_dim), area);
+        if !self.is_put_off() {
+            frame.render_widget(Line::styled(hint, t.tool_dim), area);
             return;
         }
         let line = Line::from(vec![
             Span::styled("(", t.tool_dim),
             Span::styled(key::DEFER_INPUT.label, t.keybind_key),
-            Span::styled(" Undefer pending model input)", t.tool_dim),
+            Span::styled(hint, t.tool_dim),
         ]);
         let width = (line.width() as u16).min(area.width);
-        self.hits.push(
+        self.screen.pointer.hits.push(
             Rect::new(area.x, area.y, width, area.height),
             ClickTarget::DeferInput,
         );
         frame.render_widget(Paragraph::new(line), area);
-    }
-
-    fn register_zones(
-        &mut self,
-        layout: &ViewLayout,
-        overlay_rect: Rect,
-        menu_rect: Option<Rect>,
-        toasts: &[PlacedToast],
-    ) {
-        // Push order = z-order. zone_at() walks in reverse, so later entries win.
-        self.zones = ZoneRegistry::new();
-
-        self.zones.push(SelectableZone {
-            area: layout.msg_area,
-            zone: SelectionZone::Messages,
-        });
-
-        if layout.input_area.height > 0 && !layout.bottom_takeover {
-            let input_inner = Rect::new(
-                layout.input_area.x,
-                layout.input_area.y + 1,
-                layout.input_area.width,
-                layout.input_area.height.saturating_sub(2),
-            );
-            self.zones.push(SelectableZone {
-                area: input_inner,
-                zone: SelectionZone::Input,
-            });
-        }
-
-        for area in [layout.bar_top_area, layout.bar_bottom_area] {
-            if area.height > 0 {
-                self.zones.push_overlay(area);
-            }
-        }
-
-        if self.plan_form_active() {
-            self.zones.push_overlay(layout.bottom_area);
-        }
-
-        for &(_, rect) in &layout.panel_windows {
-            self.zones.push_overlay(selection::inset_border(rect));
-        }
-
-        if layout.queue_area.height > 0 && !layout.bottom_takeover {
-            self.zones.push_overlay(layout.queue_area);
-        }
-
-        for dir in Split::ALL {
-            // The active question split is pushed topmost below; a queued one
-            // pushes nothing.
-            if dir == Split::Below && self.float_mgr.below_is_input() {
-                continue;
-            }
-            if let Some(rect) = layout.splits.rect(dir) {
-                self.zones.push_overlay(selection::inset_border(rect));
-            }
-        }
-
-        if overlay_rect.width > 0 {
-            self.zones
-                .push_overlay(selection::inset_border(overlay_rect));
-        }
-
-        if let Some(rect) = menu_rect {
-            self.zones.push_overlay(rect);
-        }
-
-        // The active input surface is the single topmost zone so it wins clicks
-        // over any picker/modal that overlaps it.
-        if self.permission_active() {
-            self.zones.push_overlay(layout.bottom_area);
-        } else if self.question_active()
-            && let Some(rect) = layout.splits.rect(Split::Below)
-        {
-            self.zones.push_overlay(selection::inset_border(rect));
-        }
-
-        for toast in toasts {
-            self.zones.push_overlay(toast.rect);
-        }
-
-        // Overlay zone was removed (e.g. dialog closed), drop the dangling selection
-        if let Some(ref state) = self.selection_state
-            && state.sel().zone == SelectionZone::Overlay
-            && self.zones.find_area(state.sel().area).is_none()
-        {
-            self.selection_state = None;
-        }
-    }
-
-    fn apply_selection(&mut self, frame: &mut Frame, render_chat: usize) {
-        let Some(ref state) = self.selection_state else {
-            return;
-        };
-
-        let sel = state.sel();
-        let scroll = self.scroll_offset(sel.zone);
-        if let Some(screen_sel) = sel.to_screen(scroll) {
-            selection::apply_highlight(frame.buffer_mut(), sel.highlight_area(), &screen_sel);
-        }
-        if state.is_pending_copy() {
-            let sel = *sel;
-            self.copy_selection(frame.buffer_mut(), &sel, render_chat);
-        }
     }
 
     fn lua_hint_line(&self) -> Option<Line<'static>> {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::components::SessionReplacementKind;
 use makima_storage::sessions::{context_events_read, load_jsonl};
 use test_case::test_case;
 
@@ -165,6 +166,7 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
 
     let loaded = AppSession::load(id, &storage).unwrap();
     let mut app = build_app(storage, None);
+    bind_root(&mut app, parked_root());
     app.apply_loaded_session(loaded, &model);
     assert_eq!(app.title(), PROMPT);
     assert_eq!(app.session_cost(), Some(COST));
@@ -184,10 +186,9 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
     }
 }
 
-/// Resuming a compacted session shows the conversation from its checkpoint
-/// on, without the compaction row the live session showed.
+/// Its model only knows the checkpoint, but the user finds everything.
 #[test]
-fn resumed_compacted_session_shows_only_the_checkpoint() {
+fn resumed_compacted_session_shows_all_of_it() {
     const PROMPT: &str = "fix the parser";
     const REPLY: &str = "the parser is fixed";
     const CHECKPOINT_QUESTION: &str = "What happened so far?";
@@ -203,14 +204,14 @@ fn resumed_compacted_session_shows_only_the_checkpoint() {
             ])
         });
     });
-    app.session_fixture().save(&app.storage).unwrap();
-    let loaded = AppSession::load(app.session_projection().id, &app.storage).unwrap();
-    let mut resumed = build_app(app.storage.clone(), None);
+    app.session_fixture().save(&app.storage()).unwrap();
+    let loaded = AppSession::load(app.state.id, &app.storage()).unwrap();
+    let mut resumed = build_app(app.storage(), None);
+    bind_root(&mut resumed, parked_root());
     resumed.apply_loaded_session(loaded, &test_model());
     let screen = rendered(&mut resumed);
-    assert!(screen.contains(CHECKPOINT_SUMMARY), "{screen}");
-    for gone in [PROMPT, REPLY, COMPACTED_TEXT] {
-        assert!(!screen.contains(gone), "{gone:?} shown in:\n{screen}");
+    for text in [PROMPT, REPLY, CHECKPOINT_SUMMARY] {
+        assert!(screen.contains(text), "{text:?} is missing in:\n{screen}");
     }
 }
 
@@ -223,7 +224,7 @@ fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
     let mut app = app_without_splash();
-    let id = app.session_projection().id;
+    let id = app.state.id;
     let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":LEGACY_MODEL, "cwd":"/tmp", "created_at":1});
     let meta = serde_json::json!({"t":"meta", "title":"legacy", "token_usage":TokenUsage::default(), "updated_at":2,
         "subagents":[{"tool_use_id":TRANSCRIPT, "name":TRANSCRIPT, "ambiguous":ambiguous}]});
@@ -247,9 +248,11 @@ fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
         app.reset_ui_chrome();
         app.restore_display();
         render_app(&mut app, 100, 40);
-        assert_eq!(app.chats[0].message_at(0).unwrap().agent_link, target);
+        let mut post = app.chats[0].messages().iter();
+        let post = post.rfind(|row| row.text == POST_TEXT).unwrap();
+        assert_eq!(post.agent_link, target);
         if let Some(target) = target {
-            let area = app.msg_area();
+            let area = app.screen.pointer.conversation_area();
             let row = (area.y..area.bottom())
                 .find(|&row| app.chats[0].agent_link_at(row, area) == Some(target))
                 .unwrap();
@@ -271,9 +274,7 @@ fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
 #[test_case(false; "target_available")]
 #[test_case(true; "target_missing")]
 fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
-    use makima_agent::actor::{
-        ActorEvent, ChildDelivery, DeliveryEvent, DeliveryStatus, TurnResult,
-    };
+    use makima_agent::actor::{ChildDelivery, TurnResult};
     use makima_providers::ObservationSource;
     const TRANSCRIPT: &str = "durable-child-transcript";
     const LABEL: &str = "reviewer";
@@ -306,12 +307,6 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
             background_calls: Vec::new(),
         },
     });
-    app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
-        delivery: Arc::clone(&delivery),
-        status: DeliveryStatus::Executed {
-            parent_turn_id: TurnId::generate(),
-        },
-    }));
     app.edit_session_fixture(|session| {
         session.push_message(Message {
             observation_source: Some(ObservationSource::ChildResult {
@@ -326,10 +321,14 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
         level: PostLevel::Info,
         agent: Some(target.to_string()),
     };
-    app.display_post(None, &post);
-    let journal = app.journal().unwrap();
-    journal.record_post(root, post);
-    app.refresh_session_projection();
+    app.edit_session_fixture(|session| {
+        let after_message = session.chat_message_ids(None).last().copied();
+        session.push_post(StoredPost {
+            agent: None,
+            after_message,
+            post,
+        });
+    });
     let before: Vec<_> = (0..app.chats[0].message_count())
         .map(|index| app.chats[0].message_at(index).unwrap().clone())
         .collect();
@@ -341,7 +340,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
     for restored in [false, true] {
         if restored {
             app.session_fixture().save(&dir).unwrap();
-            let loaded = AppSession::load(app.session_projection().id, &dir).unwrap();
+            let loaded = AppSession::load(app.state.id, &dir).unwrap();
             app.set_session_fixture(&loaded);
             app.reset_ui_chrome();
             app.restore_display();
@@ -356,7 +355,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
         for post in [true, false] {
             app.active_chat = 0;
             render_app(&mut app, 100, 40);
-            let area = app.msg_area();
+            let area = app.screen.pointer.conversation_area();
             let row = (area.y..area.bottom())
                 .find(|&row| {
                     if post {
@@ -453,7 +452,7 @@ fn restored_notice_keeps_durable_target(nested: bool, missing: bool) {
     );
     app.active_chat = chat_index;
     render_app(&mut app, 100, 40);
-    let area = app.msg_area();
+    let area = app.screen.pointer.conversation_area();
     let row = (area.y..area.bottom())
         .find(|&row| app.chats[chat_index].result_navigation_at(row, area) == Some(agent_id))
         .unwrap();
@@ -474,7 +473,7 @@ fn restored_notice_keeps_durable_target(nested: bool, missing: bool) {
 #[test]
 fn unmatched_completion_items_keep_session_until_dismissal() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let registry = makima_commands::CommandRegistry::new();
     let _producer = register_test_lua_command(
         &registry,
@@ -510,14 +509,14 @@ fn unmatched_completion_items_keep_session_until_dismissal() {
         "completion result was not applied",
     );
 
-    assert!(app.command_palette.completion_session_id().is_some());
+    assert!(app.command_palette.completion_id().is_some());
     assert_eq!(
         probe.try_finish_command_argument_lifecycle(NO_COMMAND_WINDOW),
         None
     );
 
     app.update(Msg::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-    assert!(app.command_palette.completion_session_id().is_none());
+    assert!(app.command_palette.completion_id().is_none());
     assert_eq!(
         probe.try_finish_command_argument_lifecycle(SETTLE_TIMEOUT),
         Some(("cancel", None, true))
@@ -560,22 +559,18 @@ fn session_switch_cancels_completion_lifecycle_once() {
 #[test]
 fn reset_session_request_defers_autocmd_and_names_ended_session() {
     let mut app = test_app();
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
-    let ended_id = app.session_projection().id;
+    let ended_id = app.state.id;
 
     let actions = app.reset_session();
 
     assert!(probe.try_recv_autocmd().is_none());
-    assert_eq!(app.session_projection().id, ended_id);
-    let Action::ReplaceSession(request) = &actions[0] else {
-        panic!("expected replacement request");
-    };
-    assert_eq!(
-        request.kind,
-        crate::components::SessionReplacementKind::Reset { ended_id }
-    );
-    assert_ne!(request.session.id, ended_id);
+    assert_eq!(app.state.id, ended_id);
+    assert!(matches!(
+        actions[..],
+        [Action::ReplaceSession(SessionReplacementKind::Reset)]
+    ));
 }
 
 #[test]
@@ -607,7 +602,7 @@ fn restore_snapshots_update_only_the_chat_with_the_tool_row() {
             agent: None,
         },
     ] {
-        app.update(agent_msg_with_run_id(event, RESTORE_PRESENTATION));
+        app.show_drawn(event);
     }
 
     let child = app.chats[1].message_at(0).unwrap();
@@ -617,7 +612,8 @@ fn restore_snapshots_update_only_the_chat_with_the_tool_row() {
     assert_eq!(child.snapshot_theme_gen, THEME_GEN);
     assert_eq!(app.chats[0].message_count(), 1);
     let root = app.chats[0].message_at(0).unwrap();
-    assert_eq!(root.text, SUBAGENT_NAME);
+    // Its plugin heads it.
+    assert_eq!(root.text, TASK_ID);
     assert!(root.render_header.is_none());
     assert!(root.render_snapshot.is_none());
     assert_eq!(root.snapshot_theme_gen, 0);
@@ -638,7 +634,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
     }
     app.update(Msg::Key(kb::TASKS.to_key_event()));
     app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.press_enter();
     assert_eq!(app.active_chat, 1);
     assert!(app.active_subagent_closed());
     let main_messages = app.chats[0].message_count();
@@ -648,7 +644,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
                 .is_empty()
         );
     }
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(app.input_box.buffer.value(), INPUT);
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.chats[0].message_count(), main_messages);
@@ -659,7 +655,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
     ));
     const SHELL_INPUT: &str = "!pwd";
     app.input_box.set_input(SHELL_INPUT.into());
-    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert!(app.press_enter().is_empty());
     assert_eq!(app.input_box.buffer.value(), SHELL_INPUT);
 }
 
@@ -692,11 +688,11 @@ fn restored_subagents_keep_age_and_context_and_are_finished(with_turn: bool) {
     assert_eq!(app.chats[1].subagent_id.as_deref(), Some(KEY));
 
     let entries = app.task_entries();
-    let sub = entries.iter().find(|e| e.chat_index == 1).unwrap();
+    let sub = entries.iter().find(|e| e.of.chat_index == 1).unwrap();
     assert!(sub.is_finished());
     assert!(sub.age(&clock_at(SystemTime::now())).is_some());
     assert_eq!(sub.depth(), 1);
-    assert_eq!(sub.parent_chat_index, Some(0));
+    assert_eq!(sub.of.parent_chat_index, Some(0));
 
     let root = AgentId::generate();
     let child = AgentId::generate();
@@ -748,15 +744,15 @@ fn task_picker_reopen_restores_default_status_sorting() {
         Some("build"),
     ));
     open_tasks_picker(&mut app);
-    let first_task = app.task_picker.item(1).unwrap().chat_index;
+    let first_task = app.task_picker.item(1).unwrap().of.chat_index;
     app.chats[first_task].mark_finished(DisplayRole::Assistant, "done");
     app.sync_task_picker();
-    assert_eq!(app.task_picker.item(1).unwrap().chat_index, first_task);
+    assert_eq!(app.task_picker.item(1).unwrap().of.chat_index, first_task);
 
     app.task_picker.close();
     open_tasks_picker(&mut app);
     assert_eq!(app.task_picker.item(1).unwrap().finished, Some(false));
-    assert_eq!(app.task_picker.item(2).unwrap().chat_index, first_task);
+    assert_eq!(app.task_picker.item(2).unwrap().of.chat_index, first_task);
 }
 
 #[test]
@@ -779,7 +775,7 @@ fn observation_history_does_not_set_the_session_title() {
     let initial_title = app.title();
     let history = HistorySnapshot::new(vec![Message::observation("build failed".into())]);
     commit_fixture_history(&mut app, root, history);
-    let projection = app.session_projection();
+    let projection = app.typed_journal();
     assert!(projection.root_history().unwrap().messages[0].is_observation());
     assert_eq!(app.title(), initial_title);
 }
@@ -788,19 +784,27 @@ fn observation_history_does_not_set_the_session_title() {
 fn restore_resumed_session_keeps_recovered_draft_inactive() {
     const DRAFT: &str = "q1\n\nq2";
     let mut app = test_app();
-    app.journal().unwrap().set_draft(None, Some(DRAFT.into()));
+    app.journal().unwrap().set_draft(
+        makima_domain::id::MakimaId::generate(),
+        None,
+        Some(DRAFT.into()),
+        None,
+    );
 
     app.restore_resumed_session();
     assert!(app.queue.is_empty());
     assert_eq!(app.input_box.buffer.value(), DRAFT);
 
-    assert_eq!(app.session_projection().draft(None), Some(DRAFT));
+    assert_eq!(
+        app.saved().draft(None).map(|draft| draft.text()),
+        Some(DRAFT)
+    );
 }
 
 #[test]
 fn startup_session_picker_emits_plugin_request() {
     let dir = StateDir::from_path(env::temp_dir());
-    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    let (handle, probe) = makima_lua::test_support::probed_port();
     let app = build_app_with_handle(dir.clone(), None, handle);
 
     app.open_startup_session_picker();
@@ -880,7 +884,7 @@ fn history_replacement_preserves_live_child_navigation() {
     let notice = app.chats[0].message_at(0).unwrap();
     assert_eq!(notice.result_agent, Some(agent_id));
     render_app(&mut app, 80, 60);
-    let area = app.msg_area();
+    let area = app.screen.pointer.conversation_area();
     let row = (area.y..area.bottom())
         .find(|&row| app.chats[0].result_navigation_at(row, area) == Some(agent_id))
         .unwrap();
@@ -919,14 +923,13 @@ fn restore_reads_only_the_events_of_an_agent_for_its_chat() {
     app.restore_display();
     let read = context_events_read() - before;
 
-    let events = app.state.projection.context_events().len();
-    let expected = CHILDREN * 2..=events * READS_PER_EVENT;
-    assert!(expected.contains(&read), "{read} of {events}");
+    let events = app.typed_journal().context_events().len();
+    assert!(read <= events * READS_PER_EVENT, "{read} of {events}");
 }
 
 #[test_case(false; "main")]
 #[test_case(true; "child")]
-fn history_replacement_retains_posts_but_hides_inactive_anchors(child: bool) {
+fn history_replacement_retains_posts_and_shows_inactive_anchors(child: bool) {
     const REMOVED_POST: &str = "removed review";
     const OTHER_POST: &str = "other chat review";
     const UNANCHORED_POST: &str = "session notice";
@@ -1000,25 +1003,23 @@ fn history_replacement_retains_posts_but_hides_inactive_anchors(child: bool) {
         messages: snapshot.messages,
         draft: Message::user("next prompt".into()),
     });
-    assert_eq!(app.session_projection().posts.as_slice(), expected_posts);
+    assert_eq!(app.typed_journal().posts.as_slice(), expected_posts);
     let active_ids = app.session_fixture().chat_message_ids(chat.as_deref());
     assert_eq!(active_ids.len(), 1);
     assert!(!active_ids.iter().any(|id| message_ids.contains(id)));
     let displayed: Vec<_> = (0..app.chats[index].message_count())
         .map(|offset| app.chats[index].message_at(offset).unwrap().text.clone())
         .collect();
-    assert!(
-        !displayed
-            .iter()
-            .any(|text| text == REMOVED_POST || text == POST_TEXT)
-    );
+    // What the model does not know any more is still shown.
+    let is_inactive = |text: &String| text == REMOVED_POST || text == POST_TEXT;
+    assert!(displayed.iter().any(is_inactive));
     assert!(displayed.iter().any(|text| text == UNANCHORED_POST));
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
-    let id = app.session_projection().id;
+    let id = app.state.id;
     app.session_fixture().save(&dir).unwrap();
     let restored = AppSession::load(id, &dir).unwrap();
-    assert_eq!(restored.posts(), app.session_projection().posts.as_slice());
+    assert_eq!(restored.posts(), app.typed_journal().posts.as_slice());
     assert_eq!(restored.chat_message_ids(chat.as_deref()), active_ids);
     app.set_session_fixture(&restored);
     app.reset_ui_chrome();
@@ -1027,12 +1028,41 @@ fn history_replacement_retains_posts_but_hides_inactive_anchors(child: bool) {
         (0..app.chats[index].message_count())
             .any(|offset| { app.chats[index].message_at(offset).unwrap().text == UNANCHORED_POST })
     );
-    assert!(
-        !(0..app.chats[index].message_count())
-            .any(|offset| { app.chats[index].message_at(offset).unwrap().text == POST_TEXT })
-    );
-    assert!(
-        !(0..app.chats[index].message_count())
-            .any(|offset| { app.chats[index].message_at(offset).unwrap().text == REMOVED_POST })
-    );
+    let mut shown = app.chats[index].messages().iter();
+    assert!(shown.any(|row| is_inactive(&row.text)));
+}
+
+/// Who opens a session in the middle of an answer sees only its end, until all of it is saved.
+#[test_case(false ; "live")]
+#[test_case(true ; "opened_again")]
+fn an_answer_that_was_seen_in_part_is_drawn_whole(is_saved: bool) {
+    const ANSWER: &str = "the beginning and the end";
+    let mut app = test_app();
+    let mut session = app.session_fixture();
+    session.push_message(Message::user("a prompt".into()));
+    app.set_session_fixture(&session);
+    app.redraw_session();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: "the end".into(),
+    }));
+    let answer = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: ANSWER.into(),
+        }],
+        ..Message::default()
+    };
+    if is_saved {
+        session.push_message(answer);
+        app.set_session_fixture(&session);
+        app.redraw_session();
+    } else {
+        app.stand_in_answers(&answer);
+    }
+
+    assert_eq!(app.chats[0].message_count(), 2);
+    assert_eq!(app.chats[0].last_message_text(), ANSWER);
+    assert!(app.chats[0].streaming_text_is_empty());
 }

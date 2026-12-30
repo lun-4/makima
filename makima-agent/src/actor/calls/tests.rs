@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_lite::future;
-use makima_domain::LockExt;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{
@@ -934,6 +933,7 @@ fn a_message_after_a_cancel_reads_what_the_output_hook_left() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CutBy {
     Cancel,
+    Stop,
     Rewind,
     Close,
     Suspend,
@@ -942,6 +942,7 @@ enum CutBy {
 /// Both calls were cancelled together. The hook of one is done by the time that
 /// somebody does not want to wait for the other.
 #[test_case(CutBy::Cancel ; "another_cancel")]
+#[test_case(CutBy::Stop ; "a_stop")]
 #[test_case(CutBy::Rewind ; "a_rewind")]
 #[test_case(CutBy::Close ; "close")]
 #[test_case(CutBy::Suspend ; "suspend")]
@@ -966,6 +967,7 @@ fn an_output_hook_ends_for_who_does_not_wait(by: CutBy) {
         let agent = manager.root().unwrap();
         match by {
             CutBy::Cancel => drop(root.actor.cancel_local(1)),
+            CutBy::Stop => manager.stop_turns(),
             // It fails while the turn winds down, and that can be over by now.
             CutBy::Rewind => drop(agent.begin_rewind()),
             CutBy::Close => root.actor.close(),
@@ -979,7 +981,7 @@ fn an_output_hook_ends_for_who_does_not_wait(by: CutBy) {
         bounded(turn.wait()).await;
         let saved = String::from_utf8(root.log().await).unwrap();
         assert!(!saved.contains(FAILURE), "{saved}");
-        if matches!(by, CutBy::Cancel | CutBy::Rewind) {
+        if matches!(by, CutBy::Cancel | CutBy::Stop | CutBy::Rewind) {
             root.settled().await;
             drop(agent.begin_rewind().unwrap());
             let held_back = format!("{HOOK_CUT_OFF} '{}' {NOT_FINISHED}.", AskingHook::PLUGIN);
@@ -1048,15 +1050,20 @@ fn the_output_hook_of_a_stopped_background_call_ends_with_the_session(limit: boo
 /// Makima dies while the turn that the user cancelled waits for an output hook.
 /// The turn does not go on after that, and no call of it runs again. A message
 /// that was sent after the cancel does go on.
-#[test_case(false ; "nothing_else_waits")]
-#[test_case(true ; "a_message_waits")]
-fn a_crash_after_a_cancel_does_not_bring_the_turn_back(message: bool) {
+#[test_case(false, false ; "nothing_else_waits")]
+#[test_case(false, true ; "a_message_waits")]
+#[test_case(true, false ; "of_a_stopped_thread")]
+fn a_crash_after_a_cancel_does_not_bring_the_turn_back(stop: bool, message: bool) {
     smol::block_on(async {
         let root = Root::new(vec![calls([stays(0)])], 1).await;
         let hooks = AskingHook::install(&root.registry);
         let turn = root.submit().await;
         root.wait_started(1).await;
-        root.actor.cancel_local(0);
+        if stop {
+            root.handle.manager.stop_turns();
+        } else {
+            root.actor.cancel_local(0);
+        }
         let hangs = next_hook(&hooks).await;
         if message {
             root.submit().await;

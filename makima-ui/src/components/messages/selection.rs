@@ -372,7 +372,7 @@ mod tests {
     use crate::selection::{Selection, SelectionZone};
     use crate::theme::{self, InMemoryThemesProvider};
     use makima_config::UiConfig;
-    use makima_lua::EventHandle;
+    use makima_lua::LuaPort;
     use makima_lua::test_support::EventHandleTestExt;
     use makima_providers::{ImageMediaType, ImageSource};
     use ratatui::layout::Rect;
@@ -600,7 +600,7 @@ mod tests {
             ..UiConfig::default()
         };
         let themes = Arc::new(InMemoryThemesProvider::bundled());
-        let mut panel = MessagesPanel::new(config, EventHandle::disconnected_for_test(), themes);
+        let mut panel = MessagesPanel::new(config, LuaPort::disconnected_for_test(), themes);
         panel.push(message(DisplayRole::Assistant, "bot> ", "**a**"));
         panel.rebuild_line_cache();
         let area = Rect::new(0, 0, panel.viewport_width, 1);

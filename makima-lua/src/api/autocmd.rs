@@ -557,8 +557,8 @@ impl FromLua for ExecOpts {
 /// `duration_ms` (the execution alone, without the wait for a permission or a
 /// file lock). A call that never started, like a denied one, has neither.
 /// `background` is true for a call that ended in the background, after its turn
-/// went on without it. A call that a cancel interrupts in the TUI fires no
-/// `"ToolDone"`.
+/// went on without it. The calls that it made have only their `parent_tool_id`.
+/// A call that a cancel interrupts in the TUI fires no `"ToolDone"`.
 /// `"CompactionStarted"` fires when any compaction begins (manual, automatic
 /// or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 /// `context_size` and `context_window`.
@@ -579,9 +579,13 @@ impl FromLua for ExecOpts {
 /// `data.session_id`: the session left behind, and the one now focused, which
 /// also has `data.previous_session_id` except on initial startup.
 /// `"SessionStatusChanged"` carries `data.session_id`, `data.title`,
-/// `data.focused` and `data.status` (`"working"`, `"needs_input"` or
-/// `"idle"`). `"SessionViewChanged"` fires once for each change to what the
-/// interactive frontend shows for a session, and its `ev.data` is the view,
+/// `data.focused`, and `data.status` and `data.previous` (`"working"`,
+/// `"needs_input"` or `"idle"`). In a ukai thread `"SessionFocusChanged"` fires whenever a
+/// client opens the thread or comes back to it, and no other event tells of a
+/// change of its status: `"SessionStatusChanged"`, `"SessionReset"`,
+/// `"SessionCwdChanged"`, `"SplashShown"` and `"SplashHidden"` come from the
+/// makima TUI alone. `"TurnEnd"` fires everywhere. `"SessionViewChanged"` fires once
+/// for each change to what the interactive frontend shows for a session, and its `ev.data` is the view,
 /// as `makima.ui.session_view` returns it; a session that closes fires once
 /// more with `closed = true`, after its chats' closed views.
 /// `"SessionCwdChanged"` carries `data.cwd`, the session's new working

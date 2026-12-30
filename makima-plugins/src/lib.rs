@@ -5,7 +5,8 @@
 use include_dir::{Dir, include_dir};
 
 /// One top-level directory per plugin, holding every file under `plugins/`
-/// except `tests/` directories and READMEs.
+/// except `tests/` directories and READMEs, and without the feature `ukai` the
+/// plugin that is only of use with it.
 pub static PLUGINS: Dir<'static> = include_dir!("$OUT_DIR/plugins");
 
 #[cfg(test)]
@@ -26,7 +27,13 @@ mod tests {
     const CALL_END: &str = "})";
     const WINDOW_PLACES: [&str; 2] = ["kind = ", "split = "];
 
+    /// `rc` is there only with the feature.
+    const UKAI_PLUGIN: &str = "rc";
+
     fn is_runtime(rel: &Path) -> bool {
+        if cfg!(not(feature = "ukai")) && rel.starts_with(UKAI_PLUGIN) {
+            return false;
+        }
         let in_tests = rel
             .components()
             .any(|component| component == Component::Normal(TESTS_DIR.as_ref()));

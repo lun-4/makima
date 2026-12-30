@@ -29,7 +29,13 @@ fn middle_scroll_app() -> App {
 }
 
 fn activate_middle_scroll(app: &mut App) -> Instant {
-    let area = app.zones.find(SelectionZone::Messages).unwrap().area;
+    let area = app
+        .screen
+        .pointer
+        .zones
+        .find(SelectionZone::Messages)
+        .unwrap()
+        .area;
     let anchor = area.bottom() - 2;
     for (kind, row) in [
         (MouseEventKind::Down(MouseButton::Middle), anchor),
@@ -56,7 +62,7 @@ fn middle_scroll_lifecycle_routing(event: Event) {
     route_terminal_lifecycle(&mut outgoing, &Event::FocusGained);
     let _ = tick_session(&mut outgoing, true, now + MIDDLE_SCROLL_STEP);
     assert_eq!(outgoing.main_chat().scroll_top(), MIDDLE_SCROLL_START);
-    assert_eq!(outgoing.cancel_middle_scroll(), Dirty::NO);
+    assert_eq!(outgoing.screen.pointer.cancel_middle(), Dirty::NO);
 
     let now = activate_middle_scroll(&mut outgoing);
     let mut focused = 0;
@@ -68,7 +74,7 @@ fn middle_scroll_lifecycle_routing(event: Event) {
     assign_session_focus(&mut incoming, &mut focused, 0);
     let _ = tick_session(&mut outgoing, true, now + MIDDLE_SCROLL_STEP);
     assert_eq!(outgoing.main_chat().scroll_top(), MIDDLE_SCROLL_START);
-    assert_eq!(outgoing.cancel_middle_scroll(), Dirty::NO);
+    assert_eq!(outgoing.screen.pointer.cancel_middle(), Dirty::NO);
 
     let now = activate_middle_scroll(&mut outgoing);
     activate_middle_scroll(&mut incoming);
@@ -79,7 +85,7 @@ fn middle_scroll_lifecycle_routing(event: Event) {
         route_terminal_lifecycle(app, &Event::FocusGained);
         let _ = tick_session(app, true, now + MIDDLE_SCROLL_STEP);
         assert_eq!(app.main_chat().scroll_top(), MIDDLE_SCROLL_START);
-        assert_eq!(app.cancel_middle_scroll(), Dirty::NO);
+        assert_eq!(app.screen.pointer.cancel_middle(), Dirty::NO);
     }
 }
 

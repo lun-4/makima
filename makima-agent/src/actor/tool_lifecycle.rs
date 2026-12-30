@@ -100,6 +100,27 @@ impl ToolMailbox {
             && self.revision == Some(revision)
     }
 
+    /// What the controller has to hear now. {settled} is the last turn of a
+    /// root that is idle.
+    pub(crate) fn due(&self, settled: Option<TurnId>) -> Option<ToolLifecycleTrigger> {
+        if self.owner.is_cancelled() || self.closing || self.reservation.is_some() {
+            return None;
+        }
+        if (self.faulted || !self.facts.is_empty()) && !self.nudged {
+            return Some(ToolLifecycleTrigger::Facts);
+        }
+        (self.open && self.facts.is_empty() && settled.is_some() && self.idle_notified != settled)
+            .then_some(ToolLifecycleTrigger::Idle)
+    }
+
+    pub(crate) fn notified(&mut self, trigger: ToolLifecycleTrigger, settled: Option<TurnId>) {
+        match trigger {
+            ToolLifecycleTrigger::Facts => self.nudged = true,
+            ToolLifecycleTrigger::Idle => self.idle_notified = settled,
+            ToolLifecycleTrigger::Request | ToolLifecycleTrigger::Closing => {}
+        }
+    }
+
     pub(crate) fn push(&mut self, fact: ToolFact) {
         if self.closing || self.faulted || self.owner.is_cancelled() {
             return;

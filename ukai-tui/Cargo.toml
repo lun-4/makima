@@ -1,0 +1,36 @@
+[package]
+name = "ukai-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "ukai's TUI: the threads of all your machines, in the terminal"
+license.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+color-eyre = { workspace = true }
+crossterm = { workspace = true }
+flume = { workspace = true }
+futures-lite = { workspace = true }
+jiff = { workspace = true }
+makima-agent = { workspace = true }
+makima-config = { workspace = true }
+makima-domain = { workspace = true }
+makima-lua = { workspace = true }
+makima-providers = { workspace = true }
+makima-storage = { workspace = true }
+makima-ui = { workspace = true }
+ratatui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+smol = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+ukai-client = { workspace = true }
+ukai-core-host = { workspace = true, features = ["milestones"] }
+ukai-protocol = { workspace = true }
+unicode-width = { workspace = true }
+
+[dev-dependencies]
+makima-ui = { workspace = true, features = ["test-support"] }
+test-case = { workspace = true }

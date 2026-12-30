@@ -46,8 +46,9 @@ impl StoredStateRecord {
 pub enum StateChange {
     InputHold {
         held: bool,
-        /// The hold keeps every origin waiting, not only the user's: a
-        /// child's unstarted turns held by a restart with continuation off.
+        /// The hold keeps every origin waiting, not only the user's: after a
+        /// stop, or a child's unstarted turns held by a restart with
+        /// continuation off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         every_origin: bool,
     },
@@ -646,6 +647,17 @@ impl StoredScopeState {
         self.input_held && (self.hold_every_origin || *origin == StoredTurnOrigin::User)
     }
 
+    /// Whether the user stopped {turn} while it ran, and its end is not in the
+    /// log. A stop holds every turn that waits, and nothing starts under that
+    /// hold, so one without waiting input was running before.
+    pub fn was_stopped(&self, turn: &TurnId) -> bool {
+        self.input_held && self.hold_every_origin && !self.turn_inputs.contains_key(turn)
+    }
+
+    pub fn has_stopped_turn(&self) -> bool {
+        self.admitted.keys().any(|turn| self.was_stopped(turn))
+    }
+
     /// Admits the messages again that joined {turn}, which ends before it took
     /// them. They become a turn that is held for the user. The log does not
     /// say who sent them, so this is for the main agent only: the parent of a
@@ -682,9 +694,10 @@ impl StoredScopeState {
                 input: input.clone(),
             }),
         });
+        // A stop held more than this, and that stays so.
         let hold = StateChange::InputHold {
             held: true,
-            every_origin: false,
+            every_origin: self.hold_every_origin,
         };
         start.into_iter().chain(joined).chain([hold]).collect()
     }
@@ -1266,13 +1279,32 @@ mod tests {
         ContextMeasurement, HistoryTip, MAX_PLUGIN_VALUE_BYTES, MAX_PLUGIN_VALUE_DEPTH,
         MAX_STORED_TURN_RESULTS, MeasuredTip, SessionStateView, StateChange, StateFoldError,
         StoredAgentConfig, StoredAgentRecord, StoredBackgroundCall, StoredCallResult,
-        StoredCallStatus, StoredDelivery, StoredDeliveryOp, StoredStateRecord, StoredTurnResult,
+        StoredCallStatus, StoredDelivery, StoredDeliveryOp, StoredJoinedInput, StoredScopeState,
+        StoredStateRecord, StoredTurnResult,
     };
     use makima_domain::id::{AgentId, MakimaId, TurnId};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
     use test_case::test_case;
+
+    /// Else opening a stopped thread would have the turns of plugins run.
+    #[test_case(true ; "after_a_stop")]
+    #[test_case(false ; "after_a_failed_turn")]
+    fn a_message_that_joined_does_not_weaken_the_hold(hold_every_origin: bool) {
+        let turn = TurnId::generate();
+        let input = StoredJoinedInput { input: json!({}) };
+        let scope = StoredScopeState {
+            hold_every_origin,
+            joined_inputs: [(turn, [(MakimaId::generate(), input)].into())].into(),
+            ..StoredScopeState::default()
+        };
+        let hold = scope.hold_joined_input(&turn).pop();
+        assert!(matches!(
+            hold,
+            Some(StateChange::InputHold { held: true, every_origin }) if every_origin == hold_every_origin
+        ));
+    }
 
     const SLOT: &str = "test.slot";
     fn config() -> Value {

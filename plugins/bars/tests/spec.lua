@@ -365,6 +365,18 @@ case("every_item_in_place", function()
   eq(built.spinner.content[1].style, "spinner")
 end)
 
+case("daemon_item_tells_whose_the_session_is_and_what_it_waits_for", function()
+  local function shown(daemon)
+    local daemon_item = bars.session_items(session_view({ daemon = daemon }), {}, HOME).daemon
+    return daemon_item and daemon_item.content
+  end
+  eq(shown(nil), nil)
+  eq(shown({ status = "pending", waiting_for = {} }), "[to daemon]")
+  eq(shown({ status = "pending", waiting_for = { "bash: make" } }), "[to daemon, after bash: make]")
+  eq(shown({ status = "pending", waiting_for = { "a", "b", "c" } }), "[to daemon, after a and 2 more]")
+  eq(shown({ status = "attached", waiting_for = {} }), "[daemon]")
+end)
+
 case("spinner_only_while_busy", function()
   eq(bars.agent_items(agent_view(), session_view()).spinner, nil)
   local spinner = bars.agent_items(agent_view(), session_view({ restoring = true })).spinner
@@ -438,6 +450,21 @@ case("seeds_from_view_lists", function()
   eq(batch[MAIN .. "/model"].scope.agent, MAIN_REF)
   eq(batch[SESSION .. "/permission"].scope.session, SESSION)
   eq(text(batch[SESSION .. "/current"].content), "Main")
+end)
+
+case("a_session_with_the_id_of_its_agent_keeps_both_items", function()
+  local session = { active_agent = SESSION, displayed_agent = SESSION }
+  local agent = { agent = SESSION }
+  setup({ session_view(session) }, { { view = agent_view(agent), agent = MAIN_REF } })
+  autocmds.AgentViewChanged({ data = agent_view(agent), agent = handle(MAIN_REF) })
+  autocmds.SessionViewChanged({ data = session_view(session) })
+  eq(batches[1][SESSION .. "/model"].scope.agent, MAIN_REF)
+  eq(batches[1][SESSION .. "/permission"].scope.session, SESSION)
+  for _, batch in ipairs(batches) do
+    for id, item in pairs(batch) do
+      eq(item ~= false, true, id)
+    end
+  end
 end)
 
 case("each_view_event_publishes_one_batch", function()

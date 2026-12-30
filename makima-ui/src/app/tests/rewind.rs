@@ -1,5 +1,4 @@
 use super::*;
-use crate::app::shell::ShellEvent;
 use crate::components::ToolStatus;
 use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use test_case::test_case;
@@ -41,7 +40,7 @@ fn double_esc_idle_without_runtime_reports_unavailable() {
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(actions.is_empty());
     assert!(!app.rewind_picker.is_open());
-    assert!(!app.rewind_pending);
+    assert!(!app.phase.is_rewinding());
 }
 
 #[test]
@@ -49,20 +48,15 @@ fn rewind_entries_list_the_newest_prompt_first_and_planning_last() {
     const OLDEST: &str = "oldest prompt";
     const CUT: &str = "cut prompt";
     const NEWEST: &str = "newest prompt";
-    let prompt = |text: &str, cut_off: bool| RewindTarget {
-        id: RewindTargetId::Message(MakimaId::generate()),
-        prompt: Some(Message::user(text.into())),
+    let prompt = |text: &str, cut_off: bool| RewindTarget::Prompt {
+        text: Some(text.into()),
         cut_off,
     };
     let targets = [
         prompt(OLDEST, false),
         prompt(CUT, true),
         prompt(NEWEST, false),
-        RewindTarget {
-            id: RewindTargetId::PlanningSession,
-            prompt: None,
-            cut_off: false,
-        },
+        RewindTarget::PlanningSession,
     ];
     let order: Vec<_> = rewind_entries(&targets)
         .into_iter()
@@ -81,10 +75,8 @@ fn rewind_entries_list_the_newest_prompt_first_and_planning_last() {
 
 #[test]
 fn a_prompt_of_only_images_is_not_the_planning_session() {
-    let image = ImageSource::new(ImageMediaType::Png, "AAAA".into());
-    let target = RewindTarget {
-        id: RewindTargetId::Message(MakimaId::generate()),
-        prompt: Some(Message::user_with_images(String::new(), vec![image])),
+    let target = RewindTarget::Prompt {
+        text: None,
         cut_off: false,
     };
     let entries = rewind_entries(&[target]);
@@ -135,7 +127,7 @@ fn rewind_picker_groups_targets_warns_and_routes_selection() {
         Position::default(),
     );
     assert!(matches!(actions.as_slice(), [Action::CommitRewind(2)]));
-    assert!(app.rewind_pending);
+    assert!(app.phase.is_rewinding());
     assert_eq!(app.input_box.buffer.value(), "keep draft");
 }
 
@@ -168,6 +160,31 @@ fn committed_rewind_rebuilds_only_root_context_and_restores_input() {
     assert_eq!(app.chats[0].last_message_text(), NOTE);
 }
 
+/// Nobody but the client that went back is told of it, and the journal says it.
+#[test]
+fn a_rewind_of_another_client_redraws_the_chat() {
+    const FIRST: &str = "first prompt";
+    const CUT: &str = "cut prompt";
+    const NOTE: &str = "Files stay changed; tasks keep running.";
+    let mut app = test_app();
+    let mut session = app.session_fixture();
+    session.push_message(Message::user(FIRST.into()));
+    session.push_message(Message::user(CUT.into()));
+    app.set_session_fixture(&session);
+    app.redraw_session();
+    assert_eq!(app.chats[0].last_message_text(), CUT);
+    app.input_box.set_input("a draft".into());
+    let target = session.chat_message_ids(None)[0];
+    session.fork(Some(target), NOTE.into()).unwrap();
+    app.fixture.journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
+
+    app.follow_saved();
+
+    assert_eq!(app.chats[0].message_at(0).unwrap().text, FIRST);
+    assert_eq!(app.chats[0].last_message_text(), NOTE);
+    assert_eq!(app.input_box.buffer.value(), "a draft");
+}
+
 /// A resend redraws the chat of its agent from the history it kept, streams
 /// the new answer below, and leaves the other chats alone. Whichever chat is
 /// in {front}, both keep their drafts.
@@ -185,7 +202,7 @@ fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>, front: usize
         app.update(Msg::Paste(DRAFTS[chat].into()));
     }
     for chat in &mut app.chats {
-        chat.flush();
+        chat.settle();
         chat.push_user_message(PROMPT);
         chat.push_user_message(OLD_ANSWER);
     }
@@ -201,7 +218,7 @@ fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>, front: usize
         text: NEW_ANSWER.into(),
     }));
     let redrawn = usize::from(child.is_some());
-    app.chats[redrawn].flush();
+    app.chats[redrawn].settle();
     assert_eq!(app.chats[redrawn].message_count(), 2);
     assert_eq!(app.chats[redrawn].message_at(0).unwrap().text, PROMPT);
     assert_eq!(app.chats[redrawn].last_message_text(), NEW_ANSWER);
@@ -242,7 +259,7 @@ fn a_failed_resend_shows_the_old_answer_again() {
         history: HistorySnapshot::new(vec![prompt, answer]),
         context_size: ANSWERED_TOKENS,
     }));
-    app.main_chat().flush();
+    app.main_chat().settle();
     assert_eq!(app.chats[0].message_count(), 2);
     assert_eq!(app.chats[0].last_message_text(), OLD_ANSWER);
     assert_eq!(app.chats[0].context_size, ANSWERED_TOKENS);
@@ -324,32 +341,39 @@ fn a_resend_redraws_the_calls_inside_a_call() {
 #[test]
 fn a_resend_keeps_the_rows_of_a_running_shell_command() {
     const PROMPT: &str = "prompt whose request goes out again";
-    const COMMAND: &str = "! make";
     const OUTPUT: &str = "built";
     let mut app = streaming_app();
-    let agent = AgentId::generate();
-    app.chats[0].agent_id = Some(agent);
+    let agent = app.chats[0].agent_id.unwrap();
     app.main_chat().push_user_message(PROMPT);
-    app.main_chat().push_user_message(COMMAND);
-    let id = app.shell.reserve_for(agent);
-    app.handle_shell_event(ShellEvent::Start {
-        id: id.clone(),
-        command: "make".into(),
-    });
-    app.update(agent_msg(AgentEvent::HistoryRewound {
-        history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
-        context_size: 0,
-    }));
+    let (far, id) = start_shell(&mut app, agent, "make");
+    let shown = app.chats[0].message_count();
+    app.redraw_session();
     assert_eq!(app.chats[0].in_progress_count(), 1);
-    app.handle_shell_event(ShellEvent::Done {
-        id,
-        output: OUTPUT.into(),
-        is_error: false,
-    });
-    assert_eq!(app.chats[0].message_count(), 3);
-    assert_eq!(app.chats[0].message_at(1).unwrap().text, COMMAND);
-    assert!(app.chats[0].last_message_text().contains(OUTPUT));
+    end_shell(&mut app, &far, &id, OUTPUT);
+    // Nobody but the chat had the prompt.
+    assert_eq!(app.chats[0].message_count(), shown - 1);
+    assert_eq!(app.chats[0].message_at(0).unwrap().text, "! make");
+    let said = app.chats[0].messages().last().unwrap().tool_output.as_ref();
+    assert_eq!(said.unwrap().as_text(), OUTPUT);
     assert_eq!(app.chats[0].in_progress_count(), 0);
+}
+
+/// Its next event may be minutes away, in a long call.
+#[test]
+fn a_redraw_leaves_a_running_subagent_at_work() {
+    let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
+    app.submit_prompt(queued_msg("go on"));
+    received_input(&input_rx);
+    app.take_turn();
+    let child = app.selected_agent_id().unwrap();
+    let root = bind_test_session_root(&mut app);
+    register_restored_child(&mut app, child, root, TASK_ID, "research");
+
+    app.redraw_session();
+
+    let index = app.agent_chat_index[&child];
+    assert_ne!(index, 0);
+    assert!(!app.chats[index].is_finished());
 }
 
 /// Esc can overtake the redraw a resend asks for. The cut is saved, so the
@@ -402,7 +426,7 @@ fn cancelling_rewind_picker_keeps_the_draft_and_chat() {
     );
     assert!(app.update(Msg::Key(key(KeyCode::Esc))).is_empty());
     assert!(!app.rewind_picker.is_open());
-    assert!(app.rewind_guard.is_none());
+    assert!(app.rewind_offer.is_none());
     assert_eq!(app.input_box.buffer.value(), "keep draft");
     assert_eq!(app.chats[0].last_message_text(), "keep chat");
 }

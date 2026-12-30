@@ -1,4 +1,8 @@
-use std::{mem, sync::Arc};
+use std::{
+    mem,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crossterm::event::KeyEvent;
 use makima_agent::{SharedBuf, SnapshotLine, SpanStyle};
@@ -27,6 +31,8 @@ use crate::theme;
 use unicode_width::UnicodeWidthStr;
 
 /// Blank rows kept between two windows of the same stack.
+/// How long the cursor of a window waits for its plugin to hear of a scroll.
+const HEARD_LIMIT: Duration = Duration::from_secs(2);
 const STACK_GAP: u16 = 1;
 
 /// A top band, a bottom band, and the scrollable middle. When the window is too
@@ -78,6 +84,8 @@ struct FloatWindow {
     /// Set for a window with a `kind`.
     size: Option<WindowSize>,
     scroll_offset: usize,
+    /// Cells hidden on the left, for lines that a wider client has room for.
+    left: u16,
     cached_lines: Arc<Vec<SnapshotLine>>,
     /// Locked at the last render. Only [`refresh_layout`] writes here, so
     /// scroll math stays consistent between frames.
@@ -88,6 +96,10 @@ struct FloatWindow {
     pinned_bot: Rect,
     scrollbar_hit: Option<ScrollbarHit>,
     cursor: usize,
+    /// How often the user scrolled that the plugin did not hear of yet, and
+    /// until when that is waited for: one that reads no events never does.
+    unheard_scrolls: usize,
+    hears_until: Option<Instant>,
     visible: bool,
     /// An agent opened it to get an answer from the user.
     awaited: bool,
@@ -131,6 +143,14 @@ impl FloatWindow {
         }
     }
 
+    fn max_left(&self) -> u16 {
+        let widest = self.cached_lines.iter().map(|line| {
+            let spans = line.spans.iter();
+            spans.map(|span| span.text.width()).sum::<usize>()
+        });
+        saturating_u16(widest.max().unwrap_or(0)).saturating_sub(self.last_content.width)
+    }
+
     /// Takes in what the plugin wrote and asked for. False once the plugin has
     /// closed the window.
     fn sync(&mut self, dirty: &mut Dirty) -> bool {
@@ -144,6 +164,9 @@ impl FloatWindow {
                 Ok(WinCommand::SetConfig(patch)) => self.config.apply_patch(patch),
                 Ok(WinCommand::SetCursor(row)) => self.set_cursor(row),
                 Ok(WinCommand::SetVisible(visible)) => self.visible = visible,
+                Ok(WinCommand::ScrollHeard(_)) => {
+                    self.unheard_scrolls = self.unheard_scrolls.saturating_sub(1);
+                }
                 Ok(WinCommand::Close) | Err(flume::TryRecvError::Disconnected) => return false,
                 Err(flume::TryRecvError::Empty) => return true,
             }
@@ -151,8 +174,16 @@ impl FloatWindow {
         }
     }
 
+    /// A plugin moves the cursor to show a row. One that does not know yet
+    /// where the user scrolled to would take the view away from there.
     fn set_cursor(&mut self, row: usize) {
-        let cursor_moved = row != self.cursor;
+        if self
+            .hears_until
+            .is_some_and(|until| until <= Instant::now())
+        {
+            (self.unheard_scrolls, self.hears_until) = (0, None);
+        }
+        let cursor_moved = row != self.cursor && self.unheard_scrolls == 0;
         self.cursor = row;
         self.bring_cursor_into_view(cursor_moved);
     }
@@ -192,7 +223,7 @@ impl FloatWindow {
     }
 }
 
-pub(crate) struct FloatManager {
+pub struct FloatManager {
     windows: Vec<FloatWindow>,
     focused_id: Option<u32>,
     focused_rect: Option<Rect>,
@@ -270,6 +301,7 @@ impl FloatManager {
             size: config.kind.map(WindowSize::new),
             config,
             scroll_offset: 0,
+            left: 0,
             cached_lines,
             viewport_h: 1,
             last_content: Rect::default(),
@@ -278,6 +310,8 @@ impl FloatManager {
             pinned_bot: Rect::default(),
             scrollbar_hit: None,
             cursor: 0,
+            unheard_scrolls: 0,
+            hears_until: None,
             visible,
             awaited: false,
             event_tx,
@@ -320,7 +354,14 @@ impl FloatManager {
     /// True when a below-split input window (the ask form) is live. Mirrors
     /// the `visible` gate so a hidden window does not count.
     pub fn below_is_input(&self) -> bool {
-        self.windows.iter().any(|w| w.visible && w.is_form())
+        self.form().is_some()
+    }
+
+    pub fn form(&self) -> Option<u32> {
+        let mut windows = self.windows.iter();
+        windows
+            .find(|w| w.visible && w.is_form())
+            .map(|window| window.id)
     }
 
     pub fn focused_form(&self) -> Option<u32> {
@@ -331,8 +372,8 @@ impl FloatManager {
     /// Promotes the below-split input window to focused (used on deferral
     /// promotion). No-op if none exists.
     pub fn focus_input_window(&mut self) {
-        if let Some(w) = self.windows.iter().find(|w| w.visible && w.is_form()) {
-            self.focused_id = Some(w.id);
+        if let Some(form) = self.form() {
+            self.focused_id = Some(form);
             self.focused_rect = None;
         }
     }
@@ -487,8 +528,8 @@ impl FloatManager {
         mem::take(&mut self.hits)
     }
 
-    pub fn is_focused_window(&self, id: u32) -> bool {
-        self.focused_id == Some(id)
+    pub fn focused_window(&self) -> Option<u32> {
+        self.focused_id
     }
 
     pub fn scroll_window(&mut self, id: u32, delta: i32) {
@@ -496,8 +537,7 @@ impl FloatManager {
     }
 
     /// Runs {scroll} for the user, and tells the plugin the new place. What the
-    /// plugin sent before counts first: it was meant for the old place, and
-    /// would undo the scroll.
+    /// plugin sent before counts first: it was meant for the old place.
     fn user_scroll(&mut self, id: u32, scroll: impl FnOnce(&mut FloatWindow)) {
         let Some(win) = self.windows.iter_mut().find(|win| win.id == id) else {
             return;
@@ -511,13 +551,37 @@ impl FloatManager {
         scroll(win);
         if win.scroll_offset != before {
             let top = saturating_u32(1 + win.layout().reserved_top + win.scroll_offset);
-            let _ = win.event_tx.try_send(WinEvent::Scroll { top });
+            if win.event_tx.try_send(WinEvent::Scroll { top }).is_ok() {
+                win.unheard_scrolls += 1;
+                win.hears_until = Some(Instant::now() + HEARD_LIMIT);
+            }
         }
     }
 
     /// A click outside the focused window {id}.
     pub fn dismiss(&mut self, id: u32) {
         self.remove_windows(|win| win.id == id && win.config.close_on_click_outside);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_moved(&self, id: u32) -> bool {
+        self.windows.iter().any(|win| win.id == id && win.left > 0)
+    }
+
+    /// Whether the lines of {id} are wider than it is, or are moved to the side.
+    pub fn is_wide(&self, id: u32) -> bool {
+        let win = self.windows.iter().find(|win| win.id == id);
+        win.is_some_and(|win| win.left > 0 || win.max_left() > 0)
+    }
+
+    /// Positive {cells} show what is further right.
+    pub fn scroll_window_sideways(&mut self, id: u32, cells: i16) -> Dirty {
+        let Some(win) = self.windows.iter_mut().find(|win| win.id == id) else {
+            return Dirty::NO;
+        };
+        let before = win.left;
+        win.left = before.saturating_add_signed(cells).min(win.max_left());
+        Dirty::from(win.left != before)
     }
 
     /// Delivers a click to the focused float, translating the pointer to a
@@ -555,7 +619,7 @@ impl FloatManager {
             let col = 1 + pos.x.saturating_sub(win.last_content.x);
             (
                 saturating_u32(row.clamp(1, lines.max(1))),
-                col.min(win.last_content.width.max(1)),
+                col.min(win.last_content.width.max(1)) + win.left,
             )
         };
         let _ = win.event_tx.try_send(WinEvent::Click { row, col });
@@ -672,6 +736,8 @@ impl FloatManager {
             });
             win.last_content = content_area;
         }
+        win.left = win.left.min(win.max_left());
+        let sideways = (0, win.left);
 
         let layout = win.layout();
         let pinnable = content_area.height.saturating_sub(1);
@@ -712,7 +778,7 @@ impl FloatManager {
             })
             .collect();
 
-        frame.render_widget(Paragraph::new(lines), scroll_area);
+        frame.render_widget(Paragraph::new(lines).scroll(sideways), scroll_area);
 
         for (area, end) in [
             (win.pinned_top, top),
@@ -722,7 +788,7 @@ impl FloatManager {
                 .iter()
                 .map(snapshot_to_line)
                 .collect();
-            frame.render_widget(Paragraph::new(pinned), area);
+            frame.render_widget(Paragraph::new(pinned).scroll(sideways), area);
         }
 
         win.scrollbar_hit = if scrollable > usize::from(win.viewport_h) {
@@ -1374,6 +1440,45 @@ mod tests {
 
         assert_eq!(scrolls(&events), [14]);
         assert_eq!(mgr.scroll_line(0), Some(13));
+    }
+
+    /// The plugin is behind a socket, so it can move the cursor for a while
+    /// before it knows where the user is.
+    #[test]
+    fn a_cursor_move_from_before_the_plugin_heard_of_a_scroll_does_not_undo_it() {
+        const ROWS: usize = 20;
+        let mut mgr = FloatManager::new();
+        let (_events, commands) = open_with_lines(&mut mgr, &["row"; ROWS]);
+        mgr.windows[0].refresh_layout(5);
+        for _ in 0..2 {
+            mgr.scroll_window(0, -3);
+        }
+        for heard in 0..2 {
+            for row in [ROWS - 5, ROWS - 1] {
+                commands.send(WinCommand::SetCursor(row)).unwrap();
+            }
+            let _ = mgr.tick();
+            assert_eq!(mgr.scroll_line(0), Some(6), "{heard} heard");
+            commands.send(WinCommand::ScrollHeard(None)).unwrap();
+        }
+        commands.send(WinCommand::SetCursor(ROWS - 5)).unwrap();
+        commands.send(WinCommand::SetCursor(ROWS - 1)).unwrap();
+        let _ = mgr.tick();
+        assert_eq!(mgr.scroll_line(0), Some(15));
+    }
+
+    /// Such as a log that only writes lines and marks the last one.
+    #[test]
+    fn a_window_whose_plugin_reads_no_events_follows_its_cursor_again() {
+        const ROWS: usize = 20;
+        let mut mgr = FloatManager::new();
+        let (_events, commands) = open_with_lines(&mut mgr, &["row"; ROWS]);
+        mgr.windows[0].refresh_layout(5);
+        mgr.scroll_window(0, -3);
+        mgr.windows[0].hears_until = Some(Instant::now());
+        commands.send(WinCommand::SetCursor(ROWS - 1)).unwrap();
+        let _ = mgr.tick();
+        assert_eq!(mgr.scroll_line(0), Some(15));
     }
 
     #[test]
@@ -2379,6 +2484,7 @@ mod tests {
             config: make_config(),
             size: None,
             scroll_offset: 0,
+            left: 0,
             cached_lines,
             viewport_h: 1,
             last_content: Rect::default(),
@@ -2387,6 +2493,8 @@ mod tests {
             pinned_bot: Rect::default(),
             scrollbar_hit: None,
             cursor: 0,
+            unheard_scrolls: 0,
+            hears_until: None,
             visible: true,
             awaited: false,
             event_tx,
@@ -2843,6 +2951,42 @@ mod tests {
             serx.drain().any(|e| matches!(e, WinEvent::Resize { .. })),
             "{EXPECT_SPLIT_DRAWN}: split joins layout via view_split",
         );
+    }
+
+    /// A window is as wide as the client that opened it wants. Others have to get at the rest.
+    #[test]
+    fn a_line_wider_than_the_window_scrolls_sideways() {
+        const WIDE: &str = "0123456789abcdef";
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, event_rx, _cmd_tx) = make_channels();
+        let mut config = make_config();
+        config.width = Dimension::Abs(12);
+        mgr.open(make_buf(&["short", WIDE]), config, true, event_tx, cmd_rx);
+        let area = Rect::new(0, 0, 40, 10);
+        let draw = |mgr: &mut FloatManager| {
+            let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    mgr.begin_frame();
+                    mgr.view(frame, area);
+                })
+                .unwrap();
+            let cells = terminal.backend().buffer().content().iter();
+            cells.map(|cell| cell.symbol()).collect::<String>()
+        };
+        assert!(draw(&mut mgr).contains("0123456789│"));
+        assert_eq!(mgr.scroll_window_sideways(0, 4), Dirty::YES);
+        assert!(draw(&mut mgr).contains("│456789abcd"));
+        event_rx.drain();
+        let content = mgr.windows[0].last_content;
+        mgr.click_at(0, Position::new(content.x, content.y + 1));
+        let clicked = event_rx.try_recv();
+        assert!(matches!(clicked, Ok(WinEvent::Click { row: 2, col: 5 })));
+        let _ = mgr.scroll_window_sideways(0, i16::MAX);
+        assert!(draw(&mut mgr).contains("6789abcdef│"));
+        assert_eq!(mgr.scroll_window_sideways(0, 1), Dirty::NO);
+        let _ = mgr.scroll_window_sideways(0, i16::MIN);
+        assert!(draw(&mut mgr).contains("0123456789│"));
     }
 
     #[test]

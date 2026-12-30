@@ -1,0 +1,13 @@
+{
+  "about": "a login that ends with the link is told",
+  "behaviour": ["dialog-6"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": 1, "method": "_makima/commands/frontend", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "request": {"type": "open_login_picker"}}}},
+    {"on": "thread", "expect": {"method": "_makima/session/login"}},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"see": {"thread": {"dialog": null}}},
+    {"see": {"notices": [{"text": {"has": "login"}, "is_error": true}]}}
+  ]
+}

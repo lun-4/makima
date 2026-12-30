@@ -269,8 +269,6 @@ impl OptionProjection {
 
 struct SessionState {
     handle: SessionHandle,
-    #[cfg(test)]
-    test: tests::TestOverrides,
     orchestration: Option<Arc<AgentOrchestration>>,
     pending: PendingState,
     command_registry: makima_commands::CommandRegistry,
@@ -286,42 +284,22 @@ struct SessionState {
 
 impl SessionState {
     fn manager(&self) -> &AgentManagerHandle {
-        #[cfg(test)]
-        if let Some(graph) = &self.test.graph {
-            return &graph.manager;
-        }
         &self.handle.manager
     }
 
     fn answers(&self) -> &AnswerRouter {
-        #[cfg(test)]
-        if let Some(graph) = &self.test.graph {
-            return &graph.answers;
-        }
         &self.handle.answers
     }
 
     fn input_tx(&self) -> &InteractiveInputSender {
-        #[cfg(test)]
-        if let Some(graph) = &self.test.graph {
-            return &graph.input_tx;
-        }
         &self.handle.input_tx
     }
 
     fn cancellation(&self) -> &SessionCancellation {
-        #[cfg(test)]
-        if let Some(graph) = &self.test.graph {
-            return &graph.cancellation;
-        }
         &self.handle.cancellation
     }
 
     fn coordinator(&self) -> &SessionCoordinatorHandle {
-        #[cfg(test)]
-        if let Some(coordinator) = &self.test.coordinator {
-            return coordinator;
-        }
         &self.handle.coordinator
     }
 }
@@ -414,31 +392,45 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         }
     }
 
-    if let Some(session) = &server.session {
-        refuse_asks(session);
-    }
-    if let Some(dispatch) = server.dispatch.as_mut() {
-        let dispatched = (&mut dispatch.future).await;
-        respond_dispatch(&mut server, dispatched).await;
-    }
-    if let Some(session) = &server.session {
-        // Nobody would read what the work in flight reports.
+    finish(
+        &mut server,
         smol::future::or(
-            finish_in_flight(session, params.config.background_wait_limit()),
-            smol::future::or(
-                async {
-                    let _ = output_closed.recv_async().await;
-                },
-                reader_gone(std::io::stdout()),
-            ),
-        )
-        .await;
-    }
-    close_session(&mut server).await;
+            async {
+                let _ = output_closed.recv_async().await;
+            },
+            reader_gone(std::io::stdout()),
+        ),
+        params.config.background_wait_limit(),
+    )
+    .await;
     drop(server);
     writer_task.await;
 
     Ok(())
+}
+
+/// The client closed its input: the prompt still dispatching and the work in
+/// flight end first, unless {output_closed} disconnects, as nobody would read
+/// what they report. Then the session closes.
+async fn finish(
+    server: &mut Server,
+    output_gone: impl Future<Output = ()>,
+    wait_limit: Option<Duration>,
+) {
+    if let Some(session) = &server.session {
+        refuse_asks(session);
+    }
+    let finished = async {
+        if let Some(dispatch) = server.dispatch.as_mut() {
+            let dispatched = (&mut dispatch.future).await;
+            respond_dispatch(server, dispatched).await;
+        }
+        if let Some(session) = &server.session {
+            finish_in_flight(session, wait_limit).await;
+        }
+    };
+    smol::future::or(finished, output_gone).await;
+    close_session(server).await;
 }
 
 /// Writes each message as a line until {output} fails, as it does once the
@@ -637,6 +629,19 @@ fn session_open_error(id: MakimaId, error: OpenSessionError) -> AcpError {
     }
 }
 
+/// As [`session_open_error`], and says so when somebody runs the session elsewhere.
+async fn refused_open(params: &AcpParams, id: MakimaId, error: OpenSessionError) -> AcpError {
+    if matches!(error, OpenSessionError::Busy(_))
+        && let Some(elsewhere) = params.elsewhere.clone()
+    {
+        let held = smol::unblock(move || elsewhere.busy(id)).await;
+        if let Some(held) = held {
+            return session_registration_error(held);
+        }
+    }
+    session_open_error(id, error)
+}
+
 /// A session of its own for {cwd}, on the model new sessions start from.
 async fn new_seed(params: &AcpParams, cwd: &Path) -> StoredSession {
     let model = if params.model_explicit {
@@ -693,7 +698,11 @@ async fn new_session(
     )
     .await;
     let permissions = load_permissions(&project_config)?;
-    close_session(srv).await;
+    // The old session closes only once the new one is there, and does nothing
+    // more until then.
+    if let Some(session) = &srv.session {
+        cancel_work(session);
+    }
     let seed = new_seed(params, &req.cwd).await;
     let id = seed.id;
     let (snapshot, mode) = open_acp_session(
@@ -932,7 +941,7 @@ async fn open_acp_session(
     } else {
         headless::default_preparation(providers)
     };
-    let prepared = prepare(
+    let prepared = match prepare(
         OpenRequest {
             params: interactive_params(params, cwd, srv.elicitation),
             durability: Durability::Persistent {
@@ -950,31 +959,33 @@ async fn open_acp_session(
         PrepareOptions::default(),
     )
     .await
-    .map_err(|error| {
-        services
-            .permission_error
-            .take()
-            .unwrap_or_else(|| session_open_error(id, error))
-    })?;
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Err(match services.permission_error.take() {
+                Some(refused) => refused,
+                None => refused_open(params, id, error).await,
+            });
+        }
+    };
     let handle = prepared
         .publish()
         .await
         .map_err(|error| session_open_error(id, error))?;
-    let bound = match services.lua.into_bound() {
-        Ok(bound) => bound,
+    let opened = services.lua.into_bound().and_then(|bound| {
+        let config = bound
+            .root
+            .target
+            .effective_config()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| SESSION_ENDED_MESSAGE.to_owned())?;
+        Ok((bound, config.mode.id().key().to_owned()))
+    });
+    let (bound, mode) = match opened {
+        Ok(opened) => opened,
         Err(error) => {
             close_handle(&handle).await;
             return Err(session_registration_error(error));
-        }
-    };
-    let mode = match bound.root.target.effective_config() {
-        Ok(Some(config)) => config.mode.id().key().to_owned(),
-        result => {
-            close_handle(&handle).await;
-            return Err(session_registration_error(result.err().map_or_else(
-                || SESSION_ENDED_MESSAGE.to_owned(),
-                |error| error.to_string(),
-            )));
         }
     };
     // Keep the active session until the replacement is ready to publish.
@@ -1070,21 +1081,6 @@ async fn close_session(srv: &mut Server) {
     state
         .answers()
         .refuse_permissions(permission_answers.into_values());
-    #[cfg(test)]
-    if let Some(coordinator) = &state.test.coordinator
-        && let Err(error) = coordinator.close().await
-    {
-        warn!(%error, "failed to close test coordinator");
-    }
-    #[cfg(test)]
-    if let Some(graph) = state.test.graph {
-        graph
-            .manager
-            .suspend(headless::SESSION_SHUTDOWN_TIMEOUT)
-            .await;
-        graph.manager.journal().invalidate_state_access();
-        graph.task.cancel().await;
-    }
     close_handle(&state.handle).await;
     state.command_projection_task.cancel().await;
     state.event_pump.finish().await;
@@ -1114,15 +1110,10 @@ async fn install_session(
         ),
     );
     bound.bind_commands(&handle, &command_registry, &command_target);
-    let BoundHeadless {
-        root: trusted_root,
-        orchestration,
-        ..
-    } = bound;
     let coordinator = &handle.coordinator;
     let pending = Arc::new(Mutex::new(Pending {
         continuing_root: handle.continuing_root().clone(),
-        ask_root: Some(trusted_root.target.clone()),
+        ask_root: Some(bound.root.target.clone()),
         ..Pending::default()
     }));
     let session_id = SessionId::from(handle.session_id.to_string());
@@ -1175,23 +1166,17 @@ async fn install_session(
     );
     let session = srv.session.insert(SessionState {
         handle,
-        #[cfg(test)]
-        test: Default::default(),
-        orchestration: Some(orchestration),
+        orchestration: Some(Arc::clone(&bound.orchestration)),
         pending,
         command_registry,
         command_target,
-        command_root: trusted_root,
+        command_root: bound.root.clone(),
         command_projection_task,
         event_pump,
         option_projection: Some(option_projection),
         option_projection_task,
     });
-    if session.handle.was_existing() {
-        srv.lua_event_handle
-            .notify_state_restored(session.command_root.target.clone());
-    }
-    session.handle.activate();
+    bound.start(&session.handle);
     session.handle.release_load_memory();
     option_snapshot
 }
@@ -1669,60 +1654,66 @@ fn handle_notification(srv: &Server, method: &str, raw: &Value) {
                 return;
             };
             if let Ok(session) = validate_session(srv, requested) {
-                let (cancellations, permission_answers) = {
-                    let mut pending = session.pending.lock_unpoisoned();
-                    let pending = &mut *pending;
-                    pending.cancels += 1;
-                    if pending.cancellation_in_progress() {
-                        return;
-                    }
-                    let mut cancellations: Vec<_> = pending
-                        .operation
-                        .iter_mut()
-                        .chain(&mut pending.queued)
-                        .chain(&mut pending.background)
-                        .filter_map(PendingOperation::start_cancelling)
-                        .collect();
-                    pending.cancelling_continuations.clear();
-                    if !pending.continuing_root.is_empty()
-                        && let Ok(actor) = session.command_root.target.actor()
-                    {
-                        for turn_id in std::mem::take(&mut pending.continuing_root) {
-                            if let Some(ticket) = actor.turn_ticket(turn_id)
-                                && ticket.peek().is_none()
-                            {
-                                if !cancellations
-                                    .iter()
-                                    .any(|cancel| cancel.turn_id() == Some(turn_id))
-                                {
-                                    cancellations.push(WorkCancel::Scope(
-                                        CancelScope::Turn(ticket.clone()),
-                                        session.cancellation().clone(),
-                                    ));
-                                }
-                                pending.cancelling_continuations.push(ticket);
-                            }
-                        }
-                    }
-                    if cancellations.is_empty()
-                        && pending.operation.is_none()
-                        && pending.cancelling_continuations.is_empty()
-                    {
-                        return;
-                    }
-                    let permission_answers = std::mem::take(&mut pending.permissions);
-                    pending.elicitations.clear();
-                    (cancellations, permission_answers)
-                };
-                session
-                    .answers()
-                    .refuse_permissions(permission_answers.into_values());
-                for cancellation in cancellations {
-                    cancellation.cancel();
-                }
+                cancel_work(session);
             }
         }
         _ => debug!(method, "unknown notification"),
+    }
+}
+
+/// Cancels what the client waits for and what goes on by itself. The session
+/// stays open.
+fn cancel_work(session: &SessionState) {
+    let (cancellations, permission_answers) = {
+        let mut pending = session.pending.lock_unpoisoned();
+        let pending = &mut *pending;
+        pending.cancels += 1;
+        if pending.cancellation_in_progress() {
+            return;
+        }
+        let mut cancellations: Vec<_> = pending
+            .operation
+            .iter_mut()
+            .chain(&mut pending.queued)
+            .chain(&mut pending.background)
+            .filter_map(PendingOperation::start_cancelling)
+            .collect();
+        pending.cancelling_continuations.clear();
+        if !pending.continuing_root.is_empty()
+            && let Ok(actor) = session.command_root.target.actor()
+        {
+            for turn_id in std::mem::take(&mut pending.continuing_root) {
+                if let Some(ticket) = actor.turn_ticket(turn_id)
+                    && ticket.peek().is_none()
+                {
+                    if !cancellations
+                        .iter()
+                        .any(|cancel| cancel.turn_id() == Some(turn_id))
+                    {
+                        cancellations.push(WorkCancel::Scope(
+                            CancelScope::Turn(ticket.clone()),
+                            session.cancellation().clone(),
+                        ));
+                    }
+                    pending.cancelling_continuations.push(ticket);
+                }
+            }
+        }
+        if cancellations.is_empty()
+            && pending.operation.is_none()
+            && pending.cancelling_continuations.is_empty()
+        {
+            return;
+        }
+        let permission_answers = std::mem::take(&mut pending.permissions);
+        pending.elicitations.clear();
+        (cancellations, permission_answers)
+    };
+    session
+        .answers()
+        .refuse_permissions(permission_answers.into_values());
+    for cancellation in cancellations {
+        cancellation.cancel();
     }
 }
 

@@ -9,6 +9,7 @@ use super::WinOpts;
 use crate::api::util::command::{WinCommand, WinEvent};
 use crate::api::util::lua_serde::into_lua_serde;
 use crate::docs::{FnDoc, ParamDoc};
+use crate::runtime::act_for;
 
 /// All mutable state is in `Cell`s so every Lua method takes a shared
 /// borrow and `recv` never needs to re-borrow mutably after waking.
@@ -98,6 +99,7 @@ impl From<WinEvent> for RecvEvent {
             WinEvent::Click { row, col } => Self::Click { row, col },
             WinEvent::Scroll { top } => Self::Scroll { top },
             WinEvent::Close => Self::Close,
+            WinEvent::By { event, .. } => Self::from(*event),
         }
     }
 }
@@ -166,7 +168,18 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
             };
             match event {
                 Ok(event) => {
+                    let (client, event) = match event {
+                        WinEvent::By { client, event } => {
+                            act_for(&lua, client);
+                            (Some(client), *event)
+                        }
+                        event => (None, event),
+                    };
                     match event {
+                        WinEvent::Scroll { .. } => {
+                            let this = ud.borrow::<WinHandle>()?;
+                            this.send(WinCommand::ScrollHeard(client));
+                        }
                         WinEvent::Close => ud.borrow::<WinHandle>()?.closed.set(true),
                         WinEvent::Resize { width, height } => {
                             let this = ud.borrow::<WinHandle>()?;

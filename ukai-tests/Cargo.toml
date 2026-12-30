@@ -1,0 +1,37 @@
+[package]
+name = "ukai-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Tests of the whole of ukai: daemons, workers, and every client"
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+async-tungstenite = { workspace = true }
+base64 = { workspace = true }
+event-listener = { workspace = true }
+flume = { workspace = true }
+futures-lite = { workspace = true }
+libc = { workspace = true }
+makima-agent = { workspace = true }
+makima-domain = { workspace = true }
+makima-protocol = { workspace = true }
+makima-storage = { workspace = true, features = ["test-support"] }
+makima-store-remote = { workspace = true }
+makima-ui = { workspace = true }
+qrcode = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+smol = { workspace = true }
+tempfile = { workspace = true }
+test-case = { workspace = true }
+ukai-client = { workspace = true }
+ukai-daemon = { workspace = true }
+ukai-net = { workspace = true, features = ["test-support"] }
+ukai-phone = { workspace = true }
+ukai-plugins = { workspace = true }
+ukai-protocol = { workspace = true }
+ukai-store = { workspace = true, features = ["test-support"] }
+ukai-web = { workspace = true }
+unicode-width = { workspace = true }

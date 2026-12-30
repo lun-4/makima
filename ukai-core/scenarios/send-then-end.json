@@ -1,0 +1,23 @@
+{
+  "about": "the client ends before the worker said that it has the message: the next one has it as the draft, once, with a warning",
+  "behaviour": ["send-12", "draft-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "into the void"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "prompt": [{"type": "text", "text": "into the void"}]}}, "as": "prompt"},
+    {"see": {"thread": {"draft": {"text": ""}}}},
+    {"wait": 1000},
+    {"user": "restart"},
+    {"include": "parts/lists.json"},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"draft": {"text": "into the void"}}}},
+    {"see": {"notices": [{"text": {"has": "may"}, "is_error": true}]}},
+    {"wait": 1000},
+    {"user": "restart"},
+    {"include": "parts/lists.json"},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"draft": {"text": "into the void"}}}},
+    {"see": {"notices": []}}
+  ]
+}

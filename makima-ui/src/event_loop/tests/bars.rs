@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::AtomicUsize;
 
 use makima_agent::RetryInfo;
 use makima_config::project::GatedFile;
@@ -37,6 +39,7 @@ const CHAT_COST: f64 = 0.25;
 const CONTEXT_SIZE: u32 = 12_000;
 const SAVE_ERROR: &str = "Session not saved";
 pub(super) const BARS_PLUGIN: &str = "bars";
+const USAGE_PLUGIN: &str = "usage";
 const ITEM_ID_SEPARATOR: char = '/';
 const STAND_IN_PLUGIN: &str = "stand_in";
 /// Stands in for the plugin items (usage, goal), at usage's order and
@@ -236,20 +239,24 @@ fn full_order(event_loop: &mut EventLoop<'_>) {
     spawn_child_chat(event_loop);
     event_loop.sessions[0].app.active_chat = 0;
     event_loop.sync_orchestration();
+    let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+    manager
+        .journal()
+        .set_checkpoint_error(Some(SAVE_ERROR.into()));
     let app = &mut event_loop.sessions[0].app;
     app.chats[0].cost = Some(CHAT_COST);
     app.chats[0].context_size = CONTEXT_SIZE;
     app.chats[0].restore_scroll(0, false);
     app.trust_question = Some(TrustQuestion {
-        folder: CanonicalFolder::resolve(app.git_branch.cwd()).unwrap(),
+        folder: CanonicalFolder::resolve(&app.focused_cwd()).unwrap(),
         present: vec![GatedFile::InitLua],
         added: Vec::new(),
     });
-    app.writer_warning = Some(SAVE_ERROR.into());
 }
 
 /// Publishes the views and waits for the plugins to answer them.
 pub(super) fn publish(event_loop: &mut EventLoop<'_>, host: &PluginHost) {
+    event_loop.hear_unshown();
     event_loop.mark_views_dirty();
     event_loop.publish_views();
     host.drain_tasks_for_test();
@@ -322,7 +329,13 @@ fn targets(
     let mut found: Vec<(Rect, ClickTarget)> = Vec::new();
     for y in 0..buffer.area.height {
         for x in 0..buffer.area.width {
-            let Some(target) = app.hits.target_at(Position::new(x, y)).filter(|t| pick(*t)) else {
+            let Some(target) = app
+                .screen
+                .pointer
+                .hits
+                .target_at(Position::new(x, y))
+                .filter(|t| pick(*t))
+            else {
                 continue;
             };
             match found.last_mut() {
@@ -349,7 +362,8 @@ fn is_bar_item(target: ClickTarget) -> bool {
 /// [`GOLDEN_TOP`] in {app}'s working directory, with the home directory as
 /// `~`.
 fn golden_top(app: &App) -> String {
-    let cwd = app.git_branch.cwd().to_string_lossy();
+    let cwd = app.focused_cwd();
+    let cwd = cwd.to_string_lossy();
     let home = makima_storage::paths::home().map(|home| home.to_string_lossy().into_owned());
     let cwd = home
         .and_then(|home| {
@@ -390,6 +404,8 @@ type Shown = Vec<(String, String)>;
 fn shown_items(app: &mut App, width: u16, height: u16) -> (Shown, Shown) {
     let buffer = draw_sized(app, width, height);
     let mut placed: Vec<(Rect, String, String)> = app
+        .screen
+        .pointer
         .drawn_bar_items()
         .map(|(drawn, entry)| (drawn.rect, item_name(entry), covered(&buffer, drawn.rect)))
         .collect();
@@ -431,7 +447,9 @@ fn agent_items(host: &PluginHost, plugin: &str, agent: AgentId) -> BTreeSet<Stri
 
 /// The names of the items scoped to {agent} that the last frame placed.
 fn placed_agent_items(app: &App, agent: AgentId) -> BTreeSet<String> {
-    app.drawn_bar_items()
+    app.screen
+        .pointer
+        .drawn_bar_items()
         .filter(|(_, entry)| entry.item.scope == BarScope::Agent(agent))
         .map(|(_, entry)| item_name(entry))
         .collect()
@@ -617,6 +635,41 @@ fn bars_disabled_top_row_absent_and_plugin_items_render() {
     );
 }
 
+/// They share a host, and so its plugins and the quota.
+#[test]
+fn tabs_that_come_to_the_front_ask_for_the_quota_once() {
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[USAGE_PLUGIN]);
+    let actions = harness._host.ui_action_rx();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asking = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for action in actions {
+            if matches!(action, UiAction::UsageFetch { .. }) {
+                asking.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    let other = Cell::new(None);
+    run_event_loop_with_host(
+        harness,
+        |harness| {
+            other.set(Some(harness.runtime(harness.session())));
+            harness.runtime(harness.session())
+        },
+        |event_loop, host| {
+            event_loop.sessions.extend(other.take());
+            for tab in [0, 1, 0] {
+                event_loop.set_focused(tab);
+                publish(event_loop, host);
+                event_loop.emit_focus_change();
+                host.drain_tasks_for_test();
+            }
+            assert_eq!(asked.load(Ordering::Relaxed), 1);
+        },
+    );
+}
+
 #[test]
 fn replacement_bar_plugin_renders() {
     let harness = RuntimeHarness::new();
@@ -651,7 +704,7 @@ fn click_segment(event_loop: &mut EventLoop<'_>, host: &PluginHost, name: &str) 
         .ui_action_rx()
         .recv_timeout(PUMP_TIMEOUT)
         .expect("the click ran no action");
-    event_loop.render(action);
+    event_loop.render_in(0, action);
     publish(event_loop, host);
     draw(&mut event_loop.sessions[0].app, WIDE)
 }

@@ -16,6 +16,15 @@ pub struct AnswerKey {
 }
 
 impl AnswerKey {
+    /// The key a client names, in an answer or in a request it rebuilt.
+    pub fn from_parts(agent_id: AgentId, ask_id: MakimaId) -> Self {
+        Self { agent_id, ask_id }
+    }
+
+    pub fn ask_id(&self) -> MakimaId {
+        self.ask_id
+    }
+
     pub fn agent_id(&self) -> AgentId {
         self.agent_id
     }
@@ -25,8 +34,15 @@ impl AnswerKey {
 #[error("this ask is no longer pending in the session")]
 pub struct AnswerError;
 
+#[derive(Debug, Default)]
+struct Asks {
+    pending: HashMap<AnswerKey, Sender<String>>,
+    /// Hear of every ask that ended without an answer.
+    watchers: Vec<Sender<AnswerKey>>,
+}
+
 #[derive(Debug, Clone, Default)]
-pub struct AnswerRouter(Arc<Mutex<HashMap<AnswerKey, Sender<String>>>>);
+pub struct AnswerRouter(Arc<Mutex<Asks>>);
 
 impl AnswerRouter {
     pub fn register(&self, agent_id: AgentId) -> PendingAnswer {
@@ -35,7 +51,7 @@ impl AnswerRouter {
             ask_id: MakimaId::generate(),
         };
         let (tx, rx) = flume::bounded(1);
-        self.0.lock_unpoisoned().insert(key.clone(), tx);
+        self.0.lock_unpoisoned().pending.insert(key.clone(), tx);
         PendingAnswer {
             router: self.clone(),
             key,
@@ -44,8 +60,35 @@ impl AnswerRouter {
     }
 
     pub fn answer(&self, key: AnswerKey, payload: String) -> Result<(), AnswerError> {
-        let tx = self.0.lock_unpoisoned().remove(&key).ok_or(AnswerError)?;
+        let tx = self
+            .0
+            .lock_unpoisoned()
+            .pending
+            .remove(&key)
+            .ok_or(AnswerError)?;
         tx.try_send(payload).map_err(|_| AnswerError)
+    }
+
+    pub fn is_pending(&self, key: &AnswerKey) -> bool {
+        self.0.lock_unpoisoned().pending.contains_key(key)
+    }
+
+    /// Whether an agent waits for an answer.
+    pub fn has_pending(&self) -> bool {
+        !self.0.lock_unpoisoned().pending.is_empty()
+    }
+
+    /// The asks from now on that nobody waits for any more although they got
+    /// no answer. One can arrive before the event that asked, so look at
+    /// [`Self::is_pending`] when that comes.
+    pub fn watch_withdrawn(&self) -> Receiver<AnswerKey> {
+        let (watcher, withdrawn) = flume::unbounded();
+        self.0.lock_unpoisoned().watchers.push(watcher);
+        withdrawn
+    }
+
+    pub fn same_router(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Denies permission asks the client can no longer answer, such as after
@@ -83,7 +126,13 @@ impl PendingAnswer {
 
     /// Takes the ask back. Returns whether it was still open.
     pub(crate) fn withdraw(&self) -> bool {
-        self.router.0.lock_unpoisoned().remove(&self.key).is_some()
+        let mut asks = self.router.0.lock_unpoisoned();
+        let was_open = asks.pending.remove(&self.key).is_some();
+        if was_open {
+            asks.watchers
+                .retain(|watcher| watcher.send(self.key.clone()).is_ok());
+        }
+        was_open
     }
 }
 
@@ -121,6 +170,22 @@ mod tests {
         assert!(router.answer(second.key(), FIRST.into()).is_err());
         router.answer(first.key(), FIRST.into()).unwrap();
         assert_eq!(first.try_recv().unwrap(), FIRST);
+    }
+
+    #[test_case(true; "answered")]
+    #[test_case(false; "given_up")]
+    fn only_an_ask_without_an_answer_is_withdrawn(answered: bool) {
+        let router = AnswerRouter::default();
+        let withdrawn = router.watch_withdrawn();
+        let pending = router.register(AgentId::generate());
+        let key = pending.key();
+        assert!(router.is_pending(&key));
+        if answered {
+            router.answer(key.clone(), FIRST.into()).unwrap();
+        }
+        drop(pending);
+        assert!(!router.is_pending(&key));
+        assert_eq!(withdrawn.try_recv().ok(), (!answered).then_some(key));
     }
 
     #[test]

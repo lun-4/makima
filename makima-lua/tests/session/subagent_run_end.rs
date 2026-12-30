@@ -40,7 +40,6 @@ const PROVIDER_FAILURE: &str = "deterministic provider failure";
 const RECOVERED_REPLY: &str = "recovered on the same session";
 const FIRST_REPLY: &str = "READY";
 const SECOND_REPLY: &str = "VIOLET";
-const HISTORY_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -631,31 +630,19 @@ fn subagent_completion_surfaces_reply_to_parent() {
     )
     .expect("send failed");
 
-    // Pump the executor and drain the parent event channel until the subagent's
-    // completed run surfaces its history.
-    let mut found = false;
     let deadline = Instant::now() + TURN_TIMEOUT;
-    while Instant::now() < deadline {
-        for envelope in parent_rx.try_iter() {
-            if let AgentEvent::SubagentHistory { messages, .. } = &envelope.event {
-                let has_reply = messages
-                    .iter()
-                    .any(|m| matches!(m.role, Role::Assistant) && !m.content.is_empty());
-                eprintln!("subagent surfaced history, has reply: {has_reply}");
-                if has_reply {
-                    found = true;
-                }
-            }
-        }
-        if found {
+    loop {
+        let envelope = parent_rx
+            .recv_deadline(deadline)
+            .expect("a completed subagent's reply must reach the parent as SubagentHistory");
+        if let AgentEvent::SubagentHistory { messages, .. } = &envelope.event
+            && messages
+                .iter()
+                .any(|m| matches!(m.role, Role::Assistant) && !m.content.is_empty())
+        {
             break;
         }
-        smol::block_on(async { smol::Timer::after(HISTORY_POLL_INTERVAL).await });
     }
-    assert!(
-        found,
-        "a completed subagent's reply must reach the parent as SubagentHistory"
-    );
 }
 
 /// A real tool context that mimics production for no-run tests: a live parent

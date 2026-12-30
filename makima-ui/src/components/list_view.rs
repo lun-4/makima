@@ -18,7 +18,7 @@ const NO_MATCHES: &str = "  No matches";
 /// Selection and scroll window over a list of rows. Every method takes the
 /// current row count because the owner, not the viewport, holds the items.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct ListViewport {
+pub struct ListViewport {
     pub selected: usize,
     pub offset: usize,
     pub height: usize,
@@ -112,11 +112,11 @@ fn scroll_by(offset: usize, delta: i32) -> usize {
     }
 }
 
-pub(crate) fn apply_scroll_delta(offset: u32, delta: i32) -> u32 {
+pub fn apply_scroll_delta(offset: u32, delta: i32) -> u32 {
     offset.saturating_add_signed(delta.saturating_neg())
 }
 
-pub(crate) struct ModalScroll {
+pub struct ModalScroll {
     offset: u32,
     max_offset: u32,
     viewport_h: u16,
@@ -211,7 +211,7 @@ impl ModalScroll {
 /// The query row of a search overlay: a lead (prompt glyph, spinner) and
 /// the query with its cursor. Rendering and click mapping share the lead,
 /// so a click lands on the character drawn under it.
-pub(crate) struct SearchLine {
+pub struct SearchLine {
     lead: Vec<Span<'static>>,
 }
 

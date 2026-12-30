@@ -1,6 +1,8 @@
 local gemini = require("providers.gemini")
 local t = require("makima.test_helpers")
 
+local OVERLOADED = "The model is overloaded."
+
 local function sse(chunks)
   local frames = {}
   for _, chunk in ipairs(chunks) do
@@ -261,6 +263,17 @@ t.case("stream_call_ids_signatures_and_max_tokens", function()
   t.same(second.input, {})
   assert(first.id ~= second.id, "parallel same-name calls need distinct ids")
   t.eq(result.stop_reason, "max_tokens")
+end)
+
+t.case("error_frame_is_classified", function()
+  for _, case in ipairs({
+    { { code = 503, message = OVERLOADED, status = "UNAVAILABLE" }, "transient" },
+    { { code = 429, message = OVERLOADED, status = "RESOURCE_EXHAUSTED" }, "rate_limit" },
+  }) do
+    local result, err = gemini.stream(sse({ parts({ text = "partial" }), { error = case[1] } }), t.recorder())
+    t.eq(result, nil)
+    t.same(err, { status = case[1].code, message = OVERLOADED, retry = case[2] })
+  end
 end)
 
 t.report()

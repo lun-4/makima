@@ -1,0 +1,23 @@
+{
+  "about": "the primary is off: the user picks another copy to start from",
+  "behaviour": ["start-3"],
+  "steps": [
+    {"on": "main", "expect": {"method": "_ukai/nodes/list", "params": {}}, "as": "nodes"},
+    {"on": "main", "answer": "nodes", "result": [{"id": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "name": "desk", "online": true, "this": false, "client_only": false}, {"id": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "name": "laptop", "online": true, "this": true, "client_only": false}]},
+    {"on": "main", "expect": {"method": "_ukai/projects/list", "params": {}}, "as": "projects"},
+    {"on": "main", "answer": "projects", "result": [{"id": "prj_9f378f13baa4", "name": "app", "primary": {"machine": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "path": "/tmp/.tmpLx5MPZ/project"}, "copies": [], "missing": []}]},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "threads"},
+    {"on": "main", "answer": "threads", "result": []},
+    {"user": "write_new", "text": "@project:app fix it", "machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561"},
+    {"user": "start"},
+    {"on": "route", "expect": {"method": "_ukai/threads/route", "params": {"message": {"text": "@project:app fix it", "machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "machine_chosen": true}}}, "as": "route"},
+    {"on": "route", "answer": "route", "result": {"text": "fix it", "project": "prj_9f378f13baa4", "machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "machine_chosen": true, "warning": null, "machines": [{"machine": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "name": "desk", "place": "primary"}, {"machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "name": "laptop", "place": "will_copy"}]}},
+    {"on": "begin", "expect": {"method": "_ukai/threads/start", "params": {"thread": {"machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "project": "prj_9f378f13baa4", "prompt": "fix it", "from": null}}}, "as": "begin"},
+    {"on": "begin", "answer": "begin", "error": {"code": -32002, "message": "primary desk is offline. Copy from another copy? It may be older or differ.", "data": [{"place": {"machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "path": "/tmp/.tmpCVeMy2/projects/app-9f378f13"}, "copied_at_ms": 1798140599640, "from": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "created_by_ukai": true}]}},
+    {"see": {"new_thread": {"problem": {"has": "desk is offline"}, "question": {"choose_source": ["5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561"]}}}},
+    {"user": "copy_from", "machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561"},
+    {"on": "from", "expect": {"method": "_ukai/threads/start", "params": {"thread": {"machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "project": "prj_9f378f13baa4", "prompt": "fix it", "from": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561"}}}, "as": "from"},
+    {"on": "from", "answer": "from", "result": {"machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "thread": "CiM73mwLUTy5no5v7mUTY"}},
+    {"see": {"new_thread": null}}
+  ]
+}

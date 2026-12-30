@@ -1,0 +1,15 @@
+{
+  "about": "the link breaks during a stop: the waiting messages are in the field",
+  "behaviour": ["stop-2", "queue-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits", "goes_in": "next_step"}, {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}], "background_calls": 0}}},
+    {"see": {"thread": {"waiting": [{"text": "first waits", "goes_in": "Goes in at the next step"}, {"text": "second waits"}]}}},
+    {"user": "stop"},
+    {"on": "thread", "expect": {"method": "session/cancel", "params": {}}},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"see": {"thread": {"draft": {"text": "first waits\n\nsecond waits"}}}},
+    {"see": {"notices": [{"text": {"has": "may not have stopped"}, "is_error": true}, {"text": {"has": "may have arrived"}, "is_error": true}]}}
+  ]
+}

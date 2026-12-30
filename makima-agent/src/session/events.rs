@@ -1,11 +1,14 @@
 use std::future::{Future, poll_fn};
+use std::mem::discriminant;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use flume::{Receiver, Sender};
 use makima_domain::LockExt;
+use makima_domain::id::AgentId;
 
+use crate::calls::CallRef;
 use crate::{AgentEvent, Envelope};
 
 #[derive(Clone)]
@@ -15,31 +18,147 @@ pub enum SessionEvent {
 
 type Observer = Box<dyn FnMut(&Envelope) + Send>;
 
+struct Subscriber {
+    tx: Sender<SessionEvent>,
+    asks_only: bool,
+}
+
 struct PumpState {
     observer: Option<Observer>,
-    subscribers: Option<Vec<Sender<SessionEvent>>>,
+    subscribers: Option<Vec<Subscriber>>,
+    running: Vec<RunningCall>,
+}
+
+/// A running call, with the last event of each kind that shows something of it.
+/// Whoever joins later needs those: the journal tells only that it began.
+struct RunningCall {
+    call: CallRef,
+    shown: Vec<Envelope>,
+    /// Goes on after its turn.
+    moved: bool,
+}
+
+fn agent_of(envelope: &Envelope) -> Option<AgentId> {
+    envelope.subagent.as_ref().map(|subagent| subagent.agent_id)
+}
+
+/// The call that {event} tells something lasting of.
+fn call_of(event: &AgentEvent) -> Option<&CallRef> {
+    match event {
+        AgentEvent::ToolPending { call, .. }
+        | AgentEvent::ToolExecutionStart { call }
+        | AgentEvent::ToolMoved { call, .. }
+        | AgentEvent::ToolBodyCleared { call }
+        | AgentEvent::ToolSnapshot { call, .. }
+        | AgentEvent::ToolHeaderSnapshot { call, .. }
+        | AgentEvent::LiveToolBuf { call, .. }
+        | AgentEvent::ToolAgentLink { call, .. } => Some(call),
+        AgentEvent::ToolStart(start) => Some(&start.call),
+        AgentEvent::ToolDone(done) => Some(&done.call),
+        _ => None,
+    }
+}
+
+impl RunningCall {
+    fn agent(&self) -> Option<AgentId> {
+        self.shown.first().and_then(agent_of)
+    }
+
+    fn show(&mut self, envelope: &Envelope) {
+        let kind = discriminant(&envelope.event);
+        let is_start = matches!(envelope.event, AgentEvent::ToolStart(_));
+        match self.shown.iter_mut().find(|shown| {
+            discriminant(&shown.event) == kind
+                || is_start && matches!(shown.event, AgentEvent::ToolPending { .. })
+        }) {
+            Some(shown) => *shown = envelope.clone(),
+            None => self.shown.push(envelope.clone()),
+        }
+    }
 }
 
 impl PumpState {
-    fn publish(&mut self, envelope: Option<Envelope>) {
-        let Some(subscribers) = self.subscribers.as_mut() else {
+    fn follow_calls(&mut self, envelope: &Envelope) {
+        let agent = agent_of(envelope);
+        if matches!(envelope.event, AgentEvent::TurnOutcome(_)) {
+            self.running
+                .retain(|running| running.moved || running.agent() != agent);
+            return;
+        }
+        let Some(call) = call_of(&envelope.event) else {
             return;
         };
-        let Some(envelope) = envelope else {
+        let index = self
+            .running
+            .iter()
+            .position(|running| running.call.id == call.id && running.agent() == agent);
+        match (&envelope.event, index) {
+            (AgentEvent::ToolDone(_), _) => {
+                self.running.retain(|running| {
+                    running.agent() != agent
+                        || running.call.id != call.id
+                            && running.call.parent.as_ref() != Some(&call.id)
+                });
+            }
+            (AgentEvent::ToolPending { .. } | AgentEvent::ToolStart(_), None) => {
+                let moved = self.running.iter().any(|running| {
+                    running.moved && running.call.root == call.root && running.agent() == agent
+                });
+                self.running.push(RunningCall {
+                    call: call.clone(),
+                    shown: vec![envelope.clone()],
+                    moved,
+                });
+            }
+            (_, None) => {}
+            // It runs again.
+            (AgentEvent::ToolPending { .. }, Some(index)) => {
+                self.running[index].shown = vec![envelope.clone()];
+            }
+            (AgentEvent::ToolBodyCleared { .. }, Some(index)) => {
+                self.running[index].shown.retain(|shown| {
+                    !matches!(
+                        shown.event,
+                        AgentEvent::LiveToolBuf { .. } | AgentEvent::ToolSnapshot { .. }
+                    )
+                });
+            }
+            (AgentEvent::ToolMoved { .. }, Some(index)) => {
+                self.running[index].show(envelope);
+                for running in &mut self.running {
+                    running.moved |= running.call.root == call.root && running.agent() == agent;
+                }
+            }
+            (_, Some(index)) => self.running[index].show(envelope),
+        }
+    }
+
+    fn publish(&mut self, envelope: Option<Envelope>) {
+        let Some(envelope) = envelope.filter(|_| self.subscribers.is_some()) else {
             self.subscribers = None;
             return;
         };
         if let Some(observe) = &mut self.observer {
             observe(&envelope);
         }
+        self.follow_calls(&envelope);
+        let Some(subscribers) = self.subscribers.as_mut() else {
+            return;
+        };
         let closed = matches!(envelope.event, AgentEvent::StreamClosed);
-        subscribers.retain(|tx| !tx.is_disconnected());
-        if let Some((last, others)) = subscribers.split_last() {
-            let event = SessionEvent::Agent(envelope);
-            for tx in others {
-                let _ = tx.send(event.clone());
+        let is_ask = envelope.ask().is_some();
+        subscribers.retain(|subscriber| !subscriber.tx.is_disconnected());
+        let mut takers = subscribers
+            .iter()
+            .filter(|subscriber| is_ask || !subscriber.asks_only)
+            .peekable();
+        let event = SessionEvent::Agent(envelope);
+        while let Some(taker) = takers.next() {
+            if takers.peek().is_none() {
+                let _ = taker.tx.send(event);
+                break;
             }
-            let _ = last.send(event);
+            let _ = taker.tx.send(event.clone());
         }
         if closed {
             self.subscribers = None;
@@ -61,6 +180,7 @@ impl SessionEventPump {
             state: Mutex::new(PumpState {
                 observer: None,
                 subscribers: Some(Vec::new()),
+                running: Vec::new(),
             }),
         })
     }
@@ -70,9 +190,29 @@ impl SessionEventPump {
     }
 
     pub fn subscribe(self: &Arc<Self>) -> SessionSubscription {
+        self.add_subscriber(false, false)
+    }
+
+    /// Begins with what there is to see of the calls that run already, for a
+    /// client that draws them.
+    pub fn join(self: &Arc<Self>) -> SessionSubscription {
+        self.add_subscriber(false, true)
+    }
+
+    /// A subscriber for nothing but the asks.
+    pub fn asks(self: &Arc<Self>) -> SessionSubscription {
+        self.add_subscriber(true, false)
+    }
+
+    fn add_subscriber(self: &Arc<Self>, asks_only: bool, joins: bool) -> SessionSubscription {
         let (tx, rx) = flume::unbounded();
-        if let Some(subscribers) = &mut self.state.lock_unpoisoned().subscribers {
-            subscribers.push(tx);
+        let state = &mut *self.state.lock_unpoisoned();
+        if let Some(subscribers) = &mut state.subscribers {
+            let running = state.running.iter().filter(|_| joins);
+            for shown in running.flat_map(|running| &running.shown) {
+                let _ = tx.send(SessionEvent::Agent(shown.clone()));
+            }
+            subscribers.push(Subscriber { tx, asks_only });
         }
         SessionSubscription {
             pump: Arc::clone(self),
@@ -95,44 +235,177 @@ impl SessionSubscription {
 
     pub fn try_next(&self) -> Option<SessionEvent> {
         let mut state = self.pump.state.lock_unpoisoned();
-        if let Ok(event) = self.rx.try_recv() {
-            return Some(event);
+        loop {
+            if let Ok(event) = self.rx.try_recv() {
+                return Some(event);
+            }
+            state.subscribers.as_ref()?;
+            match self.pump.raw.try_recv() {
+                Ok(envelope) => state.publish(Some(envelope)),
+                Err(flume::TryRecvError::Disconnected) => state.publish(None),
+                Err(flume::TryRecvError::Empty) => return None,
+            }
         }
-        state.subscribers.as_ref()?;
-        match self.pump.raw.try_recv() {
-            Ok(envelope) => state.publish(Some(envelope)),
-            Err(flume::TryRecvError::Disconnected) => state.publish(None),
-            Err(flume::TryRecvError::Empty) => return None,
-        }
-        self.rx.try_recv().ok()
     }
 
     pub async fn next(&self) -> Option<SessionEvent> {
-        let mut raw = pin!(self.pump.raw.recv_async());
         let mut output = pin!(self.rx.recv_async());
-        poll_fn(|cx| {
-            let mut state = self.pump.state.lock_unpoisoned();
-            if let Poll::Ready(event) = output.as_mut().poll(cx) {
-                return Poll::Ready(event.ok());
+        loop {
+            let mut raw = pin!(self.pump.raw.recv_async());
+            let published = poll_fn(|cx| {
+                let mut state = self.pump.state.lock_unpoisoned();
+                if let Poll::Ready(event) = output.as_mut().poll(cx) {
+                    return Poll::Ready(Some(event.ok()));
+                }
+                if let Poll::Ready(event) = raw.as_mut().poll(cx) {
+                    state.publish(event.ok());
+                    return match output.as_mut().poll(cx) {
+                        Poll::Ready(event) => Poll::Ready(Some(event.ok())),
+                        // It was for the other subscribers only.
+                        Poll::Pending => Poll::Ready(None),
+                    };
+                }
+                Poll::Pending
+            })
+            .await;
+            if let Some(event) = published {
+                return event;
             }
-            if let Poll::Ready(event) = raw.as_mut().poll(cx) {
-                state.publish(event.ok());
-                return output.as_mut().poll(cx).map(Result::ok);
-            }
-            Poll::Pending
-        })
-        .await
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use futures_lite::future::poll_once;
+    use makima_providers::TokenUsage;
 
-    use super::{SessionEvent, SessionEventPump};
-    use crate::{AgentEvent, event_stream};
+    use super::{SessionEvent, SessionEventPump, SessionSubscription};
+    use crate::calls::CallRef;
+    use crate::session::AnswerRouter;
+    use crate::{
+        AgentEvent, AgentId, SharedBuf, ToolDoneEvent, TurnCancellationReason, TurnId, TurnOutcome,
+        event_stream,
+    };
 
     const TEXT: [&str; 2] = ["first", "second"];
+
+    #[test]
+    fn an_asks_subscriber_drives_the_others_and_gets_only_asks() {
+        smol::block_on(async {
+            let (guard, raw) = event_stream();
+            let pump = SessionEventPump::new(raw.into_receiver());
+            let all = pump.subscribe();
+            let asks = pump.asks();
+            let mut waiting = Box::pin(asks.next());
+            assert!(poll_once(&mut waiting).await.is_none());
+            let ask = AnswerRouter::default().register(AgentId::generate()).key();
+            for event in [
+                AgentEvent::Nudge,
+                AgentEvent::AuthRequired { ask: ask.clone() },
+                AgentEvent::Nudge,
+            ] {
+                guard.sender().send(event).unwrap();
+            }
+            let Some(SessionEvent::Agent(asked)) = waiting.await else {
+                panic!("expected the ask");
+            };
+            assert_eq!(asked.ask(), Some(&ask));
+            assert!(asks.try_next().is_none());
+            for expected in [None, Some(&ask), None] {
+                let SessionEvent::Agent(event) = all.try_next().unwrap();
+                assert_eq!(event.ask(), expected);
+            }
+        });
+    }
+
+    fn shown_ids(events: &SessionSubscription) -> Vec<(String, &'static str)> {
+        std::iter::from_fn(|| events.try_next())
+            .map(|SessionEvent::Agent(envelope)| match envelope.event {
+                AgentEvent::ToolPending { call, .. } => (call.id, "pending"),
+                AgentEvent::ToolStart(start) => (start.call.id, "start"),
+                AgentEvent::ToolExecutionStart { call } => (call.id, "execution"),
+                AgentEvent::LiveToolBuf { call, .. } => (call.id, "body"),
+                AgentEvent::ToolMoved { call, .. } => (call.id, "moved"),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Also those that another call made, and nothing of what ended.
+    #[test]
+    fn whoever_joins_gets_the_calls_that_run() {
+        const SCRIPT: &str = "script";
+        const READ: &str = "read";
+        const BASH: &str = "bash";
+        const PLAIN: &str = "plain";
+        let (guard, raw) = event_stream();
+        let pump = SessionEventPump::new(raw.into_receiver());
+        let first = pump.subscribe();
+        let script = CallRef::outermost(SCRIPT);
+        let send = |event| guard.sender().send(event).unwrap();
+        let begin = |call: &CallRef| {
+            send(AgentEvent::ToolPending {
+                call: call.clone(),
+                name: call.id.clone(),
+            });
+            send(AgentEvent::ToolExecutionStart { call: call.clone() });
+        };
+        begin(&script);
+        send(AgentEvent::LiveToolBuf {
+            call: script.clone(),
+            body: SharedBuf::new().into(),
+        });
+        begin(&script.child(READ.into()));
+        begin(&CallRef::outermost(PLAIN));
+        send(AgentEvent::ToolDone(Box::new(ToolDoneEvent::error(
+            script.child(READ.into()),
+            READ,
+        ))));
+        send(AgentEvent::ToolMoved {
+            call: script.clone(),
+            tool: SCRIPT.into(),
+            summary: SCRIPT.into(),
+        });
+        send(AgentEvent::ToolBodyCleared {
+            call: script.clone(),
+        });
+        begin(&script.child(BASH.into()));
+        while first.try_next().is_some() {}
+        let shown = |id: &str, kinds: &[&'static str]| {
+            kinds
+                .iter()
+                .map(|kind| (id.to_owned(), *kind))
+                .collect::<Vec<_>>()
+        };
+        let script_shown = shown(SCRIPT, &["pending", "execution", "moved"]);
+        let bash_shown = shown(BASH, &["pending", "execution"]);
+        assert_eq!(
+            shown_ids(&pump.join()),
+            [
+                script_shown.clone(),
+                shown(PLAIN, &["pending", "execution"]),
+                bash_shown.clone()
+            ]
+            .concat()
+        );
+
+        assert!(pump.subscribe().try_next().is_none());
+        send(AgentEvent::TurnOutcome(TurnOutcome::Cancelled {
+            agent_id: AgentId::generate(),
+            turn_id: TurnId::generate(),
+            usage: TokenUsage::default(),
+            num_turns: 1,
+            reason: TurnCancellationReason::User,
+            cost: None,
+            list_cost: None,
+            context_size: 0,
+            context_window: 0,
+            request_end: None,
+        }));
+        while first.try_next().is_some() {}
+        assert_eq!(shown_ids(&pump.join()), [script_shown, bash_shown].concat());
+    }
 
     #[test]
     fn observes_before_ordered_fanout() {

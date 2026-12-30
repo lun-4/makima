@@ -6,7 +6,8 @@ use base64::Engine;
 use image::{ImageBuffer, RgbaImage};
 use makima_agent::{ImageMediaType, ImageSource};
 pub(crate) use makima_providers::image_file::{
-    MAX_IMAGE_BYTES, load_file_image, media_type_for, size_limit_error,
+    ATTACHED_LIMIT_ERROR, MAX_IMAGE_BYTES, has_room_for, load_file_image, media_type_for,
+    size_limit_error,
 };
 
 const MAX_CLIPBOARD_PIXELS: usize = 8_000_000;
@@ -22,6 +23,13 @@ pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaTyp
         .and_then(|word| image_path(&word))
         .filter(|(path, _)| path.is_file())
         .or_else(|| image_path(&text.trim_matches('\'').replace("\\ ", " ")))
+}
+
+/// The images whose paths `text` lists. `None` if it says anything else.
+pub fn listed_images(text: &str) -> Option<Vec<(PathBuf, ImageMediaType)>> {
+    let lines = text.lines().filter(|line| !line.trim().is_empty());
+    let images: Vec<_> = lines.map(try_parse_image_path).collect::<Option<_>>()?;
+    (!images.is_empty()).then_some(images)
 }
 
 fn shell_word(text: &str) -> Option<String> {
@@ -56,7 +64,7 @@ fn image_path(text: &str) -> Option<(PathBuf, ImageMediaType)> {
     Some((path, media_type))
 }
 
-pub(crate) fn load_clipboard_image() -> Result<ImageSource, String> {
+pub fn load_clipboard_image() -> Result<ImageSource, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     let img = cb.get_image().map_err(|e| e.to_string())?;
     let pixels = img
@@ -138,6 +146,13 @@ mod tests {
         fs::write(&file, b"").unwrap();
         let text = format!("{} # comment", file.display());
         assert!(try_parse_image_path(&text).is_none());
+    }
+
+    #[test_case("/a/one.png\n\n/a/two.jpg\n", Some(2) ; "paths")]
+    #[test_case("/a/one.png\nis what I mean", None ; "a_path_and_words")]
+    #[test_case("\n", None ; "nothing")]
+    fn only_paths_are_taken_for_images(text: &str, expected: Option<usize>) {
+        assert_eq!(listed_images(text).map(|images| images.len()), expected);
     }
 
     #[test_case("~/Pictures/photo.jpg", "Pictures/photo.jpg" ; "plain")]

@@ -15,7 +15,7 @@ use isahc::HttpClient;
 use isahc::config::{Configurable, RedirectPolicy};
 use isahc::http::Request;
 use makima_storage::StateDir;
-use makima_storage::auth::{McpAuthData, load_mcp_auth, save_mcp_auth};
+use makima_storage::auth::{McpAuthData, load_mcp_auth, lock_tokens, save_mcp_auth};
 use tracing::{info, warn};
 use url::Url;
 
@@ -72,7 +72,9 @@ pub async fn authenticate(
         return Ok(existing);
     }
 
-    match silent_refresh(storage, server_name, server_url).await {
+    let known = load_mcp_auth(storage, server_name, server_url).and_then(|known| known.tokens);
+    let refused = known.map(|tokens| tokens.access).unwrap_or_default();
+    match silent_refresh(storage, server_name, server_url, &refused).await {
         Ok(Some(data)) => return Ok(data),
         Ok(None) => {}
         Err(e) => {
@@ -239,12 +241,21 @@ pub async fn authenticate(
 }
 
 /// Refresh stored tokens without any user interaction. `Ok(None)` means an
-/// interactive flow is required (no stored auth or no refresh token).
+/// interactive flow is required (no stored auth or no refresh token). Other
+/// processes do the same, and a refresh token may count only once: one that has
+/// stored other tokens than {refused} by now did it already.
 pub async fn silent_refresh(
     storage: &StateDir,
     server_name: &str,
     server_url: &str,
+    refused: &str,
 ) -> Result<Option<McpAuthData>, OAuthError> {
+    let (lock_dir, lock_name) = (storage.clone(), format!("mcp-{server_name}"));
+    let _lock = smol::unblock(move || lock_tokens(&lock_dir, &lock_name))
+        .await
+        .inspect_err(|error| {
+            warn!(server = server_name, %error, "token lock not acquired, refreshing unlocked");
+        });
     let Some(existing) = load_mcp_auth(storage, server_name, server_url) else {
         return Ok(None);
     };
@@ -252,6 +263,10 @@ pub async fn silent_refresh(
     let Some(ref tokens) = existing.tokens else {
         return Ok(None);
     };
+
+    if tokens.access != refused && !tokens.is_expired() {
+        return Ok(Some(existing));
+    }
 
     if tokens.refresh.is_empty() {
         return Ok(None);

@@ -1,12 +1,15 @@
 mod cli;
 mod cmd;
 mod headless;
-mod logging;
 mod print;
 mod project_trust;
 mod sdk_mode;
 mod setup;
-mod storage_setup;
+#[cfg(feature = "ukai")]
+mod ukai;
+#[cfg(not(feature = "ukai"))]
+#[path = "without_ukai.rs"]
+mod ukai;
 mod update;
 
 #[cfg(test)]
@@ -47,8 +50,10 @@ use std::ffi::OsString;
 use clap::Parser;
 
 use cli::Cli;
+use color_eyre::Result;
+use makima_cli::flush_defaults;
+pub(crate) use makima_cli::{logging, storage_setup};
 use makima_lua::Bundle;
-use makima_storage::defaults::flush_all;
 
 const CARGO_PACKAGE_ENV_PREFIX: &str = "CARGO_PKG_";
 const CARGO_PACKAGE_ENV: [&str; 5] = [
@@ -68,12 +73,23 @@ fn main() {
     // keeps a test binary out of the directories a real run reads and writes.
     makima_storage::paths::init().expect("storage paths must be initialized exactly once");
     color_eyre::install().ok();
-    let result = cmd::dispatch(Cli::parse());
+    let arguments: Vec<OsString> = env::args_os().collect();
+    let result = ukai::run_as(&arguments).unwrap_or_else(|| run(&arguments));
     flush_defaults();
     if let Err(e) = result {
         print_error(&e);
         std::process::exit(1);
     }
+}
+
+fn run(arguments: &[OsString]) -> Result<()> {
+    let cli = Cli::parse_from(arguments);
+    if cli.is_worker()
+        && let Err(error) = storage_setup::take_owned_token()
+    {
+        return Err(error.into());
+    }
+    cmd::dispatch(cli)
 }
 
 /// `cargo run` describes makima's own package in the environment. Build
@@ -92,14 +108,6 @@ fn strip_cargo_package_env() {
     for name in names {
         // SAFETY: single-threaded at startup, before any thread or async runtime
         unsafe { env::remove_var(name) };
-    }
-}
-
-/// Writes the defaults still pending, and says on stderr, after the terminal
-/// is restored, what could not be saved.
-pub(crate) fn flush_defaults() {
-    for unsaved in flush_all() {
-        eprintln!("Warning: {unsaved}");
     }
 }
 

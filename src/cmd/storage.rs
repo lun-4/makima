@@ -1,77 +1,27 @@
 //! `makima storage serve | export | prune-archive`.
 
 use std::fs;
-use std::future::Future;
 use std::io::{self, BufRead, BufWriter, ErrorKind, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::Path;
-use std::process;
-use std::sync::Arc;
-use std::time::Duration;
 
-use async_signal::{Signal, Signals};
+use async_signal::Signals;
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail};
+use color_eyre::eyre::Context;
 use futures_lite::StreamExt;
+use makima_cli::{SHUTDOWN_SIGNALS, is_yes, prepare_serve, print_lines};
 use makima_storage::StateDir;
-use makima_storage::lock::{Lock, LockError};
 use makima_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
-use makima_storage::store::netfs::{UNKNOWN_MOUNT_WARNING, probe};
-use makima_storage::store::{self, LOAD_PAGE_BYTES, SqliteStore, StoreError};
-use makima_store_remote::discovery::{self, DiscoveryFile, HostId, SERVER_LOCK_FILE};
-use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH};
-use makima_store_remote::serve_blocking;
-use tracing::warn;
+use makima_storage::store::LOAD_PAGE_BYTES;
+use makima_ui::format_size;
 
-use super::subcmd::print_lines;
-use crate::storage_setup::{import, write_warnings};
-
-pub const UNSPECIFIED_LISTEN_ERR: &str =
-    "listening on every interface needs --advertise with the ws:// url clients connect to";
-pub const ALREADY_SERVING_ERR: &str = "a storage server already runs on this state dir";
 pub const REMOTE_PRUNE_ERR: &str =
     "this makima uses a storage server; run `makima storage prune-archive` on the host";
-pub const SERVING_MSG: &str = "serving makima.db at";
 pub const STOPPED_MSG: &str = "storage server stopped";
 pub const NOTHING_TO_PRUNE_MSG: &str = "nothing to prune: there is no sessions/archive/";
 pub const PRUNE_PROMPT: &str = "delete it? [y/N] ";
 pub const PRUNE_DECLINED_MSG: &str = "kept the archive";
 pub const PRUNED_MSG: &str = "deleted the archive, freed";
-const YES_ANSWERS: [&str; 2] = ["y", "yes"];
-/// A makima probing the server lock holds it for a moment; wait that out
-/// instead of calling it a second server.
-const SERVER_LOCK_WAIT: Duration = Duration::from_secs(1);
-const SERVER_LOCK_POLL: Duration = Duration::from_millis(50);
-const SIZE_UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-const SIZE_STEP: f64 = 1024.0;
-#[cfg(unix)]
-const SHUTDOWN_SIGNALS: [Signal; 2] = [Signal::Int, Signal::Term];
-#[cfg(windows)]
-const SHUTDOWN_SIGNALS: [Signal; 1] = [Signal::Int];
-
-/// A server that imported, bound and announced itself; [`Serving::run`]
-/// serves it. Holds the server lock until dropped, and removes the server
-/// file before it lets the lock go.
-pub struct Serving {
-    store: Arc<SqliteStore>,
-    listener: TcpListener,
-    token: String,
-    _file: ServerFile,
-    _lock: Lock,
-}
-
-/// `storage-server.json`, removed when dropped: a serve that fails or stops
-/// leaves no file naming a server that is not running.
-struct ServerFile(StateDir);
-
-impl Drop for ServerFile {
-    fn drop(&mut self) {
-        if let Err(error) = discovery::remove(&self.0) {
-            warn!(%error, "storage server file not removed");
-        }
-    }
-}
-
 /// `serve` with signals: runs until SIGINT or SIGTERM (Ctrl-C on Windows).
 pub fn serve(dir: &StateDir, listen: SocketAddr, advertise: Option<String>) -> Result<()> {
     let serving = prepare_serve(dir, listen, advertise, &mut io::stderr())?;
@@ -81,85 +31,6 @@ pub fn serve(dir: &StateDir, listen: SocketAddr, advertise: Option<String>) -> R
     })?;
     eprintln!("{STOPPED_MSG}");
     Ok(())
-}
-
-/// Takes the server lock, imports, binds and writes `storage-server.json`.
-pub fn prepare_serve(
-    dir: &StateDir,
-    listen: SocketAddr,
-    advertise: Option<String>,
-    report: &mut dyn Write,
-) -> Result<Serving> {
-    if listen.ip().is_unspecified() && advertise.is_none() {
-        bail!("{UNSPECIFIED_LISTEN_ERR} (--listen {listen})");
-    }
-    fs::create_dir_all(dir.path()).with_context(|| format!("create {}", dir.path().display()))?;
-    match probe(dir.path()) {
-        Ok(Some(fstype)) => {
-            return Err(StoreError::NetworkFilesystem {
-                path: dir.path().display().to_string(),
-                fstype,
-            }
-            .into());
-        }
-        Ok(None) => {}
-        Err(error) => write_warnings(&[format!("{UNKNOWN_MOUNT_WARNING}: {error}")], report)?,
-    }
-    let lock = match Lock::acquire_within(
-        &dir.path().join(SERVER_LOCK_FILE),
-        SERVER_LOCK_WAIT,
-        SERVER_LOCK_POLL,
-    ) {
-        Ok(lock) => lock,
-        Err(LockError::Held { .. }) => match discovery::read(dir).ok().flatten() {
-            Some(running) => bail!(
-                "{ALREADY_SERVING_ERR} (pid {}, {})",
-                running.pid,
-                running.url
-            ),
-            None => bail!(ALREADY_SERVING_ERR),
-        },
-        Err(error) => return Err(error.into()),
-    };
-    let store = store::local(dir)?;
-    write_warnings(&import(&store, dir, report)?, report)?;
-    let listener = TcpListener::bind(listen).with_context(|| format!("listen on {listen}"))?;
-    let url = match advertise {
-        Some(url) => url,
-        None => format!("ws://{}{STORE_PATH}", listener.local_addr()?),
-    };
-    let token = discovery::server_token(dir)?;
-    let file = ServerFile(dir.clone());
-    discovery::write(
-        dir,
-        &DiscoveryFile {
-            url: url.clone(),
-            token: token.clone(),
-            protocol_version: PROTOCOL_VERSION,
-            pid: process::id(),
-            host_id: HostId::current().context("identify this host")?,
-        },
-    )?;
-    writeln!(report, "{SERVING_MSG} {url}")?;
-    Ok(Serving {
-        store,
-        listener,
-        token,
-        _file: file,
-        _lock: lock,
-    })
-}
-
-impl Serving {
-    /// Serves until `shutdown` resolves, then removes the server file.
-    pub fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
-        Ok(serve_blocking(
-            self.store,
-            self.listener,
-            self.token,
-            shutdown,
-        )?)
-    }
 }
 
 /// Every record of the session, one JSON line each, header first: what
@@ -210,7 +81,7 @@ pub fn prune_archive(
         out.flush()?;
         let mut answer = String::new();
         input.read_line(&mut answer)?;
-        if !YES_ANSWERS.contains(&answer.trim().to_lowercase().as_str()) {
+        if !is_yes(&answer) {
             writeln!(out, "{PRUNE_DECLINED_MSG}")?;
             return Ok(());
         }
@@ -229,40 +100,18 @@ fn tree_size(path: &Path) -> io::Result<u64> {
     fs::read_dir(path)?.try_fold(0, |total, entry| Ok(total + tree_size(&entry?.path())?))
 }
 
-fn format_size(bytes: u64) -> String {
-    let mut size = bytes as f64;
-    let mut unit = 0;
-    while size >= SIZE_STEP && unit + 1 < SIZE_UNITS.len() {
-        size /= SIZE_STEP;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} {}", SIZE_UNITS[0])
-    } else {
-        format!("{size:.1} {}", SIZE_UNITS[unit])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use std::thread;
 
     use makima_domain::id::MakimaId;
     use makima_providers::{Message, ModelId};
     use makima_storage::sessions::load_jsonl;
-    use makima_storage::store::Store;
-    use makima_store_remote::RemoteStore;
     use makima_ui::AppSession;
-    use smol::channel;
     use test_case::test_case;
 
     use super::*;
-    use crate::storage_setup::tests::state_dir;
 
-    const LOOPBACK: &str = "127.0.0.1:0";
-    const UNSPECIFIED: &str = "0.0.0.0:7744";
-    const ADVERTISED: &str = "ws://192.168.1.2:7744/v1/store";
     const MODEL: &str = "openai/gpt-4.1";
     const CWD: &str = "/work/project";
     const PROMPT: &str = "hello";
@@ -270,153 +119,8 @@ mod tests {
     const NO: &str = "n\n";
     const YES: &str = "y\n";
 
-    fn loopback() -> SocketAddr {
-        LOOPBACK.parse().unwrap()
-    }
-
-    fn plant_log(dir: &StateDir, id: &str) -> std::path::PathBuf {
-        let sessions = dir.path().join(SESSIONS_DIR);
-        fs::create_dir_all(&sessions).unwrap();
-        let log = sessions.join(format!("{id}.jsonl"));
-        fs::write(
-            &log,
-            format!(
-                "{{\"t\":\"header\",\"v\":4,\"id\":\"{id}\",\"model\":\"m\",\"cwd\":\"/p\",\"created_at\":1}}\n"
-            ),
-        )
-        .unwrap();
-        log
-    }
-
-    #[test]
-    fn serve_imports_then_writes_discovery_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = state_dir(&tmp);
-        let id = MakimaId::generate().to_string();
-        let log = plant_log(&dir, &id);
-        let mut report = Vec::new();
-
-        let serving = prepare_serve(&dir, loopback(), None, &mut report).unwrap();
-
-        assert!(!log.exists());
-        let file = discovery::read(&dir).unwrap().unwrap();
-        assert_eq!(file.pid, process::id());
-        assert_eq!(file.protocol_version, PROTOCOL_VERSION);
-        assert_eq!(file.host_id, HostId::current().unwrap());
-        assert_eq!(
-            file.url,
-            format!(
-                "ws://{}{STORE_PATH}",
-                serving.listener.local_addr().unwrap()
-            )
-        );
-        let report = String::from_utf8(report).unwrap();
-        let lines: Vec<&str> = report.lines().collect();
-        assert_eq!(lines.first(), Some(&"migrating 1 sessions to makima.db..."));
-        assert_eq!(
-            lines.last(),
-            Some(&format!("{SERVING_MSG} {}", file.url).as_str())
-        );
-
-        let (stop, stopped) = channel::bounded::<()>(1);
-        let server = thread::spawn(move || {
-            serving.run(async move {
-                let _ = stopped.recv().await;
-            })
-        });
-        let client = RemoteStore::connect(&file.url, &file.token).unwrap();
-        assert!(client.journal_head(&id).unwrap().is_some());
-        drop(client);
-        stop.close();
-        server.join().unwrap().unwrap();
-    }
-
-    struct BrokenReport;
-
-    impl Write for BrokenReport {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::from(ErrorKind::BrokenPipe))
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn serve_that_fails_after_announcing_itself_removes_the_server_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = state_dir(&tmp);
-
-        assert!(prepare_serve(&dir, loopback(), None, &mut BrokenReport).is_err());
-
-        assert_eq!(discovery::read(&dir).unwrap(), None);
-    }
-
-    #[test]
-    fn serve_refuses_second_instance() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = state_dir(&tmp);
-        let _first = prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
-        let running = discovery::read(&dir).unwrap().unwrap();
-
-        let error = prepare_serve(&dir, loopback(), None, &mut Vec::new())
-            .err()
-            .unwrap()
-            .to_string();
-
-        assert_eq!(
-            error,
-            format!(
-                "{ALREADY_SERVING_ERR} (pid {}, {})",
-                running.pid, running.url
-            )
-        );
-        assert_eq!(discovery::read(&dir).unwrap(), Some(running));
-    }
-
-    #[test_case(None => true; "without_advertise_is_refused")]
-    #[test_case(Some(ADVERTISED) => false; "with_advertise_is_allowed")]
-    fn serve_refuses_unspecified_listen_without_advertise(advertise: Option<&str>) -> bool {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = state_dir(&tmp);
-        let listen: SocketAddr = UNSPECIFIED.parse().unwrap();
-        // Validation happens before the bind, so a taken port does not matter
-        // for the refusal; the allowed case only has to get past it.
-        let result = prepare_serve(&dir, listen, advertise.map(str::to_owned), &mut Vec::new());
-        match result {
-            Err(error) if error.to_string().starts_with(UNSPECIFIED_LISTEN_ERR) => {
-                assert!(discovery::read(&dir).unwrap().is_none());
-                true
-            }
-            _ => false,
-        }
-    }
-
-    #[test]
-    fn serve_removes_discovery_file_on_shutdown() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = state_dir(&tmp);
-        let serving = prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
-        assert!(discovery::read(&dir).unwrap().is_some());
-
-        serving.run(async {}).unwrap();
-
-        assert_eq!(discovery::read(&dir).unwrap(), None);
-        prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
-    }
-
-    #[test]
-    fn serve_keeps_its_token_across_restarts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = state_dir(&tmp);
-        let first = prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
-        let token = discovery::read(&dir).unwrap().unwrap().token;
-        first.run(async {}).unwrap();
-
-        let _second = prepare_serve(&dir, loopback(), None, &mut Vec::new()).unwrap();
-
-        assert_eq!(discovery::read(&dir).unwrap().unwrap().token, token);
+    fn state_dir(tmp: &tempfile::TempDir) -> StateDir {
+        StateDir::from_path(tmp.path().to_path_buf())
     }
 
     #[test]
@@ -526,13 +230,5 @@ mod tests {
                 .unwrap()
                 .ends_with(&format!("{PRUNE_DECLINED_MSG}\n"))
         );
-    }
-
-    #[test_case(0 => "0 B")]
-    #[test_case(1023 => "1023 B")]
-    #[test_case(1536 => "1.5 KiB")]
-    #[test_case(5 << 30 => "5.0 GiB")]
-    fn format_size_cases(bytes: u64) -> String {
-        format_size(bytes)
     }
 }

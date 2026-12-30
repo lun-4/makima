@@ -294,8 +294,8 @@ impl Segment {
         }
     }
 
-    pub fn matches_pending_highlight(&self, id: u64) -> bool {
-        self.pending_highlight == Some(id)
+    pub fn pending_highlight(&self) -> Option<u64> {
+        self.pending_highlight
     }
 
     pub fn apply_highlight_result(&mut self, lines: Vec<Line<'static>>) {
@@ -404,6 +404,13 @@ impl SegmentCache {
         self.msg_count = 0;
     }
 
+    /// Forgets the rows of message {owner} and of all after it.
+    pub fn cut(&mut self, owner: usize) {
+        let end = self.segments.partition_point(|seg| seg.owner < owner);
+        self.segments.truncate(end);
+        self.msg_count = self.msg_count.min(owner);
+    }
+
     #[cfg(test)]
     pub fn push(&mut self, seg: Segment) {
         self.segments.push(seg);
@@ -414,6 +421,14 @@ impl SegmentCache {
         let start = self.segments.partition_point(|seg| seg.owner < owner);
         let end = self.segments.partition_point(|seg| seg.owner <= owner);
         start..end
+    }
+
+    /// Message {owner} is laid out again once it is on screen.
+    pub fn mark_stale(&mut self, owner: usize) {
+        let rows = self.rows_of(owner);
+        for seg in &mut self.segments[rows] {
+            seg.stale = true;
+        }
     }
 
     pub fn take(&mut self, rows: Range<usize>) -> Vec<Segment> {
@@ -504,6 +519,14 @@ impl SegmentCache {
         self.segments
             .iter()
             .rposition(|seg| seg.name.as_ref() == Some(name))
+    }
+
+    /// As [`Self::find`], for a row that can only be there.
+    pub fn find_in(&self, rows: Range<usize>, name: &RowName) -> Option<usize> {
+        let start = rows.start;
+        let mut rows = self.segments[rows].iter();
+        let index = rows.rposition(|seg| seg.name.as_ref() == Some(name))?;
+        Some(start + index)
     }
 
     pub fn len(&self) -> usize {

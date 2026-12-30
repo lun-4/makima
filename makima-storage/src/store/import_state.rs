@@ -320,7 +320,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::input_history::InputHistory;
+    use crate::input_history;
     use crate::model::{read_model, read_recents};
     use crate::sessions::read_prefs;
     use crate::store::contract::history_texts;
@@ -452,12 +452,12 @@ mod tests {
     }
 
     fn holds_history(dir: &StateDir) {
-        let history = InputHistory::load(dir, MAX_ENTRIES);
-        assert_eq!(
-            (0..history.len())
-                .filter_map(|i| history.get(i))
-                .collect::<Vec<_>>(),
-            ["first", "second"]
+        let entries = input_history::read(dir, MAX_ENTRIES);
+        assert!(
+            entries
+                .iter()
+                .map(|entry| &entry.text)
+                .eq(["first", "second"])
         );
     }
 

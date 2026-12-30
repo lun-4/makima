@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::Duration;
@@ -43,14 +43,15 @@ use serde_json::Value;
 
 use super::{
     AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, AgentResidency,
-    DURABLE_CHILD_OF_TEMPORARY, GraphLifecycle, ManagerError, SpawnPublication, SpawnRestoration,
-    UsageLedger,
+    DURABLE_CHILD_OF_TEMPORARY, GraphLifecycle, ManagerError, SHUTDOWN_POLL_INTERVAL,
+    SpawnPublication, SpawnRestoration, UsageLedger,
 };
 use crate::CompactionOutcome;
 use crate::actor::{
-    ActorEvent, ActorHistory, ActorStatus, ChildDelivery, CompactionStatus, DeliveryEvent,
-    DeliveryRejection, MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, PreparedTransaction,
-    PreparedTurn, TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
+    ActorEvent, ActorHistory, ActorLifecycle, ActorStatus, ChildDelivery, CompactionStatus,
+    DeliveryEvent, DeliveryRejection, MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES,
+    PreparedTransaction, PreparedTurn, TurnOrigin, TurnProvenance, TurnResult,
+    graph_quiescence_barrier,
 };
 use crate::agent::branched_mirror;
 use crate::agent::compaction::{CompactionReport, SETTLEMENT_UNSAVED_ERROR};
@@ -2983,6 +2984,53 @@ impl<F: FnMut(&TurnContext) + Send> ActorBackend for CancellableBackend<F> {
     }
 }
 
+/// Stops only once its gate opens, and then keeps what joined the turn as
+/// `Agent::run` does for a turn cancelled before it took its input.
+struct KeepsJoinedBackend {
+    gate: Arc<Gate>,
+}
+
+impl ActorBackend for KeepsJoinedBackend {
+    fn run_turn<'a>(
+        &'a mut self,
+        mut history: ActorHistory<'a>,
+        context: TurnContext,
+        _: AgentInput,
+        _: WorkKind,
+    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async move {
+            self.gate.enter().await;
+            let inbox = context.inbox.as_ref().unwrap();
+            let mut batch = history.input_batch().await;
+            inbox.take_initial_submission();
+            for (submission, input) in inbox.seal_presented_instructions() {
+                batch.append_joined_input(
+                    submission.turn_id,
+                    submission.journal_id.unwrap(),
+                    vec![Message::user(input.message)],
+                );
+            }
+            drop(batch);
+            BackendResult::EnteredRun(TurnOutcome::cancelled(
+                context.agent_id,
+                context.turn_id.unwrap(),
+                TokenUsage::default(),
+                0,
+                context.cancel_reason.cancelled().await,
+            ))
+        })
+    }
+
+    fn run_compact<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        _: TurnContext,
+        _: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+        unreachable!()
+    }
+}
+
 struct SuspendDuringPollBackend {
     current: flume::Sender<crate::CurrentManagedTurn>,
     checked: flume::Sender<bool>,
@@ -5238,6 +5286,69 @@ fn suspend_preserves_active_and_queued_root_and_child_admissions(
     });
 }
 
+/// What joined a turn that has not taken its input yet outlives the close:
+/// the history has it, or the turn that a restart runs again does.
+#[test_case(true, true, false; "cancelled_then_suspended")]
+#[test_case(false, true, true; "suspended")]
+#[test_case(true, false, false; "cancelled_then_shut_down")]
+#[test_case(false, false, false; "shut_down")]
+fn joined_input_outlives_a_close_before_its_turn_takes_input(
+    cancelled: bool,
+    suspend: bool,
+    restarts: bool,
+) {
+    const JOINED: &str = "joined before the turn took its input";
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let gate = Gate::new();
+        let backend = KeepsJoinedBackend {
+            gate: Arc::clone(&gate),
+        };
+        let root = manager
+            .create_root(Vec::new(), None, Box::new(backend))
+            .await
+            .unwrap();
+        let actor = root.actor().unwrap();
+        let turn = actor
+            .submit(input(), None, "first".into(), SubmitWhen::Join.into())
+            .unwrap()
+            .turn_id();
+        yield_until(|| gate.entered.load(Ordering::Acquire) == 1).await;
+        let message = AgentInput {
+            message: JOINED.into(),
+            ..input()
+        };
+        let joined = actor
+            .submit(message, None, "joined".into(), SubmitWhen::Join.into())
+            .unwrap();
+        assert_eq!(joined.turn_id(), turn);
+        if cancelled {
+            actor.cancel_existing();
+        }
+        let closing = manager.clone();
+        let closed = smol::spawn(async move {
+            if suspend {
+                closing.suspend(HANG_GUARD).await
+            } else {
+                closing.shutdown(HANG_GUARD).await
+            }
+        });
+        yield_until(|| actor.snapshot().lifecycle != ActorLifecycle::Open).await;
+        gate.release(1);
+        assert!(closed.await.timed_out.is_empty());
+
+        let snapshot = manager.journal().checkpoint_snapshot().unwrap();
+        let in_history = snapshot.histories[&root.id()]
+            .messages
+            .iter()
+            .any(|message| message.first_text_content() == Some(JOINED));
+        let scope = &snapshot.fold().unwrap().scopes[&Some(root.id())];
+        assert_eq!(in_history, !restarts);
+        assert_eq!(scope.joined_inputs.contains_key(&turn), restarts);
+        assert_eq!(scope.admitted.contains_key(&turn), restarts);
+    });
+}
+
 #[test]
 fn shutdown_still_terminalizes_active_and_queued_turns() {
     smol::block_on(async {
@@ -5549,6 +5660,54 @@ fn temporary_agents_bypass_retention_quota() {
             Some(ManagerError::RetentionLimit { max: QUOTA })
         );
         manager.shutdown(HANG_GUARD).await;
+    });
+}
+
+/// Whoever waits for a chance to hold the tools would never get to wait.
+#[test]
+fn a_failed_try_to_hold_the_tools_does_not_wake_who_made_it() {
+    let (manager, _, current, gate) = active_root(AgentLimits::default());
+    smol::block_on(async {
+        let (finish_tool, tool_finished) = flume::bounded::<()>(1);
+        manager
+            .retain_tool_completion(current.agent_id(), async move {
+                let _ = tool_finished.recv_async().await;
+            })
+            .unwrap();
+        let mut changed = Box::pin(manager.tools_changed());
+        assert_eq!(manager.hold_tools().err(), Some(Vec::new()));
+        assert!(poll_once(&mut changed).await.is_none(), "it woke itself");
+
+        finish_tool.send(()).unwrap();
+        yield_until(|| manager.hold_tools().is_ok()).await;
+        gate.release(1);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// Whoever closes a session saves what is left right after this, and would miss the end of a call
+/// that comes later.
+#[test]
+fn a_shutdown_waits_until_the_end_of_a_call_is_saved() {
+    const TOOL: &str = "bash: make";
+    let (manager, _, current, gate) = active_root(AgentLimits::default());
+    smol::block_on(async {
+        let call = manager.tool_gate().pass(TOOL.to_owned()).await;
+        let is_saved = Arc::new(AtomicBool::new(false));
+        let saving = smol::spawn({
+            let (manager, is_saved) = (manager.clone(), Arc::clone(&is_saved));
+            let agent = current.agent_id();
+            async move {
+                yield_until(|| manager.runner_finished(agent).unwrap()).await;
+                smol::Timer::after(SHUTDOWN_POLL_INTERVAL * 5).await;
+                is_saved.store(true, Ordering::Release);
+                drop(call);
+            }
+        });
+        gate.release(1);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+        assert!(is_saved.load(Ordering::Acquire));
+        saving.await;
     });
 }
 

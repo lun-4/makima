@@ -1,0 +1,15 @@
+{
+  "about": "a message does not go out without an image that cannot be read",
+  "behaviour": ["image-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/config", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "config": {"generation": 0, "model": {"id": {"provider": "mock", "id": "slow"}, "context_window": 128000, "thinking": "yes", "vision": true}, "settings": {"thinking": "off", "fast": false}, "workflow": false, "mode": {"id": "build", "label": "[BUILD]"}, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"user": "attach", "image": {"name": "bad.png", "type": "image/png", "data": "iVBORw0KGgo=", "waits": true}},
+    {"user": "send", "text": "look"},
+    {"image": "bad.png", "is": "failed"},
+    {"on": "thread", "never": {"method": "session/prompt"}},
+    {"see": {"thread": {"draft": {"text": "look"}}}},
+    {"see": {"notices": [{"text": {"has": "bad.png"}, "is_error": true}]}}
+  ]
+}

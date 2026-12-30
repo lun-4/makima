@@ -9,6 +9,7 @@ pub mod calls;
 pub mod checkpoint;
 pub mod client_sessions;
 pub mod defaults;
+pub mod halt;
 pub mod input_history;
 pub mod lock;
 pub mod log;
@@ -102,6 +103,16 @@ pub enum StorageError {
     SlugCollision,
     #[error(transparent)]
     Store(#[from] store::StoreError),
+}
+
+impl StorageError {
+    /// The error of the store, when that is what failed.
+    pub fn store(&self) -> Option<&store::StoreError> {
+        match self {
+            Self::Store(error) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), StorageError> {
@@ -206,6 +217,13 @@ pub fn now_epoch() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 #[cfg(test)]

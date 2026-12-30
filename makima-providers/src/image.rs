@@ -13,7 +13,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures::future::join_all;
 use image::imageops::{self, FilterType};
-use image::{DynamicImage, ImageFormat, ImageReader, RgbImage, Rgba, RgbaImage};
+use image::metadata::Orientation;
+use image::{
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, ImageResult, RgbImage, Rgba, RgbaImage,
+};
 use makima_domain::LockExt;
 use serde::Serialize;
 use tracing::{debug, warn};
@@ -284,8 +287,7 @@ fn decide(data: Arc<str>, declared: ImageMediaType, bounds: &Bounds) -> Result<F
         Some(bytes) => bytes,
         None => decode_base64(data.as_bytes())?,
     };
-    let mut img = image::load_from_memory_with_format(&bytes, format)
-        .map_err(|e| format!("cannot decode: {e}"))?;
+    let mut img = decode_upright(&bytes, format).map_err(|e| format!("cannot decode: {e}"))?;
 
     // Halvings that stay above the image would encode the same pixels again and
     // use up the attempts.
@@ -327,6 +329,16 @@ fn decide(data: Arc<str>, declared: ImageMediaType, bounds: &Bounds) -> Result<F
         "no encoding got the image under {} bytes",
         bounds.bytes
     ))
+}
+
+/// The pixels as they are to be seen. What is encoded from them says nothing of
+/// how the camera was held.
+fn decode_upright(bytes: &[u8], format: ImageFormat) -> ImageResult<DynamicImage> {
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format).into_decoder()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 /// `source` in at most `max_len` base64 characters, as large and as sharp as
@@ -793,6 +805,24 @@ mod tests {
 
     /// Noise with every channel near black or white, which not even a JPEG of
     /// the same size brings under the default limits.
+    /// The camera was held upright, and the pixels lie on their side.
+    #[test]
+    fn a_rewritten_photo_stands_as_it_was_taken() {
+        /// "Turn it by 90 degrees", in the one entry of a TIFF directory.
+        const TURNED: &[u8] = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\
+            \x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        const START: usize = 2;
+        let mut photo = file(&gradient(HIGH_EDGE, LOW_EDGE), ImageFormat::Jpeg);
+        photo.splice(START..START, TURNED.iter().copied());
+        let source = ImageSource::new(ImageMediaType::Jpeg, STANDARD.encode(&photo).into());
+
+        assert!(matches!(fix(&source, &edge(HIGH_EDGE)), Fix::Keep));
+        let rewritten = decoded(&rewrite_for(&source, &edge(LOW_EDGE)).data);
+
+        assert_eq!(rewritten.height(), LOW_EDGE);
+        assert!(rewritten.width() < LOW_EDGE);
+    }
+
     fn harsh_noise(side: u32) -> DynamicImage {
         let mut pixels = decoded(&noise_image(side, side).data).into_rgb8();
         for channel in pixels.iter_mut() {

@@ -14,6 +14,7 @@ use makima_commands::CommandRegistry;
 use makima_config::{SessionDefaults, TrustConfig, project::TrustMode};
 use makima_domain::ModelPolicy;
 use makima_domain::Timeouts;
+use makima_lua::SessionsElsewhere;
 use makima_providers::ProviderRegistry;
 use makima_providers::model::Model;
 
@@ -37,6 +38,8 @@ pub struct AcpParams {
     pub command_registry: CommandRegistry,
     pub trust_mode: TrustMode,
     pub trust_policy: Arc<TrustConfig>,
+    /// May have a session that cannot be opened here.
+    pub elsewhere: Option<Arc<dyn SessionsElsewhere>>,
 }
 
 pub fn run(params: AcpParams) -> color_eyre::Result<()> {

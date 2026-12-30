@@ -5,6 +5,8 @@ $ProgressPreference = "SilentlyContinue"
 
 $Repo = "lun-4/makima"
 $Binary = "makima"
+# A copy of the same program, which then is `makima ukai`.
+$SecondName = "ukai.exe"
 $InstallDir = if ($env:MAKIMA_INSTALL_DIR) {
     $env:MAKIMA_INSTALL_DIR
 } else {
@@ -90,6 +92,17 @@ function Install-Makima([string]$Tag) {
             Move-Item -LiteralPath $src -Destination $dest -Force
         } catch {
             Write-Err "failed to install to $dest (try running as Administrator or set MAKIMA_INSTALL_DIR): $_"
+        }
+
+        # An older release has none.
+        $second = Join-Path $tmp $SecondName
+        if (Test-Path -LiteralPath $second) {
+            $secondDest = Join-Path $InstallDir $SecondName
+            try {
+                Move-Item -LiteralPath $second -Destination $secondDest -Force
+            } catch {
+                Write-Err "failed to install to $secondDest (is a ukai daemon running? stop it first): $_"
+            }
         }
 
         Write-Host "$Binary $Tag installed to $dest"

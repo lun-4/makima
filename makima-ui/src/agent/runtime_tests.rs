@@ -18,6 +18,7 @@ use makima_agent::headless::{FrontendProfile, HeadlessBackend, HeadlessBackendOp
 use makima_agent::journal::SessionJournal;
 use makima_agent::manager::ResidentAgent;
 use makima_agent::permissions::PermissionManager;
+use makima_agent::session::SessionEventPump;
 use makima_agent::tools::{
     FileReadTracker, FileWriteLocks, QuestionMode, ToolAudience, ToolRegistry,
 };
@@ -29,9 +30,9 @@ use makima_agent::{
 };
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::id::SessionRef;
-use makima_lua::UiAction;
 use makima_lua::orchestration::TrustedTarget;
 use makima_lua::test_support::run_command;
+use makima_lua::{SessionSource, UiAction};
 use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, RequestDelivery, Role, TokenUsage,
 };
@@ -42,6 +43,7 @@ use test_case::test_case;
 use super::shared_queue::{QueueItem, actor_queue};
 
 const TEST_CWD: &str = "/tmp";
+const SESSION: &str = "session";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -150,6 +152,7 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                         presentation: SubmissionPresentation {
                             id: Some(RUN_ID - 1),
                             already_displayed: true,
+                            ..Default::default()
                         },
                         ..Default::default()
                     },
@@ -1141,8 +1144,12 @@ fn ui_submission_fires_one_turn_start() {
             "#,
         )
         .unwrap();
-        app.lua_event_handle = host.event_handle();
-        app.lua_event_handle.observe_agents(&manager);
+        app.lua_event_handle = host.event_handle().into();
+        let (_stream, raw) = flume::unbounded();
+        app.lua_event_handle.serve_for_test(
+            SESSION.into(),
+            SessionSource::new(manager.root().unwrap(), &SessionEventPump::new(raw)),
+        );
         host.wait_for_worker_barrier_for_test();
         app.update(crate::app::Msg::Paste(PROMPT.into()));
         let actions = app.update(crate::app::Msg::Key(crate::components::key(
@@ -1618,12 +1625,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
                 app.update(crate::app::Msg::Agent(Box::new(envelope)));
                 if terminal { break; }
             }
-            let expected = if active {
-                EXPLICIT_RESPONSE.repeat(2)
-            } else {
-                EXPLICIT_RESPONSE.into()
-            };
-            crate::app::tests::assert_actor_response(&mut app, &expected);
+            crate::app::tests::assert_actor_response(&mut app, EXPLICIT_RESPONSE);
             if let Some(parent) = parent {
                 assert!(matches!(parent.wait().await, TurnOutcome::Completed { .. }));
             }
@@ -1633,7 +1635,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
                     if matches!(delivery.status, makima_agent::actor::DeliveryStatus::Executed { .. })) {
                     consumed += 1;
                 }
-                app.handle_actor_event(event);
+                app.stand_in_delivers(&event);
             }
             assert_eq!(consumed, 1);
             manager.shutdown(TEST_TIMEOUT).await;
@@ -1991,14 +1993,22 @@ fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
             )
         };
         assert_eq!(status, expected);
-        let row = app.main_chat().last_message_text();
+        let row = app.main_chat().last_message_text().to_owned();
         let header = if cancel {
             crate::chat::COMPACTION_CANCELLED
         } else {
             crate::chat::COMPACTED_TEXT
         };
         assert!(row.starts_with(header), "{row}");
-        assert_eq!(row.contains(COMPACTION_SUMMARY), !cancel, "{row}");
+        let summary = app
+            .main_chat()
+            .messages()
+            .last()
+            .unwrap()
+            .tool_output
+            .clone();
+        let summary = summary.map(|output| output.as_text()).unwrap_or_default();
+        assert_eq!(summary.contains(COMPACTION_SUMMARY), !cancel, "{summary}");
         assert_eq!(handle.wait().await.status(), expected);
         assert_eq!(
             actor
@@ -2280,7 +2290,7 @@ impl BackendFixture {
             subagent_cancels: Arc::default(),
             registry: Arc::clone(ToolRegistry::global()),
             audience: ToolAudience::MAIN,
-            question_mode: QuestionMode::Tui,
+            question_mode: QuestionMode::Elicitation,
             interactive_reauth: true,
             model_policy: Arc::default(),
             providers: Arc::default(),

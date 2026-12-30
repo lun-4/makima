@@ -1,0 +1,9 @@
+        you  a question for the model
+        slow[thinking]> a file it is
+        slow  I do it
+? failed  write 
+? failed  write   (1 lines)
+?         cancelled
+        Cancelled
+        you  again
+        slow  that is all of it

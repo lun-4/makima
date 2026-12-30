@@ -136,7 +136,7 @@ Permission rules for MCP tools use the same nested form under `[mcp.<server>]` i
 
 ## Runtime toggling
 
-Open the MCP picker with `/mcp`. Turn servers on or off there; changes save back to your config (project or global, depending on which file defined the server).
+Open the MCP picker with `/mcp`. Turn servers on or off there; changes save back to your config (project or global, depending on which file defined the server). They hold at once in every session of this makima, which share one set of servers. A thread of the ukai daemon has its own set, so there they hold in that thread alone. What is open elsewhere keeps what it has until you `/reload` or open it again.
 
 ## Status
 

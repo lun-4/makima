@@ -11,12 +11,14 @@ use std::os::unix::process::CommandExt;
 
 use async_process::{Command as AsyncCommand, Stdio};
 use futures_lite::StreamExt;
+use futures_lite::future::or;
 use futures_lite::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use thiserror::Error;
 
 use crate::{ActorError, AgentConfig, AgentRef, CancelToken, ChildGuard, ManagerError};
 
 use makima_config::Shell;
+use makima_domain::shell::shell_message_start;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -142,11 +144,6 @@ pub struct ShellOutput {
     pub is_error: bool,
 }
 
-/// How the message starts that tells the model about a `!` {command}.
-pub fn shell_message_start(command: &str) -> String {
-    format!("I ran: $ {command}\n")
-}
-
 impl AgentRef {
     /// Runs an explicit user command. Both forms report output to the caller;
     /// only `visible` commands add their result to the next user turn.
@@ -161,6 +158,15 @@ impl AgentRef {
         self.validate_live()?;
         let actor = self.actor()?;
         let policy = actor.effective_config().ok_or(ShellError::MissingConfig)?;
+        let manager = self.manager();
+        let _pass = or(
+            async { Some(manager.tool_gate().pass(format!("$ {command}")).await) },
+            async {
+                cancel.cancelled().await;
+                None
+            },
+        )
+        .await;
         let (output, is_error) =
             match run_command(command, on_output, cancel, config, policy.context.cwd()).await {
                 Ok(output) => (output, false),

@@ -12,6 +12,7 @@ use super::{
     SpawnPublicationGuard, TemporaryUsage,
 };
 use crate::actor::{CompactionHandle, ManagedTurnAdmission};
+use crate::input_watch::WatchedGuard;
 use crate::journal::{JournalChange, JournalCommit, JournalError};
 use crate::{ActorBackend, ActorLifecycle, AgentActorHandle, AgentId, SharedMessages};
 use event_listener::Event;
@@ -22,7 +23,7 @@ use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredAge
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -566,7 +567,12 @@ impl AgentManagerHandle {
         }
     }
 
-    pub(super) fn validate_active(&self, current: &CurrentManagedTurn) -> Result<(), ManagerError> {
+    /// The graph, locked, once {current} is known to be an active turn of an
+    /// agent that is not detaching.
+    fn active_graph(
+        &self,
+        current: &CurrentManagedTurn,
+    ) -> Result<WatchedGuard<'_, GraphState>, ManagerError> {
         self.validate_manager(current)?;
         let graph = self.lock_graph();
         if graph
@@ -586,11 +592,16 @@ impl AgentManagerHandle {
                 turn_id: current.turn_id(),
             });
         }
+        Ok(graph)
+    }
+
+    pub(super) fn validate_active(&self, current: &CurrentManagedTurn) -> Result<(), ManagerError> {
+        let graph = self.active_graph(current)?;
         let node = graph
             .nodes
             .get(&current.agent_id())
             .ok_or(ManagerError::UnknownAgent(current.agent_id()))?;
-        if node.lifecycle != GraphLifecycle::Live || node.detach_pending {
+        if node.lifecycle != GraphLifecycle::Live {
             return Err(ManagerError::NonLiveAgent(current.agent_id()));
         }
         Ok(())
@@ -600,26 +611,8 @@ impl AgentManagerHandle {
         &self,
         current: &CurrentManagedTurn,
         child_id: AgentId,
-    ) -> Result<MutexGuard<'_, GraphState>, ManagerError> {
-        self.validate_manager(current)?;
-        let graph = self.lock_graph();
-        if graph
-            .nodes
-            .get(&current.agent_id())
-            .is_some_and(|node| node.detach_pending)
-        {
-            return Err(ManagerError::NonLiveAgent(current.agent_id()));
-        }
-        if graph
-            .active_turns
-            .get(&(current.agent_id(), current.turn_id()))
-            != Some(&current.token.nonce)
-        {
-            return Err(ManagerError::InactiveTurn {
-                agent_id: current.agent_id(),
-                turn_id: current.turn_id(),
-            });
-        }
+    ) -> Result<WatchedGuard<'_, GraphState>, ManagerError> {
+        let graph = self.active_graph(current)?;
         let mut cursor = child_id;
         loop {
             let node = graph
@@ -1059,7 +1052,7 @@ impl AgentManagerHandle {
 
     pub(super) fn finish_spawn(
         &self,
-        mut graph: MutexGuard<'_, GraphState>,
+        mut graph: WatchedGuard<'_, GraphState>,
         agent_id: AgentId,
         reservation: u64,
         actor: &AgentActorHandle,

@@ -10,10 +10,10 @@ use makima_commands::{
     AgentTurn, ArgumentValue, BUILTIN_COMMANDS, BuiltinOperation, CancellationToken,
     CommandAttachment, CommandBehavior, CommandCompletion, CommandContent, CommandError,
     CommandFuture, CommandHost, CommandInvocation, CommandOutcome, CommandRegistry,
-    CompletionContext, CompletionError, CompletionItem, FrontendFeedback, HostContextRequest,
-    HostContextResponse, HostRequest, HostResponse, ModelName, ModelSelectionPatch, Producer,
-    ProducerPrecedence, Registration, RegistrationError, TargetCapabilities, TargetCapability,
-    resolve_path,
+    CompletionContext, CompletionError, CompletionItem, CompletionKey, FrontendFeedback,
+    HostContextRequest, HostContextResponse, HostRequest, HostResponse, ModelName,
+    ModelSelectionPatch, Producer, ProducerPrecedence, Registration, RegistrationError,
+    TargetCapabilities, TargetCapability, resolve_path,
 };
 use makima_config::ProjectConfig;
 use makima_config::locations::{CLAUDE_COMMANDS_DIR, COMMANDS_DIR, PROJECT_DIR};
@@ -622,9 +622,10 @@ impl CommandBehavior for BuiltinBehavior {
     }
 }
 
-struct EmptyCompletion;
+/// Stands for candidates that the frontend has.
+struct FrontendCompletion(CompletionKey);
 
-impl CommandCompletion for EmptyCompletion {
+impl CommandCompletion for FrontendCompletion {
     fn complete(
         &self,
         _context: CompletionContext,
@@ -632,12 +633,10 @@ impl CommandCompletion for EmptyCompletion {
     ) -> CommandFuture<Result<Vec<CompletionItem>, CompletionError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-}
 
-#[derive(Default)]
-pub struct StandardCompletions {
-    pub model: Option<Arc<dyn CommandCompletion>>,
-    pub theme: Option<Arc<dyn CommandCompletion>>,
+    fn frontend(&self) -> Option<CompletionKey> {
+        Some(self.0)
+    }
 }
 
 pub struct StandardCommands {
@@ -658,7 +657,6 @@ impl StandardCommands {
     pub fn register(
         registry: &CommandRegistry,
         commands: &[CustomCommand],
-        completions: StandardCompletions,
     ) -> Result<Self, CommandError> {
         if !registry.claim_standard_commands() {
             return Err(CommandError::Producer(Arc::from(
@@ -676,22 +674,10 @@ impl StandardCommands {
                             .argument_completions
                             .iter()
                             .map(|completion| {
-                                completion
-                                    .as_ref()
-                                    .and_then(|completion| match completion.key {
-                                        makima_commands::CompletionKey::Model => {
-                                            completions.model.clone().or_else(|| {
-                                                Some(Arc::new(EmptyCompletion)
-                                                    as Arc<dyn CommandCompletion>)
-                                            })
-                                        }
-                                        makima_commands::CompletionKey::Theme => {
-                                            completions.theme.clone().or_else(|| {
-                                                Some(Arc::new(EmptyCompletion)
-                                                    as Arc<dyn CommandCompletion>)
-                                            })
-                                        }
-                                    })
+                                completion.as_ref().map(|completion| {
+                                    Arc::new(FrontendCompletion(completion.key))
+                                        as Arc<dyn CommandCompletion>
+                                })
                             })
                             .collect();
                         Registration {

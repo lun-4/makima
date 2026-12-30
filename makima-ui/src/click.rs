@@ -1,9 +1,9 @@
 use crossterm::event::KeyEvent;
 use ratatui::layout::{Position, Rect};
+use strum::VariantArray;
 
 /// One UI surface family that owns a vertical scrollbar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(strum::EnumIter))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, VariantArray)]
 pub enum PickerId {
     Rewind,
     Model,
@@ -16,6 +16,24 @@ pub enum PickerId {
     File,
 }
 
+/// Every picker once. The length makes the compiler ask for a new one.
+type PickerOrder = [PickerId; PickerId::VARIANTS.len()];
+
+impl PickerId {
+    /// Bottom to top. The last one that is open has the keys.
+    pub const DRAW_ORDER: PickerOrder = [
+        Self::Rewind,
+        Self::Task,
+        Self::Lua,
+        Self::File,
+        Self::Theme,
+        Self::Model,
+        Self::Login,
+        Self::Mcp,
+        Self::Search,
+    ];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollOwner {
     Messages,
@@ -23,6 +41,7 @@ pub enum ScrollOwner {
     Picker(PickerId),
     Help,
     Float(u32),
+    Question,
 }
 
 /// The palette's three selection domains plus the file completion grid.
@@ -39,6 +58,7 @@ pub enum Surface {
     Picker(PickerId),
     Help,
     Permission,
+    Question,
     Float(u32),
     Menu,
     Plan,
@@ -46,6 +66,8 @@ pub enum Surface {
     Completion,
     Toasts,
     Bar,
+    /// What a holder of its own has above a session, whatever that is.
+    Above,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,19 +79,36 @@ pub enum ClickTarget {
     KeyHint(KeyEvent),
     BarItem(u32),
     // `span` counts as `makima_lua::BarItem::span` does.
-    BarSpan { handle: u32, span: usize },
+    BarSpan {
+        handle: u32,
+        span: usize,
+    },
     Toast(u32),
     ToastClose(u32),
     MenuRow(u16),
-    PickerRow { picker: PickerId, index: usize },
-    PermissionHint { row: u16, cell: u16 },
+    PickerRow {
+        picker: PickerId,
+        index: usize,
+    },
+    PermissionHint {
+        row: u16,
+        cell: u16,
+    },
     PermissionGuidance,
+    /// Anywhere on the question form, which finds out what is there.
+    Question,
     PlanRow(u16),
     QueueRow(usize),
-    CompletionRow { grid: CompletionGrid, index: usize },
+    CompletionRow {
+        grid: CompletionGrid,
+        index: usize,
+    },
     WindowContent(u32),
     WindowChrome(u32),
-    WindowFooter { id: u32, index: usize },
+    WindowFooter {
+        id: u32,
+        index: usize,
+    },
     Scrollbar(ScrollOwner),
 }
 

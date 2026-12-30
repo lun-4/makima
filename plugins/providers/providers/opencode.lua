@@ -186,10 +186,6 @@ function M.provider(cache, member)
       return catalog.client(id, own, pool, config)
     end
     local instance = {
-      key_count = pool.count,
-      rotate_key = function()
-        return pool.rotate()
-      end,
       stream = function(call_ctx, request, emit)
         local api, err = client()
         if not api then
@@ -203,6 +199,13 @@ function M.provider(cache, member)
         return catalog.stream(api, call_ctx, request, emit, extra)
       end,
     }
+    http.use_pool(instance, pool, function(call_ctx)
+      local found = access(call_ctx, config, member, entry() or FALLBACK_ENTRY)
+      if not found then
+        return nil, gated_error(id)
+      end
+      return found
+    end)
     if member.usage then
       function instance.fetch_usage(call_ctx)
         local api, err = client()

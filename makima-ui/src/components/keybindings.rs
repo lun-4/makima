@@ -112,7 +112,7 @@ impl Bind {
         key.code == self.code && key.modifiers == self.modifiers
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub const fn to_key_event(self) -> KeyEvent {
         KeyEvent {
             code: self.code,
@@ -168,6 +168,13 @@ pub mod key {
         code: KeyCode::Char('h'),
         modifiers: KeyModifiers::ALT,
         label: "Alt+H",
+    };
+    /// From a session that goes on elsewhere. `QUIT` would first cancel
+    /// what it does.
+    pub const LEAVE_THREAD: Bind = Bind {
+        code: KeyCode::Char('q'),
+        modifiers: KeyModifiers::ALT,
+        label: "Alt+Q",
     };
     pub const DEFER_INPUT: Bind = Bind {
         code: KeyCode::Char('m'),
@@ -599,7 +606,13 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single("Enter"),
-        description: "Remove item",
+        description: "Delete item",
+        context: KeybindContext::QueueFocus,
+        platform: Platform::All,
+    },
+    Keybind {
+        label: KeyLabel::Single("e"),
+        description: "Take item back into the input to edit it",
         context: KeybindContext::QueueFocus,
         platform: Platform::All,
     },
@@ -678,7 +691,7 @@ pub(crate) fn key_event_to_string(key: &KeyEvent) -> String {
 
 /// The human-facing form of a key: each `+`-separated segment of
 /// [`key_event_to_string`] title-cased (`ctrl+d` -> `Ctrl+D`).
-pub(crate) fn key_display(key: &KeyEvent) -> String {
+pub fn key_display(key: &KeyEvent) -> String {
     key_event_to_string(key)
         .split('+')
         .map(|seg| {

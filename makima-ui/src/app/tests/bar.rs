@@ -4,9 +4,7 @@ use crate::components::split_layout::MIN_CHAT_ROWS;
 use makima_agent::SpanStyle;
 use makima_agent::actor::{ConfigChange, ConfigPatch};
 use makima_domain::ThinkingLevels;
-use makima_lua::test_support::{
-    BarWriterHandle, RequestProbe, bar_writer_pair, probed_event_handle,
-};
+use makima_lua::test_support::{BarWriterHandle, RequestProbe, bar_writer_pair, probed_port};
 use makima_lua::{BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -94,6 +92,24 @@ pub(super) fn show_bar(app: &mut App, items: Vec<BarEntry>) -> BarWriterHandle {
     writer
 }
 
+/// The plugins of the worker went with it, and cannot take an item away any more.
+#[test]
+fn nothing_turns_in_the_bars_of_a_tab_whose_worker_was_lost() {
+    let mut app = app_without_splash();
+    let items = vec![
+        entry(CLICKABLE, GLOBAL_TEXT, BarScope::Global),
+        spinner(BarScope::Global),
+    ];
+    let _writer = show_bar(&mut app, items);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    assert_eq!(owed_frame(&app), Cadence::SPINNER.paint());
+    app.worker_lost();
+    let _ = app.tick();
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    assert!(rendered(&mut app).contains(GLOBAL_TEXT));
+    assert_eq!(owed_frame(&app), Cadence::IDLE.paint());
+}
+
 fn clickable(handle: u32, content: &str, scope: BarScope) -> BarEntry {
     BarEntry {
         clickable: true,
@@ -103,7 +119,7 @@ fn clickable(handle: u32, content: &str, scope: BarScope) -> BarEntry {
 
 /// An app that reports bar clicks to the probe, showing {items}.
 fn probed_bar_app(items: Vec<BarEntry>) -> (App, RequestProbe) {
-    let (handle, probe) = probed_event_handle();
+    let (handle, probe) = probed_port();
     let mut app = build_app_with_handle(StateDir::from_path(env::temp_dir()), None, handle);
     bind_root(&mut app, parked_root());
     show_bar(&mut app, items);
@@ -130,7 +146,7 @@ fn anchored_app() -> (App, RequestProbe) {
 
 fn menu_area(app: &mut App) -> Rect {
     render_app(app, FRAME_WIDTH, FRAME_HEIGHT);
-    app.menu.area().expect("the menu is drawn")
+    app.screen.menu.area().expect("the menu is drawn")
 }
 
 fn bottom_row(app: &mut App) -> String {
@@ -154,7 +170,7 @@ fn bar_scope_follows_render_chat_and_focused_session() {
     let mut app = app_with_subagent();
     let root = app.chats[0].agent_id.expect("root chat has an agent");
     let task = app.chats[1].agent_id.expect("task chat has an agent");
-    let session = app.state.projection.id.to_string();
+    let session = app.state.id.to_string();
     show_bar(
         &mut app,
         vec![
@@ -206,7 +222,10 @@ fn bar_item_click_dispatches_callback() {
 
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
     assert_eq!(probe.try_recv_bar_click(), Some((CLICKABLE, None)));
-    assert_eq!(app.hits.rect_of(ClickTarget::BarItem(PLAIN)), None);
+    assert_eq!(
+        app.screen.pointer.hits.rect_of(ClickTarget::BarItem(PLAIN)),
+        None
+    );
 }
 
 /// A top bar item of two segments, `GLOBAL > ROOTONLY`, at the left edge.
@@ -340,8 +359,18 @@ fn bar_item_hover_underlines() {
         ],
     );
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    let hovered = app.hits.rect_of(ClickTarget::BarItem(CLICKABLE)).unwrap();
-    let plain = app.hits.rect_of(ClickTarget::BarItem(PLAIN)).unwrap();
+    let hovered = app
+        .screen
+        .pointer
+        .hits
+        .rect_of(ClickTarget::BarItem(CLICKABLE))
+        .unwrap();
+    let plain = app
+        .screen
+        .pointer
+        .hits
+        .rect_of(ClickTarget::BarItem(PLAIN))
+        .unwrap();
     assert!(!underlined(&render_buffer(&mut app), hovered));
 
     app.update(mouse_event(MouseEventKind::Moved, hovered.x, hovered.y));
@@ -398,16 +427,16 @@ fn spinner_claims_cadence_only_when_visible() {
 
     let mut provider_scoped = spinner(BarScope::Global);
     provider_scoped.item.provider_scoped = true;
-    writer.publish(vec![provider_scoped]);
+    writer.publish_stale(vec![provider_scoped.clone()]);
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
-    app.suppress_provider_items.store(true, Ordering::Release);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(
         owed_frame(&app),
         Cadence::IDLE.paint(),
         "a suppressed spinner"
     );
-    app.suppress_provider_items.store(false, Ordering::Release);
+    writer.publish(vec![provider_scoped]);
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(owed_frame(&app), Cadence::SPINNER.paint());
 }
@@ -425,8 +454,15 @@ fn hidden_spinner_requests_no_frames(bar: BarRow, height: u16) {
     show_bar(&mut app, vec![fill, spinner]);
 
     render_app(&mut app, FRAME_WIDTH, height);
-    assert_eq!(app.bar_item_rect(PLAIN), None, "the spinner is left out");
-    assert!(app.bar_item_rect(CLICKABLE).is_some(), "the fill shows");
+    assert_eq!(
+        app.screen.pointer.bar_item_rect(PLAIN),
+        None,
+        "the spinner is left out"
+    );
+    assert!(
+        app.screen.pointer.bar_item_rect(CLICKABLE).is_some(),
+        "the fill shows"
+    );
     assert_eq!(owed_frame(&app), Cadence::IDLE.paint());
 }
 
@@ -457,9 +493,14 @@ fn idle_bar_requests_no_frames() {
 #[test_case(BuiltinAction::PermissionMenu, MenuKind::Permission ; "permission")]
 fn bar_action_opens_anchored_menu(action: BuiltinAction, kind: MenuKind) {
     let (mut app, _probe) = anchored_app();
-    let anchor = app.hits.rect_of(ClickTarget::BarItem(CLICKABLE)).unwrap();
+    let anchor = app
+        .screen
+        .pointer
+        .hits
+        .rect_of(ClickTarget::BarItem(CLICKABLE))
+        .unwrap();
     assert!(app.run_anchored_builtin(action, Some(CLICKABLE)).is_empty());
-    assert_eq!(app.menu.kind(), Some(kind));
+    assert_eq!(app.screen.menu.kind(), Some(kind));
     let area = menu_area(&mut app);
     assert_eq!(
         (area.x, area.y),
@@ -500,7 +541,7 @@ fn thinking_menu(levels: ThinkingLevels, held: ThinkingConfig) -> (App, String) 
     let mut model = test_model();
     model.thinking_levels = Some(levels);
     let mut app = app_without_splash();
-    commit_root_model(&app, model);
+    commit_root_model(&mut app, model);
     commit_config(
         &root_actor(&app),
         ConfigChange::Patch(ConfigPatch {
@@ -508,6 +549,7 @@ fn thinking_menu(levels: ThinkingLevels, held: ThinkingConfig) -> (App, String) 
             ..Default::default()
         }),
     );
+    app.take_turn();
     app.run_anchored_builtin(BuiltinAction::ThinkingMenu, None);
     let screen = rendered_rows(&mut app, FRAME_WIDTH, FRAME_HEIGHT).join("\n");
     (app, screen)
@@ -559,7 +601,7 @@ fn second_press_on_anchor_closes_menu(action: BuiltinAction) {
     let (mut app, probe) = anchored_app();
     app.run_anchored_builtin(action, Some(CLICKABLE));
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
-    assert!(!app.menu.is_open());
+    assert!(!app.screen.menu.is_open());
     assert_eq!(probe.try_recv_bar_click(), None, "the press only closes");
 
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
@@ -571,7 +613,7 @@ fn second_press_on_anchor_closes_menu(action: BuiltinAction) {
 fn missing_anchor_falls_back(anchor: Option<u32>) {
     let (mut app, _probe) = anchored_app();
     app.run_anchored_builtin(BuiltinAction::ModeMenu, anchor);
-    assert_eq!(app.menu.kind(), Some(MenuKind::Mode));
+    assert_eq!(app.screen.menu.kind(), Some(MenuKind::Mode));
     let area = menu_area(&mut app);
     assert_eq!(
         (area.x, area.bottom()),
@@ -587,11 +629,15 @@ fn anchor_on_non_clickable_item_opens_at_item() {
     let (mut app, _probe) = probed_bar_app(vec![anchor]);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
     assert_eq!(
-        app.hits.rect_of(ClickTarget::BarItem(PLAIN)),
+        app.screen.pointer.hits.rect_of(ClickTarget::BarItem(PLAIN)),
         None,
         "the item takes no clicks"
     );
-    let item = app.bar_item_rect(PLAIN).expect("the item is placed");
+    let item = app
+        .screen
+        .pointer
+        .bar_item_rect(PLAIN)
+        .expect("the item is placed");
 
     app.run_anchored_builtin(BuiltinAction::ModeMenu, Some(PLAIN));
     let area = menu_area(&mut app);

@@ -166,7 +166,15 @@ caller's ctx would count.
 ## Development loop
 
 `/reload` rebuilds plugins and config in place, no restart needed. Until it
-runs, an edited plugin is still the old one.
+runs, an edited plugin is still the old one. If the new config does not load,
+the old plugins keep running and a notice says what is wrong.
+
+In the TUI all sessions of a makima share one set of plugins, so a Lua variable
+is the same in each of them. Keep what belongs to one session under its id, or
+in `makima.state`. A thread of the ukai daemon loads the plugins for itself.
+`makima.session.live()` and `makima.ui.session_views()` cover all sessions, and
+`makima.session.notify` reaches each one. `makima.ui.agent_views()` lists the
+agents of one session.
 
 To debug, add `makima.log.info|warn|error(...)` calls. They write to `makima.log`
 in the dir `makima.env.logs_dir()` returns (Linux: `~/.local/logs/makima/`). The

@@ -11,6 +11,7 @@ use std::io::{self, ErrorKind, Write};
 use std::mem;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -119,6 +120,22 @@ pub enum SessionError {
     PublicationConflict { session_id: MakimaId },
 }
 
+impl SessionError {
+    /// The error of the store, whichever way it came.
+    pub fn store(&self) -> Option<&StoreError> {
+        match self {
+            Self::Store(error) => Some(error),
+            Self::Storage(error) => error.store(),
+            _ => None,
+        }
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Storage(StorageError::NotFound(_)))
+            || matches!(self.store(), Some(StoreError::NotFound(_)))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -133,9 +150,15 @@ pub struct SessionMeta {
     pub context_size: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_draft: Option<String>,
+    /// The images of `input_draft`, as the frontend wrote them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_images: Vec<serde_json::Value>,
     /// Drafts of the subagent chats. The main chat's is `input_draft`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub child_drafts: BTreeMap<AgentId, String>,
+    /// The images of those drafts, as `draft_images`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_draft_images: BTreeMap<AgentId, Vec<serde_json::Value>>,
     #[serde(default, skip_serializing)]
     pub thinking: Option<StoredThinking>,
     #[serde(default, skip_serializing)]
@@ -160,6 +183,19 @@ impl SessionMeta {
             }
             (Some(agent), None) => {
                 self.child_drafts.remove(&agent);
+            }
+        }
+    }
+
+    /// `chat` is `None` for the main chat.
+    fn set_draft_images(&mut self, chat: Option<AgentId>, images: Vec<serde_json::Value>) {
+        match chat {
+            None => self.draft_images = images,
+            Some(agent) if images.is_empty() => {
+                self.child_draft_images.remove(&agent);
+            }
+            Some(agent) => {
+                self.child_draft_images.insert(agent, images);
             }
         }
     }
@@ -234,6 +270,27 @@ pub struct HistorySnapshot<M> {
 pub struct HistoryIdentity {
     epoch: u64,
     len: usize,
+}
+
+impl<M: DeserializeOwned> HistorySnapshot<M> {
+    /// What a rewind leaves of {agent}'s history. Its fork is the last of
+    /// {events}.
+    pub fn forked(
+        events: &ContextEvents,
+        agent: AgentId,
+        conversation: ConversationState,
+    ) -> Result<Self, SessionError> {
+        let (ids, messages) = context_messages(events, agent)?;
+        Ok(Self {
+            epoch: next_epoch(),
+            compacted: false,
+            conversation: Some(conversation),
+            messages: Arc::new(messages),
+            ids: Arc::new(ids),
+            covered: None,
+            retained: Arc::default(),
+        })
+    }
 }
 
 impl<M> HistorySnapshot<M> {
@@ -453,6 +510,13 @@ pub enum SessionRecord<M, U, T> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<AgentId>,
         text: Option<String>,
+        /// Absent for none, as in records from before there were any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<serde_json::Value>,
+        /// They are the ones that this chat has already, which are not
+        /// written again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keeps_images: bool,
     },
     #[serde(rename = "title")]
     Title { title: String },
@@ -504,9 +568,10 @@ impl<M, U, T> SessionRecord<M, U, T> {
 
 /// Brings the store's journal for `session` up to date before appending: a
 /// new session is published whole, and a v2 or v3 journal is replaced by its
-/// v4 rewrite of the loaded `session`. A current journal is never changed,
-/// which is why a new session never shows up half published. `fit` brings a
-/// record the store could not take under its limit.
+/// v4 rewrite of the loaded `session`. A current journal only gets the root
+/// that `session` was bound to since it was loaded, so a new session never
+/// shows up half published. `fit` brings a record the store could not take
+/// under its limit.
 pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     store: &dyn Store,
     lease: &LeaseToken,
@@ -523,10 +588,16 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     if let Some(head) = &head
         && head.log_version >= LOG_FORMAT_VERSION
     {
-        return Ok(AppendAck {
+        let ack = AppendAck {
             next_ord: head.next_ord,
             next_seq: head.next_seq,
-        });
+        };
+        let Some(root) = session.root_bound_since(head.next_seq) else {
+            return Ok(ack);
+        };
+        let mut bytes = Vec::new();
+        append_journal_records(&mut bytes, &[], slice::from_ref(root))?;
+        return Ok(store.append(lease, &id, head.next_ord, journal_records(&bytes)?)?);
     }
     let mut bytes = Vec::new();
     write_full_session(&mut bytes, session)?;
@@ -862,6 +933,61 @@ pub fn context_entries<'a>(
     Ok(entries)
 }
 
+/// The history that {events} leave {agent}, a note standing in it as an
+/// observation.
+fn context_messages<M: DeserializeOwned>(
+    events: &ContextEvents,
+    agent: AgentId,
+) -> Result<(Vec<MakimaId>, Vec<M>), SessionError> {
+    events
+        .entries(agent)?
+        .into_iter()
+        .map(|entry| {
+            Ok((
+                entry.id(),
+                entry.into_message().map_err(StorageError::from)?,
+            ))
+        })
+        .collect()
+}
+
+/// The {ids} of a compaction's messages, or new ones when they do not match.
+pub fn compaction_ids(ids: Vec<MakimaId>, messages: usize) -> Vec<MakimaId> {
+    if ids.len() == messages {
+        return ids;
+    }
+    (0..messages).map(|_| MakimaId::generate()).collect()
+}
+
+/// Takes the turns that a rewind cleared out of {state}, as if nobody had asked
+/// for them. Context that was sent with one is used up nevertheless.
+pub fn clear_turns(
+    state: &mut Vec<StoredStateRecord>,
+    cleared: &HashSet<(Option<AgentId>, TurnId)>,
+) {
+    if cleared.is_empty() {
+        return;
+    }
+    state.retain_mut(|record| {
+        let agent = record.agent;
+        match &mut record.change {
+            StateChange::TurnInput {
+                turn,
+                input,
+                preambles,
+                ..
+            } if !preambles.is_empty() && cleared.contains(&(agent, *turn)) => {
+                *input = None;
+                true
+            }
+            StateChange::Admitted { turn, .. }
+            | StateChange::TurnInput { turn, .. }
+            | StateChange::JoinedInput { turn, .. } => !cleared.contains(&(agent, *turn)),
+            _ => true,
+        }
+    });
+}
+
 fn meta_record<M, U, T>(session: &Session<M, U, T>) -> Result<Vec<u8>, SessionError>
 where
     M: Serialize,
@@ -1094,7 +1220,8 @@ fn non_empty(messages: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn decode_log_record(mut record: serde_json::Value) -> serde_json::Value {
+/// Undoes what the session writer changes in a record to store it.
+pub fn decode_log_record(mut record: serde_json::Value) -> serde_json::Value {
     let is_agent = record["t"] == "agent";
     if let Some(object) = record.as_object_mut() {
         if is_agent {
@@ -1205,6 +1332,45 @@ where
     U: DeserializeOwned + Default,
     T: DeserializeOwned,
 {
+    let records = lines.map(|line| (!line.is_empty()).then(|| serde_json::from_slice(line)));
+    load_parsed(records, display_path)
+}
+
+/// Loads a session from its records, already parsed, in journal order.
+pub fn load_values<M, U, T>(
+    records: impl IntoIterator<Item = serde_json::Value>,
+    display_path: &str,
+) -> Result<Session<M, U, T>, SessionError>
+where
+    M: DeserializeOwned,
+    U: DeserializeOwned + Default,
+    T: DeserializeOwned,
+{
+    load_parsed(
+        records.into_iter().map(|record| Some(Ok(record))),
+        display_path,
+    )
+}
+
+/// The records a new journal of {session} would hold.
+pub fn full_records<M: Serialize, U: Serialize, T: Serialize>(
+    session: &Session<M, U, T>,
+) -> Result<Vec<RecordIn>, SessionError> {
+    let mut bytes = Vec::new();
+    write_full_session(&mut bytes, session)?;
+    journal_records(&bytes)
+}
+
+/// `None` stands for an empty line.
+fn load_parsed<M, U, T>(
+    lines: impl Iterator<Item = Option<serde_json::Result<serde_json::Value>>>,
+    display_path: &str,
+) -> Result<Session<M, U, T>, SessionError>
+where
+    M: DeserializeOwned,
+    U: DeserializeOwned + Default,
+    T: DeserializeOwned,
+{
     let mut line_count = 0usize;
 
     let mut id: Option<MakimaId> = None;
@@ -1245,11 +1411,12 @@ where
     let mut history_epochs = BTreeMap::new();
     for line in lines {
         line_count += 1;
-        if line.is_empty() {
+        let Some(mut physical) = line else {
             continue;
-        }
+        };
         if id.is_none()
-            && let Ok(header) = serde_json::from_slice::<HeaderCompatibility>(line)
+            && let Ok(value) = &physical
+            && let Ok(header) = HeaderCompatibility::deserialize(value)
             && header.t == "header"
         {
             if !READABLE_LOG_FORMAT_VERSIONS.contains(&header.v) {
@@ -1264,7 +1431,6 @@ where
                 });
             }
         }
-        let mut physical = serde_json::from_slice::<serde_json::Value>(line);
         let unreadable = |reason| SessionError::UnreadableRecord {
             path: display_path.to_owned(),
             line: line_count,
@@ -1433,14 +1599,7 @@ where
                     ids,
                     ..
                 } => {
-                    agent_message_ids.insert(
-                        agent,
-                        if ids.len() == summary.len() {
-                            ids
-                        } else {
-                            summary.iter().map(|_| MakimaId::generate()).collect()
-                        },
-                    );
+                    agent_message_ids.insert(agent, compaction_ids(ids, summary.len()));
                     agent_messages.insert(agent, summary);
                 }
                 SessionRecord::History { .. } => {}
@@ -1457,6 +1616,7 @@ where
                         let chat = chat_key(&agent_revisions, agent);
                         shared_draft = chat.filter(|_| draft.is_some());
                         meta.set_draft(chat, draft);
+                        meta.set_draft_images(chat, Vec::new());
                         if !legacy_queue.is_empty() {
                             let root = agent_revisions
                                 .iter()
@@ -1472,11 +1632,19 @@ where
                 SessionRecord::Out { id, d } => calls.insert_output(&id, d),
                 SessionRecord::Call { id, d } => calls.apply(&id, d),
                 SessionRecord::Post { d } => posts.push(d),
-                SessionRecord::Draft { agent, text } => {
+                SessionRecord::Draft {
+                    agent,
+                    text,
+                    images,
+                    keeps_images,
+                } => {
                     let chat =
                         agent.map_or(shared_draft, |agent| chat_key(&agent_revisions, agent));
                     shared_draft = chat.filter(|_| text.is_some());
                     meta.set_draft(chat, text);
+                    if !keeps_images {
+                        meta.set_draft_images(chat, images);
+                    }
                 }
                 SessionRecord::Title { title: next_title } => {
                     title = next_title;
@@ -1543,30 +1711,10 @@ where
                 .flatten()
         })
         .unwrap_or_else(|| id.to_string().parse().expect("matching id representation"));
-    if !cleared_turns.is_empty() {
-        state.retain_mut(|record| {
-            if let StateChange::TurnInput { turn, input, preambles, .. } = &mut record.change
-                && !preambles.is_empty()
-                && cleared_turns.contains(&(record.agent, *turn))
-            {
-                *input = None;
-                return true;
-            }
-            !matches!(record.change,
-                StateChange::Admitted { turn, .. } | StateChange::TurnInput { turn, .. }
-                    | StateChange::JoinedInput { turn, .. } if cleared_turns.contains(&(record.agent, turn)))
-        });
-    }
+    clear_turns(&mut state, &cleared_turns);
     for agent in forked_agents {
-        let entries = context_events.entries(agent)?;
-        if agent == root {
-            agent_message_ids.insert(agent, entries.iter().map(ContextEntry::id).collect());
-        }
-        let rebuilt = entries
-            .into_iter()
-            .map(ContextEntry::into_message)
-            .collect::<Result<_, _>>()
-            .map_err(StorageError::from)?;
+        let (ids, rebuilt) = context_messages(&context_events, agent)?;
+        agent_message_ids.insert(agent, ids);
         agent_messages.insert(agent, rebuilt);
     }
     if let Some(root_messages) = agent_messages.remove(&root) {
@@ -1823,6 +1971,25 @@ impl<M, U, T> Session<M, U, T> {
             .values()
             .find(|agent| agent.parent.is_none())
             .map(|agent| agent.id)
+    }
+
+    /// The root to bind a session to that may have none yet. What such a
+    /// session said is stored under an id that every load finds again.
+    pub fn root_or_new(&self) -> AgentId {
+        match self.root_agent_id() {
+            Some(root) => root,
+            None if self.context_events.is_empty() => AgentId::generate(),
+            None => self.message_agent(),
+        }
+    }
+
+    /// The record of the root, unless a journal at {next_seq} has it.
+    fn root_bound_since(&self, next_seq: u64) -> Option<&(u64, StoredAgentRecord)> {
+        let root = self.root_agent_id()?;
+        self.agent_revisions
+            .iter()
+            .find(|(_, agent)| agent.id == root)
+            .filter(|(seq, _)| *seq >= next_seq)
     }
 
     fn root_config(&self) -> Result<Option<StoredAgentConfig>, SessionError> {
@@ -2498,13 +2665,7 @@ where
         .map_err(StorageError::from)?;
         let mut events = self.context_events.clone();
         events.push_back(Arc::new(event));
-        let entries = events.entries(self.message_agent())?;
-        let ids = entries.iter().map(ContextEntry::id).collect();
-        let messages = entries
-            .into_iter()
-            .map(ContextEntry::into_message)
-            .collect::<Result<_, _>>()
-            .map_err(StorageError::from)?;
+        let (ids, messages) = context_messages(&events, self.message_agent())?;
         self.context_events = events;
         self.message_ids = ids;
         self.messages = Arc::new(messages);

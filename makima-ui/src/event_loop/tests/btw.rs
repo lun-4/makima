@@ -4,7 +4,9 @@ use super::*;
 use crate::app::tests::settle_command_palette;
 use crossterm::event::MouseEvent;
 use makima_agent::test_util::TINY_PNG;
-use makima_agent::{ImageMediaType, ImageSource};
+use makima_agent::{ImageMediaType, ImageSource, SharedBuf, SnapshotLine};
+use makima_lua::{Dimension, FloatConfig};
+use test_case::test_case;
 
 const BTW_PLUGIN: &str = "btw";
 const BARS_PLUGIN: &str = "bars";
@@ -132,8 +134,12 @@ fn with_tui_retrying_after(delay: Duration, test: impl FnOnce(Tui<'_, '_>)) {
     let (closed_tx, closed) = flume::unbounded();
     let mut harness = RuntimeHarness::new();
     load_builtins(&mut harness, &[BTW_PLUGIN, BARS_PLUGIN]);
-    let retry = &mut harness.ctx.as_mut().unwrap().timeouts.retry;
-    (retry.base_delay, retry.max_delay) = (delay, delay);
+    harness.change_host(|ctx| {
+        let retry = &mut ctx.timeouts.retry;
+        (retry.base_delay, retry.max_delay) = (delay, delay);
+    });
+    let loopback = harness.connect_loopback();
+    harness.ctx.as_mut().unwrap().worker = WorkerLink::unattached(loopback.actions());
     run_event_loop_with_host(
         harness,
         |harness| {
@@ -152,9 +158,8 @@ fn with_tui_retrying_after(delay: Duration, test: impl FnOnce(Tui<'_, '_>)) {
         |event_loop, host| {
             let (keyboard, keys) = flume::unbounded();
             event_loop.input = InputReader::from_receiver(keys);
-            event_loop.ui_action_rx = host.ui_action_rx();
             host.event_handle()
-                .install_orchestration_services(event_loop.orchestration.clone());
+                .install_orchestration_services(event_loop.ctx.orchestration.clone());
             publish(event_loop, host);
             test(Tui {
                 event_loop,
@@ -359,8 +364,13 @@ fn btw_keeps_the_place_the_user_scrolled_to() {
             btw.text.send(part).unwrap();
             let rows = sent + QUESTION_ROWS;
             tui.run_until("the text to show", |tui, _| {
-                (tui.event_loop.sessions[0].app.float_mgr.content_len(FLOAT) == Some(rows))
-                    .then_some(())
+                (tui.event_loop.sessions[0]
+                    .app
+                    .screen
+                    .floats
+                    .content_len(FLOAT)
+                    == Some(rows))
+                .then_some(())
             });
         };
         let place = |tui: &mut Tui<'_, '_>, what: &str, place: &dyn Fn(u32) -> bool| {
@@ -384,6 +394,59 @@ fn btw_keeps_the_place_the_user_scrolled_to() {
         stream(&mut tui);
         stream(&mut tui);
         assert_eq!(place(&mut tui, "a frame", &|_| true), scrolled - 1);
+    });
+}
+
+/// The wheel with Shift goes sideways in a window that has more there. Else it scrolls as without it.
+#[test_case(None, true ; "beside_every_window")]
+#[test_case(Some("a line"), false ; "over_a_window_that_has_all_on_it")]
+#[test_case(Some("0123456789 0123456789 0123456789 0123456789"), false ; "over_a_wide_window")]
+fn the_wheel_with_shift(window: Option<&str>, scrolls_chat: bool) {
+    with_tui(|tui| {
+        let app = &mut tui.event_loop.sessions[0].app;
+        let lines: String = (0..200).map(|at| format!("line {at}\n")).collect();
+        app.chats[0].push_user_message(lines);
+        // At the end it would follow what still comes.
+        app.chats[0].restore_scroll(50, false);
+        let (events, _heard) = flume::unbounded();
+        let (_commands, told) = flume::unbounded();
+        if let Some(line) = window {
+            let shown = SharedBuf::new();
+            shown.set_lines(vec![SnapshotLine::plain(line.to_owned()); 40]);
+            let size = |cells| Dimension::Abs(cells);
+            let config = FloatConfig {
+                width: size(20),
+                height: size(6),
+                ..FloatConfig::default()
+            };
+            app.screen
+                .floats
+                .open(Arc::new(shown), config, true, events, told);
+        }
+        draw(app, WIDTH);
+        let is_wide = window.is_some_and(|line| line.len() > 20);
+        let place = |tui: &Tui<'_, '_>| {
+            let app = &tui.event_loop.sessions[0].app;
+            (app.chats[0].scroll_top(), app.screen.floats.scroll_line(0))
+        };
+        let before = place(&tui);
+        let kind = match window {
+            // It is at its top.
+            Some(_) => MouseEventKind::ScrollDown,
+            None => MouseEventKind::ScrollUp,
+        };
+        tui.event_loop.handle_input(Event::Mouse(MouseEvent {
+            kind,
+            column: WIDTH / 2,
+            row: HEIGHT / 2,
+            modifiers: KeyModifiers::SHIFT,
+        }));
+        draw(&mut tui.event_loop.sessions[0].app, WIDTH);
+        let after = place(&tui);
+        assert_eq!(before.0 != after.0, scrolls_chat);
+        assert_eq!(before.1 != after.1, window.is_some() && !is_wide);
+        let app = &tui.event_loop.sessions[0].app;
+        assert_eq!(app.screen.floats.is_moved(0), is_wide);
     });
 }
 

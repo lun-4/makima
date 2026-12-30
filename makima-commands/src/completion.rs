@@ -14,7 +14,9 @@ use crate::arguments::{
 use crate::completion_providers::CompletionProviders;
 use crate::dispatch::ResolvedCommand;
 use crate::registry::{RegistryInner, normalize};
-use crate::spec::{CommandFuture, CommandId, CompletionSessionId, InvocationTargetId, ProducerId};
+use crate::spec::{
+    CommandFuture, CommandId, CompletionKey, CompletionSessionId, InvocationTargetId, ProducerId,
+};
 
 pub const MAX_COMPLETION_CANDIDATES: usize = 640;
 
@@ -313,6 +315,11 @@ pub trait CommandCompletion: Send + Sync + 'static {
         _item: &CompletionItem,
     ) -> CompletionItemNavigation {
         CompletionItemNavigation::Terminal
+    }
+
+    /// Set when the frontend has the candidates and completes by itself.
+    fn frontend(&self) -> Option<CompletionKey> {
+        None
     }
 
     fn lifecycle(
@@ -725,7 +732,9 @@ impl CompletionSession {
             .is_some_and(|argument| argument.kind == ArgumentKind::Model);
         let cursor = input.argument_range.as_ref().map(|range| {
             if is_model || input.argument_index == 1 {
-                range.start + input.argument.len()
+                input
+                    .arguments
+                    .floor_char_boundary(range.start + input.argument.len())
             } else {
                 range.end
             }

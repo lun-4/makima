@@ -1,0 +1,15 @@
+        you  a question for the model
+done    task_spawn  a scout (1 lines · mock/slow)                                                  1↑ 1↓
+        │ look around
+        slow  somebody looks
+        [Result from a scout]
+        [click to expand or collapse]
+        [View child transcript]
+        slow  that is all of it
+agent:
+        you  look around
+done    bash  echo from the scout (1 lines)                                                        1↑ 1↓
+        echo from the scout
+        ──────
+        from the scout
+        API error (400): {"error":{"message":"the model is on holiday"}}

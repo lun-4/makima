@@ -421,14 +421,13 @@ function M.provider(def)
     end
     local model = M.describe(def, info)
     local instance = {
-      key_count = client.pool.count,
-      rotate_key = function()
-        return client.pool.rotate()
-      end,
       stream = function(call_ctx, request, emit)
         return M.stream(def, client, M.current(model, request), call_ctx, request, emit)
       end,
     }
+    http.use_pool(instance, client.pool, function(call_ctx)
+      return http.api_keys(call_ctx, config, def.env)
+    end)
     if def.fetch_usage then
       function instance.fetch_usage(call_ctx)
         return def.fetch_usage(call_ctx, client)

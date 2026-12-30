@@ -15,6 +15,7 @@ use color_eyre::eyre::Context;
 use crossterm::terminal;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use makima_cli::print_lines;
 use makima_domain::ModelId;
 use makima_providers::CostEstimate;
 use makima_storage::{StateDir, paths};
@@ -24,7 +25,7 @@ use self::query::Query;
 use self::report::Report;
 use self::table::TableOptions;
 use super::startup_cwd;
-use super::subcmd::{price_host, print_lines};
+use super::subcmd::price_host;
 use crate::cli::Cli;
 use crate::storage_setup::{read_spending, write_warnings};
 

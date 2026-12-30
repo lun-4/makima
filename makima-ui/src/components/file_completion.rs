@@ -1,11 +1,11 @@
 use std::borrow::Cow;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use makima_lua::ItemSpec;
+use makima_lua::path_completion::{DIRECTORY_SUFFIX, ends_with_path_separator};
+use makima_lua::{ItemSpec, Late, LuaPort, PathCandidate, Unanswered, WalkStatus};
 #[cfg(test)]
 use makima_match::completion_match_default;
 use makima_match::{
@@ -21,9 +21,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::click::{ClickTarget, CompletionGrid, HitTarget, Surface};
 use crate::components::coherent_completion::{CoherentCompletion, Publication};
-use crate::components::file_walker::{
-    FileWalker, WALKER_CRASHED_MSG, WalkStatus, normalize_file_query,
-};
+use crate::components::file_walker::{FileWalker, WALKER_CRASHED_MSG, normalize_file_query};
 use crate::components::list_view::{ListViewport, highlighted_spans};
 use crate::repaint::{Cadence, Dirty};
 use crate::text_buffer::TextBuffer;
@@ -34,15 +32,6 @@ const PENDING_DEBOUNCE_MS: u128 = 100;
 const MAX_MATERIALIZED: u32 = 640;
 const FILE_KIND: &str = "file";
 const DIRECTORY_KIND: &str = "directory";
-/// The separator completion inserts into a prompt, not the one the filesystem
-/// uses: the same text then means the same path wherever the agent runs, and
-/// every platform accepts `/`.
-pub(crate) const DIRECTORY_SUFFIX: char = '/';
-
-fn ends_with_path_separator(value: &str) -> bool {
-    value.ends_with(std::path::is_separator)
-}
-
 pub(crate) struct CompletionGridItem<'a> {
     pub(crate) label: &'a str,
     pub(crate) description: Option<&'a str>,
@@ -271,12 +260,6 @@ fn normalize_completion_insertion(insertion: &str, file: bool) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct FileCandidate {
-    pub(crate) path: String,
-    pub(crate) is_directory: bool,
-}
-
-#[derive(Debug, Clone)]
 struct Candidate {
     item: CompletionItem,
     matching: CompletionMatch,
@@ -304,7 +287,21 @@ pub enum CompletionAction {
 
 enum Discovery {
     Project(FileWalker),
-    Explicit { candidates: Vec<FileCandidate> },
+    Explicit {
+        candidates: Vec<PathCandidate>,
+        late: Option<Late<Vec<PathCandidate>>>,
+    },
+}
+
+impl Discovery {
+    fn explicit(found: Result<Vec<PathCandidate>, Unanswered<Vec<PathCandidate>>>) -> Self {
+        let (candidates, late) = match found {
+            Ok(candidates) => (candidates, None),
+            Err(Unanswered::Late(late)) => (Vec::new(), Some(late)),
+            Err(Unanswered::Refused(_)) => Default::default(),
+        };
+        Self::Explicit { candidates, late }
+    }
 }
 
 struct Session {
@@ -337,264 +334,32 @@ struct Session {
     token_byte_range: (usize, usize),
 }
 
-pub(crate) trait FileResolver: Send + Sync {
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<FileCandidate>>;
-
-    fn visit_dir(
-        &self,
-        path: &Path,
-        visitor: &mut dyn FnMut(FileCandidate) -> bool,
-    ) -> io::Result<()> {
-        for candidate in self.read_dir(path)? {
-            if !visitor(candidate) {
-                break;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Default)]
-struct RealFileResolver;
-
-impl FileResolver for RealFileResolver {
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<FileCandidate>> {
-        discover_one_level(path)
-    }
-
-    fn visit_dir(
-        &self,
-        path: &Path,
-        visitor: &mut dyn FnMut(FileCandidate) -> bool,
-    ) -> io::Result<()> {
-        visit_one_level(path, visitor)
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct PathDiscovery {
-    resolver: Arc<dyn FileResolver>,
-    home: Option<PathBuf>,
-}
-
-impl PathDiscovery {
-    pub(crate) fn new(home: Option<PathBuf>) -> Self {
-        Self {
-            resolver: Arc::new(RealFileResolver),
-            home,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_resolver(resolver: Arc<dyn FileResolver>, home: Option<PathBuf>) -> Self {
-        Self { resolver, home }
-    }
-
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<FileCandidate>> {
-        self.resolver.read_dir(path)
-    }
-
-    fn reference_query(&self, cwd: &Path, value: &str) -> (PathBuf, String, String) {
-        let path = if value == "~" {
-            self.home
-                .as_deref()
-                .map_or_else(|| PathBuf::from(value), Path::to_path_buf)
-        } else if let Some(rest) = value.strip_prefix("~/") {
-            self.home
-                .as_deref()
-                .map(|home| home.join(rest))
-                .unwrap_or_else(|| PathBuf::from(value))
-        } else {
-            PathBuf::from(value)
-        };
-        let path = if path.is_relative() {
-            cwd.join(path)
-        } else {
-            path
-        };
-        let lists_path = ends_with_path_separator(value) || matches!(value, "~" | "." | "..");
-        if lists_path {
-            let display_prefix = if ends_with_path_separator(value) {
-                value.to_string()
-            } else {
-                format!("{value}{DIRECTORY_SUFFIX}")
-            };
-            return (path, String::new(), display_prefix);
-        }
-        let leaf = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let display_prefix = value.strip_suffix(&leaf).unwrap_or(value).to_string();
-        (
-            path.parent().unwrap_or(cwd).to_path_buf(),
-            leaf,
-            display_prefix,
-        )
-    }
-
-    fn explicit_candidates(&self, cwd: &Path, value: &str) -> Vec<FileCandidate> {
-        if value.starts_with('~') && self.home.is_none() {
-            return Vec::new();
-        }
-        let (parent, leaf, display_prefix) = self.reference_query(cwd, value);
-        self.read_dir(&parent)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|candidate| {
-                leaf.is_empty()
-                    || completion_match(
-                        &leaf,
-                        &candidate.path,
-                        CompletionMatchOptions {
-                            case_matching: CaseMatching::Smart,
-                            normalization: Normalization::Smart,
-                        },
-                    )
-                    .is_some()
-            })
-            .map(|candidate| FileCandidate {
-                path: format!("{display_prefix}{}", candidate.path),
-                is_directory: candidate.is_directory,
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn typed_candidates(
-        &self,
-        cwd: &Path,
-        value: &str,
-        directory_only: bool,
-    ) -> io::Result<Vec<(String, bool)>> {
-        let mut candidates = Vec::new();
-        self.visit_typed_candidates(cwd, value, directory_only, &|| false, &mut |candidate| {
-            candidates.push(candidate);
-            true
-        })?;
-        Ok(candidates)
-    }
-
-    pub(crate) fn visit_typed_candidates(
-        &self,
-        cwd: &Path,
-        value: &str,
-        directory_only: bool,
-        cancelled: &dyn Fn() -> bool,
-        visitor: &mut dyn FnMut((String, bool)) -> bool,
-    ) -> io::Result<()> {
-        let (parent, prefix, display_prefix) = self
-            .typed_query(cwd, value)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        self.resolver.visit_dir(&parent, &mut |candidate| {
-            if cancelled() {
-                return false;
-            }
-            if (directory_only && !candidate.is_directory)
-                || (!prefix.is_empty() && !candidate.path.starts_with(&prefix))
-            {
-                return true;
-            }
-            let is_directory = candidate.is_directory;
-            visitor((format!("{display_prefix}{}", candidate.path), is_directory))
-        })
-    }
-
-    fn typed_query(
-        &self,
-        cwd: &Path,
-        value: &str,
-    ) -> Result<(PathBuf, String, String), makima_commands::PathResolutionError> {
-        if value.is_empty() {
-            return Ok((cwd.to_path_buf(), String::new(), String::new()));
-        }
-        let path = makima_commands::resolve_path(cwd, self.home.as_deref(), value)?;
-        let lists_path = ends_with_path_separator(value)
-            || value == "~"
-            || matches!(value.rsplit(['/', '\\']).next(), Some("." | ".."));
-        if lists_path {
-            let display_prefix = if ends_with_path_separator(value) {
-                value.to_string()
-            } else {
-                format!("{value}{DIRECTORY_SUFFIX}")
-            };
-            return Ok((path, String::new(), display_prefix));
-        }
-        let prefix = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let display_prefix = value.strip_suffix(&prefix).unwrap_or(value).to_owned();
-        Ok((
-            path.parent().unwrap_or(cwd).to_path_buf(),
-            prefix,
-            display_prefix,
-        ))
-    }
-}
-
-fn discover_one_level(path: &Path) -> io::Result<Vec<FileCandidate>> {
-    let mut entries = Vec::new();
-    visit_one_level(path, &mut |candidate| {
-        entries.push(candidate);
-        true
-    })?;
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
-}
-
-fn visit_one_level(path: &Path, visitor: &mut dyn FnMut(FileCandidate) -> bool) -> io::Result<()> {
-    for entry in std::fs::read_dir(path)? {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        let metadata = match std::fs::metadata(entry.path()) {
-            Ok(metadata) => metadata,
-            Err(_) => continue,
-        };
-        if !metadata.is_file() && !metadata.is_dir() {
-            continue;
-        }
-        if !visitor(FileCandidate {
-            path: entry.file_name().to_string_lossy().into_owned(),
-            is_directory: metadata.is_dir(),
-        }) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-type WalkerSpawner = Arc<dyn Fn(&str) -> Option<FileWalker> + Send + Sync>;
+type WalkerSpawner = Arc<dyn Fn(&str) -> FileWalker + Send + Sync>;
+/// Answers what an explicit path, seen from a directory, may go on as.
+type PathCompleter = Arc<
+    dyn Fn(&str, &str) -> Result<Vec<PathCandidate>, Unanswered<Vec<PathCandidate>>> + Send + Sync,
+>;
 
 pub struct FileCompletionMenu {
     session: Option<Session>,
-    discovery: PathDiscovery,
+    complete_path: PathCompleter,
     walker_spawner: WalkerSpawner,
     last_hits: Vec<HitTarget>,
 }
 
 impl FileCompletionMenu {
-    pub fn new() -> Self {
+    pub fn new(worker: LuaPort) -> Self {
+        let walks = worker.clone();
         Self::with_dependencies(
-            PathDiscovery::new(makima_storage::paths::home()),
-            Arc::new(FileWalker::spawn),
+            Arc::new(move |cwd, query| worker.complete_path(cwd, query)),
+            Arc::new(move |cwd| FileWalker::spawn(&walks, cwd)),
         )
     }
 
-    #[cfg(test)]
-    fn with_resolver(resolver: Arc<dyn FileResolver>, home: Option<PathBuf>) -> Self {
-        Self::with_dependencies(
-            PathDiscovery::with_resolver(resolver, home),
-            Arc::new(FileWalker::spawn),
-        )
-    }
-
-    fn with_dependencies(discovery: PathDiscovery, walker_spawner: WalkerSpawner) -> Self {
+    fn with_dependencies(complete_path: PathCompleter, walker_spawner: WalkerSpawner) -> Self {
         Self {
             session: None,
-            discovery,
+            complete_path,
             walker_spawner,
             last_hits: Vec::new(),
         }
@@ -613,17 +378,10 @@ impl FileCompletionMenu {
         let root = PathBuf::from(cwd);
         let explicit = is_explicit_path(query);
         let (discovery, walking) = if explicit {
-            (
-                Discovery::Explicit {
-                    candidates: self.discovery.explicit_candidates(&root, query),
-                },
-                false,
-            )
+            // The query says which, below.
+            (Discovery::explicit(Ok(Vec::new())), false)
         } else {
-            let Some(walker) = (self.walker_spawner)(cwd) else {
-                return;
-            };
-            (Discovery::Project(walker), true)
+            (Discovery::Project((self.walker_spawner)(cwd)), true)
         };
 
         let ref_items = items
@@ -724,9 +482,8 @@ impl FileCompletionMenu {
         session.intent = parse_query(query);
         let was_explicit = matches!(session.discovery, Discovery::Explicit { .. });
         if explicit {
-            session.discovery = Discovery::Explicit {
-                candidates: self.discovery.explicit_candidates(&session.root, query),
-            };
+            let found = (self.complete_path)(&session.root.to_string_lossy(), query);
+            session.discovery = Discovery::explicit(found);
             session.walking = false;
             session.matching = false;
             session.publication.synchronous_commit();
@@ -735,10 +492,7 @@ impl FileCompletionMenu {
             session.file_matches.clear();
         } else {
             if was_explicit {
-                let Some(walker) = (self.walker_spawner)(&session.root.to_string_lossy()) else {
-                    self.session = None;
-                    return;
-                };
+                let walker = (self.walker_spawner)(&session.root.to_string_lossy());
                 session.discovery = Discovery::Project(walker);
                 session.walking = true;
                 session.started_at = Instant::now();
@@ -833,6 +587,10 @@ impl FileCompletionMenu {
                 s.publication.needs_repaint(s.matching) && !s.walking,
                 Cadence::PENDING,
             ),
+            Cadence::when(
+                matches!(s.discovery, Discovery::Explicit { late: Some(_), .. }),
+                Cadence::PENDING,
+            ),
         ])
     }
 
@@ -863,15 +621,27 @@ impl FileCompletionMenu {
                 }
             }
         }
-        if matches!(s.discovery, Discovery::Explicit { .. }) {
+        let mut has_come = false;
+        if let Discovery::Explicit { candidates, late } = &mut s.discovery {
             s.walking = false;
             s.matching = false;
+            if let Some(found) = late.as_mut().and_then(Late::poll) {
+                *candidates = found.unwrap_or_default();
+                *late = None;
+                has_come = true;
+            }
+        }
+        if has_come {
+            refresh_explicit_matches(s);
+            rebuild_combined(s);
+            s.visible = !s.matches.is_empty();
+            dirty = Dirty::YES;
         }
 
         if !s.visible {
             let has_files = match &s.discovery {
                 Discovery::Project(walker) => walker.nucleo.injector().injected_items() > 0,
-                Discovery::Explicit { candidates } => !candidates.is_empty(),
+                Discovery::Explicit { candidates, .. } => !candidates.is_empty(),
             };
             let has_refs = !s.ref_matches.is_empty();
             let debounce_elapsed = s.started_at.elapsed().as_millis() >= PENDING_DEBOUNCE_MS;
@@ -1132,20 +902,19 @@ fn refresh_file_matches(s: &mut Session) {
 }
 
 fn refresh_explicit_matches(s: &mut Session) {
-    let Discovery::Explicit { candidates } = &s.discovery else {
+    let Discovery::Explicit { candidates, .. } = &s.discovery else {
         return;
     };
     let mut paths = candidates.clone();
     paths.sort_by(|a, b| a.path.cmp(&b.path));
     s.file_matches.clear();
     for (order, candidate) in paths.into_iter().enumerate() {
-        let item = if candidate.is_directory {
+        let item = if candidate.directory {
             CompletionItem::directory(candidate.path)
         } else {
             CompletionItem::file(candidate.path)
         };
-        if let Some(candidate) = match_candidate(item, &s.intent, 0, order, candidate.is_directory)
-        {
+        if let Some(candidate) = match_candidate(item, &s.intent, 0, order, candidate.directory) {
             s.file_matches.push(candidate);
         }
     }
@@ -1339,10 +1108,10 @@ fn cell_line<'a>(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::fs;
+    use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+    use std::{fs, io};
 
     use crate::theme::ThemesProvider;
 
@@ -1354,6 +1123,8 @@ mod tests {
 
     use crate::text_buffer::TextBuffer;
     use makima_lua::ItemSpec;
+    use makima_lua::path_completion::{FileCandidate, FileResolver, PathDiscovery};
+    use makima_lua::test_support::EventHandleTestExt;
 
     use super::*;
     use tempfile::tempdir;
@@ -1414,7 +1185,7 @@ mod tests {
         let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), Arc::new(|| {}), None, 1);
         let (done_tx, done_rx) = flume::bounded(1);
         std::mem::forget(done_tx);
-        let mut menu = FileCompletionMenu::new();
+        let mut menu = FileCompletionMenu::new(LuaPort::disconnected_for_test());
         let ref_items = items
             .into_iter()
             .map(|spec| {
@@ -1510,42 +1281,72 @@ mod tests {
         }
     }
 
-    fn test_walker() -> FileWalker {
+    /// The sender is disconnected once the walker is gone.
+    fn test_walker() -> (FileWalker, flume::Sender<()>) {
         let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), Arc::new(|| {}), None, 1);
         let (done_tx, done_rx) = flume::bounded(1);
-        std::mem::forget(done_tx);
-        FileWalker::new(nucleo, done_rx)
+        (FileWalker::new(nucleo, done_rx), done_tx)
+    }
+
+    /// Completes from {resolver} in place of the worker's disk.
+    fn completer(resolver: Arc<dyn FileResolver>) -> PathCompleter {
+        let discovery = PathDiscovery::with_resolver(resolver, None);
+        Arc::new(move |cwd, query| {
+            let candidates = discovery.explicit_candidates(Path::new(cwd), query);
+            Ok(candidates.into_iter().map(PathCandidate::from).collect())
+        })
+    }
+
+    /// A worker that is busy holds nothing up.
+    #[test]
+    fn a_path_is_offered_once_a_busy_worker_answers() {
+        let (reply, late) = Unanswered::late_for_test();
+        let late = std::sync::Mutex::new(Some(late));
+        let complete: PathCompleter =
+            Arc::new(move |_, _| Err(late.lock().unwrap().take().unwrap()));
+        let mut menu =
+            FileCompletionMenu::with_dependencies(complete, Arc::new(|_| test_walker().0));
+        menu.open("/project", Vec::new(), "../ma", (0, 5));
+        assert!(menu.match_items().is_empty());
+        assert_ne!(menu.cadence(), Cadence::IDLE);
+        reply
+            .send(Ok(vec![PathCandidate {
+                path: "../main.rs".into(),
+                directory: false,
+            }]))
+            .unwrap();
+        assert_eq!(menu.tick().0, Dirty::YES);
+        let items = menu.match_items();
+        assert_eq!(items[0].label, "../main.rs");
+        assert_eq!(menu.cadence(), Cadence::IDLE);
     }
 
     #[test]
     fn explicit_mode_project_walker_lifecycle() {
         let spawns = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let cancellations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let walkers = Arc::new(std::sync::Mutex::new(Vec::new()));
         let spawner: WalkerSpawner = {
             let spawns = spawns.clone();
-            let cancellations = cancellations.clone();
+            let walkers = walkers.clone();
             Arc::new(move |cwd| {
                 spawns.lock().unwrap().push(cwd.to_string());
-                let walker = test_walker();
-                cancellations.lock().unwrap().push(walker.cancel.clone());
-                Some(walker)
+                let (walker, alive) = test_walker();
+                walkers.lock().unwrap().push(alive);
+                walker
             })
         };
         let resolver = Arc::new(CountingResolver {
             reads: std::sync::Mutex::new(Vec::new()),
             entries: Vec::new(),
         });
-        let mut menu = FileCompletionMenu::with_dependencies(
-            PathDiscovery::with_resolver(resolver, None),
-            spawner,
-        );
+        let mut menu = FileCompletionMenu::with_dependencies(completer(resolver), spawner);
 
         menu.open("/project", Vec::new(), "../", (0, 3));
         assert!(spawns.lock().unwrap().is_empty());
         menu.sync_query("src");
         assert_eq!(spawns.lock().unwrap().as_slice(), &["/project"]);
         menu.sync_query("../");
-        assert!(cancellations.lock().unwrap()[0].load(Ordering::Relaxed));
+        assert!(walkers.lock().unwrap()[0].is_disconnected());
         menu.sync_query("src");
         assert_eq!(spawns.lock().unwrap().len(), 2);
     }
@@ -1560,14 +1361,18 @@ mod tests {
             }],
         });
         let mut menu = FileCompletionMenu::with_dependencies(
-            PathDiscovery::with_resolver(resolver, None),
-            Arc::new(|_| None),
+            completer(resolver),
+            Arc::new(|_| test_walker().0),
         );
         menu.open("/project", Vec::new(), "../out", (0, 7));
         assert!(menu.has_selectable());
 
         menu.sync_query("project");
 
+        assert_eq!(
+            menu.tick(),
+            (Dirty::YES, Some(WALKER_CRASHED_MSG.to_string()))
+        );
         assert!(!menu.is_active());
     }
 
@@ -1579,10 +1384,7 @@ mod tests {
             let receiver = receiver.clone();
             Arc::new(move |_| {
                 let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), Arc::new(|| {}), None, 1);
-                Some(FileWalker::new(
-                    nucleo,
-                    receiver.lock().unwrap().take().unwrap(),
-                ))
+                FileWalker::new(nucleo, receiver.lock().unwrap().take().unwrap())
             })
         };
         let resolver = Arc::new(CountingResolver {
@@ -1592,10 +1394,7 @@ mod tests {
                 is_directory: false,
             }],
         });
-        let mut menu = FileCompletionMenu::with_dependencies(
-            PathDiscovery::with_resolver(resolver, None),
-            spawner,
-        );
+        let mut menu = FileCompletionMenu::with_dependencies(completer(resolver), spawner);
         menu.open("/project", Vec::new(), "src", (0, 4));
         menu.sync_query("../out");
         drop(done_tx);
@@ -1622,7 +1421,10 @@ mod tests {
 
     #[test]
     fn explicit_discovery_failures_are_recoverable() {
-        let mut menu = FileCompletionMenu::with_resolver(Arc::new(RecoveringResolver), None);
+        let mut menu = FileCompletionMenu::with_dependencies(
+            completer(Arc::new(RecoveringResolver)),
+            Arc::new(|_| test_walker().0),
+        );
         menu.open("/project", Vec::new(), "./missing/", (0, 10));
         assert!(menu.is_active());
         assert!(menu.match_items().is_empty());
@@ -1640,16 +1442,13 @@ mod tests {
         let walker = Arc::new(std::sync::Mutex::new(Some((nucleo, done_rx))));
         let spawner: WalkerSpawner = Arc::new(move |_| {
             let (nucleo, done_rx) = walker.lock().unwrap().take().unwrap();
-            Some(FileWalker::new(nucleo, done_rx))
+            FileWalker::new(nucleo, done_rx)
         });
         let mut menu = FileCompletionMenu::with_dependencies(
-            PathDiscovery::with_resolver(
-                Arc::new(CountingResolver {
-                    reads: std::sync::Mutex::new(Vec::new()),
-                    entries: Vec::new(),
-                }),
-                None,
-            ),
+            completer(Arc::new(CountingResolver {
+                reads: std::sync::Mutex::new(Vec::new()),
+                entries: Vec::new(),
+            })),
             spawner,
         );
         menu.open("/project", Vec::new(), "src", (0, 4));
@@ -1663,7 +1462,9 @@ mod tests {
 
     #[test]
     fn switching_from_explicit_to_project_restores_project_and_lua_matches() {
-        let spawner: WalkerSpawner = Arc::new(move |_| Some(test_walker()));
+        let (walker, _alive) = test_walker();
+        let walker = std::sync::Mutex::new(Some(walker));
+        let spawner: WalkerSpawner = Arc::new(move |_| walker.lock().unwrap().take().unwrap());
         let resolver = Arc::new(CountingResolver {
             reads: std::sync::Mutex::new(Vec::new()),
             entries: vec![FileCandidate {
@@ -1671,10 +1472,7 @@ mod tests {
                 is_directory: false,
             }],
         });
-        let mut menu = FileCompletionMenu::with_dependencies(
-            PathDiscovery::with_resolver(resolver, None),
-            spawner,
-        );
+        let mut menu = FileCompletionMenu::with_dependencies(completer(resolver), spawner);
         menu.open(
             "/project",
             vec![item("skill:review", "skill", "@skill:review")],
@@ -1874,39 +1672,6 @@ mod tests {
         let candidates = discovery.explicit_candidates(&cwd, "~/not");
         assert_eq!(resolver.reads.lock().unwrap().as_slice(), &[home]);
         assert_eq!(candidates[0].path, "~/notes.txt");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn discover_one_level_follows_symlinks() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let tmp = dir.path();
-        std::fs::create_dir_all(tmp.join("real_dir")).unwrap();
-        std::fs::write(tmp.join("real.txt"), "x").unwrap();
-        std::os::unix::fs::symlink(tmp.join("real.txt"), tmp.join("link_file")).unwrap();
-        std::os::unix::fs::symlink(tmp.join("real_dir"), tmp.join("link_dir")).unwrap();
-        std::os::unix::fs::symlink(tmp.join("missing_target"), tmp.join("dangling")).unwrap();
-
-        let candidates = discover_one_level(tmp).unwrap();
-
-        let by_name = |name: &str| {
-            candidates
-                .iter()
-                .find(|candidate| candidate.path == name)
-                .unwrap_or_else(|| panic!("missing candidate {name:?}"))
-        };
-        assert!(
-            !by_name("link_file").is_directory,
-            "file symlink must classify as file"
-        );
-        assert!(
-            by_name("link_dir").is_directory,
-            "dir symlink must classify as directory"
-        );
-        assert!(
-            candidates.iter().all(|c| c.path != "dangling"),
-            "dangling symlink must be skipped"
-        );
     }
 
     #[test]
@@ -2978,7 +2743,7 @@ mod tests {
         }
 
         let references = queries.map(|query| item(query, "skill", &format!("@skill:{query}")));
-        let mut menu = FileCompletionMenu::new();
+        let mut menu = FileCompletionMenu::new(LuaPort::disconnected_for_test());
         menu.open(
             root.path().to_str().unwrap(),
             references.to_vec(),

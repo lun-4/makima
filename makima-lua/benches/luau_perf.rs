@@ -3,7 +3,7 @@
 //! - `mlua_hook`: mlua `set_interrupt` closure, fires at every safepoint
 //!   (what the runtime used before the watchdog)
 //! - `watchdog`: no resident interrupt; a thread arms a one-shot native
-//!   interrupt every 10ms (what the runtime uses now)
+//!   interrupt every poll tick (what the runtime uses now)
 //! - `none`: no cancellation at all (upper bound)
 
 mod common;
@@ -12,8 +12,9 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::{WatchdogGuard, spawn_watchdog};
+use common::spawn_watchdog;
 use criterion::{Criterion, criterion_group, criterion_main};
+use luau_host::Watchdog;
 use mlua::{Compiler, Lua, VmState};
 
 const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
@@ -41,7 +42,7 @@ enum Cancellation {
     None,
 }
 
-fn runtime_like_lua(jit: bool, cancellation: Cancellation) -> (Lua, Option<WatchdogGuard>) {
+fn runtime_like_lua(jit: bool, cancellation: Cancellation) -> (Lua, Option<Watchdog>) {
     let lua = Lua::new();
     lua.set_compiler(Compiler::new().set_optimization_level(OPT_LEVEL));
     lua.set_memory_limit(MEMORY_LIMIT).unwrap();

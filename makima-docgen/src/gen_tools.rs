@@ -4,6 +4,7 @@ use makima_agent::tools::{
     DescriptionContext, RegisteredTool, ToolAudience, ToolFilter, ToolRegistry, ToolSource,
 };
 use makima_config::PluginsConfig;
+use makima_docgen::doc_line;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};

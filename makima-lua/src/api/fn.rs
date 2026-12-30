@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::env::resolved_shell;
 
 use crate::api::registry::release_keys;
-use crate::api::util::command::{UiAction, WinView, ui_roundtrip, ui_send};
+use crate::api::util::command::{UiAction, WinView, for_acting_client, ui_roundtrip, ui_send};
 use crate::api::util::lua_serde::{
     LuaStringish, from_lua, from_lua_data, from_lua_serde, into_lua_serde, optional_stringish_map,
     table_expected,
@@ -394,10 +394,16 @@ impl JobStore {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            // SAFETY: setsid is async-signal-safe, so it is sound to call in pre_exec.
+            // SAFETY: both calls are async-signal-safe, so it is sound to call in pre_exec.
             unsafe {
                 command.pre_exec(|| {
                     rustix::process::setsid()?;
+                    // A process that is killed cannot end its jobs. The kernel does it when the
+                    // thread that started them is gone, which is Lua's and lives as long as the VM.
+                    #[cfg(target_os = "linux")]
+                    rustix::process::set_parent_process_death_signal(Some(
+                        rustix::process::Signal::KILL,
+                    ))?;
                     Ok(())
                 });
             }
@@ -1197,11 +1203,16 @@ fn is_executable(path: &Path) -> bool {
 /// makima.fn.winrestview({ topline = view.topline + 1 })
 #[lua_fn]
 async fn winsaveview(
-    _lua: Lua,
+    lua: Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
 ) -> LuaResult<Pair<SavedView>> {
-    let view =
-        try_pair!(ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::WinSaveView { reply_tx }).await);
+    let view = try_pair!(
+        ui_roundtrip(tx.as_ref(), |reply_tx| for_acting_client(
+            &lua,
+            UiAction::WinSaveView { reply_tx }
+        ))
+        .await
+    );
     Ok((Some(view.into()), None))
 }
 
@@ -1219,13 +1230,14 @@ async fn winsaveview(
 /// makima.fn.winrestview({ topline = 1 })
 #[lua_fn]
 fn winrestview(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
     view: RestoredView,
 ) -> LuaResult<Pair<bool>> {
     let topline = view.topline.unwrap_or(DEFAULT_TOPLINE);
     let scroll_top = topline.saturating_sub(1).clamp(0, i64::from(u32::MAX)) as u32;
-    try_pair!(ui_send(tx.as_ref(), UiAction::WinRestView { scroll_top }));
+    let action = for_acting_client(lua, UiAction::WinRestView { scroll_top });
+    try_pair!(ui_send(tx.as_ref(), action));
     Ok((Some(true), None))
 }
 

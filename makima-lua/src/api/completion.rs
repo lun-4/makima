@@ -5,8 +5,8 @@
 //! *expander* rewrites a recognized `@prefix:value` token in-place at submit.
 //! Both are keyed by prefix and live in `Lua::app_data` stores, so they share
 //! `Lua`'s lifetime and are dropped with the owning plugin on unload — the same
-//! pattern as commands and keymaps. The UI reads them through synchronous
-//! `Request` RPCs on `EventHandle` (see `collect_completion_items` /
+//! pattern as commands and keymaps. The UI reads them through blocking
+//! requests on `LuaPort` (see `collect_completion_items` /
 //! `expand_references`), never touching `Lua` directly.
 
 use makima_domain::LockExt;

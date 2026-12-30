@@ -15,7 +15,7 @@ use tracing::{debug, error, warn};
 use crate::actor::ActorHistory;
 use crate::actor::calls::RegisteredCall;
 use crate::calls::{
-    Answers, CallFeed, CallSaver, CallScope, CallSpec, ModelCall, MovedBy, StartedCall,
+    Answers, CallFeed, CallSaver, CallScope, CallSpec, ModelCall, MovedBy, StartedCall, ToolPass,
 };
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, wire_tool_name};
 use crate::permissions::PermissionError;
@@ -37,12 +37,16 @@ use crate::{
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
-use makima_providers::{ContentBlock, StreamResponse};
+use makima_providers::{ContentBlock, Message, StreamResponse};
 use makima_storage::session_state::{StoredCallResult, StoredCallStatus};
 
 const BACKGROUND_RECEIPT: &str =
     "Running in the background. Its result will arrive as a message when it finishes.";
 pub(crate) const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
+/// Each reader of a session stops at 128 levels, and a record, its group and a line of the wire are around
+/// an input. A deeper one would leave a session that nobody opens again.
+const MOST_INPUT_LEVELS: usize = 100;
+const TOO_DEEP: &str = "The arguments are nested more than 100 levels deep, so the call did not run. Call it again with flatter arguments.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 /// Starts the error for a hook whose answer is no output, before its slot.
@@ -1355,9 +1359,14 @@ async fn execute_mcp_tool(
     let Some(TurnToolRoute::Mcp(binding)) = ctx.resolve_turn_route(name) else {
         return refused(format!("{UNAVAILABLE_TOOL_PREFIX}: {tool}"));
     };
+    if ctx.cancel.is_cancelled() {
+        return done(ERROR_CANCELLED.into(), true).into();
+    }
     mcp.mark_loaded(&tool, ctx.origin());
     let started = Instant::now();
-    let result = mcp.call_bound_tool(binding, input).await;
+    let Ok(result) = ctx.cancel.race(mcp.call_bound_tool(binding, input)).await else {
+        return done(ERROR_CANCELLED.into(), true).into();
+    };
     let run = finished_run(input, started);
     let done = match result {
         Ok(text) => done(text, false),
@@ -1366,10 +1375,37 @@ async fn execute_mcp_tool(
     ToolDoneEvent { run, ..done }.into()
 }
 
+/// Takes away every input that no journal can keep, and gives the calls that had them. Those must not run.
+pub(super) fn take_deep_inputs(message: &mut Message) -> Vec<String> {
+    let mut calls = Vec::new();
+    for block in &mut message.content {
+        if let ContentBlock::ToolUse {
+            id, name, input, ..
+        } = block
+            && is_deeper(input, MOST_INPUT_LEVELS)
+        {
+            warn!(tool = %name, "an input is nested too deeply");
+            *input = json!({});
+            calls.push(id.clone());
+        }
+    }
+    calls
+}
+
+fn is_deeper(value: &Value, levels: usize) -> bool {
+    let is_too_deep = |value: &Value| levels == 0 || is_deeper(value, levels - 1);
+    match value {
+        Value::Array(items) => levels == 0 || items.iter().any(is_too_deep),
+        Value::Object(items) => levels == 0 || items.values().any(is_too_deep),
+        _ => false,
+    }
+}
+
 /// Gives each call the one name of its tool, flags doom-loop repeats, then runs
-/// the calls in parallel.
+/// the calls in parallel. Those that are `too_deep`, from [`take_deep_inputs`], only fail.
 pub(super) async fn process_tool_calls(
     mut response: StreamResponse,
+    too_deep: &[String],
     recent_calls: &mut RecentCalls,
     mut history: ActorHistory<'_>,
     event_tx: &EventSender,
@@ -1387,14 +1423,11 @@ pub(super) async fn process_tool_calls(
         .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
         .collect();
 
-    history
-        .push_observation(response.message)
-        .map_err(|error| AgentError::Config {
-            message: error.to_string(),
-        })?;
+    history.push_observation(response.message)?;
 
     execute_tool_calls(
         tool_uses,
+        too_deep,
         false,
         recent_calls,
         history,
@@ -1421,6 +1454,7 @@ pub(super) async fn resume_tool_calls(
     }
     execute_tool_calls(
         calls,
+        &[],
         true,
         recent_calls,
         history,
@@ -1431,8 +1465,10 @@ pub(super) async fn resume_tool_calls(
     .await
 }
 
+#[expect(clippy::too_many_arguments, reason = "one for each part of a turn")]
 async fn execute_tool_calls(
     tool_uses: Vec<(String, String, Value)>,
+    too_deep: &[String],
     restarting: bool,
     recent_calls: &mut RecentCalls,
     mut history: ActorHistory<'_>,
@@ -1441,6 +1477,7 @@ async fn execute_tool_calls(
     cancel_reason: Option<&ReasonedCancelToken>,
 ) -> Result<(), AgentError> {
     let mut immediate_errors: Vec<ToolDoneEvent> = Vec::new();
+    let mut refused: Vec<(ToolDoneEvent, &str)> = Vec::new();
     let mut runnable: Vec<(String, String, Value, bool)> = Vec::new();
 
     for (id, name, input) in tool_uses {
@@ -1455,30 +1492,30 @@ async fn execute_tool_calls(
             .get(canonical_tool_name(&name))
             .is_some_and(|entry| entry.tool.children().is_some());
         let repeated = recent_calls.repeats(&name, &input, holds_calls);
-        if restarting
+        let failed = |reason| ToolDoneEvent::failed(id.clone(), Arc::from(name.as_str()), reason);
+        if too_deep.contains(&id) {
+            refused.push((failed(TOO_DEEP), TOO_DEEP));
+        } else if restarting
             && !matches!(resolve(ctx, &name).route, Route::Native(ref entry) if entry.tool.resumable())
         {
-            immediate_errors.push(ToolDoneEvent::failed(
-                id.clone(),
-                Arc::from(name.as_str()),
-                super::history::RESTART_TOOL_INTERRUPTION,
-            ));
+            let reason = super::history::RESTART_TOOL_INTERRUPTION;
+            refused.push((failed(reason), reason));
         } else {
             runnable.push((id, name, input, repeated));
         }
     }
 
     let journal = history.journal().cloned();
-    for err in &immediate_errors {
+    let refuse = |done: &ToolDoneEvent, reason: &str| {
         if let Some(journal) = &journal {
-            journal.cut_call_short(
-                &err.call.id,
-                &err.tool,
-                super::history::RESTART_TOOL_INTERRUPTION,
-            );
+            journal.cut_call_short(&done.call.id, &done.tool, reason);
         }
-        CallFeed::of_ended(err.call.clone(), Arc::clone(&err.tool), event_tx.clone())
-            .end(err.clone());
+        CallFeed::of_ended(done.call.clone(), Arc::clone(&done.tool), event_tx.clone())
+            .end(done.clone());
+    };
+    for (done, reason) in refused {
+        refuse(&done, reason);
+        immediate_errors.push(done);
     }
 
     let owner = ctx.managed_turn.as_ref().and_then(|turn| {
@@ -1489,6 +1526,19 @@ async fn execute_tool_calls(
             .ok()?;
         Some((actor, turn.turn_id()))
     });
+    // Kept until the results are in the history, and by a call that moves to
+    // the background until its agent has the result.
+    let passes = pass_gate(&runnable, ctx, cancel_reason).await;
+    if ctx.managed_turn.is_some() && passes.len() < runnable.len() {
+        if restarting || cancel_reason.is_some_and(ReasonedCancelToken::is_suspended) {
+            return Err(AgentError::Cancelled);
+        }
+        for (id, name, ..) in runnable.drain(..) {
+            let done = ToolDoneEvent::failed(id, Arc::from(name), ERROR_CANCELLED);
+            refuse(&done, ERROR_CANCELLED);
+            immediate_errors.push(done);
+        }
+    }
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
     let mut pending: HashMap<String, smol::Task<()>> = HashMap::new();
@@ -1500,7 +1550,8 @@ async fn execute_tool_calls(
         Some(CallSaver::new(journal, agent, &ctx.config))
     };
 
-    for (id, name, input, repeated) in runnable {
+    for (index, (id, name, input, repeated)) in runnable.into_iter().enumerate() {
+        let pass = passes.get(index).cloned();
         let scope = Arc::new(CallScope::new(
             ModelCall {
                 id: id.clone(),
@@ -1531,6 +1582,7 @@ async fn execute_tool_calls(
         }
         let guard = DispatchGuard(Arc::clone(&call));
         let task = smol::spawn(async move {
+            let _pass = pass;
             let call = &guard.0;
             let outcome = AssertUnwindSafe(run_call(&name, &input, &tool_ctx, repeated))
                 .catch_unwind()
@@ -1644,10 +1696,7 @@ async fn execute_tool_calls(
         match &owner {
             Some((actor, _)) if !moved.is_empty() => actor.save_receipts(&moved, push),
             _ => push(),
-        }
-        .map_err(|error| AgentError::Config {
-            message: error.to_string(),
-        })?;
+        }?;
         if !suspended {
             event_tx.send(AgentEvent::ToolResultsSubmitted {
                 message: Box::new(tool_msg),
@@ -1715,6 +1764,37 @@ impl Drop for DispatchGuard {
     fn drop(&mut self) {
         self.0.abandon();
     }
+}
+
+/// Waits until {calls} may start. Fewer passes than calls mean that the turn
+/// was cancelled meanwhile.
+async fn pass_gate(
+    calls: &[(String, String, Value, bool)],
+    ctx: &ToolContext,
+    cancel_reason: Option<&ReasonedCancelToken>,
+) -> Vec<ToolPass> {
+    let mut passes = Vec::with_capacity(calls.len());
+    let Some(turn) = &ctx.managed_turn else {
+        return passes;
+    };
+    let manager = turn.manager();
+    let passing = async {
+        for (_, name, input, _) in calls {
+            let summary = call_spec(&ctx.registry, name, input).summary;
+            let what = format!("{name}: {}", summary.lines().next().unwrap_or_default());
+            passes.push(manager.tool_gate().pass(what).await);
+        }
+    };
+    let cancelled = async {
+        match cancel_reason {
+            Some(cancel) => {
+                futures_lite::future::or(ctx.cancel.cancelled(), cancel.suspended()).await;
+            }
+            None => ctx.cancel.cancelled().await,
+        }
+    };
+    futures_lite::future::or(passing, cancelled).await;
+    passes
 }
 
 fn call_spec(
