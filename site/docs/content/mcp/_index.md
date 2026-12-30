@@ -16,6 +16,8 @@ Add servers under `[mcp.*]` in your MCP config:
 - **Global**: `~/.config/makima/mcp.toml`
 - **Project**: `.makima/mcp.toml` (project config wins when both set a value)
 
+Servers your other coding agents already have connect too, see [Inherited servers](#inherited-servers).
+
 ### Stdio
 
 ```toml
@@ -60,11 +62,26 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
 
 Set `command` for stdio, `url` for HTTP. Pick one.
 
-One option lives at the top level of `mcp.toml`, outside any server:
+Two options live at the top level of `mcp.toml`, outside any server:
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
 | `defer_tools` | usize | 10 | Defer tools only when more than this many exist |
+| `inherit` | bool | true | Connect the servers your other coding agents have |
+
+`environment` and `headers` values can hold `${VAR}`, or `${VAR:-default}` for a variable that may be unset.
+
+### Inherited servers
+
+At startup Makima also reads the MCP servers in your home directory that belong to Claude Code, Cursor, Windsurf, Gemini CLI, Codex, Copilot CLI, Cline, opencode and oh-my-pi. It reads their files in place and never writes to them, so a server you add over there shows up here on the next start.
+
+- A server in `mcp.toml` wins over an inherited one with the same name.
+- Turning an inherited server off in `/mcp` saves `[inherited.<name>]` with `enabled = false` in your global `mcp.toml`. Do that for one you do not need here: your first message [waits](#startup) for these servers like for any other.
+- One that needs a login waits for `makima mcp auth <name>`. It does not open your browser by itself.
+- Servers that use the old SSE transport are left out.
+- Files inside a repository, like `.mcp.json`, are not read: they can start processes, and nobody asked you about them. Copy those with `/inherit import-mcp`.
+
+Set `inherit = false` to turn all of this off.
 
 ## Startup
 
@@ -136,7 +153,7 @@ Permission rules for MCP tools use the same nested form under `[mcp.<server>]` i
 
 ## Runtime toggling
 
-Open the MCP picker with `/mcp`. Turn servers on or off there; changes save back to your config (project or global, depending on which file defined the server). They hold at once in every session of this makima, which share one set of servers. A thread of the ukai daemon has its own set, so there they hold in that thread alone. What is open elsewhere keeps what it has until you `/reload` or open it again.
+Open the MCP picker with `/mcp`. Turn servers on or off there; changes save back to your config (project or global, depending on which file defined the server, and always global for an [inherited](#inherited-servers) one). They hold at once in every session of this makima, which share one set of servers. A thread of the ukai daemon has its own set, so there they hold in that thread alone. What is open elsewhere keeps what it has until you `/reload` or open it again.
 
 ## Status
 

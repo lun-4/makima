@@ -18,6 +18,7 @@
 pub mod config;
 mod disallowed;
 pub mod error;
+mod foreign;
 pub mod http;
 pub mod oauth;
 pub mod protocol;
@@ -153,6 +154,7 @@ struct ServerEntry {
     config: Option<ServerConfig>,
     transport_kind: &'static str,
     origin: PathBuf,
+    inherited: bool,
     status: McpServerStatus,
     transport: Option<Arc<dyn McpTransport>>,
     tools: Vec<McpToolDef>,
@@ -830,6 +832,10 @@ impl McpHandle {
             let McpServerStatus::NeedsAuth { ref url } = info.status else {
                 continue;
             };
+            // Opening a browser at startup is for servers the user added here.
+            if info.inherited {
+                continue;
+            }
             let Some(ref server_url) = info.url else {
                 continue;
             };
@@ -1020,6 +1026,13 @@ pub async fn start_with_extra_and_commands(
             Entry::Vacant(slot) => {
                 slot.insert(RawServerConfig::runtime(transport));
             }
+            // The client asked for this one by name; inheriting is a default.
+            Entry::Occupied(mut slot)
+                if slot.get().enabled && config.inherited.remove(slot.key()) =>
+            {
+                config.origins.remove(slot.key());
+                slot.insert(RawServerConfig::runtime(transport));
+            }
             Entry::Occupied(slot) => {
                 warn!(server = slot.key(), "runtime MCP server already configured");
             }
@@ -1202,13 +1215,8 @@ async fn handle_toggle(
     server_name: &str,
     enabled: bool,
 ) {
-    if let Some(path) = inner
-        .entries
-        .iter()
-        .find(|e| e.name == server_name)
-        .map(|e| e.origin.clone())
-    {
-        spawn_persist_enabled(path, server_name.to_owned(), enabled);
+    if let Some(entry) = inner.entries.iter().find(|e| e.name == server_name) {
+        spawn_persist_enabled(entry, enabled);
     }
 
     if enabled {
@@ -1382,6 +1390,7 @@ fn parse_entries(
     command_producer: Option<Producer>,
 ) -> McpManagerInner {
     let origins = config.origins;
+    let inherited = config.inherited;
     let mut entries = Vec::with_capacity(config.mcp.len());
 
     for (name, raw) in config.mcp {
@@ -1397,6 +1406,7 @@ fn parse_entries(
             }
         };
         entries.push(ServerEntry {
+            inherited: inherited.contains(&name),
             name,
             config,
             transport_kind,
@@ -1562,6 +1572,7 @@ fn publish(inner: &McpManagerInner, published: &ArcSwap<McpPublishedState>) {
             prompt_count: entry.prompts.len(),
             status: entry.status.clone(),
             config_path: entry.origin.clone(),
+            inherited: entry.inherited,
             url,
             oauth,
         });
@@ -1722,6 +1733,7 @@ pub mod test_support {
             config: None,
             transport_kind: "stub",
             origin: PathBuf::new(),
+            inherited: false,
             status: McpServerStatus::Running,
             transport: Some(transport),
             tools: tools
@@ -1871,11 +1883,17 @@ fn transport_oauth(transport: &Transport) -> Option<OauthClientConfig> {
     }
 }
 
-fn spawn_persist_enabled(path: PathBuf, name: String, enabled: bool) {
+fn spawn_persist_enabled(entry: &ServerEntry, enabled: bool) {
+    let name = entry.name.clone();
     let log_name = name.clone();
+    let path = (!entry.inherited).then(|| entry.origin.clone());
     smol::spawn(async move {
-        if let Err(e) = smol::unblock(move || config::persist_enabled(&path, &name, enabled)).await
-        {
+        let persisted = smol::unblock(move || match path {
+            Some(path) => config::persist_enabled(&path, &name, enabled),
+            None => config::persist_inherited_enabled(&name, enabled),
+        })
+        .await;
+        if let Err(e) = persisted {
             warn!(error = %e, server = %log_name, "failed to persist MCP toggle");
         }
     })

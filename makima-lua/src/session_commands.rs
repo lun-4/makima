@@ -1122,6 +1122,7 @@ mod tests {
                 prompt_count: 0,
                 status,
                 config_path: PathBuf::new(),
+                inherited: false,
                 url: None,
                 oauth: None,
             }],

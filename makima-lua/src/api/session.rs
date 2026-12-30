@@ -6,19 +6,24 @@
 use std::sync::Arc;
 
 use makima_agent::SessionMailbox;
-use makima_domain::id::MakimaId;
+use makima_agent::session::writer::StoredSession;
+use makima_domain::id::{MakimaId, RANDOM_BYTES};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_protocol::session::SessionNotify;
-use makima_providers::{Message, ModelSettingsPatch, ThinkingConfig};
+use makima_providers::{Message, ModelId, ModelSettingsPatch, ThinkingConfig};
+use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
+use makima_storage::model::read_recents;
+use makima_storage::sessions::SessionError;
 use mlua::{Lua, Result as LuaResult, Value};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::agent_errors::AgentApiError;
 use crate::api::env::host_state_dir;
 use crate::api::ui::view::FrontendViewStore;
 use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
-use crate::api::util::convert::json_to_lua;
+use crate::api::util::convert::{json_to_lua, messages_from_lua};
 use crate::api::util::lua_serde::{error_text, from_lua, from_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::session_snapshot::messages_json;
@@ -47,6 +52,10 @@ pub(crate) struct NoPreferences;
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
 const NO_PREFERENCES_ERR: &str = "print saves no preferences";
 const MISSING_THINKING: &str = "settings must name a thinking setting";
+const NO_MESSAGES_ERR: &str = "no messages to import";
+const ALREADY_IMPORTED_ERR: &str = "already imported";
+/// Resolves to nothing, so the session opens on the model of the moment.
+const UNKNOWN_MODEL: (&str, &str) = ("unknown", "unknown");
 
 pub(super) async fn roundtrip(
     lua: Lua,
@@ -92,7 +101,15 @@ struct SetTitleOpts {
     title: String,
 }
 
-from_lua_serde!(ReadOpts, MessagesOpts, SetTitleOpts);
+#[derive(Deserialize)]
+struct ImportOpts {
+    key: String,
+    cwd: String,
+    title: String,
+    updated_at: u64,
+}
+
+from_lua_serde!(ReadOpts, MessagesOpts, SetTitleOpts, ImportOpts);
 
 /// The session id an options table must name: missing or malformed is an error.
 fn required_session(raw: Option<String>) -> Result<MakimaId, String> {
@@ -385,6 +402,75 @@ async fn set_title(
     roundtrip(lua, tx, req).await
 }
 
+/// Saves a conversation that another program recorded as a stored session of
+/// makima. The session is not opened; `list` and the session picker show it.
+///
+/// The session's id comes from `key`, so importing the same `key` again
+/// changes nothing and returns nil and `"already imported"`. A session the user
+/// deleted can be imported again, so remember what you imported if it should
+/// stay deleted.
+///
+/// @param messages table Array of messages in the shape `Agent:history` returns, oldest first.
+/// @param opts table Required fields:
+///   `key` (string) names the conversation where it came from, such as its path.
+///   `cwd` (string) directory it belongs to.
+///   `title` (string) name in the session list.
+///   `updated_at` (integer) unix seconds of its last activity.
+/// @return (string|nil, string|nil) Id of the new session, or nil and an error.
+/// @example
+/// local id, err = makima.session.import({
+///   { role = "user", content = { { type = "text", text = "hi" } } },
+/// }, { key = path, cwd = cwd, title = "hi", updated_at = makima.time.now().secs })
+#[lua_fn]
+async fn import(lua: Lua, messages: Value, opts: ImportOpts) -> LuaResult<Pair<String>> {
+    if crate::runtime::in_delegated_tool(&lua) {
+        return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
+    }
+    try_pair!(crate::runtime::validate_plugin_effect(&lua));
+    let messages = try_pair!(messages_from_lua(&lua, &messages)?);
+    if messages.is_empty() {
+        return Ok(err_pair(NO_MESSAGES_ERR));
+    }
+    let state_dir = try_pair!(host_state_dir(&lua));
+    let imported = smol::unblock(move || save_imported(&state_dir, messages, opts)).await;
+    match try_pair!(imported) {
+        Some(id) => Ok((Some(id.to_string()), None)),
+        None => Ok(err_pair(ALREADY_IMPORTED_ERR)),
+    }
+}
+
+/// `None` when the session is there already. Blocks on the store.
+fn save_imported(
+    state_dir: &StateDir,
+    messages: Vec<Message>,
+    opts: ImportOpts,
+) -> Result<Option<MakimaId>, SessionError> {
+    let id = imported_id(&opts.key);
+    if state_dir.store()?.journal_head(&id.to_string())?.is_some() {
+        return Ok(None);
+    }
+    let model = read_recents(state_dir)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ModelId::new(UNKNOWN_MODEL.0, UNKNOWN_MODEL.1));
+    let mut session = StoredSession::new(model, &opts.cwd);
+    session.id = id;
+    session.replace_messages(messages);
+    session.set_title(opts.title);
+    session.created_at = opts.updated_at;
+    session.updated_at = opts.updated_at;
+    session.save(state_dir)?;
+    Ok(Some(id))
+}
+
+/// Carries no time: the conversation may grow, and its id must not follow.
+fn imported_id(key: &str) -> MakimaId {
+    let digest = Sha256::digest(key.as_bytes());
+    let mut random = [0; RANDOM_BYTES];
+    random.copy_from_slice(&digest[..RANDOM_BYTES]);
+    MakimaId::from_parts(0, &random)
+}
+
 /// Writes the default thinking setting for new sessions directly, without
 /// changing any live session or the saved model. Every frontend starts a
 /// blank session on it, ahead of `always_thinking`. It is ordered as a choice
@@ -488,7 +574,7 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(tx), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(tx), set_title(tx), import, set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]

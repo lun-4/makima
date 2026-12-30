@@ -298,6 +298,14 @@ makima.setup({
 |-------|------|---------|-----|-------------|
 | `max_file_size_mb` | integer | `2` | 1 | Refuse to index files larger than this many MB. |
 
+### `plugins.inherit`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `memories` | boolean | `true` | - | At launch, import the memories Claude Code keeps for this project. |
+| `rules` | boolean | `true` | - | Add the global instruction files of other coding agents to the system prompt. |
+| `sessions` | boolean | `true` | - | At launch, import this project's conversations from other coding agents. |
+
 ### `plugins.read`
 
 | Field | Type | Default | Min | Description |

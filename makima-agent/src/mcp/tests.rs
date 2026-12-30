@@ -261,6 +261,7 @@ fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
         config: None,
         transport_kind: "fake",
         origin: PathBuf::new(),
+        inherited: false,
         status: McpServerStatus::Running,
         transport: Some(transport),
         tools: vec![McpToolDef {

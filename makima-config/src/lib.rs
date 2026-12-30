@@ -110,6 +110,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "grep",
     "history",
     "index",
+    "inherit",
     "list",
     "memory",
     "mode_plan_override",

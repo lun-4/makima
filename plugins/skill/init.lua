@@ -11,12 +11,18 @@ local parse_bool = helpers.parse_bool
 
 local MAKIMA_SKILL_DIR = ".makima/skills"
 local PROJECT_SKILL_DIRS = {
+  ".github/skills",
+  ".codex/skills",
+  ".cursor/skills",
   MAKIMA_SKILL_DIR,
   ".claude/skills",
   ".opencode/skills",
   ".agents/skills",
 }
 local GLOBAL_SKILL_DIRS = {
+  ".omp/agent/skills",
+  ".codex/skills",
+  ".copilot/skills",
   ".claude/skills",
   ".config/opencode/skills",
   ".agents/skills",

@@ -177,6 +177,12 @@ fn bundled_commands_project_complete_metadata() {
             true,
         ),
         (
+            "/inherit".into(),
+            "Import rules, skills, MCP servers, memories and conversations left by other coding harnesses".into(),
+            Some("[subcommand]".into()),
+            true,
+        ),
+        (
             "/memory".into(),
             "View, edit, and delete memory files".into(),
             None,

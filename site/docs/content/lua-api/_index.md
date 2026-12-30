@@ -6135,6 +6135,41 @@ local _, err = makima.session.set_title({ id = id, title = "refactor" })
 
 ---
 
+### `makima.session.import()` {#makima-session-import}
+
+```lua
+makima.session.import({messages}, {opts})
+```
+
+Saves a conversation that another program recorded as a stored session of
+makima. The session is not opened; `list` and the session picker show it.
+
+The session's id comes from `key`, so importing the same `key` again
+changes nothing and returns nil and `"already imported"`. A session the user
+deleted can be imported again, so remember what you imported if it should
+stay deleted.
+
+**Parameters:**
+
+- `{messages}` (`table`) Array of messages in the shape `Agent:history` returns, oldest first.
+- `{opts}` (`table`) Required fields:
+  - `key` (`string`) names the conversation where it came from, such as its path.
+  - `cwd` (`string`) directory it belongs to.
+  - `title` (`string`) name in the session list.
+  - `updated_at` (`integer`) unix seconds of its last activity.
+
+**Returns:** (`string|nil`, `string|nil`) Id of the new session, or nil and an error.
+
+**Example:**
+
+```lua
+local id, err = makima.session.import({
+  { role = "user", content = { { type = "text", text = "hi" } } },
+}, { key = path, cwd = cwd, title = "hi", updated_at = makima.time.now().secs })
+```
+
+---
+
 ### `makima.session.set_default_thinking()` {#makima-session-set_default_thinking}
 
 ```lua
