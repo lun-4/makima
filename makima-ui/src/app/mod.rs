@@ -143,7 +143,7 @@ use asked::{Asks, Demand, Over};
 pub(crate) use composer::{DRAFT_CARRIED, NOT_KEPT, REPLACED};
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 pub(crate) use notice::Notice;
-pub(crate) use phase::{LOCK_LOST_ERR, Phase};
+pub(crate) use phase::{LOCK_LOST_ERR, Phase, Reset};
 #[cfg(test)]
 pub(crate) use queue::REPLACEMENT_IN_PROGRESS;
 pub(crate) use queue::{
@@ -374,8 +374,7 @@ pub struct App {
     asks: Asks,
     /// The event loop rings it, and takes it with that.
     pub(super) pending_bell: bool,
-    /// The user sent a command that ends this session, and the worker did not say so yet.
-    pub(super) is_resetting: bool,
+    pub(super) reset: Reset,
     pub(crate) pending_dirty: Dirty,
 
     pub(crate) trust_question: Option<TrustQuestion>,
@@ -539,7 +538,7 @@ impl App {
             last_esc: None,
             asks: Asks::default(),
             pending_bell: false,
-            is_resetting: false,
+            reset: Reset::None,
             trust_question: None,
             goes_to_daemon: None,
             theme_provider,
@@ -2661,6 +2660,7 @@ impl App {
     /// worker: nothing that a worker draws, such as a toast, shows any more.
     pub(crate) fn worker_lost(&mut self) {
         self.phase = Phase::WorkerLost { restarts: false };
+        self.reset = Reset::None;
         self.close_asks();
         self.plan_approval_pending = false;
         self.status = Status::Idle;
@@ -2727,7 +2727,7 @@ impl App {
 
     /// As [`Phase::refusal`]. A message behind `/new` is for the next session.
     pub(super) fn refusal(&self) -> Option<&'static str> {
-        let resets = self.is_resetting.then_some(queue::REPLACEMENT_IN_PROGRESS);
+        let resets = (self.reset != Reset::None).then_some(queue::REPLACEMENT_IN_PROGRESS);
         self.phase.refusal().or(resets)
     }
 
@@ -2798,7 +2798,9 @@ impl App {
     /// one that begins a new session is not for this one.
     fn run_typed_command(&mut self, command: Submission) -> Vec<Action> {
         let Submission { text, images } = command;
-        self.is_resetting = self.command_palette.resets_session(&text);
+        if self.command_palette.resets_session(&text) {
+            self.reset = Reset::Sent;
+        }
         vec![Action::RunCommand { text, images }]
     }
 
@@ -2848,6 +2850,7 @@ impl App {
         if !self.stop_agent(target) {
             return Vec::new();
         }
+        self.reset = Reset::None;
         match self.is_main_chat() {
             true => vec![Action::CancelAgent],
             false => Vec::new(),
@@ -3461,7 +3464,6 @@ impl App {
     pub(crate) fn show_command_outcome(&mut self, outcome: Result<CommandOutcome, String>) {
         #[cfg(test)]
         self.fixture.ran.push_back(outcome.clone());
-        self.is_resetting = false;
         match outcome {
             Ok(CommandOutcome::Completed) => {}
             Ok(CommandOutcome::Prompted { admission }) => {

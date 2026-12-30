@@ -1,5 +1,8 @@
 use super::*;
 use makima_lua::{McpList, McpServer, McpStatus};
+use makima_protocol::acp::SESSION_PROMPT;
+use makima_protocol::method::COMMANDS_RUN;
+use serde_json::json;
 use std::iter;
 use test_case::test_case;
 
@@ -1197,9 +1200,58 @@ fn a_message_in_one_burst_with_a_command_waits_for_the_next_session(command: &st
             app.last_notice() == Some(crate::app::REPLACEMENT_IN_PROGRESS),
             waits
         );
-        app.show_command_outcome(Err("no".into()));
+        let worker = app.far_end();
+        for action in actions {
+            if let Action::RunCommand { text, images } = action {
+                app.run_command(None, text, images);
+            }
+        }
+        assert_eq!(app.refusal().is_some(), waits);
+        worker.refuses(worker.asked(COMMANDS_RUN).unwrap(), "no");
+        app.hear_lines();
         assert!(app.refusal().is_none());
     }
+}
+
+/// What came of another one, or of a message, comes behind it.
+#[test_case(false ; "of_a_command")]
+#[test_case(true ; "of_a_message")]
+fn only_the_end_of_new_ends_the_wait_for_the_next_session(is_message: bool) {
+    let mut app = test_app();
+    let worker = app.far_end();
+    let submission = |text: &str| Submission {
+        text: text.to_owned(),
+        ..Submission::default()
+    };
+    if is_message {
+        let agent = app.agent_in(None);
+        app.send(agent, submission("before"), true).unwrap();
+    } else {
+        app.run_command(None, "/yolo".to_owned(), Vec::new());
+    }
+    let method = if is_message {
+        SESSION_PROMPT
+    } else {
+        COMMANDS_RUN
+    };
+    let before = worker.asked(method).unwrap();
+    settle_command_palette(&mut app);
+    assert!(app.refusal().is_none());
+    for action in app.run_typed_command(submission("/new")) {
+        if let Action::RunCommand { text, images } = action {
+            app.run_command(None, text, images);
+        }
+    }
+    let new = worker.asked(COMMANDS_RUN).unwrap();
+    match is_message {
+        true => worker.refuses(before, "no"),
+        false => worker.answers(before, &json!({ "type": "completed" })),
+    }
+    assert!(app.hear_lines());
+    assert!(app.refusal().is_some());
+    worker.answers(new, &json!({ "type": "completed" }));
+    assert!(app.hear_lines());
+    assert!(app.refusal().is_none());
 }
 
 /// Its row comes after what the worker says of the call.

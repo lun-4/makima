@@ -69,8 +69,8 @@ pub enum FieldNews {
     Answered { params: Raw },
     /// Nobody waits for an answer any more.
     Withdrawn { id: String },
-    /// What came of a command, as a `makima_protocol::command::CommandOutcome`.
-    Ran { outcome: Raw },
+    /// What came of the command with this number, as a `makima_protocol::command::CommandOutcome`.
+    Ran { number: u64, outcome: Raw },
     /// The user stopped the agent. What it did up to this presentation is over. If it `has_turn`, the
     /// conversation says that it was stopped, in a moment or already.
     Stopped {

@@ -36,7 +36,7 @@ use self::drawn::Drawn;
 use self::typed::Typed;
 use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
 use super::saved::SavedSession;
-use super::{App, Msg, Notice};
+use super::{App, Msg, Notice, Reset};
 use crate::components::Status;
 use crate::components::input::Submission;
 
@@ -1095,10 +1095,13 @@ impl App {
                     self.ask_news(AskNews::Withdrawn(key));
                 }
             }
-            FieldNews::Ran { outcome } => match serde_json::from_str(outcome.text()) {
-                Ok(outcome) => self.show_command_outcome(Ok(outcome)),
-                Err(error) => tracing::warn!(%error, "the end of a command is unknown"),
-            },
+            FieldNews::Ran { number, outcome } => {
+                self.command_is_over(number);
+                match serde_json::from_str(outcome.text()) {
+                    Ok(outcome) => self.show_command_outcome(Ok(outcome)),
+                    Err(error) => tracing::warn!(%error, "the end of a command is unknown"),
+                }
+            }
             FieldNews::Stopped {
                 agent,
                 fence,
@@ -1134,13 +1137,25 @@ impl App {
         }
     }
 
+    /// The outcome of another one says nothing of whether the session ends.
+    fn command_is_over(&mut self, number: u64) {
+        if self.reset == Reset::Runs(number) {
+            self.reset = Reset::None;
+        }
+    }
+
     fn takes_back(&mut self, agent: &str, messages: Vec<Message>, why: &Why) {
-        self.is_resetting = false;
+        // Of a command that gives its pictures back it says nothing.
+        if *why != Why::Spare {
+            messages
+                .iter()
+                .for_each(|it| self.command_is_over(it.number));
+        }
         let agent = agent_of(agent);
         let chat = agent.and_then(|agent| self.chat_key(agent));
         // Each goes before what is there, but for those that were dropped.
-        let is_behind = *why == Why::Dropped;
-        let messages: Vec<Message> = match is_behind {
+        let is_below = *why == Why::Dropped;
+        let messages: Vec<Message> = match is_below {
             true => messages,
             false => messages.into_iter().rev().collect(),
         };
@@ -1215,17 +1230,22 @@ impl App {
         images: Vec<ImageSource>,
     ) {
         let Some(outbox) = self.outbox() else {
+            self.reset = Reset::None;
             return;
         };
         let pictures = images.iter().map(picture_of).collect();
+        let number = outbox.depart(images);
         let message = Message {
-            number: outbox.depart(images),
+            number,
             text,
             pictures,
         };
         let agent = agent.map(|agent| agent.to_string()).unwrap_or_default();
         outbox.act(|session, turn, _| session.send(turn, &agent, message, false));
         outbox.flush();
+        if self.reset == Reset::Sent {
+            self.reset = Reset::Runs(number);
+        }
         self.follow_outbox();
     }
 }

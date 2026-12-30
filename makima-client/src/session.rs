@@ -157,6 +157,8 @@ enum About {
     },
     Run {
         agent: String,
+        /// Of the message.
+        number: u64,
         is_known: bool,
         /// It may put another session on screen.
         may_leave: bool,
@@ -722,10 +724,13 @@ impl Session {
             self.tell(turn, self.word.within(MAY_GO_ON), true);
         }
         if self.has_fields {
-            for agent in self.queue.running_commands() {
+            for (agent, number) in self.queue.running_commands() {
                 turn.out.field_news(FieldNews::Back {
                     agent,
-                    messages: vec![Message::default()],
+                    messages: vec![Message {
+                        number,
+                        ..Message::default()
+                    }],
                     why: Why::Failed(COMMAND_LOST.to_owned()),
                 });
             }
@@ -1584,16 +1589,19 @@ impl Session {
                 let back = self.queue.decided(request, None);
                 self.comes_back(turn, composer, &agent, back, Why::Dropped);
             }
-            (About::Run { .. }, Ok(outcome)) => {
+            (About::Run { number, .. }, Ok(outcome)) => {
                 self.queue.answered(request);
                 if self.has_fields {
-                    turn.out.field_news(FieldNews::Ran { outcome });
+                    turn.out.field_news(FieldNews::Ran { number, outcome });
                 } else if let Some(outcome) = read(turn.out, COMMANDS_RUN, &outcome) {
                     self.ran(turn, outcome);
                 }
             }
-            (About::Run { agent, .. }, Err(failure)) if self.has_fields => {
-                let message = self.queue.dropped(request).unwrap_or_default();
+            (About::Run { agent, number, .. }, Err(failure)) if self.has_fields => {
+                let message = Message {
+                    number,
+                    ..self.queue.dropped(request).unwrap_or_default()
+                };
                 let why = Why::Failed(failure.message);
                 let messages = vec![message];
                 turn.out.field_news(FieldNews::Back {
@@ -2306,6 +2314,7 @@ impl Session {
         let run = Call::new(COMMANDS_RUN, &run);
         let about = About::Run {
             agent: agent.clone(),
+            number: message.number,
             is_known,
             may_leave: Commands::may_begin_anew(&message.text),
         };

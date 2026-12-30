@@ -443,11 +443,12 @@ impl Queue {
             .collect()
     }
 
-    /// The agents whose commands run.
-    pub(crate) fn running_commands(&self) -> Vec<String> {
+    /// The commands that run, with their agents.
+    pub(crate) fn running_commands(&self) -> Vec<(String, u64)> {
         let running = self.sent.values();
         let running = running.filter(|sent| sent.way == Way::Doubtful && sent.is_confirmed);
-        running.map(|sent| sent.agent.clone()).collect()
+        let running = running.map(|sent| (sent.agent.clone(), sent.message.number));
+        running.collect()
     }
 
     /// The answer to one of them, with its pictures if it was still there. Gives what comes back once

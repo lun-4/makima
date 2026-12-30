@@ -36,6 +36,18 @@ pub(crate) enum Phase {
     },
 }
 
+/// A command that ends the session, as `/new`. Until it is over the session takes nothing, as what the user
+/// sends behind it is for the next one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Reset {
+    #[default]
+    None,
+    /// The user sent it.
+    Sent,
+    /// The worker has it, under this number.
+    Runs(u64),
+}
+
 impl Phase {
     /// Why the session takes no prompt now, and no other session its place.
     pub(crate) fn refusal(self) -> Option<&'static str> {
