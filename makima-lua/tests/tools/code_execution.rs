@@ -5,13 +5,13 @@
 use crate::support::BUNDLE;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use makima_agent::mcp::test_support::stub_session;
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{
-    DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry, TurnToolBindings,
-    local_tool,
+    Deadline, DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry,
+    TurnToolBindings, local_tool,
 };
 use makima_agent::{AgentMode, BufferSnapshot, SpanStyle};
 use makima_lua::PluginHost;
@@ -43,6 +43,8 @@ const TOOLS_MCP_PROBE: &str = "tools_mcp_probe";
 /// registry.
 const CLIENT_TOOL: &str = "client_probe";
 const CLIENT_TOOL_OUT: &str = "client ran";
+/// Far beyond the `timeout` that `exec_code` gives a script.
+const CALLER_BUDGET: Duration = Duration::from_secs(3600);
 const SCRIPT_TOOL_ID: &str = "ce-script-1";
 const RESTORE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_SCRIPT_LINES: usize = 2000;
@@ -390,6 +392,30 @@ fn model_only_client_tool_stays_out_of_the_sandbox() {
     )
     .expect_err("a model-only host tool must not be bound at all");
     assert!(err.contains(NAME_ERROR), "got: {err}");
+}
+
+/// Waiting for a tool does not count against the script, so a slow tool must
+/// not die by the script's `timeout`. What limits the script's own call still
+/// limits the tool.
+#[test_case::test_case(None ; "none")]
+#[test_case::test_case(Some(CALLER_BUDGET) ; "that_of_the_caller")]
+fn tool_in_a_script_has_the_deadline_of_the_script_call(budget: Option<Duration>) {
+    let deadline = Deadline::from(budget.map(|budget| Instant::now() + budget));
+    let expected = deadline.instant();
+    let (seen_tx, seen_rx) = flume::unbounded();
+    let tool = local_tool(
+        ToolAudience::MAIN | ToolAudience::INTERPRETER,
+        move |_, ctx| {
+            seen_tx.send(ctx.deadline.instant()).unwrap();
+            Box::pin(async { Ok(CLIENT_TOOL_OUT.to_owned()) })
+        },
+    );
+    run_code_with(&format!("await {CLIENT_TOOL}()"), |ctx| {
+        ctx.deadline = deadline;
+        ctx.local_tools = Arc::new(HashMap::from([(CLIENT_TOOL.to_owned(), tool)]));
+    })
+    .expect("the probe must be callable");
+    assert_eq!(seen_rx.try_iter().collect::<Vec<_>>(), [expected]);
 }
 
 // --- script rendering ---

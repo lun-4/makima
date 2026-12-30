@@ -295,9 +295,8 @@ local function handler(input, ctx)
   for _, t in ipairs(interpreter_tools(callable, ctx:audience(), ctx:workflow())) do
     local bind, name = t.alias or t.name, t.name
     if bind:match(PY_IDENTIFIER) then
-      local call_opts = t.workflow_only and {} or { timeout = timeout }
       tools[bind] = function(tool_input)
-        return makima.agent.call_tool(ctx, name, tool_input, call_opts)
+        return makima.agent.call_tool(ctx, name, tool_input)
       end
     end
   end
