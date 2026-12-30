@@ -127,7 +127,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "makima-client"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "makima-domain",
  "makima-json",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "makima-domain"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bs58",
  "globset",
@@ -150,14 +150,14 @@ dependencies = [
 
 [[package]]
 name = "makima-json"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "makima-protocol"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "makima-domain",
  "serde",
@@ -359,7 +359,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "ukai-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "makima-client",
  "makima-domain",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "ukai-protocol"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "thiserror",
