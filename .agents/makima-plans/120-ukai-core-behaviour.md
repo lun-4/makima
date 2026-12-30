@@ -116,7 +116,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **send-2** A refused message is back in the field with its pictures, and the reason is a notice. *W has the text in a notice that goes after 15 seconds, and loses the pictures.*
 - **send-3** A link that breaks before that gives it back with a warning that it may have arrived, unless it had not gone out yet. After that it takes nothing back. Nothing is ever sent again by itself.
 - **send-4** Without a worker (opening, lost, no folder) nothing is sent, and the text stays.
-- **send-5** What comes back goes before what was written since, with an empty line between. **ASK LUNA (1).** *A does this. T and W put it into a notice.* Of a command that was refused, only the pictures come back: the history has its text.
+- **send-5** What comes back goes before what was written since, with an empty line between. After a stop it goes below (stop-2). **ASK LUNA (1).** *A does this. T and W put it into a notice.* Of a command that was refused, only the pictures come back: the history has its text.
 - **send-6** A turn that fails does not give the message back.
 - **send-7** Blanks at the ends go. Nothing is no message, but pictures alone are one.
 - **send-8** To leave a thread closes its stream once the worker has what was sent. If the link breaks before, it is the draft of that thread, and a notice says so. *W: notice only.*
@@ -139,7 +139,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **queue-3** Edit takes it back with its pictures, only into an empty field. *A loses the pictures.*
 - **queue-4** If the link breaks while something is taken back, it is in the field anyway: twice is better than not at all. *W may lose it.*
 - **stop-1** A stop takes the waiting messages of the user out first (not those `by_others`: another agent or a plugin sent them, and they are nothing for the field), then cancels, without waiting for the answers. The worker throws away what waits. **ASK LUNA (5).** *A does this. W and T lose the messages.*
-- **stop-2** They come back in the order they waited. One that went in already is part of the conversation and is stopped with its turn, without a word. *A may turn the order around when the link breaks: it goes through a `HashMap`. New.*
+- **stop-2** They come back in the order they waited, below what is in the field, and the caret stays where it was. In a field without text a line break follows them, with the caret behind that; one more that comes later goes there too, as long as the user wrote nothing. One that went in already is part of the conversation and is stopped with its turn, without a word. *A may turn the order around when the link breaks: it goes through a `HashMap`. New.*
 - **stop-3** Nothing is stopped without a link, and a notice says so.
 - **stop-4** A message whose references are still being replaced was not sent yet. A stop takes it back, behind those that waited. *New.* One that waits for its pictures stays in the field.
 - **stop-5** A message that a stop caught in the queue before anybody listed it, or that the worker did not let out of it any more, comes back with the answer to its request, which says `dropped`. What came back out of the queue does not come a second time: while a message is asked for, the answer to that decides, whichever of the two comes first.

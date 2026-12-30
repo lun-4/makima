@@ -164,7 +164,7 @@ You write half a message on the train, and then comes a tunnel. The TUI, the web
 - **What you did not send stays.** Each thread keeps its text where you wrote it: in the TUI of that machine, in that browser with all its tabs, or in the app. It is there after you close them too. Your other devices do not have it. Images that you attached stay until you close the TUI, the page or the app.
 - **What did not arrive comes back.** If the connection breaks before the thread has your message, the message is in the field again, and a notice warns you that it may have arrived after all. Look before you send it again: nothing is ever sent twice by itself.
 - **What waits comes back when you stop.** A message that you send during a turn waits above the field, where you can edit or delete it. **Stop**, or `Esc` in the TUI, ends the turn and puts what still waits back into the field. **Edit** needs an empty field.
-- **What comes back goes first.** If you wrote something else meanwhile, the returned message goes before it, with an empty line between. Its images come back with it.
+- **What comes back does not mix with what you wrote.** A message that did not arrive goes before what you wrote meanwhile, and one that waited when you stopped goes below it, with an empty line between. If the field was empty when you stopped, you go on in a new line below the message. Its images come back with it.
 
 `/login` in the app waits up to 10 minutes while you are in the browser. If the connection breaks meanwhile, the login ends, and a notice says so.
 

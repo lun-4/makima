@@ -8,7 +8,7 @@
 //!
 //! Each agent has a [`Draft`] of its own, with its pictures, and the one of the agent on screen is
 //! in front. A message that comes back goes to the agent that it was for, before what was written
-//! since. All of it works without a link too, and outlives the session that it is for. Whoever holds
+//! since, but one that a stop took out of the queue goes behind that. All of it works without a link too, and outlives the session that it is for. Whoever holds
 //! it keeps the [drafts](Composer::take_drafts).
 
 use std::mem;
@@ -35,6 +35,7 @@ const TOO_LARGE: &str = "the images are too large together";
 const NOT_SENT: &str = "The message was not sent";
 /// Between texts that become one draft.
 pub const BETWEEN: &str = "\n\n";
+const LINE_BREAK: &str = "\n";
 /// The main agent among those that have a draft. Its own id is known only once the journal is.
 pub const MAIN: &str = "";
 /// For the user, when a message comes back that was sent.
@@ -85,6 +86,8 @@ struct Input {
     /// The message waits for its pictures.
     is_held: bool,
     recalled: Option<Recalled>,
+    /// The text as a stop left it, if there was none of the user in it.
+    stopped: String,
 }
 
 /// Where the user writes to a session.
@@ -151,6 +154,17 @@ impl Input {
             text.clone_into(&mut recalled.written);
         } else if self.writing.field().text != text {
             self.writing.change(text.to_owned(), text.len());
+        }
+    }
+
+    /// What goes on in the field, and where the caret is.
+    fn since(&mut self) -> (String, usize) {
+        match self.recalled.take() {
+            Some(Recalled { written, .. }) => {
+                let caret = written.len();
+                (written, caret)
+            }
+            None => (self.writing.field().text.clone(), self.writing.caret()),
         }
     }
 
@@ -527,6 +541,49 @@ impl Composer {
         if messages.is_empty() {
             return;
         }
+        let (mut text, mut attachments) = self.returned(messages);
+        let input = self.of(agent);
+        let (since, caret) = input.since();
+        attachments.append(&mut input.attachments);
+        input.attachments = attachments;
+        input.is_held = false;
+        if !text.is_empty() && !since.is_empty() {
+            text.push_str(BETWEEN);
+        }
+        let caret = text.len() + caret;
+        input.writing.change(text + &since, caret);
+        input.keep();
+    }
+
+    /// What waited when the user stopped the agent. It goes below what is in the field, and the caret stays
+    /// where it was. If the user wrote nothing there, they go on in a new line behind it.
+    pub(crate) fn take_back_stopped(&mut self, agent: &str, messages: Vec<Message>) {
+        if messages.is_empty() {
+            return;
+        }
+        let (text, mut attachments) = self.returned(messages);
+        let input = self.of(agent);
+        input.attachments.append(&mut attachments);
+        input.is_held = false;
+        if text.is_empty() {
+            return;
+        }
+        let (since, caret) = input.since();
+        if since.trim().is_empty() {
+            input.stopped = text + LINE_BREAK;
+        } else if since == input.stopped {
+            input.stopped = since + LINE_BREAK + &text + LINE_BREAK;
+        } else {
+            input.writing.change(since + BETWEEN + &text, caret);
+            return input.keep();
+        }
+        let end = input.stopped.len();
+        input.writing.change(input.stopped.clone(), end);
+        input.keep();
+    }
+
+    /// Their texts and pictures, to go into a field.
+    fn returned(&mut self, messages: Vec<Message>) -> (String, Vec<Attachment>) {
         let mut texts = Vec::new();
         let mut attachments = Vec::new();
         for Message { text, pictures, .. } in messages {
@@ -540,24 +597,7 @@ impl Composer {
                 self.returned += 1;
             }
         }
-        let input = self.of(agent);
-        let (since, caret) = match input.recalled.take() {
-            Some(Recalled { written, .. }) => {
-                let caret = written.len();
-                (written, caret)
-            }
-            None => (input.writing.field().text.clone(), input.writing.caret()),
-        };
-        attachments.append(&mut input.attachments);
-        input.attachments = attachments;
-        input.is_held = false;
-        let mut text = texts.join(BETWEEN);
-        if !text.is_empty() && !since.is_empty() {
-            text.push_str(BETWEEN);
-        }
-        let caret = text.len() + caret;
-        input.writing.change(text + &since, caret);
-        input.keep();
+        (texts.join(BETWEEN), attachments)
     }
 
     pub(crate) fn show(&mut self, parts: &mut Vec<SessionPart>) {
@@ -698,6 +738,55 @@ mod tests {
             .map(|it| it.id)
             .collect();
         assert_eq!(ids, [FIRST_RETURNED, FIRST_RETURNED + 1, 1]);
+    }
+
+    /// `|` is the caret.
+    #[test_case("|", &[&["a"]], "a\n|" ; "to_an_empty_field")]
+    #[test_case(" |", &[&["a"]], "a\n|" ; "to_a_blank_one")]
+    #[test_case("|", &[&["a", "b"]], "a\n\nb\n|" ; "two_together")]
+    #[test_case("|", &[&["a"], &["b"]], "a\n\nb\n|" ; "two_after_each_other")]
+    #[test_case("typ|ed", &[&["a", "b"]], "typ|ed\n\na\n\nb" ; "two_below_a_text")]
+    #[test_case("typ|ed", &[&["a"], &["b"]], "typ|ed\n\na\n\nb" ; "one_more_below_a_text")]
+    #[test_case("typ|ed", &[&[""]], "typ|ed" ; "only_pictures")]
+    #[test_case("|", &[&[""]], "|" ; "only_pictures_to_an_empty_field")]
+    fn what_waited_when_the_user_stopped(typed: &str, back: &[&[&str]], expected: &str) {
+        let (before, after) = typed.split_once('|').unwrap();
+        for in_front in [true, false] {
+            let mut composer = Composer::new(iter::empty());
+            composer.turn_to(CHILD);
+            composer
+                .writing()
+                .change(format!("{before}{after}"), before.len());
+            if !in_front {
+                composer.turn_to(MAIN);
+            }
+            for texts in back {
+                let messages = texts.iter().copied().map(message).collect();
+                composer.take_back_stopped(CHILD, messages);
+            }
+            assert_eq!(text(&composer).is_empty(), !in_front || expected == "|");
+            composer.turn_to(CHILD);
+            let caret = composer.front().writing.caret();
+            let mut shown = text(&composer).to_owned();
+            shown.insert(caret, '|');
+            assert_eq!(shown, expected);
+            let count = back.iter().copied().flatten().count();
+            assert_eq!(composer.front().attachments.len(), count);
+            // Nothing that was added goes to the model.
+            let sent = composer.take(CHILD).text;
+            assert_eq!(sent, expected.replace('|', "").trim());
+        }
+    }
+
+    #[test]
+    fn what_the_user_wrote_behind_a_stopped_message_stays_where_it_is() {
+        let mut composer = Composer::new(iter::empty());
+        composer.take_back_stopped(MAIN, vec![message("a")]);
+        let caret = "a\ndo th".len();
+        composer.writing().change("a\ndo this".to_owned(), caret);
+        composer.take_back_stopped(MAIN, vec![message("b")]);
+        assert_eq!(text(&composer), "a\ndo this\n\nb");
+        assert_eq!(composer.front().writing.caret(), caret);
     }
 
     #[test]

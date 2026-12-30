@@ -16,7 +16,7 @@
     {"on": "thread", "never": {"method": "session/prompt"}},
     {"on": "thread", "answer": "one", "result": {}},
     {"on": "thread", "answer": "two", "result": {"removed": {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}}},
-    {"see": {"thread": {"draft": {"text": "second waits\n\nuse @skill:review\n\ntyped"}}}},
+    {"see": {"thread": {"draft": {"text": "typed\n\nsecond waits\n\nuse @skill:review"}}}},
     {"on": "thread", "never": {"method": "session/prompt"}},
     {"see": {"notices": []}}
   ]

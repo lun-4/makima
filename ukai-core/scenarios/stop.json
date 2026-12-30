@@ -22,7 +22,7 @@
       {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 4, "background_calls": 0}},
       {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "state", "d": {"seq": 28, "agent": "CiM7WjYTqWDzhkpJRaNin", "generation": 0, "change": {"kind": "turn", "turn": "CiM7WuRHtToRBDvwQBfhk", "result": {"outcome": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "usage": {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0}, "num_turns": 0, "cost": null, "list_cost": null, "context_size": 7345, "context_window": 128000, "status": "cancelled", "reason": "user"}, "text": {"storage": "inline", "value": ""}, "output": {"storage": "inline", "value": []}, "provenance": {"origin": "user", "plugin": null, "plugin_generation": null, "source_agent": null, "source_turn": null}, "duration_ms": 718}}}}}}
     ]},
-    {"see": {"thread": {"is_working": false, "draft": {"text": "first waits\n\nsecond waits\n\ntyped"}}}},
+    {"see": {"thread": {"is_working": false, "draft": {"text": "typed\n\nfirst waits\n\nsecond waits"}}}},
     {"see": {"notices": []}}
   ]
 }

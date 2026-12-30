@@ -35,6 +35,7 @@ use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use crate::selection::LineBreaks;
 
 const CHEVRON: &str = super::CHEVRON;
+const LINE_BREAK: &str = "\n";
 const NEWLINE_PAD: &str = "  ";
 const HISTORY_NOT_SAVED: &str = "input history entry not saved";
 const PREFIX_WIDTH: u16 = 2;
@@ -154,6 +155,7 @@ pub(crate) struct ParkedInput {
     buffer: TextBuffer,
     images: Vec<ImageSource>,
     recalled: Option<Recall>,
+    stopped: String,
     pub(crate) image_pastes: Vec<ImagePaste>,
 }
 
@@ -165,6 +167,7 @@ impl ParkedInput {
             buffer,
             images: typed.images,
             recalled: None,
+            stopped: String::new(),
             image_pastes: Vec::new(),
         }
     }
@@ -205,6 +208,8 @@ pub struct InputBox {
     /// The prompt the history last put in the input. It stays the place to go
     /// on from when it is edited or deleted.
     recalled: Option<Recall>,
+    /// The text as [`Self::put_stopped`] left it, if there was none of the user in it.
+    stopped: String,
     scroll_y: u32,
     follow_cursor: bool,
     placeholder_hint: &'static str,
@@ -361,6 +366,7 @@ impl InputBox {
             history,
             stored_history: None,
             recalled: None,
+            stopped: String::new(),
             scroll_y: 0,
             follow_cursor: true,
             placeholder_hint: random_placeholder_hint(),
@@ -501,6 +507,7 @@ impl InputBox {
         mem::swap(&mut self.buffer, &mut parked.buffer);
         mem::swap(&mut self.pending_images, &mut parked.images);
         mem::swap(&mut self.recalled, &mut parked.recalled);
+        mem::swap(&mut self.stopped, &mut parked.stopped);
         self.preferred_column = None;
         self.follow_cursor = true;
     }
@@ -557,6 +564,26 @@ impl InputBox {
         self.set_input(typed.text);
         self.buffer.move_to_end();
         self.pending_images = typed.images;
+    }
+
+    /// Takes what waited when the user stopped the agent below what is typed, and the caret stays where it
+    /// was. If the user typed nothing, they go on in a new line behind it.
+    pub(crate) fn put_stopped(&mut self, stopped: Submission) {
+        if stopped.text.is_empty() {
+            return self.pending_images.extend(stopped.images);
+        }
+        let caret = self.draft().buffer.cursor_byte_offset();
+        let Submission { text, mut images } = self.typed();
+        images.extend(stopped.images);
+        let below = stopped.text;
+        if text.trim().is_empty() || text == self.stopped {
+            let text = text.trim_start().to_owned() + &below + LINE_BREAK;
+            self.stopped.clone_from(&text);
+            return self.replace(Submission { text, images });
+        }
+        let text = text + LINE_BREAK + &below;
+        self.replace(Submission { text, images });
+        self.buffer.set_cursor_byte_offset(caret);
     }
 
     pub(crate) fn take_pending_images(&mut self) -> Vec<ImageSource> {

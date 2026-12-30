@@ -1724,10 +1724,13 @@ impl Session {
             }
         };
         let (agent, messages) = self.queue.removed(request, found);
+        if is_stop && !self.has_fields {
+            return composer.take_back_stopped(self.draft_of(&agent), messages);
+        }
         self.comes_back(turn, composer, &agent, messages, Why::Taken);
     }
 
-    /// The user has them again, before what was written to that agent since.
+    /// The user has them again.
     fn comes_back(
         &self,
         turn: &mut Turn<'_>,
@@ -1747,7 +1750,11 @@ impl Session {
                 why,
             });
         }
-        composer.take_back(self.draft_of(agent), messages);
+        let draft = self.draft_of(agent);
+        match why {
+            Why::Dropped => composer.take_back_stopped(draft, messages),
+            _ => composer.take_back(draft, messages),
+        }
         match why {
             Why::Refused(reason) | Why::Failed(reason) => self.tell_of(turn, agent, &reason, true),
             Why::Lost(true) => self.tell_of(turn, agent, MAY_HAVE_ARRIVED, true),
@@ -2462,11 +2469,13 @@ impl Session {
             asked.extend(request.map(|request| (request, waits)));
         }
         composer.stops(self.draft_of(agent));
-        let (messages, why) = match self.has_fields {
-            true => (self.queue.stops_unasked(agent), Why::Dropped),
-            false => (self.queue.stops(agent, asked), Why::Taken),
-        };
-        self.comes_back(turn, composer, agent, messages, why);
+        if self.has_fields {
+            let messages = self.queue.stops_unasked(agent);
+            self.comes_back(turn, composer, agent, messages, Why::Dropped);
+        } else {
+            let messages = self.queue.stops(agent, asked);
+            composer.take_back_stopped(self.draft_of(agent), messages);
+        }
         let cancel = CancelOf {
             session_id: &self.id,
             meta: CancelMeta {

@@ -10,6 +10,7 @@ use makima_providers::ImageSource;
 use super::composer::{MAYBE_SENT, with_images};
 use super::{App, Notice};
 use crate::components::input::Submission;
+use crate::repaint::Dirty;
 
 pub(super) const WORKER_BUSY: &str = "The session is busy. This goes on once it has answered.";
 pub(super) const WORKER_BUSY_KEY: &str = "worker_busy";
@@ -142,17 +143,14 @@ impl App {
         self.notify(Notice::error(format!("{error}. {NOT_SENT}")));
     }
 
-    /// Puts what its agent dropped before it took it behind what is typed in {chat}.
+    /// Puts what its agent dropped before it took it below what is typed in {chat}.
     pub(super) fn take_back_dropped(&mut self, chat: Option<AgentId>, dropped: Submission) {
-        let behind = |typed: Submission| before(typed.text, typed.images, dropped);
         if chat == self.loaded_chat {
-            let typed = self.input_box.typed();
-            self.show_typed(behind(typed));
+            self.refresh_at_ref_labels(&dropped.text);
+            self.input_box.put_stopped(dropped);
+            self.pending_dirty |= Dirty::YES;
         } else {
-            self.change_parked(chat, |input| {
-                let typed = input.typed();
-                input.replace(behind(typed));
-            });
+            self.change_parked(chat, |input| input.put_stopped(dropped));
         }
         self.notify(Notice::info(DROPPED).key(DROPPED_KEY));
     }

@@ -197,6 +197,70 @@ fn a_message_that_a_cancel_dropped_is_in_the_input_again() {
     assert_eq!(app.input_box.buffer.value(), "typed since\nqueued");
 }
 
+/// `|` is the caret, and the user goes on with `more`. In the input of an agent that is not in front, too.
+#[test_case("|", &["a"], "a\n|", "a\nmore" ; "to_an_empty_input")]
+#[test_case("|", &["a", "b"], "a\nb\n|", "a\nb\nmore" ; "two_to_an_empty_input")]
+#[test_case("|", &["a", ""], "a\n|", "a\nmore" ; "one_that_was_only_an_image")]
+#[test_case("|", &[""], "|", "more" ; "only_an_image")]
+#[test_case("typ|ed", &["a", "b"], "typ|ed\na\nb", "typmoreed\na\nb" ; "below_a_text")]
+#[test_case("typed|", &["a"], "typed|\na", "typedmore\na" ; "below_a_text_with_the_caret_at_its_end")]
+#[test_case("é\nty|", &["a"], "é\nty|\na", "é\ntymore\na" ; "below_two_lines")]
+fn what_waited_when_the_user_stopped(typed: &str, waited: &[&str], shown: &str, sent: &str) {
+    let (before, after) = typed.split_once('|').unwrap();
+    for in_front in [true, false] {
+        let mut app = streaming_app();
+        app.input_box.set_input(format!("{before}{after}"));
+        app.input_box.buffer.set_cursor_byte_offset(before.len());
+        let chat = if in_front {
+            app.loaded_chat
+        } else {
+            let mut parked = ParkedInput::new(Submission::default());
+            app.input_box.swap(&mut parked);
+            let child = Some(AgentId::generate());
+            app.parked_inputs.insert(child, parked);
+            child
+        };
+        for text in waited {
+            let dropped = Submission {
+                text: (*text).to_owned(),
+                images: vec![ImageSource::new(ImageMediaType::Png, "aW1n".into())],
+            };
+            app.take_back_dropped(chat, dropped);
+        }
+        if !in_front {
+            assert!(app.input_box.is_empty());
+            let mut parked = app.parked_inputs.remove(&chat).unwrap();
+            app.input_box.swap(&mut parked);
+        }
+        let input = &mut app.input_box;
+        let mut found = input.buffer.value();
+        found.insert(input.buffer.cursor_byte_offset(), '|');
+        assert_eq!(found, shown);
+        // Nothing that was added goes to the model.
+        let as_it_is = input.current_submission().unwrap();
+        assert_eq!(as_it_is.text, shown.replace('|', "").trim());
+        assert_eq!(as_it_is.images.len(), waited.len());
+        input.buffer.insert_text("more");
+        assert_eq!(input.current_submission().unwrap().text, sent);
+    }
+}
+
+#[test]
+fn what_waited_goes_below_a_draft_under_an_earlier_prompt() {
+    let mut app = test_app();
+    app.input_box.set_input("earlier".into());
+    app.input_box.submit().unwrap();
+    app.input_box.set_input("typed".into());
+    app.input_box.history_up();
+    assert_eq!(app.input_box.buffer.value(), "earlier");
+    let dropped = Submission {
+        text: "a".to_owned(),
+        ..Submission::default()
+    };
+    app.take_back_dropped(app.loaded_chat, dropped);
+    assert_eq!(app.input_box.buffer.value(), "typed\na");
+}
+
 /// Plugins replace the references of the first one meanwhile.
 #[test]
 fn a_message_does_not_overtake_the_one_before() {

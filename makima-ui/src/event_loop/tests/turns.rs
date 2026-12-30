@@ -1346,7 +1346,7 @@ fn quit_keeps_a_rewound_plan_its_implementation_links_to() {
 }
 
 #[test_case(false; "submit_releases_held_input")]
-#[test_case(true; "escape_discards_held_input")]
+#[test_case(true; "escape_brings_held_input_back")]
 fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
     const FIRST: &str = "failing request";
     const HELD: &str = "held request";
@@ -1441,6 +1441,7 @@ fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
                 let app = &event_loop.sessions[0].app;
                 assert!(!actor.input_held());
                 assert!(app.queue.is_empty());
+                assert_eq!(app.input_box.buffer.value(), format!("{HELD}\n"));
                 assert_eq!(app.status, Status::Idle);
                 assert!(requests.is_empty());
             } else {

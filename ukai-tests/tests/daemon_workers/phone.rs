@@ -589,7 +589,7 @@ fn a_phone_works_with_a_thread() {
     app.send("said too early");
     app.wait_queued("said too early");
     app.act(ThreadAction::Stop);
-    app.wait_written("said too early");
+    app.wait_written("said too early\n");
     app.wait_working(false);
     laptop.host.wait_idle(&id);
     // Too late, and nobody hears it.

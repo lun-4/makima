@@ -12,7 +12,7 @@
     {"on": "thread", "expect": {"method": "_makima/queue/remove"}, "as": "remove"},
     {"on": "thread", "answer": "prompt", "result": {"stopReason": "cancelled", "_meta": {"dropped": true}}},
     {"on": "thread", "answer": "remove", "result": {"removed": {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "waits", "goes_in": "next_step"}}},
-    {"see": {"thread": {"draft": {"text": "waits"}}}},
+    {"see": {"thread": {"draft": {"text": "waits\n"}}}},
     {"see": {"notices": []}}
   ]
 }

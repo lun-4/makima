@@ -14,7 +14,7 @@
     {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [], "background_calls": 0}}},
     {"on": "thread", "answer": "second", "result": {"stopReason": "cancelled", "_meta": {"dropped": true}}},
     {"on": "thread", "answer": "first", "result": {"stopReason": "cancelled"}},
-    {"see": {"thread": {"draft": {"text": "the second"}}}},
+    {"see": {"thread": {"draft": {"text": "the second\n"}}}},
     {"see": {"notices": [{"text": {"has": "did not get your message"}}]}}
   ]
 }

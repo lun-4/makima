@@ -632,6 +632,29 @@ fn a_stop_in_a_call() {
 }
 
 #[test]
+fn what_waited_for_a_stopped_turn_and_what_is_typed_then_are_two_lines() {
+    const WAITED: &str = "queued B";
+    const TYPED: &str = "do this instead";
+    let mut talk = Talk::new("waited", YOLO);
+    let turn = talk.ask(PROMPT);
+    talk.write(WAITED);
+    let waits = |frame: &[u8]| {
+        let mut rows = rows(frame).into_iter();
+        rows.any(|row| row.contains("queued B - "))
+    };
+    talk.tui.wait_until("the message to wait", waits);
+    talk.tui.type_keys(ESCAPE_TWICE);
+    turn.assert_cut_off();
+    talk.tui
+        .wait_until("the message to come back", |frame| !waits(frame));
+    talk.tui.wait_for_text(WAITED);
+    let turn = talk.ask(TYPED);
+    let sent = format!("{WAITED}\\n{TYPED}\"");
+    assert!(turn.request.contains(&sent), "{}", turn.request);
+    turn.finish(DONE);
+}
+
+#[test]
 fn a_makima_that_died_in_a_call() {
     let mut talk = Talk::new("died", YOLO);
     let call = json!({ "command": SLEEPS });
