@@ -29,13 +29,24 @@ fn is_12h(format: ClockFormat) -> bool {
 
 /// A POSIX `T_FMT` pattern is 12-hour when it renders a 12-hour field:
 /// hour (`%I`, `%l`), AM/PM marker (`%p`), or the whole time (`%r`).
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_os = "android")), test))]
 fn posix_fmt_is_12h(fmt: &[u8]) -> bool {
     fmt.windows(2)
         .any(|w| matches!(w, b"%I" | b"%l" | b"%p" | b"%r"))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "android")]
+fn system_uses_12h() -> bool {
+    // Bionic has neither `nl_langinfo_l` nor `T_FMT`. Android keeps the
+    // user's choice in the `time_12_24` system setting ("12" or "24").
+    std::process::Command::new("settings")
+        .args(["get", "system", "time_12_24"])
+        .output()
+        .ok()
+        .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "12")
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
 fn system_uses_12h() -> bool {
     use std::ffi::CStr;
     // The libc crate does not bind `nl_langinfo_l` on Apple targets,
