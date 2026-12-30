@@ -126,7 +126,7 @@ impl Drop for DaemonProcess {
     }
 }
 
-fn store(home: &Home) -> SqliteStore {
+pub(super) fn store(home: &Home) -> SqliteStore {
     SqliteStore::open(home.place.state().path()).unwrap()
 }
 

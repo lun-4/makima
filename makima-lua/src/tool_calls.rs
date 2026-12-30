@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures_lite::future::or;
+use makima_agent::calls::saved_end;
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::session::{AnswerRouter, SessionEventPump};
@@ -354,14 +355,30 @@ impl FinishedCall {
         }
     }
 
-    /// A call that another one made. No history has those.
+    /// A call that another one made. No history has those. If that one is over and this one has no end,
+    /// makima was killed meanwhile.
     fn nested(journal: &SessionJournalSnapshot, id: &str) -> Option<Self> {
         let call = journal.calls.get(id)?;
-        let (start, end) = (call.start.as_ref()?, call.end.as_ref()?);
+        let start = call.start.as_ref()?;
+        let end = match &call.end {
+            Some(end) => end.clone(),
+            None if is_over(journal, start.parent.as_deref()?) => saved_end(Some(call), None),
+            None => return None,
+        };
         let tool = Arc::from(start.tool.as_str());
         let input = start.input.as_ref()?;
         Some(Self::new(&tool, input, end.output.as_ref()?, end.is_error))
     }
+}
+
+/// Whether the call or one that it was made for has an end.
+fn is_over(journal: &SessionJournalSnapshot, id: &str) -> bool {
+    let call = journal.calls.get(id);
+    let mut histories = journal.histories.values();
+    let parent = call.and_then(|call| call.start.as_ref()?.parent.as_deref());
+    call.is_some_and(|call| call.end.is_some())
+        || histories.any(|history| tool_result(&history.messages, id).is_some())
+        || parent.is_some_and(|parent| is_over(journal, parent))
 }
 
 struct OpenSession {

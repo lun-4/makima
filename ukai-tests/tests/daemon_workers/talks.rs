@@ -7,7 +7,7 @@ use std::cell::Cell;
 
 use test_case::test_case;
 
-use super::super::rc::{ENTER, INTERRUPT, only_session, open_by, until_turn};
+use super::super::rc::{ENTER, INTERRUPT, only_session, open_by, store, until_turn};
 use super::super::terminal::Tui;
 use super::both::rows;
 use super::tui::TOO_EARLY;
@@ -101,6 +101,14 @@ impl Talk {
             scenario,
             opened,
         }
+    }
+
+    /// Opens the session again after a `kill -9`.
+    fn dies(self) -> Self {
+        let id = i32::try_from(self.tui.child.id()).unwrap();
+        // SAFETY: no memory is involved.
+        unsafe { libc::kill(id, libc::SIGKILL) };
+        self.opens_again()
     }
 
     fn write(&mut self, text: &str) {
@@ -660,10 +668,28 @@ fn a_makima_that_died_in_a_call() {
     let call = json!({ "command": SLEEPS });
     talk.ask(PROMPT).call("bash", &call);
     talk.tui.wait_for_text(SLEEPS_SAYS);
-    let id = i32::try_from(talk.tui.child.id()).unwrap();
-    // SAFETY: no memory is involved.
-    unsafe { libc::kill(id, libc::SIGKILL) };
-    let talk = talk.opens_again();
+    let talk = talk.dies();
+    talk.next_turn().finish(DONE);
+    talk.compare_both();
+}
+
+/// The steps have no result of their own then.
+#[test]
+fn a_makima_that_died_in_a_batch() {
+    let mut talk = Talk::new("died-in-a-batch", YOLO);
+    let command = json!({ "command": SLEEPS, "description": "takes a while" });
+    let call = json!({ "tool": "bash", "parameters": command });
+    talk.ask(PROMPT)
+        .call("batch", &json!({ "tool_calls": [call] }));
+    talk.tui.wait_for_text(SLEEPS_SAYS);
+    let session = only_session(&talk.home);
+    let store = store(&talk.home);
+    poll_until("the step to be saved", || {
+        let records = store.load_all(&session).unwrap();
+        let parent = "\"parent\":\"call_1\"";
+        records.iter().any(|record| record.payload.contains(parent))
+    });
+    let talk = talk.dies();
     talk.next_turn().finish(DONE);
     talk.compare_both();
 }

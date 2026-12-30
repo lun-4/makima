@@ -1,0 +1,7 @@
+        you  a question for the model
+failed  batch  1 tools (1 lines)
+failed    bash  takes a while (1 lines)
+          echo 1$((1+1))3; sleep 100
+          ──────
+          interrupted
+        slow  that is all of it
