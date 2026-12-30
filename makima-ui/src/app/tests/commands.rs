@@ -1588,3 +1588,27 @@ fn a_confirmed_command_waits_like_a_typed_one(phase: Phase, reason: &str) {
     assert_eq!(app.last_notice(), Some(reason));
     assert_eq!(app.input_box.buffer.value(), COMMAND);
 }
+
+/// The user stops the turn that runs, and the worker has `/new` still.
+#[test]
+fn a_stop_does_not_end_the_wait_for_the_next_session() {
+    let mut app = test_app();
+    let worker = app.far_end();
+    settle_command_palette(&mut app);
+    let new = Submission {
+        text: "/new".to_owned(),
+        ..Submission::default()
+    };
+    for action in app.run_typed_command(new) {
+        if let Action::RunCommand { text, images } = action {
+            app.run_command(None, text, images);
+        }
+    }
+    let new = worker.asked(COMMANDS_RUN).unwrap();
+    assert!(app.refusal().is_some());
+    app.handle_cancel();
+    assert!(app.refusal().is_some(), "/new still runs");
+    worker.answers(new, &json!({ "type": "completed" }));
+    app.hear_lines();
+    assert!(app.refusal().is_none());
+}

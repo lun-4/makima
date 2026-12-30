@@ -2850,7 +2850,6 @@ impl App {
         if !self.stop_agent(target) {
             return Vec::new();
         }
-        self.reset = Reset::None;
         match self.is_main_chat() {
             true => vec![Action::CancelAgent],
             false => Vec::new(),
