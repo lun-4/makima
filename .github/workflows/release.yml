@@ -167,10 +167,19 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # One test compares what Rust and the code of the page read, in node.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       # ripgrep and the Rust toolchain are preinstalled on the runner.
-      - run: rg --version && rustc --version
-      # What `just test` does with a page that is there. The runner needs no node for it.
-      - run: cargo nextest run --workspace
+      - run: rg --version && rustc --version && node --version
+      # What `just test` does with a page that is there. macOS allows 256 open files, which some tests need more
+      # than, and its folder for temporary files lies behind a link.
+      - run: |
+          ulimit -n 65536
+          TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+          export TMPDIR
+          cargo nextest run --workspace
 
   publish:
     name: Publish Release
