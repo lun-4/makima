@@ -1319,6 +1319,41 @@ const MENU_ITEM: &str = "YOLO";
 const FIRST: &str = "message 0 said";
 const LAST: &str = "message 59 said";
 
+/// As in a session of makima.
+#[test]
+fn the_wheel_with_shift_goes_sideways_in_a_wide_window_only() {
+    const WIDE: &str = "0123456789 0123456789 0123456789 0123456789 0123456789";
+    let mut screen = opened();
+    screen.talked();
+    let wheel = |screen: &mut Screen, (column, row): (u16, u16)| {
+        for _ in 0..20 {
+            screen.home.handle(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column,
+                row,
+                modifiers: KeyModifiers::SHIFT,
+            }));
+        }
+    };
+    let at = screen.find(LAST);
+    wheel(&mut screen, at);
+    assert!(!screen.text().contains(LAST));
+    let mut state = answer_window();
+    state["buffer"]["lines"][0]["spans"][0]["text"] = json!(WIDE);
+    screen.part(window(Some(state)));
+    let (column, row) = screen.find("0123456789 0");
+    let before = screen.text();
+    screen.home.handle(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column,
+        row,
+        modifiers: KeyModifiers::SHIFT,
+    }));
+    let moved = screen.text();
+    assert_ne!(moved, before);
+    assert!(moved.contains(&WIDE[4..20]), "{moved}");
+}
+
 #[test_case(true ; "that_wants_it")]
 #[test_case(false ; "that_does_not")]
 fn a_click_beside_a_window_closes_one(closes: bool) {

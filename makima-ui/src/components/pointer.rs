@@ -8,7 +8,7 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use makima_lua::{BarEntry, BarRow, BarSnapshot, Split};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -68,6 +68,8 @@ pub trait Beneath {
     fn selected(&self, sel: &Selection, area: Rect) -> String;
     /// The wheel over something that lies above the conversation and the field.
     fn wheel(&mut self, surface: Surface, rows: i32);
+    /// Whether the window scrolls sideways.
+    fn is_wide(&self, window: u32) -> bool;
     fn wheel_sideways(&mut self, window: u32, cells: i16) -> Dirty;
     /// The cursor goes there.
     fn press_field(&mut self, area: Rect, at: Position);
@@ -228,6 +230,25 @@ impl Pointer {
                 (dirty, None)
             }
             _ => (dirty, None),
+        }
+    }
+
+    /// The wheel with Shift goes sideways, as few devices do by themselves, but only in a window that has more
+    /// there. Everything else scrolls as without it.
+    pub fn turned(&self, event: MouseEvent, beneath: &impl Beneath) -> MouseEvent {
+        let kind = match event.kind {
+            MouseEventKind::ScrollUp => MouseEventKind::ScrollLeft,
+            MouseEventKind::ScrollDown => MouseEventKind::ScrollRight,
+            _ => return event,
+        };
+        let at = Position::new(event.column, event.row);
+        match self.hits.surface_at(at) {
+            Some(Surface::Float(window))
+                if event.modifiers.contains(KeyModifiers::SHIFT) && beneath.is_wide(window) =>
+            {
+                MouseEvent { kind, ..event }
+            }
+            _ => event,
         }
     }
 

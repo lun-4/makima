@@ -1544,6 +1544,7 @@ impl Open {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let mouse = self.screen.pointer.turned(mouse, self);
         let at = Position::new(mouse.column, mouse.row);
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             self.pressed_above = self
@@ -2112,6 +2113,10 @@ impl Beneath for Open {
             (Surface::Above, _) => self.scroll_above(rows),
             _ => {}
         }
+    }
+
+    fn is_wide(&self, window: u32) -> bool {
+        self.screen.floats.is_wide(window)
     }
 
     fn wheel_sideways(&mut self, window: u32, cells: i16) -> Dirty {

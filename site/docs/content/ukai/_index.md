@@ -113,7 +113,7 @@ A thread looks like a session of `makima`, with the commands, permissions and pl
 | `Ctrl+T` | Show the plan, or hide it |
 | `Ctrl+O` | Edit the plan |
 | `Ctrl+F` | Search in the thread |
-| `Shift` + mouse wheel | Moves a plugin window sideways that is wider than your terminal |
+| `Shift` + mouse wheel | Moves a plugin window sideways that has more to the side. Everything else scrolls as usual |
 | `Ctrl+C` | As always: clears the input, cancels the turn, and with nothing left to do goes back to the threads |
 
 The web client and the Android app can do the same. **Go back** and **Plan** are buttons in the browser, and in the menu of the thread in the app. To search, use the search of the browser. The app has none.

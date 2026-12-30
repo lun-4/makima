@@ -75,7 +75,7 @@ pub(super) fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
     }
 }
 
-fn is_sideways(mouse: &CtMouseEvent) -> bool {
+fn has_shift(mouse: &CtMouseEvent) -> bool {
     mouse.modifiers.contains(KeyModifiers::SHIFT)
 }
 
@@ -140,15 +140,9 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn translate_mouse(&mut self, mouse: CtMouseEvent) -> (Option<Msg>, Option<Event>) {
+        let app = self.focused_app();
+        let mouse = app.screen.pointer.turned(mouse, app);
         match mouse.kind {
-            // Few devices scroll sideways themselves.
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if is_sideways(&mouse) => {
-                let kind = match mouse.kind {
-                    MouseEventKind::ScrollUp => MouseEventKind::ScrollLeft,
-                    _ => MouseEventKind::ScrollRight,
-                };
-                (Some(Msg::Mouse(CtMouseEvent { kind, ..mouse })), None)
-            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let scroll_lines = self.focused_app().ui_config.mouse_scroll_lines;
                 let (msg, leftover) = self.aggregate_scroll(mouse, scroll_lines);
@@ -177,7 +171,7 @@ impl EventLoop<'_> {
                     if matches!(
                         m.kind,
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    ) && !is_sideways(&m) =>
+                    ) && has_shift(&m) == has_shift(&first) =>
                 {
                     delta += scroll_delta(m.kind, scroll_lines);
                 }

@@ -72,6 +72,10 @@ impl Beneath for App {
         self.scroll_surface(surface, rows);
     }
 
+    fn is_wide(&self, window: u32) -> bool {
+        self.screen.floats.is_wide(window)
+    }
+
     fn wheel_sideways(&mut self, window: u32, cells: i16) -> Dirty {
         self.screen.floats.scroll_window_sideways(window, cells)
     }

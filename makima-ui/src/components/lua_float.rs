@@ -563,6 +563,17 @@ impl FloatManager {
         self.remove_windows(|win| win.id == id && win.config.close_on_click_outside);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_moved(&self, id: u32) -> bool {
+        self.windows.iter().any(|win| win.id == id && win.left > 0)
+    }
+
+    /// Whether the lines of {id} are wider than it is, or are moved to the side.
+    pub fn is_wide(&self, id: u32) -> bool {
+        let win = self.windows.iter().find(|win| win.id == id);
+        win.is_some_and(|win| win.left > 0 || win.max_left() > 0)
+    }
+
     /// Positive {cells} show what is further right.
     pub fn scroll_window_sideways(&mut self, id: u32, cells: i16) -> Dirty {
         let Some(win) = self.windows.iter_mut().find(|win| win.id == id) else {
