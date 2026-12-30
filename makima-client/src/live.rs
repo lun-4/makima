@@ -853,6 +853,7 @@ mod tests {
             first,
             [&records, &events, &stands],
             &["asked", THOUGHT, ALL],
+            false,
         );
     }
 
@@ -896,10 +897,50 @@ mod tests {
         let shown = ["asked", THOUGHT, HALF, "bash", "stopped"];
         let shown = shown.into_iter().filter(|it| has_text || *it != HALF);
         let shown: Vec<_> = shown.collect();
-        comes_in_any_order(first, [&records, &events, &stands], &shown);
+        comes_in_any_order(first, [&records, &events, &stands], &shown, true);
     }
 
-    fn comes_in_any_order(first: First, ways: [&[Heard]; 3], expected: &[&str]) {
+    /// It reached the limit of tokens, and one record has it with the prompt to go on. Then the user stops it.
+    #[test_case(First::Answer ; "in_place_of_one_that_has_a_message")]
+    #[test_case(First::Thoughts ; "in_place_of_one_that_was_stopped_in_its_thoughts")]
+    #[test_case(First::TextAndCall ; "in_place_of_one_that_was_stopped_in_a_call")]
+    fn a_new_answer_that_has_to_go_on_is_there_once(first: First) {
+        const HALF: &str = "half of it";
+        const THOUGHT: &str = "hm";
+        let thought = json!({ "type": "thinking", "thinking": THOUGHT });
+        let messages = [
+            asks(),
+            said_by_model(&[thought, block(HALF)]),
+            was_cancelled(),
+        ];
+        let outcome = over(NEXT_TURN, "user");
+        let records = [
+            json!({ "t": "group", "records": [
+                turn_input(NEXT_TURN, &Value::Null),
+                { "t": "compaction", "agent": ROOT, "ids": ["1", "3", "4"], "messages": messages },
+            ] }),
+            stops(NEXT_TURN),
+            turn_over(&outcome),
+        ]
+        .map(Heard::Record);
+        let events = [
+            json!({ "type": "thinking_delta", "text": THOUGHT }),
+            text(HALF),
+            json!({ "type": "turn_outcome", "outcome": outcome }),
+        ]
+        .map(|event| Heard::Event(event, 9));
+        let stands = [
+            Heard::Stands(false),
+            Heard::Stopped(10),
+            Heard::Stands(true),
+        ];
+        let shown = ["asked", THOUGHT, HALF, "stopped"];
+        comes_in_any_order(first, [&records, &events, &stands], &shown, false);
+    }
+
+    /// The events of a whole message may come behind its record, and then it is there twice for a moment. One
+    /// that `is_cut_off` never is.
+    fn comes_in_any_order(first: First, ways: [&[Heard]; 3], expected: &[&str], is_cut_off: bool) {
         let mut before = first.heard();
         if first != First::Nothing {
             let resend = json!({ "message": "", "resend": "1" });
@@ -940,7 +981,7 @@ mod tests {
                 0 => *step >= first_heard && !seen.0.iter().any(has_text),
                 count => count > 1,
             });
-            let bad = bad.filter(|_| end.is_some());
+            let bad = bad.filter(|_| is_cut_off);
             let (shown, written) = seen.last().unwrap();
             if shown != expected || !written.is_empty() || bad.is_some() {
                 wrong.push(format!(

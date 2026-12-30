@@ -1263,8 +1263,7 @@ impl Journal {
                     conversation.resent = Some(ids[last].clone());
                     let gone = conversation.lets_go();
                     change.kept.extend(gone.map(|kept| (agent.clone(), kept)));
-                    let is_answered =
-                        messages.len() == known + 1 && messages[known].role == ASSISTANT;
+                    let is_answered = messages.get(known).is_some_and(|it| it.role == ASSISTANT);
                     let anew = ids.into_iter().zip(messages).skip(known);
                     for (id, message) in anew {
                         self.say(&agent, Some(id), message, change);
