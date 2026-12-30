@@ -331,6 +331,7 @@ enum Stuck {
     /// Every thread that logs waits, as on a network file system that hangs.
     Log,
     /// The main thread waits in the output of a frame.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Terminal,
 }
 
