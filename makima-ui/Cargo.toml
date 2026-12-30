@@ -22,7 +22,6 @@ syntect = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 serde_json = { workspace = true }
-arboard = { workspace = true }
 jiff = { workspace = true }
 smol = { workspace = true }
 flume = { workspace = true }
@@ -49,6 +48,9 @@ open = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook-registry = { workspace = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

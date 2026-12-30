@@ -1,4 +1,5 @@
 use crate::terminal;
+#[cfg(not(target_os = "android"))]
 use arboard::Clipboard;
 #[cfg(target_os = "linux")]
 use arboard::{LinuxClipboardKind, SetExtLinux};
@@ -9,12 +10,14 @@ pub(crate) enum CopyResult {
 }
 
 pub(crate) struct ClipboardState {
+    #[cfg(not(target_os = "android"))]
     native: Option<Clipboard>,
 }
 
 impl ClipboardState {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(not(target_os = "android"))]
             native: Clipboard::new().ok(),
         }
     }
@@ -56,6 +59,12 @@ impl ClipboardState {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn copy_native(&mut self, _text: &str) -> Result<(), String> {
+        Err("native clipboard unavailable".into())
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn copy_native(&mut self, text: &str) -> Result<(), String> {
         let Some(clipboard) = &mut self.native else {
             return Err("native clipboard unavailable".into());

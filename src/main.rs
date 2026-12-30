@@ -103,6 +103,33 @@ pub(crate) fn flush_defaults() {
     }
 }
 
+// Luau's JIT (mlua's `luau-jit`) calls `__clear_cache`. musl gets it from
+// libgcc (the link-arg in .cargo/config.toml); bionic exports no such symbol.
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+#[unsafe(no_mangle)]
+extern "C" fn __clear_cache(start: *mut u8, end: *mut u8) {
+    use core::arch::asm;
+
+    const LINE: usize = 64;
+    let begin = (start as usize) & !(LINE - 1);
+    let end = end as usize;
+    unsafe {
+        let mut addr = begin;
+        while addr < end {
+            asm!("dc cvau, {addr}", addr = in(reg) addr, options(nostack, preserves_flags));
+            addr += LINE;
+        }
+        asm!("dsb ish", options(nostack, preserves_flags));
+        addr = begin;
+        while addr < end {
+            asm!("ic ivau, {addr}", addr = in(reg) addr, options(nostack, preserves_flags));
+            addr += LINE;
+        }
+        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
+    }
+}
+
 fn print_error(e: &color_eyre::Report) {
     const RED: &str = "\x1b[31m";
     const BOLD_RED: &str = "\x1b[1;31m";

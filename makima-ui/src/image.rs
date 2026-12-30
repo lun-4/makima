@@ -1,14 +1,19 @@
+#[cfg(not(target_os = "android"))]
 use std::io;
 use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::sync::Arc;
 
+#[cfg(not(target_os = "android"))]
 use base64::Engine;
+#[cfg(not(target_os = "android"))]
 use image::{ImageBuffer, RgbaImage};
 use makima_agent::{ImageMediaType, ImageSource};
-pub(crate) use makima_providers::image_file::{
-    MAX_IMAGE_BYTES, load_file_image, media_type_for, size_limit_error,
-};
+pub(crate) use makima_providers::image_file::{load_file_image, media_type_for};
+#[cfg(not(target_os = "android"))]
+pub(crate) use makima_providers::image_file::{MAX_IMAGE_BYTES, size_limit_error};
 
+#[cfg(not(target_os = "android"))]
 const MAX_CLIPBOARD_PIXELS: usize = 8_000_000;
 /// Stands in for `#`, which `shell_words` reads as the start of a comment. No
 /// path contains it.
@@ -56,6 +61,12 @@ fn image_path(text: &str) -> Option<(PathBuf, ImageMediaType)> {
     Some((path, media_type))
 }
 
+#[cfg(target_os = "android")]
+pub(crate) fn load_clipboard_image() -> Result<ImageSource, String> {
+    Err("clipboard images are not supported on Android".into())
+}
+
+#[cfg(not(target_os = "android"))]
 pub(crate) fn load_clipboard_image() -> Result<ImageSource, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     let img = cb.get_image().map_err(|e| e.to_string())?;
@@ -74,6 +85,7 @@ pub(crate) fn load_clipboard_image() -> Result<ImageSource, String> {
     Ok(ImageSource::new(ImageMediaType::Png, Arc::from(b64)))
 }
 
+#[cfg(not(target_os = "android"))]
 fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let img: RgbaImage =
         ImageBuffer::from_raw(width, height, rgba.to_vec()).ok_or("Invalid image dimensions")?;
