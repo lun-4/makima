@@ -516,6 +516,7 @@ fn is_stopped_in_text(talk: &mut Talk) {
 fn is_stopped_in_a_call(talk: &mut Talk) {
     let turn = talk.ask(PROMPT);
     think(&turn, "a file it is");
+    turn.say("I write it now");
     turn.begin_call("write", "{\"content\": \"half of");
     talk.tui.wait_for_text("write");
     talk.tui.type_keys(ESCAPE_TWICE);
@@ -541,6 +542,58 @@ fn a_new_answer_replaces_one(first: fn(&mut Talk)) {
     assert!(shown.starts_with(&before), "there is no other one: {shown}");
     turn.finish(DONE);
     talk.compare_both();
+}
+
+fn is_answered(talk: &mut Talk) {
+    talk.ask(PROMPT).finish("the first answer");
+}
+
+/// It took the place of the answer before all the same, and what the user saw of it stays.
+#[test_case(is_answered, "", false ; "in_its_thoughts")]
+#[test_case(is_answered, "half of the next", false ; "in_its_text")]
+#[test_case(is_answered, "half of the next", true ; "in_a_call")]
+#[test_case(is_stopped_in_a_call, "", false ; "in_its_thoughts_after_a_stop_in_a_call")]
+#[test_case(is_stopped_in_a_call, "half of the next", true ; "in_a_call_after_a_stop_in_a_call")]
+fn a_resend_that_is_stopped(first: fn(&mut Talk), text: &str, has_call: bool) {
+    const THOUGHT: &str = "on second thought";
+    let mut talk = Talk::new("resent", YOLO);
+    first(&mut talk);
+    talk.shown_at_rest();
+    let turn = talk.ask(RESEND);
+    think(&turn, THOUGHT);
+    talk.tui.wait_for_text(THOUGHT);
+    if !text.is_empty() {
+        turn.say(text);
+        talk.tui.wait_for_text(text);
+    }
+    if has_call {
+        turn.begin_call("read", "{\"path\": \"half of");
+        talk.tui.wait_for_text("read");
+    }
+    talk.tui.type_keys(ESCAPE_TWICE);
+    turn.assert_cut_off();
+    talk.ask("and then").finish(DONE);
+    talk.tui.wait_for_text(DONE);
+    talk.tui.wait_for_frame(WORKS, false);
+    let expected = [
+        (THOUGHT, 1),
+        ("half of the next", usize::from(!text.is_empty())),
+        ("read", usize::from(has_call)),
+        ("Cancelled", 1),
+        ("first answer", 0),
+        ("write", 0),
+    ];
+    // The file may lag behind the screen.
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        let shown = talk.shown();
+        let found = expected.map(|(of, _)| (of, shown.matches(of).count()));
+        if found == expected {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{found:?} in\n{shown}");
+        thread::sleep(OFTEN);
+    }
 }
 
 /// And another try takes the place of both.

@@ -228,6 +228,8 @@ pub(crate) struct Change {
     pub(crate) kept: Vec<(String, usize)>,
     /// Agents that the user, or a turn that never ran, took back to an earlier message.
     pub(crate) went_back: Vec<String>,
+    /// Agents that have another turn.
+    pub(crate) began: Vec<String>,
     /// Agents whose turn ended.
     pub(crate) turns: Vec<(String, TurnOutcome)>,
 }
@@ -1257,6 +1259,10 @@ impl Journal {
                 if let Some(last) = known.checked_sub(1) {
                     let kept = conversation.go_back(Some(&ids[last]));
                     change.kept.push((agent.clone(), kept));
+                    // What was written behind the old answer stands behind the prompt only now.
+                    conversation.resent = Some(ids[last].clone());
+                    let gone = conversation.lets_go();
+                    change.kept.extend(gone.map(|kept| (agent.clone(), kept)));
                     let is_answered =
                         messages.len() == known + 1 && messages[known].role == ASSISTANT;
                     let anew = ids.into_iter().zip(messages).skip(known);
@@ -1268,7 +1274,6 @@ impl Journal {
                     if !is_answered {
                         change.spoke.retain(|spoke| *spoke != agent);
                     }
-                    change.turned.push(agent);
                     return;
                 }
                 // A history that was put there as a whole, as in a copy of a session.
@@ -1411,6 +1416,12 @@ impl Journal {
     }
 
     fn stand(&mut self, agent: String, generation: u64, now: StateChange, change: &mut Change) {
+        if matches!(
+            now,
+            StateChange::Admitted { .. } | StateChange::TurnInput { .. }
+        ) {
+            change.began.push(agent.clone());
+        }
         match now {
             StateChange::Turn { result } => {
                 let outcome = result.outcome;
