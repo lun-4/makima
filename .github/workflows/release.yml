@@ -66,13 +66,12 @@ jobs:
             -e CARGO_TERM_COLOR=always \
             -e CARGO_INCREMENTAL=0 \
             -e UKAI_WEB_DIST=/workspace/ukai-web/dist \
-            -e CARGO_PROFILE_RELEASE_LTO_LTO=thin \
             alpine:3.21 sh -c '
               apk add --no-cache gcc g++ musl-dev make linux-headers curl git ca-certificates pkgconf python3-dev
               git config --global --add safe.directory /workspace
               curl --proto "=https" --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --target ${{ matrix.target }}
               source "$HOME/.cargo/env"
-              cargo build --profile release-lto --target ${{ matrix.target }}
+              cargo build --profile release-lto --config "profile.release-lto.lto=\"thin\"" --target ${{ matrix.target }}
             '
           sudo chown -R $(id -u):$(id -g) target/
 
