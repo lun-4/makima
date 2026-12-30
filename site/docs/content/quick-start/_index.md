@@ -61,7 +61,7 @@ Both install to `%LOCALAPPDATA%\makima` and add it to your user PATH. Override w
 cargo install --locked --git https://github.com/lun-4/makima.git makima
 ```
 
-Add `--tag v0.7.0` to build a release instead of the latest commit.
+Add `--tag v0.8.0` to build a release instead of the latest commit.
 
 A makima from `cargo install` lacks one part of [ukai](/docs/ukai/): the web client. `makima ukai` and its daemon work without it. To have it, build from a clone:
 

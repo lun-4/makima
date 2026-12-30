@@ -26,7 +26,7 @@ const DAEMON_MOVED: &str = "`makima daemon` is gone; run `makima ukai daemon`, a
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Open the threads of all your machines, and manage them. `makima ukai --help` has the commands
+    /// Open the threads of all your machines, and manage them (experimental). `makima ukai --help` has the commands
     #[command(disable_help_flag = true, disable_help_subcommand = true)]
     Ukai {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]

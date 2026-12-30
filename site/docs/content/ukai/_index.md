@@ -7,6 +7,8 @@ group = "Guides"
 
 # Threads on all your machines
 
+**ukai is experimental.** It is new in Makima 0.8, and commands, settings and formats can still change between versions. Run the same version on all your machines, and expect that an update may ask you to let them in again. The rest of Makima does not need it. What is known to be missing or wrong is in the [open issues](https://github.com/lun-4/makima/issues?q=is%3Aissue+is%3Aopen+label%3Aarea%3A%3Aukai).
+
 You start a refactoring on your laptop, and it would run ten times faster on the desktop in the other room. With ukai you type the message on the laptop, and the thread works on the desktop, with the desktop's files and tools. Close the laptop: the thread goes on.
 
 ```

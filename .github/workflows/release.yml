@@ -57,6 +57,7 @@ jobs:
           name: ukai-web
           path: ukai-web/dist
 
+      # The fat LTO of the profile needs more memory than these runners have.
       - name: Build in Alpine container
         run: |
           docker run --rm \
@@ -70,7 +71,7 @@ jobs:
               git config --global --add safe.directory /workspace
               curl --proto "=https" --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --target ${{ matrix.target }}
               source "$HOME/.cargo/env"
-              cargo build --profile release-lto --target ${{ matrix.target }}
+              cargo build --profile release-lto --config "profile.release-lto.lto=\"thin\"" --target ${{ matrix.target }}
             '
           sudo chown -R $(id -u):$(id -g) target/
 
@@ -167,10 +168,19 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # One test compares what Rust and the code of the page read, in node.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       # ripgrep and the Rust toolchain are preinstalled on the runner.
-      - run: rg --version && rustc --version
-      # What `just test` does with a page that is there. The runner needs no node for it.
-      - run: cargo nextest run --workspace
+      - run: rg --version && rustc --version && node --version
+      # What `just test` does with a page that is there. macOS allows 256 open files, which some tests need more
+      # than, and its folder for temporary files lies behind a link.
+      - run: |
+          ulimit -n 65536
+          TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+          export TMPDIR
+          cargo nextest run --workspace
 
   publish:
     name: Publish Release

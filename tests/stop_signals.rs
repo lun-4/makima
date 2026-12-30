@@ -84,16 +84,23 @@ const DEAD_PROXY: &str = "http://127.0.0.1:1";
 /// Goes on once the TUI is stopped, and ends it as a user does from the shell.
 /// `wait` answers that the job is stopped, 145 to 148 for the signals that do
 /// so, until bash has noticed that it runs again. By then it can have ended,
-/// and bash knows it only by its pid.
+/// and bash knows it only by its pid. dash has no pid for it here, and still knows the job.
 const KILL_STOPPED_JOB: &str = r#"
 set -m
 "$0" "$@"
 job=$(jobs -p %1)
 kill -TERM %1
+kill -CONT %1 2>/dev/null
 status=148
-while [ $status -gt 143 ]; do wait $job; status=$?; done
+while [ $status -gt 143 ]; do wait ${job:-%1}; status=$?; done
 exit $status
 "#;
+/// The bash of macOS never notices in a script that a job was stopped.
+const JOB_SHELL: &str = if cfg!(target_os = "macos") {
+    "/bin/dash"
+} else {
+    "bash"
+};
 /// Changes its mind about where the stopped TUI goes on. The pause only lets
 /// the TUI see that it is in the background; without it nothing is tested.
 const CONTINUE_STOPPED_JOB: &str = r#"
@@ -324,14 +331,19 @@ enum Stuck {
     /// Every thread that logs waits, as on a network file system that hangs.
     Log,
     /// The main thread waits in the output of a frame.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Terminal,
 }
 
-/// The shutdown cannot end, whatever its own limits.
+/// The shutdown cannot end, whatever its own limits. On macOS the kernel keeps the leader of a session, which
+/// makima is here, until the terminal took all of its output, even after SIGKILL. Below a shell it is none.
 #[test_case(Stuck::Log, true ; "second_signal_with_a_stuck_log")]
 #[test_case(Stuck::Log, false ; "limit_with_a_stuck_log")]
-#[test_case(Stuck::Terminal, true ; "second_signal_with_a_stuck_terminal")]
-#[test_case(Stuck::Terminal, false ; "limit_with_a_stuck_terminal")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    test_case(Stuck::Terminal, true ; "second_signal_with_a_stuck_terminal"),
+    test_case(Stuck::Terminal, false ; "limit_with_a_stuck_terminal")
+)]
 fn a_shutdown_that_hangs_is_cut_short(stuck: Stuck, insist: bool) {
     let world = World::new();
     let log = (stuck == Stuck::Log).then(|| Pipe::new(world.log_file()));
@@ -456,7 +468,7 @@ impl World {
     /// Runs {script} with makima and its arguments as `"$0" "$@"`.
     fn start_from_shell(&self, script: &str) -> Makima {
         let makima = self.makima(Start::Plain);
-        let mut shell = Command::new("bash");
+        let mut shell = Command::new(JOB_SHELL);
         shell
             .args(["-c", script])
             .arg(makima.get_program())
@@ -847,7 +859,12 @@ impl PseudoTerminal {
     }
 
     fn assert_cooked(&self) {
-        let (now, before) = (mode_of(&self.slave), self.mode);
+        // macOS takes the slave from everybody once makima, which leads the session, has ended.
+        let now = match self.master.as_deref() {
+            Some(master) => mode_of(master),
+            None => mode_of(&self.slave),
+        };
+        let before = self.mode;
         assert_eq!(
             (now.c_iflag, now.c_oflag, now.c_cflag, now.c_lflag),
             (
