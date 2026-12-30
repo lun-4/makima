@@ -84,16 +84,23 @@ const DEAD_PROXY: &str = "http://127.0.0.1:1";
 /// Goes on once the TUI is stopped, and ends it as a user does from the shell.
 /// `wait` answers that the job is stopped, 145 to 148 for the signals that do
 /// so, until bash has noticed that it runs again. By then it can have ended,
-/// and bash knows it only by its pid.
+/// and bash knows it only by its pid. dash has no pid for it here, and still knows the job.
 const KILL_STOPPED_JOB: &str = r#"
 set -m
 "$0" "$@"
 job=$(jobs -p %1)
 kill -TERM %1
+kill -CONT %1 2>/dev/null
 status=148
-while [ $status -gt 143 ]; do wait $job; status=$?; done
+while [ $status -gt 143 ]; do wait ${job:-%1}; status=$?; done
 exit $status
 "#;
+/// The bash of macOS never notices in a script that a job was stopped.
+const JOB_SHELL: &str = if cfg!(target_os = "macos") {
+    "/bin/dash"
+} else {
+    "bash"
+};
 /// Changes its mind about where the stopped TUI goes on. The pause only lets
 /// the TUI see that it is in the background; without it nothing is tested.
 const CONTINUE_STOPPED_JOB: &str = r#"
@@ -241,11 +248,7 @@ fn a_stopped_tui_shuts_down_from_the_background(suspended: bool) {
         makima.signal(libc::SIGSTOP);
     }
 
-    let code = shell.exit_code();
-    // bash on macOS may not know any more how a job ended that was stopped.
-    if cfg!(not(target_os = "macos")) {
-        assert_eq!(code, 128 + libc::SIGTERM);
-    }
+    assert_eq!(shell.exit_code(), 128 + libc::SIGTERM);
     command.wait_for_end();
     world.assert_session_saved_and_free();
     world.assert_saved(DRAFT);
@@ -464,7 +467,7 @@ impl World {
     /// Runs {script} with makima and its arguments as `"$0" "$@"`.
     fn start_from_shell(&self, script: &str) -> Makima {
         let makima = self.makima(Start::Plain);
-        let mut shell = Command::new("bash");
+        let mut shell = Command::new(JOB_SHELL);
         shell
             .args(["-c", script])
             .arg(makima.get_program())
