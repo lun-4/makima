@@ -9,7 +9,7 @@ use makima_cli::storage_setup::{StorageServer, parse_advertise, parse_storage_se
 
 pub const DEFAULT_WEB: &str = "127.0.0.1:7745";
 
-/// The threads of all your machines, in one place. Without a command, opens the TUI
+/// The threads of all your machines, in one place (experimental). Without a command, opens the TUI
 #[derive(Parser)]
 #[command(name = "ukai", version)]
 pub struct Cli {

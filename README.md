@@ -8,6 +8,7 @@ primary features include but are not limited to:
 - extensible LLM providers via a dedicated Luau API
 - see images the model is fetching if your terminal supports it
 - ACP support so you can use e.g Zed
+- [ukai](https://makima.ln4.net/docs/ukai/) (experimental): run threads on any of your machines, and use them from all of them
 
 ## installation procedure
 

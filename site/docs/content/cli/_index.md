@@ -228,6 +228,8 @@ makima storage serve [--listen ADDR] [--advertise URL]
 
 ### `makima ukai`
 
+[ukai](/docs/ukai/) is experimental: its commands can still change.
+
 ```bash
 makima ukai
 makima ukai daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-discovery] [--no-local-discovery]
