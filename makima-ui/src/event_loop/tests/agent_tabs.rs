@@ -857,6 +857,10 @@ fn a_second_enter_in_the_session_list_does_not_answer() {
 /// Puts the agent of the chat in front in {tab} in plan mode, with {plan} in its
 /// plan file.
 fn write_plan(event_loop: &mut EventLoop<'_>, tab: usize, plan: &str) {
+    // A new subagent takes no mode before its tab has heard that it is live.
+    pump_until(event_loop, |event_loop| {
+        event_loop.sessions[tab].selected_live_agent().is_some()
+    });
     let app = &event_loop.sessions[tab].app;
     let (manager, root) = event_loop.sessions[tab].handles.manager_and_root();
     let agent = manager.reference(app.selected_agent_id().unwrap_or(root));
