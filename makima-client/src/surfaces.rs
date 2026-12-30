@@ -12,7 +12,7 @@
 //! | `picker` | its own | a `ListPicker` | `change`, `choice`, `delete` with an `index`, and `close` |
 //! | `menu` | 0 | `action`, a `BuiltinAction` or one of [`Screen::own_menus`](crate::Screen::own_menus), its `anchor`, and the `name` of a theme | `close` |
 //! | `splash` | 0 | a `BufferSnapshot`, while there is one | `show` with `width`, `height` and `elapsed_secs`, and `hide` |
-//! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `is_refused`, `asks_to_discard`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close`, `discard`, and `late` with a `text` that was written after the editor was over |
+//! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `is_refused`, `asks_to_discard`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close` and `discard` |
 //! | `view` | another one for each wish | `type`: `save`, `restore` with `scroll_top`, or `follow` | once it is done: the `WinView` for `save`, else anything |
 //! | `toasts` | 0 | a list of `ToastEntry` | `dismissed` with an `id` |
 //! | `bars` | 0 | `items`, a list of `BarEntry`, and `provider_stale` | `click` with a `handle`, and with the `id` of the `span` if that has one |
