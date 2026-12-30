@@ -6,7 +6,7 @@ The lifecycle state machine for Cordis plugin hosts: instances, contracts, bindi
 
 Copied from [lunette](https://github.com/philpax/lunette), `crates/lunette/src/plugin/graph/`, at commit `1d5b1e3a8e27c0c442feb9da11112e217723038d`.
 
-lunette as a whole is GPL. philpax approved using this code under MIT in [philpax/lunette#102](https://github.com/philpax/lunette/issues/102).
+lunette is MIT, copyright (c) 2026 philpax and the lunette contributors ([LICENSE-MIT](https://github.com/philpax/lunette/blob/main/LICENSE-MIT)). Only its crates `lunette-compositor` and `lunette-host-backends` have GPL code, and nothing here comes from those ([philpax/lunette#108](https://github.com/philpax/lunette/pull/108)). At the commit above all of it was still GPL: philpax approved using this code under MIT in [philpax/lunette#102](https://github.com/philpax/lunette/issues/102).
 
 The model follows Shi, Zhang and Cui, "A Programming Paradigm for Spatiotemporal Composability" ([arXiv:2608.25512](https://arxiv.org/abs/2608.25512)).
 

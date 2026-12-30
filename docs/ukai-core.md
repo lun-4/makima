@@ -9,8 +9,8 @@ The web client, the Android app and the TUI of `makima ukai` do the same thing w
          /         \
  ukai-core-wasm   ukai-core-host                   a panic ends only the core
       |              /          \
-  ukai-web     ukai-phone     makima-ui           carry out what it says
-  app/src/     src/shell.rs   src/ukai/shell.rs
+  ukai-web     ukai-phone     ukai-tui            carry out what it says
+  app/src/     src/shell.rs   src/shell.rs
   shell.ts
       |             |              |
   React     Kotlin, over UniFFI  ratatui          show what it says

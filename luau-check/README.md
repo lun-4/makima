@@ -6,7 +6,7 @@ Luau's type checker as a small Rust API: give it module names, a resolver and de
 
 `src/check.cpp` and `src/lib.rs` started from the analyzer in [lunette](https://github.com/philpax/lunette), `crates/lunette-lovr/src/analyze.{cpp,rs}`, at commit `1d5b1e3a8e27c0c442feb9da11112e217723038d`.
 
-lunette as a whole is GPL. philpax approved using this code under MIT in [philpax/lunette#102](https://github.com/philpax/lunette/issues/102).
+lunette is MIT, copyright (c) 2026 philpax and the lunette contributors ([LICENSE-MIT](https://github.com/philpax/lunette/blob/main/LICENSE-MIT)). Only its crates `lunette-compositor` and `lunette-host-backends` have GPL code, and nothing here comes from those ([philpax/lunette#108](https://github.com/philpax/lunette/pull/108)). At the commit above all of it was still GPL: philpax approved using this code under MIT in [philpax/lunette#102](https://github.com/philpax/lunette/issues/102).
 
 `vendor/luau` is [Luau](https://github.com/luau-lang/luau), MIT ([LICENSE.txt](vendor/luau/LICENSE.txt), [lua_LICENSE.txt](vendor/luau/lua_LICENSE.txt)):
 
