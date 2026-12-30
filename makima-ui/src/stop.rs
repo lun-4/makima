@@ -245,7 +245,9 @@ mod unix {
         /// Turns a terminal that is gone into a request now. Output can fail
         /// before the watching thread sees why.
         pub fn check_terminal(&self) {
-            if self.terminal().is_some_and(|fd| !is_terminal(fd)) {
+            // On macOS a closed terminal still counts as one, and only `poll` tells.
+            let is_gone = |fd| wait(NO_FD, Some(fd), Duration::ZERO) || !is_terminal(fd);
+            if self.terminal().is_some_and(is_gone) {
                 self.lose_terminal();
             }
         }
