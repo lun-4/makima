@@ -2498,3 +2498,33 @@ fn plan_path(request: &str) -> &str {
     let begin = request[..end].rfind(|letter: char| " `\"\\'(".contains(letter));
     &request[begin.unwrap() + 1..end]
 }
+
+/// A copy of a project of {desk} on {laptop}, in which an agent worked: one commit and one changed file
+/// are nowhere else yet.
+pub(super) fn copy_with_work(desk: &mut Machine, laptop: &mut Machine) -> PathBuf {
+    let project = desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let copy = Request::StartCopy {
+        project: project.id,
+        to: laptop.node.clone(),
+        from: None,
+    };
+    laptop.ask::<Value>(&copy);
+    let copy = laptop.wait_for("the copy", |laptop| {
+        let copies = laptop.projects().remove(0).copies;
+        copies.first().map(|copy| PathBuf::from(&copy.place.path))
+    });
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=ukai", "-c", "user.email=ukai@example.com"];
+        let mut git = Command::new("git");
+        git.arg("-C").arg(&copy).args(who).args(args);
+        assert!(git.output().unwrap().status.success(), "git {args:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "--message", "work"]);
+    fs::write(copy.join("file"), "changed in the copy").unwrap();
+    copy
+}

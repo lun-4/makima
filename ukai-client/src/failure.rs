@@ -2,7 +2,9 @@
 
 use makima_protocol::rpc::RpcError;
 use serde_json::{from_value, json};
-use ukai_protocol::{CONFIRM_CODE, CopyInfo, CopyPlan, NOT_TAKEN_CODE, PRIMARY_OFFLINE_CODE};
+use ukai_protocol::{
+    CONFIRM_CODE, CopyInfo, CopyPlan, NOT_SENT_CODE, NOT_TAKEN_CODE, PRIMARY_OFFLINE_CODE,
+};
 
 /// What the code and the data of an [`RpcError`] say.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,6 +15,8 @@ pub enum Failure {
     Confirm(Box<CopyPlan>),
     /// The daemon does not have the session.
     NotTaken,
+    /// The message did not reach its thread.
+    NotSent,
 }
 
 impl Failure {
@@ -24,6 +28,7 @@ impl Failure {
             PRIMARY_OFFLINE_CODE => Some(Self::PrimaryOffline(from_value(data()).ok())),
             CONFIRM_CODE => from_value(data()).ok().map(Self::Confirm),
             NOT_TAKEN_CODE => Some(Self::NotTaken),
+            NOT_SENT_CODE => Some(Self::NotSent),
             _ => None,
         }
     }
@@ -36,6 +41,7 @@ impl Failure {
             }
             Self::Confirm(plan) => (CONFIRM_CODE, Some(json!(plan))),
             Self::NotTaken => (NOT_TAKEN_CODE, None),
+            Self::NotSent => (NOT_SENT_CODE, None),
         };
         RpcError {
             data,
@@ -66,6 +72,7 @@ mod tests {
     #[test_case(Failure::PrimaryOffline(Some(Vec::new())) ; "of a thread")]
     #[test_case(Failure::Confirm(plan()))]
     #[test_case(Failure::NotTaken)]
+    #[test_case(Failure::NotSent)]
     fn a_client_reads_what_the_daemon_wrote(failure: Failure) {
         assert_eq!(Failure::of(&failure.clone().into_error("")), Some(failure));
     }

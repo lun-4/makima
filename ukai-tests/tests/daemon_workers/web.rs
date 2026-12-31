@@ -144,35 +144,11 @@ fn web_client() {
     laptop.stop();
 }
 
-/// An agent worked in the copy, and what it did is nowhere else yet.
+/// The machine with the copy says what is only there.
 #[test]
 fn removing_a_copy_names_what_is_only_there() {
     let (mut desk, mut laptop) = pair();
-    let project = desk.add_project("app");
-    laptop.wait_for("the project", |laptop| {
-        (!laptop.projects().is_empty()).then_some(())
-    });
-    let copy = Request::StartCopy {
-        project: project.id,
-        to: laptop.node.clone(),
-        from: None,
-    };
-    laptop.ask::<Value>(&copy);
-    let copy = laptop.wait_for("the copy", |laptop| {
-        let copies = laptop.projects().remove(0).copies;
-        copies.first().map(|copy| PathBuf::from(&copy.place.path))
-    });
-    let git = |args: &[&str]| {
-        let who = ["-c", "user.name=ukai", "-c", "user.email=ukai@example.com"];
-        let mut git = Command::new("git");
-        git.arg("-C").arg(&copy).args(who).args(args);
-        assert!(git.output().unwrap().status.success(), "git {args:?}");
-    };
-    git(&["init", "--quiet"]);
-    git(&["add", "--all"]);
-    git(&["commit", "--quiet", "--message", "work"]);
-    fs::write(copy.join("file"), "changed in the copy").unwrap();
-
+    copy_with_work(&mut desk, &mut laptop);
     let browser = Browser::start();
     let page = laptop.browse(&browser, Screen::Desktop);
     page.click("Projects");

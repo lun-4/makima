@@ -28,9 +28,15 @@ pub const CONFIRM_CODE: i64 = -32004;
 /// The daemon does not have the session, and never will from this request. After any other failure of
 /// [`Request::TakeThread`] it may.
 pub const NOT_TAKEN_CODE: i64 = -32003;
+/// What was asked was not done, for certain: a message did not reach its thread. After any other failure of a
+/// request that went out, it may have been.
+pub const NOT_SENT_CODE: i64 = -32005;
 /// How a failure begins after which another machine may have done what was asked: the link broke after the
 /// request went out.
 pub const WENT_AWAY: &str = "the other machine went away";
+/// How the question before a copy is removed begins when the machine with it cannot say what only the copy
+/// has, also when its ukai is older and cannot look.
+pub const WORK_NOT_KNOWN: &str = "What is only in this copy is not known";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Hello {
@@ -169,6 +175,7 @@ requests! {
     "_ukai/projects/relocate" => RelocatePrimary { project: String, path: String }
         -> ProjectInfo, Slow, ChangesDirectory;
     // What the copy has that may be nowhere else, in words, as its machine looks before it is removed.
+    // A client that gets no answer says [`WORK_NOT_KNOWN`].
     "_ukai/projects/look_at_copy" => LookAtCopy { project: String, machine: String, path: String }
         -> String, Slow;
     "_ukai/projects/remove_copy" => RemoveCopy {

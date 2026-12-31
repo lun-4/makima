@@ -13,7 +13,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use makima_cli::{is_yes, print_lines};
 use makima_storage::StateDir;
 use makima_ui::format_size;
-use ukai_client::{Client, ClientError, Failure, dirs};
+use ukai_client::{Client, ClientError, Failure, dirs, work_in_copy};
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
     CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, NewThread, NodeInfo,
@@ -655,10 +655,7 @@ fn project(
                 machine: on.clone(),
                 path: copy.place.path.clone(),
             };
-            let work = client
-                .request(look)
-                .unwrap_or_else(|error| error.to_string());
-            writeln!(out, "{work}")?;
+            writeln!(out, "{}", work_in_copy(client.request(look)))?;
             let prompt = if copy.created_by_ukai {
                 DELETE_PROMPT
             } else {

@@ -1016,8 +1016,7 @@ async fn perform(
             machine,
             path,
         } => {
-            let look = Errand::Look { project, path };
-            ask::LookAtCopy::written(fleet.ask(&machine, look).await?)
+            ask::LookAtCopy::written(fleet.look(&machine, project, path).await)
         }
         Request::PlanCopy { project, to, from } => {
             let plan = Errand::Plan { project, from };

@@ -2,6 +2,7 @@
 //! one.
 
 use test_case::test_case;
+use ukai_daemon::in_words;
 
 use super::super::rc::{ENTER, ESCAPE, INTERRUPT, MODEL_ARG, open_attached};
 use super::super::terminal::Tui;
@@ -35,6 +36,28 @@ fn quit(mut tui: Tui) {
     tui.wait_for_text(LIST);
     tui.type_keys(b"q");
     assert!(tui.wait().success());
+}
+
+/// Before the copy goes, the machine with it says what is only there.
+#[test]
+fn removing_a_copy_names_what_is_only_there() {
+    let (mut desk, mut laptop) = pair();
+    let copy = copy_with_work(&mut desk, &mut laptop);
+    let mut tui = open(&laptop);
+    tui.wait_for_text(LIST);
+    tui.type_keys(b"2");
+    tui.wait_for_text(&copy.display().to_string());
+    tui.type_keys(DOWN);
+    tui.type_keys(DOWN);
+    tui.type_keys(b"x");
+    tui.wait_for_text(&in_words(1, 1));
+    tui.type_keys(b"y");
+    tui.wait_for_text("Removed the copy");
+    assert!(!copy.exists());
+    tui.type_keys(b"q");
+    assert!(tui.wait().success());
+    desk.stop();
+    laptop.stop();
 }
 
 /// Lists the threads of two machines and uses one on the other: replay, a

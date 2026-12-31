@@ -1,36 +1,121 @@
 //! What a copy has that may be nowhere else, as git tells it. The machine with the copy looks, and every
 //! client shows the same words.
+//!
+//! The copy came from another machine with its `.git`, so its config is not the user's. Git looks with
+//! the repository named outright, no hook and no fsmonitor, and not at all when that config names a
+//! program that git would run while it looks. Each git ends by the deadline, killed if need be.
 
-use std::path::Path;
-use std::process::Command;
+use std::{
+    env,
+    ffi::OsString,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use futures_lite::{
+    AsyncRead, AsyncReadExt, FutureExt,
+    future::try_zip,
+    io::{copy, sink},
+};
+use smol::{Timer, process::Command};
+use ukai_client::work_not_known;
 
 const GIT: &str = "git";
-pub const NOT_KNOWN: &str = "Whether it has work that is nowhere else is not known";
+const GIT_DIR: &str = ".git";
+const CONFIG: &str = "config";
+/// Every variable of git, which could name another repository or more config.
+const GIT_ENV_PREFIX: &[u8] = b"GIT_";
+const QUIET_ENV: [(&str, &str); 3] = [
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
+#[cfg(not(windows))]
+const NO_HOOKS: &str = "core.hooksPath=/dev/null";
+#[cfg(windows)]
+const NO_HOOKS: &str = "core.hooksPath=NUL";
+const NO_PROGRAMS: [&str; 5] = [
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    NO_HOOKS,
+];
+/// Of the keys in the repository's config, as git writes them. Git would run what they name while it
+/// looks, or read config that is not in that file.
+const RUNS_PROGRAMS: [&str; 6] = [
+    "filter.",
+    "include.",
+    "includeif.",
+    "core.fsmonitor",
+    "extensions.worktreeconfig",
+    "extensions.partialclone",
+];
+const KEYS: [&str; 6] = [CONFIG, "--no-includes", "--name-only", "--list", "-z", "--file"];
+const CHANGED_FILES: [&str; 6] = [
+    "status",
+    "--porcelain",
+    "-z",
+    "--untracked-files=all",
+    "--no-renames",
+    "--ignore-submodules=all",
+];
+/// Commits of local branches and of a detached HEAD that no remote-tracking branch has.
+const LOCAL_COMMITS: [&str; 7] = [
+    "rev-list",
+    "--count",
+    "--ignore-missing",
+    "HEAD",
+    "--branches",
+    "--not",
+    "--remotes",
+];
+const ENTRY_END: u8 = 0;
+const CHUNK_BYTES: usize = 8 * 1024;
+/// Of a short answer of git, and of what it says when it fails.
+const TEXT_BYTES: usize = 64 * 1024;
+const TOO_MUCH: &str = "git said more than expected";
+const TOO_LONG: &str = "git did not finish in time";
 
-/// In words, before the copy in {folder} is removed.
-pub(crate) fn unsaved_work(folder: &Path) -> String {
-    match counted(folder) {
+/// In words, before the copy in {folder} is removed. Git may take until {limit}.
+pub(crate) fn unsaved_work(folder: &Path, limit: Duration) -> String {
+    match counted(folder, Instant::now() + limit) {
         Ok((files, commits)) => in_words(files, commits),
-        Err(why) => format!("{NOT_KNOWN}: {why}."),
+        Err(why) => work_not_known(why),
     }
 }
 
 /// Of {files} with uncommitted changes and {commits} that no remote has.
 pub fn in_words(files: usize, commits: usize) -> String {
     format!(
-        "It has {} with uncommitted changes, and {} on no remote.",
+        "It has {} with uncommitted changes, and {} that no remote had when they were last fetched.",
         counts(files, "file"),
         counts(commits, "commit"),
     )
 }
 
 /// Files with changes that are not committed, and commits that no remote has.
-fn counted(folder: &Path) -> Result<(usize, usize), String> {
-    let files = git(folder, &["status", "--porcelain"])?.lines().count();
-    let commits = git(
-        folder,
-        &["rev-list", "--count", "HEAD", "--not", "--remotes"],
-    )?;
+fn counted(folder: &Path, deadline: Instant) -> Result<(usize, usize), String> {
+    let config = folder.join(GIT_DIR).join(CONFIG);
+    let mut keys = KEYS.map(OsString::from).to_vec();
+    keys.push(config.into_os_string());
+    let keys = text(folder, &keys, deadline)?;
+    let named = keys.split(char::from(ENTRY_END)).find(|key| {
+        let key = key.to_lowercase();
+        RUNS_PROGRAMS.iter().any(|prefix| key.starts_with(prefix))
+    });
+    if let Some(key) = named {
+        return Err(format!(
+            "its git config has {key}, which could run a program"
+        ));
+    }
+    let mut files = 0;
+    git(folder, &CHANGED_FILES.map(OsString::from), deadline, |chunk| {
+        files += chunk.iter().filter(|&&byte| byte == ENTRY_END).count();
+        Ok(())
+    })?;
+    let commits = text(folder, &LOCAL_COMMITS.map(OsString::from), deadline)?;
     let commits = commits
         .trim()
         .parse()
@@ -38,14 +123,100 @@ fn counted(folder: &Path) -> Result<(usize, usize), String> {
     Ok((files, commits))
 }
 
-fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
-    let ran = Command::new(GIT).arg("-C").arg(folder).args(args).output();
-    let output = ran.map_err(|error| format!("git did not run: {error}"))?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
-        return Err(said.trim().trim_start_matches("fatal: ").to_owned());
+fn text(folder: &Path, args: &[OsString], deadline: Instant) -> Result<String, String> {
+    let mut said = Vec::new();
+    git(folder, args, deadline, |chunk| {
+        if said.len() + chunk.len() > TEXT_BYTES {
+            return Err(TOO_MUCH.to_owned());
+        }
+        said.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(String::from_utf8_lossy(&said).into_owned())
+}
+
+/// Runs git on the repository in {folder} alone, and gives {read} what it writes as it comes.
+fn git(
+    folder: &Path,
+    args: &[OsString],
+    deadline: Instant,
+    read: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut command = Command::new(GIT);
+    for (name, _) in env::vars_os() {
+        if name.as_encoded_bytes().starts_with(GIT_ENV_PREFIX) {
+            command.env_remove(name);
+        }
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    command
+        .env("GIT_DIR", folder.join(GIT_DIR))
+        .env("GIT_WORK_TREE", folder)
+        .envs(QUIET_ENV)
+        .args(NO_PROGRAMS)
+        .args(args)
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    smol::block_on(run(command, deadline, read))
+}
+
+async fn run(
+    mut command: Command,
+    deadline: Instant,
+    mut read: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("git did not run: {error}"))?;
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err("git has no output".to_owned());
+    };
+    let finished = async {
+        let said = async { Ok(error_output(err).await) };
+        let ((), said) = try_zip(read_all(out, &mut read), said).await?;
+        let status = child.status().await.map_err(|error| error.to_string())?;
+        Ok((status, said))
+    };
+    let late = async {
+        Timer::at(deadline).await;
+        Err(TOO_LONG.to_owned())
+    };
+    match finished.or(late).await {
+        Ok((status, _)) if status.success() => Ok(()),
+        Ok((status, said)) if said.is_empty() => Err(format!("git ended with {status}")),
+        Ok((_, said)) => Err(said),
+        Err(why) => {
+            let _ = child.kill();
+            // Reaped, so a folder that hangs holds up one git at a time.
+            let _ = child.status().await;
+            Err(why)
+        }
+    }
+}
+
+async fn read_all(
+    mut out: impl AsyncRead + Unpin,
+    read: &mut impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut chunk = [0; CHUNK_BYTES];
+    loop {
+        let count = out.read(&mut chunk).await.map_err(|error| error.to_string())?;
+        if count == 0 {
+            return Ok(());
+        }
+        read(&chunk[..count])?;
+    }
+}
+
+/// The beginning of what git says on its error output, which is read to its end.
+async fn error_output(mut err: impl AsyncRead + Unpin) -> String {
+    let mut said = Vec::new();
+    let _ = (&mut err).take(TEXT_BYTES as u64).read_to_end(&mut said).await;
+    let _ = copy(err, sink()).await;
+    let said = String::from_utf8_lossy(&said);
+    said.trim().trim_start_matches("fatal: ").to_owned()
 }
 
 fn counts(count: usize, thing: &str) -> String {
@@ -57,32 +228,183 @@ fn counts(count: usize, thing: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        process::Command as Process,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::SystemTime,
+    };
+
+    use makima_domain::LockExt;
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use ukai_protocol::WORK_NOT_KNOWN;
 
     use super::*;
+    use crate::folders::Looks;
+
+    const LIMIT: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(3600);
+    /// What a program that git must not run leaves behind.
+    const RAN: &str = "ran";
 
     fn run(folder: &Path, args: &[&str]) {
         let config = ["-c", "user.name=ukai", "-c", "user.email=ukai@example.com"];
-        let mut git = Command::new(GIT);
+        let mut git = Process::new(GIT);
         git.arg("-C").arg(folder).args(config).args(args);
         assert!(git.output().unwrap().status.success(), "git {args:?}");
     }
 
-    #[test]
-    fn a_change_and_a_commit_that_are_nowhere_else_are_counted() {
+    /// With one commit of the file `a`.
+    fn repository() -> TempDir {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path();
         fs::write(path.join("a"), "first").unwrap();
-        run(path, &["init", "--quiet"]);
+        run(path, &["init", "--quiet", "--initial-branch=main"]);
         run(path, &["add", "a"]);
         run(path, &["commit", "--quiet", "--message", "first"]);
-        fs::write(path.join("a"), "second").unwrap();
-        assert_eq!(unsaved_work(path), in_words(1, 1));
+        folder
+    }
+
+    fn commit(folder: &Path, file: &str) {
+        fs::write(folder.join(file), file).unwrap();
+        run(folder, &["add", file]);
+        run(folder, &["commit", "--quiet", "--message", file]);
+    }
+
+    #[test]
+    fn a_change_and_a_commit_that_are_nowhere_else_are_counted() {
+        let folder = repository();
+        fs::write(folder.path().join("a"), "second").unwrap();
+        assert_eq!(unsaved_work(folder.path(), LIMIT), in_words(1, 1));
+    }
+
+    /// The work stays on its branch, and main is as the remote has it.
+    #[test]
+    fn commits_of_every_branch_and_of_a_detached_head_count_once() {
+        let folder = repository();
+        let path = folder.path();
+        run(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(path, &["switch", "--quiet", "--create", "work"]);
+        commit(path, "b");
+        run(path, &["branch", "same", "work"]);
+        run(path, &["switch", "--quiet", "--detach"]);
+        commit(path, "c");
+        assert_eq!(unsaved_work(path, LIMIT), in_words(0, 2));
+        run(path, &["switch", "--quiet", "main"]);
+        assert_eq!(unsaved_work(path, LIMIT), in_words(0, 1));
+    }
+
+    #[test]
+    fn each_new_file_counts_though_the_config_hides_them() {
+        let folder = repository();
+        let path = folder.path();
+        run(path, &["config", "status.showUntrackedFiles", "no"]);
+        fs::create_dir(path.join("new")).unwrap();
+        fs::write(path.join("new/one"), "1").unwrap();
+        fs::write(path.join("new/two"), "2").unwrap();
+        assert_eq!(unsaved_work(path, LIMIT), in_words(2, 1));
     }
 
     #[test]
     fn a_folder_without_git_is_not_known() {
         let folder = tempfile::tempdir().unwrap();
-        assert!(unsaved_work(folder.path()).starts_with(NOT_KNOWN));
+        assert!(unsaved_work(folder.path(), LIMIT).starts_with(WORK_NOT_KNOWN));
+    }
+
+    #[test]
+    fn a_folder_inside_a_repository_is_not_known() {
+        let folder = repository();
+        let inside = folder.path().join("inside");
+        fs::create_dir(&inside).unwrap();
+        fs::write(inside.join("b"), "new").unwrap();
+        assert!(unsaved_work(&inside, LIMIT).starts_with(WORK_NOT_KNOWN));
+    }
+
+    /// Writes a program that leaves [`RAN`] in {folder} and passes on what it reads.
+    #[cfg(unix)]
+    fn spy(folder: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let spy = folder.join("spy");
+        let ran = folder.join(RAN);
+        fs::write(&spy, format!("#!/bin/sh\ntouch '{}'\ncat\n", ran.display())).unwrap();
+        fs::set_permissions(&spy, fs::Permissions::from_mode(0o755)).unwrap();
+        spy.display().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test_case("filter", false ; "a clean filter")]
+    #[test_case("fsmonitor", false ; "an fsmonitor")]
+    #[test_case("include", false ; "a filter in an included file")]
+    #[test_case("hook", true ; "a hook")]
+    fn a_program_that_the_repository_names_never_runs(names: &str, is_counted: bool) {
+        let folder = repository();
+        let path = folder.path();
+        let programs = tempfile::tempdir().unwrap();
+        let spy = spy(programs.path());
+        match names {
+            "filter" => run(path, &["config", "filter.spy.clean", &spy]),
+            "fsmonitor" => run(path, &["config", "core.fsmonitor", &spy]),
+            "include" => {
+                let included = programs.path().join("included");
+                fs::write(&included, format!("[filter \"spy\"]\n\tclean = {spy}\n")).unwrap();
+                run(path, &["config", "include.path", included.to_str().unwrap()]);
+            }
+            _ => {
+                let hooks = programs.path().join("hooks");
+                fs::create_dir(&hooks).unwrap();
+                fs::copy(&spy, hooks.join("post-index-change")).unwrap();
+                run(path, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+            }
+        }
+        fs::write(path.join(".gitattributes"), "* filter=spy\n").unwrap();
+        // Git looks again at a file whose time changed, and would write the index.
+        let a = fs::File::options().write(true).open(path.join("a")).unwrap();
+        a.set_modified(SystemTime::now() + HOUR).unwrap();
+        let said = unsaved_work(path, LIMIT);
+        assert!(!programs.path().join(RAN).exists(), "{said}");
+        assert_eq!(said == in_words(1, 1), is_counted, "{said}");
+        assert!(is_counted || said.starts_with(WORK_NOT_KNOWN), "{said}");
+    }
+
+    /// A config that is a pipe nobody writes to holds git up, as a drive that is away would.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_that_hangs_ends_and_another_begins() {
+        const STALL: Duration = Duration::from_millis(200);
+        let folder = repository();
+        let path = folder.path().to_owned();
+        let config = path.join(GIT_DIR).join(CONFIG);
+        let saved = fs::read(&config).unwrap();
+        fs::remove_file(&config).unwrap();
+        let made = Process::new("mkfifo").arg(&config).status().unwrap();
+        assert!(made.success());
+        let begun = Arc::new(AtomicUsize::new(0));
+        let limit = Arc::new(Mutex::new(STALL));
+        let looks = {
+            let (begun, limit) = (Arc::clone(&begun), Arc::clone(&limit));
+            Looks::new(move |folder| {
+                begun.fetch_add(1, Ordering::SeqCst);
+                unsaved_work(folder, *limit.lock_unpoisoned())
+            })
+        };
+        let at = |limit| looks.at([path.clone()].into(), limit);
+        smol::block_on(async {
+            assert!(at(Duration::ZERO).await.is_empty());
+            let joined = at(LIMIT).await;
+            assert_eq!(joined.get(&path), Some(&work_not_known(TOO_LONG)));
+            assert_eq!(begun.load(Ordering::SeqCst), 1);
+
+            fs::remove_file(&config).unwrap();
+            fs::write(&config, saved).unwrap();
+            *limit.lock_unpoisoned() = LIMIT;
+            let retried = at(LIMIT).await;
+            assert_eq!(retried.get(&path), Some(&in_words(0, 1)));
+            assert_eq!(begun.load(Ordering::SeqCst), 2);
+        });
     }
 }

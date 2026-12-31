@@ -18,6 +18,7 @@ use makima_storage::store::{LeaseToken, ListFilter, Store, StoreError};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_value, to_value};
 use smol::{LocalExecutor, Timer};
+use ukai_client::work_in_copy;
 use ukai_directory::NodeId;
 use ukai_net::{ByteStream, ByteWriter};
 use ukai_plugins::contracts::Happening;
@@ -37,7 +38,6 @@ use crate::{
     starting::{NOT_STARTED, Starter},
     state::{State, StateError},
     threads::{self, ThreadError, Threads},
-    work::NOT_KNOWN,
 };
 
 /// Before a node that is there and does not tell of its threads is asked again.
@@ -49,9 +49,6 @@ const KNOWN_LIMIT: Duration = Duration::from_secs(5);
 const QUEUED_HAPPENINGS: usize = 256;
 /// Of a journal, per answer.
 const PAGE_BYTES: usize = 1 << 20;
-/// How long git may look at a copy, whose folder may be on a drive that is away.
-const LOOK_LIMIT: Duration = Duration::from_secs(10);
-const NO_ANSWER: &str = "its folder did not answer";
 
 type Answer<T> = Result<T, RpcError>;
 
@@ -472,6 +469,12 @@ impl Fleet {
         self.ask_node(node, errand).await
     }
 
+    /// What the copy at {path} on {machine} has that may be nowhere else, in words, also when that
+    /// machine cannot say, as one with an older ukai.
+    pub(crate) async fn look(&self, machine: &str, project: String, path: String) -> String {
+        work_in_copy(self.ask(machine, Errand::Look { project, path }).await)
+    }
+
     async fn ask_node<T: DeserializeOwned + Send + 'static>(
         &self,
         node: NodeId,
@@ -500,12 +503,8 @@ impl Fleet {
                 written(smol::unblock(move || copies.remove(&project, &path)).await?)
             }
             Errand::Look { project, path } => {
-                let look = smol::unblock(move || copies.look(&project, &path));
-                let hangs = async {
-                    Timer::after(LOOK_LIMIT).await;
-                    Ok(format!("{NOT_KNOWN}: {NO_ANSWER}."))
-                };
-                written(look.or(hangs).await?)
+                let folder = smol::unblock(move || copies.folder_of(&project, &path)).await?;
+                written(self.threads.folders().work(&folder).await)
             }
             Errand::Measure { project } => {
                 written(smol::unblock(move || copies.measure(&project)).await?)

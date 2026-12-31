@@ -29,6 +29,7 @@ use makima_store_remote::{Endpoint, discovery::HostId};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
+use ukai_client::Failure;
 use ukai_daemon::{
     Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
     NEW_KEY, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network, NoDaemon,
@@ -39,7 +40,8 @@ use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
 use ukai_protocol::{
     Event, FirstRun, GivenThread, HELLO, Hello, Invitation, NOT_TAKEN_CODE, NodeInfo,
-    PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact, ThreadInfo,
+    FAILED_CODE, PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact, ThreadInfo,
+    WORK_NOT_KNOWN,
 };
 use ukai_store::{OwnedSession, UkaiStore};
 
@@ -731,6 +733,68 @@ fn revocations_pass_between_versions() {
     for running in [desk_up, laptop_up, tablet_up] {
         running.stop();
     }
+}
+
+/// A message for a thread that is not there certainly did not reach it.
+#[test]
+fn a_message_for_no_thread_is_not_sent() {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let prompt = Request::PromptThread {
+        machine: at_desk.welcome.node.clone(),
+        thread: SESSION.to_owned(),
+        text: "hi".to_owned(),
+    };
+    let refused = at_desk.request::<Value>(&prompt).unwrap_err();
+    let ClientError::Daemon(error) = refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(Failure::of(&error), Some(Failure::NotSent), "{error:?}");
+    drop(at_desk);
+    desk_up.stop();
+}
+
+/// A machine of an older ukai cannot read the look before a copy is removed, and answers as it does to
+/// whatever it does not know. The question before removing still comes.
+#[test]
+fn a_machine_that_cannot_look_at_its_copy_says_that_it_is_not_known() {
+    const OLDER_SAYS: &str = "the ukai on that machine does not know this yet; update makima there";
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let actor = Actor::new(9);
+    let id = actor.node();
+    let ticket = ticket(&mut at_desk);
+    let link = actor.dial(&desk_up);
+    say(&link, &hello(Some(copies::secret_of(&ticket))));
+    assert_eq!(hear(&link)["type"], "hello");
+    assert_eq!(hear(&link)["type"], "welcome");
+    say(&link, &json!({ "type": "welcome" }));
+    say(&link, &json!({ "type": "entries", "entries": [actor.entry()] }));
+    wait_until(&mut at_desk, |client| sees_online(client, &id, true));
+    let look = Request::LookAtCopy {
+        project: "app".to_owned(),
+        machine: id.clone(),
+        path: "/copies/app".to_owned(),
+    };
+    // It is also asked to tell of its threads.
+    let streams = link.streams.accept();
+    let older = thread::spawn(move || {
+        while let Ok(stream) = streams.recv() {
+            let (mut reader, mut asked) = (BufReader::new(stream.reader), String::new());
+            reader.read_line(&mut asked).unwrap();
+            if asked.contains(r#""type":"look""#) {
+                let mut writer = stream.writer;
+                let refused = json!({ "Err": { "code": FAILED_CODE, "message": OLDER_SAYS } });
+                writeln!(writer, "{refused}").unwrap();
+                writer.finish().unwrap();
+            }
+        }
+    });
+    let said = at_desk.request::<String>(&look);
+    assert_eq!(said.unwrap(), format!("{WORK_NOT_KNOWN}: {OLDER_SAYS}."));
+    drop((link, actor, at_desk));
+    desk_up.stop();
+    older.join().unwrap();
 }
 
 /// It could check no entry, and would keep whoever is revoked.

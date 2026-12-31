@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Project, ProjectCopy, Thread } from "../generated/core.ts";
-import type { CommandInfo, Invitation } from "../generated/ukai.ts";
+import { type CommandInfo, type Invitation, WORK_NOT_KNOWN } from "../generated/ukai.ts";
 import { textOf } from "../shell.ts";
 import { Decide, Dialog, Pick, QrCode, type Question, age } from "./parts.tsx";
 import { relocation } from "./thread.tsx";
@@ -118,7 +118,8 @@ export function Projects(props: { ask: Ask; copyTo: (project: Project) => void; 
   const remove = async (project: Project, { machine, path, is_made_by_ukai }: ProjectCopy) => {
     // The machine with the copy says what it has that may be nowhere else.
     const looked = shell.ask("_ukai/projects/look_at_copy", { project: project.id, machine, path });
-    const work = await looked.catch(textOf);
+    // Without an answer, as from a daemon too old to look, removing goes on.
+    const work = await looked.catch((error: unknown) => `${WORK_NOT_KNOWN}: ${textOf(error)}.`);
     ask({
       title: "Remove the copy?",
       text: [
