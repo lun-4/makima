@@ -101,7 +101,7 @@ export type FirstRun = { flags: Array<string>; env: Record<string, string> };
 
 export type NodeInfo = { id: string; name: string; online: boolean; this: boolean; client_only: boolean; problem?: string };
 
-export type Invitation = { ticket: string; url: string | null; qr: Array<string> };
+export type Invitation = { ticket: string; phone_ticket: string; url: string | null; qr: Array<string> };
 
 export const REVOKED_THREADS_GO_ON = "Threads that it started go on until stopped.";
 
