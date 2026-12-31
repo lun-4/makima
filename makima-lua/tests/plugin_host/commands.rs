@@ -165,6 +165,12 @@ fn bundled_commands_project_complete_metadata() {
             false,
         ),
         (
+            "/diagram".into(),
+            "Draw the Mermaid diagrams of the latest reply that has some".into(),
+            None,
+            true,
+        ),
+        (
             "/goal".into(),
             "Show, set, pause, resume, or clear the root session goal".into(),
             Some("[objective]".into()),

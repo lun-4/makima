@@ -104,6 +104,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "btw",
     "code_execution",
     "compaction",
+    "diagram",
     "edit",
     "glob",
     "goal",

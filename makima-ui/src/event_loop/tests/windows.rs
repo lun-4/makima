@@ -21,7 +21,9 @@ use crate::components::model_picker::ModelPicker;
 use crate::components::{TEST_MODEL_PROVIDER, key};
 use crate::model_facts::ModelFacts;
 
-const PLUGINS: [&str; 5] = ["btw", "history", "sessions", "thinking", "usage"];
+const DIAGRAM_REPLY: &str = "Like this:\n```mermaid\ngraph LR\n  one --> two\n```";
+const DRAWN_EDGE: &str = "│ one ├──▶│ two │";
+const PLUGINS: [&str; 6] = ["btw", "diagram", "history", "sessions", "thinking", "usage"];
 const ENTRY: &str = "entry";
 const ENTRIES: usize = 4;
 const NO_SUCH_ENTRY: &str = "qqqq";
@@ -218,6 +220,13 @@ fn with_windows(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost, &flume::Recei
                 send_elsewhere(&harness.ctx().storage, &prompt);
                 session.push_message(Message::user(prompt));
             }
+            session.push_message(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: DIAGRAM_REPLY.into(),
+                }],
+                ..Default::default()
+            });
             harness.runtime(session)
         },
         |event_loop, host| {
@@ -340,6 +349,14 @@ fn dialogs_fit_their_content() {
             }
             app.close_all_overlays();
         }
+    });
+}
+
+#[test]
+fn the_diagram_of_a_reply_is_drawn() {
+    with_windows(|event_loop, _, plugin_actions| {
+        slash(event_loop, "/diagram");
+        run_until(event_loop, plugin_actions, |app| shows(app, DRAWN_EDGE));
     });
 }
 
