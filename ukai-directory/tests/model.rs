@@ -32,21 +32,18 @@
 //!    let in, or had others let in, and who stays. Nobody asked me to. Whom I called no
 //!    phone before I call none now. Any other one I call a phone if anybody does that I get to
 //!    without those who are silent, or if everybody does that I get to with those who leave.
-//! 8. *Holding on.* If everybody I came in through is out by this, and was not already by the word of
-//!    those that are not silent, and those that leave had come in through exactly one other who
-//!    stays, I came in through that one from now on.
+//! 8. *Holding on.* I come in through nobody new by this. Whoever I get to only through those that
+//!    leave leaves with them, also whom they had come in through, unless I keep it.
 //! 9. *Memory.* What I declined about X once stays declined when I say again that X is out, and so
 //!    does that X threw me out.
 //! 10. *Refusal.* If what I say would put me out, nothing happens. That takes a choice of mine, or
 //!     somebody who threw me out and declined what I had said about it: then we decline each other,
 //!     and nobody else is left to say who of us is right.
-//! 11. *Finding back.* If I hear that everybody I came in through is out, I follow whom those came
-//!     in through, past whoever is out too, to those who are not. If there is nobody, it may be one
-//!     I trusted that threw them out and let me in. Of several only those are left that did one of
-//!     both. If that is exactly one, I came in through it from now on.
-//!
-//! In 8 and 11, it does not count that somebody came in through a node because one who is out asked,
-//! and nobody goes on with one that anybody calls a phone whom I could get to if nobody was out.
+//! 11. *Finding back.* If I hear that everybody I came in through is out, I come in through one I
+//!     trusted that threw one of them out and let me in, if there is exactly one. Nobody follows
+//!     whom those came in through. It does not count that I came in through a node because one who
+//!     is out asked, and nobody goes on with one that anybody calls a phone whom I could get to if
+//!     nobody was out.
 //!
 //! The seeds are fixed, so a run that passes always passes. `UKAI_MODEL_SEEDS=5000..90000` tries
 //! others.
@@ -326,7 +323,7 @@ impl Facts {
         )
     }
 
-    /// Rule 5, and where rule 8 leads to, while the `held` stay out by my word anyway.
+    /// Rule 5, while the `held` stay out by my word anyway.
     fn leaving(
         &self,
         me: usize,
@@ -346,7 +343,6 @@ impl Facts {
             let silent = &leave | &stay_out;
 
             let quiet = self.without_words_of(&silent);
-            let cut_off = quiet.out(me);
             let others = &quiet.with_words(me, &silent).0 - &leave;
             let without = self.reach(me, &(&others | &silent));
             let with = self.reach(me, &(&others | &(&stay_out - &leave)));
@@ -368,28 +364,12 @@ impl Facts {
             }
             let by_others = then.with_words(me, &silent).0;
 
-            let hold_on = |out: &Nodes| -> Option<usize> {
-                let came = self.came_through(me, out);
-                if !came.is_subset(out) || came.is_subset(&cut_off) {
-                    return None;
-                }
-                let above = leave.iter().flat_map(|node| self.came_through(*node, out));
-                let above: Nodes = above
-                    .filter(|node| *node != me && !out.contains(node))
-                    .filter(|node| !self.is_called(&self.reach(me, &Nodes::new()), *node, true))
-                    .collect();
-                above.first().copied().filter(|_| above.len() == 1)
-            };
             let lost = |out: &Nodes| -> Nodes {
                 let mut had = self.reach(me, &(&by_others - &leave)).all;
                 had.remove(&me);
                 let mut then = self.clone();
                 for node in keep.difference(&by_others) {
                     then.0.insert((me, Verb::LetIn, *node), as_what(*node));
-                }
-                if let Some(node) = hold_on(out) {
-                    then.0
-                        .insert((me, Verb::CameThrough, node), Said::default());
                 }
                 &(&had - &then.reach(me, out).all) - out
             };
@@ -401,7 +381,6 @@ impl Facts {
                     .filter(|node| as_what(*node).of_a_phone)
                     .collect();
                 return Leaving {
-                    hold_on: hold_on(&all_out),
                     phones,
                     leave,
                     thrown_out,
@@ -445,7 +424,6 @@ impl Facts {
             thrown_out,
             stay_out,
             by_others,
-            hold_on,
             phones,
         } = leaving;
         let let_in = |node: usize| Said {
@@ -466,9 +444,6 @@ impl Facts {
         }
         for node in keep - by_others {
             says.insert((Verb::LetIn, node), let_in(node));
-        }
-        if let Some(node) = hold_on {
-            says.insert((Verb::CameThrough, *node), Said::default());
         }
         for target in leave | stay_out {
             let mut declined = match leave.contains(&target) {
@@ -521,27 +496,10 @@ impl Facts {
         };
         let let_me_in = |node: &usize| self.has(*node, Verb::LetIn, me);
         let threw_them_out = |node: &usize| !self.by(Verb::ThrewOut, *node).is_disjoint(&lost);
-        let mut seen = lost.clone();
-        loop {
-            let past = seen.iter().filter(|node| !stands(node));
-            let next: Nodes = past
-                .flat_map(|node| before.came_through(*node, &out))
-                .collect();
-            if next.is_subset(&seen) {
-                break;
-            }
-            seen.extend(next);
-        }
-        let mut found: Nodes = seen.into_iter().filter(stands).collect();
-        if found.is_empty() {
-            let known = before.reach(me, &before.out(me)).machines.into_iter();
-            found = known
-                .filter(|node| stands(node) && threw_them_out(node) && let_me_in(node))
-                .collect();
-        }
-        if found.len() > 1 {
-            found.retain(|node| threw_them_out(node) || let_me_in(node));
-        }
+        let known = before.reach(me, &before.out(me)).machines.into_iter();
+        let found: Nodes = known
+            .filter(|node| stands(node) && threw_them_out(node) && let_me_in(node))
+            .collect();
         found.first().copied().filter(|_| found.len() == 1)
     }
 }
@@ -554,7 +512,6 @@ struct Leaving {
     thrown_out: Nodes,
     stay_out: Nodes,
     by_others: Nodes,
-    hold_on: Option<usize>,
     /// Whom I would call that.
     phones: Nodes,
 }

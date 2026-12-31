@@ -48,8 +48,6 @@ struct Departure {
     declined: BTreeSet<NodeId>,
     /// Who is out by the word of anybody else.
     before: BTreeSet<NodeId>,
-    /// Where the owner holds on from now on.
-    above: Option<NodeId>,
     /// Whom the owner lets in from now on, and as what.
     lets_in: BTreeSet<Way>,
 }
@@ -82,14 +80,6 @@ impl Words<'_> {
             asked_by: None,
             to_a_phone,
         }
-    }
-}
-
-fn to_a_machine(node: NodeId) -> Way {
-    Way {
-        to: node,
-        asked_by: None,
-        to_a_phone: false,
     }
 }
 
@@ -280,9 +270,9 @@ impl Directory {
     /// Who the owner is to trust from now on because everybody that it came in through was revoked
     /// since `before`. The one who did that may have kept the owner, and has no way to be reached.
     ///
-    /// Only somebody that `before` trusted can be it: first whoever those had come in through, and
-    /// without any, whoever threw them out and let the owner in again. When there are several, one
-    /// may be a friend of the thief, and nobody can tell which. Then the user has to enroll again.
+    /// Only somebody that `before` trusted can be it, who threw one of them out and let the owner in
+    /// again: the user chose that there. Whom those had come in through may be a friend of the thief,
+    /// and so may one of several. Then the user has to enroll again.
     #[must_use]
     pub fn way_back(&self, before: &Self) -> Option<NodeId> {
         let lost: BTreeSet<NodeId> = self.anchors(self.owner, &self.revoked).collect();
@@ -300,31 +290,16 @@ impl Directory {
             let mut revoked = self.revocations_by(*node);
             revoked.any(|target| lost.contains(&target))
         };
-        let mut above = BTreeSet::new();
-        let mut pending: Vec<NodeId> = lost.iter().copied().collect();
-        while let Some(node) = pending.pop() {
-            for anchor in before.anchors(node, &self.revoked) {
-                // Past one that stands nobody has to look.
-                if above.insert(anchor) && !stands(&anchor) {
-                    pending.push(anchor);
-                }
-            }
-        }
-        above.retain(stands);
-        if above.is_empty() {
-            let known = before.machines.iter().copied();
-            above = known
-                .filter(|node| stands(node) && threw_out(node) && let_us_in(node))
-                .collect();
-        }
-        if above.len() > 1 {
-            above.retain(|node| threw_out(node) || let_us_in(node));
-        }
-        above.pop_first().filter(|_| above.is_empty())
+        let mut found = before
+            .machines
+            .iter()
+            .copied()
+            .filter(|node| stands(node) && threw_out(node) && let_us_in(node));
+        let first = found.next();
+        first.filter(|_| found.next().is_none())
     }
 
-    /// Whether anybody who may have a say says so. Then nobody holds on to it because somebody who is
-    /// out did.
+    /// Whether anybody who may have a say says so. Then nobody holds on to it.
     fn is_called_a_phone(&self, node: NodeId) -> bool {
         let ways = self.ways();
         let known = ways.reach(self.owner, &BTreeSet::new());
@@ -585,15 +560,13 @@ impl Directory {
             };
             let kept_ways: BTreeSet<Way> = kept.iter().map(|node| words.let_in(*node)).collect();
             let before = self.revoked_by_others(&silent, &kept_ways);
-            let cut_off = revoked(self.owner, &ways, &self.revocations_without(&silent));
             let gone: BTreeSet<NodeId> = before.iter().chain(&leaving).copied().collect();
             let out = &gone | &taken_over;
             let staying = |out: &BTreeSet<NodeId>| {
                 let kept = kept_ways.iter().filter(|way| !before.contains(&way.to));
-                let above = self.above(&leaving, out, &cut_off).map(to_a_machine);
                 let mut ways = self.ways();
-                for way in kept.copied().chain(above) {
-                    ways.add(self.owner, way);
+                for way in kept {
+                    ways.add(self.owner, *way);
                 }
                 ways.reach(self.owner, out).all
             };
@@ -615,7 +588,6 @@ impl Directory {
                 .collect();
             if strays.is_empty() {
                 return Departure {
-                    above: self.above(&leaving, &out, &cut_off),
                     lets_in: (&self.let_in_by(&leaving, &(&before | &taken_over))
                         | &(kept - &before))
                         .into_iter()
@@ -655,9 +627,8 @@ impl Directory {
     /// Who is out once the owner has said what comes with a `departure`.
     fn revoked_after(&self, departure: &Departure) -> BTreeSet<NodeId> {
         let mut ways = self.ways();
-        let above = departure.above.map(to_a_machine);
-        for way in departure.lets_in.iter().copied().chain(above) {
-            ways.add(self.owner, way);
+        for way in &departure.lets_in {
+            ways.add(self.owner, *way);
         }
         let said = self.says_out(departure);
         let mut revocations = self.revocations_without(&BTreeSet::new());
@@ -699,30 +670,6 @@ impl Directory {
 
     fn has_revoked_owner(&self, node: NodeId) -> bool {
         self.revocations_by(node).any(|target| target == self.owner)
-    }
-
-    /// Where the owner has to hold on once everybody that it came in through leaves: one of those
-    /// had come in somewhere too, and the rest is there. If there are several, one may be a friend
-    /// of a thief and nobody can tell which, so they leave unless the user keeps them.
-    ///
-    /// The owner that was `cut_off` by others already does not get another one by this.
-    fn above(
-        &self,
-        leaving: &[NodeId],
-        out: &BTreeSet<NodeId>,
-        cut_off: &BTreeSet<NodeId>,
-    ) -> Option<NodeId> {
-        let own: BTreeSet<NodeId> = self.anchors(self.owner, out).collect();
-        if !own.is_subset(out) || own.is_subset(cut_off) {
-            return None;
-        }
-        let mut above: BTreeSet<NodeId> = leaving
-            .iter()
-            .flat_map(|node| self.anchors(*node, out))
-            .filter(|anchor| *anchor != self.owner && !out.contains(anchor))
-            .filter(|anchor| !self.is_called_a_phone(*anchor))
-            .collect();
-        above.pop_first().filter(|_| above.is_empty())
     }
 
     /// Also what does not count, as that of a phone: it may once others are out.
@@ -805,10 +752,7 @@ impl Directory {
             adopted.insert(key, self.introduction(*way, known));
         }
 
-        let mut entries: Vec<(Key, Body)> = Vec::new();
-        let above = departure.above;
-        entries.extend(above.map(|node| (Key::Anchor { node }, Body::Anchor { asked_by: None })));
-        entries.extend(adopted);
+        let mut entries: Vec<(Key, Body)> = adopted.into_iter().collect();
         for (target, declined) in self.says_out(&departure) {
             entries.push((
                 Key::Revocation { node: target },

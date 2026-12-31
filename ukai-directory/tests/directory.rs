@@ -385,6 +385,44 @@ fn a_machine_does_not_hold_on_where_a_revoked_node_led_it() {
     assert!(desk.directory.trusted().eq([id(1)]));
 }
 
+/// The thief enrolled a machine of its own at the stolen laptop, and the laptop at that machine.
+/// The desk came in through the laptop alone.
+fn laptop_with_a_second_machine() -> (Device, Device) {
+    let mut laptop = Device::founder(2);
+    let mut desk = laptop.enroll(1);
+    let mut second = laptop.enroll(3);
+    second.introduce(2);
+    pull(&mut laptop, &second);
+    laptop.anchor(3);
+    pull(&mut second, &laptop);
+    pull(&mut desk, &laptop);
+    assert!(desk.directory.trusts(id(3)));
+    (laptop, desk)
+}
+
+#[test_case(&[], &[1] ; "unless kept")]
+#[test_case(&[3], &[1, 3] ; "kept")]
+fn whom_a_revoked_node_came_in_through_leaves_with_it(kept: &[u8], trusted: &[u8]) {
+    let (_, mut desk) = laptop_with_a_second_machine();
+
+    let impact = desk.directory.impact(id(2), &keeping(kept));
+    assert_eq!(impact.introduced, [id(3)]);
+    desk.revoke(2, &keeping(kept));
+    let trusted: BTreeSet<NodeId> = trusted.iter().map(|seed| id(*seed)).collect();
+    assert_eq!(desk.directory.trusted().collect::<BTreeSet<_>>(), trusted);
+}
+
+#[test]
+fn a_machine_does_not_find_back_to_whom_a_revoked_node_came_in_through() {
+    let (mut laptop, mut desk) = laptop_with_a_second_machine();
+    let mut tablet = laptop.enroll(4);
+    pull(&mut desk, &laptop);
+    desk.revoke(2, &Choices::default());
+    pull(&mut tablet, &desk);
+    assert!(tablet.directory.is_revoked(id(2)));
+    assert!(!tablet.directory.is_anchored_to(id(3), None));
+}
+
 /// Nodes of older versions write and read these.
 #[test]
 fn an_entry_that_nobody_asked_for_is_written_as_it_always_was() {
