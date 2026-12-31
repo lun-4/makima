@@ -1196,6 +1196,32 @@ fn an_enrollment_that_broke_off_goes_on_with_the_same_code(heard: usize) {
     desk_up.stop();
 }
 
+/// It signed both kinds, and the desk passes that on as it is, though it lets in no one new.
+#[test]
+fn a_machine_that_comes_again_as_a_phone_counts_as_one_everywhere() {
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    join(&mut at_desk, &mut at_laptop);
+    let newcomer = Actor::new(9);
+    let id = newcomer.node();
+    let is_phone = |client: &mut Client| {
+        let known = nodes(client).into_iter().find(|node| node.id == id);
+        known.map(|node| node.client_only)
+    };
+    let first = admit(&desk_up, &mut at_desk, &newcomer, false);
+    wait_until(&mut at_laptop, |client| is_phone(client) == Some(false));
+    first.streams.cut();
+    drop(first);
+
+    let again = admit(&desk_up, &mut at_desk, &newcomer, true);
+    assert_eq!(is_phone(&mut at_desk), Some(true));
+    wait_until(&mut at_laptop, |client| is_phone(client) == Some(true));
+    drop((again, newcomer, at_desk, at_laptop));
+    desk_up.stop();
+    laptop_up.stop();
+}
+
 /// Only what is on the disk lets the issuer in the next time.
 #[test_case(0, false ; "after the hello")]
 #[test_case(1, true ; "after the welcome")]

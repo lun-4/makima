@@ -762,18 +762,19 @@ impl Mesh {
                 Ok(invited) => invited,
                 Err(reason) => return Ok(Err(reason)),
             };
-            // One that was cut off, or never heard that it was let in, only comes back.
-            if trusted {
-                return Ok(Ok(()));
-            }
-            let entry = Node {
-                name,
-                introduced_by: state.node,
-                asked_by: invited.asked_by,
-            };
-            let written = state
-                .take_kind(kind)
-                .and_then(|()| state.write(vec![(Key::Node { node }, Body::Node(entry))]));
+            // A machine that also signed that it is a phone counts as one everywhere from now on.
+            let written = state.take_kind(kind).and_then(|()| {
+                // One that was cut off, or never heard that it was let in, only comes back.
+                if trusted {
+                    return Ok(());
+                }
+                let entry = Node {
+                    name,
+                    introduced_by: state.node,
+                    asked_by: invited.asked_by,
+                };
+                state.write(vec![(Key::Node { node }, Body::Node(entry))])
+            });
             if written.is_err() {
                 tickets.lock_unpoisoned().give_back(invited);
             }
