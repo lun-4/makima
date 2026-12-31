@@ -227,7 +227,8 @@ test("a question is answered once, or when the core ends", async () => {
     if (typeof act === "string" || !("ask" in act) || act.ask.method === "_ukai/web/login") return [];
     const question = act.ask.question ?? 0;
     const isKnown = act.ask.method === "_ukai/nodes/list";
-    return [{ answer: { question, answer: isKnown ? { Ok: [] } : { Err: "not now" } } }];
+    const answer = isKnown ? { Ok: [] } : { Err: { text: "not now", may_be_done: false } };
+    return [{ answer: { question, answer } }];
   });
   assert.deepEqual(await it.ask("_ukai/nodes/list", {}), []);
   await assert.rejects(it.ask("_ukai/projects/list", {}), /not now/);
@@ -266,7 +267,7 @@ test("a picture that came back with its message is asked for", async () => {
     const inThread = act.thread.act;
     if (typeof inThread === "string" || !("attachment" in inThread)) return [];
     const { question, id } = inThread.attachment;
-    const answer = id === 7 ? { Ok: { type: TYPE, data: DATA } } : { Err: "it is not there" };
+    const answer = id === 7 ? { Ok: { type: TYPE, data: DATA } } : { Err: { text: "it is not there", may_be_done: false } };
     return [{ answer: { question, answer } }];
   });
   const blob = await it.pictures.blob("t", 7);
