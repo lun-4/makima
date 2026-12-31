@@ -25,7 +25,8 @@ use super::plugins;
 use super::terminal::Tui;
 use super::{
     ANSWER, BROKEN_INIT, HOME_ENV, Home, Host, PORT_ENV, PROMPT, Place, READY, Turn, WAITS, YOLO,
-    can_look_into_workers, has_database_open, is_running, poll_until, signal, until_there,
+    can_look_into_workers, has_database_open, is_running, poll_until, processes, signal,
+    until_there,
 };
 
 pub(super) const MODEL_ARG: &str = "--model=mock/slow";
@@ -193,13 +194,11 @@ pub(super) fn only_session(home: &Home) -> String {
 }
 
 fn arguments(pid: u32) -> String {
-    let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-    String::from_utf8(argv).unwrap()
+    String::from_utf8(processes::arguments(pid).unwrap()).unwrap()
 }
 
 fn environment(pid: u32) -> String {
-    let env = fs::read(format!("/proc/{pid}/environ")).unwrap();
-    String::from_utf8_lossy(&env).into_owned()
+    String::from_utf8_lossy(&processes::environment(pid).unwrap()).into_owned()
 }
 
 fn rest(host: &Host, session: &str) {
@@ -615,11 +614,8 @@ pub(super) fn open_attached(home: &Home, args: &[&str]) -> Tui {
 
 /// Whether this makima runs a session host of its own.
 fn has_plugins(tui: &Tui) -> bool {
-    let tasks = fs::read_dir(format!("/proc/{}/task", tui.child.id())).unwrap();
-    let mut names = tasks
-        .flatten()
-        .filter_map(|task| fs::read_to_string(task.path().join("comm")).ok());
-    names.any(|name| name.trim_end() == HOST_THREAD)
+    let names = processes::thread_names(tui.child.id());
+    names.iter().any(|name| name == HOST_THREAD)
 }
 
 fn leave_to_daemon(mut tui: Tui) {

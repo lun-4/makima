@@ -166,7 +166,7 @@ impl Cli {
 
 /// Who started a worker, or `None` for makima itself.
 pub(super) fn mark(host: &Host, session: &str) -> Option<String> {
-    let environ = fs::read(format!("/proc/{}/environ", host.pid(session))).unwrap();
+    let environ = processes::environment(host.pid(session)).unwrap();
     let environ = String::from_utf8_lossy(&environ).into_owned();
     environ
         .split('\0')

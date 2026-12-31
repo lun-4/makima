@@ -310,6 +310,12 @@ jobs:
       - run: just lint
       # The release workflow runs the full suite on macOS.
       - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-store-remote -p makima-match -p makima-lua -p makima-ui --lib --test integration
+      # ukai's daemons, workers and terminals. Those of the web client need the page and a Chrome, and are
+      # left out. macOS allows 256 open files, which some tests need more than.
+      - run: |
+          ulimit -n 65536
+          cargo build -p makima
+          cargo nextest run -p ukai-tests -E 'not test(/::web::/)'
 
   ci-pass:
     name: CI
