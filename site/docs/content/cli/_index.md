@@ -293,7 +293,7 @@ What to know once the daemon has the session:
 - MCP servers of this makima stop once it has no other session open, and the daemon starts its own. While another tab is open they go on, so a server that can run only once, such as a browser, is missing or fails in the session that you handed over. Close the other tabs first if you need it there.
 - What plugins kept in memory is gone, apart from what they keep in `makima.state`.
 
-If the daemon refuses, or goes away before it has the session, your makima opens the session again, and a notice says why. The same happens when the daemon keeps its sessions in another database, because makima was started with `--storage-server`.
+While the session is on its way to the daemon, `exit` or `/exit` leaves makima. If the daemon refuses, or goes away before it has the session, your makima opens the session again, and a notice says why. The same happens when the daemon keeps its sessions in another database, because makima was started with `--storage-server`.
 
 #### Machines and projects
 
